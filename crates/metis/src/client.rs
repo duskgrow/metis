@@ -5,7 +5,7 @@
 //! their displays can contain request URLs.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     sync::{
         Arc, Mutex,
@@ -126,6 +126,59 @@ pub struct Project {
     pub recent_session_ids: Vec<String>,
     /// Whether older associated Sessions exist beyond this summary.
     pub has_more_sessions: bool,
+}
+
+/// Provider-qualified identity from the Host's model catalog.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ModelRoute {
+    pub provider: String,
+    pub model: String,
+}
+
+/// A Session selection. An absent effort leaves the choice to the adapter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelSelection {
+    pub route: ModelRoute,
+    pub effort: Option<String>,
+}
+
+/// A provider-owned effort identifier and its display name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelEffort {
+    pub id: String,
+    pub name: String,
+}
+
+/// A model advertised by a routable Host provider.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogModel {
+    pub route: ModelRoute,
+    pub name: String,
+    pub provider_name: String,
+    pub efforts: Vec<ModelEffort>,
+    pub default_effort: Option<String>,
+}
+
+impl CatalogModel {
+    /// Whether this model offers the exact selection. An omitted effort is valid
+    /// even when the provider does not advertise a default.
+    #[must_use]
+    pub fn supports(&self, selection: &ModelSelection) -> bool {
+        self.route == selection.route
+            && selection
+                .effort
+                .as_ref()
+                .is_none_or(|id| self.efforts.iter().any(|effort| &effort.id == id))
+    }
+}
+
+/// Host-wide model availability at the time of the read. The configured default
+/// may name a route that is unavailable, for example without credentials.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelCatalog {
+    pub default: ModelSelection,
+    pub models: Vec<CatalogModel>,
+    pub failed_providers: usize,
 }
 
 /// One approval delivered by the answering `$events` generation.
@@ -445,6 +498,47 @@ impl DshClient {
             )
             .await?;
         required_text(&value, "patch", "git/diff response omitted patch")
+    }
+
+    /// Read the Host's routable model and reasoning-effort catalog.
+    pub async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
+        parse_model_catalog(&self.rpc("session/modelCatalog", json!({})).await?)
+    }
+
+    /// Admit text on the selected model. The Host binds the selection at inbox claim.
+    /// Returns the journal cut for a new admission, or `None` when the request
+    /// is already settled. The same `request_id` can safely retry the admission.
+    pub async fn prompt_with_selection(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text: &str,
+        selection: &ModelSelection,
+    ) -> ClientResult<Option<i64>> {
+        let mut request = json!({
+            "sessionId": session_id,
+            "requestId": request_id,
+            "text": text,
+            "provider": selection.route.provider,
+            "model": selection.route.model,
+        });
+        if let Some(effort) = &selection.effort {
+            request["reasoningEffort"] = json!(effort);
+        }
+        let value = self
+            .rpc("workbench/prompt", json!({ "request": request }))
+            .await?;
+        expect_accepted(&value, "workbench/prompt response was not accepted")?;
+        value
+            .get("admittedThrough")
+            .map(|seq| {
+                seq.as_i64()
+                    .filter(|seq| *seq >= 0)
+                    .ok_or(ClientError::Protocol(
+                        "workbench/prompt response had an invalid journal cut",
+                    ))
+            })
+            .transpose()
     }
 
     /// Queue a text prompt. The caller owns `request_id`; retries can reuse it unchanged.
@@ -947,6 +1041,99 @@ fn remote_failure(value: &Value, sensitive: &Sensitive) -> ClientResult<ClientEr
         message: sensitive.redact(message),
         details: sensitive.redact_value(details),
     })
+}
+
+const INVALID_MODEL_CATALOG: ClientError = ClientError::Protocol("invalid Host model catalog");
+
+fn parse_model_catalog(value: &Value) -> ClientResult<ModelCatalog> {
+    let default = parse_model_selection(&value["default"])?;
+    let groups = value["groups"].as_array().ok_or(INVALID_MODEL_CATALOG)?;
+    let failed_providers = value["failures"]
+        .as_array()
+        .ok_or(INVALID_MODEL_CATALOG)?
+        .len();
+    let mut routes = HashSet::new();
+    let mut models = Vec::new();
+    for group in groups {
+        let provider = required_string(group, "id")?;
+        let provider_name = required_string(group, "name")?;
+        for model in group["models"].as_array().ok_or(INVALID_MODEL_CATALOG)? {
+            let route = ModelRoute {
+                provider: provider.clone(),
+                model: required_string(model, "id")?,
+            };
+            if !routes.insert(route.clone()) {
+                return Err(INVALID_MODEL_CATALOG);
+            }
+            let (efforts, default_effort) = match model.get("reasoning") {
+                Some(reasoning) => parse_reasoning(reasoning)?,
+                None => (Vec::new(), None),
+            };
+            models.push(CatalogModel {
+                route,
+                name: required_string(model, "name")?,
+                provider_name: provider_name.clone(),
+                efforts,
+                default_effort,
+            });
+        }
+    }
+    Ok(ModelCatalog {
+        default,
+        models,
+        failed_providers,
+    })
+}
+
+fn parse_reasoning(value: &Value) -> ClientResult<(Vec<ModelEffort>, Option<String>)> {
+    let mut ids = HashSet::new();
+    let efforts = value["efforts"]
+        .as_array()
+        .ok_or(INVALID_MODEL_CATALOG)?
+        .iter()
+        .map(|effort| {
+            let id = required_string(effort, "id")?;
+            if !ids.insert(id.clone()) {
+                return Err(INVALID_MODEL_CATALOG);
+            }
+            Ok(ModelEffort {
+                id,
+                name: required_string(effort, "name")?,
+            })
+        })
+        .collect::<ClientResult<Vec<_>>>()?;
+    let default = optional_model_effort(value, "defaultEffort")?;
+    if default.as_ref().is_some_and(|id| !ids.contains(id)) {
+        return Err(INVALID_MODEL_CATALOG);
+    }
+    Ok((efforts, default))
+}
+
+/// Decode the selection shared by the catalog, select receipt and Session projection.
+#[doc(hidden)]
+pub fn parse_model_selection(value: &Value) -> ClientResult<ModelSelection> {
+    Ok(ModelSelection {
+        route: ModelRoute {
+            provider: required_string_with_message(
+                value,
+                "provider",
+                "model selection omitted its provider",
+            )?,
+            model: required_string_with_message(
+                value,
+                "model",
+                "model selection omitted its model",
+            )?,
+        },
+        effort: optional_model_effort(value, "reasoningEffort")?,
+    })
+}
+
+fn optional_model_effort(value: &Value, field: &str) -> ClientResult<Option<String>> {
+    value
+        .get(field)
+        .map(|_| required_string(value, field))
+        .transpose()
 }
 
 fn prompt_args(session_id: &str, request_id: &str, text: &str) -> Value {

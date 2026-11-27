@@ -35,6 +35,7 @@ use composer::Composer;
 use diff_review::DiffReview;
 use host_bridge::{GitDiffResult, HostSessionBridge};
 use metis::{
+    client::{CatalogModel, ModelSelection},
     runtime::DshSupervisor,
     session_transport::{LocalSession, LocalSessionConfig, LocalSessionError, SessionTransport},
 };
@@ -82,6 +83,15 @@ pub(super) enum ExecutionState {
     Stopped,
     #[allow(dead_code)] // Host projection state; not synthesized by this slice.
     Unknown,
+}
+
+impl ExecutionState {
+    fn is_idle(self) -> bool {
+        matches!(
+            self,
+            Self::NotExecuted | Self::Succeeded | Self::Failed | Self::Stopped
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -145,14 +155,6 @@ pub(super) struct SubagentProjection {
     pub(super) continuable: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct ModelSpec {
-    pub(super) id: String,
-    pub(super) label: String,
-    pub(super) default_effort: Option<String>,
-    pub(super) efforts: Vec<String>,
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum SessionPermissionPolicy {
     #[default]
@@ -168,8 +170,10 @@ pub(super) struct SessionProjection {
     pub(super) items: Rc<Vec<TimelineItem>>,
     pub(super) queue: Vec<QueueItemProjection>,
     pub(super) permission: SessionPermissionPolicy,
-    pub(super) models: Vec<ModelSpec>,
-    pub(super) initial_model: Option<String>,
+    pub(super) models: Rc<Vec<CatalogModel>>,
+    pub(super) initial_selection: Option<ModelSelection>,
+    pub(super) loading_models: bool,
+    pub(super) prompt_pending: bool,
     pub(super) stats: StatsInput,
     pub(super) subagents: Vec<SubagentProjection>,
 }
@@ -210,9 +214,10 @@ pub(super) enum SessionIntent {
     },
     Send {
         session: SessionKey,
+        generation: u64,
         text: String,
-        model: String,
-        effort: Option<String>,
+        selection: ModelSelection,
+        retry_id: Option<String>,
     },
     /// Recorded client-locally: the Composer owns the queue, so this intent
     /// sends no Host command and `Recorded` does not mean the Host accepted
@@ -221,8 +226,7 @@ pub(super) enum SessionIntent {
         session: SessionKey,
         item_id: String,
         text: String,
-        model: String,
-        effort: Option<String>,
+        selection: ModelSelection,
     },
     Approval {
         call: ToolCallKey,
@@ -231,11 +235,12 @@ pub(super) enum SessionIntent {
     },
 }
 
-/// The injected effect handler decides whether an intent was merely recorded
-/// locally or could not be delivered; neither variant is Host acceptance.
+/// An effect reports local delivery. Host acceptance arrives separately.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum EffectResult {
     Recorded,
+    /// A prompt command was recorded by the live transport and will settle separately.
+    PromptSubmitted,
     Unavailable,
 }
 
@@ -622,17 +627,25 @@ impl Workbench {
         let Some(host) = &self.host else {
             return;
         };
-        let (projection, notices, diff_result) = {
+        let (projection, notices, diff_result, prompt_receipt) = {
             let mut bridge = host.bridge.borrow_mut();
             (
                 bridge.poll(),
                 bridge.take_notices(),
                 bridge.take_git_diff_result(),
+                bridge.take_prompt_receipt(),
             )
         };
         // A completed read remains available even if the next event closed the Host.
         if let Some(result) = diff_result {
             self.apply_git_diff_result(result, cx);
+        }
+        if let Some(receipt) = prompt_receipt
+            && let Some(composer) = &self.composer
+        {
+            composer.update(cx, |composer, cx| {
+                composer.settle_prompt(receipt, window, cx);
+            });
         }
         if let Some(projection) = projection {
             self.status_notice = None;

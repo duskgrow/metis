@@ -5,7 +5,7 @@
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 use metis::{
-    client::{ApprovalOutcome, ClientResult},
+    client::{ApprovalOutcome, CatalogModel, ClientResult, ModelCatalog, ModelSelection},
     session_transport::{TransportCommand, TransportEvent},
 };
 use tokio::sync::mpsc;
@@ -27,6 +27,28 @@ pub(super) struct GitDiffResult {
     pub(super) result: ClientResult<String>,
 }
 
+pub(super) struct PromptReceipt {
+    pub(super) session: SessionKey,
+    pub(super) request_id: String,
+    pub(super) accepted: bool,
+}
+
+struct PendingPrompt {
+    request_id: String,
+    admitted_through: Option<i64>,
+}
+
+#[derive(Default)]
+enum CatalogState {
+    #[default]
+    Unavailable,
+    Loading,
+    Ready {
+        models: Rc<Vec<CatalogModel>>,
+        default_selection: ModelSelection,
+    },
+}
+
 pub(super) struct HostSessionBridge {
     session: SessionKey,
     reducer: HostSessionReducer,
@@ -35,6 +57,10 @@ pub(super) struct HostSessionBridge {
     connection: ConnectionState,
     generation: u64,
     prompt_counter: u64,
+    pending_prompt: Option<PendingPrompt>,
+    prompt_receipt: Option<PromptReceipt>,
+    catalog: CatalogState,
+    has_snapshot: bool,
     /// A rejected frame invalidates stream order: fail closed and ignore
     /// further frames instead of projecting a partially trusted history.
     failed: bool,
@@ -58,6 +84,10 @@ impl HostSessionBridge {
             connection: ConnectionState::Offline,
             generation: 0,
             prompt_counter: 0,
+            pending_prompt: None,
+            prompt_receipt: None,
+            catalog: CatalogState::Unavailable,
+            has_snapshot: false,
             failed: false,
             dirty: false,
             notices: VecDeque::new(),
@@ -76,9 +106,23 @@ impl HostSessionBridge {
             return None;
         }
         self.dirty = false;
+        let mut session = self.reducer.projection();
+        if self.has_snapshot
+            && let CatalogState::Ready {
+                models,
+                default_selection,
+            } = &self.catalog
+        {
+            session.models = Rc::clone(models);
+            if session.initial_selection.is_none() {
+                session.initial_selection = Some(default_selection.clone());
+            }
+        }
+        session.loading_models = matches!(self.catalog, CatalogState::Loading);
+        session.prompt_pending = self.pending_prompt.is_some();
         Some(WorkbenchProjection {
             connection: self.connection,
-            sessions: vec![self.reducer.projection()],
+            sessions: vec![session],
         })
     }
 
@@ -88,6 +132,10 @@ impl HostSessionBridge {
 
     pub(super) fn take_git_diff_result(&mut self) -> Option<GitDiffResult> {
         self.git_diff_result.take()
+    }
+
+    pub(super) fn take_prompt_receipt(&mut self) -> Option<PromptReceipt> {
+        self.prompt_receipt.take()
     }
 
     #[cfg(all(test, unix))]
@@ -110,29 +158,16 @@ impl HostSessionBridge {
             TransportEvent::Connected { client_id } => {
                 self.pending_git_diff = None;
                 self.git_diff_result = None;
+                self.finish_unacknowledged_prompt();
+                self.catalog = CatalogState::Loading;
+                self.has_snapshot = false;
                 self.generation += 1;
                 self.reducer.replace_generation(self.generation, client_id);
                 self.connection = ConnectionState::Online;
                 self.failed = false;
                 self.dirty = true;
             }
-            TransportEvent::FollowFrame(frame) => {
-                if self.failed {
-                    return;
-                }
-                match self.reducer.apply(&frame) {
-                    Ok(()) => self.dirty = true,
-                    Err(error) => {
-                        self.failed = true;
-                        self.pending_git_diff = None;
-                        self.connection = ConnectionState::Offline;
-                        self.dirty = true;
-                        self.push_notice(format!(
-                            "Host Session history was rejected; the projection is frozen: {error}"
-                        ));
-                    }
-                }
-            }
+            TransportEvent::FollowFrame(frame) => self.apply_follow_frame(&frame),
             TransportEvent::Host(event) => {
                 if self.failed {
                     return;
@@ -147,11 +182,47 @@ impl HostSessionBridge {
                 }
             }
 
+            TransportEvent::ModelCatalog(result) => {
+                if self.failed || self.connection != ConnectionState::Online {
+                    return;
+                }
+                self.apply_model_catalog(result);
+            }
+            TransportEvent::PromptAccepted {
+                request_id,
+                admitted_through,
+            } => {
+                if let Some(prompt) = &mut self.pending_prompt
+                    && prompt.request_id == request_id
+                {
+                    self.prompt_receipt = Some(PromptReceipt {
+                        session: self.session.clone(),
+                        request_id,
+                        accepted: true,
+                    });
+                    prompt.admitted_through = admitted_through;
+                    if admitted_through.is_none() {
+                        // The Host recognized a retry without admitting new work.
+                        self.pending_prompt = None;
+                    } else {
+                        self.release_completed_prompt();
+                    }
+                    self.dirty = true;
+                }
+            }
             TransportEvent::CommandFailed {
                 operation,
                 error,
                 request_id,
             } => {
+                if self
+                    .pending_prompt
+                    .as_ref()
+                    .is_some_and(|prompt| request_id.as_ref() == Some(&prompt.request_id))
+                {
+                    self.finish_unacknowledged_prompt();
+                    self.dirty = true;
+                }
                 let request = request_id.map_or_else(String::new, |id| format!(" (request {id})"));
                 self.push_notice(format!(
                     "{operation} was not completed by the Host{request}: {error}"
@@ -165,12 +236,91 @@ impl HostSessionBridge {
             }
             TransportEvent::Closed { reason } => {
                 self.pending_git_diff = None;
+                self.finish_unacknowledged_prompt();
+                if matches!(self.catalog, CatalogState::Loading) {
+                    self.catalog = CatalogState::Unavailable;
+                }
                 self.connection = ConnectionState::Offline;
                 self.dirty = true;
                 if let Some(error) = reason {
                     self.push_notice(format!("Host connection closed: {error}"));
                 }
             }
+        }
+    }
+
+    fn apply_follow_frame(&mut self, frame: &serde_json::Value) {
+        if self.failed {
+            return;
+        }
+        self.dirty = true;
+        match self.reducer.apply(frame) {
+            Ok(()) => {
+                self.has_snapshot |= frame["type"] == "snapshot";
+                self.release_completed_prompt();
+            }
+            Err(error) => {
+                self.failed = true;
+                self.pending_git_diff = None;
+                self.finish_unacknowledged_prompt();
+                if matches!(self.catalog, CatalogState::Loading) {
+                    self.catalog = CatalogState::Unavailable;
+                }
+                self.connection = ConnectionState::Offline;
+                self.push_notice(format!(
+                    "Host Session history was rejected; the projection is frozen: {error}"
+                ));
+            }
+        }
+    }
+
+    fn apply_model_catalog(&mut self, result: ClientResult<ModelCatalog>) {
+        self.dirty = true;
+        match result {
+            Ok(catalog) => {
+                if catalog.failed_providers > 0 {
+                    self.push_notice(format!(
+                        "The Host could not load models for {} provider(s).",
+                        catalog.failed_providers
+                    ));
+                } else if catalog.models.is_empty() {
+                    self.push_notice("The Host has no available models. Configure a model provider and reopen the Workbench.".to_owned());
+                }
+                self.catalog = CatalogState::Ready {
+                    models: Rc::new(catalog.models),
+                    default_selection: catalog.default,
+                };
+            }
+            Err(error) => {
+                self.catalog = CatalogState::Unavailable;
+                self.push_notice(format!("Could not load the Host model catalog: {error}"));
+            }
+        }
+    }
+
+    fn finish_unacknowledged_prompt(&mut self) {
+        if let Some(prompt) = self.pending_prompt.take()
+            && prompt.admitted_through.is_none()
+        {
+            self.prompt_receipt = Some(PromptReceipt {
+                session: self.session.clone(),
+                request_id: prompt.request_id,
+                accepted: false,
+            });
+        }
+    }
+
+    fn release_completed_prompt(&mut self) {
+        // A short turn can finish before the RPC receipt reaches the UI. Compare
+        // its journal position to the cut sampled by the Host at admission.
+        let admission = self
+            .pending_prompt
+            .as_ref()
+            .and_then(|prompt| prompt.admitted_through);
+        if let Some(cut) = admission
+            && self.reducer.turn_end_seq().is_some_and(|seq| seq > cut)
+        {
+            self.pending_prompt = None;
         }
     }
 
@@ -188,22 +338,17 @@ impl HostSessionBridge {
                 }
                 return EffectResult::Recorded;
             }
-            // Model and effort stay local for now: the Host client has no
-            // selection RPC yet, so only the prompt text is submitted. The
-            // request id is minted per prompt from the client-scoped counter.
-            SessionIntent::Send { session, text, .. } => {
-                if session != self.session {
+            SessionIntent::Send {
+                session,
+                generation,
+                text,
+                selection,
+                retry_id,
+            } => {
+                if session != self.session || generation != self.generation {
                     return EffectResult::Unavailable;
                 }
-                self.prompt_counter += 1;
-                TransportCommand::Prompt {
-                    request_id: format!(
-                        "metis-prompt-{}-{}",
-                        self.reducer.client_id(),
-                        self.prompt_counter
-                    ),
-                    text,
-                }
+                return self.record_prompt(text, selection, retry_id);
             }
             SessionIntent::GitDiff {
                 request_id,
@@ -249,6 +394,50 @@ impl HostSessionBridge {
         EffectResult::Recorded
     }
 
+    fn record_prompt(
+        &mut self,
+        text: String,
+        selection: ModelSelection,
+        retry_id: Option<String>,
+    ) -> EffectResult {
+        let CatalogState::Ready { models, .. } = &self.catalog else {
+            return EffectResult::Unavailable;
+        };
+        if !self.has_snapshot
+            || self.pending_prompt.is_some()
+            || !self.reducer.prompt_is_idle()
+            || !models.iter().any(|model| model.supports(&selection))
+            || text.trim().is_empty()
+        {
+            return EffectResult::Unavailable;
+        }
+        let request_id = retry_id.unwrap_or_else(|| {
+            self.prompt_counter += 1;
+            format!(
+                "metis-prompt-{}-{}",
+                self.reducer.client_id(),
+                self.prompt_counter
+            )
+        });
+        if self
+            .commands
+            .try_send(TransportCommand::Prompt {
+                request_id: request_id.clone(),
+                text,
+                selection: Some(selection),
+            })
+            .is_err()
+        {
+            return EffectResult::Unavailable;
+        }
+        self.pending_prompt = Some(PendingPrompt {
+            request_id,
+            admitted_through: None,
+        });
+        self.dirty = true;
+        EffectResult::PromptSubmitted
+    }
+
     fn push_notice(&mut self, mut notice: String) {
         if notice.len() > NOTICE_TEXT_BYTES {
             let mut boundary = NOTICE_TEXT_BYTES;
@@ -270,7 +459,7 @@ impl HostSessionBridge {
 
 #[cfg(test)]
 mod tests {
-    use metis::client::{ApprovalRequest, ClientError, HostEvent};
+    use metis::client::{ApprovalRequest, ClientError, HostEvent, ModelEffort, ModelRoute};
     use serde_json::{Value, json};
 
     use super::*;
@@ -392,6 +581,49 @@ mod tests {
         );
     }
 
+    fn selection(effort: Option<&str>) -> ModelSelection {
+        ModelSelection {
+            route: ModelRoute {
+                provider: "provider".to_owned(),
+                model: "model".to_owned(),
+            },
+            effort: effort.map(str::to_owned),
+        }
+    }
+
+    fn send_prompt(fixture: &Fixture, generation: u64, text: &str) -> EffectResult {
+        send_intent(
+            fixture,
+            SessionIntent::Send {
+                session: session_key(),
+                generation,
+                text: text.to_owned(),
+                selection: selection(Some("high")),
+                retry_id: None,
+            },
+        )
+    }
+
+    fn offer_models(fixture: &Fixture) {
+        send(
+            fixture,
+            TransportEvent::ModelCatalog(Ok(ModelCatalog {
+                default: selection(None),
+                models: vec![CatalogModel {
+                    route: selection(None).route,
+                    name: "Model".to_owned(),
+                    provider_name: "Provider".to_owned(),
+                    efforts: vec![ModelEffort {
+                        id: "high".to_owned(),
+                        name: "High".to_owned(),
+                    }],
+                    default_effort: None,
+                }],
+                failed_providers: 0,
+            })),
+        );
+    }
+
     fn send_intent(fixture: &Fixture, intent: SessionIntent) -> EffectResult {
         let handler = HostSessionBridge::effect_handler(&fixture.bridge);
         (handler.borrow_mut())(intent)
@@ -424,15 +656,7 @@ mod tests {
         let fixture = fixture();
         assert!(fixture.bridge.borrow_mut().poll().is_none());
         assert_eq!(
-            send_intent(
-                &fixture,
-                SessionIntent::Send {
-                    session: session_key(),
-                    text: "offline".to_owned(),
-                    model: String::new(),
-                    effort: None,
-                }
-            ),
+            send_prompt(&fixture, 1, "offline"),
             EffectResult::Unavailable
         );
 
@@ -523,8 +747,7 @@ mod tests {
                     session: session_key(),
                     item_id: "offline-queue".to_owned(),
                     text: "offline text".to_owned(),
-                    model: "model".to_owned(),
-                    effort: None,
+                    selection: selection(None),
                 }
             ),
             EffectResult::Unavailable
@@ -540,8 +763,7 @@ mod tests {
                     session: session_key(),
                     item_id: "queue-1".to_owned(),
                     text: "queued text".to_owned(),
-                    model: "model".to_owned(),
-                    effort: Some("high".to_owned()),
+                    selection: selection(Some("high")),
                 }
             ),
             EffectResult::Recorded
@@ -562,16 +784,16 @@ mod tests {
         for intent in [
             SessionIntent::Send {
                 session: foreign.clone(),
+                generation: 1,
                 text: "send text".to_owned(),
-                model: "model".to_owned(),
-                effort: None,
+                selection: selection(None),
+                retry_id: None,
             },
             SessionIntent::Queue {
                 session: foreign,
                 item_id: "queue-1".to_owned(),
                 text: "queued text".to_owned(),
-                model: "model".to_owned(),
-                effort: None,
+                selection: selection(None),
             },
         ] {
             assert_eq!(send_intent(&fixture, intent), EffectResult::Unavailable);
@@ -580,43 +802,84 @@ mod tests {
     }
 
     #[test]
-    fn send_still_uses_a_fresh_request_id_per_prompt() {
+    fn send_requires_snapshot_and_catalog_and_serializes_model_selection() {
         let mut fixture = fixture();
         connect(&fixture);
+        offer_models(&fixture);
         fixture.bridge.borrow_mut().poll();
-
-        let mut request_ids = Vec::new();
-        for text in ["first text", "second text"] {
-            assert_eq!(
-                send_intent(
-                    &fixture,
-                    SessionIntent::Send {
-                        session: session_key(),
-                        text: text.to_owned(),
-                        model: "model".to_owned(),
-                        effort: None,
-                    }
-                ),
-                EffectResult::Recorded
-            );
-            match fixture.commands.try_recv() {
-                Ok(TransportCommand::Prompt {
-                    request_id,
-                    text: actual,
-                }) => {
-                    assert_eq!(actual, text);
-                    assert!(request_id.starts_with("metis-prompt-"));
-                    request_ids.push(request_id);
-                }
-                other => panic!("expected prompt command, got {other:?}"),
-            }
-        }
         assert_eq!(
-            request_ids,
-            vec![
-                "metis-prompt-client-a-1".to_owned(),
-                "metis-prompt-client-a-2".to_owned(),
-            ]
+            send_prompt(&fixture, 1, "before snapshot"),
+            EffectResult::Unavailable
+        );
+        send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
+        let online = fixture.bridge.borrow_mut().poll().unwrap();
+        assert_eq!(online.sessions[0].initial_selection, Some(selection(None)));
+        assert!(!online.sessions[0].loading_models);
+        assert_eq!(
+            send_prompt(&fixture, 0, "stale generation"),
+            EffectResult::Unavailable
+        );
+        assert_eq!(
+            send_prompt(&fixture, 1, "first text"),
+            EffectResult::PromptSubmitted
+        );
+        let request_id = match fixture.commands.try_recv().unwrap() {
+            TransportCommand::Prompt {
+                request_id,
+                text,
+                selection: chosen,
+            } => {
+                assert_eq!(text, "first text");
+                assert_eq!(chosen, Some(selection(Some("high"))));
+                assert_eq!(request_id, "metis-prompt-client-a-1");
+                request_id
+            }
+            other => panic!("expected prompt command, got {other:?}"),
+        };
+        assert_eq!(
+            send_prompt(&fixture, 1, "during submission"),
+            EffectResult::Unavailable
+        );
+        send(
+            &fixture,
+            TransportEvent::PromptAccepted {
+                request_id,
+                admitted_through: Some(0),
+            },
+        );
+        assert!(fixture.bridge.borrow_mut().poll().unwrap().sessions[0].prompt_pending);
+        assert!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .take_prompt_receipt()
+                .unwrap()
+                .accepted
+        );
+        assert_eq!(
+            send_prompt(&fixture, 1, "before turn end"),
+            EffectResult::Unavailable
+        );
+
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(
+                json!({ "type": "event", "event": event(0, "turn/start", json!({ "turn": 1 })) }),
+            ),
+        );
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(
+                json!({ "type": "event", "event": event(1, "turn/end", json!({ "reason": {"kind": "completed"} })) }),
+            ),
+        );
+        assert!(!fixture.bridge.borrow_mut().poll().unwrap().sessions[0].prompt_pending);
+        assert_eq!(
+            send_prompt(&fixture, 1, "second text"),
+            EffectResult::PromptSubmitted
+        );
+        assert!(
+            matches!(fixture.commands.try_recv(), Ok(TransportCommand::Prompt { request_id, .. }) if request_id == "metis-prompt-client-a-2")
         );
     }
 
@@ -714,15 +977,7 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(
-            send_intent(
-                &fixture,
-                SessionIntent::Send {
-                    session: session_key(),
-                    text: "offline".to_owned(),
-                    model: String::new(),
-                    effort: None,
-                }
-            ),
+            send_prompt(&fixture, 1, "offline"),
             EffectResult::Unavailable
         );
 
@@ -756,15 +1011,7 @@ mod tests {
         send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
         assert!(fixture.bridge.borrow_mut().poll().is_none());
         assert_eq!(
-            send_intent(
-                &fixture,
-                SessionIntent::Send {
-                    session: session_key(),
-                    text: "frozen".to_owned(),
-                    model: String::new(),
-                    effort: None,
-                }
-            ),
+            send_prompt(&fixture, 1, "frozen"),
             EffectResult::Unavailable
         );
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,9 +8,30 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const hostPath = fileURLToPath(new URL("../lib/host.js", import.meta.url));
+let nextRpcId = 0;
 
-async function launch(t) {
+async function launch(t, { modelFixture = false } = {}) {
   const home = await mkdtemp(join(tmpdir(), "metis-host-"));
+  if (modelFixture) {
+    const fixture = fileURLToPath(new URL("./model-fixture.js", import.meta.url));
+    await writeFile(
+      join(home, "cordis.patch.yml"),
+      JSON.stringify([
+        { id: "llm-deepseek", disabled: true },
+        { id: "llm-deepseek-account", disabled: true },
+        { id: "llm-pi-ai", disabled: true },
+        { id: "session-title-llm", disabled: true },
+        {
+          id: "agent-default-model",
+          config: {
+            provider: "metis-model-reasoning",
+            model: "metis-shared",
+          },
+        },
+        { insert: [{ id: "metis-test-model", name: fixture }] },
+      ]),
+    );
+  }
   const child = spawn(process.execPath, [hostPath], {
     env: { ...process.env, DSH_HOME: home },
     stdio: ["pipe", "pipe", "pipe"],
@@ -70,7 +91,7 @@ async function waitReady(host) {
 }
 
 async function requestRpc(webUrl, cookie, method, request) {
-  const rpcId = `metis-host-test:${method}`;
+  const rpcId = `metis-host-test:${method}:${nextRpcId++}`;
   const headers = { "content-type": "application/json" };
   if (cookie !== undefined) headers.cookie = cookie;
   const response = await fetch(new URL(`/api/${method}`, webUrl), {
@@ -212,6 +233,109 @@ test("the private host requires authentication and boots public dsh capabilities
   const status = await host.exited;
   assert.deepEqual(status, { code: 0, signal: null });
   await assert.rejects(fetch(webUrl, { signal: AbortSignal.timeout(1_000) }));
+});
+
+test("workbench prompts validate selection, bind it durably, and deduplicate settled retries", {
+  timeout: 30_000,
+}, async (t) => {
+  const host = await launch(t, { modelFixture: true });
+  const { webUrl, authUrl } = await waitReady(host);
+  const connect = await fetch(authUrl, {
+    redirect: "manual",
+    signal: AbortSignal.timeout(10_000),
+  });
+  assert.equal(connect.status, 302);
+  const setCookie = connect.headers.get("set-cookie");
+  assert.ok(setCookie);
+  const cookie = setCookie.split(";", 1)[0];
+
+  const opened = await postRpc(webUrl, cookie, "project/open", { path: host.home });
+  assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
+  const created = await postRpc(webUrl, cookie, "session/create", {
+    workspaceId: opened.result.value.projectId,
+  });
+  assert.equal(created.result.ok, true, JSON.stringify(created.result));
+  const sessionId = created.result.value.sessionId;
+  const state = async () => {
+    const response = await postRpc(webUrl, cookie, "session/state", { sessionId });
+    assert.equal(response.result.ok, true, JSON.stringify(response.result));
+    return response.result.value;
+  };
+  const initialState = await state();
+
+  const invalid = await postRpc(webUrl, cookie, "workbench/prompt", {
+    sessionId,
+    requestId: "invalid-effort",
+    text: "must not be admitted",
+    provider: "metis-model-reasoning",
+    model: "metis-shared",
+    reasoningEffort: "unsupported",
+  });
+  assert.equal(invalid.result.ok, false);
+  assert.equal(invalid.result.error.code, "session/model-unavailable");
+  const afterInvalid = await state();
+  assert.equal(afterInvalid.running, false);
+  assert.equal(afterInvalid.cursor, initialState.cursor);
+  assert.deepEqual(afterInvalid.queue, initialState.queue);
+
+  const requestId = "fixture-route-effort";
+  const accepted = await postRpc(webUrl, cookie, "workbench/prompt", {
+    sessionId,
+    requestId,
+    text: "Verify the selected fixture route and effort.",
+    provider: "metis-model-reasoning",
+    model: "metis-shared",
+    reasoningEffort: "high",
+  });
+  assert.equal(accepted.result.ok, true, JSON.stringify(accepted.result));
+  assert.equal(accepted.result.value.accepted, true);
+  assert.ok(Number.isSafeInteger(accepted.result.value.admittedThrough));
+
+  const deadline = Date.now() + 10_000;
+  let settledState;
+  while (Date.now() < deadline) {
+    settledState = await state();
+    if (!settledState.running && settledState.cursor > accepted.result.value.admittedThrough) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.ok(
+    settledState && !settledState.running && settledState.cursor > accepted.result.value.admittedThrough,
+    `prompt did not settle: ${JSON.stringify(settledState)}`,
+  );
+
+  const page = await postRpc(webUrl, cookie, "session/page", {
+    address: { kind: "session", sessionId },
+    throughSeq: settledState.cursor,
+  });
+  assert.equal(page.result.ok, true, JSON.stringify(page.result));
+  const events = page.result.value.records.map((record) => record.event);
+  const selection = events.find((event) => event.type === "model/selection");
+  assert.ok(selection, "durable Session page should contain the selected model");
+  assert.equal(selection.data.provider, "metis-model-reasoning");
+  assert.equal(selection.data.model, "metis-shared");
+  assert.equal(selection.data.reasoningEffort, "high");
+  const assistantMessages = events.filter((event) => event.type === "assistant/message");
+  assert.equal(assistantMessages.length, 1);
+  assert.equal(assistantMessages[0].data.message.source.provider, "metis-model-reasoning");
+  assert.equal(assistantMessages[0].data.message.source.model, "metis-shared");
+  const output = assistantMessages[0].data.message.content
+    .filter((part) => part.type === "text")
+    .map((part) => part.text)
+    .join("\n");
+  assert.match(output, /Effort: `high`/u);
+
+  const retry = await postRpc(webUrl, cookie, "workbench/prompt", {
+    sessionId,
+    requestId,
+    text: "Verify the selected fixture route and effort.",
+    provider: "metis-model-reasoning",
+    model: "metis-shared",
+    reasoningEffort: "high",
+  });
+  assert.equal(retry.result.ok, true, JSON.stringify(retry.result));
+  assert.deepEqual(retry.result.value, { accepted: true });
+  const afterRetry = await state();
+  assert.equal(afterRetry.cursor, settledState.cursor, "settled retry must not append a second turn");
 });
 
 test("closing the watchdog pipe during boot stops the host before readiness", {

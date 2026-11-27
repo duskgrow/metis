@@ -352,8 +352,8 @@ fn unavailable_model_disables_send_instead_of_preserving_a_fake_capability(
     cx: &mut TestAppContext,
 ) {
     let mut projection = preview();
-    projection.sessions[0].models.clear();
-    projection.sessions[0].initial_model = None;
+    projection.sessions[0].models = Rc::default();
+    projection.sessions[0].initial_selection = None;
     let (handle, view, intents) = open_preview(cx, projection);
     let mut cx = visual(handle, cx);
     set_draft(&mut cx, &view, "cannot send", 0..3);

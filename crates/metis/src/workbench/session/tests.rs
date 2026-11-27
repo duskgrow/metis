@@ -14,6 +14,7 @@ use crate::workbench::{
     identity::{ProjectKey, WorktreeKey},
     stats::{ActivityInput, ContextBreakdown, ContextInput, UsageInput},
 };
+use metis::client::{ModelEffort, ModelRoute};
 
 fn session(id: &str) -> SessionKey {
     SessionKey::new(
@@ -22,21 +23,38 @@ fn session(id: &str) -> SessionKey {
     )
 }
 
-fn models() -> Vec<ModelSpec> {
-    vec![
-        ModelSpec {
-            id: "model-a".to_owned(),
-            label: "Model A".to_owned(),
-            default_effort: Some("Low".to_owned()),
-            efforts: vec!["Low".to_owned(), "High".to_owned()],
+fn selection(model: &str, effort: Option<&str>) -> ModelSelection {
+    ModelSelection {
+        route: ModelRoute {
+            provider: "provider".to_owned(),
+            model: model.to_owned(),
         },
-        ModelSpec {
-            id: "model-b".to_owned(),
-            label: "Model B".to_owned(),
-            default_effort: Some("High".to_owned()),
-            efforts: vec!["Low".to_owned(), "High".to_owned()],
-        },
-    ]
+        effort: effort.map(str::to_owned),
+    }
+}
+
+fn models() -> Rc<Vec<CatalogModel>> {
+    Rc::new(
+        [
+            ("model-a", "Model A", "Low"),
+            ("model-b", "Model B", "High"),
+        ]
+        .into_iter()
+        .map(|(id, name, default)| CatalogModel {
+            route: selection(id, None).route,
+            name: name.to_owned(),
+            provider_name: "Provider".to_owned(),
+            default_effort: Some(default.to_owned()),
+            efforts: ["Low", "High"]
+                .into_iter()
+                .map(|name| ModelEffort {
+                    id: name.to_owned(),
+                    name: name.to_owned(),
+                })
+                .collect(),
+        })
+        .collect(),
+    )
 }
 
 fn session_projection(id: &str) -> SessionProjection {
@@ -70,7 +88,9 @@ fn session_projection(id: &str) -> SessionProjection {
         queue: Vec::new(),
         permission: SessionPermissionPolicy::AskEachTime,
         models: models(),
-        initial_model: Some("model-a".to_owned()),
+        initial_selection: Some(selection("model-a", Some("Low"))),
+        loading_models: false,
+        prompt_pending: false,
         stats: StatsInput {
             activity: Some(ActivityInput {
                 turns: 2,
@@ -212,12 +232,24 @@ fn open_preview_with(
     Entity<Workbench>,
     Rc<RefCell<Vec<SessionIntent>>>,
 ) {
+    open_preview_with_handler(cx, projection, move |_| effect)
+}
+
+fn open_preview_with_handler(
+    cx: &mut TestAppContext,
+    projection: WorkbenchProjection,
+    mut effect: impl FnMut(SessionIntent) -> EffectResult + 'static,
+) -> (
+    WindowHandle<Root>,
+    Entity<Workbench>,
+    Rc<RefCell<Vec<SessionIntent>>>,
+) {
     cx.update(gpui_kit::init);
     let intents = Rc::new(RefCell::new(Vec::new()));
     let recorded = Rc::clone(&intents);
-    let effects: EffectHandler = Rc::new(RefCell::new(move |intent| {
-        recorded.borrow_mut().push(intent);
-        effect
+    let effects: EffectHandler = Rc::new(RefCell::new(move |intent: SessionIntent| {
+        recorded.borrow_mut().push(intent.clone());
+        effect(intent)
     }));
     cx.update(|cx| {
         let (window, view) = gpui_kit::open_window(
@@ -621,9 +653,10 @@ fn session_send_records_intent_without_clearing_draft_or_faking_host(cx: &mut Te
         intents.borrow().as_slice(),
         &[SessionIntent::Send {
             session: session("one"),
+            generation: 1,
             text: "draft to send".to_owned(),
-            model: "model-a".to_owned(),
-            effort: Some("Low".to_owned()),
+            selection: selection("model-a", Some("Low")),
+            retry_id: None,
         }]
     );
     assert_eq!(
@@ -638,6 +671,177 @@ fn session_send_records_intent_without_clearing_draft_or_faking_host(cx: &mut Te
             .len()),
         timeline_len,
         "a locally recorded Send must not synthesize a user message"
+    );
+}
+
+fn settle_prompt_for_test(cx: &mut VisualTestContext, view: &Entity<Workbench>, accepted: bool) {
+    let composer = view.read_with(cx, |view, _| view.composer.clone().expect("Composer"));
+    cx.update(|window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.settle_prompt(
+                super::host_bridge::PromptReceipt {
+                    session: session("one"),
+                    request_id: "host-request".to_owned(),
+                    accepted,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn late_prompt_acknowledgment_preserves_new_draft(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview_with(cx, preview(), EffectResult::PromptSubmitted);
+    let mut cx = visual(handle, cx);
+    set_draft(&mut cx, &view, "first draft", 0..0);
+    cx.update(|window, cx| window.click("composer-submit", cx));
+    settle(&mut cx);
+    assert_eq!(
+        input(&view, &cx).read_with(&cx, |input, _| input.value()),
+        "first draft"
+    );
+    set_draft(&mut cx, &view, "next draft", 1..5);
+    settle_prompt_for_test(&mut cx, &view, true);
+    settle(&mut cx);
+    let draft = input(&view, &cx);
+    assert_eq!(draft.read_with(&cx, |input, _| input.value()), "next draft");
+    assert_eq!(
+        draft.read_with(&cx, |input, _| input.selected_range()),
+        1..5
+    );
+}
+
+#[gpui_kit::test]
+fn timed_out_draft_keeps_its_retry_id_when_queued_during_a_running_turn(cx: &mut TestAppContext) {
+    let (handle, view, intents) = open_preview_with_handler(cx, preview(), |intent| {
+        if matches!(intent, SessionIntent::Send { .. }) {
+            EffectResult::PromptSubmitted
+        } else {
+            EffectResult::Recorded
+        }
+    });
+    let mut cx = visual(handle, cx);
+    set_draft(&mut cx, &view, "possibly admitted prompt", 0..0);
+    cx.update(|window, cx| window.click("composer-submit", cx));
+    settle(&mut cx);
+    settle_prompt_for_test(&mut cx, &view, false);
+    settle(&mut cx);
+
+    let mut running = preview();
+    running.sessions[0].execution = ExecutionState::Running;
+    replace(&mut cx, &view, running);
+    cx.update(|window, cx| {
+        assert_eq!(window.find("composer-submit").label(), Some("Queue"));
+        window.click("composer-submit", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(intents.borrow().len(), 2, "Queue is local, not a Host Send");
+    assert!(matches!(intents.borrow()[1], SessionIntent::Queue { .. }));
+
+    let mut idle = preview();
+    idle.sessions[0].execution = ExecutionState::Succeeded;
+    replace(&mut cx, &view, idle);
+    let recorded = intents.borrow();
+    assert_eq!(recorded.len(), 3);
+    match &recorded[0] {
+        SessionIntent::Send { retry_id, text, .. } => {
+            assert_eq!(retry_id, &None);
+            assert_eq!(text, "possibly admitted prompt");
+        }
+        intent => panic!("expected initial Send, got {intent:?}"),
+    }
+    match &recorded[2] {
+        SessionIntent::Send { retry_id, text, .. } => {
+            assert_eq!(retry_id.as_deref(), Some("host-request"));
+            assert_eq!(text, "possibly admitted prompt");
+        }
+        intent => panic!("expected queued Send, got {intent:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn editing_a_queued_timed_out_draft_uses_a_fresh_request_id(cx: &mut TestAppContext) {
+    let (handle, view, intents) = open_preview_with_handler(cx, preview(), |intent| {
+        if matches!(intent, SessionIntent::Send { .. }) {
+            EffectResult::PromptSubmitted
+        } else {
+            EffectResult::Recorded
+        }
+    });
+    let mut cx = visual(handle, cx);
+    set_draft(&mut cx, &view, "possibly admitted prompt", 0..0);
+    cx.update(|window, cx| window.click("composer-submit", cx));
+    settle(&mut cx);
+    settle_prompt_for_test(&mut cx, &view, false);
+    settle(&mut cx);
+
+    let mut running = preview();
+    running.sessions[0].execution = ExecutionState::Running;
+    replace(&mut cx, &view, running);
+    cx.update(|window, cx| window.click("composer-submit", cx));
+    settle(&mut cx);
+    let queued_id = match &intents.borrow()[1] {
+        SessionIntent::Queue { item_id, .. } => item_id.clone(),
+        intent => panic!("expected local Queue, got {intent:?}"),
+    };
+    set_queue_text(&mut cx, &view, &queued_id, "edited after timeout");
+
+    let mut idle = preview();
+    idle.sessions[0].execution = ExecutionState::Succeeded;
+    replace(&mut cx, &view, idle);
+    let recorded = intents.borrow();
+    assert_eq!(recorded.len(), 3);
+    match &recorded[2] {
+        SessionIntent::Send { retry_id, text, .. } => {
+            assert_eq!(retry_id, &None);
+            assert_eq!(text, "edited after timeout");
+        }
+        intent => panic!("expected queued Send, got {intent:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn failed_queue_handoff_retains_head_until_a_retry_is_acknowledged(cx: &mut TestAppContext) {
+    let (handle, view, intents) =
+        open_preview_with(cx, queued_running_preview(), EffectResult::PromptSubmitted);
+    let mut cx = visual(handle, cx);
+    let idle = ended_queued_preview(ExecutionState::Succeeded);
+    replace(&mut cx, &view, idle.clone());
+    let head = queue_input(&view, &cx, "q1");
+    cx.update(|window, _| assert_eq!(window.find("queue-cancel:q1").disabled(), Some(true)));
+
+    settle_prompt_for_test(&mut cx, &view, false);
+    replace(&mut cx, &view, idle.clone());
+    assert_eq!(
+        intents.borrow().len(),
+        1,
+        "an idle update cannot replay an unconfirmed submission"
+    );
+    assert_eq!(queue_input(&view, &cx, "q1").entity_id(), head.entity_id());
+    cx.update(|window, cx| window.click("queue-retry", cx));
+    match &intents.borrow()[1] {
+        SessionIntent::Send { retry_id, text, .. } => {
+            assert_eq!(retry_id.as_deref(), Some("host-request"));
+            assert_eq!(text, "排队：先核对 Host 快照");
+        }
+        intent => panic!("expected a retry, got {intent:?}"),
+    }
+
+    settle_prompt_for_test(&mut cx, &view, true);
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| {
+        view.current_projection()
+            .unwrap()
+            .queue
+            .iter()
+            .all(|item| item.id != "q1")
+    }));
+    assert_eq!(
+        intents.borrow().len(),
+        2,
+        "the second row waits for an idle turn"
     );
 }
 
@@ -663,14 +867,12 @@ fn session_queue_clears_recorded_draft_and_preserves_offline_draft(cx: &mut Test
             session: key,
             item_id,
             text,
-            model,
-            effort,
+            selection: chosen,
         } => {
             assert_eq!(key, &session("one"));
             assert!(item_id.contains("queue-intent:1"));
             assert_eq!(text, "draft to queue");
-            assert_eq!(model, "model-a");
-            assert_eq!(effort.as_deref(), Some("Low"));
+            assert_eq!(chosen, &selection("model-a", Some("Low")));
         }
         other => panic!("expected Queue intent, got {other:?}"),
     }
@@ -1157,13 +1359,12 @@ fn queue_dispatches_head_when_the_turn_ends(cx: &mut TestAppContext) {
         SessionIntent::Send {
             session: key,
             text,
-            model,
-            effort,
+            selection: chosen,
+            ..
         } => {
             assert_eq!(key, &session("one"));
             assert_eq!(text, "排队：先核对 Host 快照");
-            assert_eq!(model, "model-a");
-            assert_eq!(effort.as_deref(), Some("Low"));
+            assert_eq!(chosen, &selection("model-a", Some("Low")));
         }
         other => panic!("expected Send intent, got {other:?}"),
     }
@@ -1512,15 +1713,15 @@ fn offline_or_unknown_never_dispatches(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn missing_model_selection_blocks_queue_dispatch(cx: &mut TestAppContext) {
     let mut running = queued_running_preview();
-    running.sessions[0].models = Vec::new();
-    running.sessions[0].initial_model = None;
+    running.sessions[0].models = Rc::default();
+    running.sessions[0].initial_selection = None;
     let (handle, view, intents) = open_preview(cx, running);
     let mut cx = visual(handle, cx);
     settle(&mut cx);
 
     let mut ended = ended_queued_preview(ExecutionState::Succeeded);
-    ended.sessions[0].models = Vec::new();
-    ended.sessions[0].initial_model = None;
+    ended.sessions[0].models = Rc::default();
+    ended.sessions[0].initial_selection = None;
     replace(&mut cx, &view, ended);
 
     assert!(
@@ -2346,9 +2547,10 @@ fn session_menu_keyboard_maps_checked_submenus_and_model_default_effort(cx: &mut
         intents.borrow().as_slice(),
         &[SessionIntent::Send {
             session: session("one"),
+            generation: 1,
             text: "model intent".to_owned(),
-            model: "model-b".to_owned(),
-            effort: Some("Low".to_owned()),
+            selection: selection("model-b", Some("Low")),
+            retry_id: None,
         }]
     );
 }

@@ -535,8 +535,10 @@ mod tests {
             items: Rc::new(Vec::new()),
             queue: Vec::new(),
             permission: SessionPermissionPolicy::AskEachTime,
-            models: Vec::new(),
-            initial_model: None,
+            models: Rc::default(),
+            initial_selection: None,
+            loading_models: false,
+            prompt_pending: false,
             stats: StatsInput::default(),
             subagents: Vec::new(),
         }

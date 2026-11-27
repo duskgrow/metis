@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, watch};
 use crate::{
     client::{
         ApprovalOutcome, ApprovalRequest, ClientError, ClientResult, DshClient, DshClientConfig,
-        DshStream, HostEvent, HostEvents, Project,
+        DshStream, HostEvent, HostEvents, ModelCatalog, ModelSelection, Project,
     },
     runtime::{DshRuntime, DshRuntimeConfig, DshSupervisor},
 };
@@ -349,24 +349,22 @@ impl LocalSession {
     }
 }
 
-/// Intents accepted by the transport. Session identity is bound at spawn time;
-/// model/effort selection is not yet submitted to the Host. The caller owns
-/// prompt request ids so a retry can reuse the same identity unchanged.
+/// Intents accepted by the transport. Session identity is bound at spawn time.
+/// The caller owns prompt request ids so a retry can reuse the same identity.
 #[derive(Debug)]
 pub enum TransportCommand {
     Prompt {
         request_id: String,
         text: String,
+        /// Apply this Session selection before sending. `None` uses the Host's current selection.
+        selection: Option<ModelSelection>,
     },
     Answer {
         request: ApprovalRequest,
         outcome: ApprovalOutcome,
     },
     /// Read the patch for a project already opened on this Host.
-    GitDiff {
-        request_id: u64,
-        project_id: String,
-    },
+    GitDiff { request_id: u64, project_id: String },
 }
 
 /// Ordered transport notifications. Frames retain the Host JSON unchanged.
@@ -378,6 +376,13 @@ pub enum TransportEvent {
     },
     FollowFrame(Value),
     Host(HostEvent),
+    /// The model catalog is read once per connection, independently of follow.
+    ModelCatalog(ClientResult<ModelCatalog>),
+    /// Host acknowledgment. A new selected prompt also carries its admission cut.
+    PromptAccepted {
+        request_id: String,
+        admitted_through: Option<i64>,
+    },
     /// A recorded intent failed; no success state is inferred. `request_id`
     /// correlates a failed prompt so the caller can retry it unchanged.
     CommandFailed {
@@ -548,13 +553,16 @@ async fn closed(close: &mut watch::Receiver<bool>) {
 
 /// The RPC surface the command worker needs; tests substitute a scripted
 /// implementation instead of standing up a fake Host.
-trait SessionCommands: Send + 'static {
+trait SessionCommands: Send + Sync + 'static {
+    fn model_catalog(&self)
+    -> impl std::future::Future<Output = ClientResult<ModelCatalog>> + Send;
     fn prompt(
         &self,
         session_id: &str,
         request_id: &str,
         text: &str,
-    ) -> impl std::future::Future<Output = ClientResult<()>> + Send;
+        selection: Option<&ModelSelection>,
+    ) -> impl std::future::Future<Output = ClientResult<Option<i64>>> + Send;
     fn answer(
         &self,
         request: &ApprovalRequest,
@@ -568,13 +576,24 @@ trait SessionCommands: Send + 'static {
 }
 
 impl SessionCommands for DshClient {
-    fn prompt(
+    async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
+        DshClient::model_catalog(self).await
+    }
+
+    async fn prompt(
         &self,
         session_id: &str,
         request_id: &str,
         text: &str,
-    ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
-        DshClient::prompt(self, session_id, request_id, text)
+        selection: Option<&ModelSelection>,
+    ) -> ClientResult<Option<i64>> {
+        if let Some(selection) = selection {
+            self.prompt_with_selection(session_id, request_id, text, selection)
+                .await
+        } else {
+            DshClient::prompt(self, session_id, request_id, text).await?;
+            Ok(None)
+        }
     }
 
     fn answer(
@@ -748,7 +767,7 @@ async fn pump<F: FrameStream, E: EventStream>(
                             let event = match full.into_inner() {
                                 TransportCommand::Prompt { request_id, .. } => {
                                     TransportEvent::CommandFailed {
-                                        operation: "session/prompt",
+                                        operation: "prompt submission",
                                         error,
                                         request_id: Some(request_id),
                                     }
@@ -816,33 +835,58 @@ async fn shutdown_worker(
     let _ = worker.await;
 }
 
-/// Execute recorded intents sequentially, report failures without inferring
-/// success, and close the owned client on the way out.
+/// Model discovery can wait on providers while history, Git and approval actions proceed.
 async fn run_worker<C: SessionCommands>(
     client: C,
     session_id: String,
-    mut commands: mpsc::Receiver<TransportCommand>,
+    commands: mpsc::Receiver<TransportCommand>,
     outbox: Outbox,
     mut close: watch::Receiver<bool>,
+) {
+    let mut catalog_close = close.clone();
+    let catalog = async {
+        let result = client.model_catalog().await;
+        let _ = outbox
+            .publish(TransportEvent::ModelCatalog(result), &mut catalog_close)
+            .await;
+    };
+    {
+        let work = run_commands(&client, &session_id, commands, &outbox, &mut close);
+        tokio::pin!(work);
+        tokio::select! {
+            () = catalog => work.await,
+            () = &mut work => {},
+        }
+    }
+    tokio::select! {
+        () = client.close() => {}
+        () = closed(&mut close) => {}
+    }
+}
+
+async fn run_commands<C: SessionCommands>(
+    client: &C,
+    session_id: &str,
+    mut commands: mpsc::Receiver<TransportCommand>,
+    outbox: &Outbox,
+    close: &mut watch::Receiver<bool>,
 ) {
     loop {
         let command = tokio::select! {
             command = commands.recv() => command,
-            () = closed(&mut close) => return,
+            () = closed(close) => return,
         };
         let Some(command) = command else {
             break;
         };
         let event = match command {
-            TransportCommand::Prompt { request_id, text } => client
-                .prompt(&session_id, &request_id, &text)
-                .await
-                .err()
-                .map(|error| TransportEvent::CommandFailed {
-                    operation: "session/prompt",
-                    error,
-                    request_id: Some(request_id),
-                }),
+            TransportCommand::Prompt {
+                request_id,
+                text,
+                selection,
+            } => {
+                Some(submit_prompt(client, session_id, request_id, &text, selection.as_ref()).await)
+            }
             TransportCommand::Answer { request, outcome } => {
                 client.answer(&request, outcome).await.err().map(|error| {
                     TransportEvent::CommandFailed {
@@ -861,14 +905,37 @@ async fn run_worker<C: SessionCommands>(
             }),
         };
         if let Some(event) = event
-            && outbox.publish(event, &mut close).await.is_err()
+            && outbox.publish(event, close).await.is_err()
         {
             return;
         }
     }
-    tokio::select! {
-        () = client.close() => {}
-        () = closed(&mut close) => {}
+}
+
+async fn submit_prompt<C: SessionCommands>(
+    client: &C,
+    session_id: &str,
+    request_id: String,
+    text: &str,
+    selection: Option<&ModelSelection>,
+) -> TransportEvent {
+    match client
+        .prompt(session_id, &request_id, text, selection)
+        .await
+    {
+        Ok(admitted_through) => TransportEvent::PromptAccepted {
+            request_id,
+            admitted_through,
+        },
+        Err(error) => TransportEvent::CommandFailed {
+            operation: if selection.is_some() {
+                "workbench/prompt"
+            } else {
+                "session/prompt"
+            },
+            error,
+            request_id: Some(request_id),
+        },
     }
 }
 
@@ -1011,6 +1078,7 @@ mod tests {
     struct FakeCommands {
         state: Arc<Mutex<FakeState>>,
         prompt_error: bool,
+
         answer_error: bool,
         pending: bool,
     }
@@ -1022,6 +1090,7 @@ mod tests {
                 Self {
                     state: Arc::clone(&state),
                     prompt_error: false,
+
                     answer_error: false,
                     pending: false,
                 },
@@ -1037,12 +1106,17 @@ mod tests {
     }
 
     impl SessionCommands for FakeCommands {
+        async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
+            std::future::pending().await
+        }
+
         fn prompt(
             &self,
             _session_id: &str,
             request_id: &str,
             _text: &str,
-        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            _selection: Option<&ModelSelection>,
+        ) -> impl std::future::Future<Output = ClientResult<Option<i64>>> + Send {
             self.state
                 .lock()
                 .expect("fake state")
@@ -1057,7 +1131,7 @@ mod tests {
                 if error {
                     Err(ClientError::Protocol("scripted prompt failure"))
                 } else {
-                    Ok(())
+                    Ok(None)
                 }
             }
         }
@@ -1103,6 +1177,7 @@ mod tests {
         TransportCommand::Prompt {
             request_id: request_id.to_owned(),
             text: "text".to_owned(),
+            selection: None,
         }
     }
 
@@ -1277,7 +1352,7 @@ mod tests {
         })
         .await
         .expect("queue-full report is not blocked by the stuck RPC");
-        assert_eq!(failure, ("session/prompt", Some("overflow".to_owned())));
+        assert_eq!(failure, ("prompt submission", Some("overflow".to_owned())));
 
         // Aborting a stuck worker must not delay shutdown; the pump stops
         // once the intent sender is gone.
