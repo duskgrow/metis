@@ -1,0 +1,13 @@
+diff --git a/crates/metis/src/workbench/session/composer.rs b/crates/metis/src/workbench/session/composer.rs
+index 50739e6..3303243 100644
+--- a/crates/metis/src/workbench/session/composer.rs
++++ b/crates/metis/src/workbench/session/composer.rs
+@@ -749,7 +749,7 @@ impl Composer {
+             && self.approval.as_ref().is_some_and(|current| {
+                 current.key == call && matches!(current.approval, ApprovalState::Pending)
+             });
+-        if self.connection != ConnectionState::Online || !is_current_pending {
++        if self.connection != ConnectionState::Online {
+             self.feedback = Some("Approval is stale or Offline; no decision was sent.".into());
+             cx.notify();
+             return;

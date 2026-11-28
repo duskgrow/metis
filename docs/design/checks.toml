@@ -1,0 +1,228 @@
+# 规则到实现的映射。
+#
+# 每条非 prose 规则的 enforced_by 都必须在这里出现；没有实现的门必须写
+# pending = "PR-4|PR-5|PR-6" 和非空 reason，不能假装已执行。
+# prose 规则由 review_checkpoint 承接，不在这里登记。
+#
+# kind 取值：lint | test | capture | golden | ci
+# - lint：impl 指向 xtask 的规则实现；
+# - test：name 指向 crates/metis 中的 #[test] / #[gpui_kit::test]；
+# - capture / golden：impl 指向生成或断言证据的实现；
+# - ci：impl 或 command 指向已经存在的 xtask 命令。
+#
+# rule 可选；写了就必须等于引用它的 catalog 规则 id，防止映射漂移。
+# 未被规则引用的 check 只作为后续 PR 的基础设施，coverage 会列为 note。
+
+[meta]
+schema = 1
+last_reviewed = "2026-11-29"
+
+# ---- Token ----
+
+[checks."design-lint/raw-color"]
+kind = "lint"
+rule = "TOK-01"
+impl = "crates/xtask/src/design/lint/raw_color.rs"
+
+[checks."design-lint/px-literal"]
+kind = "lint"
+rule = "TOK-02"
+impl = "crates/xtask/src/design/lint/px_literal.rs"
+
+[checks."design-lint/theme-write-path"]
+kind = "lint"
+rule = "TOK-03"
+impl = "crates/xtask/src/design/lint/theme_write_path.rs"
+
+[checks."design-lint/token-bypass"]
+kind = "lint"
+rule = "TOK-04"
+pending = "PR-5"
+reason = "disclosure.rs 仍直接读 cx.theme()；随主题快照整理一起加规则"
+
+[checks."design-tokens/export-and-compare"]
+kind = "test"
+rule = "TOK-05"
+pending = "PR-5"
+reason = "tokens.json 导出与 light/dark 成对检查依赖 token 导出脚本"
+
+[checks."design-contrast/token-pairs"]
+kind = "test"
+rule = "TOK-06"
+pending = "PR-5"
+reason = "对比度计算需要解析后的 token 对，PR-5 与导出脚本一起实现"
+
+# ---- Layout ----
+
+[checks."design-lint/scroll-owner"]
+kind = "lint"
+rule = "LAY-01"
+impl = "crates/xtask/src/design/lint/scroll_owner.rs"
+
+[checks."design-capture/bounds-spine"]
+kind = "golden"
+rule = "LAY-02"
+pending = "PR-4"
+reason = "bounds 断言需要 capture 的 elements.json 与 golden 基线一起落地"
+
+[checks."design-capture/min-window"]
+kind = "golden"
+rule = "LAY-03"
+pending = "PR-4"
+reason = "1120×760 的 golden 与 bounds 断言随试点一起实现"
+
+# ---- States ----
+
+[checks."workbench-test/state-distinct"]
+kind = "test"
+rule = "STA-02"
+name = "readonly_project_path_is_distinguishable_from_a_disabled_button"
+
+[checks."workbench-test/loading-preserves-context"]
+kind = "test"
+rule = "STA-03"
+name = "running_turn_keeps_the_transcript_visible_and_queues_instead_of_resubmitting"
+
+[checks."workbench-test/stale-offline-action"]
+kind = "test"
+rule = "STA-04"
+name = "stale_or_deleted_approval_closure_is_revalidated_before_recording"
+
+[checks."workbench-test/focus-restore"]
+kind = "test"
+rule = "STA-05"
+name = "worktree_diff_loads_host_patch_and_returns_focus_to_its_entry"
+
+[checks."workbench-test/async-no-steal"]
+kind = "test"
+rule = "STA-06"
+name = "late_prompt_acknowledgment_preserves_new_draft"
+reason = "覆盖异步确认不改写草稿选区；焦点与滚动仍由 review checkpoint 承担"
+
+[checks."design-capture/selection-shape"]
+kind = "golden"
+rule = "STA-07"
+pending = "PR-4"
+reason = "选中态形状需要 golden 截图与人工确认，不能在静态 lint 里可靠判定"
+
+[checks."workbench-test/status-not-color-only"]
+kind = "test"
+rule = "STA-08"
+pending = "PR-5"
+reason = "状态线索的断言需要按 surface 建立元素级检查"
+
+# ---- Accessibility ----
+
+[checks."design-lint/a11y-name"]
+kind = "lint"
+rule = "A11Y-01"
+impl = "crates/xtask/src/design/lint/a11y_name.rs"
+
+[checks."workbench-test/keyboard-path"]
+kind = "test"
+rule = "A11Y-02"
+name = "session_menu_keyboard_maps_checked_submenus_and_model_default_effort"
+reason = "覆盖菜单键盘路径；完整 Tab 顺序仍由 review checkpoint 承担"
+
+[checks."workbench-test/hit-target"]
+kind = "test"
+rule = "A11Y-03"
+pending = "PR-4"
+reason = "命中区域用 capture 的 bounds 断言，随试点实现"
+
+[checks."design-capture/text-scale"]
+kind = "golden"
+rule = "A11Y-04"
+pending = "PR-4"
+reason = "125% / 150% 文本缩放需要 golden 与 bounds 断言"
+
+# ---- Copy ----
+
+[checks."design-lint/copy-mix"]
+kind = "lint"
+rule = "COPY-02"
+impl = "crates/xtask/src/design/lint/copy_mix.rs"
+
+[checks."design-lint/ellipsis"]
+kind = "lint"
+rule = "COPY-04"
+pending = "PR-5"
+reason = "省略号规则需要知道哪些命令会打开浮层，PR-5 与命令清单一起做"
+
+# ---- Motion ----
+
+[checks."design-lint/motion-literal"]
+kind = "lint"
+rule = "MOT-01"
+pending = "PR-5"
+reason = "动效时长字面量在 theme.rs 之外尚未出现；规则随动效 token 整理一起加"
+
+[checks."workbench-test/reduced-motion"]
+kind = "test"
+rule = "MOT-02"
+pending = "PR-5"
+reason = "减少动效测试需要先有统一的动效执行点"
+
+# ---- Data-heavy ----
+
+[checks."workbench-test/stream-identity"]
+kind = "test"
+rule = "DATA-01"
+pending = "PR-5"
+reason = "流式身份测试需要按 timeline 元素 id 建立断言"
+
+[checks."workbench-test/virtual-keyboard"]
+kind = "test"
+rule = "DATA-02"
+pending = "PR-5"
+reason = "虚拟列表的键盘语义测试随 timeline 的虚拟化改造落地"
+
+# ---- Process ----
+
+[checks."design/status"]
+kind = "ci"
+rule = "PROC-01"
+impl = "crates/xtask/src/design/status.rs"
+command = "status"
+
+[checks."design/variants"]
+kind = "ci"
+rule = "PROC-02"
+pending = "PR-4"
+reason = "三个真变体与 pick.json 是试点流程的一部分"
+
+[checks."design/capture"]
+kind = "ci"
+rule = "PROC-03"
+impl = "crates/xtask/src/design/capture.rs"
+command = "capture"
+
+[checks."design/review"]
+kind = "ci"
+rule = "PROC-04"
+pending = "PR-4"
+reason = "隔离评分的 review.json 随试点流程落地"
+
+[checks."design/check"]
+kind = "ci"
+pending = "PR-4"
+reason = "before/after run 证据检查随试点实现；当前的 check 只校验 committed 证据索引"
+
+[checks."design/promote"]
+kind = "ci"
+rule = "PROC-07"
+pending = "PR-4"
+reason = "外观账本与 promote 阶段属于试点收尾"
+
+[checks."design/coverage"]
+kind = "ci"
+rule = "PROC-09"
+impl = "crates/xtask/src/design/coverage.rs"
+command = "coverage"
+
+# 未被规则引用：PR-4 的 golden 更新门。当前由 selftest 的 12 号注入使用。
+[checks."design-golden/integrity"]
+kind = "golden"
+impl = "crates/xtask/src/design/evidence.rs"
+command = "check"
+reason = "committed 证据必须被索引且哈希一致；PR-4 把它接到 golden 更新流程"

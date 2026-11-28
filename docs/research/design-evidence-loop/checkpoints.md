@@ -42,16 +42,20 @@
 
 ## S3 · 规则与门（PR-3）
 
-| #   | 检查点                     | 怎么验证               | 证据 | 判定  |
-| --- | -------------------------- | ---------------------- | ---- | ----- |
-| 3.1 | 12 注入 ≥10 自动捕获       | `design selftest` 输出 |      | agent |
-| 3.2 | 删 disposition 变红        | 删除后跑 coverage      |      | agent |
-| 3.3 | 裸颜色变红                 | 加一行 `rgb(0x…)`      |      | agent |
-| 3.4 | 悬空 enforced_by 变红      | 改一个 ID              |      | agent |
-| 3.5 | prose 缺 checkpoint 变红   | 删字段                 |      | agent |
-| 3.6 | 未注入时全绿               | `just ci`              |      | agent |
-| 3.7 | allowlist 有 owner/expires | 读文件                 |      | agent |
-| 3.8 | Windows 作业通过           | CI 链接                |      | agent |
+| #   | 检查点                     | 怎么验证               | 证据                                                                                                                                    | 判定  |
+| --- | -------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ----- |
+| 3.1 | 12 注入 ≥10 自动捕获       | `design selftest` 输出 | `caught 10/12 (deferred 2)`；01–04、06–09、11、12 自动捕获；05 / 10 标 `deferred = "PR-4"`（golden / bounds），patch 仍做 apply --check | agent |
+| 3.2 | 删 disposition 变红        | 删除后跑 coverage      | 删除 `gpui-kit-guides#motion` 后：`no disposition for this source section`，退出 1；已恢复                                              | agent |
+| 3.3 | 裸颜色变红                 | 加一行 `rgb(0x…)`      | `composer.rs:775` 加 `rgb(0x00ff_0000)` 后：TOK-01 两条命中，退出 1；已恢复                                                             | agent |
+| 3.4 | 悬空 enforced_by 变红      | 改一个 ID              | TOK-01 改为 `design-lint/raw-color-missing` 后：`enforced_by ... is not in checks.toml`，退出 1；已恢复                                 | agent |
+| 3.5 | prose 缺 checkpoint 变红   | 删字段                 | 删除 LAY-04 的 `review_checkpoint` 后：`prose rule has no review_checkpoint`，退出 1；已恢复                                            | agent |
+| 3.6 | 未注入时全绿               | `just ci`              | `just ci` 全绿：workspace 276 tests + cli 5 tests；design lint / coverage / selftest 均通过                                             | agent |
+| 3.7 | allowlist 有 owner/expires | 读文件                 | 6 条均含 owner / reason / expires / match；`design lint --today 2027-03-01` 对 6 条全部报 expired，退出 1                               | agent |
+| 3.8 | Windows 作业通过           | CI 链接                | 未验证：本地无 Windows runner；按约定未开远程 PR，Windows CI 尚未运行                                                                   | agent |
+
+> PR-3 交付记录：`design lint` / `design coverage` / `design selftest` / `design check`
+> 已接入 `just ci`；selftest 自动捕获 10/12，剩余 2 项属于 PR-4 视觉门。
+> 3.8 的 Windows 运行未验证，不能写成通过。
 
 ## S4 · 试点（PR-4）
 

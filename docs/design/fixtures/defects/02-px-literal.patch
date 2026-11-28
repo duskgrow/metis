@@ -1,0 +1,12 @@
+diff --git a/crates/metis/src/workbench/session/composer.rs b/crates/metis/src/workbench/session/composer.rs
+index 50739e6..446a5f6 100644
+--- a/crates/metis/src/workbench/session/composer.rs
++++ b/crates/metis/src/workbench/session/composer.rs
+@@ -772,6 +772,7 @@ impl Composer {
+     }
+ 
+     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let bad_size = text_size(px(17.));
+         let selection = self.current_selection().cloned();
+         let Some(state) = self.states.get_mut(&self.session) else {
+             return;

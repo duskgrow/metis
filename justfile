@@ -111,6 +111,23 @@ snapshot-review:
 agent-check:
     cargo run -q -p xtask -- agent-check
 
+# Design gates: static rule lints, catalog/source coverage, and defect selftest.
+# `design lint` is blocking; the existing baseline is pinned in
+# docs/design/lint-allow.toml with an owner and an expiry (`--report` is the
+# bootstrap view and never fails). Coverage resolves every enforced_by through
+# docs/design/checks.toml and rejects missing or expired exceptions.
+design-lint:
+    cargo run -q -p xtask -- design lint
+
+design-coverage:
+    cargo run -q -p xtask -- design coverage
+
+# Apply the 12 defect fixtures in a throwaway worktree. Test-backed injections
+# compile the metis test binary, so this is slower than the static gates; it is
+# still pure CI (no GPU or display).
+design-selftest:
+    cargo run -q -p xtask -- design selftest
+
 # Bump rust-toolchain.toml's channel to the latest stable release. The weekly
 # toolchain-update workflow wraps this in a validated PR; requires curl.
 toolchain-bump:
@@ -129,7 +146,7 @@ pr-guard pr="":
 
 # Core local quality gate; CI adds platform and hosting checks. The template
 # repository additionally runs bootstrap smoke. pr-preflight also runs dist-check.
-ci: lint test doc deny agent-check
+ci: lint test doc deny agent-check design-lint design-coverage design-selftest
     @echo "just ci: all green ✅"
 
 # Add an internal crate (unpublished by default; rules in CONTRIBUTING.md "Adding a crate")

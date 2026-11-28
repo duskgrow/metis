@@ -1,0 +1,17 @@
+# Committed 视觉证据索引。
+#
+# 每个 [[evidence]] 指向 docs/design/evidence/golden/ 下的一个文件，并记录产生
+# 它的 run、commit、抓取日期与 SHA-256。`cargo xtask design check` 会拒绝未索引
+# 的文件、缺失的文件和哈希不一致的文件。PR-3 只建立索引；PR-4 的试点写入首批
+# 条目。
+#
+# [[evidence]]
+# id = "approval-dock/pending"
+# path = "docs/design/evidence/golden/approval-dock/pending.png"
+# sha256 = "…"
+# run = "approval-dock"
+# commit = "…"
+# captured_at = "2026-11-29"
+
+[meta]
+schema = 1

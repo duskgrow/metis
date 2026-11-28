@@ -11,8 +11,67 @@
 - 来源：[`sources.lock.toml`](sources.lock.toml)
 - 处置：[`dispositions.toml`](dispositions.toml)
 - 规则：[`catalog.toml`](catalog.toml)
+- 规则到实现的映射：[`checks.toml`](checks.toml)
+- 例外登记：[`lint-allow.toml`](lint-allow.toml)
+- 缺陷注入：[`fixtures/defects/`](fixtures/defects/)
+- 已提交证据索引：[`evidence/index.toml`](evidence/index.toml)
 - 规则说明：[tokens](rules/tokens.md)、[layout](rules/layout.md)、
   [states](rules/states.md)、[copy](rules/copy.md)
+
+## 执行层
+
+`just ci` 在原有检查之后运行三条设计门：
+
+| 命令                    | 检查什么                                                          | 失败时                                           |
+| ----------------------- | ----------------------------------------------------------------- | ------------------------------------------------ |
+| `xtask design lint`     | `workbench/**` 的裸颜色、裸像素、图标名称、主题写路径、滚动、混排 | 退出 1，输出 `file:line RULE-ID`                 |
+| `xtask design coverage` | 来源章节 ↔ 处置、规则 ↔ check、prose checkpoint、例外有效期       | 退出 1，按文件 / 条目 / 缺什么 / 怎么补 四段输出 |
+| `xtask design selftest` | 12 个缺陷注入是否被对应门捕获                                     | 自动捕获 < 10 或 patch 失效时退出 1              |
+| `xtask design check`    | `evidence/golden/` 是否全部被索引且哈希一致                       | 退出 1，指出未索引或过期的证据                   |
+
+`design lint --report` 只打印基线，不阻断；`--rule <check-id>` 用于单条调试。
+`design coverage` 把没有实现的 `enforced_by` 视为失败，除非 `checks.toml` 明确
+写了 `pending = "PR-4|PR-5|PR-6"` 和原因。当前 40 条规则里 15 条有自动门、
+19 条明确 pending、6 条是 prose（由 review checkpoint 承接）。这个数字是状态，
+不是成绩：pending 的规则在对应 PR 落地前不会假装已执行。
+
+## 静态 lint 的边界
+
+`design lint` 是词法级扫描，不是编译器：
+
+- `theme.rs` 是 token 正本，裸颜色与裸像素在这里跳过；
+- `preview.rs` 与 `*tests.rs` / `tests.rs` 是 fixture，整文件跳过；内联
+  `#[cfg(test)] mod` 由词法器标记后跳过；
+- 裸像素指 `px(<数字字面量>)`；`px(SIDEBAR_WIDTH)` 是命名常量，留给 token 化
+  改造，不计为裸像素；
+- 图标名称要求同一语句里出现 `.aria_label(`、`.label(` 或 `.tooltip(`；
+- 滚动所有权按函数统计 `overflow_y_scroll()`，同一函数多于一个即报；
+- 混排只检查单个字符串内同时出现 CJK 与拉丁字母；surface 级语言一致性仍是
+  review checkpoint。
+
+这些是启发式，可能漏报。它们的目标是让常见退化为构建失败，而不是替代编译期
+类型和人工评审。新增语法或新组件时，先补 fixture 再改规则。
+
+## 例外
+
+`lint-allow.toml` 的每一条都必须有 `rule`、`file`、`owner`、`reason`、
+`expires` 和至少一个 `match`（源码行子串）。匹配按 rule + file + 行内容进行：
+
+- 命中但没有登记 → lint 失败；
+- 登记了但没有任何命中 → coverage 失败（白名单比代码活得久）；
+- `expires` 早于今天 → lint 与 coverage 都失败。
+
+例外是带回收日期的技术债，不是静音开关。修复后删除对应条目，不要提高上限。
+
+## 证据与 selftest
+
+`design selftest` 在 `target/design/selftest/worktree` 建一个 detached worktree，
+同步当前工作树（未提交时也成立），逐个应用 `fixtures/defects/*.patch`，运行
+对应 check，要求它以预期规则 ID 或测试名失败。视觉类注入 05 / 10 标记
+`deferred = "PR-4"`，仍会做 `git apply --check`，防止 fixture 静默腐烂。
+
+`design check` 只校验已经提交的证据索引。PR-3 建立空索引；PR-4 的试点写入首批
+golden，并把 before/after run 检查接到同一个命令上。
 
 ## 过程工作包
 
@@ -21,5 +80,5 @@ PR-2 到 PR-6 的工单、检查点和调研依据在
 新会话从那里的 [`RESUME.md`](../research/design-evidence-loop/RESUME.md) 开始。
 它是 2026-11-28 的过程证据，不是规则正本；当前规则与处置以本目录的 TOML 为准。
 
-当前状态：PR-1、PR-2 已提交（PR-2 `affb50b`），下一步 PR-3，需人类放行；基线证据在
-`target/design/baseline/`（未提交）。
+当前状态：PR-1、PR-2、PR-3 已完成并本地提交；下一步 PR-4（审批 dock 试点），
+需人类放行。基线证据在 `target/design/`（未提交）。

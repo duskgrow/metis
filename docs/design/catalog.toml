@@ -2,14 +2,15 @@
 #
 # 规则是断言，不是建议：每条都必须能被判定真假，并落到一个执行层。
 # layer = type | lint | test | golden | ci | prose
-# enforced_by 指向具体检查；PR-3 会用 design/checks.toml 把这些名字解析到实现。
+# enforced_by 指向 docs/design/checks.toml 中的 check id；checks.toml 再把 check
+# 解析到实现、测试名或 xtask 命令。没有实现的 check 必须标 pending + reason。
 # prose 规则必须有 review_checkpoint，否则 coverage 失败。
 # 规则总数上限 40；写不出断言的条目应删除，而不是留在目录里。
 
 [meta]
 schema = 1
 project = "metis"
-catalog_version = "0.1.0"
+catalog_version = "0.2.0"
 max_rules = 40
 
 # ---- Token ----

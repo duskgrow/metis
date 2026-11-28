@@ -5,15 +5,16 @@
 
 ## 1. 当前状态
 
-| 项      | 值                                                                                          |
-| ------- | ------------------------------------------------------------------------------------------- |
-| 分支    | `main`                                                                                      |
-| PR-1    | 已完成：`e3d4f03`（规则与 ADR）、`870ff7e`、`7641dac`、`91d8bec`                            |
-| PR-2    | 已完成并本地提交：`affb50b`（确定性采集通道）                                               |
-| 验证    | `affb50b` 上 `just ci` 全绿（256 + 5 tests）；feature clippy 全绿                           |
-| 远程 PR | 无；按约定由维护者本地审核，agent 不 push、不开 PR                                          |
-| 检查点  | S0 完成；S1 已采基线（1.4 待维护者看图）；S2 通道完成（2.1 全新 clone、2.6 Windows 未验证） |
-| 下一步  | `work-orders/03-gates.md`，开工前需维护者放行                                               |
+| 项      | 值                                                                                 |
+| ------- | ---------------------------------------------------------------------------------- |
+| 分支    | `main`                                                                             |
+| PR-1    | 已完成：`e3d4f03`（规则与 ADR）、`870ff7e`、`7641dac`、`91d8bec`                   |
+| PR-2    | 已完成并本地提交：`affb50b`（确定性采集通道）                                      |
+| PR-3    | 已完成并本地提交（规则门禁：`lint` / `coverage` / `selftest` / `check`）           |
+| 验证    | PR-2 `affb50b` 上 `just ci` 全绿（256 + 5 tests）；PR-3 门禁见 `checkpoints.md` S3 |
+| 远程 PR | 无；按约定由维护者本地审核，agent 不 push、不开 PR                                 |
+| 检查点  | S0–S3 完成（S3.8 Windows 未运行，不能写成通过）；S4 起空白                         |
+| 下一步  | `work-orders/04-pilot-and-rollout.md` 的 PR-4，开工前需维护者放行                  |
 
 ## 2. 新会话阅读顺序
 
@@ -67,9 +68,10 @@ direnv exec . just ci
 git --no-pager log --oneline -3
 ```
 
-然后按工单 03 实现 gates。PR-2 已交付，可用
-`cargo run -q -p xtask -- design status --run approval-dock` 检查当前阶段；
-`design check` 要到 PR-3 才存在。
+然后按工单 04 进入 PR-4（审批 dock 试点），第一条命令是
+`cargo run -q -p xtask -- design status`。PR-3 已提供 `design lint`、
+`design coverage`、`design selftest` 与 `design check`；`design check` 目前只校验
+已提交的证据索引，before/after run 检查随 PR-4 落地。
 
 ## 7. 维护规则
 

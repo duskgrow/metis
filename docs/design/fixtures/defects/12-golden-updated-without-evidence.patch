@@ -1,0 +1,7 @@
+diff --git a/docs/design/evidence/golden/unrecorded.txt b/docs/design/evidence/golden/unrecorded.txt
+new file mode 100644
+index 0000000..e91163d
+--- /dev/null
++++ b/docs/design/evidence/golden/unrecorded.txt
+@@ -0,0 +1 @@
++unreviewed capture

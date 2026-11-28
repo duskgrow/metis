@@ -36,7 +36,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: cargo run -q -p xtask -- <check-commit [FILE] | agent-check | design <status|new|capture> | new-crate <name> | bump-toolchain | pr-guard [PR] | pr-guard --staged>"
+        "usage: cargo run -q -p xtask -- <check-commit [FILE] | agent-check | design <status|new|capture|lint|coverage|selftest|check> | new-crate <name> | bump-toolchain | pr-guard [PR] | pr-guard --staged>"
     );
     ExitCode::from(2)
 }

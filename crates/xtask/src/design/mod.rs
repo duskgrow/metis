@@ -1,13 +1,21 @@
-//! `xtask design`: state, capture and (later) gates for the evidence loop.
+//! `xtask design`: state, capture, and the design rule gates.
 
 use std::process::ExitCode;
 
 mod capture;
+mod catalog;
+mod checks;
+mod coverage;
+mod date;
+mod evidence;
 mod hash;
 mod json;
+mod lint;
 mod new;
+mod selftest;
 mod state;
 mod status;
+mod toml;
 
 pub fn run(args: &[String]) -> ExitCode {
     let Some(command) = args.first() else {
@@ -18,6 +26,10 @@ pub fn run(args: &[String]) -> ExitCode {
         "status" => status::run(rest),
         "new" => new::run(rest),
         "capture" => capture::run(rest),
+        "lint" => lint::run(rest),
+        "coverage" => coverage::run(rest),
+        "selftest" => selftest::run(rest),
+        "check" => evidence::run(rest),
         "help" | "-h" | "--help" => {
             print_usage();
             ExitCode::SUCCESS
@@ -33,12 +45,18 @@ fn usage() -> ExitCode {
 }
 
 fn print_usage() {
-    eprintln!("usage: design <status | new | capture> [options]");
-    eprintln!("  status  [--run <slug>]");
     eprintln!(
-        "  new     <slug> [--surface <surface>] [--kind pattern|baseline|local] [--states a,b]"
+        "usage: design <status | new | capture | lint | coverage | selftest | check> [options]"
+    );
+    eprintln!("  status   [--run <slug>]");
+    eprintln!(
+        "  new      <slug> [--surface <surface>] [--kind pattern|baseline|local] [--states a,b]"
     );
     eprintln!(
-        "  capture [--run <slug>] [--all-states | --state <state>...] [--baseline] [--size WxH] [--theme dark|light] [--scale N] [--no-build]"
+        "  capture  [--run <slug>] [--all-states | --state <state>...] [--baseline] [--size WxH] [--theme dark|light] [--scale N] [--no-build]"
     );
+    eprintln!("  lint     [--report] [--rule <check-id>] [--deny-warnings] [--root <path>]");
+    eprintln!("  coverage [--root <path>] [--today YYYY-MM-DD]");
+    eprintln!("  selftest [--root <path>] [--filter <id|check>] [--keep]");
+    eprintln!("  check    [--root <path>]");
 }

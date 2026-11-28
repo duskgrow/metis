@@ -1,0 +1,12 @@
+diff --git a/crates/metis/src/workbench/session.rs b/crates/metis/src/workbench/session.rs
+index ca3d957..0ddf960 100644
+--- a/crates/metis/src/workbench/session.rs
++++ b/crates/metis/src/workbench/session.rs
+@@ -649,7 +649,6 @@ impl Workbench {
+             }
+         }
+         self.show_current_host_notices(cx);
+-        self.apply_pending_focus(window, cx);
+         cx.notify();
+     }
+ 

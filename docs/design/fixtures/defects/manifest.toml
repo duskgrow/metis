@@ -1,0 +1,85 @@
+# 缺陷注入清单。
+#
+# selftest 在临时 worktree 里逐个应用 patch，运行对应的 check，并断言它以预期
+# 标记失败。05 / 10 是视觉门，PR-3 阶段标记 deferred；patch 仍会做 apply --check，
+# 防止 fixture 静默失效。其余注入必须被自动捕获，自动捕获数低于 10 直接失败。
+
+[meta]
+schema = 1
+last_reviewed = "2026-11-29"
+
+[[defect]]
+id = "01-raw-color"
+patch = "01-raw-color.patch"
+check = "design-lint/raw-color"
+expect = "TOK-01"
+
+[[defect]]
+id = "02-px-literal"
+patch = "02-px-literal.patch"
+check = "design-lint/px-literal"
+expect = "TOK-02"
+
+[[defect]]
+id = "03-icon-without-name"
+patch = "03-icon-without-name.patch"
+check = "design-lint/a11y-name"
+expect = "A11Y-01"
+
+[[defect]]
+id = "04-double-scroll"
+patch = "04-double-scroll.patch"
+check = "design-lint/scroll-owner"
+expect = "LAY-01"
+
+[[defect]]
+id = "05-selection-left-bar"
+patch = "05-selection-left-bar.patch"
+check = "design-capture/selection-shape"
+expect = "selection"
+deferred = "PR-4"
+reason = "选中态形状需要 golden 截图与人工确认"
+
+[[defect]]
+id = "06-disabled-equals-readonly"
+patch = "06-disabled-equals-readonly.patch"
+check = "workbench-test/state-distinct"
+expect = "readonly_project_path_is_distinguishable_from_a_disabled_button"
+
+[[defect]]
+id = "07-focus-not-restored"
+patch = "07-focus-not-restored.patch"
+check = "workbench-test/focus-restore"
+expect = "worktree_diff_loads_host_patch_and_returns_focus_to_its_entry"
+
+[[defect]]
+id = "08-stale-still-actionable"
+patch = "08-stale-still-actionable.patch"
+check = "workbench-test/stale-offline-action"
+expect = "stale_or_deleted_approval_closure_is_revalidated_before_recording"
+
+[[defect]]
+id = "09-bilingual-copy"
+patch = "09-bilingual-copy.patch"
+check = "design-lint/copy-mix"
+expect = "COPY-02"
+
+[[defect]]
+id = "10-one-pixel-drift"
+patch = "10-one-pixel-drift.patch"
+check = "design-capture/bounds-spine"
+expect = "bounds"
+deferred = "PR-4"
+reason = "1px 对齐需要 capture 的 bounds 断言与 golden"
+
+[[defect]]
+id = "11-transparent-loading"
+patch = "11-transparent-loading.patch"
+check = "workbench-test/loading-preserves-context"
+expect = "running_turn_keeps_the_transcript_visible_and_queues_instead_of_resubmitting"
+
+[[defect]]
+id = "12-golden-updated-without-evidence"
+patch = "12-golden-updated-without-evidence.patch"
+check = "design-golden/integrity"
+expect = "unrecorded.txt"

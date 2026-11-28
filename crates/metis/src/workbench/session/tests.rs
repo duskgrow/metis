@@ -2781,5 +2781,72 @@ fn host_filter_round_trip_preserves_nested_expansion_state(cx: &mut TestAppConte
     });
 }
 
+#[gpui_kit::test]
+fn readonly_project_path_is_distinguishable_from_a_disabled_button(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    let focus = view.read_with(&cx, |view, cx| {
+        view.navigation.read(cx).project_path_focus(cx)
+    });
+    let input = view.read_with(&cx, |view, cx| {
+        view.navigation.read(cx).project_path_input(cx)
+    });
+    view.update(&mut cx, |view, _| {
+        view.project_open = ProjectOpen::Opening {
+            focus: None,
+            following: None,
+        };
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        let presentation = input.read(cx).presentation();
+        assert!(
+            !presentation.is_disabled(),
+            "a readonly input must not set the disabled state"
+        );
+        assert!(
+            presentation.is_readonly(),
+            "the path stays readonly while opening"
+        );
+        assert_eq!(
+            window.find("project-open").disabled(),
+            Some(true),
+            "the open action is unavailable while opening"
+        );
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("project-path").focused(),
+            Some(true),
+            "a readonly input remains focusable"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn running_turn_keeps_the_transcript_visible_and_queues_instead_of_resubmitting(
+    cx: &mut TestAppContext,
+) {
+    let mut projection = preview();
+    projection.sessions[0].execution = ExecutionState::Running;
+    let (handle, _view, _) = open_preview(cx, projection);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let painted = test_support::texts(window);
+        assert!(
+            painted
+                .iter()
+                .any(|text| text.text().contains("请检查这个文件")),
+            "a running turn must keep the transcript visible"
+        );
+        assert_eq!(
+            window.find("composer-submit").label(),
+            Some("Queue"),
+            "a running turn queues instead of submitting again"
+        );
+    });
+}
+
 #[path = "review_tests.rs"]
 mod review_tests;

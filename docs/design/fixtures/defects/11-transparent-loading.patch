@@ -1,0 +1,17 @@
+diff --git a/crates/metis/src/workbench/session.rs b/crates/metis/src/workbench/session.rs
+index ca3d957..7346121 100644
+--- a/crates/metis/src/workbench/session.rs
++++ b/crates/metis/src/workbench/session.rs
+@@ -1186,7 +1186,11 @@ impl Render for Workbench {
+                                 .right_0()
+                                 .top(px(SESSION_HEADER_HEIGHT))
+                                 .bottom_0()
+-                                .children(timeline.map(|timeline| {
++                                .children(timeline.filter(|_| {
++                                    current.as_ref().is_none_or(|session| {
++                                        session.execution != ExecutionState::Running
++                                    })
++                                }).map(|timeline| {
+                                     div()
+                                         .id("session-timeline-region")
+                                         .test_support()

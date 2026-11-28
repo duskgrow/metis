@@ -1,0 +1,13 @@
+diff --git a/crates/metis/src/workbench/session/navigation.rs b/crates/metis/src/workbench/session/navigation.rs
+index 8a9ffce..5dd4b81 100644
+--- a/crates/metis/src/workbench/session/navigation.rs
++++ b/crates/metis/src/workbench/session/navigation.rs
+@@ -359,7 +359,7 @@ impl SessionNavigation {
+                     .id("project-path")
+                     .aria_label(PROJECT_PATH_LABEL)
+                     .w_full()
+-                    .readonly(opening),
++                    .disabled(opening),
+             )
+             .child(
+                 Button::new("project-open")
