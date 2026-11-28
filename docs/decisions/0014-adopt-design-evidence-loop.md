@@ -39,6 +39,12 @@ internal、conversation 与 product；非 Git 来源记录定位符、抓取时�
 不是规则权威；规则进入 catalog 后，仓库内容必须足以指导执行，来源消失只影响
 追溯，不影响规则本身。
 
+当来源本身就是某个产品的 UI/UX 时，用 `kind = "product"` 记录产品、版本、
+平台与截图，并按**功能**切分 section（如触发、检索、分组、空态、键盘路径）。
+逐节处置：交互语义与信息结构可以 adopt 或 adapt；品牌资产（颜色、字体、
+图标、logo、插画）reject，避免把别人的识别系统搬进 Metis。Metis 自身的
+capture 是唯一 golden。
+
 只改流程与工具，不改产品语义、公开 API、键盘行为和状态含义。方向选择
 （pick）与最终合并（merge）保留为人类闸门；agent 不自批设计，隔离评审者
 的输出是建议而不是批准。

@@ -17,6 +17,11 @@
 # verified_by 目前记录 agent 的核对；PR review 后由 reviewer 追加 human:<name>。
 # 没有验证回执的来源只能标为 unverified，不能作为规则的唯一依据。
 #
+# 来源不可达时：Git 按 repo + commit 重建；web / document 先看 content_sha256
+# 与 archive_url；都无法核对就在 verification 记 unreachable <date>，规则不因此
+# 失效。判断来源是否真实，以可独立复核的证据为准（commit、哈希/归档、human
+# 回执）；只有 agent 自述不足以作为唯一依据。
+#
 # section 是原文标题的稳定 slug；点号表示上级标题下的子节。
 # gpui-kit-guides 对应 design-guides.md 的标题；非逐字 slug 的映射：
 #   components = Components and composition
