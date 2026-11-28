@@ -21,4 +21,5 @@ PR-2 到 PR-6 的工单、检查点和调研依据在
 新会话从那里的 [`RESUME.md`](../research/design-evidence-loop/RESUME.md) 开始。
 它是 2026-11-28 的过程证据，不是规则正本；当前规则与处置以本目录的 TOML 为准。
 
-当前状态：PR-1 已提交（`e3d4f03`、`870ff7e`），下一步 PR-2，需人类放行。
+当前状态：PR-1、PR-2 已提交（PR-2 `affb50b`），下一步 PR-3，需人类放行；基线证据在
+`target/design/baseline/`（未提交）。

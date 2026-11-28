@@ -5,20 +5,21 @@
 
 ## 1. 当前状态
 
-| 项      | 值                                                                 |
-| ------- | ------------------------------------------------------------------ |
-| 分支    | `main`                                                             |
-| PR-1    | 已完成并本地提交：`e3d4f03`（规则与 ADR）、`870ff7e`（工作包入库） |
-| 验证    | 两个 commit 上 `just ci` 全绿；`just agent-check` 全绿             |
-| 远程 PR | 无；按约定由维护者本地审核，agent 不 push、不开 PR                 |
-| 检查点  | S0 完成；S1 / S2 未开始                                            |
-| 下一步  | `work-orders/02-capture-channel.md`，开工前需维护者放行            |
+| 项      | 值                                                                                          |
+| ------- | ------------------------------------------------------------------------------------------- |
+| 分支    | `main`                                                                                      |
+| PR-1    | 已完成：`e3d4f03`（规则与 ADR）、`870ff7e`、`7641dac`、`91d8bec`                            |
+| PR-2    | 已完成并本地提交：`affb50b`（确定性采集通道）                                               |
+| 验证    | `affb50b` 上 `just ci` 全绿（256 + 5 tests）；feature clippy 全绿                           |
+| 远程 PR | 无；按约定由维护者本地审核，agent 不 push、不开 PR                                          |
+| 检查点  | S0 完成；S1 已采基线（1.4 待维护者看图）；S2 通道完成（2.1 全新 clone、2.6 Windows 未验证） |
+| 下一步  | `work-orders/03-gates.md`，开工前需维护者放行                                               |
 
 ## 2. 新会话阅读顺序
 
 1. 本文件。
-2. [`checkpoints.md`](checkpoints.md)：只有 S0 有证据，S1 起空白。
-3. [`work-orders/02-capture-channel.md`](work-orders/02-capture-channel.md)。
+2. [`checkpoints.md`](checkpoints.md)：S0–S2 有证据，S3 起空白。
+3. [`work-orders/03-gates.md`](work-orders/03-gates.md)。
 4. [`docs/design/README.md`](../../design/README.md) 与
    [ADR 0014](../../decisions/0014-adopt-design-evidence-loop.md)。
 5. [`brief.md`](brief.md)：S0 的七问。
@@ -55,7 +56,8 @@
   字体、图标、logo、插画）reject；Metis 自身 capture 是唯一 golden。
 - 工作包必须放在仓库内，保证换 agent 可续跑。
 - PR 一次一单；agent 停在提交，merge 属于人类；不开远程 PR，除非维护者明确要求。
-- Windows 不做原生 capture：退出码 2，指向 WSL2 或 CI artifact。
+- capture 只接受连续两次逐字节相同的帧；Linux 用 headless Sway + grim，
+  Windows / macOS 明确 `exit 2`，不生成假截图。
 
 ## 6. 开工前的最小验证
 
@@ -65,8 +67,9 @@ direnv exec . just ci
 git --no-pager log --oneline -3
 ```
 
-然后按工单 02 的「硬约束」逐条执行：先抽 `preview.rs` 并用
-`cargo nextest run -p metis workbench_` 验证，再动 probe。
+然后按工单 03 实现 gates。PR-2 已交付，可用
+`cargo run -q -p xtask -- design status --run approval-dock` 检查当前阶段；
+`design check` 要到 PR-3 才存在。
 
 ## 7. 维护规则
 

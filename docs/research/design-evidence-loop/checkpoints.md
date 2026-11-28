@@ -18,24 +18,27 @@
 
 ## S1 · 基线（PR-2 前半）
 
-| #   | 检查点                       | 怎么验证                                  | 证据 | 判定  |
-| --- | ---------------------------- | ----------------------------------------- | ---- | ----- |
-| 1.1 | 六状态截图齐全               | `ls states/*/shot.png`                    |      | agent |
-| 1.2 | 两次 capture 像素一致        | `sha256sum shot-1.png shot-2.png`         |      | agent |
-| 1.3 | 元素树可读                   | `jq length elements.json` + 抽查 3 个控件 |      | agent |
-| 1.4 | 只看图能说出主任务与下一动作 | 截两张图给不看代码的人                    |      | human |
-| 1.5 | 现状问题 ≤3 条且可定位       | 每条带截图坐标或元素 ID                   |      | agent |
+| #   | 检查点                       | 怎么验证                                  | 证据                                                                                                   | 判定  |
+| --- | ---------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------ | ----- |
+| 1.1 | 六状态截图齐全               | `ls states/*/shot.png`                    | `target/design/baseline/{default,pending,decided,queue,offline,stale}/shot.png`（6/6）                 | agent |
+| 1.2 | 两次 capture 像素一致        | `sha256sum shot-1.png shot-2.png`         | 六态 `shot-1 == shot-2`；pending `706fc2cc…`；工具输出 `deterministic: yes`                            | agent |
+| 1.3 | 元素树可读                   | `jq length elements.json` + 抽查 3 个控件 | `elements.json` 40（default）/ 50（pending）/ 62（queue）；含 `Allow once`、`Reject`、`View tool call` | agent |
+| 1.4 | 只看图能说出主任务与下一动作 | 截两张图给不看代码的人                    | 未验证：等待维护者看 `baseline/default` 与 `baseline/pending` 截图                                     | human |
+| 1.5 | 现状问题 ≤3 条且可定位       | 每条带截图坐标或元素 ID                   | 0 条；六张图人工检查未发现可定位问题；基线用于后续对比                                                 | agent |
 
 ## S2 · 证据通道（PR-2 后半）
 
-| #   | 检查点                 | 怎么验证                         | 证据 | 判定  |
-| --- | ---------------------- | -------------------------------- | ---- | ----- |
-| 2.1 | 干净环境从零跑通       | 新 clone / CI 上 `new → capture` |      | agent |
-| 2.2 | 删 state 后能续跑      | `rm state.json && status`        |      | agent |
-| 2.3 | 失败信息给 missing/run | 故意跳步                         |      | agent |
-| 2.4 | 产物四件套齐全         | `ls` + `jq` meta 字段            |      | agent |
-| 2.5 | 换 surface 也能用      | 用第二个 fixture 跑一次          |      | agent |
-| 2.6 | Windows 明确失败       | 退出码 2                         |      | agent |
+| #   | 检查点                 | 怎么验证                         | 证据                                                                                                                                                    | 判定  |
+| --- | ---------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
+| 2.1 | 干净环境从零跑通       | 新 clone / CI 上 `new → capture` | `design new approval-dock` → `capture --all-states` 成功（4/4）；未在全新 clone 验证（构建缓存已存在）                                                  | agent |
+| 2.2 | 删 state 后能续跑      | `rm state.json && status`        | 删除后输出 `phase: captured`；`why: states/index.json exists`；随后已恢复 state.json                                                                    | agent |
+| 2.3 | 失败信息给 missing/run | 故意跳步                         | 删 brief 后 capture 输出 `missing: .../brief.md` + `run: ...`；不存在的 run 同样两行                                                                    | agent |
+| 2.4 | 产物四件套齐全         | `ls` + `jq` meta 字段            | 每态 `shot.png`、`shot-1/2.png`、`elements.json`、`bounds.txt`、`meta.json`；meta 含 commit/theme/scale/fonts/fontconfig/renderer                       | agent |
+| 2.5 | 换 surface 也能用      | 用第二个 fixture 跑一次          | `design new host-filter --kind local --states host-filter` → capture 成功；44 elements；见 `target/design/runs/host-filter/states/host-filter/shot.png` | agent |
+| 2.6 | Windows 明确失败       | 退出码 2                         | 未验证：当前无 Windows runner；`design_probe` 的 `#[cfg(windows)]` 分支与 xtask capture 均为 `exit 2`（代码审查）                                       | agent |
+
+> PR-2 交付记录：commit `affb50b`；`just ci` 全绿（256 + 5 tests）；基线在 `target/design/baseline/`（未提交）。
+> S1.4 待维护者看图；S2.1 的全新 clone 与 S2.6 的 Windows 运行未验证。
 
 ## S3 · 规则与门（PR-3）
 
