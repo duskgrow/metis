@@ -72,4 +72,6 @@ git --no-pager log --oneline -3
 
 完成任一工单时，在同一次提交里更新 `checkpoints.md` 与本文件的「当前状态」；
 没有证据的检查点不能写成通过。历史工单不回改；需要偏离时在 PR 里说明原因，
-并同步更新本文件。
+并同步更新本文件。PR-6 完成并通过 S7 首次 audit 后，按
+[`work-orders/04-pilot-and-rollout.md`](work-orders/04-pilot-and-rollout.md)
+的退役清单收缩本目录；在此之前不删除仍被引用的文件。

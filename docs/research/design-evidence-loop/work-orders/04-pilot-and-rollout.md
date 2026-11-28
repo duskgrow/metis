@@ -88,7 +88,33 @@
 - 为第二个 surface 写「专用脚本」；
 - 在复盘里只写成绩，不写删掉了什么。
 
-## 4. 三单共同的完成定义
+## 4. S7：交接包退役
+
+触发：PR-6 完成，且 S7 首次季度 audit 通过。此时规则、证据与入口都已固化，
+本目录只保留审计所需的最小证据，不再保留可执行工单。
+
+保留：
+
+- `README.md`：收缩为索引，指向 `docs/design/` 与 ADR 0014；
+- `brief.md`：S0 的七问与边界；
+- `checkpoints.md`：S0–S7 的证据；
+- `payload/agent-uiux-gpui-metis.md`：外部 skill 的 dated research。
+
+删除：
+
+- `RESUME.md`、`work-orders/`；
+- `payload/metis-design-retrofit-plan.md`、`payload/design-catalog.seed.toml`。
+
+理由：工单与提示词是执行脚手架，git 历史可查；种子是 catalog 的第二份副本，
+留在工作树会随规则演进漂移。
+
+验收：
+
+- [ ] `rg` 上述文件名，工作树中无引用；
+- [ ] `docs/design/` 不依赖本目录即可执行；
+- [ ] `just ci` 与 `just agent-check` 绿。
+
+## 5. 三单共同的完成定义
 
 `cargo xtask design status` 对每个已完成的 run 都输出 `phase: promoted`，且：
 

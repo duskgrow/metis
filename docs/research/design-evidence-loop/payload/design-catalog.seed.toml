@@ -1,4 +1,6 @@
 # Metis 设计规则目录（种子）
+# 历史种子：已被 docs/design/catalog.toml 与 dispositions.toml 取代。
+# 不要编辑或作为规则正本；S7 退役时删除。
 # 用法：复制到 docs/design/catalog.toml 后按仓库实际调整。
 # 约定：
 #   layer = type | lint | test | golden | ci | prose

@@ -5,6 +5,8 @@
 > 配套：[agent-uiux-gpui-metis.md](agent-uiux-gpui-metis.md)（调研）、[design-catalog.seed.toml](design-catalog.seed.toml)（规则目录种子）
 > 适用：`duskgrow/metis` main@827d958，gpui-kit 0.10，Linux 原生验收优先
 > 原则：**Skill 负责「知道」，工具负责「做到」，CI 负责「必须做到」。**
+> **Dated evidence。** 执行以 `work-orders/` 为准，规则正本在 `docs/design/`；
+> 本文件记录的是当时的方案与命令。
 
 ---
 
