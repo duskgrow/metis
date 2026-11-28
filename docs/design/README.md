@@ -46,7 +46,7 @@
   `#[cfg(test)] mod` 由词法器标记后跳过；
 - 裸像素指 `px(<数字字面量>)`；`px(SIDEBAR_WIDTH)` 是命名常量，留给 token 化
   改造，不计为裸像素；
-- 图标名称要求同一语句里出现 `.aria_label(`、`.label(` 或 `.tooltip(`；
+- 图标名称要求同一语句里出现 `.aria_label(` 或 `.label(`；tooltip 是描述，不是名称；
 - 滚动所有权按函数统计 `overflow_y_scroll()`，同一函数多于一个即报；
 - 混排只检查单个字符串内同时出现 CJK 与拉丁字母；surface 级语言一致性仍是
   review checkpoint。

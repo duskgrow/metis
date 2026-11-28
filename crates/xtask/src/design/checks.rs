@@ -220,4 +220,38 @@ mod tests {
         let today = crate::design::date::today_iso();
         assert!(validate_iso(&today).is_ok());
     }
+
+    fn entry(expires: &str, used: bool) -> Allowlist {
+        Allowlist {
+            entries: vec![AllowEntry {
+                rule: "TOK-01".to_owned(),
+                file: "x.rs".to_owned(),
+                owner: "owner".to_owned(),
+                expires: expires.to_owned(),
+                reason: "baseline".to_owned(),
+                matches: vec!["rgb(".to_owned()],
+                used,
+            }],
+        }
+    }
+
+    #[test]
+    fn expired_entries_fail() {
+        let errors = entry("2020-01-01", false).validate("2026-11-29", &["TOK-01".to_owned()]);
+        assert!(errors.iter().any(|error| error.contains("expired")));
+    }
+
+    #[test]
+    fn stale_entries_fail_until_matched() {
+        let mut allowlist = entry("2030-01-01", false);
+        assert!(
+            allowlist
+                .stale()
+                .iter()
+                .any(|error| error.contains("never matched"))
+        );
+        assert!(allowlist.matches("TOK-01", "x.rs", "let c = rgb(0x123456);"));
+        allowlist.mark_used("TOK-01", "x.rs", "let c = rgb(0x123456);");
+        assert_eq!(allowlist.stale(), Vec::<String>::new());
+    }
 }

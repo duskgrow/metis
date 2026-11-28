@@ -286,7 +286,7 @@ mod tests {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     #[test]
-    fn scan_wires_theme_write_path() {
+    fn scan_wires_every_lint_check() {
         let root = std::env::temp_dir().join(format!(
             "metis-design-lint-{}-{}",
             std::process::id(),
@@ -296,14 +296,23 @@ mod tests {
         std::fs::create_dir_all(&workbench).expect("create workbench");
         std::fs::write(
             workbench.join("probe.rs"),
-            "fn probe() { Theme::global_mut(cx); }\n",
+            r#"
+            fn raw_color() { let _ = rgb(0x123456); }
+            fn pixel() { let _ = px(12.); }
+            fn icon() { let _ = Button::new("x").icon("x"); }
+            fn theme() { Theme::global_mut(cx); }
+            fn scroll() { a.overflow_y_scroll(); b.overflow_y_scroll(); }
+            fn copy() { let _ = "给 Agent 发消息"; }
+            "#,
         )
         .expect("write probe");
         let hits = scan(&root).expect("scan");
-        assert!(
-            hits.iter().any(|hit| hit.check == theme_write_path::CHECK),
-            "{hits:?}"
-        );
+        for check in check_ids() {
+            assert!(
+                hits.iter().any(|hit| hit.check == check),
+                "missing {check}: {hits:?}"
+            );
+        }
         std::fs::remove_dir_all(&root).expect("clean probe");
     }
 }

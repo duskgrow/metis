@@ -21,6 +21,7 @@ use super::{
     catalog::{Catalog, Sources},
     checks::{Allowlist, Checks},
     date, lint,
+    lint::Token,
     state::workspace_root,
 };
 
@@ -594,15 +595,65 @@ fn test_in_text(text: &str, name: &str) -> bool {
         {
             continue;
         }
-        let start = index.saturating_sub(12);
-        let window = &tokens[start..index];
-        if window.iter().any(|token| token.is_punct('#'))
-            && window.iter().any(|token| token.is_ident("test"))
-        {
+        if has_test_attribute(&tokens, index) {
             return true;
         }
     }
     false
+}
+
+fn has_test_attribute(tokens: &[Token], function: usize) -> bool {
+    let mut cursor = function;
+    loop {
+        let Some(previous) = cursor.checked_sub(1) else {
+            return false;
+        };
+        let token = &tokens[previous];
+        if token.is_ident("pub")
+            || token.is_ident("async")
+            || token.is_ident("unsafe")
+            || token.is_ident("const")
+        {
+            cursor = previous;
+            continue;
+        }
+        if token.is_punct(')') {
+            let Some(open) = matching_back(tokens, previous, '(', ')') else {
+                return false;
+            };
+            cursor = open;
+            continue;
+        }
+        if token.is_punct(']') {
+            let Some(open) = matching_back(tokens, previous, '[', ']') else {
+                return false;
+            };
+            let attribute = &tokens[open + 1..previous];
+            if !attribute.iter().any(|token| token.is_ident("cfg"))
+                && attribute.iter().any(|token| token.is_ident("test"))
+            {
+                return true;
+            }
+            cursor = open;
+            continue;
+        }
+        return false;
+    }
+}
+
+fn matching_back(tokens: &[Token], close: usize, opening: char, closing: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for index in (0..=close).rev() {
+        if tokens[index].is_punct(closing) {
+            depth += 1;
+        } else if tokens[index].is_punct(opening) {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+    }
+    None
 }
 
 fn collect_rust_files(directory: &Path, files: &mut Vec<PathBuf>) {
@@ -828,6 +879,59 @@ mod tests {
     }
 
     #[test]
+    fn unknown_ci_command_is_an_issue() {
+        let mut check = check("design/ci-check", "ci");
+        check.command = Some("nope".to_owned());
+        let checks = Checks {
+            checks: vec![check],
+        };
+        let rule = rule("C-1", "ci", "design/ci-check");
+        let mut counts = RuleCounts::default();
+        let mut issues = Vec::new();
+        check_rule_enforcement(Path::new("."), &rule, &checks, &mut counts, &mut issues);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.missing.contains("unknown ci command"))
+        );
+    }
+
+    #[test]
+    fn missing_impl_file_is_an_issue() {
+        let mut check = check("design-lint/raw-color", "lint");
+        check.impl_path = Some("missing.rs".to_owned());
+        let checks = Checks {
+            checks: vec![check],
+        };
+        let rule = rule("TOK-01", "lint", "design-lint/raw-color");
+        let mut counts = RuleCounts::default();
+        let mut issues = Vec::new();
+        check_rule_enforcement(Path::new("."), &rule, &checks, &mut counts, &mut issues);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.missing.contains("does not exist"))
+        );
+    }
+
+    #[test]
+    fn invalid_source_reference_is_an_issue() {
+        let mut rule = rule("R-1", "prose", "review/x");
+        rule.source = "missing#s".to_owned();
+        let sources = Sources {
+            sources: vec![source("s")],
+            dispositions: Vec::new(),
+        };
+        let mut issues = Vec::new();
+        check_rule_shape(&rule, &mut BTreeSet::new(), &sources, &mut issues);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.missing.contains("not in sources.lock.toml"))
+        );
+    }
+
+    #[test]
     fn test_names_are_found_by_tokens_not_byte_windows() {
         assert!(test_in_text("#[gpui_kit::test]\nfn probe() {}\n", "probe"));
         assert!(test_in_text(
@@ -835,5 +939,10 @@ mod tests {
             "probe"
         ));
         assert!(!test_in_text("fn probe() {}\n", "probe"));
+        assert!(!test_in_text(
+            "#[test]\nfn real_test() {}\nfn helper() {}\n",
+            "helper"
+        ));
+        assert!(!test_in_text("#[cfg(test)]\nfn helper() {}\n", "helper"));
     }
 }

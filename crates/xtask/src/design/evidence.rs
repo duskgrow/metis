@@ -360,4 +360,36 @@ mod tests {
         );
         std::fs::remove_dir_all(&root).expect("clean evidence probe");
     }
+
+    #[test]
+    fn valid_entry_passes() {
+        let root = temp_root("valid");
+        let file = root.join(GOLDEN).join("probe.txt");
+        std::fs::write(&file, "capture").expect("write evidence");
+        let sha256 = hash::sha256_file(&file).expect("hash evidence");
+        let entry = entry("docs/design/evidence/golden/probe.txt", sha256);
+        let mut indexed = BTreeSet::new();
+        let mut issues = Vec::new();
+        check_entry(&root, &entry, &mut indexed, &mut issues);
+        assert!(issues.is_empty(), "{issues:?}");
+        std::fs::remove_dir_all(&root).expect("clean evidence probe");
+    }
+
+    #[test]
+    fn bad_commit_is_reported() {
+        let root = temp_root("commit");
+        let file = root.join(GOLDEN).join("probe.txt");
+        std::fs::write(&file, "capture").expect("write evidence");
+        let sha256 = hash::sha256_file(&file).expect("hash evidence");
+        let mut entry = entry("docs/design/evidence/golden/probe.txt", sha256);
+        entry.commit = "abc".to_owned();
+        let mut indexed = BTreeSet::new();
+        let mut issues = Vec::new();
+        check_entry(&root, &entry, &mut indexed, &mut issues);
+        assert!(
+            issues.iter().any(|(_, missing, _)| missing.contains("SHA")),
+            "{issues:?}"
+        );
+        std::fs::remove_dir_all(&root).expect("clean evidence probe");
+    }
 }

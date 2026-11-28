@@ -199,7 +199,7 @@ source = "gpui-kit-guides#accessibility-checklist"
 [[rule]]
 id = "A11Y-01"
 title = "每个控件有可访问名称"
-assertion = "所有可交互元素有 aria_label 或可见 label；图标按钮必须在同一语句中带名称"
+assertion = "图标按钮必须在同一语句中带 aria_label 或可见 label；surface 级命名由 review 承担"
 layer = "lint"
 enforced_by = "design-lint/a11y-name"
 severity = "error"

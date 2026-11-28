@@ -1,8 +1,9 @@
 //! A11Y-01: every icon-only control needs an accessible name.
 //!
 //! The check is expression-level: a `.icon(...)` call must be accompanied by
-//! `.aria_label(...)`, `.label(...)` or `.tooltip(...)` in the same statement.
-//! That is a heuristic, but it catches the common defect without compiling.
+//! `.aria_label(...)` or `.label(...)` in the same statement. A tooltip is a
+//! description, not a name. That is a heuristic, but it catches the common
+//! defect without compiling.
 
 use super::{Hit, SourceFile, Token};
 
