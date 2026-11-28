@@ -2,6 +2,8 @@
 #
 # 只记录来源、版本与章节，不复制正文。每个 section 都必须在
 # dispositions.toml 中有且只有一条处置；上游改版时按这里的定位符回看。
+# 本文件只记录上游来源；工作包、临时文件和仓库外路径不属于来源。
+# 过程工作包在 docs/research/design-evidence-loop/，不进入本文件。
 #
 # 来源类型（kind）与定位字段：
 #   git          repo + commit + paths
@@ -31,7 +33,7 @@
 #   main-views = 主区视图与连续体验；composer/stats/diff-review/subagent
 #   是该节下的子标题；state-semantics = 状态语义；
 #   design-system-boundary = 设计系统边界。
-# huashu / oil-ui / ui-ux-pro-max 的 section 是 handoff 中已核对过的主题标识，
+# huashu / oil-ui / ui-ux-pro-max 的 section 是建立本锁时核对过的主题标识，
 # 对应各自 SKILL.md 与 references/ 的章节或规则集。
 
 [meta]

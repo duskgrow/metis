@@ -1,0 +1,658 @@
+# Metis 设计规则目录（种子）
+# 用法：复制到 docs/design/catalog.toml 后按仓库实际调整。
+# 约定：
+#   layer = type | lint | test | golden | ci | prose
+#   enforced_by 必须能在仓库里解析到具体检查（规则 ID / 测试名 / golden 名 / 命令）
+#   prose 规则必须有 review_checkpoint，否则 coverage 失败
+#   规则总数上限 40；每条必须有可判定的断言
+
+[meta]
+schema = 1
+project = "metis"
+catalog_version = "0.1.0"
+max_rules = 40
+
+# ---------------------------------------------------------------------------
+# 来源锁：只记 commit，不复制正文
+# ---------------------------------------------------------------------------
+
+[[source]]
+id = "gpui-kit-guides"
+repo = "longbridge/gpui-kit"
+commit = "main@2026-11"
+sections = [
+  "design-thesis",
+  "learning-from-shadcn",
+  "start-from-the-task",
+  "visual-language.color",
+  "visual-language.radius-spacing-density",
+  "visual-language.alignment",
+  "visual-language.typography",
+  "components",
+  "interaction-states",
+  "feedback-overlays",
+  "motion",
+  "data-heavy",
+  "interface-language",
+  "ai-generated-interfaces",
+  "review-checklist",
+]
+
+[[source]]
+id = "metis-experience"
+repo = "duskgrow/metis"
+commit = "827d958"
+sections = [
+  "principles",
+  "navigation",
+  "main-views",
+  "composer",
+  "stats",
+  "diff-review",
+  "subagent",
+  "state-semantics",
+  "design-system-boundary",
+]
+
+[[source]]
+id = "huashu-design"
+repo = "alchaincyf/huashu-design"
+commit = "v3.5.0"
+sections = [
+  "three-direction-gate",
+  "six-candidates",
+  "brand-asset-protocol",
+  "gate-files",
+  "polish-loop",
+  "design-lint",
+  "appearance-ledger",
+  "anti-slop",
+  "style-specimens-92",
+  "html-deliverables",
+]
+
+[[source]]
+id = "oil-ui"
+repo = "oil-oil/oil-ui"
+commit = "v0.34.9"
+sections = [
+  "how-it-designs",
+  "three-directions-differ",
+  "comparison-page",
+  "blind-review",
+  "subtraction",
+  "design-md-conflict",
+  "pro-renovation",
+  "card-prototypes-19",
+]
+
+[[source]]
+id = "ui-ux-pro-max"
+repo = "nextlevelbuilder/ui-ux-pro-max-skill"
+commit = "v2.15.0"
+sections = [
+  "design-system-search",
+  "dtcg-tokens",
+  "design-dials",
+  "ux-guidelines-141",
+  "stacks-23",
+  "touch-44",
+]
+
+# ---------------------------------------------------------------------------
+# 处置：每个来源章节都必须有去处；reject 也要写理由
+# ---------------------------------------------------------------------------
+
+[[disposition]]
+source = "huashu-design"
+section = "three-direction-gate"
+verdict = "adapt"
+why = "方向门有效，但交付物必须是可编译的 GPUI 变体，而不是 HTML 初稿"
+rules = ["PROC-02"]
+
+[[disposition]]
+source = "huashu-design"
+section = "six-candidates"
+verdict = "adapt"
+why = "六选三适合新 surface 的第一次探索；Local 改动不适用"
+rules = ["PROC-02"]
+
+[[disposition]]
+source = "huashu-design"
+section = "brand-asset-protocol"
+verdict = "adapt"
+why = "Metis 没有外部品牌资产，但「不猜色、从既有来源取色」等价为只读 token 快照"
+rules = ["TOK-04"]
+
+[[disposition]]
+source = "huashu-design"
+section = "gate-files"
+verdict = "adopt"
+why = "文件不在 = 环节没做，直接转成状态机前置工件"
+rules = ["PROC-01", "PROC-03"]
+
+[[disposition]]
+source = "huashu-design"
+section = "polish-loop"
+verdict = "adopt"
+why = "看自己的截图再改，是 agent 设计质量的最大变量"
+rules = ["PROC-05", "PROC-06"]
+
+[[disposition]]
+source = "huashu-design"
+section = "design-lint"
+verdict = "adapt"
+why = "只量事实的思路保留；实现从 HTML/CSS 解析改为 Rust 语法级扫描"
+rules = ["TOK-01", "TOK-02", "STA-05", "COPY-02"]
+
+[[disposition]]
+source = "huashu-design"
+section = "appearance-ledger"
+verdict = "adopt"
+why = "防止每个 surface 长一个样"
+rules = ["PROC-07"]
+
+[[disposition]]
+source = "huashu-design"
+section = "anti-slop"
+verdict = "adopt"
+why = "选与桌面相关的子集：左侧选中条、emoji 图标、嵌套卡片、编造数据"
+rules = ["LAY-04", "STA-08", "A11Y-03"]
+
+[[disposition]]
+source = "huashu-design"
+section = "style-specimens-92"
+verdict = "reject"
+why = "HTML 原生风格库是 Web 媒介产物；Metis 的视觉来自 token 与组件系统，不来自样张"
+rules = []
+
+[[disposition]]
+source = "huashu-design"
+section = "html-deliverables"
+verdict = "reject"
+why = "原型/deck/动画用于营销物料，不是产品 UI 的实现契约"
+rules = []
+
+[[disposition]]
+source = "oil-ui"
+section = "how-it-designs"
+verdict = "adopt"
+why = "认品类 → 翻译形容词 → 具体参照 → 首屏给谁，适用于新 surface 的 brief"
+rules = ["PROC-02"]
+
+[[disposition]]
+source = "oil-ui"
+section = "three-directions-differ"
+verdict = "adopt"
+why = "两方向在布局/字体/色彩/主图上最多共享一个特征；用感知哈希做机器校验"
+rules = ["PROC-02"]
+
+[[disposition]]
+source = "oil-ui"
+section = "comparison-page"
+verdict = "adapt"
+why = "同屏对比保留，载体换成原生变体窗口 + contact sheet"
+rules = ["PROC-02"]
+
+[[disposition]]
+source = "oil-ui"
+section = "blind-review"
+verdict = "adopt"
+why = "隔离评审者 + 六维 + 只看截图；评审是建议不是批准"
+rules = ["PROC-04"]
+
+[[disposition]]
+source = "oil-ui"
+section = "subtraction"
+verdict = "adopt"
+why = "收尾减法：删掉没有贡献的元素与容器"
+rules = ["LAY-04"]
+
+[[disposition]]
+source = "oil-ui"
+section = "design-md-conflict"
+verdict = "adapt"
+why = "Metis 没有 DESIGN.md，等价物是 experience / contracts / ADR 三份正本的冲突检查"
+rules = ["PROC-08"]
+
+[[disposition]]
+source = "oil-ui"
+section = "pro-renovation"
+verdict = "adopt"
+why = "去噪 → 升级布局 → 重做流程的三步法，用于存量 surface"
+rules = ["PROC-02"]
+
+[[disposition]]
+source = "oil-ui"
+section = "card-prototypes-19"
+verdict = "reject"
+why = "Web 卡片原型库与 Metis 的桌面信息架构无关"
+rules = []
+
+[[disposition]]
+source = "ui-ux-pro-max"
+section = "design-system-search"
+verdict = "adapt"
+why = "只作为离线候选生成器，输出经人筛选后进入 token，不参与布局决策"
+rules = ["TOK-04"]
+
+[[disposition]]
+source = "ui-ux-pro-max"
+section = "dtcg-tokens"
+verdict = "adopt"
+why = "DTCG 是 token 导出与对比的通用形状，可用于 tokens.json 的 schema"
+rules = ["TOK-05"]
+
+[[disposition]]
+source = "ui-ux-pro-max"
+section = "design-dials"
+verdict = "adapt"
+why = "只保留 density 旋钮；variance/motion 属于营销页语义"
+rules = ["LAY-05"]
+
+[[disposition]]
+source = "ui-ux-pro-max"
+section = "ux-guidelines-141"
+verdict = "adapt"
+why = "取无障碍、表单、焦点、错误恢复子集；移动端条目全部剔除"
+rules = ["A11Y-01", "A11Y-02", "COPY-04"]
+
+[[disposition]]
+source = "ui-ux-pro-max"
+section = "stacks-23"
+verdict = "reject"
+why = "没有 GPUI 栈；照抄会引入 React/Shadcn 的 API 假设"
+rules = []
+
+[[disposition]]
+source = "ui-ux-pro-max"
+section = "touch-44"
+verdict = "reject"
+why = "桌面 medium 密度的按钮是 20/24/32，44px 触控目标不适用"
+rules = []
+
+# ---------------------------------------------------------------------------
+# 规则
+# ---------------------------------------------------------------------------
+
+# ---- Token ----
+
+[[rule]]
+id = "TOK-01"
+title = "应用代码不得出现裸颜色"
+assertion = "workbench/** 除 theme.rs 外不出现 rgb( / hsla( / 0x 颜色字面量"
+layer = "lint"
+enforced_by = "design-lint/raw-color"
+severity = "error"
+source = "gpui-kit-guides#visual-language.color; metis-experience#design-system-boundary"
+
+[[rule]]
+id = "TOK-02"
+title = "布局不得使用裸像素"
+assertion = "除白名单外不出现 px( 作为布局尺寸；物理边界需登记"
+layer = "lint"
+enforced_by = "design-lint/px-literal"
+severity = "warning"
+source = "gpui-kit-guides#visual-language.radius-spacing-density"
+
+[[rule]]
+id = "TOK-03"
+title = "主题只能经 Theme::update 写入"
+assertion = "不出现 Theme::global_mut"
+layer = "lint"
+enforced_by = "design-lint/theme-write-path"
+severity = "error"
+source = "gpui-kit-guides#visual-language.color"
+
+[[rule]]
+id = "TOK-04"
+title = "组件读语义 token 快照"
+assertion = "workbench 组件使用 tokens.metis.* / tokens.projected.*，不直接读 cx.theme()"
+layer = "lint"
+enforced_by = "design-lint/token-bypass"
+severity = "warning"
+source = "metis-experience#design-system-boundary"
+
+[[rule]]
+id = "TOK-05"
+title = "新增 token 必须成对且可导出"
+assertion = "light/dark 两套值齐全；tokens.json 导出成功；DTCG schema 校验通过"
+layer = "test"
+enforced_by = "design-tokens/export-and-compare"
+severity = "error"
+source = "ui-ux-pro-max#dtcg-tokens"
+
+[[rule]]
+id = "TOK-06"
+title = "文本与边界的对比度达标"
+assertion = "正文 ≥ 4.5:1，大字号与边界 ≥ 3:1（从 token 计算，不靠肉眼）"
+layer = "test"
+enforced_by = "design-contrast/token-pairs"
+severity = "error"
+source = "gpui-kit-guides#accessibility-checklist"
+
+# ---- 布局 ----
+
+[[rule]]
+id = "LAY-01"
+title = "一个滚动区域只有一个所有者"
+assertion = "同一语义区域内至多一个 overflow_y_scroll；滚动条贴该区域边缘"
+layer = "lint"
+enforced_by = "design-lint/scroll-owner"
+severity = "error"
+source = "gpui-kit-guides#visual-language.alignment"
+
+[[rule]]
+id = "LAY-02"
+title = "对齐脊柱精确到渲染像素"
+assertion = "同级元素的左/右/基线坐标差 ≤ 1 设备像素；等距关系实际相等"
+layer = "golden"
+enforced_by = "design-capture/bounds-spine"
+severity = "error"
+source = "gpui-kit-guides#visual-language.alignment"
+
+[[rule]]
+id = "LAY-03"
+title = "最小窗口下主任务仍可用"
+assertion = "1120×760 下主操作可见、无横向滚动、文本不重叠"
+layer = "golden"
+enforced_by = "design-capture/min-window"
+severity = "error"
+source = "gpui-kit-guides#visual-language.radius-spacing-density"
+
+[[rule]]
+id = "LAY-04"
+title = "不嵌套卡片、不堆装饰容器"
+assertion = "一个区域至多一层卡片表面；不为普通内容套装饰性容器"
+layer = "prose"
+enforced_by = "review/subtraction"
+review_checkpoint = "workbench-ui 审查清单第 4 项（可否更少）"
+severity = "warning"
+source = "huashu-design#anti-slop; oil-ui#subtraction"
+
+[[rule]]
+id = "LAY-05"
+title = "密度按整块区域切换"
+assertion = "密度变化作用于整个 surface，不针对单个控件"
+layer = "prose"
+enforced_by = "review/density"
+review_checkpoint = "brief 中声明 density 并说明理由"
+severity = "warning"
+source = "gpui-kit-guides#visual-language.radius-spacing-density"
+
+# ---- 状态 ----
+
+[[rule]]
+id = "STA-01"
+title = "交互控件必须定义九态"
+assertion = "rest/hover/pressed/open/focus/selected/disabled/loading/error 均有定义或显式 N/A"
+layer = "prose"
+enforced_by = "review/nine-states"
+review_checkpoint = "brief 的「状态」一节逐项勾选"
+severity = "error"
+source = "gpui-kit-guides#interaction-states"
+
+[[rule]]
+id = "STA-02"
+title = "disabled 与 readonly 可区分"
+assertion = "两种状态的视觉与可交互性不同，并有测试断言"
+layer = "test"
+enforced_by = "workbench-test/state-distinct"
+severity = "error"
+source = "gpui-kit-guides#interaction-states"
+
+[[rule]]
+id = "STA-03"
+title = "加载保留上下文并阻止重复提交"
+assertion = "加载中原内容不消失，主操作不可重复触发"
+layer = "test"
+enforced_by = "workbench-test/loading-preserves-context"
+severity = "error"
+source = "oil-ui#blind-review"
+
+[[rule]]
+id = "STA-04"
+title = "stale / offline 动作不可提交"
+assertion = "过期审批、断连动作不可点，并说明原因"
+layer = "test"
+enforced_by = "workbench-test/stale-offline-action"
+severity = "error"
+source = "metis-experience#state-semantics"
+
+[[rule]]
+id = "STA-05"
+title = "焦点可见且浮层关闭后恢复"
+assertion = "键盘焦点环可见；Escape 关闭最上层后焦点回到触发点"
+layer = "test"
+enforced_by = "workbench-test/focus-restore"
+severity = "error"
+source = "gpui-kit-guides#feedback-overlays"
+
+[[rule]]
+id = "STA-06"
+title = "异步更新不抢焦点/选区/滚动"
+assertion = "流式输出、审批、重连期间用户已移走的焦点与选区不变"
+layer = "test"
+enforced_by = "workbench-test/async-no-steal"
+severity = "error"
+source = "metis-experience#composer"
+
+[[rule]]
+id = "STA-07"
+title = "选中态由条目自身表面表达"
+assertion = "不使用左侧彩条或单边框作为选中标记"
+layer = "golden"
+enforced_by = "design-capture/selection-shape"
+severity = "warning"
+source = "gpui-kit-guides#interaction-states; huashu-design#anti-slop"
+
+[[rule]]
+id = "STA-08"
+title = "状态不只用颜色表达"
+assertion = "成功/警告/危险状态同时有文字或图形线索"
+layer = "test"
+enforced_by = "workbench-test/status-not-color-only"
+severity = "error"
+source = "gpui-kit-guides#accessibility-checklist"
+
+# ---- 无障碍 ----
+
+[[rule]]
+id = "A11Y-01"
+title = "每个控件有可访问名称"
+assertion = "所有可交互元素有 aria_label 或可见 label；图标按钮必须有名称"
+layer = "lint"
+enforced_by = "design-lint/a11y-name"
+severity = "error"
+source = "gpui-kit-guides#accessibility-checklist"
+
+[[rule]]
+id = "A11Y-02"
+title = "键盘可达且顺序合理"
+assertion = "主路径可全键盘完成；Tab 顺序符合视觉与任务顺序"
+layer = "test"
+enforced_by = "workbench-test/keyboard-path"
+severity = "error"
+source = "metis-experience#principles"
+
+[[rule]]
+id = "A11Y-03"
+title = "命中区域不小于 24×24"
+assertion = "所有可点击元素的 bounds 最小边 ≥ 24 逻辑像素"
+layer = "test"
+enforced_by = "workbench-test/hit-target"
+severity = "warning"
+source = "gpui-kit-guides#accessibility-checklist"
+
+[[rule]]
+id = "A11Y-04"
+title = "文本放大不破版"
+assertion = "base font 125% / 150% 下无裁切、无重叠、主操作仍可见"
+layer = "golden"
+enforced_by = "design-capture/text-scale"
+severity = "error"
+source = "gpui-kit-guides#visual-language.radius-spacing-density"
+
+# ---- 文案 ----
+
+[[rule]]
+id = "COPY-01"
+title = "标签写对象 + 动词"
+assertion = "按钮/菜单项说明结果，不使用「确定」「是」等泛化词"
+layer = "prose"
+enforced_by = "review/copy"
+review_checkpoint = "workbench-ui 审查清单 + 词典比对"
+severity = "warning"
+source = "gpui-kit-guides#interface-language"
+
+[[rule]]
+id = "COPY-02"
+title = "生产界面不混排中英"
+assertion = "除数据与 fixture 外，同一 surface 只使用一种界面语言"
+layer = "lint"
+enforced_by = "design-lint/copy-mix"
+severity = "warning"
+source = "metis-experience#design-system-boundary"
+
+[[rule]]
+id = "COPY-03"
+title = "错误说明发生了什么与如何恢复"
+assertion = "错误文案包含原因与下一步，不出现技术码或道歉"
+layer = "prose"
+enforced_by = "review/error-copy"
+review_checkpoint = "审查清单「状态诚实」项"
+severity = "warning"
+source = "gpui-kit-guides#interface-language"
+
+[[rule]]
+id = "COPY-04"
+title = "打开对话框的动作带省略号"
+assertion = "会打开 dialog/sheet/window 的命令以 … 结尾"
+layer = "lint"
+enforced_by = "design-lint/ellipsis"
+severity = "warning"
+source = "gpui-kit-guides#interface-language"
+
+# ---- 动效 ----
+
+[[rule]]
+id = "MOT-01"
+title = "动效使用 token 时长"
+assertion = "过渡时长来自 MotionTokens，不写裸毫秒"
+layer = "lint"
+enforced_by = "design-lint/motion-literal"
+severity = "warning"
+source = "gpui-kit-guides#motion"
+
+[[rule]]
+id = "MOT-02"
+title = "尊重减少动效"
+assertion = "reduced motion 下不播放非必要过渡，状态仍可理解"
+layer = "test"
+enforced_by = "workbench-test/reduced-motion"
+severity = "error"
+source = "gpui-kit-guides#motion"
+
+# ---- 数据密集 ----
+
+[[rule]]
+id = "DATA-01"
+title = "流式更新保持稳定身份"
+assertion = "流式内容更新不重建整棵树、不丢失选中与滚动锚点"
+layer = "test"
+enforced_by = "workbench-test/stream-identity"
+severity = "error"
+source = "metis-experience#composer"
+
+[[rule]]
+id = "DATA-02"
+title = "虚拟列表保持键盘语义"
+assertion = "虚拟滚动下方向键、Home/End、选中与焦点行为不变"
+layer = "test"
+enforced_by = "workbench-test/virtual-keyboard"
+severity = "error"
+source = "gpui-kit-guides#data-heavy"
+
+# ---- 流程 ----
+
+[[rule]]
+id = "PROC-01"
+title = "New pattern 必须先有 brief"
+assertion = "state.json 的 phase 至少为 brief 且 brief 必填项完整"
+layer = "ci"
+enforced_by = "design/status"
+severity = "error"
+source = "metis-experience#design-system-boundary"
+
+[[rule]]
+id = "PROC-02"
+title = "新 surface 先出三个真变体再实现"
+assertion = "variants ≥ 3；两两感知哈希距离达标；pick.json 含用户原话"
+layer = "ci"
+enforced_by = "design/variants"
+severity = "error"
+source = "huashu-design#three-direction-gate; oil-ui#three-directions-differ"
+
+[[rule]]
+id = "PROC-03"
+title = "必需状态必须全部采集"
+assertion = "required_states 全部存在 shot.png + elements.json；两次运行像素一致"
+layer = "ci"
+enforced_by = "design/capture"
+severity = "error"
+source = "huashu-design#gate-files"
+
+[[rule]]
+id = "PROC-04"
+title = "方向确认后必须盲评"
+assertion = "review.json 六维齐全、findings ≥ 2、not_checked 如实"
+layer = "ci"
+enforced_by = "design/review"
+severity = "error"
+source = "oil-ui#blind-review"
+
+[[rule]]
+id = "PROC-05"
+title = "没有 after 截图的修改不算完成"
+assertion = "每个改动至少有 before/after 两次 capture，哈希不同"
+layer = "ci"
+enforced_by = "design/check"
+severity = "error"
+source = "huashu-design#polish-loop"
+
+[[rule]]
+id = "PROC-06"
+title = "评审前先写三个最差问题"
+assertion = "polish-log 至少三条，指向具体状态与区域"
+layer = "ci"
+enforced_by = "design/check"
+severity = "warning"
+source = "huashu-design#polish-loop"
+
+[[rule]]
+id = "PROC-07"
+title = "定稿更新外观账本"
+assertion = "ledger 新增一条 surface/构图/密度/强调手法"
+layer = "ci"
+enforced_by = "design/promote"
+severity = "warning"
+source = "huashu-design#appearance-ledger"
+
+[[rule]]
+id = "PROC-08"
+title = "正本冲突必须显式裁决"
+assertion = "experience / contracts / ADR 冲突时，在 brief 中写明按哪份执行"
+layer = "prose"
+enforced_by = "review/source-conflict"
+review_checkpoint = "brief 的「权威」一节"
+severity = "error"
+source = "oil-ui#design-md-conflict; metis-experience#design-system-boundary"
+
+[[rule]]
+id = "PROC-09"
+title = "例外必须登记范围与回收条件"
+assertion = "lint 白名单与偏离登记都有 owner + expires"
+layer = "ci"
+enforced_by = "design/coverage"
+severity = "error"
+source = "metis-experience#design-system-boundary"
