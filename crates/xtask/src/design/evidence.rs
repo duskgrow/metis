@@ -281,10 +281,83 @@ fn print_usage() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_root(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "metis-evidence-{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(root.join(GOLDEN)).expect("create golden dir");
+        root
+    }
+
+    fn entry(path: &str, sha256: String) -> Entry {
+        Entry {
+            id: "probe".to_owned(),
+            path: path.to_owned(),
+            sha256,
+            run: "probe-run".to_owned(),
+            commit: "a".repeat(40),
+            captured_at: "2026-11-29".to_owned(),
+        }
+    }
 
     #[test]
     fn evidence_paths_stay_inside_the_store() {
         assert!(GOLDEN.starts_with("docs/design/evidence"));
         assert!(INDEX.ends_with("index.toml"));
+    }
+
+    #[test]
+    fn hash_mismatch_is_reported() {
+        let root = temp_root("hash");
+        let file = root.join(GOLDEN).join("probe.txt");
+        std::fs::write(&file, "capture").expect("write evidence");
+        let entry = entry("docs/design/evidence/golden/probe.txt", "0".repeat(64));
+        let mut indexed = BTreeSet::new();
+        let mut issues = Vec::new();
+        check_entry(&root, &entry, &mut indexed, &mut issues);
+        assert!(
+            issues
+                .iter()
+                .any(|(_, missing, _)| missing.contains("sha256 mismatch")),
+            "{issues:?}"
+        );
+        std::fs::remove_dir_all(&root).expect("clean evidence probe");
+    }
+
+    #[test]
+    fn unindexed_golden_file_is_reported() {
+        let root = temp_root("unindexed");
+        std::fs::write(root.join(GOLDEN).join("loose.txt"), "capture").expect("write evidence");
+        let mut issues = Vec::new();
+        check_golden(&root, &BTreeSet::new(), &mut issues);
+        assert!(
+            issues
+                .iter()
+                .any(|(_, missing, _)| missing.contains("unindexed")),
+            "{issues:?}"
+        );
+        std::fs::remove_dir_all(&root).expect("clean evidence probe");
+    }
+
+    #[test]
+    fn paths_outside_golden_are_reported() {
+        let root = temp_root("path");
+        let entry = entry("docs/design/other/probe.txt", "0".repeat(64));
+        let mut indexed = BTreeSet::new();
+        let mut issues = Vec::new();
+        check_entry(&root, &entry, &mut indexed, &mut issues);
+        assert!(
+            issues
+                .iter()
+                .any(|(_, missing, _)| missing.contains("must stay inside")),
+            "{issues:?}"
+        );
+        std::fs::remove_dir_all(&root).expect("clean evidence probe");
     }
 }
