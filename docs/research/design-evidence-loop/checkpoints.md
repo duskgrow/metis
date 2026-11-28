@@ -53,8 +53,8 @@
 | 3.7 | allowlist 有 owner/expires | 读文件                 | 6 条均含 owner / reason / expires / match；`design lint --today 2027-03-01` 对 6 条全部报 expired，退出 1                               | agent |
 | 3.8 | Windows 作业通过           | CI 链接                | 未验证：本地无 Windows runner；按约定未开远程 PR，Windows CI 尚未运行                                                                   | agent |
 
-> PR-3 交付记录：`design lint` / `design coverage` / `design selftest` / `design check`
-> 已接入 `just ci`；selftest 自动捕获 10/12，剩余 2 项属于 PR-4 视觉门。
+> PR-3 交付记录：commit `7a4a09d`。`design lint` / `design coverage` / `design selftest` /
+> `design check` 已接入 `just ci`；selftest 自动捕获 10/12，剩余 2 项属于 PR-4 视觉门。
 > 3.8 的 Windows 运行未验证，不能写成通过。
 
 ## S4 · 试点（PR-4）
