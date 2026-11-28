@@ -16,7 +16,9 @@
 
 ## 使用
 
-启动 `metis` 可打开工作台。使用 DeepSeek API 时，先在启动环境中设置 `DEEPSEEK_API_KEY`。Composer 从 Host 读取可用模型，并在发送时使用所选模型和 Effort。
+启动 `metis` 可在工作台中打开当前目录。在侧栏输入另一个项目目录的绝对路径并选择 **Open Project**，即可在同一窗口切换项目。
+
+使用 DeepSeek API 时，先在启动环境中设置 `DEEPSEEK_API_KEY`。Composer 从 Host 读取可用模型，并在发送时使用所选模型和 Effort。
 
 `metis --help` 可查看命令帮助。无显示运行包使用 `bin/metis host --home <状态目录>` 启动常驻 Host。
 

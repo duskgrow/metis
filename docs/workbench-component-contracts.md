@@ -9,9 +9,9 @@
 - 纯行为与本地状态：[`identity.rs`](../crates/metis/src/workbench/identity.rs)、[`stats.rs`](../crates/metis/src/workbench/stats.rs)、[`history.rs`](../crates/metis/src/workbench/history.rs)、[`focus.rs`](../crates/metis/src/workbench/focus.rs)。
 - 主题与基础适配：[`theme.rs`](../crates/metis/src/workbench/theme.rs)、[`markdown.rs`](../crates/metis/src/workbench/markdown.rs)、[`disclosure.rs`](../crates/metis/src/workbench/disclosure.rs)。
 - 原生 Session 纵切：[`session.rs`](../crates/metis/src/workbench/session.rs)及其 `session/` 子模块；Host 快照与有序事件的纯适配位于 [`host_projection.rs`](../crates/metis/src/workbench/session/host_projection.rs)，交互覆盖从 [Session 测试](../crates/metis/src/workbench/session/tests.rs)和 [review 测试](../crates/metis/src/workbench/session/review_tests.rs)进入。
-- Host 接入：[`session_transport.rs`](../crates/metis/src/session_transport.rs)负责本地 Host／项目／Session 冷启动准备、连接、follow 与 `$events` 原样转发和 prompt/审批命令；UI 线程桥接位于 [`host_bridge.rs`](../crates/metis/src/workbench/session/host_bridge.rs)，把事件喂入 reducer 生成投影并给出生产 effect。真实 Host 提示词与审批闭环见 [`session_transport.rs` 集成测试](../crates/metis/tests/session_transport.rs)，产品入口冷启动、通知和关闭清理见 [`cold_start_tests.rs`](../crates/metis/src/workbench/session/cold_start_tests.rs)。
+- Host 接入：[`local_host.rs`](../crates/metis/src/workbench/session/local_host.rs)管理窗口的私有 Host 和各 Session 的传输，接入侧栏的项目操作；[`host_bridge.rs`](../crates/metis/src/workbench/session/host_bridge.rs)生成单个 Session 的投影并转发动作。提示词与审批闭环见 [Session 传输集成测试](../crates/metis/tests/session_transport.rs)，产品冷启动流程见 [Workbench 冷启动测试](../crates/metis/src/workbench/session/cold_start_tests.rs)。
 
-产品入口启动私有 Host，打开启动目录并创建 Session。启动失败时界面保持 Offline，关闭时清理传输与 Host。Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型与 Effort。Workbench 使用 `git/diff` 展示 Worktree 补丁，并按 Worktree 和请求标识匹配结果。Subagent 暂为返回占位。`FocusTopology` 的方向移动待绑定产品键位。参见 [产品入口](../crates/metis/src/main.rs)与下文 Composer 契约。
+Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型与 Effort。Workbench 通过来源 Session 的连接读取其所属 Worktree 的 `git/diff` 补丁，只显示当前审查请求的结果。Subagent 暂为返回占位。`FocusTopology` 的方向移动待绑定产品键位。
 
 本文保持 Draft。纯行为测试、生产组件的 GPUI 无头验证和真实 Host 集成的覆盖范围见第 7 节。
 
@@ -157,12 +157,12 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 7. **真实辅助技术**：未完成。先做语义快照，再在目标平台用真实辅助技术验证核心任务、非颜色状态、焦点事件及 Transcript／状态／通知的分离。
 8. **有界历史、流式与大文件性能**：参考平台、输入规模、warmed baseline 和延迟／内存／重建预算已预登记在[性能验收测试定义](../crates/metis/tests/workbench_performance.rs)；实际测量未完成。常规 CI 只编译并跳过这些定义，签署前必须实现测量体、在参考平台运行并记录结果，不得以“交互可用”等主观表述代替记录。大文件定义只覆盖 Editor 组件，不能据此关闭受当前 Host 文本上限约束的产品流程验收。
 9. **少量受控原生视觉证据**：局部 Session 已完成，完整原生视觉验收仍未完成。2026-11-26 在 NixOS 的隔离 Sway headless Wayland 会话中，使用 Mesa lavapipe Vulkan、固定 CJK 字体和 1 倍缩放，先运行 `direnv exec . cargo build -p metis --bin metis`，再以 `direnv exec . node target/native-workbench-visual.mjs` 启动未入库的一次性 harness（环境变量选择状态和尺寸），由其调用 `grim -o HEADLESS-1 <临时 PNG>`。人工对照已确认原型，覆盖 1440×900 的 Dark/Light Session、1120×760 的审批加 Queue、以及 Offline/Stale；导航层级、审批 cwd/reason/来源入口、Queue、Composer 工具行与统计均可见，Offline 动作禁用。未覆盖原生弹层、成功/拒绝展开、多 Worktree、Diff/Subagent、Queue 空闲派发、焦点环视觉和真实输入。一次性 harness 与 PNG 在审查后删除，headless 断言未充当视觉证据。
-10. **完整冷启动**：待完成。真实 Host 无头测试覆盖启动目录中的 Session、Composer 和窗口生命周期。添加或选择项目到差异审查的完整桌面流程待验收。
+10. **冷启动到差异审查**：在 Linux 的 GPUI 无头环境下，真实 Host 测试覆盖打开含中文和空格路径的第二个项目、检查该项目的 Git 补丁、切回原 Session 恢复草稿、重复打开复用 Session，以及关闭窗口清理传输与 Host。无效路径可重试，结果不会覆盖晚于请求的视图切换。验证入口：`cargo nextest run -p metis cold_start_tests`。桌面端的完整流程仍待验收。
 
 局部实现的保留偏差已经体验与工程双评审，范围和回收条件如下：
 
 - 阅读轴目前保留 User/Model/Tool 平铺；完整 Turn → Process → Tool 和 Test/Review 结果槽在真实 Host projection 接入时实现，并验证运行、失败、停止与渐进展开，不提前晋升 Stable。
-- Diff 已通过 Session Header 的 Worktree 入口接入真实 Host `git/diff`，并按请求 ID 应用结果；Header 真实路径/分支、reviewed/Feedback/Approval 动作与 OS 原生验收仍未完成。Subagent transcript 尚无 Host 投影，当前保持只读占位。
+- Session Header 显示 Host 返回的项目名称和 Worktree 路径，分支尚未显示。Diff 的 reviewed/Feedback/Approval 动作仍未接入；Subagent transcript 尚无 Host 投影，当前保持只读占位。
 - Composer 目前按审批/Queue 模块分档并在溢出时局部滚动，尚未实现原型的内容测量与逐级收缩；后续原生自适应布局落地时回收，200%、窄布局和高 DPI 仍按第 5 项验收。
 - Permission 详情与侧栏底部工具随对应动作流程接入；主题切换 probe 在正式入口定案后移除或替换。
 

@@ -46,8 +46,7 @@ pub struct LocalSessionConfig {
 /// The authentication URL remains private and is never included in diagnostics.
 pub struct LocalSession {
     runtime: DshRuntime,
-    auth_url: String,
-    client: DshClientConfig,
+    client: LocalProjectClient,
     project: Project,
     session_id: String,
     // Declared after the runtime so an unobserved drop stops the Host before
@@ -269,9 +268,8 @@ impl LocalSession {
         Ok(session)
     }
 
-    /// Start the supervised Host, open the configured project, create or reuse
-    /// its Session, and close the short-lived setup client. Any error drops the
-    /// runtime owner, which cleans up the supervised process tree.
+    /// Start the supervised Host and prepare the configured project's Session.
+    /// Any setup error drops the runtime owner, cleaning up the process tree.
     pub fn start(
         supervisor: &DshSupervisor,
         config: &LocalSessionConfig,
@@ -279,43 +277,14 @@ impl LocalSession {
         let runtime = supervisor
             .start(&config.runtime)
             .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
-        let auth_url = runtime.auth_url().to_owned();
-        let project_path = config
-            .project_path
-            .to_str()
-            .ok_or(LocalSessionError::ProjectPathNotUtf8)?
-            .to_owned();
-        let async_runtime = tokio::runtime::Runtime::new().map_err(LocalSessionError::Executor)?;
-        let (project, session_id) = async_runtime.block_on(async {
-            let client = DshClient::connect(&auth_url, config.client)
-                .await
-                .map_err(|source| LocalSessionError::Client {
-                    operation: "connection",
-                    source: Box::new(source),
-                })?;
-            let project = client.open_project(&project_path).await.map_err(|source| {
-                LocalSessionError::Client {
-                    operation: "project/open",
-                    source: Box::new(source),
-                }
-            })?;
-            let session_id =
-                client
-                    .create_session(&project.project_id)
-                    .await
-                    .map_err(|source| LocalSessionError::Client {
-                        operation: "session/create",
-                        source: Box::new(source),
-                    })?;
-            // The dedicated transport owns the long-lived connection. Setup
-            // close failure does not invalidate the already-created Session.
-            let _ = client.close().await;
-            Ok::<_, LocalSessionError>((project, session_id))
-        })?;
+        let client = LocalProjectClient {
+            auth_url: runtime.auth_url().to_owned(),
+            config: config.client,
+        };
+        let (project, session_id) = client.open_project(&config.project_path)?;
         Ok(Self {
             runtime,
-            auth_url,
-            client: config.client,
+            client,
             project,
             session_id,
             owned_home: None,
@@ -340,12 +309,71 @@ impl LocalSession {
     /// Start a new client generation bound to the prepared Session.
     #[must_use]
     pub fn spawn_transport(&self) -> SessionTransport {
-        SessionTransport::spawn(&self.auth_url, &self.session_id, self.client)
+        self.client.spawn_transport(&self.session_id)
     }
 
-    /// Stop the supervised Host after its transport has been closed.
+    /// Get a handle for opening more projects without moving the Host owner.
+    #[must_use]
+    pub fn project_client(&self) -> LocalProjectClient {
+        self.client.clone()
+    }
+
+    /// Stop the supervised Host after its transports have been closed.
     pub fn shutdown(&mut self) -> crate::Result<()> {
         self.runtime.shutdown()
+    }
+}
+
+/// Operations on an already-running Workbench Host without exposing its credentials.
+#[derive(Clone)]
+pub struct LocalProjectClient {
+    auth_url: String,
+    config: DshClientConfig,
+}
+
+impl LocalProjectClient {
+    /// Start a dedicated client generation bound to a Session on this Host.
+    #[must_use]
+    pub fn spawn_transport(&self, session_id: &str) -> SessionTransport {
+        SessionTransport::spawn(&self.auth_url, session_id, self.config)
+    }
+
+    /// Open a project and select its most recent Session, creating one if needed.
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn open_project(&self, path: &Path) -> Result<(Project, String), LocalSessionError> {
+        let project_path = path.to_str().ok_or(LocalSessionError::ProjectPathNotUtf8)?;
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(LocalSessionError::Executor)?;
+        executor.block_on(async {
+            let client = DshClient::connect(&self.auth_url, self.config)
+                .await
+                .map_err(|source| LocalSessionError::Client {
+                    operation: "connection",
+                    source: Box::new(source),
+                })?;
+            let project = client.open_project(project_path).await.map_err(|source| {
+                LocalSessionError::Client {
+                    operation: "project/open",
+                    source: Box::new(source),
+                }
+            })?;
+            let session_id = match project.recent_session_ids.first() {
+                Some(id) => id.clone(),
+                None => client
+                    .create_session(&project.project_id)
+                    .await
+                    .map_err(|source| LocalSessionError::Client {
+                        operation: "session/create",
+                        source: Box::new(source),
+                    })?,
+            };
+            // The follow transport owns its own connection; setup close does
+            // not invalidate the Host's project and Session response.
+            let _ = client.close().await;
+            Ok((project, session_id))
+        })
     }
 }
 
@@ -490,12 +518,17 @@ impl SessionTransport {
         self.thread.take()
     }
 
+    /// Signal shutdown without waiting for the transport thread.
+    pub fn request_close(&self) {
+        let _ = self.close.send(true);
+    }
+
     /// Close orderly and join the thread. The close signal interrupts
     /// backpressured publishes, so this cannot deadlock on an undrained event
     /// queue; never call from the transport thread itself.
     pub fn close_and_join(&mut self) {
         self.events.take();
-        let _ = self.close.send(true);
+        self.request_close();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -506,7 +539,7 @@ impl Drop for SessionTransport {
     fn drop(&mut self) {
         // Detached on purpose: a UI drop must not block on Host shutdown. The
         // signal plus the sender's own drop both wake the transport thread.
-        let _ = self.close.send(true);
+        self.request_close();
     }
 }
 

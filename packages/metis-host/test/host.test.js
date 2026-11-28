@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 const hostPath = fileURLToPath(new URL("../lib/host.js", import.meta.url));
 let nextRpcId = 0;
 
-async function launch(t, { modelFixture = false } = {}) {
+async function launch(t, { modelFixture = false, env = process.env } = {}) {
   const home = await mkdtemp(join(tmpdir(), "metis-host-"));
   if (modelFixture) {
     const fixture = fileURLToPath(new URL("./model-fixture.js", import.meta.url));
@@ -33,7 +33,7 @@ async function launch(t, { modelFixture = false } = {}) {
     );
   }
   const child = spawn(process.execPath, [hostPath], {
-    env: { ...process.env, DSH_HOME: home },
+    env: { ...env, DSH_HOME: home },
     stdio: ["pipe", "pipe", "pipe"],
   });
   let logs = "";
@@ -233,6 +233,121 @@ test("the private host requires authentication and boots public dsh capabilities
   const status = await host.exited;
   assert.deepEqual(status, { code: 0, signal: null });
   await assert.rejects(fetch(webUrl, { signal: AbortSignal.timeout(1_000) }));
+});
+
+test("Git reads ignore launcher overrides and stay inside the opened project", {
+  timeout: 30_000,
+}, async (t) => {
+  const sandbox = await mkdtemp(join(tmpdir(), "metis-git-"));
+  t.after(() => rm(sandbox, { recursive: true, force: true }));
+  const repo = join(sandbox, "repo");
+  const project = join(repo, "project");
+  await mkdir(project, { recursive: true });
+  const env = {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")),
+    ),
+    HOME: sandbox,
+    XDG_CONFIG_HOME: sandbox,
+  };
+  const git = (...args) =>
+    execFileSync("git", args, {
+      cwd: repo,
+      env: { ...env, GIT_CONFIG_NOSYSTEM: "1" },
+      timeout: 5_000,
+    });
+
+  git("init", "--quiet", "--template=");
+  await writeFile(join(repo, ".gitattributes"), "*.txt filter=MetisFixture\n");
+  await writeFile(join(repo, "outside.txt"), "outside before\n");
+  await writeFile(join(project, "tracked.txt"), "before\n");
+  git("add", "--", ".");
+  git("-c", "user.name=Metis Test", "-c", "user.email=metis@example.test", "commit", "--quiet", "-m", "base");
+
+  await writeFile(join(project, "staged.txt"), "staged addition\n");
+  git("add", "--", "project/staged.txt");
+  await writeFile(join(repo, "outside.txt"), "outside after\n");
+  await writeFile(join(project, "tracked.txt"), "after\n");
+  await writeFile(join(project, "untracked.txt"), "untracked addition\n");
+  // Exercise included filter config without defining any executable command.
+  await writeFile(
+    join(repo, ".git", "filters.conf"),
+    "[filter \"MetisFixture\"]\n\tclean =\n\tsmudge =\n\tprocess =\n\trequired = true\n",
+  );
+  git("config", "--local", "include.path", "filters.conf");
+  git("config", "--local", "diff.noprefix", "false");
+  git("config", "--local", "diff.mnemonicPrefix", "false");
+  // Observe Git's real arguments without configuring or invoking any helper.
+  const tracePath = join(sandbox, "git-trace.jsonl");
+  git("config", "--global", "trace2.eventTarget", tracePath);
+
+  const host = await launch(t, {
+    env: {
+      ...env,
+      GIT_DIR: join(sandbox, "unused.git"),
+      GIT_WORK_TREE: sandbox,
+      GIT_INDEX_FILE: join(sandbox, "unused-index"),
+      GIT_CONFIG_GLOBAL: join(sandbox, "unused-config"),
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "diff.noprefix",
+      GIT_CONFIG_VALUE_0: "true",
+      GIT_CONFIG_PARAMETERS: "'diff.mnemonicPrefix=true'",
+    },
+  });
+  const { webUrl, authUrl } = await waitReady(host);
+  const connect = await fetch(authUrl, {
+    redirect: "manual",
+    signal: AbortSignal.timeout(10_000),
+  });
+  assert.equal(connect.status, 302);
+  const setCookie = connect.headers.get("set-cookie");
+  assert.ok(setCookie);
+  const cookie = setCookie.split(";", 1)[0];
+  const opened = await postRpc(webUrl, cookie, "project/open", { path: project });
+  assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
+  const request = { projectId: opened.result.value.projectId };
+
+  const status = await postRpc(webUrl, cookie, "git/status", request);
+  assert.equal(status.result.ok, true, JSON.stringify(status.result));
+  assert.deepEqual(status.result.value.status.split("\0").filter(Boolean).sort(), [
+    " M project/tracked.txt",
+    "?? project/untracked.txt",
+    "A  project/staged.txt",
+  ]);
+  const diff = await postRpc(webUrl, cookie, "git/diff", request);
+  assert.equal(diff.result.ok, true, JSON.stringify(diff.result));
+  const { patch } = diff.result.value;
+  assert.match(patch, /^diff --git a\/project\/tracked\.txt b\/project\/tracked\.txt$/mu);
+  assert.match(patch, /^-before\n\+after$/mu);
+  assert.match(patch, /^\+staged addition$/mu);
+  assert.doesNotMatch(patch, /outside\.txt|untracked\.txt/u);
+
+  const starts = (await readFile(tracePath, "utf8")).trim().split("\n")
+    .map((line) => JSON.parse(line))
+    .filter(({ event }) => event === "start");
+  for (
+    const [operation, flags] of [
+      ["status", ["status.submoduleSummary=false"]],
+      ["diff", ["--no-ext-diff", "--no-textconv", "--submodule=short"]],
+    ]
+  ) {
+    const call = starts.find(({ argv }) => argv.includes(operation));
+    assert.ok(call, `trace should include git ${operation}`);
+    const argv = call.argv.map((arg) => arg.toLowerCase());
+    for (
+      const arg of [
+        "core.fsmonitor=",
+        "--ignore-submodules=dirty",
+        "filter.metisfixture.clean=",
+        "filter.metisfixture.smudge=",
+        "filter.metisfixture.process=",
+        "filter.metisfixture.required=false",
+        ...flags,
+      ]
+    ) {
+      assert.ok(argv.includes(arg.toLowerCase()), `git ${operation} should receive ${arg}`);
+    }
+  }
 });
 
 test("workbench prompts validate selection, bind it durably, and deduplicate settled retries", {

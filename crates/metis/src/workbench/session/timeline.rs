@@ -91,6 +91,19 @@ impl SessionTimeline {
             .map(TimelineItem::stable_id)
             .collect::<Vec<_>>();
         let old_count = state.scroller.read(cx).item_count();
+        // Evicted journal rows must not keep parsed Markdown or tool UI alive.
+        let visible = item_ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        state.markdown.retain(|id, _| visible.contains(id.as_str()));
+        let calls = self
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                TimelineItem::Tool(call) => Some(call.key.call_id.as_str()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        state.tool_focus.retain(|id, _| calls.contains(id.as_str()));
+        state.open_tools.retain(|id| calls.contains(id.as_str()));
         state.item_ids = item_ids;
         for item in self.items.iter() {
             match item {

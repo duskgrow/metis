@@ -14,7 +14,10 @@ use crate::workbench::{
     identity::{ProjectKey, WorktreeKey},
     stats::{ActivityInput, ContextBreakdown, ContextInput, UsageInput},
 };
-use metis::client::{ModelEffort, ModelRoute};
+use metis::{
+    client::{ModelEffort, ModelRoute},
+    session_transport::LocalSessionError,
+};
 
 fn session(id: &str) -> SessionKey {
     SessionKey::new(
@@ -71,6 +74,8 @@ fn session_projection(id: &str) -> SessionProjection {
     };
     SessionProjection {
         key: key.clone(),
+        connection: ConnectionState::Online,
+        project_title: key.worktree.project.project_id.clone(),
         title: format!("Session {id}"),
         generation: 1,
         execution: ExecutionState::NotExecuted,
@@ -132,6 +137,7 @@ fn rehome_on_host(session: &mut SessionProjection, host: &str, project: &str, wo
         session.key.session_id.clone(),
     );
     session.key = key.clone();
+    session.project_title = project.to_owned();
     for item in Rc::make_mut(&mut session.items).iter_mut() {
         if let TimelineItem::Tool(call) = item {
             call.key = ToolCallKey::new(key.clone(), call.key.call_id.clone());
@@ -144,7 +150,6 @@ fn rehome_on_host(session: &mut SessionProjection, host: &str, project: &str, wo
 
 fn preview() -> WorkbenchProjection {
     WorkbenchProjection {
-        connection: ConnectionState::Online,
         sessions: vec![session_projection("one"), session_projection("two")],
     }
 }
@@ -397,7 +402,7 @@ fn set_draft(
 fn replace(cx: &mut VisualTestContext, view: &Entity<Workbench>, projection: WorkbenchProjection) {
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
-            view.replace_projection(projection, window, cx);
+            view.replace_projection(projection, None, window, cx);
         });
     });
     settle(cx);
@@ -494,13 +499,8 @@ fn worktree_diff_loads_host_patch_and_returns_focus_to_its_entry(cx: &mut TestAp
     cx.update(|window, cx| window.click("worktree-diff", cx));
     settle(&mut cx);
     let request_id = match intents.borrow().as_slice() {
-        [
-            SessionIntent::GitDiff {
-                request_id,
-                worktree,
-            },
-        ] => {
-            assert_eq!(worktree, &session("one").worktree);
+        [SessionIntent::GitDiff { request_id, origin }] => {
+            assert_eq!(origin, &session("one"));
             *request_id
         }
         intents => panic!("expected one Worktree diff request, got {intents:?}"),
@@ -601,7 +601,7 @@ fn empty_worktree_diff_is_marked_stale_after_host_disconnect(cx: &mut TestAppCon
     cx.update(|window, _| assert!(window.find("worktree-diff-empty").visible()));
 
     let mut offline = preview();
-    offline.connection = ConnectionState::Offline;
+    offline.sessions[0].connection = ConnectionState::Offline;
     replace(&mut cx, &view, offline);
     cx.update(|window, _| {
         assert!(window.find("worktree-diff-empty").visible());
@@ -612,7 +612,7 @@ fn empty_worktree_diff_is_marked_stale_after_host_disconnect(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn offline_worktree_diff_is_explicit_and_sends_no_request(cx: &mut TestAppContext) {
     let mut projection = preview();
-    projection.connection = ConnectionState::Offline;
+    projection.sessions[0].connection = ConnectionState::Offline;
     let (handle, view, intents) = open_preview(cx, projection);
     let mut cx = visual(handle, cx);
     settle(&mut cx);
@@ -904,7 +904,7 @@ fn session_queue_clears_recorded_draft_and_preserves_offline_draft(cx: &mut Test
     );
 
     let mut offline = preview();
-    offline.connection = ConnectionState::Offline;
+    offline.sessions[0].connection = ConnectionState::Offline;
     offline.sessions[0].execution = ExecutionState::Running;
     replace(&mut cx, &view, offline);
     set_draft(&mut cx, &view, "offline draft", 0..7);
@@ -1505,7 +1505,7 @@ fn reconnect_drains_only_unsubmitted_items(cx: &mut TestAppContext) {
     // The connection drops before the Host starts the turn: the claim window
     // closes and nothing was handed over inside it.
     let mut offline = ended_queued_preview(ExecutionState::Succeeded);
-    offline.connection = ConnectionState::Offline;
+    offline.sessions[0].connection = ConnectionState::Offline;
     replace(&mut cx, &view, offline);
     assert_eq!(intents.borrow().len(), 1, "Offline cannot submit");
 
@@ -1682,7 +1682,7 @@ fn offline_or_unknown_never_dispatches(cx: &mut TestAppContext) {
     );
 
     let mut offline = ended_queued_preview(ExecutionState::Succeeded);
-    offline.connection = ConnectionState::Offline;
+    offline.sessions[0].connection = ConnectionState::Offline;
     replace(&mut cx, &view, offline);
     assert!(
         intents.borrow().is_empty(),
@@ -1807,7 +1807,12 @@ fn dispatch_and_retry_preserve_the_item_when_the_effect_is_unavailable(cx: &mut 
     // must not overwrite that answer.
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
-            view.replace_projection(ended_queued_preview(ExecutionState::Succeeded), window, cx);
+            view.replace_projection(
+                ended_queued_preview(ExecutionState::Succeeded),
+                None,
+                window,
+                cx,
+            );
             let composer = view.composer.clone().expect("Composer");
             composer.update(cx, |composer, cx| {
                 composer.show_notices(&["Host notice".to_owned()], cx);
@@ -1931,7 +1936,7 @@ fn queued_from_the_draft_is_dispatched_after_the_turn(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn reconnect_does_not_replay_queue_or_revive_stale_approval(cx: &mut TestAppContext) {
     let mut offline = queued_preview();
-    offline.connection = ConnectionState::Offline;
+    offline.sessions[0].connection = ConnectionState::Offline;
     let (handle, view, intents) = open_preview(cx, offline);
     let mut cx = visual(handle, cx);
     set_draft(&mut cx, &view, "重连期间保留草稿", 0..4);
@@ -2007,7 +2012,7 @@ fn reconnect_does_not_replay_queue_or_revive_stale_approval(cx: &mut TestAppCont
     }
     assert!(intents.borrow().is_empty());
     assert_eq!(
-        view.read_with(&cx, |view, _| view.projection.connection),
+        view.read_with(&cx, |view, _| view.current_projection().unwrap().connection),
         ConnectionState::Online
     );
     assert!(view.read_with(&cx, |view, _| {
@@ -2382,7 +2387,7 @@ fn session_approval_intent_updates_the_same_tool_card_without_an_execution_card(
     });
 
     let mut offline = pending_preview();
-    offline.connection = ConnectionState::Offline;
+    offline.sessions[0].connection = ConnectionState::Offline;
     replace(&mut cx, &view, offline);
     cx.update(|window, _| {
         assert_eq!(window.find("approval-allow-call-1").disabled(), Some(true));

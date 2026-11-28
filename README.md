@@ -20,7 +20,9 @@ and publishing the crate; see the Releasing section in CONTRIBUTING.md.
 
 ## Usage
 
-Run `metis` to open the workbench. To use the DeepSeek API, set `DEEPSEEK_API_KEY` in the launch environment. The Composer reads the available models from the Host and sends prompts with the selected model and effort.
+Run `metis` to open the current directory in the workbench. To switch between projects in the same window, enter another project folder’s absolute path in the sidebar and select **Open Project**.
+
+To use the DeepSeek API, set `DEEPSEEK_API_KEY` in the launch environment. The Composer reads the available models from the Host and sends prompts with the selected model and effort.
 
 Use `metis --help` for command help. In a headless package, run `bin/metis host --home <state-directory>` to start a persistent Host.
 

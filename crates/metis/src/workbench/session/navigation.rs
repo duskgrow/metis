@@ -1,10 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, Render, Subscription, WeakEntity, Window,
-    base::{Disableable as _, TestSupportExt as _},
+    App, Context, Entity, FocusHandle, Focusable as _, KeyBinding, Render, Subscription,
+    WeakEntity, Window,
+    base::{
+        Disableable as _, TestSupportExt as _,
+        actions::{Confirm, SelectDown, SelectLeft, SelectRight, SelectUp},
+        tree_key_context,
+    },
     component::{
         button::{Button, ButtonVariants as _},
+        input::{Input, InputEvent, InputState},
+        label::Label,
         list::ListItem,
         menu::DropdownMenu as _,
         tree::{Tree, TreeEvent, TreeItem, TreeState},
@@ -16,8 +23,10 @@ use gpui_kit::{
 
 use super::{SessionKey, Workbench, WorkbenchProjection, logical_id, session_id};
 
-const NAVIGATION_CONTENT_TOP: f32 = 46.;
 use crate::workbench::identity::{ProjectKey, WorktreeKey};
+
+const PROJECT_PATH_LABEL: &str = "Project folder on this Host";
+const NAVIGATION_CONTEXT: &str = "MetisSessionNavigation";
 
 #[derive(Clone)]
 enum ExpansionTarget {
@@ -40,9 +49,12 @@ pub(super) struct SessionNavigation {
     hosts: BTreeSet<String>,
     host_filter: Option<String>,
     filter_focus: FocusHandle,
+    tree_entry_focus: FocusHandle,
+    project_path: Entity<InputState>,
     parent: WeakEntity<Workbench>,
     _tree_subscription: Subscription,
     _filter_focus_subscription: Subscription,
+    _project_path_subscription: Subscription,
 }
 
 impl SessionNavigation {
@@ -53,6 +65,7 @@ impl SessionNavigation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        bind_tree_keys(cx);
         let mut expanded_projects = BTreeSet::new();
         let mut expanded_worktrees = BTreeSet::new();
         let expanded_subagents = BTreeSet::new();
@@ -73,39 +86,10 @@ impl SessionNavigation {
                 tree.set_selected_item(Some(&TreeItem::new(id, "")), cx);
             });
         }
-        let tree_subscription = cx.subscribe(&tree, |this, _, event, _| {
-            let (id, expanded) = match event {
-                TreeEvent::Expanded(id) => (id, true),
-                TreeEvent::Collapsed(id) => (id, false),
-            };
-            let Some(target) = this.expansion_targets.get(id.as_str()) else {
-                return;
-            };
-            match target {
-                ExpansionTarget::Project(key) => {
-                    if expanded {
-                        this.expanded_projects.insert(key.clone());
-                    } else {
-                        this.expanded_projects.remove(key);
-                    }
-                }
-                ExpansionTarget::Worktree(key) => {
-                    if expanded {
-                        this.expanded_worktrees.insert(key.clone());
-                    } else {
-                        this.expanded_worktrees.remove(key);
-                    }
-                }
-                ExpansionTarget::Subagent(key) => {
-                    if expanded {
-                        this.expanded_subagents.insert(key.clone());
-                    } else {
-                        this.expanded_subagents.remove(key);
-                    }
-                }
-            }
-        });
+        let tree_subscription =
+            cx.subscribe(&tree, |this, _, event, _| this.record_expansion(event));
         let filter_focus = cx.focus_handle();
+        let tree_entry_focus = cx.focus_handle().tab_stop(true);
         let filter_focus_subscription =
             cx.on_focus_in(&filter_focus, window, |this, window, cx| {
                 let focus = this.filter_focus.clone();
@@ -119,6 +103,22 @@ impl SessionNavigation {
                     }
                 });
             });
+        let project_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Absolute folder path"));
+        let project_parent = parent.clone();
+        let project_path_subscription =
+            cx.subscribe_in(&project_path, window, move |_, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    let parent = project_parent.clone();
+                    window.defer(cx, move |window, cx| {
+                        if let Some(parent) = parent.upgrade() {
+                            parent.update(cx, |parent, cx| {
+                                parent.open_project_from_navigation(window, cx);
+                            });
+                        }
+                    });
+                }
+            });
         Self {
             tree,
             targets,
@@ -129,9 +129,31 @@ impl SessionNavigation {
             hosts: collect_hosts(projection),
             host_filter: None,
             filter_focus,
+            tree_entry_focus,
+            project_path,
             parent,
             _tree_subscription: tree_subscription,
             _filter_focus_subscription: filter_focus_subscription,
+            _project_path_subscription: project_path_subscription,
+        }
+    }
+
+    fn record_expansion(&mut self, event: &TreeEvent) {
+        let (id, expanded) = match event {
+            TreeEvent::Expanded(id) => (id, true),
+            TreeEvent::Collapsed(id) => (id, false),
+        };
+        match self.expansion_targets.get(id.as_str()) {
+            Some(ExpansionTarget::Project(key)) => {
+                set_expansion(&mut self.expanded_projects, key, expanded);
+            }
+            Some(ExpansionTarget::Worktree(key)) => {
+                set_expansion(&mut self.expanded_worktrees, key, expanded);
+            }
+            Some(ExpansionTarget::Subagent(key)) => {
+                set_expansion(&mut self.expanded_subagents, key, expanded);
+            }
+            None => {}
         }
     }
 
@@ -141,6 +163,24 @@ impl SessionNavigation {
 
     pub(super) fn filter_focus(&self) -> FocusHandle {
         self.filter_focus.clone()
+    }
+
+    pub(super) fn project_path(&self, cx: &App) -> String {
+        self.project_path.read(cx).value().to_string()
+    }
+
+    pub(super) fn clear_project_path(&self, window: &mut Window, cx: &mut App) {
+        self.project_path
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    pub(super) fn project_path_focus(&self, cx: &App) -> FocusHandle {
+        self.project_path.read(cx).focus_handle(cx)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn project_path_input(&self, _: &App) -> Entity<InputState> {
+        self.project_path.clone()
     }
 
     pub(super) fn hosts_changed(&self, projection: &WorkbenchProjection) -> bool {
@@ -252,6 +292,98 @@ impl SessionNavigation {
         cx.notify();
     }
 
+    fn forward_tree_action(
+        &self,
+        action: &dyn gpui_kit::Action,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.tree_entry_focus.is_focused(window) {
+            cx.stop_propagation();
+            self.tree.update(cx, |tree, cx| tree.focus(window, cx));
+            window.dispatch_action(action.boxed_clone(), cx);
+        }
+    }
+
+    fn confirm_session(&mut self, action: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tree_entry_focus.is_focused(window) {
+            self.forward_tree_action(action, window, cx);
+            return;
+        }
+        if action.secondary {
+            return;
+        }
+        let Some(key) = self
+            .tree
+            .read(cx)
+            .selected_item()
+            .filter(|item| !item.is_folder())
+            .and_then(|item| self.targets.get(item.id.as_str()))
+            .cloned()
+        else {
+            // Keep Base Tree's expansion behavior for folders.
+            return;
+        };
+        cx.stop_propagation();
+        let parent = self.parent.clone();
+        window.defer(cx, move |window, cx| {
+            if let Some(parent) = parent.upgrade() {
+                parent.update(cx, |parent, cx| parent.open_session(key, window, cx));
+            }
+        });
+    }
+
+    fn project_form(
+        &self,
+        owner: &Entity<Workbench>,
+        tokens: &super::ResolvedTokens,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement {
+        let (opening, enabled, notice) = owner.read(cx).project_form_state();
+        let open_project =
+            window.listener_for(owner, |this, _: &gpui_kit::ClickEvent, window, cx| {
+                this.open_project_from_navigation(window, cx);
+            });
+        div()
+            .id("project-open-form")
+            .test_support()
+            .mt_2()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_1()
+            .child(Label::new(PROJECT_PATH_LABEL))
+            .child(
+                Input::new(&self.project_path)
+                    .id("project-path")
+                    .aria_label(PROJECT_PATH_LABEL)
+                    .w_full()
+                    .readonly(opening),
+            )
+            .child(
+                Button::new("project-open")
+                    .label(if opening {
+                        "Opening…"
+                    } else {
+                        "Open Project"
+                    })
+                    .disabled(!enabled)
+                    .on_click(open_project),
+            )
+            .children(notice.map(|notice| {
+                div()
+                    .id("project-open-status")
+                    .test_support()
+                    .max_h(px(96.))
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .text_color(tokens.metis.foreground_secondary)
+                    .text_size(tokens.metis.metadata_font_size)
+                    .child(Label::new(notice))
+            }))
+    }
+
     fn tokens(&self, cx: &App) -> super::ResolvedTokens {
         // Navigation reads the complete Rust snapshot through its owner; no
         // value is recovered from Component or Base's lossy theme projection.
@@ -266,6 +398,7 @@ impl SessionNavigation {
 }
 
 impl Render for SessionNavigation {
+    #[allow(clippy::too_many_lines)] // Keep the sidebar layout and its interaction scopes together.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tree = self.tree.clone();
         let targets = self.targets.clone();
@@ -273,7 +406,7 @@ impl Render for SessionNavigation {
         let row_tokens = tokens.clone();
         let empty = targets.is_empty();
         let owner = self.parent.upgrade().expect("navigation owner is alive");
-        let filter_owner = owner.clone();
+        let tree_owner = self.parent.clone();
         let tree_element = Tree::new(&tree, move |_, entry, selected, window, _| {
             let id = entry.item().id.clone();
             let label = entry.item().label.clone();
@@ -302,20 +435,20 @@ impl Render for SessionNavigation {
                         .child(div().w(px(12.)).flex_none().child(marker))
                         .child(label),
                 );
-            let Some(session) = targets.get(id.as_str()).cloned() else {
+            let (Some(session), Some(owner)) =
+                (targets.get(id.as_str()).cloned(), tree_owner.upgrade())
+            else {
                 return item;
             };
-            let owner = owner.clone();
             let listener =
                 window.listener_for(&owner, move |this, _: &gpui_kit::ClickEvent, window, cx| {
                     this.open_session(session.clone(), window, cx);
                 });
             item.on_click(move |event, window, cx| listener(event, window, cx))
         });
-        let filter_listener =
-            window.listener_for(&filter_owner, |this, open: &bool, window, cx| {
-                this.host_filter_changed(*open, window, cx);
-            });
+        let filter_listener = window.listener_for(&owner, |this, open: &bool, window, cx| {
+            this.host_filter_changed(*open, window, cx);
+        });
         let hosts = self.hosts.clone();
         let host_filter = self.host_filter.clone();
         let action_context = self.filter_focus.clone();
@@ -341,7 +474,7 @@ impl Render for SessionNavigation {
             })
             .on_open_change(move |open, window, cx| filter_listener(open, window, cx));
         div()
-            .relative()
+            .flex()
             .flex_col()
             .size_full()
             .px_2()
@@ -350,26 +483,73 @@ impl Render for SessionNavigation {
                 this.select_host(action.0.clone(), cx);
             }))
             .child(filter)
+            .child(self.project_form(&owner, &tokens, window, cx))
             .children(empty.then(|| {
                 div()
                     .text_color(tokens.metis.foreground_secondary)
                     .text_size(tokens.metis.metadata_font_size)
-                    .child("Offline · no Host or Sessions")
+                    .child("No Sessions")
             }))
             .child(
-                // The virtualized Tree needs a definite viewport; a growing
-                // flex wrapper can resolve to zero height in the native renderer.
+                // The absolute inner surface gives the virtualized Tree a
+                // definite viewport below the variable-height project form.
                 div()
                     .id("session-navigation-tree")
                     .test_support()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(NAVIGATION_CONTENT_TOP))
-                    .bottom_0()
-                    .child(tree_element.size_full()),
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .key_context(NAVIGATION_CONTEXT)
+                    .when(!empty, |region| {
+                        region
+                            .track_focus(&self.tree_entry_focus)
+                            .aria_label("Project Sessions")
+                            .border_1()
+                            .border_color(gpui_kit::transparent_black())
+                            .focus(|style| style.border_color(tokens.projected.ring))
+                    })
+                    .capture_action(cx.listener(|this, action: &SelectUp, window, cx| {
+                        this.forward_tree_action(action, window, cx);
+                    }))
+                    .capture_action(cx.listener(|this, action: &SelectDown, window, cx| {
+                        this.forward_tree_action(action, window, cx);
+                    }))
+                    .capture_action(cx.listener(|this, action: &SelectLeft, window, cx| {
+                        this.forward_tree_action(action, window, cx);
+                    }))
+                    .capture_action(cx.listener(|this, action: &SelectRight, window, cx| {
+                        this.forward_tree_action(action, window, cx);
+                    }))
+                    .capture_action(cx.listener(Self::confirm_session))
+                    .child(div().absolute().inset_0().child(tree_element.size_full())),
             )
     }
+}
+
+fn set_expansion<K: Clone + Ord>(keys: &mut BTreeSet<K>, key: &K, expanded: bool) {
+    if expanded {
+        keys.insert(key.clone());
+    } else {
+        keys.remove(key);
+    }
+}
+
+fn bind_tree_keys(cx: &mut App) {
+    // The tab stop forwards to the Base Tree, which owns row movement and
+    // folder expansion but does not bind Enter itself.
+    let tree_context = format!("{NAVIGATION_CONTEXT} > {}", tree_key_context());
+    cx.bind_keys([
+        KeyBinding::new("up", SelectUp, Some(NAVIGATION_CONTEXT)),
+        KeyBinding::new("down", SelectDown, Some(NAVIGATION_CONTEXT)),
+        KeyBinding::new("left", SelectLeft, Some(NAVIGATION_CONTEXT)),
+        KeyBinding::new("right", SelectRight, Some(NAVIGATION_CONTEXT)),
+        KeyBinding::new(
+            "enter",
+            Confirm { secondary: false },
+            Some(NAVIGATION_CONTEXT),
+        ),
+        KeyBinding::new("enter", Confirm { secondary: false }, Some(&tree_context)),
+    ]);
 }
 
 fn reveal_session(
@@ -427,6 +607,13 @@ fn build_items(
                 project_id.clone(),
                 ExpansionTarget::Project(project.clone()),
             );
+            let title = worktrees
+                .values()
+                .flatten()
+                .next()
+                .map_or(project.project_id.as_str(), |session| {
+                    session.project_title.as_str()
+                });
             let has_multiple_worktrees = worktrees.len() > 1;
             let mut project_children = Vec::new();
             for (worktree, sessions) in worktrees {
@@ -448,35 +635,12 @@ fn build_items(
                 for session in sessions {
                     let id = session_id(&session.key);
                     targets.insert(id.clone(), session.key.clone());
-                    let mut item = TreeItem::new(id, session.title.clone());
-                    if !session.subagents.is_empty() {
-                        let subagent_items = session
-                            .subagents
-                            .iter()
-                            .map(|subagent| {
-                                let subagent_id = logical_id(
-                                    "subagent",
-                                    &[&session_id(&session.key), &subagent.key.subagent_id],
-                                );
-                                expansion_targets.insert(
-                                    subagent_id.clone(),
-                                    ExpansionTarget::Subagent(session.key.clone()),
-                                );
-                                TreeItem::new(
-                                    subagent_id,
-                                    format!("{} · read-only model only", subagent.title),
-                                )
-                                .disabled(true)
-                            })
-                            .collect::<Vec<_>>();
-                        let session_expanded = expanded_subagents.contains(&session.key);
-                        expansion_targets.insert(
-                            session_id(&session.key),
-                            ExpansionTarget::Subagent(session.key.clone()),
-                        );
-                        item = item.expanded(session_expanded).children(subagent_items);
-                    }
-                    session_items.push(item);
+                    session_items.push(session_item(
+                        id,
+                        session,
+                        expanded_subagents,
+                        &mut expansion_targets,
+                    ));
                 }
                 if has_multiple_worktrees {
                     project_children.push(
@@ -489,7 +653,7 @@ fn build_items(
                 }
             }
             project_items.push(
-                TreeItem::new(project_id, project.project_id.clone())
+                TreeItem::new(project_id, title.to_owned())
                     .expanded(expanded_projects.contains(&project))
                     .children(project_children),
             );
@@ -501,6 +665,32 @@ fn build_items(
         );
     }
     (roots, targets, expansion_targets)
+}
+
+fn session_item(
+    id: String,
+    session: &super::SessionProjection,
+    expanded_subagents: &BTreeSet<SessionKey>,
+    expansion_targets: &mut BTreeMap<String, ExpansionTarget>,
+) -> TreeItem {
+    if session.subagents.is_empty() {
+        return TreeItem::new(id, session.title.clone());
+    }
+    let children = session
+        .subagents
+        .iter()
+        .map(|subagent| {
+            TreeItem::new(
+                logical_id("subagent", &[&id, &subagent.key.subagent_id]),
+                format!("{} · read-only model only", subagent.title),
+            )
+            .disabled(true)
+        })
+        .collect::<Vec<_>>();
+    expansion_targets.insert(id.clone(), ExpansionTarget::Subagent(session.key.clone()));
+    TreeItem::new(id, session.title.clone())
+        .expanded(expanded_subagents.contains(&session.key))
+        .children(children)
 }
 
 #[cfg(test)]
@@ -529,6 +719,8 @@ mod tests {
                 WorktreeKey::new(ProjectKey::new(host, project), worktree),
                 id,
             ),
+            connection: ConnectionState::Online,
+            project_title: project.to_owned(),
             title: title.to_owned(),
             generation: 1,
             execution: ExecutionState::NotExecuted,
@@ -559,7 +751,6 @@ mod tests {
             },
         ];
         WorkbenchProjection {
-            connection: ConnectionState::Online,
             sessions: vec![
                 session(
                     "h-local",

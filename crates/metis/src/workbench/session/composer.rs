@@ -102,7 +102,6 @@ pub(super) struct Composer {
 impl Composer {
     pub(super) fn new(
         projection: &SessionProjection,
-        connection: ConnectionState,
         parent: WeakEntity<Workbench>,
         effects: EffectHandler,
         window: &mut Window,
@@ -110,7 +109,7 @@ impl Composer {
     ) -> Self {
         let mut this = Self {
             session: projection.key.clone(),
-            connection,
+            connection: projection.connection,
             generation: projection.generation,
             execution: projection.execution,
             approval: projection.pending_approval().cloned(),
@@ -132,7 +131,6 @@ impl Composer {
     pub(super) fn set_session(
         &mut self,
         projection: &SessionProjection,
-        connection: ConnectionState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -141,7 +139,7 @@ impl Composer {
         // A switch back to a known idle Session still hands its Queue head over.
         let dispatchable_session = self.states.contains_key(&projection.key);
         self.session = projection.key.clone();
-        self.connection = connection;
+        self.connection = projection.connection;
         self.generation = projection.generation;
         self.execution = projection.execution;
         self.approval = projection.pending_approval().cloned();
@@ -523,12 +521,10 @@ impl Composer {
         })
     }
 
-    // Queue contents are client-local, so injected snapshots must not erase edits.
-    pub(super) fn apply_local_queues(&self, projection: &mut super::WorkbenchProjection, cx: &App) {
-        for session in &mut projection.sessions {
-            if let Some(queue) = self.queue_snapshot(&session.key, cx) {
-                session.queue = queue;
-            }
+    // Queue contents are client-local; a Host snapshot cannot replace them.
+    pub(super) fn apply_local_queue(&self, session: &mut SessionProjection, cx: &App) {
+        if let Some(queue) = self.queue_snapshot(&session.key, cx) {
+            session.queue = queue;
         }
     }
 
@@ -673,7 +669,6 @@ impl Composer {
 
     pub(super) fn prune(&mut self, live: &BTreeSet<SessionKey>) {
         self.states.retain(|key, _| live.contains(key));
-        self.feedback = None;
     }
 
     pub(super) fn show_notices(&mut self, notices: &[String], cx: &mut Context<Self>) {

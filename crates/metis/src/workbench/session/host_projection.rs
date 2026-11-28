@@ -191,6 +191,8 @@ impl HostSessionReducer {
     pub(super) fn projection(&self) -> SessionProjection {
         SessionProjection {
             key: self.key.clone(),
+            connection: super::ConnectionState::Offline,
+            project_title: String::new(),
             title: self.state.title.clone(),
             generation: self.generation,
             execution: self.state.execution,
