@@ -1,0 +1,207 @@
+# Metis 设计规则的上游来源。
+#
+# 只记录来源、版本与章节，不复制正文。每个 section 都必须在
+# dispositions.toml 中有且只有一条处置；上游改版时按这里的定位符回看。
+#
+# 来源类型（kind）与定位字段：
+#   git          repo + commit + paths
+#   web          locator + retrieved_at + content_sha256 + archive_url
+#   document     title + edition/doi/isbn + locator + content_sha256
+#   internal     owner + locator + retrieved_at
+#   conversation where + date + summary（决定必须落在 ADR/brief）
+#   product      locator（产品/版本/平台）+ retrieved_at + screenshots/hash
+#
+# 所有来源都应有 retrieved_at、verified_by、verified_at、verification。
+# verified_by 目前记录 agent 的核对；PR review 后由 reviewer 追加 human:<name>。
+# 没有验证回执的来源只能标为 unverified，不能作为规则的唯一依据。
+#
+# section 是原文标题的稳定 slug；点号表示上级标题下的子节。
+# gpui-kit-guides 对应 design-guides.md 的标题；非逐字 slug 的映射：
+#   components = Components and composition
+#   feedback-overlays = Feedback and overlays
+#   data-heavy = Designing data-heavy interfaces
+#   ai-generated-interfaces = Guidance for AI-generated interfaces
+#   review-checklist = Design review checklist
+#   visual-language.color = Color and themes
+#   visual-language.radius-spacing-density = Radius, spacing, and density
+#   visual-language.alignment = Alignment details
+#   visual-language.typography = Typography and icons
+# metis-experience 对应 docs/workbench-experience.md：
+#   principles = 体验原则；navigation = 领域归属与导航；
+#   main-views = 主区视图与连续体验；composer/stats/diff-review/subagent
+#   是该节下的子标题；state-semantics = 状态语义；
+#   design-system-boundary = 设计系统边界。
+# huashu / oil-ui / ui-ux-pro-max 的 section 是 handoff 中已核对过的主题标识，
+# 对应各自 SKILL.md 与 references/ 的章节或规则集。
+
+[meta]
+schema = 2
+project = "metis"
+last_reviewed = "2026-11-28"
+
+[[source]]
+id = "gpui-kit-guides"
+title = "GPUI Kit Design Guides"
+kind = "git"
+repo = "longbridge/gpui-kit"
+commit = "f697c3133d55c64fa8a5b67926147fb3dadd276d"
+version = "0.10.0"
+paths = ["skills/gpui-kit-design-guides/references/design-guides.md"]
+retrieved_at = "2026-11-28"
+verified_by = "agent:PR-1"
+verified_at = "2026-11-28"
+verification = "git show f697c313:skills/gpui-kit-design-guides/references/design-guides.md; headings matched v0.10.0"
+sections = [
+  "design-thesis",
+  "learning-from-shadcn",
+  "start-from-the-task",
+  "visual-language",
+  "visual-language.color",
+  "visual-language.radius-spacing-density",
+  "visual-language.alignment",
+  "visual-language.typography",
+  "layout-patterns",
+  "components",
+  "interaction-states",
+  "feedback-overlays",
+  "motion",
+  "data-heavy",
+  "interface-language",
+  "internationalization-and-platform-fit",
+  "ai-generated-interfaces",
+  "accessibility-checklist",
+  "review-checklist",
+]
+
+[[source]]
+id = "metis-experience"
+title = "Metis Workbench Experience"
+kind = "git"
+repo = "duskgrow/metis"
+commit = "b9c8e50c6c5beaa8457a0ac8f6d5be613f1cf7e4"
+paths = ["docs/workbench-experience.md"]
+retrieved_at = "2026-11-28"
+verified_by = "agent:PR-1"
+verified_at = "2026-11-28"
+verification = "read docs/workbench-experience.md at HEAD; headings matched"
+sections = [
+  "principles",
+  "navigation",
+  "main-views",
+  "composer",
+  "stats",
+  "diff-review",
+  "subagent",
+  "state-semantics",
+  "design-system-boundary",
+]
+
+[[source]]
+id = "huashu-design"
+title = "花叔 Design"
+kind = "git"
+repo = "alchaincyf/huashu-design"
+commit = "937113133ae446a69ea19d4ceed6cbd2ed3c7735"
+version = "3.5.0"
+paths = ["SKILL.md", "references/"]
+retrieved_at = "2026-11-28"
+verified_by = "agent:PR-1"
+verified_at = "2026-11-28"
+verification = "git show 9371131:SKILL.md; references/directions.md, polish-loop.md, brand-asset-protocol.md checked"
+sections = [
+  "three-direction-gate",
+  "six-candidates",
+  "brand-asset-protocol",
+  "gate-files",
+  "polish-loop",
+  "design-lint",
+  "appearance-ledger",
+  "anti-slop",
+  "style-specimens-92",
+  "html-deliverables",
+]
+
+[[source]]
+id = "oil-ui"
+title = "oil-ui"
+kind = "git"
+repo = "oil-oil/oil-ui"
+commit = "6cfe82d22a762e02944fcabb951b3e45c30b5098"
+version = "0.34.9"
+paths = ["SKILL.md", "references/"]
+retrieved_at = "2026-11-28"
+verified_by = "agent:PR-1"
+verified_at = "2026-11-28"
+verification = "git show 6cfe82d:SKILL.md; references/design-direction.md, reviewer-manual.md checked"
+sections = [
+  "how-it-designs",
+  "three-directions-differ",
+  "comparison-page",
+  "blind-review",
+  "subtraction",
+  "design-md-conflict",
+  "pro-renovation",
+  "card-prototypes-19",
+]
+
+[[source]]
+id = "ui-ux-pro-max"
+title = "UI UX Pro Max"
+kind = "git"
+repo = "nextlevelbuilder/ui-ux-pro-max-skill"
+commit = "a38d04c3d5c298c851dbe5e6ee1965ee3de42cb5"
+version = "2.15.0"
+paths = [".claude/skills/", "src/ui-ux-pro-max/"]
+retrieved_at = "2026-11-28"
+verified_by = "agent:PR-1"
+verified_at = "2026-11-28"
+verification = "git show a38d04c:README.md; skill and data files present at tag v2.15.0"
+sections = [
+  "design-system-search",
+  "dtcg-tokens",
+  "design-dials",
+  "ux-guidelines-141",
+  "stacks-23",
+  "touch-44",
+]
+
+# 非 Git 来源示例。需要时取消注释并补真实值；没有验证回执的来源不能作为
+# 规则的唯一依据。
+#
+# [[source]]
+# id = "wcag-2-2"
+# title = "Web Content Accessibility Guidelines (WCAG) 2.2"
+# kind = "web"
+# locator = "https://www.w3.org/TR/WCAG22/"
+# retrieved_at = "2026-11-28"
+# content_sha256 = "…"
+# archive_url = "https://web.archive.org/web/…"
+# verified_by = "human:reviewer"
+# verified_at = "2026-11-28"
+# verification = "fetched and hashed the contrast-minimum section"
+# sections = ["contrast-minimum", "focus-visible"]
+#
+# [[source]]
+# id = "metis-design-review"
+# title = "Metis 设计评审结论"
+# kind = "internal"
+# owner = "design-review"
+# locator = "issue #123"
+# retrieved_at = "2026-11-28"
+# verified_by = "human:reviewer"
+# verified_at = "2026-11-28"
+# verification = "owner confirmed the decision"
+# sections = ["approval-scope"]
+#
+# [[source]]
+# id = "vscode-command-palette"
+# title = "VS Code Command Palette"
+# kind = "product"
+# locator = "VS Code 1.xx on Linux, observed 2026-11-28"
+# retrieved_at = "2026-11-28"
+# screenshots = ["shots/vscode-command-palette.png"]
+# content_sha256 = "…"
+# verified_by = "agent:PR-1"
+# verified_at = "2026-11-28"
+# verification = "captured trigger, search, empty state, keyboard path"
+# sections = ["trigger", "search", "grouping", "empty-state", "visual", "motion", "accessibility"]
