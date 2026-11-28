@@ -513,7 +513,12 @@ impl Workbench {
             .and_then(|key| self.projection.session(key))
     }
 
-    fn set_theme(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_theme(
+        &mut self,
+        mode: ThemeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.theme.set_mode(mode, cx);
         if let Some(timeline) = &self.timeline {
             timeline.update(cx, SessionTimeline::remeasure);

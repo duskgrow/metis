@@ -19,6 +19,8 @@ use std::{
 };
 use tracing_subscriber::EnvFilter;
 
+#[cfg(feature = "design-probe")]
+mod design_probe;
 #[cfg(feature = "workbench")]
 mod workbench;
 
@@ -38,6 +40,9 @@ enum CliCommand {
     Host(HostArgs),
     #[command(name = "__dsh-watchdog", hide = true)]
     DshWatchdog(WatchdogArgs),
+    #[cfg(feature = "design-probe")]
+    #[command(name = "__design-probe", hide = true)]
+    DesignProbe(design_probe::DesignProbeArgs),
 }
 
 #[derive(Args)]
@@ -75,6 +80,8 @@ fn main() -> miette::Result<()> {
             })
             .map_err(Into::into)
         }
+        #[cfg(feature = "design-probe")]
+        Some(CliCommand::DesignProbe(args)) => design_probe::run(args),
         None => run_entrypoint(),
     }
 }
