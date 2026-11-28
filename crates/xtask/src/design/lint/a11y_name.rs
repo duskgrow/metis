@@ -27,7 +27,7 @@ pub fn check(source: &SourceFile, tokens: &[Token], mask: &[bool], hits: &mut Ve
             .enumerate()
             .any(|(offset, token)| {
                 let absolute = start + offset;
-                matches!(token.text.as_str(), "aria_label" | "label" | "tooltip")
+                matches!(token.text.as_str(), "aria_label" | "label")
                     && tokens
                         .get(absolute + 1)
                         .is_some_and(|next| next.is_punct('('))

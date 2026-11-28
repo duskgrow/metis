@@ -6,6 +6,7 @@
 //! are still applied in check-only mode so they cannot silently rot.
 
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Output},
@@ -103,6 +104,12 @@ fn execute(root: &Path, today: &str, filter: Option<&str>, keep: bool) -> Result
         return Err(format!("error: no defect matches {filter:?} in {MANIFEST}"));
     }
     let harness = Harness::prepare(root, today)?;
+    if let Err(error) = harness.positive_control() {
+        if !keep {
+            harness.cleanup();
+        }
+        return Err(error);
+    }
     let mut outcomes = Vec::new();
     for defect in selected {
         let outcome = harness.run_defect(defect, &checks);
@@ -255,6 +262,30 @@ impl Harness {
         result
     }
 
+    fn positive_control(&self) -> Result<(), String> {
+        self.reset()?;
+        let executable =
+            std::env::current_exe().map_err(|error| format!("current exe: {error}"))?;
+        let output = Command::new(executable)
+            .args([
+                "design",
+                "check",
+                "--root",
+                self.worktree.to_str().unwrap_or_default(),
+            ])
+            .current_dir(&self.root)
+            .output()
+            .map_err(|error| format!("run design check: {error}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "error: design check fails on the clean base worktree; fixture 12 would be a false positive\n{}",
+                output_text(&output)
+            ))
+        }
+    }
+
     fn run_lint(&self, check: &str, expect: &str) -> Outcome {
         let executable = match std::env::current_exe() {
             Ok(executable) => executable,
@@ -377,6 +408,7 @@ impl Harness {
                 .current_dir(&self.worktree)
                 .output()
                 .map_err(|err| format!("run git apply: {err}"))?;
+            let _ = fs::remove_file(&patch);
             if !output.status.success() {
                 return Err(format!(
                     "working-tree changes do not apply to the selftest worktree\n{}",
@@ -472,21 +504,30 @@ fn load_manifest(root: &Path) -> Result<Vec<Defect>, String> {
         fs::read_to_string(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
     let document = toml::parse(&text).map_err(|err| format!("{}: {err}", path.display()))?;
     let mut defects = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut patches = BTreeSet::new();
     for (position, table) in document.tables_named("defect").enumerate() {
-        let label = format!("{MANIFEST}: [[defect]] #{}", position + 1);
+        let label = format!("{MANIFEST}: [[defect]] #{} ", position + 1);
         let deferred = table.string("deferred").map(str::to_owned);
         let reason = table.string("reason").map(str::to_owned);
         if deferred.is_some() && reason.as_deref().unwrap_or("").trim().is_empty() {
             return Err(format!("{label}: deferred defect has no reason"));
         }
-        defects.push(Defect {
+        let defect = Defect {
             id: required(table, "id", &label)?,
             patch: required(table, "patch", &label)?,
             check: required(table, "check", &label)?,
             expect: required(table, "expect", &label)?,
             deferred,
             reason,
-        });
+        };
+        if !ids.insert(defect.id.clone()) {
+            return Err(format!("{label}: duplicate defect id {:?}", defect.id));
+        }
+        if !patches.insert(defect.patch.clone()) {
+            return Err(format!("{label}: duplicate patch {:?}", defect.patch));
+        }
+        defects.push(defect);
     }
     Ok(defects)
 }

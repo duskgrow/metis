@@ -34,11 +34,12 @@ fn is_hex_color(text: &str) -> bool {
     let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) else {
         return false;
     };
-    let digits: String = hex.chars().filter(|character| *character != '_').collect();
+    let digits: String = hex
+        .chars()
+        .take_while(|character| character.is_ascii_hexdigit() || *character == '_')
+        .filter(|character| *character != '_')
+        .collect();
     matches!(digits.len(), 6 | 8)
-        && digits
-            .chars()
-            .all(|character| character.is_ascii_hexdigit())
 }
 
 fn push(source: &SourceFile, token: &Token, message: String, hits: &mut Vec<Hit>) {
@@ -76,6 +77,7 @@ mod tests {
     fn hex_color_widths() {
         assert!(is_hex_color("0x00f7_f8f9"));
         assert!(is_hex_color("0x123456"));
+        assert!(is_hex_color("0xff0000u32"));
         assert!(!is_hex_color("0x12345"));
         assert!(!is_hex_color("0x123456789"));
     }

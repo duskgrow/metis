@@ -5,6 +5,7 @@
 # enforced_by 指向 docs/design/checks.toml 中的 check id；checks.toml 再把 check
 # 解析到实现、测试名或 xtask 命令。没有实现的 check 必须标 pending + reason。
 # prose 规则必须有 review_checkpoint，否则 coverage 失败。
+# assertion 是可执行的子集；完整意图在 rules/ 与体验正本，不在目录里重复。
 # 规则总数上限 40；写不出断言的条目应删除，而不是留在目录里。
 
 [meta]
@@ -27,7 +28,7 @@ source = "gpui-kit-guides#visual-language.color; metis-experience#design-system-
 [[rule]]
 id = "TOK-02"
 title = "布局不得使用裸像素"
-assertion = "除白名单外不出现 px( 作为布局尺寸；物理边界需登记"
+assertion = "除 theme.rs 与命名常量外不出现 px(<数字字面量>)；定位常量需登记"
 layer = "lint"
 enforced_by = "design-lint/px-literal"
 severity = "warning"
@@ -74,7 +75,7 @@ source = "gpui-kit-guides#accessibility-checklist"
 [[rule]]
 id = "LAY-01"
 title = "一个滚动区域只有一个所有者"
-assertion = "同一语义区域内至多一个 overflow_y_scroll；滚动条贴该区域边缘"
+assertion = "同一函数内至多一个 overflow_y_scroll；区域级滚动所有权由 review 承担"
 layer = "lint"
 enforced_by = "design-lint/scroll-owner"
 severity = "error"
@@ -169,7 +170,7 @@ source = "gpui-kit-guides#feedback-overlays"
 [[rule]]
 id = "STA-06"
 title = "异步更新不抢焦点、选区与滚动"
-assertion = "流式输出、审批、重连期间用户已移走的焦点与选区不变"
+assertion = "流式、审批与重连的异步更新不重置草稿选区；焦点与滚动由 review 承担"
 layer = "test"
 enforced_by = "workbench-test/async-no-steal"
 severity = "error"
@@ -198,7 +199,7 @@ source = "gpui-kit-guides#accessibility-checklist"
 [[rule]]
 id = "A11Y-01"
 title = "每个控件有可访问名称"
-assertion = "所有可交互元素有 aria_label 或可见 label；图标按钮必须有名称"
+assertion = "所有可交互元素有 aria_label 或可见 label；图标按钮必须在同一语句中带名称"
 layer = "lint"
 enforced_by = "design-lint/a11y-name"
 severity = "error"
@@ -207,7 +208,7 @@ source = "gpui-kit-guides#accessibility-checklist"
 [[rule]]
 id = "A11Y-02"
 title = "键盘可达且顺序合理"
-assertion = "主路径可全键盘完成；Tab 顺序符合视觉与任务顺序"
+assertion = "菜单等主路径可用键盘完成；完整 Tab 顺序由 review 承担"
 layer = "test"
 enforced_by = "workbench-test/keyboard-path"
 severity = "error"
@@ -246,7 +247,7 @@ source = "gpui-kit-guides#interface-language"
 [[rule]]
 id = "COPY-02"
 title = "生产界面不混排中英"
-assertion = "除数据与 fixture 外，同一 surface 只使用一种界面语言"
+assertion = "单个 UI 字符串不混排 CJK 与拉丁字母；surface 级语言一致性由 review 承担"
 layer = "lint"
 enforced_by = "design-lint/copy-mix"
 severity = "warning"

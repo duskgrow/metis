@@ -134,14 +134,38 @@ fn check_entry(
             "name the design run that produced this evidence",
         ));
     }
+    if entry.id.trim().is_empty() {
+        issues.push(issue(
+            &entry.id,
+            "id is empty",
+            "name the evidence entry, e.g. approval-dock/pending",
+        ));
+    }
     if entry.commit.trim().is_empty() {
         issues.push(issue(
             &entry.id,
             "commit is empty",
             "record the commit that was captured",
         ));
+    } else if !(entry.commit.len() == 40 || entry.commit.len() == 64)
+        || !entry
+            .commit
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        issues.push(issue(
+            &entry.id,
+            format!("commit {:?} is not a 40- or 64-character SHA", entry.commit),
+            "record the full captured commit hash",
+        ));
     }
-    if entry.path.starts_with('/') || entry.path.contains("..") {
+    let normalized = entry.path.replace('\\', "/");
+    let golden_prefix = format!("{GOLDEN}/");
+    if normalized.starts_with('/')
+        || normalized.contains("..")
+        || normalized.contains(':')
+        || !normalized.starts_with(golden_prefix.as_str())
+    {
         issues.push(issue(
             &entry.id,
             format!("path {:?} must stay inside {GOLDEN}/", entry.path),
@@ -149,7 +173,7 @@ fn check_entry(
         ));
         return;
     }
-    let path = root.join(&entry.path);
+    let path = root.join(&normalized);
     if !path.is_file() {
         issues.push(issue(
             &entry.id,
@@ -158,10 +182,10 @@ fn check_entry(
         ));
         return;
     }
-    if !indexed.insert(entry.path.clone()) {
+    if !indexed.insert(normalized.clone()) {
         issues.push(issue(
             &entry.id,
-            format!("duplicate index entry for {:?}", entry.path),
+            format!("duplicate index entry for {normalized:?}"),
             "keep one entry per evidence file",
         ));
     }
@@ -171,7 +195,7 @@ fn check_entry(
             &entry.id,
             format!(
                 "sha256 mismatch for {:?}: index {}, actual {}",
-                entry.path, entry.sha256, actual
+                normalized, entry.sha256, actual
             ),
             "review the new capture and update the hash together with the evidence",
         )),

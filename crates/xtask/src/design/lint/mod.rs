@@ -277,3 +277,33 @@ fn print_usage() {
     );
     eprintln!("  checks: {}", check_ids().join(", "));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn scan_wires_theme_write_path() {
+        let root = std::env::temp_dir().join(format!(
+            "metis-design-lint-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let workbench = root.join(WORKBENCH);
+        std::fs::create_dir_all(&workbench).expect("create workbench");
+        std::fs::write(
+            workbench.join("probe.rs"),
+            "fn probe() { Theme::global_mut(cx); }\n",
+        )
+        .expect("write probe");
+        let hits = scan(&root).expect("scan");
+        assert!(
+            hits.iter().any(|hit| hit.check == theme_write_path::CHECK),
+            "{hits:?}"
+        );
+        std::fs::remove_dir_all(&root).expect("clean probe");
+    }
+}

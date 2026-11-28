@@ -30,8 +30,10 @@
 | `xtask design check`    | `evidence/golden/` 是否全部被索引且哈希一致                       | 退出 1，指出未索引或过期的证据                   |
 
 `design lint --report` 只打印基线，不阻断；`--rule <check-id>` 用于单条调试。
+`just ci` 用 `design lint --deny-warnings` 运行，因此草稿里的裸像素与混排也会阻断；
+本地直接运行 `design lint` 是只看报告的模式。
 `design coverage` 把没有实现的 `enforced_by` 视为失败，除非 `checks.toml` 明确
-写了 `pending = "PR-4|PR-5|PR-6"` 和原因。当前 40 条规则里 15 条有自动门、
+写了 `pending = "PR-4|PR-5|PR-6"` 和原因。当前 40 条规则里 15 条有可执行实现、
 19 条明确 pending、6 条是 prose（由 review checkpoint 承接）。这个数字是状态，
 不是成绩：pending 的规则在对应 PR 落地前不会假装已执行。
 
@@ -71,7 +73,8 @@
 `deferred = "PR-4"`，仍会做 `git apply --check`，防止 fixture 静默腐烂。
 
 `design check` 只校验已经提交的证据索引。PR-3 建立空索引；PR-4 的试点写入首批
-golden，并把 before/after run 检查接到同一个命令上。
+golden，并把 before/after run 检查接到同一个命令上。golden 按 surface 替换而不是
+累积：工作树只保留当前版本的状态图，旧版本留在 git 历史里。
 
 ## 过程工作包
 

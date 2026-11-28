@@ -5,6 +5,9 @@
 # 的文件、缺失的文件和哈希不一致的文件。PR-3 只建立索引；PR-4 的试点写入首批
 # 条目。
 #
+# golden 按 surface 替换而不是累积：工作树只保留当前版本的状态图，旧版本留在
+# git 历史里；不要为同一次修改同时保留多代截图。
+#
 # [[evidence]]
 # id = "approval-dock/pending"
 # path = "docs/design/evidence/golden/approval-dock/pending.png"

@@ -27,6 +27,9 @@ use super::{
 const VALID_LAYERS: [&str; 6] = ["type", "lint", "test", "golden", "ci", "prose"];
 const VALID_VERDICTS: [&str; 3] = ["adopt", "adapt", "reject"];
 const VALID_STAGES: [&str; 3] = ["PR-4", "PR-5", "PR-6"];
+const VALID_DESIGN_COMMANDS: [&str; 7] = [
+    "status", "new", "capture", "lint", "coverage", "selftest", "check",
+];
 const VALID_SOURCE_KINDS: [&str; 6] = [
     "git",
     "web",
@@ -110,11 +113,11 @@ fn execute(root: &Path, today: &str) -> Result<(), String> {
 
     if issues.is_empty() {
         println!(
-            "design coverage: {} source(s), {} disposition(s), {} rule(s) ({} enforced, {} pending, {} prose), {} check(s)",
+            "design coverage: {} source(s), {} disposition(s), {} rule(s) ({} implemented, {} pending, {} prose), {} check(s)",
             sources.sources.len(),
             sources.dispositions.len(),
             catalog.rules.len(),
-            counts.enforced,
+            counts.implemented,
             counts.pending,
             counts.prose,
             checks.checks.len()
@@ -284,7 +287,7 @@ fn check_dispositions(catalog: &Catalog, sources: &Sources, issues: &mut Vec<Iss
 
 #[derive(Default)]
 struct RuleCounts {
-    enforced: usize,
+    implemented: usize,
     pending: usize,
     prose: usize,
 }
@@ -385,22 +388,40 @@ fn check_rule_shape(
     }
 }
 
-fn check_rule_enforcement(
-    root: &Path,
+fn check_mapping(
     rule: &super::catalog::Rule,
-    checks: &Checks,
-    counts: &mut RuleCounts,
+    check: &super::checks::Check,
     issues: &mut Vec<Issue>,
 ) {
-    let Some(check) = checks.check(&rule.enforced_by) else {
+    if !matches!(
+        (rule.layer.as_str(), check.kind.as_str()),
+        ("lint", "lint")
+            | ("test", "test")
+            | ("golden", "golden" | "capture")
+            | ("ci", "ci")
+            | ("type", _)
+    ) {
         issues.push(Issue::new(
             "docs/design/checks.toml",
-            &rule.id,
-            format!("enforced_by {:?} is not in checks.toml", rule.enforced_by),
-            "add a [checks.\"...\"] entry with kind plus impl/name/command, or pending + reason",
+            &check.id,
+            format!(
+                "kind {:?} cannot implement a {:?} rule",
+                check.kind, rule.layer
+            ),
+            "match lint→lint, test→test, golden→golden/capture, ci→ci",
         ));
-        return;
-    };
+    }
+    if !check.is_pending()
+        && check.kind == "lint"
+        && !lint::check_ids().contains(&check.id.as_str())
+    {
+        issues.push(Issue::new(
+            "docs/design/checks.toml",
+            &check.id,
+            "lint check is not wired into design lint",
+            "add the check id to lint::check_ids and dispatch its rule implementation",
+        ));
+    }
     if check
         .rule
         .as_deref()
@@ -417,6 +438,25 @@ fn check_rule_enforcement(
             "set rule to the catalog id, or remove the field for shared checks",
         ));
     }
+}
+
+fn check_rule_enforcement(
+    root: &Path,
+    rule: &super::catalog::Rule,
+    checks: &Checks,
+    counts: &mut RuleCounts,
+    issues: &mut Vec<Issue>,
+) {
+    let Some(check) = checks.check(&rule.enforced_by) else {
+        issues.push(Issue::new(
+            "docs/design/checks.toml",
+            &rule.id,
+            format!("enforced_by {:?} is not in checks.toml", rule.enforced_by),
+            "add a [checks.\"...\"] entry with kind plus impl/name/command, or pending + reason",
+        ));
+        return;
+    };
+    check_mapping(rule, check, issues);
     if check.is_pending() {
         counts.pending += 1;
         let stage = check.pending.as_deref().unwrap_or_default();
@@ -438,7 +478,7 @@ fn check_rule_enforcement(
         }
         return;
     }
-    counts.enforced += 1;
+    counts.implemented += 1;
     match check.kind.as_str() {
         "lint" | "capture" | "golden" => require_file(root, check, issues),
         "test" => {
@@ -460,7 +500,16 @@ fn check_rule_enforcement(
                 ));
             }
         }
-        "ci" if check.command.is_none() => require_file(root, check, issues),
+        "ci" => match check.command.as_deref() {
+            Some(command) if VALID_DESIGN_COMMANDS.contains(&command) => {}
+            Some(command) => issues.push(Issue::new(
+                "docs/design/checks.toml",
+                &check.id,
+                format!("unknown ci command {command:?}"),
+                "use a design subcommand: status, new, capture, lint, coverage, selftest, check",
+            )),
+            None => require_file(root, check, issues),
+        },
         _ => {}
     }
 }
@@ -525,16 +574,32 @@ fn test_exists(root: &Path, name: &str) -> bool {
     let directory = root.join("crates/metis");
     let mut files = Vec::new();
     collect_rust_files(&directory, &mut files);
-    let needle = format!("fn {name}(");
     for file in files {
         let Ok(text) = fs::read_to_string(&file) else {
             continue;
         };
-        for (index, _) in text.match_indices(&needle) {
-            let prefix = &text[index.saturating_sub(800)..index];
-            if prefix.contains("#[test]") || prefix.contains("#[gpui_kit::test]") {
-                return true;
-            }
+        if test_in_text(&text, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn test_in_text(text: &str, name: &str) -> bool {
+    let tokens = lint::lex(text);
+    for index in 0..tokens.len().saturating_sub(2) {
+        if !tokens[index].is_ident("fn")
+            || tokens[index + 1].text != name
+            || !tokens[index + 2].is_punct('(')
+        {
+            continue;
+        }
+        let start = index.saturating_sub(12);
+        let window = &tokens[start..index];
+        if window.iter().any(|token| token.is_punct('#'))
+            && window.iter().any(|token| token.is_ident("test"))
+        {
+            return true;
         }
     }
     false
@@ -598,4 +663,177 @@ fn usage(message: &str) -> ExitCode {
 
 fn print_usage() {
     eprintln!("usage: design coverage [--root <path>] [--today YYYY-MM-DD]");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::design::catalog::{Disposition, Rule, Source};
+    use crate::design::checks::Check;
+
+    fn source(section: &str) -> Source {
+        Source {
+            id: "src".to_owned(),
+            title: "Source".to_owned(),
+            kind: "git".to_owned(),
+            sections: vec![section.to_owned()],
+        }
+    }
+
+    fn rule(id: &str, layer: &str, enforced_by: &str) -> Rule {
+        Rule {
+            id: id.to_owned(),
+            title: "Rule".to_owned(),
+            assertion: "Something checkable".to_owned(),
+            layer: layer.to_owned(),
+            enforced_by: enforced_by.to_owned(),
+            review_checkpoint: None,
+            severity: "error".to_owned(),
+            source: "src#s".to_owned(),
+        }
+    }
+
+    fn check(id: &str, kind: &str) -> Check {
+        Check {
+            id: id.to_owned(),
+            kind: kind.to_owned(),
+            impl_path: Some("crates/xtask/src/design/coverage.rs".to_owned()),
+            name: None,
+            command: None,
+            pending: None,
+            reason: None,
+            rule: None,
+        }
+    }
+
+    #[test]
+    fn missing_disposition_is_an_issue() {
+        let sources = Sources {
+            sources: vec![source("s")],
+            dispositions: Vec::new(),
+        };
+        let mut issues = Vec::new();
+        check_sections(&sources, &mut issues);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].missing.contains("no disposition"));
+    }
+
+    #[test]
+    fn reject_needs_a_reason() {
+        let sources = Sources {
+            sources: vec![source("s")],
+            dispositions: vec![Disposition {
+                source: "src".to_owned(),
+                section: "s".to_owned(),
+                verdict: "reject".to_owned(),
+                why: Some("  ".to_owned()),
+                rules: Vec::new(),
+            }],
+        };
+        let mut issues = Vec::new();
+        check_dispositions(&Catalog::default(), &sources, &mut issues);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.missing.contains("empty why"))
+        );
+    }
+
+    #[test]
+    fn prose_rule_needs_a_checkpoint() {
+        let mut rule = rule("P-1", "prose", "review/x");
+        rule.review_checkpoint = None;
+        let sources = Sources {
+            sources: vec![source("s")],
+            dispositions: Vec::new(),
+        };
+        let mut issues = Vec::new();
+        check_rule_shape(&rule, &mut BTreeSet::new(), &sources, &mut issues);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.missing.contains("review_checkpoint"))
+        );
+    }
+
+    #[test]
+    fn missing_check_is_an_issue() {
+        let rule = rule("L-1", "lint", "missing/check");
+        let mut counts = RuleCounts::default();
+        let mut issues = Vec::new();
+        check_rule_enforcement(
+            Path::new("."),
+            &rule,
+            &Checks::default(),
+            &mut counts,
+            &mut issues,
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.missing.contains("not in checks.toml"))
+        );
+    }
+
+    #[test]
+    fn pending_check_counts_and_needs_a_reason() {
+        let mut check = check("pending/check", "lint");
+        check.pending = Some("PR-5".to_owned());
+        check.reason = None;
+        let checks = Checks {
+            checks: vec![check],
+        };
+        let rule = rule("L-1", "lint", "pending/check");
+        let mut counts = RuleCounts::default();
+        let mut issues = Vec::new();
+        check_rule_enforcement(Path::new("."), &rule, &checks, &mut counts, &mut issues);
+        assert_eq!(counts.pending, 1);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.missing.contains("no reason"))
+        );
+    }
+
+    #[test]
+    fn lint_check_must_be_wired_into_the_scanner() {
+        let checks = Checks {
+            checks: vec![check("design-lint/unwired", "lint")],
+        };
+        let rule = rule("L-1", "lint", "design-lint/unwired");
+        let mut counts = RuleCounts::default();
+        let mut issues = Vec::new();
+        check_rule_enforcement(Path::new("."), &rule, &checks, &mut counts, &mut issues);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.missing.contains("not wired"))
+        );
+    }
+
+    #[test]
+    fn layer_and_kind_must_match() {
+        let checks = Checks {
+            checks: vec![check("design/ci-check", "ci")],
+        };
+        let rule = rule("L-1", "lint", "design/ci-check");
+        let mut counts = RuleCounts::default();
+        let mut issues = Vec::new();
+        check_rule_enforcement(Path::new("."), &rule, &checks, &mut counts, &mut issues);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.missing.contains("cannot implement"))
+        );
+    }
+
+    #[test]
+    fn test_names_are_found_by_tokens_not_byte_windows() {
+        assert!(test_in_text("#[gpui_kit::test]\nfn probe() {}\n", "probe"));
+        assert!(test_in_text(
+            "// 中文注释\n#[test]\nfn probe() {}\n",
+            "probe"
+        ));
+        assert!(!test_in_text("fn probe() {}\n", "probe"));
+    }
 }

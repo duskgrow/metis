@@ -340,14 +340,19 @@ pub fn test_module_mask(tokens: &[Token]) -> Vec<bool> {
             index += 1;
             continue;
         }
-        let Some(open) = tokens[cursor..]
-            .iter()
-            .position(|token| token.is_punct('{'))
-            .map(|offset| cursor + offset)
-        else {
+        // A bracketless `mod tests;` has no body in this file; do not mask the
+        // next product block that happens to start with a brace.
+        let mut open = cursor + 1;
+        if tokens
+            .get(open)
+            .is_some_and(|token| token.kind == Kind::Ident)
+        {
+            open += 1;
+        }
+        if !tokens.get(open).is_some_and(|token| token.is_punct('{')) {
             index += 1;
             continue;
-        };
+        }
         let Some(close) = matching(tokens, open, '{', '}') else {
             index += 1;
             continue;

@@ -49,7 +49,7 @@
 | 3.3 | 裸颜色变红                 | 加一行 `rgb(0x…)`      | `composer.rs:775` 加 `rgb(0x00ff_0000)` 后：TOK-01 两条命中，退出 1；已恢复                                                             | agent |
 | 3.4 | 悬空 enforced_by 变红      | 改一个 ID              | TOK-01 改为 `design-lint/raw-color-missing` 后：`enforced_by ... is not in checks.toml`，退出 1；已恢复                                 | agent |
 | 3.5 | prose 缺 checkpoint 变红   | 删字段                 | 删除 LAY-04 的 `review_checkpoint` 后：`prose rule has no review_checkpoint`，退出 1；已恢复                                            | agent |
-| 3.6 | 未注入时全绿               | `just ci`              | `just ci` 全绿：workspace 276 tests + cli 5 tests；design lint / coverage / selftest 均通过                                             | agent |
+| 3.6 | 未注入时全绿               | `just ci`              | `just ci` 全绿：workspace 276 tests + cli 5 tests；design check / lint(--deny-warnings) / coverage / selftest 均通过                    | agent |
 | 3.7 | allowlist 有 owner/expires | 读文件                 | 6 条均含 owner / reason / expires / match；`design lint --today 2027-03-01` 对 6 条全部报 expired，退出 1                               | agent |
 | 3.8 | Windows 作业通过           | CI 链接                | 未验证：本地无 Windows runner；按约定未开远程 PR，Windows CI 尚未运行                                                                   | agent |
 

@@ -19,7 +19,14 @@ pub fn check(source: &SourceFile, tokens: &[Token], mask: &[bool], hits: &mut Ve
         if !tokens.get(index + 1).is_some_and(|next| next.is_punct('(')) {
             continue;
         }
-        let Some(argument) = tokens.get(index + 2) else {
+        let mut argument_index = index + 2;
+        let negative = tokens
+            .get(argument_index)
+            .is_some_and(|token| token.is_punct('-'));
+        if negative {
+            argument_index += 1;
+        }
+        let Some(argument) = tokens.get(argument_index) else {
             continue;
         };
         if argument.kind != Kind::Number
@@ -31,20 +38,22 @@ pub fn check(source: &SourceFile, tokens: &[Token], mask: &[bool], hits: &mut Ve
         {
             continue;
         }
+        let literal = if negative {
+            format!("-{}", argument.text)
+        } else {
+            argument.text.clone()
+        };
         let text_size = index >= 2
             && tokens[index - 1].is_punct('(')
             && tokens[index - 2].is_ident("text_size");
         let (message, help) = if text_size {
             (
-                format!(
-                    "text_size(px({})) bypasses the typography scale",
-                    argument.text
-                ),
+                format!("text_size(px({literal})) bypasses the typography scale"),
                 "add a font-size token to ThemeTokens and read tokens.metis.*",
             )
         } else {
             (
-                format!("bare pixel px({}) in layout", argument.text),
+                format!("bare pixel px({literal}) in layout"),
                 "use a spacing/radius/density token, or a named layout constant",
             )
         };
@@ -71,13 +80,14 @@ mod tests {
     fn distinguishes_bare_literals_from_named_constants() {
         let source = SourceFile::new(
             "x.rs",
-            "let a = px(12.); let b = px(SIDEBAR_WIDTH); let c = text_size(px(17.));",
+            "let a = px(12.); let b = px(SIDEBAR_WIDTH); let c = text_size(px(17.)); let d = px(-4.);",
         );
         let tokens = lex(&source.text);
         let mask = test_module_mask(&tokens);
         let mut hits = Vec::new();
         check(&source, &tokens, &mask, &mut hits);
-        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits.len(), 3, "{hits:?}");
         assert!(hits.iter().any(|hit| hit.message.contains("text_size")));
+        assert!(hits.iter().any(|hit| hit.message.contains("-4")));
     }
 }

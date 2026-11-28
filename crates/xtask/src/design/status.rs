@@ -82,8 +82,10 @@ fn status(requested: Option<&str>) -> Result<(), String> {
             println!("why: brief.md exists; states/index.json is missing");
         }
         "captured" => {
-            println!("next: (PR-3) cargo run -q -p xtask -- design check --run {canonical}");
-            println!("why: states/index.json exists; the check stage arrives with PR-3");
+            println!("next: (PR-4) cargo run -q -p xtask -- design check --run {canonical}");
+            println!(
+                "why: states/index.json exists; the run-level before/after check arrives with PR-4"
+            );
         }
         _ => {
             println!(

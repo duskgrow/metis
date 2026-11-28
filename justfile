@@ -112,15 +112,20 @@ agent-check:
     cargo run -q -p xtask -- agent-check
 
 # Design gates: static rule lints, catalog/source coverage, and defect selftest.
-# `design lint` is blocking; the existing baseline is pinned in
-# docs/design/lint-allow.toml with an owner and an expiry (`--report` is the
-# bootstrap view and never fails). Coverage resolves every enforced_by through
-# docs/design/checks.toml and rejects missing or expired exceptions.
+# `design lint --deny-warnings` is the CI mode: a new bare pixel or mixed-script
+# string blocks, while the existing baseline is pinned in
+# docs/design/lint-allow.toml with an owner and an expiry. Run `design lint`
+# without the flag for the advisory local view.
 design-lint:
-    cargo run -q -p xtask -- design lint
+    cargo run -q -p xtask -- design lint --deny-warnings
 
 design-coverage:
     cargo run -q -p xtask -- design coverage
+
+# Committed visual evidence must be indexed and hash-consistent. The store is
+# empty until PR-4; the command still runs so the gate is exercised.
+design-check:
+    cargo run -q -p xtask -- design check
 
 # Apply the 12 defect fixtures in a throwaway worktree. Test-backed injections
 # compile the metis test binary, so this is slower than the static gates; it is
@@ -146,7 +151,7 @@ pr-guard pr="":
 
 # Core local quality gate; CI adds platform and hosting checks. The template
 # repository additionally runs bootstrap smoke. pr-preflight also runs dist-check.
-ci: lint test doc deny agent-check design-lint design-coverage design-selftest
+ci: lint test doc deny agent-check design-check design-lint design-coverage design-selftest
     @echo "just ci: all green ✅"
 
 # Add an internal crate (unpublished by default; rules in CONTRIBUTING.md "Adding a crate")
