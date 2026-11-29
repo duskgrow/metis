@@ -962,6 +962,8 @@ impl Render for Composer {
                     call.approval,
                     can_approve,
                 ),
+                show_source: self.connection == ConnectionState::Online
+                    && matches!(call.approval, ApprovalState::Pending | ApprovalState::Stale),
                 call,
                 generation: self.generation,
                 can_approve,

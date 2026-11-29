@@ -26,6 +26,9 @@ pub(super) struct DockContext {
     pub(super) call: ToolCallProjection,
     pub(super) generation: u64,
     pub(super) can_approve: bool,
+    /// The source link is local navigation: the brief offers it only while the
+    /// call is still pending or expired, and only while the Host is reachable.
+    pub(super) show_source: bool,
     pub(super) heading: SharedString,
     pub(super) notice: Option<SharedString>,
     pub(super) focus: FocusHandle,
@@ -71,15 +74,15 @@ pub(super) fn render(dock: &DockContext, cx: &mut Context<Composer>) -> AnyEleme
                                 .text_color(tokens.metis.foreground_secondary)
                                 .child(Label::new(format!("{}\n{}", call.title, call.arguments))),
                         )
-                        .child(
+                        .children(dock.show_source.then(|| {
                             Button::new(format!("approval-source-{call_id}"))
                                 .ghost()
                                 .label("View tool call")
-                                .dropdown_caret(true)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.reveal_tool_call(&source_call, window, cx);
-                                })),
-                        ),
+                                }))
+                                .into_any_element()
+                        })),
                 )
                 .children(call.cwd.clone().map(|cwd| {
                     div()

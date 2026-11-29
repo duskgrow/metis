@@ -2203,6 +2203,66 @@ fn approval_source_reveals_offscreen_tool_and_restores_its_logical_focus(cx: &mu
     });
 }
 
+#[gpui_kit::test]
+fn approval_source_link_is_offered_only_in_pending_and_stale(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview(cx, pending_preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("approval-source-call-1").is_some(),
+            "a pending approval can still reveal its source call"
+        );
+    });
+
+    let mut stale = pending_preview();
+    let TimelineItem::Tool(call) = &mut Rc::make_mut(&mut stale.sessions[0].items)[2] else {
+        panic!("tool fixture");
+    };
+    call.approval = ApprovalState::Stale;
+    replace(&mut cx, &view, stale);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("approval-source-call-1").is_some(),
+            "an expired approval stays inspectable"
+        );
+    });
+
+    let mut offline = pending_preview();
+    offline.sessions[0].connection = ConnectionState::Offline;
+    replace(&mut cx, &view, offline);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("approval-source-call-1").is_none(),
+            "offline hides the source action instead of mixing it with disabled decisions"
+        );
+        assert_eq!(window.find("approval-allow-call-1").disabled(), Some(true));
+        let painted = test_support::texts(window);
+        assert!(
+            painted
+                .iter()
+                .any(|text| text.text().contains("Notice: The Host is offline")),
+            "the offline dock must still explain why it cannot decide: {painted:?}"
+        );
+    });
+
+    let mut submitting = pending_preview();
+    let TimelineItem::Tool(call) = &mut Rc::make_mut(&mut submitting.sessions[0].items)[2] else {
+        panic!("tool fixture");
+    };
+    call.approval = ApprovalState::Submitting;
+    replace(&mut cx, &view, submitting);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("approval-source-call-1").is_none(),
+            "a submitted decision hides the source action with the rest of the decision row"
+        );
+    });
+}
+
 #[test]
 fn startup_diagnostics_bound_large_remote_errors_at_a_utf8_boundary() {
     let error = LocalSessionError::Client {
