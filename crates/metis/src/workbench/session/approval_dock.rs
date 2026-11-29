@@ -109,6 +109,11 @@ pub(super) fn render(dock: &DockContext, cx: &mut Context<Composer>) -> AnyEleme
 
 fn actions(dock: &DockContext, call_id: &str, cx: &mut Context<Composer>) -> AnyElement {
     let can_approve = dock.can_approve;
+    // The component library fades disabled labels to `muted_foreground` at 50%
+    // opacity, which lands under 3:1 on the disabled decision surfaces. Keep the
+    // muted token at full opacity; the dimmed surface and the visible Notice
+    // still carry the disabled state.
+    let disabled_foreground = dock.tokens.projected.muted_foreground;
     let expected_generation = dock.generation;
     let allow_call = dock.call.key.clone();
     let reject_call = dock.call.key.clone();
@@ -119,6 +124,9 @@ fn actions(dock: &DockContext, call_id: &str, cx: &mut Context<Composer>) -> Any
             Button::new(format!("approval-reject-{call_id}"))
                 .label("Reject")
                 .disabled(!can_approve)
+                .when(!can_approve, |button| {
+                    button.text_color(disabled_foreground)
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.decide(
                         reject_call.clone(),
@@ -133,6 +141,9 @@ fn actions(dock: &DockContext, call_id: &str, cx: &mut Context<Composer>) -> Any
                 .primary()
                 .label("Allow once")
                 .disabled(!can_approve)
+                .when(!can_approve, |button| {
+                    button.text_color(disabled_foreground)
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.decide(
                         allow_call.clone(),
