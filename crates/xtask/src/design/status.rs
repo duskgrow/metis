@@ -37,7 +37,7 @@ fn status(requested: Option<&str>) -> Result<(), String> {
     let canonical = match resolve_run(&root, requested) {
         Ok(slug) => slug,
         Err(error) => {
-            if requested.is_some() {
+            if requested.is_some() || !error.starts_with("missing: no design run") {
                 return Err(error);
             }
             println!("phase: none");
@@ -45,7 +45,7 @@ fn status(requested: Option<&str>) -> Result<(), String> {
                 "next: cargo run -q -p xtask -- design new <slug> --surface workbench --kind pattern"
             );
             println!(
-                "why: no design run exists under {}",
+                "why: no design run exists under {}; use --kind local for a one-state check",
                 state::runs_dir(&root).display()
             );
             return Ok(());
@@ -60,12 +60,13 @@ fn status(requested: Option<&str>) -> Result<(), String> {
             None
         }
     };
-    let derived = if state.as_ref().is_some_and(|state| {
-        state
-            .required_states
-            .iter()
-            .all(|name| run.join("states").join(name).join("shot.png").is_file())
-    }) {
+    if let Some(state) = &state {
+        check_brief(&run, state)?;
+    }
+    let derived = if state
+        .as_ref()
+        .is_some_and(|state| state.artifact("capture").is_some())
+    {
         "captured"
     } else if run.join("brief.md").is_file() {
         "brief"
@@ -73,19 +74,27 @@ fn status(requested: Option<&str>) -> Result<(), String> {
         "none"
     };
     let recorded = state.as_ref().map_or("none", |state| state.phase.as_str());
+    let kind = state
+        .as_ref()
+        .map_or("pattern", |state| state.kind.as_str());
     let phase = later_phase(recorded, derived);
     println!("phase: {phase}");
     match phase {
         "brief" => {
             println!(
-                "next: cargo run -q -p xtask -- design capture --run {canonical} --all-states"
+                "next: fill {} if needed, then cargo run -q -p xtask -- design capture --run {canonical} --all-states",
+                run.join("brief.md").display()
             );
-            println!("why: brief.md exists; states/index.json is missing");
+            println!("why: no capture matches the current brief");
+        }
+        "captured" if kind != "pattern" => {
+            println!("next: none; the capture is the deliverable for a {kind} run");
+            println!("why: pick, review, gates, and promote apply to pattern runs");
         }
         "captured" => {
             println!("next: cargo run -q -p xtask -- design check --run {canonical}");
             println!(
-                "why: all required states have screenshots; the run-level check validates pick, gates, polish, and review"
+                "why: the capture matches the current brief and all required states; the run-level check validates pick, gates, polish, and review"
             );
         }
         "picked" => {
@@ -110,9 +119,6 @@ fn status(requested: Option<&str>) -> Result<(), String> {
             );
             println!("why: neither brief.md nor states/index.json exists");
         }
-    }
-    if let Some(state) = &state {
-        check_brief(&run, state)?;
     }
     Ok(())
 }
@@ -143,8 +149,8 @@ fn check_brief(run: &Path, state: &State) -> Result<(), String> {
         let actual = sha256_file(&brief)?;
         if actual != recorded.sha256 {
             return Err(format!(
-                "missing: brief.md hash matches state.json (recorded {}, actual {})\nrun: restore brief.md or recreate the run state",
-                recorded.sha256, actual
+                "missing: brief.md hash matches state.json (recorded {}, actual {})\nrun: restore brief.md, or refresh the recorded hash: cargo run -q -p xtask -- design new {} --refresh-brief",
+                recorded.sha256, actual, state.slug
             ));
         }
     }

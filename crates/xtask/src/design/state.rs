@@ -128,6 +128,10 @@ impl State {
         self.artifacts.retain(|(key, _)| key != name);
         self.artifacts.push((name.to_owned(), artifact));
     }
+
+    pub fn remove_artifact(&mut self, name: &str) {
+        self.artifacts.retain(|(key, _)| key != name);
+    }
 }
 
 fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -196,7 +200,7 @@ pub fn resolve_run(root: &Path, requested: Option<&str>) -> Result<String, Strin
         )),
         [slug] => Ok(slug.clone()),
         _ => Err(format!(
-            "missing: multiple design runs; pass --run\nrun: cargo run -q -p xtask -- design status --run <slug>\nfound: {}",
+            "missing: multiple design runs; pass --run\nrun: cargo run -q -p xtask -- design status --run <slug>\nnew: cargo run -q -p xtask -- design new <slug> --surface <surface> --kind pattern|local\nfound: {}",
             runs.join(", ")
         )),
     }

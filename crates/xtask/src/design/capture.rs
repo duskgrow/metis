@@ -181,6 +181,14 @@ fn capture_run(
     }
     let mut state = State::load(&state_path)?;
     check_brief(root, &run, &state)?;
+    let brief = sha256_file(&run.join("brief.md"))?;
+    state.set_artifact(
+        "brief",
+        Artifact {
+            path: "brief.md".to_owned(),
+            sha256: brief,
+        },
+    );
     let states = if all_states {
         state.required_states.clone()
     } else if !selected.is_empty() {
@@ -307,7 +315,10 @@ fn check_brief(root: &Path, run: &Path, state: &State) -> Result<(), String> {
                     "brief.md hash matches state.json (recorded {}, actual {})",
                     recorded.sha256, actual
                 ),
-                "restore brief.md or recreate the run state",
+                &format!(
+                    "restore brief.md, or refresh the recorded hash: cargo run -q -p xtask -- design new {} --refresh-brief",
+                    state.slug
+                ),
             ));
         }
     }

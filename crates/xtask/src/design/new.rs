@@ -1,6 +1,10 @@
 //! `design new <slug>`: create a run with a brief template and state.
+//!
+//! A freshly created template is not recorded in `state.json`: the author edits
+//! it first, and the first `capture` records the authored hash. `--refresh-brief`
+//! updates that hash after an intentional edit without discarding the run.
 
-use std::{fs, process::ExitCode};
+use std::{fs, path::Path, process::ExitCode};
 
 use super::state::{
     self, Artifact, State, required_states_for, run_dir, sha256_file, validate_slug, workspace_root,
@@ -11,6 +15,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut surface = "workbench".to_owned();
     let mut kind = "pattern".to_owned();
     let mut states: Option<Vec<String>> = None;
+    let mut refresh_brief = false;
     let mut arguments = args.iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -32,6 +37,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 };
                 states = Some(value.split(',').map(str::trim).map(str::to_owned).collect());
             }
+            "--refresh-brief" => refresh_brief = true,
             "-h" | "--help" => {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -44,7 +50,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let Some(slug) = slug else {
         return usage("missing run slug");
     };
-    match create(&slug, &surface, &kind, states.as_deref()) {
+    match create(&slug, &surface, &kind, states.as_deref(), refresh_brief) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
@@ -53,14 +59,24 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-fn create(slug: &str, surface: &str, kind: &str, states: Option<&[String]>) -> Result<(), String> {
+fn create(
+    slug: &str,
+    surface: &str,
+    kind: &str,
+    states: Option<&[String]>,
+    refresh_brief: bool,
+) -> Result<(), String> {
     validate_slug(slug)?;
     let root = workspace_root();
     let run = run_dir(&root, slug);
     let state_path = run.join("state.json");
+    let brief_path = run.join("brief.md");
     if state_path.exists() {
+        if refresh_brief {
+            return refresh_brief_hash(slug, &brief_path, &state_path);
+        }
         return Err(format!(
-            "run {slug:?} already exists at {}\nrun: cargo run -q -p xtask -- design status --run {slug}",
+            "run {slug:?} already exists at {}\nrun: cargo run -q -p xtask -- design status --run {slug}\nrefresh: cargo run -q -p xtask -- design new {slug} --refresh-brief",
             run.display()
         ));
     }
@@ -81,8 +97,8 @@ fn create(slug: &str, surface: &str, kind: &str, states: Option<&[String]>) -> R
         }
     };
     fs::create_dir_all(&run).map_err(|err| format!("create {}: {err}", run.display()))?;
-    let brief_path = run.join("brief.md");
-    if !brief_path.exists() {
+    let brief_existed = brief_path.is_file();
+    if !brief_existed {
         fs::write(
             &brief_path,
             brief_template(slug, surface, kind, &required_states),
@@ -90,6 +106,17 @@ fn create(slug: &str, surface: &str, kind: &str, states: Option<&[String]>) -> R
         .map_err(|err| format!("write {}: {err}", brief_path.display()))?;
     }
     let brief = sha256_file(&brief_path)?;
+    let artifacts = if brief_existed {
+        vec![(
+            "brief".to_owned(),
+            Artifact {
+                path: "brief.md".to_owned(),
+                sha256: brief,
+            },
+        )]
+    } else {
+        Vec::new()
+    };
     let state = State {
         slug: slug.to_owned(),
         phase: "brief".to_owned(),
@@ -97,17 +124,42 @@ fn create(slug: &str, surface: &str, kind: &str, states: Option<&[String]>) -> R
         kind: kind.to_owned(),
         commit: state::git_commit(&root),
         required_states,
-        artifacts: vec![(
-            "brief".to_owned(),
-            Artifact {
-                path: "brief.md".to_owned(),
-                sha256: brief,
-            },
-        )],
+        artifacts,
     };
     state.write(&state_path)?;
-    println!("created: {}", brief_path.display());
+    if brief_existed {
+        println!("kept: {}", brief_path.display());
+    } else {
+        println!("created: {}", brief_path.display());
+    }
     println!("created: {}", state_path.display());
+    println!(
+        "next: fill {}\nthen: cargo run -q -p xtask -- design capture --run {slug} --all-states",
+        brief_path.display()
+    );
+    Ok(())
+}
+
+fn refresh_brief_hash(slug: &str, brief_path: &Path, state_path: &Path) -> Result<(), String> {
+    if !brief_path.is_file() {
+        return Err(format!(
+            "missing: {}\nrun: write the brief, then retry",
+            brief_path.display()
+        ));
+    }
+    let mut state = State::load(state_path)?;
+    let brief = sha256_file(brief_path)?;
+    "brief".clone_into(&mut state.phase);
+    state.remove_artifact("capture");
+    state.set_artifact(
+        "brief",
+        Artifact {
+            path: "brief.md".to_owned(),
+            sha256: brief,
+        },
+    );
+    state.write(state_path)?;
+    println!("refreshed: {}", brief_path.display());
     println!("next: cargo run -q -p xtask -- design capture --run {slug} --all-states");
     Ok(())
 }
@@ -127,6 +179,9 @@ fn usage(message: &str) -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: design new <slug> [--surface <surface>] [--kind pattern|baseline|local] [--states a,b]"
+        "usage: design new <slug> [--surface <surface>] [--kind pattern|baseline|local] [--states a,b] [--refresh-brief]"
+    );
+    eprintln!(
+        "  --refresh-brief  re-record the brief hash of an existing run after an intentional edit"
     );
 }

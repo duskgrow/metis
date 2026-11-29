@@ -34,9 +34,22 @@ pub(super) fn validate(root: &Path, slug: &str, require_review: bool) -> Result<
     }
     let state_path = run.join("state.json");
     let state = super::state::State::load(&state_path)?;
+    if state.artifact("capture").is_none() {
+        return Err(format!(
+            "missing: a capture for run {slug:?} (the brief or required states changed)\nrun: cargo run -q -p xtask -- design capture --run {slug} --all-states"
+        ));
+    }
+    let pattern = state.kind == "pattern";
     let mut issues = Vec::new();
     check_brief(&run, &state, &mut issues);
     check_states(&run, &state, &mut issues);
+    if !pattern {
+        return if issues.is_empty() {
+            Ok(())
+        } else {
+            report(&issues)
+        };
+    }
     let pick = check_pick(&run, &mut issues);
     check_gates(&run, &state, &mut issues);
     check_polish(&run, require_review, &mut issues);
@@ -69,7 +82,10 @@ fn check_brief(run: &Path, state: &super::state::State, issues: &mut Vec<Issue>)
                     "sha256 {actual} does not match state.json {}",
                     recorded.sha256
                 ),
-                "restore brief.md or rebuild the run state; the brief is the recorded intent",
+                format!(
+                    "restore brief.md, or refresh the recorded hash: cargo run -q -p xtask -- design new {} --refresh-brief",
+                    state.slug
+                ),
             ),
             Err(error) => push(issues, "brief.md", error, "make the brief readable"),
         }
