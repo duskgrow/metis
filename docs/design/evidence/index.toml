@@ -199,5 +199,77 @@ run = "approval-dock"
 commit = "6a91a6e4afb0fa34bde2bea956f90c009a93d3f5"
 captured_at = "2026-11-29"
 
+[[evidence]]
+id = "composer/default.bounds.txt"
+path = "docs/design/evidence/golden/composer/default.bounds.txt"
+sha256 = "6b3aca0e154284cff2e7dc53111fa255f555fec2cee8e4fc8cc46b8a69448699"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/default.elements.json"
+path = "docs/design/evidence/golden/composer/default.elements.json"
+sha256 = "e01831a280248ce60c585530f23828b7abe36c83c2f3a9f4cb4bf1c9915e6ae9"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/default.png"
+path = "docs/design/evidence/golden/composer/default.png"
+sha256 = "d30adbd6b9d9a6a81c5394944db533c8dd83fea0b018386a36919b3e87ea7b0f"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/pending.bounds.txt"
+path = "docs/design/evidence/golden/composer/pending.bounds.txt"
+sha256 = "7c7c00e7a88ac97213e3e5b82785970f6b7ef34d44b6daaf1c190cb54943e44e"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/pending.elements.json"
+path = "docs/design/evidence/golden/composer/pending.elements.json"
+sha256 = "4a59a8e3ecb4b31c18ea4475aa389105c7cad756c9a5d1156330c14e6daa97b2"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/pending.png"
+path = "docs/design/evidence/golden/composer/pending.png"
+sha256 = "92d43d70b798ac449e2ebb126fd90cd8fb848e3ea510eb8a7ac6bcd6eb59c59e"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/queue.bounds.txt"
+path = "docs/design/evidence/golden/composer/queue.bounds.txt"
+sha256 = "2d5afe0bdc2085fbfcd1bc254cc0d4045d60a865fede1e348b1066eb8af6b7b4"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/queue.elements.json"
+path = "docs/design/evidence/golden/composer/queue.elements.json"
+sha256 = "c35686ba333e10bd7a8d08b1a69b1130fb9601d156d79c30173c4a31207b3272"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/queue.png"
+path = "docs/design/evidence/golden/composer/queue.png"
+sha256 = "b044a83b1b1fd12c3e66f640eee3d33015eced720b30762f49b91796cf988950"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
 [meta]
 schema = 1

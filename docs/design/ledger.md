@@ -57,3 +57,11 @@
 - 密度: 高：metadata 字号与紧凑行距；最小窗口与 125%/150% 下 dock 自身不重叠（150% 整窗溢出来自 composer 高度策略）
 - 强调: Allow once 用 primary，Reject 次之；Reason / Notice 用文字标签，Notice 为 muted、Reason 为 secondary；禁用动作保留完整 muted 标签；源链接在决策下方、与决策表面同一右缘，只在 pending/stale 且 Host 可达时出现
 - 证据: docs/design/evidence/approval-dock.json
+
+## composer · 2026-11-29
+
+- surface: composer
+- 构图: composer 按内容贴底：timeline 吸收剩余高度，dock → queue/输入卡片 → stats 页脚；没有固定预留
+- 密度: 高：body 按内容取高，上限由 240px timeline 与窗口推导；125%/150% 随内容增长、不裁切
+- 强调: Allow once 为 primary；输入卡片是唯一输入表面；stats 为固定页脚、命中高度 24px；长 queue 只滚动 body
+- 证据: docs/design/evidence/composer.json
