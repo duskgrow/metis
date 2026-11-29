@@ -81,12 +81,20 @@
 
 ## S5 · 规范化（PR-5）
 
-| #   | 检查点                        | 怎么验证      | 证据 | 判定  |
-| --- | ----------------------------- | ------------- | ---- | ----- |
-| 5.1 | 新会话只读 skill 能跑 capture | 开新会话实测  |      | agent |
-| 5.2 | skill ≤120 行                 | `wc -l`       |      | agent |
-| 5.3 | 命令都存在                    | `agent-check` |      | agent |
-| 5.4 | PR 模板被真实使用             | 一个 PR 链接  |      | human |
+| #   | 检查点                        | 怎么验证      | 证据                                                                                                                                                                                                                                                                                                        | 判定  |
+| --- | ----------------------------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
+| 5.1 | 新会话只读 skill 能跑 capture | 开新会话实测  | 两个无上文子代理：第一个按 skill 建 run、填 brief 后发现 `design new` 记录的是空模板哈希，`capture` 必失败；修复为首次 capture 记录 authored brief 后，第二个子代理从 skill 独立建 `skill-smoke-2`、填 brief、`capture --all-states` 成功（default 43 elements，deterministic yes），`status` 报 `captured` | agent |
+| 5.2 | skill ≤120 行                 | `wc -l`       | `wc -l .agents/skills/workbench-ui/SKILL.md` → 105                                                                                                                                                                                                                                                          | agent |
+| 5.3 | 命令都存在                    | `agent-check` | `agent-check` 绿：9 skills、10 design commands；每个 `design <sub> --help` 退出 0；临时加入 `cargo xtask design nope` 时报告 `unknown design subcommand`                                                                                                                                                    | agent |
+| 5.4 | PR 模板被真实使用             | 一个 PR 链接  | 未验证：按约定不发远程 PR；模板段待维护者批准后加入，真实 PR 使用留待下一次提交                                                                                                                                                                                                                             | human |
+
+> PR-5 交付记录：`workbench-ui` 重写为入口（分类、`design status`、三条硬规则、
+> 规则索引），`AGENTS.md` 只加一行指针；`agent-check` 扫描 skill 与 AGENTS.md
+> 中的 `cargo xtask design …` 并逐个 `--help` 验证；`design new` 不再记录空
+> 模板哈希，首次 `capture` 记录 authored brief，新增 `--refresh-brief`；`status`
+> 在多 run 时给出 `--run` / `new` 两条路径，local / baseline 不再进入 pattern 门。
+> 两个无上文子代理实测：第一个复现并定位了 brief 哈希缺陷，修复后第二个独立
+> 完成 capture。S5.4 的 PR 模板段待维护者批准。
 
 ## S6 · 复制（PR-6）
 

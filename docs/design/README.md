@@ -24,19 +24,19 @@
 
 `just ci` 在原有检查之后运行三条设计门：
 
-| 命令                    | 检查什么                                                                                                   | 失败时                                           |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| `xtask design lint`     | `workbench/**` 的裸颜色、裸像素、图标名称、主题写路径、滚动、混排                                          | 退出 1，输出 `file:line RULE-ID`                 |
-| `xtask design coverage` | 来源章节 ↔ 处置、规则 ↔ check、prose checkpoint、例外有效期                                                | 退出 1，按文件 / 条目 / 缺什么 / 怎么补 四段输出 |
-| `xtask design selftest` | 12 个缺陷注入是否被对应门捕获                                                                              | 自动捕获 < 10 或 patch 失效时退出 1              |
-| `xtask design check`    | 无参数：`evidence/golden/` 是否全部被索引且哈希一致；`--run`：四状态、pick、结构门、before/after 与 review | 退出 1，指出缺什么与下一步                       |
+| 命令                    | 检查什么                                                                                                                                     | 失败时                                           |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `xtask design lint`     | `workbench/**` 的裸颜色、裸像素、图标名称、主题写路径、滚动、混排                                                                            | 退出 1，输出 `file:line RULE-ID`                 |
+| `xtask design coverage` | 来源章节 ↔ 处置、规则 ↔ check、prose checkpoint、例外有效期                                                                                  | 退出 1，按文件 / 条目 / 缺什么 / 怎么补 四段输出 |
+| `xtask design selftest` | 12 个缺陷注入是否被对应门捕获                                                                                                                | 自动捕获 < 10 或 patch 失效时退出 1              |
+| `xtask design check`    | 无参数：`evidence/golden/` 是否全部被索引且哈希一致；`--run`：brief 与采集匹配；pattern run 再加四状态、pick、结构门、before/after 与 review | 退出 1，指出缺什么与下一步                       |
 
 `design lint --report` 只打印基线，不阻断；`--rule <check-id>` 用于单条调试。
 `just ci` 用 `design lint --deny-warnings` 运行，因此草稿里的裸像素与混排也会阻断；
 本地直接运行 `design lint` 是只看报告的模式。
 `design coverage` 把没有实现的 `enforced_by` 视为失败，除非 `checks.toml` 明确
-写了 `pending = "PR-4|PR-5|PR-6"` 和原因。当前 40 条规则里 23 条有可执行实现、
-11 条明确 pending、6 条是 prose（由 review checkpoint 承接）。这个数字是状态，
+写了 `pending = "PR-4|PR-5|PR-6"` 和原因。当前 40 条规则里 24 条有可执行实现、
+10 条明确 pending、6 条是 prose（由 review checkpoint 承接）。这个数字是状态，
 不是成绩：pending 的规则在对应 PR 落地前不会假装已执行。STA-07（选中态形状）
 属于 navigation surface，随第二个 surface 的试点（PR-6）落地。
 
@@ -57,6 +57,15 @@
 这些是启发式，可能漏报。它们的目标是让常见退化为构建失败，而不是替代编译期
 类型和人工评审。新增语法或新组件时，先补 fixture 再改规则。
 
+## 运行状态
+
+`design new` 只生成 brief 模板，不把空模板的哈希写进 `state.json`；第一次
+`capture` 才记录作者写好的 brief。capture 之后再改 brief 必须用
+`design new <slug> --refresh-brief` 显式刷新，并重新 capture；刷新会清掉
+capture 标记，`check --run` 在重新采集前拒绝验证。`local` 与 `baseline` run
+只校验 brief 与状态采集，pick、结构门、before/after 与 review 只属于 pattern
+run。
+
 ## 例外
 
 `lint-allow.toml` 的每一条都必须有 `rule`、`file`、`owner`、`reason`、
@@ -72,8 +81,9 @@
 
 `design selftest` 在 `target/design/selftest/worktree` 建一个 detached worktree，
 同步当前工作树（未提交时也成立），逐个应用 `fixtures/defects/*.patch`，运行
-对应 check，要求它以预期规则 ID 或测试名失败。视觉类注入 05 / 10 标记
-`deferred = "PR-4"`，仍会做 `git apply --check`，防止 fixture 静默腐烂。
+对应 check，要求它以预期规则 ID 或测试名失败。尚未落地的注入（当前只有
+`05-selection-left-bar`，属于 navigation surface）标记 `deferred = "PR-6"`，仍会做
+`git apply --check`，防止 fixture 静默腐烂。
 
 `design check` 无参数时只校验已提交的证据索引。`--run <slug>` 校验一次
 试点的完整链：四状态截图与确定性、pick 原话与方向距离、bounds/最小窗口/
@@ -89,5 +99,5 @@ PR-2 到 PR-6 的工单、检查点和调研依据在
 新会话从那里的 [`RESUME.md`](../research/design-evidence-loop/RESUME.md) 开始。
 它是 2026-11-28 的过程证据，不是规则正本；当前规则与处置以本目录的 TOML 为准。
 
-当前状态：PR-1 到 PR-4 已完成并本地提交；审批 dock 的 golden、账本与
-ADR 0015 已入库，下一步 PR-5（把流程写进入口）。
+当前状态：PR-1 到 PR-5 已完成并本地提交；审批 dock 的 golden、账本与
+ADR 0015 已入库，下一个试点是 tool-call 卡（PR-6）。

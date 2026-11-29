@@ -10,10 +10,11 @@
 | 分支    | `main`                                                                                                                             |
 | PR-1    | 已完成：`e3d4f03`（规则与 ADR）、`870ff7e`、`7641dac`、`91d8bec`                                                                   |
 | PR-4    | 已完成并本地提交：`3066b4b`（三方向）、`c920847`（收敛方向 A）、`01a40ce`（固定 dock）；门禁、pick/packet/promote 与证据在收尾提交 |
-| 验证    | PR-4 `just ci` 全绿；`design check --run approval-dock` 通过；selftest 11 自动捕获 / 1 deferred（05 → PR-6）                       |
+| PR-5    | 主体已完成：skill 入口、AGENTS 指针、agent-check 命令校验、brief 哈希时序修复与 `--refresh-brief`；PR 模板段待维护者批准           |
+| 验证    | PR-4 `just ci` 全绿；PR-5 `just ci` 全绿；两个无上文子代理实测，修复后第二个独立完成 `skill-smoke-2` capture                       |
 | 远程 PR | 无；按约定由维护者本地审核，agent 不 push、不开 PR                                                                                 |
-| 检查点  | S0–S4 完成（S3.8 Windows 未运行，不能写成通过）；S5 起空白                                                                         |
-| 下一步  | PR-5：把流程写进入口（`workbench-ui` skill、PR 模板、agent-check）                                                                 |
+| 检查点  | S0–S5 完成（S3.8 Windows 未运行；S5.4 PR 模板待批准，不能写成完成）；S6 起空白                                                     |
+| 下一步  | PR-6：tool-call 卡第二 surface、四个指标、allowlist 清理                                                                           |
 
 ## 2. 新会话阅读顺序
 
@@ -71,10 +72,11 @@ git --no-pager log --oneline -3
 direnv exec . cargo run -q -p xtask -- design status --run approval-dock
 ```
 
-PR-4 已提供 `pick`、`packet`、`check --run` 与 `promote`；下一次试点从
-`design new`、三个方向、`design pick`（维护者原话）开始。PR-5 从
-[`work-orders/04-pilot-and-rollout.md`](work-orders/04-pilot-and-rollout.md) §2
-进入。STA-07（选中态形状）仍 deferred 到 PR-6。
+PR-4 已提供 `pick`、`packet`、`check --run` 与 `promote`。PR-5 已把入口写进
+`workbench-ui`、`AGENTS.md` 与 `agent-check`，并修复首次 capture 前的 brief
+哈希时序。PR-6 从
+[`work-orders/04-pilot-and-rollout.md`](work-orders/04-pilot-and-rollout.md) §3
+进入（tool-call 卡第二 surface）。STA-07（选中态形状）仍 deferred 到 PR-6。
 
 ## 7. 维护规则
 

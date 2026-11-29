@@ -1,114 +1,105 @@
 ---
 name: workbench-ui
-description: "Use when designing, implementing, or reviewing Metis workbench UI/UX — layouts, components, themes, tokens, actions, interactions, states, or product-facing copy. Applies a proportional, lightweight process: local changes need no design brief; new reusable or cross-surface semantics and interaction patterns need at most a one-page brief. Existing ADR and release rules govern public contracts. Not for headless-only work or isolated GPUI integration smoke tests without product UI."
+description: "Use when designing, implementing, or reviewing Metis workbench UI/UX — layouts, components, themes, tokens, actions, interactions, states, or product-facing copy. Local changes need no design brief; new reusable or cross-surface semantics and interaction patterns use the design evidence loop. Not for headless-only work or isolated GPUI smoke tests without product UI."
 ---
 
 # Workbench UI
 
-Use this procedure from the start of a UI task and again at review. The goal is
-consistent daily decisions without turning every small change into a design
+Use this from the start of a workbench UI task, and again before review. The
+goal is consistent daily decisions without turning every change into a design
 project.
 
-Canonical product rules live in
-[Workbench experience](../../../docs/workbench-experience.md). Native verification
-and visual-evidence boundaries live in the
-[Workbench component contracts](../../../docs/workbench-component-contracts.md).
-Dated evidence lives in the [UI/UX research](../../../docs/research/workbench-uiux.md);
-do not copy the research into new documents. GPUI dependency boundaries remain
-governed by ADR-0006.
+## 1. Classify the change
 
-## 1. Classify once (use the highest applicable level)
+Ask: **does this introduce or change reusable or cross-surface user semantics,
+or an interaction contract?**
 
-| Level           | Examples                                                                                                                                                                                     | Required process                                                                                                                                                                 |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Local**       | Fix an existing pattern; wire one action; add a one-off component or local state; add an instance of an existing semantic; adjust a style using existing tokens                              | No separate design brief. Record the user task, existing pattern, affected states, and validation in the normal PR.                                                              |
-| **New pattern** | Introduce or change reusable/cross-surface user semantics or interaction contracts: a shared component/pattern, navigation/layout, cross-surface action/state semantics, or a theme contract | Write at most a one-page brief before final implementation. Get one experience-focused and one engineering-focused review; the same maintainer may perform both in a small team. |
+| Level           | Examples                                                                                                         | Required process                                                                                                                                             |
+| --------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Local**       | Fix an existing pattern; wire one action; add a one-off component or local state; use an existing semantic token | No design brief. Record the task, existing pattern, affected states, and validation in the PR.                                                               |
+| **New pattern** | A shared component/pattern, navigation/layout, cross-surface action/state semantics, or a theme contract         | Use the design evidence loop in §2. Write at most a one-page brief; produce three real variants; stop for the maintainer's pick before final implementation. |
 
-The classification question is: **does this introduce or change reusable or
-cross-surface user semantics or an interaction contract?** If not, it is Local.
-Existing ADR, semver, and release rules govern public contracts independently;
-this procedure does not add another tier for them.
+Existing ADR, semver, and release rules apply independently. A smoke example
+becomes a New pattern only when it becomes the basis for a product pattern.
 
-Headless-only and isolated component integration tests stay outside this
-process. If a smoke example becomes the basis for a product pattern, classify
-it at that point.
+## 2. Start with the run state
 
-## 2. Before implementation
+Run these from the repo root. In a bare agent shell, prefix commands with
+`direnv exec .` so the flake toolchain loads (AGENTS.md Environment).
 
-For **Local**, identify the existing pattern and only the states affected by the
-fix. No meeting, standalone document, or full-page redesign is required.
+```sh
+cargo xtask design status
+```
 
-For **New pattern**, keep the brief to at most one page (in the issue, PR, or
-linked design artifact). Answer only applicable prompts; the page is a limit,
-not a target:
+`status` prints `phase`, `next:`, and `why:`. For an existing run, follow the
+printed `next:` (and any `then:`) lines; the tool refuses steps whose inputs are
+missing. When `status` reports multiple runs, pass `--run <slug>` to inspect
+one; exit 1 with `missing: multiple design runs` is expected, not a broken
+tool. For a new task, create a run with `design new`.
 
-1. User task and the problem with the current experience.
-2. Representative content and the states that matter, including failure and
-   recovery where applicable.
-3. Existing components/patterns considered and why they are insufficient.
-4. Proposed behavior, keyboard/focus path, and asynchronous-update behavior.
-5. Semantic tokens or the reason a new token is necessary.
-6. Accessibility, theme/density, and long-content pressure checks.
-7. Validation and, for a temporary exception, its scope and removal condition.
+With no run for your task, create one; §1 decides the kind (the command hint's
+`--kind pattern` is only a default):
 
-A prototype is optional: choose the cheapest artifact that answers the open
-question. Do not require high-fidelity mockups when a state flow or code probe
-is sufficient.
+```sh
+# New pattern
+cargo xtask design new <slug> --surface workbench --kind pattern
+# Local one-state check
+cargo xtask design new <slug> --surface workbench --kind local
+```
 
-Internal component API changes update their callers and tests; they do not
-automatically require an ADR. Use the existing ADR-necessity rule in
-`pr-preflight` for architectural or public-contract decisions.
+`workbench` is the default and the right label for workbench runs; use another
+label only when the run targets a different surface. Then fill
+`target/design/runs/<slug>/brief.md` before capturing: write it in Chinese
+(product docs are Chinese-first), answer only the applicable prompts, and keep
+it short. The template already lists the required states; the first capture
+records the authored hash.
 
-## 3. During implementation
+- **Local** changes may skip the run and reuse the existing pattern and tests;
+  create a Local run when you want a screenshot or bounds artifact.
+- **New pattern** needs the brief, three dev-only variants that differ on at
+  least two axes (layout / hierarchy / density / interaction), and a maintainer
+  pick recorded with `cargo xtask design pick` before the losing directions are
+  collapsed.
+- `cargo xtask design capture` is Linux/WSL2 only; Windows and macOS exit 2 by
+  design. Never fake a screenshot.
+- A capture must produce two identical frames; a run is not captured until the
+  tool says so.
+- If you intentionally edit the brief after a capture, refresh its recorded
+  hash with `cargo xtask design new <slug> --refresh-brief` and capture again.
 
-- Start from the end-to-end task and representative content, not an isolated
-  gallery of ideal states.
-- Reuse existing components, actions, regions, and semantic tokens. Do not
-  introduce a shared abstraction for a single-use case.
-- Cover affected states, not a Cartesian product of every page, theme, DPI,
-  window size, and input mode.
-- Keep visual decisions in semantic tokens. Record any temporary exception in
-  the PR with its scope and removal condition.
-- Preserve context, focus, text selection, and scroll anchors across streaming
-  updates and theme/density changes.
-- Use Component/Base through `gpui-kit`; do not add direct GPUI dependencies.
-- Treat approvals and untrusted Markdown as security boundaries, not only as
-  visual components.
+## 3. Three hard rules
 
-## 4. Review proportionally
+1. **No new direct GPUI dependency.** Component and base code goes through
+   `gpui-kit` (ADR 0006); app code stays on the kit's surface.
+2. **Semantic tokens are the SSOT.** Color, spacing, motion, and type come from
+   the resolved tokens in `theme.rs`; components read `tokens.metis.*` or
+   `tokens.projected.*`, not `cx.theme()` (TOK-01/03/04).
+3. **Review is advice, not approval.** The maintainer owns the direction and
+   the merge; an isolated reviewer's `review.json` is input, not a sign-off
+   (PROC-04, ADR 0014).
 
-Check every applicable item and mark the rest not applicable; do not manufacture
-work to fill the list.
+## 4. Rule index
 
-- [ ] The user task, host/project/session context, and next action are clear.
-- [ ] Affected loading, empty, error, disabled, stale, and recovery states are
-      honest and distinguishable.
-- [ ] Keyboard navigation and focus entry/exit/restoration work; asynchronous
-      updates do not steal focus or reading position.
-- [ ] Real Chinese text, long paths/content, narrow layouts, and affected
-      theme/density modes preserve content and actions.
-- [ ] Status is not conveyed by color alone; relevant contrast and reduced
-      motion behavior are checked.
-- [ ] Approval scope and untrusted-content behavior are safe where applicable.
-- [ ] Tests cover the behavior at the lowest effective layer. Visual evidence
-      covers only the states affected by the change.
-- [ ] Exceptions, lifecycle, documentation, and migration match the selected
-      level.
+Start at [`docs/design/README.md`](../../../docs/design/README.md): it indexes
+the rule catalog, source dispositions, checks, evidence, and ledger.
 
-**Local** needs no review beyond the normal `self-review` and `pr-preflight`.
-**New pattern** gets the two focused checks described above, without requiring
-a recurring meeting. Existing ADR and release rules apply independently.
+- Rules (SSOT): [`catalog.toml`](../../../docs/design/catalog.toml)
+- Rule-to-check map: [`checks.toml`](../../../docs/design/checks.toml)
+- Why articles: [tokens](../../../docs/design/rules/tokens.md),
+  [layout](../../../docs/design/rules/layout.md),
+  [states](../../../docs/design/rules/states.md),
+  [copy](../../../docs/design/rules/copy.md)
+- Experience SSOT: [`workbench-experience.md`](../../../docs/workbench-experience.md)
+- Component contracts: [`workbench-component-contracts.md`](../../../docs/workbench-component-contracts.md)
+- Decision: [ADR 0014](../../../docs/decisions/0014-adopt-design-evidence-loop.md)
 
-The repository maintainer owns the final experience and engineering decisions.
-Reviews may be delegated, but a subagent review is advice, not approval.
+Do not copy rule assertions into this skill, a brief, or a PR. Change the
+catalog and its check instead; use `rule-maintenance` when the procedure itself
+changes.
 
 ## 5. Finish
 
-Run `just ci`. Co-evolve the component contract, canonical experience document,
-or ADR in the same change when the corresponding boundary actually changes;
-do not create another copy of existing rules.
-
-Promote a reusable pattern to Stable only after real use has validated its
-contract. Close temporary exceptions as part of the task that makes them
-unnecessary. Change this procedure through `rule-maintenance` when its cost or
-coverage stops matching reality.
+Before committing a code change, run `just ci`. Co-evolve the experience
+document, component contract, or ADR in the same change when the boundary
+actually changes. Keep evidence current through `cargo xtask design promote`;
+never hand-edit golden or the ledger.
