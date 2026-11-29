@@ -7,8 +7,8 @@
 //!   tolerates git's text-file fallback on platforms without symlink support);
 //! - `AGENTS.md` exists, stays within the always-on line budget, carries its
 //!   freshness note, and lists every discovered skill (and no stale ones);
-//! - every `cargo xtask design <sub>` documented in `AGENTS.md` or a skill
-//!   resolves on this binary (`--help` exits 0);
+//! - every `cargo xtask design <sub>` documented in `AGENTS.md`, the PR
+//!   template, or a skill resolves on this binary (`--help` exits 0);
 //! - `CLAUDE.md` is only a reference to AGENTS.md, never a second copy;
 //! - relative `.md` links in agent-facing and project Markdown resolve.
 
@@ -82,7 +82,7 @@ pub fn run(args: &[String]) -> ExitCode {
 
     if failures.is_empty() {
         println!(
-            "agent-doc smoke check ok: {} skill(s), AGENTS.md, CLAUDE.md, .claude/skills, {} design command(s)",
+            "agent-doc smoke check ok: {} skill(s), AGENTS.md, PR template, CLAUDE.md, .claude/skills, {} design command(s)",
             skill_files.len(),
             DESIGN_SUBCOMMANDS.len()
         );
@@ -319,8 +319,9 @@ fn check_claude_skills_link(root: &Path, failures: &mut Vec<String>) {
 /// worse than no command: the agent follows it and hits an error instead of
 /// the run state.
 fn check_design_commands(root: &Path, skill_files: &[PathBuf], failures: &mut Vec<String>) {
-    let mut docs = Vec::with_capacity(skill_files.len() + 1);
+    let mut docs = Vec::with_capacity(skill_files.len() + 2);
     docs.push(root.join("AGENTS.md"));
+    docs.push(root.join(".github/pull_request_template.md"));
     docs.extend(skill_files.iter().cloned());
 
     let mut documented: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
