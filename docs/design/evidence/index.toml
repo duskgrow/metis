@@ -2,19 +2,106 @@
 #
 # 每个 [[evidence]] 指向 docs/design/evidence/golden/ 下的一个文件，并记录产生
 # 它的 run、commit、抓取日期与 SHA-256。`cargo xtask design check` 会拒绝未索引
-# 的文件、缺失的文件和哈希不一致的文件。PR-3 只建立索引；PR-4 的试点写入首批
-# 条目。
+# 的文件、缺失的文件和哈希不一致的文件。
 #
 # golden 按 surface 替换而不是累积：工作树只保留当前版本的状态图，旧版本留在
 # git 历史里；不要为同一次修改同时保留多代截图。
-#
-# [[evidence]]
-# id = "approval-dock/pending"
-# path = "docs/design/evidence/golden/approval-dock/pending.png"
-# sha256 = "…"
-# run = "approval-dock"
-# commit = "…"
-# captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/decided.bounds.txt"
+path = "docs/design/evidence/golden/approval-dock/decided.bounds.txt"
+sha256 = "3556f6f13d3a3a793ffb4de244f8614b16bc24c58f0b681fb4621b6400f35dac"
+run = "approval-dock"
+commit = "01a40ce533169d78475dd8558ff41802a497079b"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/decided.elements.json"
+path = "docs/design/evidence/golden/approval-dock/decided.elements.json"
+sha256 = "8f1c1e7ee86373c3d3b861704fd1c46de642b1e8d8901c9aa9379978be3c8554"
+run = "approval-dock"
+commit = "01a40ce533169d78475dd8558ff41802a497079b"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/decided.png"
+path = "docs/design/evidence/golden/approval-dock/decided.png"
+sha256 = "f21becc5b02619dc7e4d3217cd01a46dd6147d3802d1b07e085d05115166febf"
+run = "approval-dock"
+commit = "01a40ce533169d78475dd8558ff41802a497079b"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/offline.bounds.txt"
+path = "docs/design/evidence/golden/approval-dock/offline.bounds.txt"
+sha256 = "fe49dd00f30fbe663c1d3186cc0ce1ef05ddae66739e353f17eacc839efe408a"
+run = "approval-dock"
+commit = "01a40ce533169d78475dd8558ff41802a497079b"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/offline.elements.json"
+path = "docs/design/evidence/golden/approval-dock/offline.elements.json"
+sha256 = "6684e94709d4a13809d2b4052d15c6dc4ea6ab73427e9158c731940b248b0adf"
+run = "approval-dock"
+commit = "01a40ce533169d78475dd8558ff41802a497079b"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/offline.png"
+path = "docs/design/evidence/golden/approval-dock/offline.png"
+sha256 = "0a833a0ed1bd8f36c8ac4e7e21b147a0a463c6f17cd68d8b31724bd426c3d2f6"
+run = "approval-dock"
+commit = "01a40ce533169d78475dd8558ff41802a497079b"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/pending.bounds.txt"
+path = "docs/design/evidence/golden/approval-dock/pending.bounds.txt"
+sha256 = "c0e216b8cae057509ebde3786f7ddd455e2dc1f6714ce0fe1d68341e5979e208"
+run = "approval-dock"
+commit = "01a40ce533169d78475dd8558ff41802a497079b"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/pending.elements.json"
+path = "docs/design/evidence/golden/approval-dock/pending.elements.json"
+sha256 = "091e30e9e9e306f889a05021fce9804e138d6317aeffddb1b85ea7cb27c316ef"
+run = "approval-dock"
+commit = "01a40ce533169d78475dd8558ff41802a497079b"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/pending.png"
+path = "docs/design/evidence/golden/approval-dock/pending.png"
+sha256 = "25cff1d244546f6385e349277b6d0bb798cf3c7788660ee4d13551afc034f687"
+run = "approval-dock"
+commit = "01a40ce533169d78475dd8558ff41802a497079b"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/stale.bounds.txt"
+path = "docs/design/evidence/golden/approval-dock/stale.bounds.txt"
+sha256 = "fe49dd00f30fbe663c1d3186cc0ce1ef05ddae66739e353f17eacc839efe408a"
+run = "approval-dock"
+commit = "01a40ce533169d78475dd8558ff41802a497079b"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/stale.elements.json"
+path = "docs/design/evidence/golden/approval-dock/stale.elements.json"
+sha256 = "7a29f17077dc0aae2bdf3eb134e3fb5117693304ddead4eb9f5f189d310a2c26"
+run = "approval-dock"
+commit = "01a40ce533169d78475dd8558ff41802a497079b"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/stale.png"
+path = "docs/design/evidence/golden/approval-dock/stale.png"
+sha256 = "0faedf0d33e053e5121a0e80ca101e80fc54ad895c1392e94c67ebe5ad757ae3"
+run = "approval-dock"
+commit = "01a40ce533169d78475dd8558ff41802a497079b"
+captured_at = "2026-11-29"
 
 [meta]
 schema = 1

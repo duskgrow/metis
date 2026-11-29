@@ -167,12 +167,15 @@ pub(super) struct SessionProjection {
 }
 
 impl SessionProjection {
-    pub(super) fn pending_approval(&self) -> Option<&ToolCallProjection> {
+    /// The unresolved decision surface: pending, submitting, or expired. A
+    /// stale card stays visible so the dock can explain why it is disabled;
+    /// it also keeps dispatch blocked until the Host replaces the call.
+    pub(super) fn decision_surface(&self) -> Option<&ToolCallProjection> {
         self.items.iter().find_map(|item| match item {
             TimelineItem::Tool(call)
                 if matches!(
                     call.approval,
-                    ApprovalState::Pending | ApprovalState::Submitting
+                    ApprovalState::Pending | ApprovalState::Submitting | ApprovalState::Stale
                 ) =>
             {
                 Some(call)
@@ -257,7 +260,7 @@ impl MainViewController {
         let mut navigation = NavigationState::new(session.key.clone());
         let topology = Self::topology_for(navigation.current_view(), Some(session));
         let mut focus = FocusReducer::new(topology.clone());
-        let initial_anchor = session.pending_approval().map_or_else(
+        let initial_anchor = session.decision_surface().map_or_else(
             || navigation.focus().clone(),
             |call| {
                 FocusAnchor::new(MainView::Session(session.key.clone()), Region::Approval)
@@ -277,7 +280,7 @@ impl MainViewController {
     fn topology_for(view: &MainView, session: Option<&SessionProjection>) -> FocusTopology {
         let approval = session.and_then(|session| {
             session
-                .pending_approval()
+                .decision_surface()
                 .map(|call| call.key.call_id.clone())
         });
         let has_queue = session.is_some_and(|session| !session.queue.is_empty());
@@ -449,10 +452,11 @@ impl Workbench {
     pub(super) fn new(
         projection: WorkbenchProjection,
         effects: &EffectHandler,
+        text_scale: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let theme = ThemeController::new(ThemeMode::Light, cx);
+        let theme = ThemeController::new_scaled(ThemeMode::Light, text_scale, cx);
         let parent = cx.weak_entity();
         let first = projection.sessions.first();
         let controller = first.map(|session| {
@@ -1053,7 +1057,7 @@ impl Render for Workbench {
         let composer_height = current.as_ref().map_or(COMPOSER_REGION_HEIGHT, |session| {
             if !session.queue.is_empty() {
                 COMPOSER_QUEUE_HEIGHT
-            } else if session.pending_approval().is_some() {
+            } else if session.decision_surface().is_some() {
                 COMPOSER_APPROVAL_HEIGHT
             } else {
                 COMPOSER_REGION_HEIGHT

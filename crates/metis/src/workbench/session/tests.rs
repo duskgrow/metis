@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use gpui_kit::{
-    Entity, Focusable as _, TestAppContext, VisualTestContext, WindowHandle,
+    Entity, Focusable as _, Role, TestAppContext, VisualTestContext, WindowHandle,
     base::{Root, test_support},
     component::{Theme, ThemeMode, tree::TreeItem},
     px,
@@ -1668,6 +1668,7 @@ fn queued_from_the_draft_is_dispatched_after_the_turn(cx: &mut TestAppContext) {
     );
 }
 
+#[allow(clippy::too_many_lines)]
 #[gpui_kit::test]
 fn reconnect_does_not_replay_queue_or_revive_stale_approval(cx: &mut TestAppContext) {
     let mut offline = queued_preview();
@@ -1736,7 +1737,17 @@ fn reconnect_does_not_replay_queue_or_revive_stale_approval(cx: &mut TestAppCont
         timeline_len
     );
     cx.update(|window, _| {
-        assert!(window.try_find("approval-allow-call-1").is_none());
+        let allow = window.find("approval-allow-call-1");
+        assert_eq!(
+            allow.disabled(),
+            Some(true),
+            "a stale decision must not be actionable"
+        );
+        assert!(
+            allow.visible(),
+            "the stale dock stays visible to explain why it cannot be decided"
+        );
+        assert!(window.find("approval-unavailable-call-1").visible());
     });
 
     for key in [session("two"), session("one")] {
@@ -1896,6 +1907,127 @@ fn approval_dock_stays_visible_while_the_queue_scrolls(cx: &mut TestAppContext) 
     });
     settle(&mut cx);
     assert_eq!(intents.borrow().len(), 1);
+}
+
+#[gpui_kit::test]
+fn approval_dock_bounds_spine_holds(cx: &mut TestAppContext) {
+    let (handle, _view, _) = open_preview(cx, pending_preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let dock = window.find("approval-dock-call-1").bounds();
+        let elements = window.within("approval-dock-call-1").elements();
+        let labels: Vec<_> = elements
+            .iter()
+            .filter(|element| element.role() == Some(Role::Label))
+            .collect();
+        assert!(
+            labels.len() >= 4,
+            "heading, arguments, cwd, and reason labels: {labels:?}"
+        );
+        let left = labels[0].bounds().origin.x;
+        for label in &labels {
+            assert_eq!(
+                label.bounds().origin.x,
+                left,
+                "dock text must share one left spine: {label:?}"
+            );
+        }
+        let buttons: Vec<_> = elements
+            .iter()
+            .filter(|element| element.role() == Some(Role::Button))
+            .collect();
+        assert_eq!(
+            buttons.len(),
+            3,
+            "reject, allow, and source actions: {buttons:?}"
+        );
+        let right = buttons
+            .iter()
+            .map(|button| button.bounds().right())
+            .max()
+            .expect("dock actions");
+        assert!(
+            (right - dock.right()).abs() <= px(1.),
+            "dock actions must end on the dock edge: {right:?} vs {:?}",
+            dock.right()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn approval_dock_meets_the_minimum_hit_target(cx: &mut TestAppContext) {
+    let (handle, _view, _) = open_preview(cx, pending_preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let buttons: Vec<_> = window
+            .within("approval-dock-call-1")
+            .elements()
+            .into_iter()
+            .filter(|element| element.role() == Some(Role::Button))
+            .collect();
+        assert_eq!(buttons.len(), 3);
+        for button in buttons {
+            let size = button.bounds().size;
+            assert!(
+                size.width >= px(24.) && size.height >= px(24.),
+                "dock action is smaller than 24x24: {button:?}"
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn approval_dock_fits_the_minimum_window(cx: &mut TestAppContext) {
+    let (handle, _view, _) = open_preview_at(cx, pending_preview(), 1120., 760.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let dock = window.find("approval-dock-call-1").bounds();
+        assert!(dock.right() <= px(1120.), "dock overflows: {dock:?}");
+        assert!(dock.bottom() <= px(760.), "dock is cut off: {dock:?}");
+        let allow = window.find("approval-allow-call-1");
+        assert!(allow.visible());
+        assert!(allow.bounds().right() <= px(1120.));
+        assert!(allow.bounds().bottom() <= px(760.));
+    });
+}
+
+#[gpui_kit::test]
+fn approval_dock_survives_text_scale(cx: &mut TestAppContext) {
+    for text_scale in [1.25, 1.5] {
+        let (handle, _view, _) = open_preview_scaled(cx, pending_preview(), text_scale);
+        let mut cx = visual(handle, cx);
+        settle(&mut cx);
+        cx.update(|window, _| {
+            let dock = window.find("approval-dock-call-1").bounds();
+            assert!(dock.right() <= px(1100.), "dock overflows: {dock:?}");
+            assert!(dock.bottom() <= px(720.), "dock is cut off: {dock:?}");
+            let allow = window.find("approval-allow-call-1");
+            assert!(allow.visible());
+            assert!(allow.bounds().right() <= px(1100.));
+            assert!(allow.bounds().bottom() <= px(720.));
+            let elements = window.within("approval-dock-call-1").elements();
+            let rects: Vec<_> = elements
+                .iter()
+                .filter(|element| matches!(element.role(), Some(Role::Label | Role::Button)))
+                .map(gpui_kit::test::ElementSnapshot::bounds)
+                .collect();
+            for (index, left) in rects.iter().enumerate() {
+                for right in rects.iter().skip(index + 1) {
+                    let overlap = left.origin.x < right.right()
+                        && right.origin.x < left.right()
+                        && left.origin.y < right.bottom()
+                        && right.origin.y < left.bottom();
+                    assert!(
+                        !overlap,
+                        "text at {text_scale}x overlaps: {left:?} vs {right:?}"
+                    );
+                }
+            }
+        });
+    }
 }
 
 #[gpui_kit::test]

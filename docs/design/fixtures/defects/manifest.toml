@@ -37,8 +37,8 @@ id = "05-selection-left-bar"
 patch = "05-selection-left-bar.patch"
 check = "design-capture/selection-shape"
 expect = "selection"
-deferred = "PR-4"
-reason = "选中态形状需要 golden 截图与人工确认"
+deferred = "PR-6"
+reason = "选中态形状属于 navigation surface；需要像素 golden 或行级元素，不在审批 dock 试点里碰其他 surface"
 
 [[defect]]
 id = "06-disabled-equals-readonly"
@@ -67,10 +67,8 @@ expect = "COPY-02"
 [[defect]]
 id = "10-one-pixel-drift"
 patch = "10-one-pixel-drift.patch"
-check = "design-capture/bounds-spine"
-expect = "bounds"
-deferred = "PR-4"
-reason = "1px 对齐需要 capture 的 bounds 断言与 golden"
+check = "workbench-test/bounds-spine"
+expect = "approval_dock_bounds_spine_holds"
 
 [[defect]]
 id = "11-transparent-loading"

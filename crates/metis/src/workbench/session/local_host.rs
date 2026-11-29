@@ -166,7 +166,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Self {
         let effects: EffectHandler = Rc::new(RefCell::new(|_| EffectResult::Unavailable));
-        let mut this = Self::new(WorkbenchProjection::default(), &effects, window, cx);
+        let mut this = Self::new(WorkbenchProjection::default(), &effects, 1.0, window, cx);
         this.status_notice = Some("Starting the local Host…".into());
         let view = cx.weak_entity();
         let window_id = window.window_handle().window_id();

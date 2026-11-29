@@ -13,7 +13,7 @@ use std::{
     process::ExitCode,
 };
 
-use super::{date::validate_iso, hash, state::workspace_root, toml};
+use super::{date::validate_iso, hash, runcheck, state::workspace_root, toml};
 
 const INDEX: &str = "docs/design/evidence/index.toml";
 const GOLDEN: &str = "docs/design/evidence/golden";
@@ -30,6 +30,7 @@ struct Entry {
 
 pub fn run(args: &[String]) -> ExitCode {
     let mut root = None;
+    let mut run = None;
     let mut arguments = args.iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -38,6 +39,12 @@ pub fn run(args: &[String]) -> ExitCode {
                     return usage("--root needs a value");
                 };
                 root = Some(PathBuf::from(value));
+            }
+            "--run" => {
+                let Some(value) = arguments.next() else {
+                    return usage("--run needs a value");
+                };
+                run = Some(value.clone());
             }
             "-h" | "--help" => {
                 print_usage();
@@ -48,9 +55,16 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     }
     let root = root.unwrap_or_else(workspace_root);
-    match execute(&root) {
+    let result = match &run {
+        Some(slug) => runcheck::validate(&root, slug, false),
+        None => execute(&root),
+    };
+    match result {
         Ok(()) => {
-            println!("design check: evidence store is consistent");
+            match &run {
+                Some(slug) => println!("design check: run {slug} is consistent"),
+                None => println!("design check: evidence store is consistent"),
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -275,7 +289,7 @@ fn usage(message: &str) -> ExitCode {
 }
 
 fn print_usage() {
-    eprintln!("usage: design check [--root <path>]");
+    eprintln!("usage: design check [--run <slug>] [--root <path>]");
 }
 
 #[cfg(test)]

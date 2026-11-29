@@ -271,11 +271,12 @@ fn projection_for_state(state: &str) -> Option<WorkbenchProjection> {
 fn new_preview(
     projection: WorkbenchProjection,
     theme: ThemeMode,
+    text_scale: f32,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Workbench {
     let effects: EffectHandler = Rc::new(RefCell::new(|_| EffectResult::Recorded));
-    let mut view = Workbench::new(projection, &effects, window, cx);
+    let mut view = Workbench::new(projection, &effects, text_scale, window, cx);
     view.set_theme(theme, window, cx);
     view.mount(window, cx);
     view
@@ -289,6 +290,7 @@ pub(crate) fn is_known_state(state: &str) -> bool {
 pub(crate) fn open_design_preview(
     state: &str,
     theme: ThemeMode,
+    text_scale: f32,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<Entity<Workbench>, String> {
@@ -297,7 +299,7 @@ pub(crate) fn open_design_preview(
             "unknown design state {state:?}; expected default, pending, decided, queue, offline, stale, host-filter"
         )
     })?;
-    Ok(cx.new(|cx| new_preview(projection, theme, window, cx)))
+    Ok(cx.new(|cx| new_preview(projection, theme, text_scale, window, cx)))
 }
 
 pub(super) fn open_preview(
@@ -326,6 +328,51 @@ pub(super) fn open_preview_with(
 pub(super) fn open_preview_with_handler(
     cx: &mut TestAppContext,
     projection: WorkbenchProjection,
+    effect: impl FnMut(SessionIntent) -> EffectResult + 'static,
+) -> (
+    WindowHandle<Root>,
+    Entity<Workbench>,
+    Rc<RefCell<Vec<SessionIntent>>>,
+) {
+    open_preview_in(cx, projection, (1100., 720.), 1.0, effect)
+}
+
+/// Open at the default size with scaled text; used by the A11Y-04 gate.
+pub(super) fn open_preview_scaled(
+    cx: &mut TestAppContext,
+    projection: WorkbenchProjection,
+    text_scale: f32,
+) -> (
+    WindowHandle<Root>,
+    Entity<Workbench>,
+    Rc<RefCell<Vec<SessionIntent>>>,
+) {
+    open_preview_in(cx, projection, (1100., 720.), text_scale, |_| {
+        EffectResult::Recorded
+    })
+}
+
+/// Open at an explicit content size; used by the LAY-03 minimum-window gate.
+pub(super) fn open_preview_at(
+    cx: &mut TestAppContext,
+    projection: WorkbenchProjection,
+    width: f32,
+    height: f32,
+) -> (
+    WindowHandle<Root>,
+    Entity<Workbench>,
+    Rc<RefCell<Vec<SessionIntent>>>,
+) {
+    open_preview_in(cx, projection, (width, height), 1.0, |_| {
+        EffectResult::Recorded
+    })
+}
+
+fn open_preview_in(
+    cx: &mut TestAppContext,
+    projection: WorkbenchProjection,
+    (width, height): (f32, f32),
+    text_scale: f32,
     mut effect: impl FnMut(SessionIntent) -> EffectResult + 'static,
 ) -> (
     WindowHandle<Root>,
@@ -344,13 +391,14 @@ pub(super) fn open_preview_with_handler(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: Point::default(),
-                    size: size(px(1100.), px(720.)),
+                    size: size(px(width), px(height)),
                 })),
                 ..Default::default()
             },
             cx,
             |window, cx| {
-                let view = cx.new(|cx| Workbench::new(projection, &effects, window, cx));
+                let view =
+                    cx.new(|cx| Workbench::new(projection, &effects, text_scale, window, cx));
                 view.update(cx, |this, cx| this.mount(window, cx));
                 view
             },

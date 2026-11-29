@@ -59,17 +59,16 @@ kind = "lint"
 rule = "LAY-01"
 impl = "crates/xtask/src/design/lint/scroll_owner.rs"
 
-[checks."design-capture/bounds-spine"]
-kind = "golden"
+[checks."workbench-test/bounds-spine"]
+kind = "test"
 rule = "LAY-02"
-pending = "PR-4"
-reason = "bounds 断言需要 capture 的 elements.json 与 golden 基线一起落地"
+name = "approval_dock_bounds_spine_holds"
+reason = "审批 dock 的文字行共用左脊、动作组右缘贴齐；人工证据是同次 capture 的截图"
 
-[checks."design-capture/min-window"]
-kind = "golden"
+[checks."workbench-test/min-window"]
+kind = "test"
 rule = "LAY-03"
-pending = "PR-4"
-reason = "1120×760 的 golden 与 bounds 断言随试点一起实现"
+name = "approval_dock_fits_the_minimum_window"
 
 # ---- States ----
 
@@ -102,8 +101,8 @@ reason = "覆盖异步确认不改写草稿选区；焦点与滚动仍由 review
 [checks."design-capture/selection-shape"]
 kind = "golden"
 rule = "STA-07"
-pending = "PR-4"
-reason = "选中态形状需要 golden 截图与人工确认，不能在静态 lint 里可靠判定"
+pending = "PR-6"
+reason = "选中态形状属于 navigation surface；需要像素 golden 或行级元素，不在审批 dock 试点里碰其他 surface，放到第二个 surface 那一单"
 
 [checks."workbench-test/status-not-color-only"]
 kind = "test"
@@ -127,14 +126,14 @@ reason = "覆盖菜单键盘路径；完整 Tab 顺序仍由 review checkpoint �
 [checks."workbench-test/hit-target"]
 kind = "test"
 rule = "A11Y-03"
-pending = "PR-4"
-reason = "命中区域用 capture 的 bounds 断言，随试点实现"
+name = "approval_dock_meets_the_minimum_hit_target"
+reason = "审批 dock 的所有可点击元素参与断言；其他 surface 在各自的 PR 里补"
 
-[checks."design-capture/text-scale"]
-kind = "golden"
+[checks."workbench-test/text-scale"]
+kind = "test"
 rule = "A11Y-04"
-pending = "PR-4"
-reason = "125% / 150% 文本缩放需要 golden 与 bounds 断言"
+name = "approval_dock_survives_text_scale"
+reason = "125% / 150% 下 dock 不溢出、动作可见且文字不重叠"
 
 # ---- Copy ----
 
@@ -188,8 +187,8 @@ command = "status"
 [checks."design/variants"]
 kind = "ci"
 rule = "PROC-02"
-pending = "PR-4"
-reason = "三个真变体与 pick.json 是试点流程的一部分"
+impl = "crates/xtask/src/design/pick.rs"
+command = "pick"
 
 [checks."design/capture"]
 kind = "ci"
@@ -200,19 +199,21 @@ command = "capture"
 [checks."design/review"]
 kind = "ci"
 rule = "PROC-04"
-pending = "PR-4"
-reason = "隔离评分的 review.json 随试点流程落地"
+impl = "crates/xtask/src/design/evidence.rs"
+command = "check"
+reason = "design check --run 校验 review.json 的六维、findings 与 not_checked"
 
 [checks."design/check"]
 kind = "ci"
-pending = "PR-4"
-reason = "before/after run 证据检查随试点实现；当前的 check 只校验 committed 证据索引"
+impl = "crates/xtask/src/design/evidence.rs"
+command = "check"
+reason = "before/after 的捕获哈希与 polish-log 由 check --run 校验；同时供 PROC-05 与 PROC-06 使用"
 
 [checks."design/promote"]
 kind = "ci"
 rule = "PROC-07"
-pending = "PR-4"
-reason = "外观账本与 promote 阶段属于试点收尾"
+impl = "crates/xtask/src/design/promote.rs"
+command = "promote"
 
 [checks."design/coverage"]
 kind = "ci"

@@ -1,22 +1,13 @@
-diff --git a/crates/metis/src/workbench/theme.rs b/crates/metis/src/workbench/theme.rs
-index ff2b58a..08493e5 100644
---- a/crates/metis/src/workbench/theme.rs
-+++ b/crates/metis/src/workbench/theme.rs
-@@ -160,7 +160,7 @@ pub(super) fn theme_definition(mode: ThemeMode) -> MetisThemeSpec {
-                     diff_addition_surface: rgb(0x00e7_f2e9).into(),
-                     syntax_keyword: rgb(0x006b_4896).into(),
-                     metadata_font_size: px(12.),
--                    density_gap: px(8.),
-+                    density_gap: px(9.),
-                     motion_duration: Duration::from_millis(120),
-                 },
-             },
-@@ -195,7 +195,7 @@ pub(super) fn theme_definition(mode: ThemeMode) -> MetisThemeSpec {
-                     diff_addition_surface: rgb(0x001d_2b24).into(),
-                     syntax_keyword: rgb(0x00b9_a8e2).into(),
-                     metadata_font_size: px(12.),
--                    density_gap: px(8.),
-+                    density_gap: px(9.),
-                     motion_duration: Duration::from_millis(120),
-                 },
-             },
+diff --git a/crates/metis/src/workbench/session/approval_dock.rs b/crates/metis/src/workbench/session/approval_dock.rs
+--- a/crates/metis/src/workbench/session/approval_dock.rs
++++ b/crates/metis/src/workbench/session/approval_dock.rs
+@@ -55,7 +55,8 @@
+                 .flex_col()
+                 .gap_1()
+                 .child(
+                     div()
++                        .pl(gpui_kit::px(1.))
+                         .text_color(tokens.projected.muted_foreground)
+                         .child(Label::new(dock.heading.clone())),
+                 )
+                 .child(

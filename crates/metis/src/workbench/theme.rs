@@ -58,6 +58,20 @@ pub(super) struct MetisThemeSpec {
 }
 
 impl MetisThemeSpec {
+    /// Scale the three text sizes together. 1.0 leaves the definition untouched;
+    /// layout constants and colors are not scaled.
+    fn scaled(mut self, factor: f32) -> Self {
+        if (factor - 1.0).abs() < f32::EPSILON {
+            return self;
+        }
+        let scale = |value: Pixels| px(f32::from(value) * factor);
+        let projected = &mut self.resolved.projected;
+        projected.font_size = scale(projected.font_size);
+        projected.mono_font_size = scale(projected.mono_font_size);
+        self.resolved.metis.metadata_font_size = scale(self.resolved.metis.metadata_font_size);
+        self
+    }
+
     pub(super) fn config(&self) -> Rc<ThemeConfig> {
         let tokens = &self.resolved.projected;
         let config = serde_json::json!({
@@ -87,12 +101,19 @@ impl MetisThemeSpec {
 
 pub(super) struct ThemeController {
     resolved: ResolvedTokens,
+    text_scale: f32,
 }
 
 impl ThemeController {
+    /// Kept for the standalone theme test, which reuses this module at 1.0.
+    #[allow(dead_code)]
     pub(super) fn new(mode: ThemeMode, cx: &mut App) -> Self {
-        let light = theme_definition(ThemeMode::Light);
-        let dark = theme_definition(ThemeMode::Dark);
+        Self::new_scaled(mode, 1.0, cx)
+    }
+
+    pub(super) fn new_scaled(mode: ThemeMode, text_scale: f32, cx: &mut App) -> Self {
+        let light = theme_definition(ThemeMode::Light).scaled(text_scale);
+        let dark = theme_definition(ThemeMode::Dark).scaled(text_scale);
         let current = if mode.is_dark() { &dark } else { &light };
         let resolved = current.resolved.clone();
         let current_config = current.config();
@@ -101,7 +122,10 @@ impl ThemeController {
             theme.dark_theme = dark.config();
             theme.apply_config(&current_config);
         });
-        let controller = Self { resolved };
+        let controller = Self {
+            resolved,
+            text_scale,
+        };
         controller.finish_mode(cx);
         controller
     }
@@ -118,7 +142,7 @@ impl ThemeController {
     /// Switch configs first. `Theme::update` reloads the target mode after its
     /// closure, so the lossy projection must be written by `finish_mode`.
     pub(super) fn begin_mode(&mut self, mode: ThemeMode, cx: &mut App) {
-        self.resolved = theme_definition(mode).resolved;
+        self.resolved = theme_definition(mode).scaled(self.text_scale).resolved;
         Theme::update(cx, |theme| theme.mode = mode);
     }
 

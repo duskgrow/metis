@@ -2,7 +2,7 @@
 
 use std::{path::Path, process::ExitCode};
 
-use super::state::{self, State, infer_phase, resolve_run, run_dir, sha256_file, workspace_root};
+use super::state::{self, State, resolve_run, run_dir, sha256_file, workspace_root};
 
 pub fn run(args: &[String]) -> ExitCode {
     let mut run = None;
@@ -60,19 +60,20 @@ fn status(requested: Option<&str>) -> Result<(), String> {
             None
         }
     };
-    let phase = match &state {
-        Some(state)
-            if state
-                .required_states
-                .iter()
-                .all(|name| run.join("states").join(name).join("shot.png").is_file()) =>
-        {
-            "captured"
-        }
-        Some(_) if run.join("brief.md").is_file() => "brief",
-        Some(_) => "none",
-        None => infer_phase(&run),
+    let derived = if state.as_ref().is_some_and(|state| {
+        state
+            .required_states
+            .iter()
+            .all(|name| run.join("states").join(name).join("shot.png").is_file())
+    }) {
+        "captured"
+    } else if run.join("brief.md").is_file() {
+        "brief"
+    } else {
+        "none"
     };
+    let recorded = state.as_ref().map_or("none", |state| state.phase.as_str());
+    let phase = later_phase(recorded, derived);
     println!("phase: {phase}");
     match phase {
         "brief" => {
@@ -82,10 +83,26 @@ fn status(requested: Option<&str>) -> Result<(), String> {
             println!("why: brief.md exists; states/index.json is missing");
         }
         "captured" => {
-            println!("next: (PR-4) cargo run -q -p xtask -- design check --run {canonical}");
+            println!("next: cargo run -q -p xtask -- design check --run {canonical}");
             println!(
-                "why: states/index.json exists; the run-level before/after check arrives with PR-4"
+                "why: all required states have screenshots; the run-level check validates pick, gates, polish, and review"
             );
+        }
+        "picked" => {
+            println!(
+                "next: collapse the losing directions, then cargo run -q -p xtask -- design capture --run {canonical} --all-states"
+            );
+            println!("why: pick.json records the maintainer's choice");
+        }
+        "packed" => {
+            println!(
+                "next: hand target/design/runs/{canonical}/packet/REVIEW.md to an isolated reviewer, write review.json, then cargo run -q -p xtask -- design promote --run {canonical} --adr <path> --composition <text> --density <text> --emphasis <text>"
+            );
+            println!("why: the review packet is frozen");
+        }
+        "promoted" => {
+            println!("next: none; keep the golden and evidence current when the surface changes");
+            println!("why: evidence, index, ledger, and ADR are recorded");
         }
         _ => {
             println!(
@@ -98,6 +115,19 @@ fn status(requested: Option<&str>) -> Result<(), String> {
         check_brief(&run, state)?;
     }
     Ok(())
+}
+
+fn later_phase(recorded: &str, derived: &str) -> &'static str {
+    const ORDER: [&str; 6] = ["none", "brief", "captured", "picked", "packed", "promoted"];
+    let recorded = ORDER.iter().position(|phase| *phase == recorded);
+    let derived = ORDER
+        .iter()
+        .position(|phase| *phase == derived)
+        .unwrap_or(0);
+    match recorded {
+        Some(recorded) if recorded >= derived => ORDER[recorded],
+        _ => ORDER[derived],
+    }
 }
 
 fn check_brief(run: &Path, state: &State) -> Result<(), String> {

@@ -35,6 +35,9 @@ pub(crate) struct DesignProbeArgs {
     /// Recorded scale; the compositor owns the real output scale
     #[arg(long, default_value = "1.0")]
     scale: f32,
+    /// Text scale for A11Y-04, e.g. 1.25 or 1.5
+    #[arg(long, default_value = "1.0")]
+    text_scale: f32,
     /// Directory for elements.json, bounds.txt, and meta.json
     #[arg(long)]
     out: PathBuf,
@@ -61,6 +64,12 @@ pub(crate) fn run(_args: DesignProbeArgs) -> Result<()> {
 pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
     let (width, height) = parse_size(&args.size)?;
     let theme = parse_theme(&args.theme)?;
+    if !args.text_scale.is_finite() || !(0.5..=3.0).contains(&args.text_scale) {
+        return Err(miette!(
+            "text scale {} must be finite and between 0.5 and 3.0",
+            args.text_scale
+        ));
+    }
     // The label is recorded in meta.json for the pick gate. The surface under
     // review decides whether it renders a different direction; after the PR-4
     // collapse the approval dock has one promoted direction, so every label
@@ -102,6 +111,7 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
             let out = out.clone();
             let commit = args.commit.clone();
             let scale = args.scale;
+            let text_scale = args.text_scale;
             let variant_name = args.variant.clone();
             let emit_json = args.emit_json;
             let theme_name = if theme.is_dark() { "dark" } else { "light" };
@@ -117,7 +127,8 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
                 },
                 cx,
                 |window, cx| {
-                    open_design_preview(&state, theme, window, cx).expect("validated design state")
+                    open_design_preview(&state, theme, text_scale, window, cx)
+                        .expect("validated design state")
                 },
             )
             .expect("open design probe window");
@@ -142,6 +153,7 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
                         (width, height),
                         theme_name,
                         scale,
+                        text_scale,
                         &commit,
                         &variant_name,
                     )
@@ -200,6 +212,7 @@ fn export(
     (width, height): (f32, f32),
     theme: &str,
     scale: f32,
+    text_scale: f32,
     commit: &str,
     variant: &str,
 ) -> Result<()> {
@@ -263,6 +276,7 @@ fn export(
         "size": [width, height],
         "theme": theme,
         "scale": scale,
+        "text_scale": text_scale,
         "commit": commit,
         "pid": std::process::id(),
         "renderer": "headless-wayland",

@@ -57,19 +57,27 @@
 > `design check` / `lint --deny-warnings` / `coverage` / `selftest` 已接入 `just ci`；
 > selftest 自动捕获 10/12，剩余 2 项属于 PR-4 视觉门。3.8 的 Windows 运行未验证，
 > 不能写成通过。
+>
+> PR-4 后续：10-one-pixel-drift 已改为审批 dock 的 1px 左脊注入，并由
+> `approval_dock_bounds_spine_holds` 自动捕获；05-selection-left-bar 属于
+> navigation surface，deferred 改为 PR-6。
 
 ## S4 · 试点（PR-4）
 
-| #   | 检查点                  | 怎么验证            | 证据 | 判定  |
-| --- | ----------------------- | ------------------- | ---- | ----- |
-| 4.1 | 三变体差异达标          | 感知哈希 + 两轴说明 |      | agent |
-| 4.2 | 用户原话入 pick.json    | 读文件              |      | human |
-| 4.3 | 首轮 check 抓到真实问题 | check 报告          |      | agent |
-| 4.4 | 四状态齐全              | `ls states`         |      | agent |
-| 4.5 | stale 下主操作不可用    | 截图 + 测试名       |      | agent |
-| 4.6 | 盲评六维 + findings ≥2  | review.json         |      | agent |
-| 4.7 | before/after 改进确认   | 并排图              |      | human |
-| 4.8 | status = promoted       | `design status`     |      | agent |
+| #   | 检查点                  | 怎么验证            | 证据                                                                                                                                                           | 判定  |
+| --- | ----------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
+| 4.1 | 三变体差异达标          | 感知哈希 + 两轴说明 | 三个方向各采 `pending`；256 位 dHash：A-B 57、A-C 56、B-C 55（阈值 16）；轴见 brief §3                                                                         | agent |
+| 4.2 | 用户原话入 pick.json    | 读文件              | `target/design/runs/approval-dock/pick.json` 记录维护者原话（A 的密度优势、B 的决策速度、C 不考虑、固定 dock 的诉求）                                          | human |
+| 4.3 | 首轮 check 抓到真实问题 | check 报告          | 首轮报 `states/stale` 无 dock；原因是 `decision_surface` 只含 Pending/Submitting。修复后 stale/offline 保留 dock 并说明原因，`check --run` 通过                | agent |
+| 4.4 | 四状态齐全              | `ls states`         | `states/{pending,decided,stale,offline}` 各含 shot / shot-1 / shot-2 / elements / bounds / meta；两次 capture 哈希一致                                         | agent |
+| 4.5 | stale 下主操作不可用    | 截图 + 测试名       | `states/stale` 中两个按钮 disabled，并显示 `This approval expired…`；`reconnect_does_not_replay_queue_or_revive_stale_approval` 断言 stale dock 可见且不可决定 | agent |
+| 4.6 | 盲评六维 + findings ≥2  | review.json         | 隔离评审写 `review.json`：六维 3/4/3/4/4/3，8 条 findings，13 条 not_checked                                                                                   | agent |
+| 4.7 | before/after 改进确认   | 并排图              | 未验证：等待维护者并排看 `variants/a/pending/shot.png` 与 `states/pending/shot.png`；本轮真实改动是 stale/offline 保留 dock、queue 不再推出决定                | human |
+| 4.8 | status = promoted       | `design status`     | `phase: promoted`；golden 12 个文件已索引；账本与 ADR 哈希写入运行摘要                                                                                         | agent |
+
+> PR-4 交付记录：`3066b4b`（三方向与 pick 工具）、`c920847`（收敛方向 A）、
+> `01a40ce`（固定 dock 与可逆 reveal）；门禁、pick/packet/promote、golden、
+> 账本与 ADR 0015 在收尾提交。S4.7 未验证，不能写成通过。
 
 ## S5 · 规范化（PR-5）
 

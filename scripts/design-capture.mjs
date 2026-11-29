@@ -36,6 +36,7 @@ function parseArguments(argv) {
     size: "1440x900",
     theme: "dark",
     scale: "1.0",
+    textScale: "1.0",
     commit: "unknown",
     variant: undefined,
   };
@@ -65,6 +66,9 @@ function parseArguments(argv) {
       case "--scale":
         options.scale = value();
         break;
+      case "--text-scale":
+        options.textScale = value();
+        break;
       case "--commit":
         options.commit = value();
         break;
@@ -74,7 +78,7 @@ function parseArguments(argv) {
       case "-h":
       case "--help":
         console.log(
-          "usage: design-capture.mjs --binary <metis> --out <dir> --states a,b [--size WxH] [--theme dark|light] [--scale N] [--variant a|b|c] [--commit <sha>",
+          "usage: design-capture.mjs --binary <metis> --out <dir> --states a,b [--size WxH] [--theme dark|light] [--scale N] [--text-scale N] [--variant a|b|c] [--commit <sha>",
         );
         process.exit(0);
         break;
@@ -91,6 +95,8 @@ function parseArguments(argv) {
   options.height = Number(match[2]);
   assert.ok(options.width > 0 && options.height > 0, "size must be positive");
   assert.ok(["dark", "light"].includes(options.theme), "theme must be dark or light");
+  const textScale = Number(options.textScale);
+  assert.ok(textScale >= 0.5 && textScale <= 3, "text scale must be between 0.5 and 3");
   if (options.variant !== undefined) {
     assert.ok(["a", "b", "c"].includes(options.variant), "variant must be a, b, or c");
   }
@@ -304,6 +310,8 @@ async function captureState(children, options, environment, state) {
       options.theme,
       "--scale",
       options.scale,
+      "--text-scale",
+      options.textScale,
       "--out",
       stateDirectory,
       "--emit-json",

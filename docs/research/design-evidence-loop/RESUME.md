@@ -5,38 +5,40 @@
 
 ## 1. 当前状态
 
-| 项      | 值                                                                                 |
-| ------- | ---------------------------------------------------------------------------------- |
-| 分支    | `main`                                                                             |
-| PR-1    | 已完成：`e3d4f03`（规则与 ADR）、`870ff7e`、`7641dac`、`91d8bec`                   |
-| PR-2    | 已完成并本地提交：`affb50b`（确定性采集通道）                                      |
-| PR-3    | 已完成并本地提交：`7a4a09d`、`f64f52d`、`d337e42`（规则门禁）                      |
-| 验证    | PR-2 `affb50b` 上 `just ci` 全绿（256 + 5 tests）；PR-3 门禁见 `checkpoints.md` S3 |
-| 远程 PR | 无；按约定由维护者本地审核，agent 不 push、不开 PR                                 |
-| 检查点  | S0–S3 完成（S3.8 Windows 未运行，不能写成通过）；S4 起空白                         |
-| 下一步  | `work-orders/04-pilot-and-rollout.md` 的 PR-4，开工前需维护者放行                  |
+| 项      | 值                                                                                                                                 |
+| ------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| 分支    | `main`                                                                                                                             |
+| PR-1    | 已完成：`e3d4f03`（规则与 ADR）、`870ff7e`、`7641dac`、`91d8bec`                                                                   |
+| PR-4    | 已完成并本地提交：`3066b4b`（三方向）、`c920847`（收敛方向 A）、`01a40ce`（固定 dock）；门禁、pick/packet/promote 与证据在收尾提交 |
+| 验证    | PR-4 `just ci` 全绿；`design check --run approval-dock` 通过；selftest 11 自动捕获 / 1 deferred（05 → PR-6）                       |
+| 远程 PR | 无；按约定由维护者本地审核，agent 不 push、不开 PR                                                                                 |
+| 检查点  | S0–S3 完成（S3.8 Windows 未运行，不能写成通过）；S4.1–S4.6、S4.8 完成；S4.7 待维护者并排确认                                       |
+| 下一步  | PR-5：把流程写进入口（`workbench-ui` skill、PR 模板、agent-check）                                                                 |
 
 ## 2. 新会话阅读顺序
 
 1. 本文件。
-2. [`checkpoints.md`](checkpoints.md)：S0–S2 有证据，S3 起空白。
-3. [`work-orders/03-gates.md`](work-orders/03-gates.md)。
-4. [`docs/design/README.md`](../../design/README.md) 与
-   [ADR 0014](../../decisions/0014-adopt-design-evidence-loop.md)。
+2. [`checkpoints.md`](checkpoints.md)：S0–S4 有证据，S4.7 待维护者确认。
+3. [`work-orders/03-gates.md`](work-orders/03-gates.md) 与
+   [`work-orders/04-pilot-and-rollout.md`](work-orders/04-pilot-and-rollout.md)。
+4. [`docs/design/README.md`](../../design/README.md)、
+   [ADR 0014](../../decisions/0014-adopt-design-evidence-loop.md) 与
+   [ADR 0015](../../decisions/0015-approval-dock-pattern.md)。
 5. [`brief.md`](brief.md)：S0 的七问。
 
 `payload/` 里的两份长文是依据，不是工单；执行前不必通读。
 
 ## 3. 权威位置
 
-| 内容         | 位置                                                |
-| ------------ | --------------------------------------------------- |
-| 规则（正本） | `docs/design/catalog.toml`                          |
-| 来源章节处置 | `docs/design/dispositions.toml`                     |
-| 来源引用     | `docs/design/sources.lock.toml`                     |
-| 规则的理由   | `docs/design/rules/{tokens,layout,states,copy}.md`  |
-| 决策         | `docs/decisions/0014-adopt-design-evidence-loop.md` |
-| 过程与工单   | 本目录                                              |
+| 内容         | 位置                                                     |
+| ------------ | -------------------------------------------------------- |
+| 规则（正本） | `docs/design/catalog.toml`                               |
+| 来源章节处置 | `docs/design/dispositions.toml`                          |
+| 来源引用     | `docs/design/sources.lock.toml`                          |
+| 规则的理由   | `docs/design/rules/{tokens,layout,states,copy}.md`       |
+| 决策         | `docs/decisions/0014-…`、`0015-approval-dock-pattern.md` |
+| 证据         | `docs/design/evidence/` 与 `docs/design/ledger.md`       |
+| 过程与工单   | 本目录                                                   |
 
 ## 4. 外部依赖：没有必须的
 
@@ -66,12 +68,13 @@
 direnv allow                  # 或 nix develop；agent shell 用 direnv exec .
 direnv exec . just ci
 git --no-pager log --oneline -3
+direnv exec . cargo run -q -p xtask -- design status --run approval-dock
 ```
 
-然后按工单 04 进入 PR-4（审批 dock 试点），第一条命令是
-`cargo run -q -p xtask -- design status`。PR-3 已提供 `design lint`、
-`design coverage`、`design selftest` 与 `design check`；`design check` 目前只校验
-已提交的证据索引，before/after run 检查随 PR-4 落地。
+PR-4 已提供 `pick`、`packet`、`check --run` 与 `promote`；下一次试点从
+`design new`、三个方向、`design pick`（维护者原话）开始。PR-5 从
+[`work-orders/04-pilot-and-rollout.md`](work-orders/04-pilot-and-rollout.md) §2
+进入。STA-07（选中态形状）仍 deferred 到 PR-6。
 
 ## 7. 维护规则
 

@@ -215,16 +215,6 @@ pub fn git_commit(root: &Path) -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
-pub fn infer_phase(run: &Path) -> &'static str {
-    if run.join("states").join("index.json").is_file() {
-        "captured"
-    } else if run.join("brief.md").is_file() {
-        "brief"
-    } else {
-        "none"
-    }
-}
-
 pub fn required_states_for(kind: &str) -> Result<Vec<String>, String> {
     let states: &[&str] = match kind {
         "pattern" => &["pending", "decided", "stale", "offline"],

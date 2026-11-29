@@ -28,8 +28,9 @@ use super::{
 const VALID_LAYERS: [&str; 6] = ["type", "lint", "test", "golden", "ci", "prose"];
 const VALID_VERDICTS: [&str; 3] = ["adopt", "adapt", "reject"];
 const VALID_STAGES: [&str; 3] = ["PR-4", "PR-5", "PR-6"];
-const VALID_DESIGN_COMMANDS: [&str; 7] = [
-    "status", "new", "capture", "lint", "coverage", "selftest", "check",
+const VALID_DESIGN_COMMANDS: [&str; 10] = [
+    "status", "new", "capture", "pick", "packet", "promote", "lint", "coverage", "selftest",
+    "check",
 ];
 const VALID_SOURCE_KINDS: [&str; 6] = [
     "git",
@@ -507,7 +508,7 @@ fn check_rule_enforcement(
                 "docs/design/checks.toml",
                 &check.id,
                 format!("unknown ci command {command:?}"),
-                "use a design subcommand: status, new, capture, lint, coverage, selftest, check",
+                "use a design subcommand: status, new, capture, pick, packet, promote, lint, coverage, selftest, check",
             )),
             None => require_file(root, check, issues),
         },

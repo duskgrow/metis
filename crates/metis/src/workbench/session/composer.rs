@@ -113,7 +113,7 @@ impl Composer {
             connection: projection.connection,
             generation: projection.generation,
             execution: projection.execution,
-            approval: projection.pending_approval().cloned(),
+            approval: projection.decision_surface().cloned(),
             permission: projection.permission,
             models: Rc::clone(&projection.models),
             initial_selection: projection.initial_selection.clone(),
@@ -143,7 +143,7 @@ impl Composer {
         self.connection = projection.connection;
         self.generation = projection.generation;
         self.execution = projection.execution;
-        self.approval = projection.pending_approval().cloned();
+        self.approval = projection.decision_surface().cloned();
         self.permission = projection.permission;
         self.models.clone_from(&projection.models);
         self.initial_selection

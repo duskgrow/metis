@@ -12,8 +12,11 @@ mod hash;
 mod json;
 mod lint;
 mod new;
+mod packet;
 mod pick;
 mod ppm;
+mod promote;
+mod runcheck;
 mod selftest;
 mod state;
 mod status;
@@ -28,11 +31,13 @@ pub fn run(args: &[String]) -> ExitCode {
         "status" => status::run(rest),
         "new" => new::run(rest),
         "capture" => capture::run(rest),
+        "packet" => packet::run(rest),
         "pick" => pick::run(rest),
         "lint" => lint::run(rest),
         "coverage" => coverage::run(rest),
         "selftest" => selftest::run(rest),
         "check" => evidence::run(rest),
+        "promote" => promote::run(rest),
         "help" | "-h" | "--help" => {
             print_usage();
             ExitCode::SUCCESS
@@ -49,20 +54,24 @@ fn usage() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: design <status | new | capture | pick | lint | coverage | selftest | check> [options]"
+        "usage: design <status | new | capture | pick | packet | promote | lint | coverage | selftest | check> [options]"
     );
     eprintln!("  status   [--run <slug>]");
     eprintln!(
         "  new      <slug> [--surface <surface>] [--kind pattern|baseline|local] [--states a,b]"
     );
     eprintln!(
-        "  capture  [--run <slug>] [--all-states | --state <state>] [--baseline] [--variant a|b|c] [--size WxH] [--theme dark|light] [--scale N] [--no-build]"
+        "  capture  [--run <slug>] [--all-states | --state <state>] [--baseline] [--variant a|b|c] [--min-window] [--text-scale N] [--size WxH] [--theme dark|light] [--scale N] [--no-build]"
     );
     eprintln!(
         "  pick     [--run <slug>] --variant a|b|c --quote \"<maintainer words>\" [--quote ...] [--min-distance N]"
     );
+    eprintln!("  packet   [--run <slug>]");
     eprintln!("  lint     [--report] [--rule <check-id>] [--deny-warnings] [--root <path>]");
     eprintln!("  coverage [--root <path>] [--today YYYY-MM-DD]");
     eprintln!("  selftest [--root <path>] [--filter <id|check>] [--keep]");
-    eprintln!("  check    [--root <path>]");
+    eprintln!("  check    [--run <slug>] [--root <path>]");
+    eprintln!(
+        "  promote  [--run <slug>] [--adr <path>] --composition <text> --density <text> --emphasis <text>"
+    );
 }
