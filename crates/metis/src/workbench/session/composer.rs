@@ -5,7 +5,7 @@ use std::{
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Render, RenderOnce,
-    SharedString, Subscription, WeakEntity, Window,
+    ScrollHandle, SharedString, Subscription, WeakEntity, Window,
     base::{Disableable as _, TestSupportExt as _},
     component::{
         button::{Button, ButtonVariants as _},
@@ -65,6 +65,7 @@ struct ComposerSession {
     input: Entity<TextareaState>,
     queue: Vec<QueueItemState>,
     dispatch: QueueDispatch,
+    body_scroll: ScrollHandle,
     queue_focus: FocusHandle,
     menu_focus: FocusHandle,
     stats_focus: BTreeMap<StatsDomain, FocusHandle>,
@@ -444,6 +445,7 @@ impl Composer {
                 input,
                 queue,
                 dispatch: QueueDispatch::Ready,
+                body_scroll: ScrollHandle::new(),
                 queue_focus,
                 menu_focus: cx.focus_handle(),
                 stats_focus,
@@ -467,6 +469,13 @@ impl Composer {
             .expect("current Composer state")
             .input
             .clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn body_scroll(&self) -> Option<&ScrollHandle> {
+        self.states
+            .get(&self.session)
+            .map(|state| &state.body_scroll)
     }
 
     pub(super) fn menu_focus(&self, _: &App) -> FocusHandle {
@@ -894,9 +903,10 @@ impl Render for Composer {
             .resolved()
             .clone();
         let Some(state) = self.states.get(&self.session) else {
-            return div();
+            return div().into_any_element();
         };
         let input = state.input.clone();
+        let body_scroll = state.body_scroll.clone();
         let draft = input.read(cx).value().to_string();
         let selection = self.current_selection();
         let action_kind = action_kind(self.execution, self.approval.is_some());
@@ -961,7 +971,11 @@ impl Render for Composer {
         });
 
         div()
+            .id("session-composer")
+            .test_support()
+            .flex()
             .flex_col()
+            .size_full()
             .gap_2()
             .py_2()
             .text_color(tokens.projected.foreground)
@@ -977,129 +991,160 @@ impl Render for Composer {
                 }
             }))
             .children(approval_dock.map(|dock| approval_dock::render(&dock, cx)))
-            .children((!queue.is_empty()).then(|| {
+            .child(
                 div()
-                    .id("session-queue")
+                    .id("session-composer-body-region")
                     .test_support()
-                    .flex_col()
-                    .gap_2()
-                    .track_focus(&queue_focus)
-                    .child(Label::new(format!("Queue · {queue_len}")))
-                    .children(
-                        queue
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, (item_id, input))| {
-                                let submitting = index == 0 && queue_submitting;
-                                let paused = index == 0 && queue_paused;
-                                let cancel_id = item_id.clone();
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        div()
+                            .id("session-composer-body")
+                            .test_support()
+                            .absolute()
+                            .inset_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&body_scroll)
+                            .flex_col()
+                            .gap_2()
+                            .children((!queue.is_empty()).then(|| {
                                 div()
-                                    .id(format!("queue-item:{item_id}"))
+                                    .id("session-queue")
                                     .test_support()
-                                    .flex()
-                                    .items_start()
+                                    .flex_col()
                                     .gap_2()
-                                    .p_1()
+                                    .track_focus(&queue_focus)
+                                    .child(Label::new(format!("Queue · {queue_len}")))
+                                    .children(queue.into_iter().enumerate().map(
+                                        |(index, (item_id, input))| {
+                                            let submitting = index == 0 && queue_submitting;
+                                            let paused = index == 0 && queue_paused;
+                                            let cancel_id = item_id.clone();
+                                            div()
+                                                .id(format!("queue-item:{item_id}"))
+                                                .test_support()
+                                                .flex()
+                                                .items_start()
+                                                .gap_2()
+                                                .p_1()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(tokens.projected.border)
+                                                .bg(tokens.metis.code_surface)
+                                                .child(
+                                                    div()
+                                                        .id(format!("queue-editor:{item_id}"))
+                                                        .test_support()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child(
+                                                            Textarea::new(&input)
+                                                                .w_full()
+                                                                .bordered(false)
+                                                                .disabled(submitting),
+                                                        ),
+                                                )
+                                                .children(
+                                                    submitting.then(|| Label::new("Submitting…")),
+                                                )
+                                                .children(paused.then(|| {
+                                                    Button::new("queue-retry")
+                                                        .label("Retry")
+                                                        .disabled(!queue_can_retry)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.drain_queue(true, window, cx);
+                                                            },
+                                                        ))
+                                                }))
+                                                .child(
+                                                    Button::new(format!("queue-cancel:{item_id}"))
+                                                        .label("Cancel")
+                                                        .disabled(submitting)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.cancel_queue_item(
+                                                                    &cancel_id, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                        },
+                                    ))
+                            }))
+                            .children(feedback.map(|feedback| {
+                                div()
+                                    .id("composer-feedback")
+                                    .test_support()
+                                    .text_color(tokens.metis.foreground_secondary)
+                                    .child(Label::new(feedback))
+                            }))
+                            .child(
+                                div()
+                                    .id("composer-card")
+                                    .test_support()
+                                    .flex_col()
+                                    .gap_1()
+                                    .p_2()
                                     .rounded_md()
                                     .border_1()
                                     .border_color(tokens.projected.border)
-                                    .bg(tokens.metis.code_surface)
+                                    .bg(tokens.projected.popover)
                                     .child(
                                         div()
-                                            .id(format!("queue-editor:{item_id}"))
+                                            .id("composer-editor")
                                             .test_support()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(
-                                                Textarea::new(&input)
-                                                    .w_full()
-                                                    .bordered(false)
-                                                    .disabled(submitting),
-                                            ),
+                                            .child(Textarea::new(&input).w_full().bordered(false)),
                                     )
-                                    .children(submitting.then(|| Label::new("Submitting…")))
-                                    .children(paused.then(|| {
-                                        Button::new("queue-retry")
-                                            .label("Retry")
-                                            .disabled(!queue_can_retry)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.drain_queue(true, window, cx);
-                                            }))
-                                    }))
                                     .child(
-                                        Button::new(format!("queue-cancel:{item_id}"))
-                                            .label("Cancel")
-                                            .disabled(submitting)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.cancel_queue_item(&cancel_id, window, cx);
-                                            })),
-                                    )
-                            }),
-                    )
-            }))
-            .children(feedback.map(|feedback| {
-                div()
-                    .id("composer-feedback")
-                    .test_support()
-                    .text_color(tokens.metis.foreground_secondary)
-                    .child(Label::new(feedback))
-            }))
-            .child(
-                div()
-                    .id("composer-card")
-                    .test_support()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(tokens.projected.border)
-                    .bg(tokens.projected.popover)
-                    .child(
-                        div()
-                            .id("composer-editor")
-                            .test_support()
-                            .child(Textarea::new(&input).w_full().bordered(false)),
-                    )
-                    .child(
-                        div()
-                            .id("composer-toolbar")
-                            .test_support()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().text_color(tokens.metis.foreground_secondary).child(
-                                Label::new(match self.permission {
-                                    SessionPermissionPolicy::AskEachTime => "Ask each time",
-                                }),
-                            ))
-                            .child(div().flex_1())
-                            .child(ModelEffortControl {
-                                models: Rc::clone(&self.models),
-                                preferred,
-                                loading: self.loading_models,
-                                session: self.session.clone(),
-                                generation: self.generation,
-                                focus: menu_focus,
-                                on_open_change: Rc::new(move |open, window, cx| {
-                                    menu_listener(open, window, cx);
-                                }),
-                            })
-                            .child(
-                                Button::new("composer-submit")
-                                    .ghost()
-                                    .label(match action_kind {
-                                        ComposerAction::Send => "Send",
-                                        ComposerAction::Queue => "Queue",
-                                    })
-                                    .disabled(submit_disabled)
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.submit(window, cx)),
+                                        div()
+                                            .id("composer-toolbar")
+                                            .test_support()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_color(tokens.metis.foreground_secondary)
+                                                    .child(Label::new(match self.permission {
+                                                        SessionPermissionPolicy::AskEachTime => {
+                                                            "Ask each time"
+                                                        }
+                                                    })),
+                                            )
+                                            .child(div().flex_1())
+                                            .child(ModelEffortControl {
+                                                models: Rc::clone(&self.models),
+                                                preferred,
+                                                loading: self.loading_models,
+                                                session: self.session.clone(),
+                                                generation: self.generation,
+                                                focus: menu_focus,
+                                                on_open_change: Rc::new(move |open, window, cx| {
+                                                    menu_listener(open, window, cx);
+                                                }),
+                                            })
+                                            .child(
+                                                Button::new("composer-submit")
+                                                    .ghost()
+                                                    .label(match action_kind {
+                                                        ComposerAction::Send => "Send",
+                                                        ComposerAction::Queue => "Queue",
+                                                    })
+                                                    .disabled(submit_disabled)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.submit(window, cx);
+                                                        },
+                                                    )),
+                                            ),
                                     ),
-                            ),
+                            )
+                            .children(stats_dock),
                     ),
             )
-            .children(stats_dock)
+            .into_any_element()
     }
 }
 

@@ -1217,7 +1217,7 @@ impl Render for Workbench {
                                         .right_0()
                                         .bottom_0()
                                         .h(px(composer_height))
-                                        .overflow_y_scroll()
+                                        .overflow_hidden()
                                         .flex()
                                         .justify_center()
                                         .child(
@@ -1226,6 +1226,7 @@ impl Render for Workbench {
                                                 .test_support()
                                                 .w_full()
                                                 .max_w(px(SESSION_CONTENT_WIDTH))
+                                                .h_full()
                                                 .child(composer),
                                         )
                                 }))

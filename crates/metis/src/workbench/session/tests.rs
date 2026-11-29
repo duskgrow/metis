@@ -109,7 +109,7 @@ fn set_queue_text(cx: &mut VisualTestContext, view: &Entity<Workbench>, item_id:
 fn scroll_composer(cx: &mut VisualTestContext, delta: f32) {
     cx.update(|window, cx| {
         window.scroll(
-            "session-composer-region",
+            "session-composer-body",
             gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(delta))),
             cx,
         );
@@ -1688,7 +1688,7 @@ fn reconnect_does_not_replay_queue_or_revive_stale_approval(cx: &mut TestAppCont
     settle(&mut cx);
     cx.update(|window, cx| {
         window.scroll(
-            "session-composer-region",
+            "session-composer-body",
             gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-1000.))),
             cx,
         );
@@ -1849,6 +1849,56 @@ fn user_messages_have_no_author_label_and_use_locatable_bubbles(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn approval_dock_stays_visible_while_the_queue_scrolls(cx: &mut TestAppContext) {
+    let mut projection = queued_preview();
+    projection.sessions[0].queue = (0..12)
+        .map(|index| QueueItemProjection {
+            id: format!("q{index}"),
+            text: format!("排队消息 {index}"),
+        })
+        .collect();
+    let (handle, view, intents) = open_preview(cx, projection);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let scroll = view
+        .read_with(&cx, |view, cx| {
+            view.composer
+                .as_ref()
+                .expect("Composer")
+                .read(cx)
+                .body_scroll()
+                .cloned()
+        })
+        .expect("tracked composer body");
+    let dock_before = cx.update(|window, _| {
+        assert!(
+            scroll.max_offset().y > px(0.),
+            "the queue fixture must overflow the composer body"
+        );
+        assert!(window.find("approval-allow-call-1").visible());
+        window.find("approval-dock-call-1").bounds()
+    });
+    scroll.set_offset(gpui_kit::point(px(0.), px(-200.)));
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(
+            scroll.offset().y < px(0.),
+            "the composer body must scroll independently"
+        );
+        let dock = window.find("approval-dock-call-1").bounds();
+        assert_eq!(
+            dock.origin.y, dock_before.origin.y,
+            "the decision dock must not scroll with the queue"
+        );
+        assert!(window.find("approval-allow-call-1").visible());
+        assert_ne!(window.find("approval-allow-call-1").disabled(), Some(true));
+        window.click("approval-allow-call-1", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(intents.borrow().len(), 1);
+}
+
+#[gpui_kit::test]
 fn approval_dock_precedes_the_editor_and_stays_outside_the_tool_card(cx: &mut TestAppContext) {
     let (handle, _view, _) = open_preview(cx, pending_preview());
     let mut cx = visual(handle, cx);
@@ -1922,9 +1972,16 @@ fn approval_dock_precedes_the_editor_and_stays_outside_the_tool_card(cx: &mut Te
             );
         }
     });
+    let dock_before = cx.update(|window, _| window.find("approval-dock-call-1").bounds());
     cx.update(|window, cx| window.click("approval-source-call-1", cx));
     settle(&mut cx);
     cx.update(|window, _| {
+        let dock = window.find("approval-dock-call-1").bounds();
+        assert_eq!(
+            dock.origin.y, dock_before.origin.y,
+            "revealing the source must not move the decision dock"
+        );
+        assert!(window.find("approval-allow-call-1").visible());
         let summary = window.find("tool-call-1-summary");
         assert!(summary.visible());
         assert_eq!(summary.expanded(), Some(true));
