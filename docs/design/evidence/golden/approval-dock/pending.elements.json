@@ -1409,7 +1409,7 @@
       "Name(\"session-composer\")",
       "Name(\"approval-dock-call-1\")",
       "Name(\"gpui_component::label::Label\")",
-      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 62, column: 32 })"
+      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 62, column: 21 })"
     ]
   },
   {
@@ -1510,7 +1510,7 @@
       "Name(\"session-composer\")",
       "Name(\"approval-dock-call-1\")",
       "Name(\"gpui_component::label::Label\")",
-      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 69, column: 32 })"
+      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 66, column: 25 })"
     ]
   },
   {
@@ -1525,9 +1525,9 @@
     "disabled": null,
     "visible": true,
     "bounds": {
-      "x": 1161.0,
+      "x": 1179.0,
       "y": 626.0,
-      "width": 93.0,
+      "width": 75.0,
       "height": 28.0
     },
     "path": [
@@ -1578,7 +1578,7 @@
       "Name(\"approval-dock-call-1\")",
       "Name(\"approval-cwd-call-1\")",
       "Name(\"gpui_component::label::Label\")",
-      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 76, column: 32 })"
+      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 75, column: 29 })"
     ]
   },
   {
@@ -1644,7 +1644,7 @@
       "Name(\"approval-dock-call-1\")",
       "Name(\"approval-reason-call-1\")",
       "Name(\"gpui_component::label::Label\")",
-      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 83, column: 32 })"
+      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 84, column: 29 })"
     ]
   },
   {

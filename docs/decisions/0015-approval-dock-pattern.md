@@ -57,12 +57,18 @@ B 与 C 的实现保留在 git 历史（`3066b4b` 与之前的提交），工作
 
 已知不足（2026-11-29 复评记录）：
 
-- 禁用原因与 reason 已有 `Notice:` / `Reason:` 标签，但仍与正文同色；层级继续
-  由字体与位置承担。
-- 层级仍扁平：身份、参数、cwd 与 reason 同一字号，`Allow once` 是唯一强元素；
-  复评将其列为 major。方向 A 以密度为先，改层级会把 dock 推高。
-- 动作簇的按钮边界已对齐；`View tool call` 的 ghost 内边距让可见文字比决策
-  按钮右缘内缩约 10px。
+- 层级仍扁平：身份、参数、cwd 与 reason 同一字号，`Allow once` 是唯一强元素，
+  且与标题同排、先于 Reason 被看到；复评将其列为 major。方向 A 以密度为先，
+  改字号会把 dock 推高，需先决定是否接受这个代价。
+- 禁用原因与 reason 已可区分（`Notice:` 为 muted、`Reason:` 为 secondary），但
+  Notice 仍在正文末尾，离禁用的动作较远；这一点属于上一条的层级问题。
+- dock 带宽 800，timeline 卡宽 780：标题、分隔线与 `Allow once` 比卡片两侧各
+  外伸 10px（150% 时 16px），右侧出现 1241/1243/1253 三条近邻边缘。属 composer
+  与 timeline 的列宽策略，不在 dock 内部。
+- 150% 文本下 composer 的固定高度装不下 dock + 编辑器 + stats，Activity / Usage /
+  Context 行被裁掉（布局 y=883–911，窗口 900）；125% 与 100% 正常。属 composer
+  高度策略，下一 run 处理。
+- decided 移除 dock 时 composer 表面下移 21px，输入目标在决定后跳动。
 - 复评所说的「阅读顺序（决策先于身份）」来自按 bounds 排序的 `elements.json`，
   不是辅助技术的树序；dock 的构造顺序是文本列在前、动作组在后。真实屏幕
   阅读器顺序未验证，不按缺陷处理。
@@ -90,6 +96,20 @@ alignment 3 / states 4 / copy 4 / a11y 4（copy +1，箭头误读消失）。
 三个动作共享同一条右缘；源链接在 offline 消失时，决策按钮位置不变。重采并
 隔离评审：hierarchy 3 / density 4 / alignment 4 / states 4 / copy 4 / a11y 4。
 剩余：层级扁平（major）、Notice 与 reason 同色、ghost 文字内缩 10px。
+
+2026-11-29 更新（`0cad363`、`6a91a6e`）：
+
+- `Label` 会自己画 `theme.foreground`，之前写在包裹 `div` 上的 token 从未到达
+  文字，五行 dock 文本实际都是最亮的 foreground。token 现在落在 `Label` 上：
+  标题/cwd/Notice 为 muted，身份/reason 为 secondary。
+- 源链接去掉 ghost 的横向内边距，字形右缘与 `Allow once` 的表面右缘重合
+  （1252 vs 1253），命中区域仍为 28px 高。
+
+重采四状态、最小窗口与 125% / 150%，再次隔离评审：hierarchy 2 / density 4 /
+alignment 3 / states 4 / copy 4 / a11y 2。分数下降来自本轮评审开始检查整窗：
+150% 下 stats 行被 composer 固定高度裁掉（major），dock 带比 timeline 卡每侧宽
+10px。两项都在 dock 之外，留给 composer run；dock 自身剩余的是层级扁平与
+stale/offline 解释位置（major），需要方向决策。
 
 ## 证据
 
