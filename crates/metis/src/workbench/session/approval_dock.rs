@@ -1,11 +1,13 @@
-//! Direction A: a compact inline row above the composer.
+//! The approval dock: a compact inline decision row above the composer.
 //!
-//! Axes: single-block layout, flat hierarchy, high density. Context stays on
-//! the left, the decision pair sits top-right, and the source link shares the
-//! identity row.
+//! The direction was chosen by the maintainer in PR-4's pick gate (density
+//! first, with the dock kept outside the timeline). The two losing directions
+//! were compact cards and a split decision rail; they stay in git history, not
+//! in the worktree. STA-04 requires a visible reason whenever the decision is
+//! unavailable, so stale and offline are never explained by gray alone.
 
 use gpui_kit::{
-    Context, IntoElement,
+    AnyElement, Context, FocusHandle, IntoElement, SharedString,
     base::{Disableable as _, TestSupportExt as _},
     component::{
         button::{Button, ButtonVariants as _},
@@ -15,10 +17,22 @@ use gpui_kit::{
     prelude::*,
 };
 
-use super::DockContext;
-use crate::workbench::session::{ApprovalDecision, Composer};
+use super::{ApprovalDecision, ApprovalState, Composer, ConnectionState, ToolCallProjection};
+use crate::workbench::theme::ResolvedTokens;
 
-pub(super) fn render(dock: &DockContext, cx: &mut Context<Composer>) -> impl IntoElement {
+/// Everything the dock needs without reading `Composer` internals; interaction
+/// stays with `Composer::decide` and `Composer::reveal_tool_call`.
+pub(super) struct DockContext {
+    pub(super) call: ToolCallProjection,
+    pub(super) generation: u64,
+    pub(super) can_approve: bool,
+    pub(super) heading: SharedString,
+    pub(super) notice: Option<SharedString>,
+    pub(super) focus: FocusHandle,
+    pub(super) tokens: ResolvedTokens,
+}
+
+pub(super) fn render(dock: &DockContext, cx: &mut Context<Composer>) -> AnyElement {
     let call = &dock.call;
     let call_id = call.key.call_id.clone();
     let source_call = call.key.clone();
@@ -90,9 +104,10 @@ pub(super) fn render(dock: &DockContext, cx: &mut Context<Composer>) -> impl Int
                 })),
         )
         .child(actions(dock, &call_id, cx))
+        .into_any_element()
 }
 
-fn actions(dock: &DockContext, call_id: &str, cx: &mut Context<Composer>) -> impl IntoElement {
+fn actions(dock: &DockContext, call_id: &str, cx: &mut Context<Composer>) -> AnyElement {
     let can_approve = dock.can_approve;
     let expected_generation = dock.generation;
     let allow_call = dock.call.key.clone();
@@ -127,4 +142,38 @@ fn actions(dock: &DockContext, call_id: &str, cx: &mut Context<Composer>) -> imp
                     );
                 })),
         )
+        .into_any_element()
+}
+
+/// The visible reason for a disabled decision. STA-04 requires the dock to say
+/// why, not only to gray the buttons out.
+pub(super) fn unavailable_notice(
+    connection: ConnectionState,
+    approval: ApprovalState,
+    can_approve: bool,
+) -> Option<SharedString> {
+    if can_approve {
+        return None;
+    }
+    Some(match approval {
+        ApprovalState::Submitting => "Submitting this decision to the Host…".into(),
+        ApprovalState::Stale => {
+            "This approval expired; the Host no longer accepts a decision.".into()
+        }
+        ApprovalState::Decided(_) => {
+            "This call was already decided; no further decision is available.".into()
+        }
+        _ if connection == ConnectionState::Offline => {
+            "The Host is offline; decisions are unavailable until it reconnects.".into()
+        }
+        _ => "This approval is not answerable in its current state.".into(),
+    })
+}
+
+pub(super) fn heading(approval: ApprovalState) -> SharedString {
+    if matches!(approval, ApprovalState::Submitting) {
+        "Approval for this tool call · Submitting".into()
+    } else {
+        "Approval for this tool call".into()
+    }
 }

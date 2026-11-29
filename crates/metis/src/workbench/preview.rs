@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use super::session::{
-    ApprovalState, ConnectionState, DockVariant, EffectHandler, EffectResult, ExecutionState,
+    ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
     QueueItemProjection, SessionIntent, SessionPermissionPolicy, SessionProjection, TimelineItem,
     ToolCallProjection, Workbench, WorkbenchProjection,
 };
@@ -271,14 +271,12 @@ fn projection_for_state(state: &str) -> Option<WorkbenchProjection> {
 fn new_preview(
     projection: WorkbenchProjection,
     theme: ThemeMode,
-    dock: DockVariant,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Workbench {
     let effects: EffectHandler = Rc::new(RefCell::new(|_| EffectResult::Recorded));
     let mut view = Workbench::new(projection, &effects, window, cx);
     view.set_theme(theme, window, cx);
-    view.set_dock_variant(dock);
     view.mount(window, cx);
     view
 }
@@ -291,7 +289,6 @@ pub(crate) fn is_known_state(state: &str) -> bool {
 pub(crate) fn open_design_preview(
     state: &str,
     theme: ThemeMode,
-    dock: DockVariant,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<Entity<Workbench>, String> {
@@ -300,7 +297,7 @@ pub(crate) fn open_design_preview(
             "unknown design state {state:?}; expected default, pending, decided, queue, offline, stale, host-filter"
         )
     })?;
-    Ok(cx.new(|cx| new_preview(projection, theme, dock, window, cx)))
+    Ok(cx.new(|cx| new_preview(projection, theme, window, cx)))
 }
 
 pub(super) fn open_preview(
@@ -354,10 +351,7 @@ pub(super) fn open_preview_with_handler(
             cx,
             |window, cx| {
                 let view = cx.new(|cx| Workbench::new(projection, &effects, window, cx));
-                view.update(cx, |this, cx| {
-                    this.set_dock_variant(DockVariant::A);
-                    this.mount(window, cx);
-                });
+                view.update(cx, |this, cx| this.mount(window, cx));
                 view
             },
         )

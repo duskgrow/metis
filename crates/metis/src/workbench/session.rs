@@ -30,7 +30,6 @@ use super::{
     stats::StatsInput,
     theme::{ResolvedTokens, ThemeController},
 };
-pub(crate) use approval_dock::DockVariant;
 use composer::Composer;
 use diff_review::DiffReview;
 use host_bridge::GitDiffResult;
@@ -428,7 +427,6 @@ enum ResolvedFocus {
 
 pub(crate) struct Workbench {
     theme: ThemeController,
-    dock_variant: DockVariant,
     projection: WorkbenchProjection,
     controller: Option<MainViewController>,
     navigation: Entity<SessionNavigation>,
@@ -480,7 +478,6 @@ impl Workbench {
         });
         Self {
             theme,
-            dock_variant: DockVariant::default(),
             projection,
             controller,
             navigation,
@@ -502,13 +499,6 @@ impl Workbench {
 
     fn tokens(&self) -> ResolvedTokens {
         self.theme.resolved().clone()
-    }
-
-    /// Select a dev-only dock direction. Production cold start never calls
-    /// this, so the shipped binary always renders the promoted direction.
-    #[cfg(any(test, feature = "design-probe"))]
-    pub(crate) fn set_dock_variant(&mut self, variant: DockVariant) {
-        self.dock_variant = variant;
     }
 
     fn source_session(&self) -> Option<&SessionKey> {

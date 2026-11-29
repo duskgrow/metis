@@ -20,7 +20,6 @@ use gpui_kit::{
 use miette::{Result, miette};
 
 use crate::workbench::preview::{is_known_state, open_design_preview};
-use crate::workbench::session::DockVariant;
 
 #[derive(clap::Args)]
 pub(crate) struct DesignProbeArgs {
@@ -62,7 +61,16 @@ pub(crate) fn run(_args: DesignProbeArgs) -> Result<()> {
 pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
     let (width, height) = parse_size(&args.size)?;
     let theme = parse_theme(&args.theme)?;
-    let dock = DockVariant::parse(&args.variant).map_err(|error| miette!("{error}"))?;
+    // The label is recorded in meta.json for the pick gate. The surface under
+    // review decides whether it renders a different direction; after the PR-4
+    // collapse the approval dock has one promoted direction, so every label
+    // renders the same dock and `design pick` correctly refuses identical shots.
+    if !matches!(args.variant.as_str(), "a" | "b" | "c") {
+        return Err(miette!(
+            "unknown dock variant {:?}; expected a, b, or c",
+            args.variant
+        ));
+    }
     if !is_known_state(&args.state) {
         return Err(miette!(
             "unknown design state {:?}; expected default, pending, decided, queue, offline, stale, host-filter",
@@ -109,8 +117,7 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
                 },
                 cx,
                 |window, cx| {
-                    open_design_preview(&state, theme, dock, window, cx)
-                        .expect("validated design state")
+                    open_design_preview(&state, theme, window, cx).expect("validated design state")
                 },
             )
             .expect("open design probe window");

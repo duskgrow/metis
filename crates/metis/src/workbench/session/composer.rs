@@ -916,7 +916,6 @@ impl Render for Composer {
         let stats_focus = state.stats_focus.clone();
         let open_stats = state.open_stats.clone();
         let parent = self.parent.upgrade().expect("composer owner is alive");
-        let dock_variant = parent.read(cx).dock_variant;
         let menu_listener = window.listener_for(&parent, |this, open: &bool, window, cx| {
             this.model_menu_changed(*open, window, cx);
         });
@@ -977,7 +976,7 @@ impl Render for Composer {
                     this.select_effort(&action.selection, window, cx);
                 }
             }))
-            .children(approval_dock.map(|dock| approval_dock::render(dock_variant, &dock, cx)))
+            .children(approval_dock.map(|dock| approval_dock::render(&dock, cx)))
             .children((!queue.is_empty()).then(|| {
                 div()
                     .id("session-queue")
