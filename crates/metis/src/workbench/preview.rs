@@ -7,14 +7,16 @@ use std::{cell::RefCell, rc::Rc};
 #[cfg(feature = "design-probe")]
 use gpui_kit::App;
 use gpui_kit::{
-    AppContext as _, Bounds, Context, Entity, Point, TestAppContext, Window, WindowBounds,
-    WindowHandle, WindowOptions, base::Root, component::ThemeMode, px, size,
+    AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowHandle,
+    WindowOptions, base::Root, px, size,
 };
+#[cfg(feature = "design-probe")]
+use gpui_kit::{Context, Window, component::ThemeMode};
 
 use super::session::{
     ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
     QueueItemProjection, SessionIntent, SessionPermissionPolicy, SessionProjection, TimelineItem,
-    ToolCallProjection, Workbench, WorkbenchProjection,
+    ToolCallProjection, ToolCardVariant, Workbench, WorkbenchProjection,
 };
 use crate::workbench::{
     history::ApprovalDecision,
@@ -268,16 +270,20 @@ fn projection_for_state(state: &str) -> Option<WorkbenchProjection> {
 
 /// Construct and mount a preview without the test harness; used by the
 /// `design-probe` subcommand so it renders the same projections as UI tests.
+#[cfg(feature = "design-probe")]
 fn new_preview(
     projection: WorkbenchProjection,
     theme: ThemeMode,
     text_scale: f32,
+    variant: ToolCardVariant,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Workbench {
     let effects: EffectHandler = Rc::new(RefCell::new(|_| EffectResult::Recorded));
     let mut view = Workbench::new(projection, &effects, text_scale, window, cx);
     view.set_theme(theme, window, cx);
+    view.set_tool_card_variant(variant);
+    view.set_design_open_tools(true, cx);
     view.mount(window, cx);
     view
 }
@@ -291,6 +297,7 @@ pub(crate) fn open_design_preview(
     state: &str,
     theme: ThemeMode,
     text_scale: f32,
+    variant: ToolCardVariant,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<Entity<Workbench>, String> {
@@ -299,7 +306,7 @@ pub(crate) fn open_design_preview(
             "unknown design state {state:?}; expected default, pending, decided, queue, offline, stale, host-filter"
         )
     })?;
-    Ok(cx.new(|cx| new_preview(projection, theme, text_scale, window, cx)))
+    Ok(cx.new(|cx| new_preview(projection, theme, text_scale, variant, window, cx)))
 }
 
 pub(super) fn open_preview(
@@ -399,7 +406,10 @@ fn open_preview_in(
             |window, cx| {
                 let view =
                     cx.new(|cx| Workbench::new(projection, &effects, text_scale, window, cx));
-                view.update(cx, |this, cx| this.mount(window, cx));
+                view.update(cx, |this, cx| {
+                    this.set_tool_card_variant(ToolCardVariant::A);
+                    this.mount(window, cx);
+                });
                 view
             },
         )

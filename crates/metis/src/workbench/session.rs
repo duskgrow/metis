@@ -8,6 +8,7 @@ mod host_projection;
 mod local_host;
 mod navigation;
 mod timeline;
+mod tool_call;
 
 use std::{cell::RefCell, fmt::Write as _, rc::Rc};
 
@@ -37,6 +38,7 @@ use local_host::{ActiveHost, ProjectOpen};
 use metis::client::{CatalogModel, ModelSelection};
 use navigation::SessionNavigation;
 use timeline::SessionTimeline;
+pub(crate) use tool_call::ToolCardVariant;
 
 const SIDEBAR_WIDTH: f32 = 268.;
 const SESSION_HEADER_HEIGHT: f32 = 86.;
@@ -430,6 +432,7 @@ enum ResolvedFocus {
 
 pub(crate) struct Workbench {
     theme: ThemeController,
+    tool_card_variant: ToolCardVariant,
     projection: WorkbenchProjection,
     controller: Option<MainViewController>,
     navigation: Entity<SessionNavigation>,
@@ -482,6 +485,7 @@ impl Workbench {
         });
         Self {
             theme,
+            tool_card_variant: ToolCardVariant::default(),
             projection,
             controller,
             navigation,
@@ -498,6 +502,22 @@ impl Workbench {
             status_notice: None,
             quit_subscription: None,
             close_subscription: None,
+        }
+    }
+
+    /// Select a dev-only tool-call direction. Production cold start never
+    /// calls this, so the shipped binary always renders the promoted direction.
+    #[cfg(any(test, feature = "design-probe"))]
+    pub(crate) fn set_tool_card_variant(&mut self, variant: ToolCardVariant) {
+        self.tool_card_variant = variant;
+    }
+
+    /// Open every tool card for a design capture. This is probe-only: the
+    /// product keeps cards collapsed until the user opens one.
+    #[cfg(feature = "design-probe")]
+    pub(crate) fn set_design_open_tools(&mut self, open: bool, cx: &mut Context<Self>) {
+        if let Some(timeline) = &self.timeline {
+            timeline.update(cx, |timeline, cx| timeline.set_design_open_tools(open, cx));
         }
     }
 

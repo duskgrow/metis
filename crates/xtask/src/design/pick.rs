@@ -3,8 +3,10 @@
 //! The executing agent must not choose. This command only records words the
 //! maintainer supplied, after proving the three directions actually differ:
 //! each `variants/<v>/pending/shot.ppm` is hashed with a 256-bit difference
-//! hash over the dock bounds and every pair must clear `--min-distance`.
-//! `--dry-run` prints the measurements without writing `pick.json`.
+//! hash over the run's surface bounds and every pair must clear
+//! `--min-distance`. The surface element is the one whose path id contains
+//! `<run slug>-`, so the run slug names the surface root. `--dry-run` prints
+//! the measurements without writing `pick.json`.
 
 use std::{fs, path::Path, process::ExitCode};
 
@@ -196,7 +198,7 @@ fn record(
     println!("picked: {chosen}");
     println!("out: {}", display(&root, &pick_path));
     println!(
-        "next: collapse the losing directions in crates/metis/src/workbench/session/approval_dock/, then cargo run -q -p xtask -- design capture --run {slug} --all-states"
+        "next: collapse the losing directions in the surface module, then cargo run -q -p xtask -- design capture --run {slug} --all-states"
     );
     Ok(())
 }
@@ -231,9 +233,9 @@ fn measure(run: &Path, slug: &str, min_distance: u32) -> Result<Measurements, St
             .map_err(|err| format!("read {}: {err}", elements_path.display()))?;
         let elements = json::parse(&elements)
             .map_err(|err| format!("parse {}: {err}", elements_path.display()))?;
-        let (x, y, width, height) = surface_bounds(&elements).map_err(|err| {
+        let (x, y, width, height) = surface_bounds(&elements, slug).map_err(|err| {
             format!(
-                "missing: the approval dock bounds in {}\nwhy: {err}",
+                "missing: the surface bounds in {}\nwhy: {err}",
                 elements_path.display()
             )
         })?;
@@ -271,20 +273,21 @@ fn measure(run: &Path, slug: &str, min_distance: u32) -> Result<Measurements, St
     Ok((measured, distances))
 }
 
-fn surface_bounds(elements: &Value) -> Result<(f32, f32, f32, f32), String> {
+fn surface_bounds(elements: &Value, slug: &str) -> Result<(f32, f32, f32, f32), String> {
     let list = elements
         .as_array()
         .ok_or_else(|| "elements.json is not an array".to_owned())?;
+    let marker = format!("{slug}-");
     let mut best: Option<((f32, f32, f32, f32), f32)> = None;
     for element in list {
         let Some(path) = element.get("path").and_then(Value::as_array) else {
             continue;
         };
-        let is_dock = path
+        let is_surface = path
             .last()
             .and_then(Value::as_str)
-            .is_some_and(|name| name.contains("approval-dock-"));
-        if !is_dock {
+            .is_some_and(|name| name.contains(&marker));
+        if !is_surface {
             continue;
         }
         let bounds = element
@@ -302,7 +305,7 @@ fn surface_bounds(elements: &Value) -> Result<(f32, f32, f32, f32), String> {
         }
     }
     best.map(|(rect, _)| rect)
-        .ok_or_else(|| "no element is registered under an approval-dock id".to_owned())
+        .ok_or_else(|| format!("no element is registered under an id containing {marker:?}"))
 }
 
 fn number(bounds: &Value, key: &str) -> Result<f32, String> {

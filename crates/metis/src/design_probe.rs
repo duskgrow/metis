@@ -20,6 +20,7 @@ use gpui_kit::{
 use miette::{Result, miette};
 
 use crate::workbench::preview::{is_known_state, open_design_preview};
+use crate::workbench::session::ToolCardVariant;
 
 #[derive(clap::Args)]
 pub(crate) struct DesignProbeArgs {
@@ -41,7 +42,7 @@ pub(crate) struct DesignProbeArgs {
     /// Directory for elements.json, bounds.txt, and meta.json
     #[arg(long)]
     out: PathBuf,
-    /// Dev-only dock direction: a, b, or c
+    /// Dev-only tool-call direction: a, b, or c
     #[arg(long, default_value = "a")]
     variant: String,
     /// Emit a ready line for an external capture process
@@ -70,16 +71,7 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
             args.text_scale
         ));
     }
-    // The label is recorded in meta.json for the pick gate. The surface under
-    // review decides whether it renders a different direction; after the PR-4
-    // collapse the approval dock has one promoted direction, so every label
-    // renders the same dock and `design pick` correctly refuses identical shots.
-    if !matches!(args.variant.as_str(), "a" | "b" | "c") {
-        return Err(miette!(
-            "unknown dock variant {:?}; expected a, b, or c",
-            args.variant
-        ));
-    }
+    let variant = ToolCardVariant::parse(&args.variant).map_err(|error| miette!("{error}"))?;
     if !is_known_state(&args.state) {
         return Err(miette!(
             "unknown design state {:?}; expected default, pending, decided, queue, offline, stale, host-filter",
@@ -113,6 +105,7 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
             let scale = args.scale;
             let text_scale = args.text_scale;
             let variant_name = args.variant.clone();
+            let variant = variant;
             let emit_json = args.emit_json;
             let theme_name = if theme.is_dark() { "dark" } else { "light" };
             let (window, _view) = gpui_kit::open_window(
@@ -127,7 +120,7 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
                 },
                 cx,
                 |window, cx| {
-                    open_design_preview(&state, theme, text_scale, window, cx)
+                    open_design_preview(&state, theme, text_scale, variant, window, cx)
                         .expect("validated design state")
                 },
             )

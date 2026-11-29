@@ -20,13 +20,15 @@ use gpui_kit::{
 };
 
 use super::{
-    ApprovalDecision, ApprovalState, ExecutionState, FocusAnchor, MainView, Region, ResolvedTokens,
-    SessionKey, SessionProjection, TimelineItem, ToolCallProjection, Workbench, session_id,
+    ConnectionState, FocusAnchor, MainView, Region, ResolvedTokens, SessionKey, SessionProjection,
+    TimelineItem, ToolCallProjection, Workbench, session_id,
+    tool_call::{self, ToolCardContext, ToolCardVariant, ToolToggleHandler},
 };
 use crate::workbench::markdown::{AgentMarkdown, LinkConfirmation};
 
 struct TimelineSession {
     items: Rc<Vec<TimelineItem>>,
+    connection: ConnectionState,
     scroller: Entity<MessageScrollerState>,
     markdown: BTreeMap<String, Entity<TextViewState>>,
     item_ids: Vec<String>,
@@ -77,6 +79,7 @@ impl SessionTimeline {
         let Some(state) = self.states.get_mut(&self.session) else {
             return;
         };
+        state.connection = projection.connection;
         let previous_items = std::mem::replace(&mut state.items, Rc::clone(&projection.items));
         let previous_markdown = previous_items
             .iter()
@@ -167,6 +170,7 @@ impl SessionTimeline {
             key,
             TimelineSession {
                 items: Rc::new(Vec::new()),
+                connection: projection.connection,
                 scroller,
                 markdown: BTreeMap::new(),
                 item_ids: Vec::new(),
@@ -291,6 +295,26 @@ impl SessionTimeline {
         true
     }
 
+    #[cfg(feature = "design-probe")]
+    pub(super) fn set_design_open_tools(&mut self, open: bool, cx: &mut Context<Self>) {
+        if let Some(state) = self.states.get_mut(&self.session) {
+            if open {
+                let calls = state
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        TimelineItem::Tool(call) => Some(call.key.call_id.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                state.open_tools.extend(calls);
+            } else {
+                state.open_tools.clear();
+            }
+            cx.notify();
+        }
+    }
+
     fn toggle_tool(&mut self, call_id: &str, open: bool, cx: &mut Context<Self>) {
         let anchor = FocusAnchor::new(MainView::Session(self.session.clone()), Region::Timeline)
             .with_item(call_id.to_owned());
@@ -310,14 +334,9 @@ impl SessionTimeline {
 
 impl Render for SessionTimeline {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self
-            .parent
-            .upgrade()
-            .expect("timeline owner is alive")
-            .read(cx)
-            .theme
-            .resolved()
-            .clone();
+        let parent = self.parent.upgrade().expect("timeline owner is alive");
+        let tokens = parent.read(cx).theme.resolved().clone();
+        let variant = parent.read(cx).tool_card_variant;
         let Some(state) = self.states.get(&self.session) else {
             return div();
         };
@@ -326,6 +345,7 @@ impl Render for SessionTimeline {
         let markdown = state.markdown.clone();
         let tool_focus = state.tool_focus.clone();
         let open_tools = state.open_tools.clone();
+        let connection = state.connection;
         let entity = cx.entity().clone();
         let pending_link = Arc::clone(&self.pending_link);
         let show_jump = scroller.read(cx).is_scrolled_up();
@@ -340,6 +360,8 @@ impl Render for SessionTimeline {
                     &markdown,
                     &tool_focus,
                     &open_tools,
+                    connection,
+                    variant,
                     &pending_link,
                     &tokens,
                     window,
@@ -390,6 +412,8 @@ fn render_item(
     markdown: &BTreeMap<String, Entity<TextViewState>>,
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
+    connection: ConnectionState,
+    variant: ToolCardVariant,
     pending_link: &Arc<Mutex<Option<String>>>,
     tokens: &ResolvedTokens,
     _window: &mut Window,
@@ -444,96 +468,39 @@ fn render_item(
             };
             ToolCallView {
                 call,
+                connection,
                 open,
                 focus,
                 tokens: tokens.clone(),
                 on_toggle: Rc::new(on_toggle),
+                variant,
             }
             .into_any_element()
         }
     }
 }
 
-type ToolToggleHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
-
 #[derive(gpui_kit::IntoElement)]
 struct ToolCallView {
     call: ToolCallProjection,
+    connection: ConnectionState,
     open: bool,
     focus: FocusHandle,
     tokens: ResolvedTokens,
     on_toggle: ToolToggleHandler,
+    variant: ToolCardVariant,
 }
 
 impl RenderOnce for ToolCallView {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let call = self.call;
-        let call_id = call.key.call_id.clone();
-        let execution_label = match call.execution {
-            ExecutionState::NotExecuted | ExecutionState::Succeeded => None,
-            ExecutionState::Running => Some("Running"),
-            ExecutionState::Failed => Some("Failed"),
-            ExecutionState::Stopped => Some("Stopped"),
-            ExecutionState::Unknown => Some("Unknown"),
+        let card = ToolCardContext {
+            call: self.call,
+            connection: self.connection,
+            open: self.open,
+            focus: self.focus,
+            tokens: self.tokens,
+            on_toggle: self.on_toggle,
         };
-        let approval_label = match call.approval {
-            ApprovalState::NotRequested
-            | ApprovalState::Pending
-            | ApprovalState::Submitting
-            | ApprovalState::Decided(ApprovalDecision::AllowOnce) => None,
-            ApprovalState::Decided(ApprovalDecision::Reject) => Some("Rejected"),
-            ApprovalState::Stale => Some("Stale"),
-        };
-        let summary = [execution_label, approval_label]
-            .into_iter()
-            .flatten()
-            .fold(
-                format!("{} {}", call.title, call.arguments),
-                |summary, label| format!("{summary} · {label}"),
-            );
-        let output = Label::new(
-            call.output
-                .map_or("No output reported.".to_owned(), |output| {
-                    format!("Output\n{output}")
-                }),
-        );
-        let body = div()
-            .flex_col()
-            .gap_2()
-            .p_2()
-            .bg(self.tokens.metis.code_surface)
-            .text_color(self.tokens.metis.foreground_secondary)
-            .text_size(self.tokens.projected.mono_font_size)
-            .when(
-                matches!(
-                    call.approval,
-                    ApprovalState::Pending | ApprovalState::Submitting | ApprovalState::Stale
-                ),
-                |body| {
-                    body.child(format!("Arguments\n{}", call.arguments))
-                        .children(call.cwd.clone().map(|cwd| Label::new(format!("cwd {cwd}"))))
-                        .children(
-                            call.reason
-                                .clone()
-                                .map(|reason| Label::new(reason.as_ref())),
-                        )
-                },
-            )
-            .child(output);
-        let disclosure = super::super::disclosure::Disclosure::new(
-            format!("tool-{call_id}"),
-            self.open,
-            self.focus,
-        )
-        .summary(summary)
-        .body(body)
-        .on_toggle(move |open, window, cx| (self.on_toggle)(open, window, cx));
-        div()
-            .id(format!("tool-call-{call_id}"))
-            .flex_col()
-            .border_l_1()
-            .border_color(self.tokens.projected.border)
-            .child(disclosure)
-            .into_any_element()
+        tool_call::render(self.variant, &card)
     }
 }
