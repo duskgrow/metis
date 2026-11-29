@@ -1030,6 +1030,9 @@ impl Render for Workbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.tokens();
         let mode = tokens.mode;
+        // The header is a fixed shell row; scale it with the text it holds so
+        // the connection line cannot fall below its border at 125/150%.
+        let header_height = SESSION_HEADER_HEIGHT * self.theme.text_scale();
         let current_view = self
             .controller
             .as_ref()
@@ -1065,6 +1068,12 @@ impl Render for Workbench {
             ConnectionState::Online => "Online · Host connected",
             ConnectionState::Offline => "Offline · Host actions unavailable",
         };
+        let connection_line = div()
+            .text_color(tokens.projected.muted_foreground)
+            .text_size(tokens.metis.metadata_font_size)
+            .child(connection);
+        #[cfg(test)]
+        let connection_line = connection_line.id("session-connection").test_support();
         let composer_height = current.as_ref().map_or(COMPOSER_REGION_HEIGHT, |session| {
             if !session.queue.is_empty() {
                 COMPOSER_QUEUE_HEIGHT
@@ -1113,7 +1122,7 @@ impl Render for Workbench {
                             .top_0()
                             .id("session-header")
                             .test_support()
-                            .h(px(SESSION_HEADER_HEIGHT))
+                            .h(px(header_height))
                             .flex()
                             .justify_center()
                             .border_b_1()
@@ -1186,12 +1195,7 @@ impl Render for Workbench {
                                             .text_size(tokens.metis.metadata_font_size)
                                             .child(context),
                                     )
-                                    .child(
-                                        div()
-                                            .text_color(tokens.projected.muted_foreground)
-                                            .text_size(tokens.metis.metadata_font_size)
-                                            .child(connection),
-                                    ),
+                                    .child(connection_line),
                             ),
                     )
                     .children(match current_view {
@@ -1200,7 +1204,7 @@ impl Render for Workbench {
                                 .absolute()
                                 .left_0()
                                 .right_0()
-                                .top(px(SESSION_HEADER_HEIGHT))
+                                .top(px(header_height))
                                 .bottom_0()
                                 .children(timeline.map(|timeline| {
                                     div()
@@ -1254,7 +1258,7 @@ impl Render for Workbench {
                                 .absolute()
                                 .left_0()
                                 .right_0()
-                                .top(px(SESSION_HEADER_HEIGHT))
+                                .top(px(header_height))
                                 .bottom_0()
                                 .flex()
                                 .flex_col()
@@ -1280,7 +1284,7 @@ impl Render for Workbench {
                                 .absolute()
                                 .left_0()
                                 .right_0()
-                                .top(px(SESSION_HEADER_HEIGHT))
+                                .top(px(header_height))
                                 .bottom_0()
                                 .p_4()
                                 .child(
@@ -1300,7 +1304,7 @@ impl Render for Workbench {
                                 .absolute()
                                 .left_0()
                                 .right_0()
-                                .top(px(SESSION_HEADER_HEIGHT))
+                                .top(px(header_height))
                                 .bottom_0()
                                 .items_center()
                                 .justify_center()

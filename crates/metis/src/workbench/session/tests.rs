@@ -2008,6 +2008,26 @@ fn approval_dock_survives_text_scale(cx: &mut TestAppContext) {
             assert!(allow.visible());
             assert!(allow.bounds().right() <= px(1100.));
             assert!(allow.bounds().bottom() <= px(720.));
+            let header = window.find("session-header").bounds();
+            assert_eq!(
+                header.size.height,
+                px(86. * text_scale),
+                "{text_scale}x header height"
+            );
+            let connection = window.find("session-connection").bounds();
+            assert!(
+                connection.origin.y >= header.origin.y,
+                "{text_scale}x: connection status starts above the header: {connection:?} vs {header:?}"
+            );
+            assert!(
+                connection.bottom() <= header.bottom(),
+                "{text_scale}x: connection status escapes the header: {connection:?} vs {header:?}"
+            );
+            let timeline = window.find("session-timeline-content").bounds();
+            assert!(
+                timeline.origin.y >= header.bottom() - px(1.),
+                "{text_scale}x: timeline starts under the header: {timeline:?} vs {header:?}"
+            );
             let elements = window.within("approval-dock-call-1").elements();
             let rects: Vec<_> = elements
                 .iter()

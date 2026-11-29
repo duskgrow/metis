@@ -134,6 +134,14 @@ impl ThemeController {
         &self.resolved
     }
 
+    /// Fixed shell rows scale with the text they hold; the standalone theme
+    /// test compiles this module without the shell, so the accessor is unused
+    /// there.
+    #[allow(dead_code)]
+    pub(super) fn text_scale(&self) -> f32 {
+        self.text_scale
+    }
+
     pub(super) fn set_mode(&mut self, mode: ThemeMode, cx: &mut App) {
         self.begin_mode(mode, cx);
         self.finish_mode(cx);

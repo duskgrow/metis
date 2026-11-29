@@ -140,7 +140,7 @@ reason = "审批 dock 的所有可点击元素参与断言；其他 surface 在�
 kind = "test"
 rule = "A11Y-04"
 name = "approval_dock_survives_text_scale"
-reason = "125% / 150% 下 dock 不溢出、动作可见且文字不重叠"
+reason = "125% / 150% 下 dock 不溢出、动作可见且文字不重叠；session header 的文本仍在其边界内"
 
 # ---- Copy ----
 
