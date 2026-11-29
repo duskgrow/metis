@@ -155,8 +155,11 @@ fn actions(dock: &DockContext, call_id: &str, cx: &mut Context<Composer>) -> Any
                 ),
         )
         .children(show_source.then(|| {
+            // Zero horizontal padding lets the link's glyphs end on the same
+            // edge as the decision buttons instead of sitting 10px inside it.
             Button::new(format!("approval-source-{call_id}"))
                 .ghost()
+                .px_0()
                 .label("View tool call")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.reveal_tool_call(&source_call, window, cx);
