@@ -15,6 +15,7 @@ use gpui_kit::{
     },
     div,
     prelude::*,
+    px,
 };
 
 use metis::client::{CatalogModel, ModelRoute, ModelSelection};
@@ -81,6 +82,59 @@ struct ComposerSession {
 }
 
 type OpenChangeHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
+
+/// The composer's height policy. `Fixed` ships; the alternatives exist only in
+/// probe builds until the maintainer's pick, then the loser code is deleted.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ComposerLayout {
+    /// Scaled fixed region, content top-aligned: a stable split with reserved room.
+    #[default]
+    Fixed,
+    /// The composer hugs its content; the timeline takes the remaining height.
+    #[cfg(feature = "design-probe")]
+    Hug,
+    /// Scaled fixed region with the input card filling it and the stats as a footer.
+    #[cfg(feature = "design-probe")]
+    Fill,
+}
+
+impl ComposerLayout {
+    #[cfg(feature = "design-probe")]
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "a" => Ok(Self::Fixed),
+            "b" => Ok(Self::Hug),
+            "c" => Ok(Self::Fill),
+            other => Err(format!(
+                "unknown composer direction {other:?}; expected a, b, or c"
+            )),
+        }
+    }
+
+    // The probe-only directions are absent from production builds, so these
+    // predicates are the only place that names them.
+    #[cfg(feature = "design-probe")]
+    pub(crate) fn hugs(self) -> bool {
+        self == Self::Hug
+    }
+
+    #[cfg(not(feature = "design-probe"))]
+    pub(crate) fn hugs(self) -> bool {
+        let _ = self;
+        false
+    }
+
+    #[cfg(feature = "design-probe")]
+    pub(crate) fn fills(self) -> bool {
+        self == Self::Fill
+    }
+
+    #[cfg(not(feature = "design-probe"))]
+    pub(crate) fn fills(self) -> bool {
+        let _ = self;
+        false
+    }
+}
 
 pub(super) struct Composer {
     session: SessionKey,
@@ -926,6 +980,12 @@ impl Render for Composer {
         let stats_focus = state.stats_focus.clone();
         let open_stats = state.open_stats.clone();
         let parent = self.parent.upgrade().expect("composer owner is alive");
+        let (layout, queue_cap) = {
+            let workbench = parent.read(cx);
+            (workbench.composer_layout, workbench.composer_queue_cap())
+        };
+        let hug = layout.hugs();
+        let fill = layout.fills();
         let menu_listener = window.listener_for(&parent, |this, open: &bool, window, cx| {
             this.model_menu_changed(*open, window, cx);
         });
@@ -943,6 +1003,10 @@ impl Render for Composer {
             .map(|item| (item.id.clone(), item.input.clone()))
             .collect::<Vec<_>>();
         let queue_len = queue.len();
+        // A flex child only fills a scroll container that has a definite height;
+        // the fill direction therefore drops the scroll when the queue is empty
+        // and falls back to the scrolling body once queue items need room.
+        let fill_body = fill && queue.is_empty();
         let queue_submitting = matches!(state.dispatch, QueueDispatch::Submitting { .. });
         let queue_paused = matches!(state.dispatch, QueueDispatch::Paused { .. });
         let queue_can_retry = self.can_dispatch()
@@ -977,7 +1041,8 @@ impl Render for Composer {
             .test_support()
             .flex()
             .flex_col()
-            .size_full()
+            .when(hug, gpui_kit::Styled::w_full)
+            .when(!hug, gpui_kit::Styled::size_full)
             .gap_2()
             .py_2()
             .text_color(tokens.projected.foreground)
@@ -997,17 +1062,19 @@ impl Render for Composer {
                 div()
                     .id("session-composer-body-region")
                     .test_support()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
+                    .when(!hug, |this| this.flex_1().min_h_0().relative())
                     .child(
                         div()
                             .id("session-composer-body")
                             .test_support()
-                            .absolute()
-                            .inset_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&body_scroll)
+                            .when(hug, |this| this.max_h(px(queue_cap)).overflow_y_scroll())
+                            .when(!hug, |this| this.absolute().inset_0())
+                            .when(
+                                !fill_body,
+                                gpui_kit::StatefulInteractiveElement::overflow_y_scroll,
+                            )
+                            .when(!fill_body, |this| this.track_scroll(&body_scroll))
+                            .when(fill_body, gpui_kit::Styled::flex)
                             .flex_col()
                             .gap_2()
                             .children((!queue.is_empty()).then(|| {
@@ -1086,6 +1153,7 @@ impl Render for Composer {
                                 div()
                                     .id("composer-card")
                                     .test_support()
+                                    .when(fill, |this| this.flex().flex_1().min_h_0())
                                     .flex_col()
                                     .gap_1()
                                     .p_2()
@@ -1097,7 +1165,13 @@ impl Render for Composer {
                                         div()
                                             .id("composer-editor")
                                             .test_support()
-                                            .child(Textarea::new(&input).w_full().bordered(false)),
+                                            .when(fill, |this| this.flex_1().min_h_0())
+                                            .child(
+                                                Textarea::new(&input)
+                                                    .w_full()
+                                                    .bordered(false)
+                                                    .when(fill, gpui_kit::Styled::h_full),
+                                            ),
                                     )
                                     .child(
                                         div()

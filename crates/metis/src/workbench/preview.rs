@@ -13,6 +13,8 @@ use gpui_kit::{
 #[cfg(feature = "design-probe")]
 use gpui_kit::{Context, Window, component::ThemeMode};
 
+#[cfg(feature = "design-probe")]
+use super::session::ComposerLayout;
 use super::session::{
     ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
     QueueItemProjection, SessionIntent, SessionPermissionPolicy, SessionProjection, TimelineItem,
@@ -275,6 +277,7 @@ fn new_preview(
     projection: WorkbenchProjection,
     theme: ThemeMode,
     text_scale: f32,
+    layout: ComposerLayout,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Workbench {
@@ -282,6 +285,7 @@ fn new_preview(
     let mut view = Workbench::new(projection, &effects, text_scale, window, cx);
     view.set_theme(theme, window, cx);
     view.set_design_open_tools(true, cx);
+    view.set_composer_layout(layout);
     view.mount(window, cx);
     view
 }
@@ -295,6 +299,7 @@ pub(crate) fn open_design_preview(
     state: &str,
     theme: ThemeMode,
     text_scale: f32,
+    layout: ComposerLayout,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<Entity<Workbench>, String> {
@@ -303,7 +308,7 @@ pub(crate) fn open_design_preview(
             "unknown design state {state:?}; expected default, pending, decided, queue, offline, stale, host-filter"
         )
     })?;
-    Ok(cx.new(|cx| new_preview(projection, theme, text_scale, window, cx)))
+    Ok(cx.new(|cx| new_preview(projection, theme, text_scale, layout, window, cx)))
 }
 
 pub(super) fn open_preview(

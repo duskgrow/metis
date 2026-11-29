@@ -32,6 +32,7 @@ use super::{
     theme::{ResolvedTokens, ThemeController},
 };
 use composer::Composer;
+pub(crate) use composer::ComposerLayout;
 use diff_review::DiffReview;
 use host_bridge::GitDiffResult;
 use local_host::{ActiveHost, ProjectOpen};
@@ -441,6 +442,7 @@ pub(crate) struct Workbench {
     diff_entry_focus: FocusHandle,
     source_return_focus: FocusHandle,
     header_focus: FocusHandle,
+    composer_layout: ComposerLayout,
     effects: EffectHandler,
     host: Option<ActiveHost>,
     project_open: ProjectOpen,
@@ -493,6 +495,7 @@ impl Workbench {
             diff_entry_focus: cx.focus_handle(),
             source_return_focus: cx.focus_handle(),
             header_focus: cx.focus_handle(),
+            composer_layout: ComposerLayout::default(),
             effects: Rc::clone(effects),
             host: None,
             project_open: ProjectOpen::default(),
@@ -510,6 +513,19 @@ impl Workbench {
         if let Some(timeline) = &self.timeline {
             timeline.update(cx, |timeline, cx| timeline.set_design_open_tools(open, cx));
         }
+    }
+
+    /// Select a dev-only composer height policy. Production cold start never
+    /// calls this, so the shipped binary always renders `Fixed`.
+    #[cfg(feature = "design-probe")]
+    pub(crate) fn set_composer_layout(&mut self, layout: ComposerLayout) {
+        self.composer_layout = layout;
+    }
+
+    /// The composer body's scroll cap in the content-hug direction. The
+    /// constant is a layout policy, so it scales with text like the region.
+    pub(super) fn composer_queue_cap(&self) -> f32 {
+        COMPOSER_QUEUE_HEIGHT * self.theme.text_scale()
     }
 
     fn tokens(&self) -> ResolvedTokens {
@@ -1074,6 +1090,8 @@ impl Render for Workbench {
             .child(connection);
         #[cfg(test)]
         let connection_line = connection_line.id("session-connection").test_support();
+        // The region is a reserved split, not a content measure, so every
+        // branch scales with text along with the composer's own typography.
         let composer_height = current.as_ref().map_or(COMPOSER_REGION_HEIGHT, |session| {
             if !session.queue.is_empty() {
                 COMPOSER_QUEUE_HEIGHT
@@ -1082,7 +1100,8 @@ impl Render for Workbench {
             } else {
                 COMPOSER_REGION_HEIGHT
             }
-        });
+        }) * self.theme.text_scale();
+        let hug_composer = self.composer_layout.hugs();
         let navigation = self.navigation.clone();
         let timeline = self.timeline.clone();
         let composer = self.composer.clone();
@@ -1206,15 +1225,19 @@ impl Render for Workbench {
                                 .right_0()
                                 .top(px(header_height))
                                 .bottom_0()
+                                .when(hug_composer, |this| this.flex().flex_col())
                                 .children(timeline.map(|timeline| {
                                     div()
                                         .id("session-timeline-region")
                                         .test_support()
-                                        .absolute()
-                                        .left_0()
-                                        .right_0()
-                                        .top_0()
-                                        .bottom(px(composer_height))
+                                        .when(hug_composer, |this| this.flex_1().min_h_0())
+                                        .when(!hug_composer, |this| {
+                                            this.absolute()
+                                                .left_0()
+                                                .right_0()
+                                                .top_0()
+                                                .bottom(px(composer_height))
+                                        })
                                         .flex()
                                         .justify_center()
                                         .child(
@@ -1231,11 +1254,14 @@ impl Render for Workbench {
                                     div()
                                         .id("session-composer-region")
                                         .test_support()
-                                        .absolute()
-                                        .left_0()
-                                        .right_0()
-                                        .bottom_0()
-                                        .h(px(composer_height))
+                                        .when(hug_composer, gpui_kit::Styled::flex_shrink_0)
+                                        .when(!hug_composer, |this| {
+                                            this.absolute()
+                                                .left_0()
+                                                .right_0()
+                                                .bottom_0()
+                                                .h(px(composer_height))
+                                        })
                                         .overflow_hidden()
                                         .flex()
                                         .justify_center()
@@ -1245,7 +1271,7 @@ impl Render for Workbench {
                                                 .test_support()
                                                 .w_full()
                                                 .max_w(px(SESSION_CONTENT_WIDTH))
-                                                .h_full()
+                                                .when(!hug_composer, gpui_kit::Styled::h_full)
                                                 .child(composer),
                                         )
                                 }))
