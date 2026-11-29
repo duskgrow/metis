@@ -1485,7 +1485,7 @@
       "Name(\"session-composer\")",
       "Name(\"approval-dock-call-1\")",
       "Name(\"gpui_component::label::Label\")",
-      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 63, column: 32 })"
+      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 62, column: 32 })"
     ]
   },
   {
@@ -1586,7 +1586,7 @@
       "Name(\"session-composer\")",
       "Name(\"approval-dock-call-1\")",
       "Name(\"gpui_component::label::Label\")",
-      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 75, column: 40 })"
+      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 69, column: 32 })"
     ]
   },
   {
@@ -1620,7 +1620,7 @@
       "Name(\"approval-dock-call-1\")",
       "Name(\"approval-cwd-call-1\")",
       "Name(\"gpui_component::label::Label\")",
-      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 92, column: 32 })"
+      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 76, column: 32 })"
     ]
   },
   {
@@ -1686,7 +1686,7 @@
       "Name(\"approval-dock-call-1\")",
       "Name(\"approval-reason-call-1\")",
       "Name(\"gpui_component::label::Label\")",
-      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 99, column: 32 })"
+      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 83, column: 32 })"
     ]
   },
   {
@@ -1752,7 +1752,7 @@
       "Name(\"approval-dock-call-1\")",
       "Name(\"approval-unavailable-call-1\")",
       "Name(\"gpui_component::label::Label\")",
-      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 106, column: 32 })"
+      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/approval_dock.rs\", line: 90, column: 32 })"
     ]
   },
   {

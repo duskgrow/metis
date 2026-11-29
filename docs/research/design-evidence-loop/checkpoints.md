@@ -122,6 +122,7 @@
 | 7.5 | 交接包仅剩证据          | 按退役清单删除并 `rg` | 已删除 RESUME、work-orders 与两份种子；保留 README / brief / checkpoints / retro / payload/agent-uiux-gpui-metis；`rg` 无工作树引用；`docs/design/` 独立运行；`just ci` 与 `just agent-check` 绿                                                                                                                                                | agent |
 | 7.6 | 复评发现按单修复        | 一轮 promote 记录     | 已执行：`59501ac` 让禁用决策标签保留完整 muted token（stale/offline 约 2.3–2.4:1 → ≥4.2:1）→ 重采四状态/最小窗口/125%/150%（哈希与评审包一致）→ 隔离评审（hierarchy 3 / density 4 / alignment 3 / states 4 / copy 3 / a11y 4）→ `design check --run` → `design promote`；阅读顺序后经核对为元素列表排序造成的误读，源链接箭头与动作簇对齐仍未修 | agent |
 | 7.7 | 源链接行为与 brief 对齐 | 一轮 promote 记录     | 已执行：`af21d9d` 去掉下拉箭头，且只在 pending/stale 且 Host 可达时显示源链接（offline/submitting 不再混入可用外观的导航动作）→ 重采四状态/最小窗口/125%/150% → 隔离评审（hierarchy 3 / density 4 / alignment 3 / states 4 / copy 4 / a11y 4，copy +1）→ `design check --run` → `design promote`；动作簇右脊与 Notice 层级仍未修                | agent |
+| 7.8 | 动作簇共享右缘          | 一轮 promote 记录     | 已执行：`9622397` 把 `View tool call` 移入动作列、放在决策按钮下方（按钮边界对齐；源链接消失时决策不上移）→ 重采四状态/最小窗口/125%/150% → 隔离评审（hierarchy 3 / density 4 / alignment 4 / states 4 / copy 4 / a11y 4）→ `design check --run` → `design promote`；层级扁平、Notice 同色、ghost 文字内缩 10px 仍未修                          | agent |
 
 > S7 记录：`design audit` 与到期标记机制已入库；6 条延期规则统一标 `2027-Q1`，
 > 到期后 audit 退出 1；MOT-02 / DATA-02 删除，STA-09 新增。golden 更新链已

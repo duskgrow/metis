@@ -59,9 +59,10 @@ B 与 C 的实现保留在 git 历史（`3066b4b` 与之前的提交），工作
 
 - 禁用原因与 reason 已有 `Notice:` / `Reason:` 标签，但仍与正文同色；层级继续
   由字体与位置承担。
-- 三个动作不共享一条右脊：`View tool call` 在身份行右侧，Reject / Allow once
-  在独立动作列；100% 下两列相距约 18px，文本缩放后差距扩大。复评将其列为
-  major，属于动作簇布局，尚未修复。
+- 层级仍扁平：身份、参数、cwd 与 reason 同一字号，`Allow once` 是唯一强元素；
+  复评将其列为 major。方向 A 以密度为先，改层级会把 dock 推高。
+- 动作簇的按钮边界已对齐；`View tool call` 的 ghost 内边距让可见文字比决策
+  按钮右缘内缩约 10px。
 - 复评所说的「阅读顺序（决策先于身份）」来自按 bounds 排序的 `elements.json`，
   不是辅助技术的树序；dock 的构造顺序是文本列在前、动作组在后。真实屏幕
   阅读器顺序未验证，不按缺陷处理。
@@ -83,8 +84,12 @@ density 4 / alignment 3 / states 4 / copy 3 / a11y 4（a11y +1，alignment −1�
 2026-11-29 更新（`af21d9d`）：`View tool call` 去掉下拉箭头，并且只在
 pending / stale 且 Host 可达时出现；offline 与 submitting 保留记录和禁用决策，
 不再混入一个看似可用的导航动作。重采并隔离评审：hierarchy 3 / density 4 /
-alignment 3 / states 4 / copy 4 / a11y 4（copy +1，箭头误读消失）。动作簇
-右脊与 Notice 层级仍未修。
+alignment 3 / states 4 / copy 4 / a11y 4（copy +1，箭头误读消失）。
+
+2026-11-29 更新（`9622397`）：`View tool call` 移入动作列、放在决策按钮下方，
+三个动作共享同一条右缘；源链接在 offline 消失时，决策按钮位置不变。重采并
+隔离评审：hierarchy 3 / density 4 / alignment 4 / states 4 / copy 4 / a11y 4。
+剩余：层级扁平（major）、Notice 与 reason 同色、ghost 文字内缩 10px。
 
 ## 证据
 
