@@ -33,3 +33,11 @@
 - 密度: 高：metadata 字号与紧凑行距，最小窗口和 150% 文本下仍不重叠
 - 强调: Allow once 用 primary，Reject 次之；Reason / Notice 用文字标签；禁用动作保留完整 muted 标签，状态由变暗表面与 Notice 承担
 - 证据: docs/design/evidence/approval-dock.json
+
+## approval-dock · 2026-11-29
+
+- surface: approval
+- 构图: 单块行内：标题、身份、参数、Working directory、Reason、Notice、动作；决定固定在 composer 顶部
+- 密度: 高：metadata 字号与紧凑行距，最小窗口和 150% 文本下仍不重叠
+- 强调: Allow once 用 primary，Reject 次之；Reason / Notice 用文字标签；禁用动作保留完整 muted 标签；源链接无箭头，只在 pending/stale 且 Host 可达时出现
+- 证据: docs/design/evidence/approval-dock.json

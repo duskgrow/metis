@@ -1702,7 +1702,7 @@
       "Name(\"composer-card\")",
       "Name(\"composer-toolbar\")",
       "Name(\"gpui_component::label::Label\")",
-      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/composer.rs\", line: 1110, column: 60 })"
+      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/composer.rs\", line: 1112, column: 60 })"
     ]
   },
   {

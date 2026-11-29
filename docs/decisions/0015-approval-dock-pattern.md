@@ -55,11 +55,16 @@ B 与 C 的实现保留在 git 历史（`3066b4b` 与之前的提交），工作
 - 四状态、最小窗口、125% / 150% 文本都有可执行断言；`design check --run`
   在没有 golden 时也能校验捕获、pick、before/after 与结构门。
 
-已知不足（2026-11-29 复评记录，未在本次 copy 更新中修改）：
+已知不足（2026-11-29 复评记录）：
 
 - 禁用原因与 reason 已有 `Notice:` / `Reason:` 标签，但仍与正文同色；层级继续
   由字体与位置承担。
-- `View tool call` 带下拉箭头，暗示菜单；它与决策按钮的基线不齐。
+- 三个动作不共享一条右脊：`View tool call` 在身份行右侧，Reject / Allow once
+  在独立动作列；100% 下两列相距约 18px，文本缩放后差距扩大。复评将其列为
+  major，属于动作簇布局，尚未修复。
+- 复评所说的「阅读顺序（决策先于身份）」来自按 bounds 排序的 `elements.json`，
+  不是辅助技术的树序；dock 的构造顺序是文本列在前、动作组在后。真实屏幕
+  阅读器顺序未验证，不按缺陷处理。
 
 权限 scope 是后续产品方向：当规则可以自动放行时，dock 不出现，本轮不实现。
 
@@ -73,8 +78,13 @@ hierarchy 3 / density 4 / alignment 4 / states 4 / copy 3 / a11y 3。header
 stale / offline 下保留完整 `muted_foreground`（约 2.3–2.4:1 → ≥4.2:1）；
 禁用状态由变暗的表面与 `Notice:` 承担。重采并再次隔离评审：hierarchy 3 /
 density 4 / alignment 3 / states 4 / copy 3 / a11y 4（a11y +1，alignment −1：
-新评审更看重 `View tool call` 与决策按钮脱开）。阅读顺序、源链接箭头与动作簇
-对齐仍未修。
+新评审更看重 `View tool call` 与决策按钮脱开）。源链接箭头与动作簇对齐仍未修。
+
+2026-11-29 更新（`af21d9d`）：`View tool call` 去掉下拉箭头，并且只在
+pending / stale 且 Host 可达时出现；offline 与 submitting 保留记录和禁用决策，
+不再混入一个看似可用的导航动作。重采并隔离评审：hierarchy 3 / density 4 /
+alignment 3 / states 4 / copy 4 / a11y 4（copy +1，箭头误读消失）。动作簇
+右脊与 Notice 层级仍未修。
 
 ## 证据
 
