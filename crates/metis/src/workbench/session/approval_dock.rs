@@ -38,7 +38,6 @@ pub(super) struct DockContext {
 pub(super) fn render(dock: &DockContext, cx: &mut Context<Composer>) -> AnyElement {
     let call = &dock.call;
     let call_id = call.key.call_id.clone();
-    let source_call = call.key.clone();
     let tokens = &dock.tokens;
 
     div()
@@ -64,25 +63,10 @@ pub(super) fn render(dock: &DockContext, cx: &mut Context<Composer>) -> AnyEleme
                 )
                 .child(
                     div()
-                        .flex()
-                        .items_start()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(tokens.metis.foreground_secondary)
-                                .child(Label::new(format!("{}\n{}", call.title, call.arguments))),
-                        )
-                        .children(dock.show_source.then(|| {
-                            Button::new(format!("approval-source-{call_id}"))
-                                .ghost()
-                                .label("View tool call")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.reveal_tool_call(&source_call, window, cx);
-                                }))
-                                .into_any_element()
-                        })),
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(tokens.metis.foreground_secondary)
+                        .child(Label::new(format!("{}\n{}", call.title, call.arguments))),
                 )
                 .children(call.cwd.clone().map(|cwd| {
                     div()
@@ -117,45 +101,63 @@ fn actions(dock: &DockContext, call_id: &str, cx: &mut Context<Composer>) -> Any
     // muted token at full opacity; the dimmed surface and the visible Notice
     // still carry the disabled state.
     let disabled_foreground = dock.tokens.projected.muted_foreground;
+    let show_source = dock.show_source;
+    let source_call = dock.call.key.clone();
     let expected_generation = dock.generation;
     let allow_call = dock.call.key.clone();
     let reject_call = dock.call.key.clone();
     div()
         .flex()
-        .gap_2()
+        .flex_col()
+        .items_end()
+        .gap_1()
         .child(
-            Button::new(format!("approval-reject-{call_id}"))
-                .label("Reject")
-                .disabled(!can_approve)
-                .when(!can_approve, |button| {
-                    button.text_color(disabled_foreground)
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.decide(
-                        reject_call.clone(),
-                        ApprovalDecision::Reject,
-                        expected_generation,
-                        cx,
-                    );
-                })),
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    Button::new(format!("approval-reject-{call_id}"))
+                        .label("Reject")
+                        .disabled(!can_approve)
+                        .when(!can_approve, |button| {
+                            button.text_color(disabled_foreground)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.decide(
+                                reject_call.clone(),
+                                ApprovalDecision::Reject,
+                                expected_generation,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new(format!("approval-allow-{call_id}"))
+                        .primary()
+                        .label("Allow once")
+                        .disabled(!can_approve)
+                        .when(!can_approve, |button| {
+                            button.text_color(disabled_foreground)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.decide(
+                                allow_call.clone(),
+                                ApprovalDecision::AllowOnce,
+                                expected_generation,
+                                cx,
+                            );
+                        })),
+                ),
         )
-        .child(
-            Button::new(format!("approval-allow-{call_id}"))
-                .primary()
-                .label("Allow once")
-                .disabled(!can_approve)
-                .when(!can_approve, |button| {
-                    button.text_color(disabled_foreground)
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.decide(
-                        allow_call.clone(),
-                        ApprovalDecision::AllowOnce,
-                        expected_generation,
-                        cx,
-                    );
-                })),
-        )
+        .children(show_source.then(|| {
+            Button::new(format!("approval-source-{call_id}"))
+                .ghost()
+                .label("View tool call")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.reveal_tool_call(&source_call, window, cx);
+                }))
+                .into_any_element()
+        }))
         .into_any_element()
 }
 
