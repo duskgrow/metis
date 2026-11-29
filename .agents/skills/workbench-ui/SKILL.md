@@ -95,7 +95,8 @@ the rule catalog, source dispositions, checks, evidence, and ledger.
 - Component contracts: [`workbench-component-contracts.md`](../../../docs/workbench-component-contracts.md)
 - Decision: [ADR 0014](../../../docs/decisions/0014-adopt-design-evidence-loop.md),
   [ADR 0015](../../../docs/decisions/0015-approval-dock-pattern.md),
-  [ADR 0016](../../../docs/decisions/0016-tool-call-card.md)
+  [ADR 0016](../../../docs/decisions/0016-tool-call-card.md),
+  [ADR 0017](../../../docs/decisions/0017-composer-height-policy.md)
 
 Do not copy rule assertions into this skill, a brief, or a PR. Change the
 catalog and its check instead; use `rule-maintenance` when the procedure itself

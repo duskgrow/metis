@@ -18,6 +18,7 @@
 - 外观账本：[`ledger.md`](ledger.md)
 - 审批 dock 决策：[ADR 0015](../decisions/0015-approval-dock-pattern.md)
 - tool-call 卡决策：[ADR 0016](../decisions/0016-tool-call-card.md)
+- composer 高度决策：[ADR 0017](../decisions/0017-composer-height-policy.md)
 - 规则说明：[tokens](rules/tokens.md)、[layout](rules/layout.md)、
   [states](rules/states.md)、[copy](rules/copy.md)
 
@@ -106,7 +107,7 @@ run。
 `design metrics` 读取。deferred 只留给尚未落地的门，仍会做 `git apply --check`。
 
 `design check` 无参数时只校验已提交的证据索引。`--run <slug>` 校验一次
-试点的完整链：四状态截图与确定性、pick 原话与方向距离、bounds/最小窗口/
+试点的完整链：必需状态截图与确定性、pick 原话与方向距离、bounds/最小窗口/
 文本缩放门、polish-log、before/after 哈希与隔离 `review.json`。`design packet`
 冻结评审包；`design promote` 在 review 通过后写 golden、索引、运行摘要、
 账本与 ADR 哈希。golden 按 surface 替换而不是累积：工作树只保留当前版本的
@@ -119,7 +120,15 @@ PR-1 到 PR-6 的 brief、检查点与复盘在
 它是 2026-11-28 的 dated evidence，不是规则正本；当前规则与处置以本目录的 TOML 为准，
 执行入口是 [`workbench-ui` skill](../../.agents/skills/workbench-ui/SKILL.md)。
 
-当前状态：PR-1 到 PR-6 与 S7 已完成并本地提交；审批 dock 与 tool-call 卡的
-golden、账本和 ADR 0015 / 0016 已入库；交接包已按退役清单收缩为过程证据。
-2026-11-29 的 dock 标签更新（`Working directory` / `Reason` / `Notice`）已重采并
-promote；账本保留同日两条记录，返工率因此为 1/2。
+当前状态：PR-1 到 PR-6 与 S7 已完成并本地提交；审批 dock、tool-call 卡与
+composer 的 golden、账本和 ADR 0015 / 0016 / 0017 已入库；交接包已按退役清单
+收缩为过程证据。2026-11-29 的 dock 标签更新（`Working directory` / `Reason` /
+`Notice`）已重采并 promote；账本保留同日两条记录，返工率因此为 1/2。
+
+composer run（2026-11-29）由维护者在三个方向中选 B（内容定高）；`design promote`
+写入 `evidence/composer.json` 与 `golden/composer/`，ADR 0017 记录被拒方向与
+首轮评审的已知缺口（queue 与输入无间距、长 queue 滚走输入、输入边界对比度、
+dock 层级、surface 语言混排）。新的 agent 从 `design status --run composer` 与
+ADR 0017 的“下一步”继续。运行态的 brief / pick / review / polish log 仍只在
+`target/design/runs/`，不入库；决策原话在 `evidence/composer.json` 的 `quote`，
+评审结论在 ADR 0017。

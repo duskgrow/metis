@@ -78,6 +78,22 @@ A 与 C 的渲染分支已在 `518f3d7` 后的实现中折叠删除，只保留 
   dock 与 stats 是英文；这是产品级语言选择，需要单独裁决。
 - queue caption 与首行只隔 2px，`Cancel` 在行内顶部对齐；属于同一条间距问题。
 
+## 下一步
+
+按优先级，每个后续都应该以新的 run 或 Local 修复 + 重新采集收尾，不要直接改
+golden：
+
+1. **queue 独立滚动、输入固定**：把 queue 从 composer body 的滚动区里拆出来，
+   输入卡片保持可见；同时补 queue 与卡片之间的间距。验收：长 queue 下时间线
+   与输入都可见，`design check --run composer` 的必需状态截图更新。
+2. **输入边界的语义色**：卡片边框对页面只有 1.68:1，低于 3:1。先裁决是新增
+   `input_border` 语义 token，还是加强现有 `projected.border`；前者需要走
+   `adding-dependencies` 之外的设计 token 流程（theme.rs 是正本）。
+3. **dock 标题与源链接的层级**：标题是 dock 内最暗的文字，`View tool call`
+   是无表面的裸文字；并入 ADR 0015 的层级后续，不单独改 composer。
+4. **surface 语言一致性**：占位符与队列前缀是中文，其余 chrome 是英文；这是
+   产品级选择，确定后在同一个 run 里统一。
+
 ## 证据
 
 - 运行摘要：[`docs/design/evidence/composer.json`](../design/evidence/composer.json)
