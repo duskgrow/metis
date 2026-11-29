@@ -113,18 +113,20 @@
 
 ## S7 · 稳态
 
-| #   | 检查点                  | 怎么验证              | 证据                                                                                                                                                                                               | 判定  |
-| --- | ----------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
-| 7.1 | 季度 audit 可跑         | 命令输出              | `cargo xtask design audit`（2026-11-29）：5 个来源、52 条处置、4 条处置的规则全 pending、6 条 pending 规则；仓库内来源 15 个标题与 pin 一致；`--refresh` 报告 4 个外部来源 HEAD 已移动，规则不失效 | agent |
-| 7.2 | 规则存活率 ≥60%         | 统计                  | 删除 MOT-02 / DATA-02、新增 STA-09 后：`design metrics` 与 `design audit` 均为 33/39 = 84.6%                                                                                                       | agent |
-| 7.3 | golden 更新流程用过一次 | 命令记录              | 已执行：`ab369f7` 改 dock 标签 → 重采四状态/最小窗口/125%/150% → 隔离评审（7 findings）→ `design check --run` → `design promote`；golden 与索引已替换                                              | human |
-| 7.4 | 逃逸缺陷可归因          | 一次复盘              | `retro.md` §7.3：decided 卡丢失记录由评审在 promote 前抓到；缺口是缺少“状态切换后保留记录”的断言，已补 STA-09 与 `card_keeps_the_record_in_every_state`                                            | human |
-| 7.5 | 交接包仅剩证据          | 按退役清单删除并 `rg` | 已删除 RESUME、work-orders 与两份种子；保留 README / brief / checkpoints / retro / payload/agent-uiux-gpui-metis；`rg` 无工作树引用；`docs/design/` 独立运行；`just ci` 与 `just agent-check` 绿   | agent |
+| #   | 检查点                  | 怎么验证              | 证据                                                                                                                                                                                                                                                                                                            | 判定  |
+| --- | ----------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
+| 7.1 | 季度 audit 可跑         | 命令输出              | `cargo xtask design audit`（2026-11-29）：5 个来源、52 条处置、4 条处置的规则全 pending、6 条 pending 规则；仓库内来源 15 个标题与 pin 一致；`--refresh` 报告 4 个外部来源 HEAD 已移动，规则不失效                                                                                                              | agent |
+| 7.2 | 规则存活率 ≥60%         | 统计                  | 删除 MOT-02 / DATA-02、新增 STA-09 后：`design metrics` 与 `design audit` 均为 33/39 = 84.6%                                                                                                                                                                                                                    | agent |
+| 7.3 | golden 更新流程用过一次 | 命令记录              | 已执行：`ab369f7` 改 dock 标签 → 重采四状态/最小窗口/125%/150% → 隔离评审（7 findings）→ `design check --run` → `design promote`；golden 与索引已替换                                                                                                                                                           | human |
+| 7.4 | 逃逸缺陷可归因          | 一次复盘              | `retro.md` §7.3：decided 卡丢失记录由评审在 promote 前抓到；缺口是缺少“状态切换后保留记录”的断言，已补 STA-09 与 `card_keeps_the_record_in_every_state`                                                                                                                                                         | human |
+| 7.5 | 交接包仅剩证据          | 按退役清单删除并 `rg` | 已删除 RESUME、work-orders 与两份种子；保留 README / brief / checkpoints / retro / payload/agent-uiux-gpui-metis；`rg` 无工作树引用；`docs/design/` 独立运行；`just ci` 与 `just agent-check` 绿                                                                                                                | agent |
+| 7.6 | 复评发现按单修复        | 一轮 promote 记录     | 已执行：`59501ac` 让禁用决策标签保留完整 muted token（stale/offline 约 2.3–2.4:1 → ≥4.2:1）→ 重采四状态/最小窗口/125%/150%（哈希与评审包一致）→ 隔离评审（hierarchy 3 / density 4 / alignment 3 / states 4 / copy 3 / a11y 4）→ `design check --run` → `design promote`；阅读顺序、源链接箭头与动作簇对齐仍未修 | agent |
 
 > S7 记录：`design audit` 与到期标记机制已入库；6 条延期规则统一标 `2027-Q1`，
 > 到期后 audit 退出 1；MOT-02 / DATA-02 删除，STA-09 新增。golden 更新链已
-> 跑通，并暴露、修复了 promote 的同日账本去重缺陷，返工率变为 1/2。S3.8 的
-> Windows 运行与 S5.4 的真实 PR 使用仍未验证，不能写成通过。
+> 跑通，并暴露、修复了 promote 的同日账本去重缺陷，返工率变为 1/2。7.6 起的
+> 复评修复沿用同一条链：代码修复先提交，重采后确认与评审包哈希一致，再 promote。
+> S3.8 的 Windows 运行与 S5.4 的真实 PR 使用仍未验证，不能写成通过。
 
 ## 交接回执
 

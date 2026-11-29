@@ -60,7 +60,6 @@ B 与 C 的实现保留在 git 历史（`3066b4b` 与之前的提交），工作
 - 禁用原因与 reason 已有 `Notice:` / `Reason:` 标签，但仍与正文同色；层级继续
   由字体与位置承担。
 - `View tool call` 带下拉箭头，暗示菜单；它与决策按钮的基线不齐。
-- 禁用按钮的文字对比度低于 brief 的「保留文本对比度」要求。
 
 权限 scope 是后续产品方向：当规则可以自动放行时，dock 不出现，本轮不实现。
 
@@ -69,6 +68,13 @@ B 与 C 的实现保留在 git 历史（`3066b4b` 与之前的提交），工作
 hierarchy 3 / density 4 / alignment 4 / states 4 / copy 3 / a11y 3。header
 150% 溢出已由 `2f6e01f` 修复：header 高度随 text scale 缩放，文本缩放测试
 断言 connection 仍在 header 内。阅读顺序仍是未修项。
+
+2026-11-29 更新（`59501ac`）：禁用决策标签不再跟随组件库的 50% 淡化，
+stale / offline 下保留完整 `muted_foreground`（约 2.3–2.4:1 → ≥4.2:1）；
+禁用状态由变暗的表面与 `Notice:` 承担。重采并再次隔离评审：hierarchy 3 /
+density 4 / alignment 3 / states 4 / copy 3 / a11y 4（a11y +1，alignment −1：
+新评审更看重 `View tool call` 与决策按钮脱开）。阅读顺序、源链接箭头与动作簇
+对齐仍未修。
 
 ## 证据
 
