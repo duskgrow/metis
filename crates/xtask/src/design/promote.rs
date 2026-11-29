@@ -406,12 +406,12 @@ fn append_ledger(
         "# 外观账本\n\n每次 promote 追加一条：surface、构图、密度、强调手法与证据。\n".to_owned()
     });
     let heading = format!("## {slug} · {today}");
-    if !text.contains(&heading) {
-        text.push_str(&format!(
-            "\n{heading}\n\n- surface: {surface}\n- 构图: {composition}\n- 密度: {density}\n- 强调: {emphasis}\n- 证据: {evidence}\n"
-        ));
-        fs::write(&path, text).map_err(|err| format!("write {}: {err}", path.display()))?;
-    }
+    // Append-only: promoting the same surface twice, even on one day, is a real
+    // event. Replacing the heading would hide it from the rework metric.
+    text.push_str(&format!(
+        "\n{heading}\n\n- surface: {surface}\n- 构图: {composition}\n- 密度: {density}\n- 强调: {emphasis}\n- 证据: {evidence}\n"
+    ));
+    fs::write(&path, text).map_err(|err| format!("write {}: {err}", path.display()))?;
     Ok(())
 }
 
@@ -447,4 +447,37 @@ fn print_usage() {
     eprintln!(
         "usage: design promote [--run <slug>] --adr <path> --composition <text> --density <text> --emphasis <text>"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_promotion_appends_an_entry_even_on_the_same_day() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let root = std::env::temp_dir().join(format!("metis-ledger-{nanos}"));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("docs/design")).expect("ledger directory");
+        let path = root.join(LEDGER);
+        fs::write(&path, "# 外观账本\n").expect("seed ledger");
+        for _ in 0..2 {
+            append_ledger(
+                &root,
+                "demo",
+                "approval",
+                "composition",
+                "density",
+                "emphasis",
+                "docs/design/evidence/demo.json",
+                "2026-11-29",
+            )
+            .expect("append");
+        }
+        let text = fs::read_to_string(&path).expect("read ledger");
+        assert_eq!(text.matches("## demo · 2026-11-29").count(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
