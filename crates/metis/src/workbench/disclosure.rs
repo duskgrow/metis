@@ -11,6 +11,9 @@ use gpui_kit::{
 
 type ToggleHandler = Box<dyn Fn(bool, &mut Window, &mut App)>;
 
+/// The summary answers pointer and keyboard input; its paint stays text-sized.
+const SUMMARY_MIN_HEIGHT: f32 = 24.;
+
 #[derive(gpui_kit::IntoElement)]
 pub(super) struct Disclosure {
     id: String,
@@ -67,6 +70,9 @@ impl RenderOnce for Disclosure {
                     .justify_start()
                     .rounded_md()
                     .p_1()
+                    // The text-only trigger is 18px tall; keep its hit target
+                    // at the 24px floor even though the paint stays compact.
+                    .min_h(px(SUMMARY_MIN_HEIGHT))
                     .hover(move |style| style.bg(selection))
                     .focus_visible(move |style| {
                         let mut style = style.bg(selection);
