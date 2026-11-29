@@ -1,7 +1,8 @@
 # 规则到实现的映射。
 #
 # 每条非 prose 规则的 enforced_by 都必须在这里出现；没有实现的门必须写
-# pending = "PR-4|PR-5" 和非空 reason，不能假装已执行。
+# pending = "<PR-n 或 YYYY-Qn>" 和非空 reason，不能假装已执行。
+# YYYY-Qn 是带截止日的延期；季度结束后 `design audit` 会把它报为 overdue。
 # prose 规则由 review_checkpoint 承接，不在这里登记。
 #
 # kind 取值：lint | test | capture | golden | ci
@@ -37,20 +38,20 @@ impl = "crates/xtask/src/design/lint/theme_write_path.rs"
 [checks."design-lint/token-bypass"]
 kind = "lint"
 rule = "TOK-04"
-pending = "PR-5"
-reason = "disclosure.rs 仍直接读 cx.theme()；随主题快照整理一起加规则"
+pending = "2027-Q1"
+reason = "disclosure.rs 仍直接读 cx.theme()；等主题快照统一收口时实现，届时补 lint 与注入"
 
 [checks."design-tokens/export-and-compare"]
 kind = "test"
 rule = "TOK-05"
-pending = "PR-5"
-reason = "tokens.json 导出与 light/dark 成对检查依赖 token 导出脚本"
+pending = "2027-Q1"
+reason = "tokens.json 导出与 light/dark 成对检查依赖导出脚本；脚本落地时实现"
 
 [checks."design-contrast/token-pairs"]
 kind = "test"
 rule = "TOK-06"
-pending = "PR-5"
-reason = "对比度计算需要解析后的 token 对，PR-5 与导出脚本一起实现"
+pending = "2027-Q1"
+reason = "对比度计算需要解析后的 token 对；与 TOK-05 的导出脚本同批实现"
 
 # ---- Layout ----
 
@@ -110,6 +111,12 @@ rule = "STA-08"
 name = "card_states_carry_distinct_text"
 reason = "tool-call 卡的 pending / decided / stale / offline 以不同文本出现；颜色不是唯一线索"
 
+[checks."workbench-test/tool-card-record"]
+kind = "test"
+rule = "STA-09"
+name = "card_keeps_the_record_in_every_state"
+reason = "四个状态下都断言 Arguments、Working directory、Reason 与 Output 仍可回读"
+
 # ---- Accessibility ----
 
 [checks."design-lint/a11y-name"]
@@ -145,36 +152,24 @@ impl = "crates/xtask/src/design/lint/copy_mix.rs"
 [checks."design-lint/ellipsis"]
 kind = "lint"
 rule = "COPY-04"
-pending = "PR-5"
-reason = "省略号规则需要知道哪些命令会打开浮层，PR-5 与命令清单一起做"
+pending = "2027-Q1"
+reason = "省略号规则需要命令到浮层的清单；清单落地时实现"
 
 # ---- Motion ----
 
 [checks."design-lint/motion-literal"]
 kind = "lint"
 rule = "MOT-01"
-pending = "PR-5"
-reason = "动效时长字面量在 theme.rs 之外尚未出现；规则随动效 token 整理一起加"
-
-[checks."workbench-test/reduced-motion"]
-kind = "test"
-rule = "MOT-02"
-pending = "PR-5"
-reason = "减少动效测试需要先有统一的动效执行点"
+pending = "2027-Q1"
+reason = "主题已有 motion_duration，但工作台尚无过渡调用；出现第一个过渡时实现"
 
 # ---- Data-heavy ----
 
 [checks."workbench-test/stream-identity"]
 kind = "test"
 rule = "DATA-01"
-pending = "PR-5"
-reason = "流式身份测试需要按 timeline 元素 id 建立断言"
-
-[checks."workbench-test/virtual-keyboard"]
-kind = "test"
-rule = "DATA-02"
-pending = "PR-5"
-reason = "虚拟列表的键盘语义测试随 timeline 的虚拟化改造落地"
+pending = "2027-Q1"
+reason = "timeline 元素 id 已存在，但流式身份断言未写；下一次 timeline 改动时实现"
 
 # ---- Process ----
 

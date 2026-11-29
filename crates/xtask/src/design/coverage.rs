@@ -27,7 +27,6 @@ use super::{
 
 const VALID_LAYERS: [&str; 6] = ["type", "lint", "test", "golden", "ci", "prose"];
 const VALID_VERDICTS: [&str; 3] = ["adopt", "adapt", "reject"];
-const VALID_STAGES: [&str; 3] = ["PR-4", "PR-5", "PR-6"];
 const VALID_DESIGN_COMMANDS: [&str; 10] = [
     "status", "new", "capture", "pick", "packet", "promote", "lint", "coverage", "selftest",
     "check",
@@ -442,6 +441,18 @@ fn check_mapping(
     }
 }
 
+fn valid_pending_stage(stage: &str) -> bool {
+    if let Some(number) = stage.strip_prefix("PR-") {
+        return !number.is_empty() && number.chars().all(|c| c.is_ascii_digit());
+    }
+    let Some((year, quarter)) = stage.split_once("-Q") else {
+        return false;
+    };
+    year.len() == 4
+        && year.chars().all(|c| c.is_ascii_digit())
+        && matches!(quarter, "1" | "2" | "3" | "4")
+}
+
 fn check_rule_enforcement(
     root: &Path,
     rule: &super::catalog::Rule,
@@ -462,12 +473,12 @@ fn check_rule_enforcement(
     if check.is_pending() {
         counts.pending += 1;
         let stage = check.pending.as_deref().unwrap_or_default();
-        if !VALID_STAGES.contains(&stage) {
+        if !valid_pending_stage(stage) {
             issues.push(Issue::new(
                 "docs/design/checks.toml",
                 &check.id,
                 format!("unknown pending stage {stage:?}"),
-                "use PR-4, PR-5, or PR-6",
+                "use PR-n for a milestone or YYYY-Qn for a dated deferral",
             ));
         }
         if check.reason.as_deref().unwrap_or("").trim().is_empty() {
@@ -836,6 +847,18 @@ mod tests {
                 .iter()
                 .any(|issue| issue.missing.contains("not in checks.toml"))
         );
+    }
+
+    #[test]
+    fn pending_stages_accept_milestones_and_quarters() {
+        assert!(valid_pending_stage("PR-4"));
+        assert!(valid_pending_stage("PR-12"));
+        assert!(valid_pending_stage("2027-Q1"));
+        assert!(!valid_pending_stage("PR"));
+        assert!(!valid_pending_stage("PR-x"));
+        assert!(!valid_pending_stage("2027-Q5"));
+        assert!(!valid_pending_stage("27-Q1"));
+        assert!(!valid_pending_stage("later"));
     }
 
     #[test]

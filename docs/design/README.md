@@ -37,11 +37,13 @@
 `just ci` 用 `design lint --deny-warnings` 运行，因此草稿里的裸像素与混排也会阻断；
 本地直接运行 `design lint` 是只看报告的模式。
 `design coverage` 把没有实现的 `enforced_by` 视为失败，除非 `checks.toml` 明确
-写了 `pending = "PR-4|PR-5"` 和原因。当前 40 条规则里 26 条有可执行实现、
-8 条明确 pending、6 条是 prose（由 review checkpoint 承接）。这个数字是状态，
-不是成绩：pending 的规则在对应 PR 落地前不会假装已执行。STA-07（选中态形状）
-由 `design-lint/selection-shape` 拦截「选中分支里加左边框/左彩条」这一已知退化，
-其余选中形状仍由评审与截图证据承担。
+写了 `pending = "PR-n"` 或 `pending = "YYYY-Qn"` 和原因。当前 39 条规则里
+27 条有可执行实现、6 条明确 pending、6 条是 prose（由 review checkpoint 承接）。
+这个数字是状态，不是成绩：pending 的规则在对应实现落地前不会假装已执行。
+`YYYY-Qn` 是带截止日的延期，季度结束后 `design audit` 会把它报为过期。STA-07
+（选中态形状）由 `design-lint/selection-shape` 拦截「选中分支里加左边框/左彩条」
+这一已知退化；STA-09 断言 tool-call 卡在四个状态下都保留参数、工作目录、原因与
+输出；其余选中形状仍由评审与截图证据承担。
 
 ## 季度 audit
 
@@ -117,5 +119,6 @@ PR-2 到 PR-6 的工单、检查点和调研依据在
 新会话从那里的 [`RESUME.md`](../research/design-evidence-loop/RESUME.md) 开始。
 它是 2026-11-28 的过程证据，不是规则正本；当前规则与处置以本目录的 TOML 为准。
 
-当前状态：PR-1 到 PR-6 已完成并本地提交；审批 dock 与 tool-call 卡的 golden、
-账本和 ADR 0015 / 0016 已入库。下一阶段是 S7 的季度 audit 与交接包退役。
+当前状态：PR-1 到 PR-6 与 S7 首次季度 audit 已完成并本地提交；审批 dock 与
+tool-call 卡的 golden、账本和 ADR 0015 / 0016 已入库；交接包退役在 S7 的下一
+步执行。

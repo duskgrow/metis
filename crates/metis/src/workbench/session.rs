@@ -503,8 +503,9 @@ impl Workbench {
     }
 
     /// Open every tool card for a design capture. This is probe-only: the
-    /// product keeps cards collapsed until the user opens one.
-    #[cfg(feature = "design-probe")]
+    /// product keeps cards collapsed until the user opens one. Unit tests use
+    /// it to assert the collapsed record across states.
+    #[cfg(any(test, feature = "design-probe"))]
     pub(crate) fn set_design_open_tools(&mut self, open: bool, cx: &mut Context<Self>) {
         if let Some(timeline) = &self.timeline {
             timeline.update(cx, |timeline, cx| timeline.set_design_open_tools(open, cx));

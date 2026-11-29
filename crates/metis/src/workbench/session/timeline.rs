@@ -297,7 +297,7 @@ impl SessionTimeline {
         true
     }
 
-    #[cfg(feature = "design-probe")]
+    #[cfg(any(test, feature = "design-probe"))]
     pub(super) fn set_design_open_tools(&mut self, open: bool, cx: &mut Context<Self>) {
         if let Some(state) = self.states.get_mut(&self.session) {
             if open {

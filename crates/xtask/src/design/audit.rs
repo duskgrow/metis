@@ -74,7 +74,7 @@ fn execute(root: &Path, today: &str, refresh: bool) -> Result<(), String> {
     println!();
     audit_dispositions(&catalog, &sources, &checks);
     println!();
-    audit_pending(&catalog, &checks);
+    let overdue = audit_pending(&catalog, &checks, today);
     println!();
 
     let (alive, total) = survival(&catalog, &checks);
@@ -84,6 +84,12 @@ fn execute(root: &Path, today: &str, refresh: bool) -> Result<(), String> {
         rate / 10,
         rate % 10
     );
+    if !overdue.is_empty() {
+        return Err(format!(
+            "overdue pending marker(s): {}; decide land-or-delete now",
+            overdue.join(", ")
+        ));
+    }
     if alive.saturating_mul(100) < SURVIVAL_FLOOR.saturating_mul(total) {
         return Err(format!(
             "rule survival {alive}/{total} is below the {SURVIVAL_FLOOR}% floor"
@@ -452,7 +458,7 @@ fn rule_is_pending(catalog: &Catalog, checks: &Checks, id: &str) -> bool {
         .is_none_or(Check::is_pending)
 }
 
-fn audit_pending(catalog: &Catalog, checks: &Checks) {
+fn audit_pending(catalog: &Catalog, checks: &Checks, today: &str) -> Vec<String> {
     let pending: Vec<(&str, &str, &str, &str)> = catalog
         .rules
         .iter()
@@ -469,14 +475,34 @@ fn audit_pending(catalog: &Catalog, checks: &Checks) {
         })
         .collect();
     println!("pending rules ({})", pending.len());
+    let mut overdue = Vec::new();
     for (rule, check, marker, reason) in &pending {
-        println!("  {rule:<7} {check:<32} pending {marker:<5} {reason}");
+        println!("  {rule:<7} {check:<32} pending {marker:<8} {reason}");
+        if let Some(deadline) = marker_overdue(marker, today) {
+            overdue.push(format!("{rule} ({deadline})"));
+        }
     }
     if !pending.is_empty() {
         println!(
-            "  decision: land the check or delete the rule; a pending marker that outlives its milestone is an audit finding"
+            "  decision: land the check, delete the rule, or defer with a YYYY-Qn deadline; a deadline that has passed is an audit failure"
         );
     }
+    overdue
+}
+
+/// `YYYY-Qn` is a dated deferral; `PR-n` points at a milestone and is not
+/// date-checked. ISO dates compare lexicographically.
+fn marker_overdue(marker: &str, today: &str) -> Option<String> {
+    let (year, quarter) = marker.split_once("-Q")?;
+    let year: i32 = year.parse().ok()?;
+    let quarter: i64 = quarter.parse().ok()?;
+    let end_day = match quarter {
+        1 | 4 => "31",
+        2 | 3 => "30",
+        _ => return None,
+    };
+    let end = format!("{year:04}-{:02}-{end_day}", quarter * 3);
+    (today > end.as_str()).then(|| format!("deadline {end}"))
 }
 
 fn survival(catalog: &Catalog, checks: &Checks) -> (usize, usize) {
@@ -627,6 +653,15 @@ mod tests {
         };
         assert_eq!(survival(&catalog, &checks), (2, 3));
         assert_eq!(tenths(2, 3), 666);
+    }
+
+    #[test]
+    fn quarter_markers_expire_after_their_quarter() {
+        assert_eq!(marker_overdue("PR-5", "2027-05-01"), None);
+        assert_eq!(marker_overdue("2027-Q1", "2027-03-31"), None);
+        assert!(marker_overdue("2027-Q1", "2027-04-01").is_some());
+        assert!(marker_overdue("2026-Q4", "2026-11-29").is_none());
+        assert!(marker_overdue("2026-Q9", "2027-04-01").is_none());
     }
 
     #[test]

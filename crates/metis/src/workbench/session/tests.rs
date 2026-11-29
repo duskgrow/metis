@@ -2393,6 +2393,38 @@ fn card_states_carry_distinct_text(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn card_keeps_the_record_in_every_state(cx: &mut TestAppContext) {
+    let cases = [
+        ("pending", pending_preview()),
+        ("decided", decided_preview()),
+        ("stale", stale_preview()),
+        ("offline", offline_preview()),
+    ];
+    let (handle, view, _) = open_preview(cx, pending_preview());
+    let mut cx = visual(handle, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| view.set_design_open_tools(true, cx));
+    });
+    settle(&mut cx);
+    for (name, projection) in cases {
+        replace(&mut cx, &view, projection);
+        settle(&mut cx);
+        cx.update(|window, _| {
+            let painted: Vec<String> = test_support::texts(window)
+                .into_iter()
+                .map(|text| text.text().to_owned())
+                .collect();
+            for label in ["Arguments", "Working directory", "Reason", "Output"] {
+                assert!(
+                    painted.iter().any(|text| text.contains(label)),
+                    "{name}: the card keeps {label}: {painted:?}"
+                );
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn decided_approval_restores_the_original_tool_summary_focus(cx: &mut TestAppContext) {
     let (handle, view, _) = open_preview(cx, pending_preview());
     let mut cx = visual(handle, cx);

@@ -194,6 +194,15 @@ enforced_by = "workbench-test/status-not-color-only"
 severity = "error"
 source = "gpui-kit-guides#accessibility-checklist"
 
+[[rule]]
+id = "STA-09"
+title = "状态切换后仍保留决策所需记录"
+assertion = "tool-call 卡在 pending / decided / stale / offline 下都包含参数、工作目录、原因与输出"
+layer = "test"
+enforced_by = "workbench-test/tool-card-record"
+severity = "error"
+source = "metis-experience#state-semantics; gpui-kit-guides#interaction-states"
+
 # ---- Accessibility ----
 
 [[rule]]
@@ -283,15 +292,6 @@ enforced_by = "design-lint/motion-literal"
 severity = "warning"
 source = "gpui-kit-guides#motion"
 
-[[rule]]
-id = "MOT-02"
-title = "尊重减少动效"
-assertion = "reduced motion 下不播放非必要过渡，状态仍可理解"
-layer = "test"
-enforced_by = "workbench-test/reduced-motion"
-severity = "error"
-source = "gpui-kit-guides#motion"
-
 # ---- Data-heavy ----
 
 [[rule]]
@@ -302,15 +302,6 @@ layer = "test"
 enforced_by = "workbench-test/stream-identity"
 severity = "error"
 source = "metis-experience#composer"
-
-[[rule]]
-id = "DATA-02"
-title = "虚拟列表保持键盘语义"
-assertion = "虚拟滚动下方向键、Home/End、选中与焦点行为不变"
-layer = "test"
-enforced_by = "workbench-test/virtual-keyboard"
-severity = "error"
-source = "gpui-kit-guides#data-heavy"
 
 # ---- Process ----
 

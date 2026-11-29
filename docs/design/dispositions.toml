@@ -88,8 +88,8 @@ rules = ["TOK-04", "LAY-04"]
 source = "gpui-kit-guides"
 section = "interaction-states"
 verdict = "adopt"
-why = "hover/focus/pressed/selected/disabled/loading/validation/danger 必须有区别；选中态由条目表面表达。"
-rules = ["STA-01", "STA-02", "STA-07"]
+why = "hover/focus/pressed/selected/disabled/loading/validation/danger 必须有区别；选中态由条目表面表达；状态切换后仍保留决策所需记录。"
+rules = ["STA-01", "STA-02", "STA-07", "STA-09"]
 
 [[disposition]]
 source = "gpui-kit-guides"
@@ -102,15 +102,15 @@ rules = ["STA-05"]
 source = "gpui-kit-guides"
 section = "motion"
 verdict = "adopt"
-why = "动效说明真实状态变化，时长来自 token，并尊重减少动效。"
-rules = ["MOT-01", "MOT-02"]
+why = "动效说明真实状态变化，时长来自 token；减少动效在出现第一个过渡时与 MOT-01 同批补测。"
+rules = ["MOT-01"]
 
 [[disposition]]
 source = "gpui-kit-guides"
 section = "data-heavy"
 verdict = "adapt"
-why = "表格、列表、树的密度与键盘语义保留；虚拟列表必须保持焦点与选中。"
-rules = ["DATA-02", "A11Y-03"]
+why = "表格、列表、树的密度与键盘语义保留；虚拟列表的键盘语义在虚拟化落地后补测。"
+rules = ["A11Y-03"]
 
 [[disposition]]
 source = "gpui-kit-guides"
@@ -202,8 +202,8 @@ rules = ["STA-05", "LAY-03"]
 source = "metis-experience"
 section = "state-semantics"
 verdict = "adopt"
-why = "连接、执行、审批、行动、变更、验证与审查是独立轴；断连、重连和导航不能复活旧操作。"
-rules = ["STA-04", "STA-06", "DATA-01"]
+why = "连接、执行、审批、行动、变更、验证与审查是独立轴；断连、重连和导航不能复活旧操作，状态切换不能丢掉决策所需记录。"
+rules = ["STA-04", "STA-06", "DATA-01", "STA-09"]
 
 [[disposition]]
 source = "metis-experience"
