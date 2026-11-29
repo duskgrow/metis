@@ -20,7 +20,6 @@ use gpui_kit::{
 use miette::{Result, miette};
 
 use crate::workbench::preview::{is_known_state, open_design_preview};
-use crate::workbench::session::ComposerLayout;
 
 #[derive(clap::Args)]
 pub(crate) struct DesignProbeArgs {
@@ -71,9 +70,14 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
             args.text_scale
         ));
     }
-    // The label is recorded in meta.json; after the pick collapse every label
-    // renders the promoted layout, and `design pick` refuses identical shots.
-    let layout = ComposerLayout::parse(&args.variant).map_err(|error| miette!("{error}"))?;
+    // The label stays in meta.json for the pick record; the chosen composer
+    // layout renders every label after the collapse.
+    if !matches!(args.variant.as_str(), "a" | "b" | "c") {
+        return Err(miette!(
+            "unknown composer direction {:?}; expected a, b, or c",
+            args.variant
+        ));
+    }
     if !is_known_state(&args.state) {
         return Err(miette!(
             "unknown design state {:?}; expected default, pending, decided, queue, offline, stale, host-filter",
@@ -121,7 +125,7 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
                 },
                 cx,
                 |window, cx| {
-                    open_design_preview(&state, theme, text_scale, layout, window, cx)
+                    open_design_preview(&state, theme, text_scale, window, cx)
                         .expect("validated design state")
                 },
             )

@@ -32,7 +32,6 @@ use super::{
     theme::{ResolvedTokens, ThemeController},
 };
 use composer::Composer;
-pub(crate) use composer::ComposerLayout;
 use diff_review::DiffReview;
 use host_bridge::GitDiffResult;
 use local_host::{ActiveHost, ProjectOpen};
@@ -44,9 +43,14 @@ const SIDEBAR_WIDTH: f32 = 268.;
 const SESSION_HEADER_HEIGHT: f32 = 86.;
 const SESSION_CONTENT_WIDTH: f32 = 800.;
 const SESSION_HEADER_WIDTH: f32 = 820.;
-const COMPOSER_REGION_HEIGHT: f32 = 192.;
-const COMPOSER_APPROVAL_HEIGHT: f32 = 320.;
-const COMPOSER_QUEUE_HEIGHT: f32 = 384.;
+/// The composer body's hard cap; a longer queue scrolls inside it.
+const COMPOSER_BODY_MAX_HEIGHT: f32 = 384.;
+/// Height the composer keeps outside its scrolling body with an approval dock.
+const COMPOSER_CHROME_HEIGHT: f32 = 180.;
+/// The same chrome when no dock is present: stats and pacing only.
+const COMPOSER_CHROME_COMPACT: f32 = 100.;
+/// The timeline keeps at least this much height above the composer.
+const MIN_TIMELINE_HEIGHT: f32 = 240.;
 const STATUS_NOTICE_BYTES: usize = 4 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -442,7 +446,6 @@ pub(crate) struct Workbench {
     diff_entry_focus: FocusHandle,
     source_return_focus: FocusHandle,
     header_focus: FocusHandle,
-    composer_layout: ComposerLayout,
     effects: EffectHandler,
     host: Option<ActiveHost>,
     project_open: ProjectOpen,
@@ -495,7 +498,6 @@ impl Workbench {
             diff_entry_focus: cx.focus_handle(),
             source_return_focus: cx.focus_handle(),
             header_focus: cx.focus_handle(),
-            composer_layout: ComposerLayout::default(),
             effects: Rc::clone(effects),
             host: None,
             project_open: ProjectOpen::default(),
@@ -515,17 +517,19 @@ impl Workbench {
         }
     }
 
-    /// Select a dev-only composer height policy. Production cold start never
-    /// calls this, so the shipped binary always renders `Fixed`.
-    #[cfg(feature = "design-probe")]
-    pub(crate) fn set_composer_layout(&mut self, layout: ComposerLayout) {
-        self.composer_layout = layout;
-    }
-
-    /// The composer body's scroll cap in the content-hug direction. The
-    /// constant is a layout policy, so it scales with text like the region.
-    pub(super) fn composer_queue_cap(&self) -> f32 {
-        COMPOSER_QUEUE_HEIGHT * self.theme.text_scale()
+    /// The composer body's scroll cap: the body never grows enough to squeeze
+    /// the timeline below its readable minimum. The chrome estimate covers the
+    /// dock, stats and pacing at the current text scale.
+    pub(super) fn composer_body_cap(&self, viewport_height: f32, with_dock: bool) -> f32 {
+        let scale = self.theme.text_scale();
+        let chrome = if with_dock {
+            COMPOSER_CHROME_HEIGHT
+        } else {
+            COMPOSER_CHROME_COMPACT
+        };
+        let available =
+            viewport_height - SESSION_HEADER_HEIGHT * scale - MIN_TIMELINE_HEIGHT - chrome * scale;
+        available.clamp(120. * scale, COMPOSER_BODY_MAX_HEIGHT * scale)
     }
 
     fn tokens(&self) -> ResolvedTokens {
@@ -1090,18 +1094,7 @@ impl Render for Workbench {
             .child(connection);
         #[cfg(test)]
         let connection_line = connection_line.id("session-connection").test_support();
-        // The region is a reserved split, not a content measure, so every
-        // branch scales with text along with the composer's own typography.
-        let composer_height = current.as_ref().map_or(COMPOSER_REGION_HEIGHT, |session| {
-            if !session.queue.is_empty() {
-                COMPOSER_QUEUE_HEIGHT
-            } else if session.decision_surface().is_some() {
-                COMPOSER_APPROVAL_HEIGHT
-            } else {
-                COMPOSER_REGION_HEIGHT
-            }
-        }) * self.theme.text_scale();
-        let hug_composer = self.composer_layout.hugs();
+
         let navigation = self.navigation.clone();
         let timeline = self.timeline.clone();
         let composer = self.composer.clone();
@@ -1225,19 +1218,14 @@ impl Render for Workbench {
                                 .right_0()
                                 .top(px(header_height))
                                 .bottom_0()
-                                .when(hug_composer, |this| this.flex().flex_col())
+                                .flex()
+                                .flex_col()
                                 .children(timeline.map(|timeline| {
                                     div()
                                         .id("session-timeline-region")
                                         .test_support()
-                                        .when(hug_composer, |this| this.flex_1().min_h_0())
-                                        .when(!hug_composer, |this| {
-                                            this.absolute()
-                                                .left_0()
-                                                .right_0()
-                                                .top_0()
-                                                .bottom(px(composer_height))
-                                        })
+                                        .flex_1()
+                                        .min_h_0()
                                         .flex()
                                         .justify_center()
                                         .child(
@@ -1254,14 +1242,7 @@ impl Render for Workbench {
                                     div()
                                         .id("session-composer-region")
                                         .test_support()
-                                        .when(hug_composer, gpui_kit::Styled::flex_shrink_0)
-                                        .when(!hug_composer, |this| {
-                                            this.absolute()
-                                                .left_0()
-                                                .right_0()
-                                                .bottom_0()
-                                                .h(px(composer_height))
-                                        })
+                                        .flex_shrink_0()
                                         .overflow_hidden()
                                         .flex()
                                         .justify_center()
@@ -1271,7 +1252,6 @@ impl Render for Workbench {
                                                 .test_support()
                                                 .w_full()
                                                 .max_w(px(SESSION_CONTENT_WIDTH))
-                                                .when(!hug_composer, gpui_kit::Styled::h_full)
                                                 .child(composer),
                                         )
                                 }))

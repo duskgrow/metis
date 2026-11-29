@@ -1,11 +1,10 @@
 diff --git a/crates/metis/src/workbench/session.rs b/crates/metis/src/workbench/session.rs
 --- a/crates/metis/src/workbench/session.rs
 +++ b/crates/metis/src/workbench/session.rs
-@@ -1225,8 +1225,12 @@
-                                 .right_0()
-                                 .top(px(header_height))
+@@ -1215,7 +1215,11 @@
                                  .bottom_0()
-                                 .when(hug_composer, |this| this.flex().flex_col())
+                                 .flex()
+                                 .flex_col()
 -                                .children(timeline.map(|timeline| {
 +                                .children(timeline.filter(|_| {
 +                                    current.as_ref().is_none_or(|session| {

@@ -810,12 +810,17 @@ fn queue_cancel_removes_only_target_item_and_preserves_other_sessions(cx: &mut T
     let mut cx = visual(handle, cx);
     settle(&mut cx);
     let retained = queue_input(&view, &cx, "q1").entity_id();
-    cx.update(|window, _| {
-        assert_eq!(
-            window.find("session-composer-region").bounds().size.height,
-            px(384.)
-        );
-    });
+    let main = cx.update(|window, _| window.find("session-main").bounds());
+    let before = cx.update(|window, _| window.find("session-composer-region").bounds());
+    assert_eq!(
+        before.origin.y + before.size.height,
+        main.origin.y + main.size.height,
+        "the composer stays anchored to the window bottom"
+    );
+    assert!(
+        before.size.height < px(384.),
+        "the composer hugs its content instead of reserving the queue maximum: {before:?}"
+    );
     scroll_composer(&mut cx, -1000.);
     cx.update(|window, cx| window.click("queue-cancel:q2", cx));
     settle(&mut cx);
@@ -863,9 +868,15 @@ fn queue_cancel_removes_only_target_item_and_preserves_other_sessions(cx: &mut T
     );
     cx.update(|window, cx| {
         assert!(window.try_find("session-queue").is_none());
+        let after = window.find("session-composer-region").bounds();
+        assert!(
+            after.size.height < before.size.height,
+            "removing the queue lets the composer shrink: {after:?} vs {before:?}"
+        );
         assert_eq!(
-            window.find("session-composer-region").bounds().size.height,
-            px(320.)
+            after.origin.y + after.size.height,
+            main.origin.y + main.size.height,
+            "the composer stays anchored to the window bottom"
         );
         assert!(
             input(&view, cx)
@@ -1804,7 +1815,15 @@ fn prototype_shell_uses_centered_reading_and_composer_tracks(cx: &mut TestAppCon
         assert_eq!(header.size.height, px(86.));
         assert_eq!(timeline.size.width, px(800.));
         assert_eq!(composer.size.width, px(800.));
-        assert_eq!(composer_region.size.height, px(192.));
+        assert_eq!(
+            composer_region.origin.y + composer_region.size.height,
+            main.origin.y + main.size.height,
+            "the composer hugs the window bottom"
+        );
+        assert!(
+            composer_region.size.height < px(192.),
+            "the composer is content-sized, not the fixed idle reserve: {composer_region:?}"
+        );
         for content in [timeline, composer] {
             let left = content.origin.x - main.origin.x;
             let right = main.origin.x + main.size.width - content.origin.x - content.size.width;
@@ -2072,7 +2091,16 @@ fn approval_dock_precedes_the_editor_and_stays_outside_the_tool_card(cx: &mut Te
         let composer_region = window.find("session-composer-region").bounds();
         let editor = window.find("composer-editor").bounds();
         let toolbar = window.find("composer-toolbar").bounds();
-        assert_eq!(composer_region.size.height, px(320.));
+        assert_eq!(
+            composer_region.origin.y + composer_region.size.height,
+            window.find("session-main").bounds().origin.y
+                + window.find("session-main").bounds().size.height,
+            "the composer hugs the window bottom"
+        );
+        assert!(
+            composer_region.size.height < px(320.),
+            "the composer is content-sized, not the fixed approval reserve: {composer_region:?}"
+        );
         assert!(
             dock.origin.y + dock.size.height <= editor.origin.y + px(1.),
             "decision dock must be above the editor: {dock:?} vs {editor:?}"
@@ -3191,6 +3219,42 @@ fn running_turn_keeps_the_transcript_visible_and_queues_instead_of_resubmitting(
             "a running turn queues instead of submitting again"
         );
     });
+}
+
+#[gpui_kit::test]
+fn composer_shrink_keeps_the_timeline_tail_anchored(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview(cx, pending_preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let follows_tail = |cx: &VisualTestContext| {
+        view.read_with(cx, |view, cx| {
+            view.timeline
+                .as_ref()
+                .expect("timeline")
+                .read(cx)
+                .scroller_state(cx)
+                .read(cx)
+                .is_following_tail()
+        })
+    };
+    assert!(follows_tail(&cx), "the timeline starts at its tail");
+    let before = cx.update(|window, _| window.find("session-composer-region").bounds().size.height);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.projection.sessions[0] = decided_preview().sessions[0].clone();
+            view.refresh_session_view(window, cx);
+        });
+    });
+    settle(&mut cx);
+    let after = cx.update(|window, _| window.find("session-composer-region").bounds().size.height);
+    assert!(
+        after < before,
+        "the decided dock leaves the composer smaller: {after:?} vs {before:?}"
+    );
+    assert!(
+        follows_tail(&cx),
+        "removing the dock must not break tail following"
+    );
 }
 
 #[path = "review_tests.rs"]
