@@ -10,6 +10,9 @@ commit-ready and DELETE THIS COMMENT before opening:
 - Summary: what & why in one or two sentences; any language (the title is
   English-only). Plain prose — no `##` headings, they read badly in `git log`;
   a prose paragraph runs at most 7 lines, then split it or use a list (CI).
+- Workbench UI change? Add one design-evidence paragraph: affected states,
+  the `cargo xtask design status` run/phase (or why a Local change needs no
+  run), what the before/after capture changed, and what was not checked.
 - No process scaffolding: CI rejects task lists (`- [ ]`) and bare `---`
   lines. The pre-merge checks live in the `pr-preflight` skill, not here.
 - Footers (optional), one per line, the block preceded by a blank line:
