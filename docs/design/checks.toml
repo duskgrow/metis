@@ -1,7 +1,7 @@
 # 规则到实现的映射。
 #
 # 每条非 prose 规则的 enforced_by 都必须在这里出现；没有实现的门必须写
-# pending = "PR-4|PR-5|PR-6" 和非空 reason，不能假装已执行。
+# pending = "PR-4|PR-5" 和非空 reason，不能假装已执行。
 # prose 规则由 review_checkpoint 承接，不在这里登记。
 #
 # kind 取值：lint | test | capture | golden | ci
@@ -98,17 +98,17 @@ rule = "STA-06"
 name = "late_prompt_acknowledgment_preserves_new_draft"
 reason = "覆盖异步确认不改写草稿选区；焦点与滚动仍由 review checkpoint 承担"
 
-[checks."design-capture/selection-shape"]
-kind = "golden"
+[checks."design-lint/selection-shape"]
+kind = "lint"
 rule = "STA-07"
-pending = "PR-6"
-reason = "选中态形状属于 navigation surface；需要像素 golden 或行级元素，不在审批 dock 试点里碰其他 surface，放到第二个 surface 那一单"
+impl = "crates/xtask/src/design/lint/selection_shape.rs"
+reason = "选中分支中的左边框/左彩条是 STA-07 的已知退化形态；其他选中形状由评审与证据承担"
 
 [checks."workbench-test/status-not-color-only"]
 kind = "test"
 rule = "STA-08"
-pending = "PR-5"
-reason = "状态线索的断言需要按 surface 建立元素级检查"
+name = "card_states_carry_distinct_text"
+reason = "tool-call 卡的 pending / decided / stale / offline 以不同文本出现；颜色不是唯一线索"
 
 # ---- Accessibility ----
 

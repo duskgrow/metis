@@ -20,7 +20,6 @@ use gpui_kit::{
 use miette::{Result, miette};
 
 use crate::workbench::preview::{is_known_state, open_design_preview};
-use crate::workbench::session::ToolCardVariant;
 
 #[derive(clap::Args)]
 pub(crate) struct DesignProbeArgs {
@@ -71,7 +70,14 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
             args.text_scale
         ));
     }
-    let variant = ToolCardVariant::parse(&args.variant).map_err(|error| miette!("{error}"))?;
+    // The label is recorded in meta.json; after the pick collapse every label
+    // renders the promoted card, and `design pick` refuses identical shots.
+    if !matches!(args.variant.as_str(), "a" | "b" | "c") {
+        return Err(miette!(
+            "unknown tool-call direction {:?}; expected a, b, or c",
+            args.variant
+        ));
+    }
     if !is_known_state(&args.state) {
         return Err(miette!(
             "unknown design state {:?}; expected default, pending, decided, queue, offline, stale, host-filter",
@@ -105,7 +111,6 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
             let scale = args.scale;
             let text_scale = args.text_scale;
             let variant_name = args.variant.clone();
-            let variant = variant;
             let emit_json = args.emit_json;
             let theme_name = if theme.is_dark() { "dark" } else { "light" };
             let (window, _view) = gpui_kit::open_window(
@@ -120,7 +125,7 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
                 },
                 cx,
                 |window, cx| {
-                    open_design_preview(&state, theme, text_scale, variant, window, cx)
+                    open_design_preview(&state, theme, text_scale, window, cx)
                         .expect("validated design state")
                 },
             )

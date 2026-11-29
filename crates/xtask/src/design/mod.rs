@@ -11,6 +11,7 @@ mod evidence;
 mod hash;
 mod json;
 mod lint;
+mod metrics;
 mod new;
 mod packet;
 mod pick;
@@ -35,6 +36,7 @@ pub fn run(args: &[String]) -> ExitCode {
         "pick" => pick::run(rest),
         "lint" => lint::run(rest),
         "coverage" => coverage::run(rest),
+        "metrics" => metrics::run(rest),
         "selftest" => selftest::run(rest),
         "check" => evidence::run(rest),
         "promote" => promote::run(rest),
@@ -54,7 +56,7 @@ fn usage() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: design <status | new | capture | pick | packet | promote | lint | coverage | selftest | check> [options]"
+        "usage: design <status | new | capture | pick | packet | promote | lint | coverage | metrics | selftest | check> [options]"
     );
     eprintln!("  status   [--run <slug>]");
     eprintln!(
@@ -69,6 +71,7 @@ fn print_usage() {
     eprintln!("  packet   [--run <slug>]");
     eprintln!("  lint     [--report] [--rule <check-id>] [--deny-warnings] [--root <path>]");
     eprintln!("  coverage [--root <path>] [--today YYYY-MM-DD]");
+    eprintln!("  metrics");
     eprintln!("  selftest [--root <path>] [--filter <id|check>] [--keep]");
     eprintln!("  check    [--run <slug>] [--root <path>]");
     eprintln!(

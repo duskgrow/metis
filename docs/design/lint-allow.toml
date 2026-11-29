@@ -49,15 +49,6 @@ expires = "2027-02-28"
 reason = "导航提示区高度与树缩进是布局常量；随导航密度改造迁移"
 match = [".max_h(px(96.))", "div().w(px(12.))"]
 
-# 跳转按钮的 12px 偏移属于 timeline 内部定位。
-[[allow]]
-rule = "TOK-02"
-file = "crates/metis/src/workbench/session/timeline.rs"
-owner = "workbench-ui"
-expires = "2027-02-28"
-reason = "跳转按钮的贴边偏移是 timeline 内部定位；不是全局间距"
-match = [".bottom(px(12.)).right(px(12.))"]
-
 # 输入框 placeholder 混排了中文与产品名；文案改版不在本 PR，首次出现即登记。
 [[allow]]
 rule = "COPY-02"

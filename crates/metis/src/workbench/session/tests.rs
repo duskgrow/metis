@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 use gpui_kit::{
     Entity, Focusable as _, Role, TestAppContext, VisualTestContext, WindowHandle,
@@ -2339,13 +2339,57 @@ fn session_approval_intent_updates_the_same_tool_card_without_an_execution_card(
             text.text()
                 .contains("Host output arrives on the original call.")
         }));
-        for unexpected in ["Allowed once", "Arguments"] {
-            assert!(
-                !painted.iter().any(|text| text.text().contains(unexpected)),
-                "a decided tool must show only its ordinary output: {painted:?}"
-            );
-        }
+        assert!(
+            !painted
+                .iter()
+                .any(|text| text.text().contains("Allowed once")),
+            "the decision must not create an approval note: {painted:?}"
+        );
+        assert_eq!(
+            painted
+                .iter()
+                .filter(|text| text.text().contains("Arguments"))
+                .count(),
+            1,
+            "the decided call keeps its context on the same card: {painted:?}"
+        );
     });
+}
+
+#[gpui_kit::test]
+fn card_states_carry_distinct_text(cx: &mut TestAppContext) {
+    let cases = [
+        ("pending", pending_preview(), "Waiting for approval"),
+        ("decided", decided_preview(), "Approved · running"),
+        ("stale", stale_preview(), "Approval expired"),
+        (
+            "offline",
+            offline_preview(),
+            "Offline · decisions unavailable",
+        ),
+    ];
+    let (handle, view, _) = open_preview(cx, pending_preview());
+    let mut cx = visual(handle, cx);
+    let mut seen = BTreeSet::new();
+    for (name, projection, expected) in cases {
+        replace(&mut cx, &view, projection);
+        settle(&mut cx);
+        cx.update(|window, _| {
+            let status = test_support::texts(window)
+                .into_iter()
+                .find(|text| {
+                    text.path()
+                        .iter()
+                        .any(|id| format!("{id:?}").contains("tool-status-call-1"))
+                })
+                .unwrap_or_else(|| panic!("{name}: the card status is painted"));
+            assert_eq!(status.text(), expected, "{name}: status text");
+            assert!(
+                seen.insert(status.text().to_owned()),
+                "{name}: the card repeats a state already shown"
+            );
+        });
+    }
 }
 
 #[gpui_kit::test]

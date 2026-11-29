@@ -18,6 +18,14 @@ pub fn format_days(days: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// Days since 1970-01-01 for a validated ISO date; used by the metrics
+/// baseline to measure promotion intervals.
+pub fn day_number(date: &str) -> Option<i64> {
+    validate_iso(date).ok()?;
+    let (year, month, day) = parse_iso(date)?;
+    Some(days_from_civil(year, month, day))
+}
+
 pub fn validate_iso(date: &str) -> Result<(), String> {
     let Some((year, month, day)) = parse_iso(date) else {
         return Err(format!("invalid ISO date {date:?}; expected YYYY-MM-DD"));
@@ -90,5 +98,7 @@ mod tests {
     fn days_from_civil_matches_epoch() {
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(days_from_civil(2026, 11, 29), 20_786);
+        assert_eq!(day_number("2026-11-29"), Some(20_786));
+        assert_eq!(day_number("29-11-2026"), None);
     }
 }

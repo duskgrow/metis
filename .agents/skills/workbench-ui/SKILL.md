@@ -48,7 +48,9 @@ cargo xtask design new <slug> --surface workbench --kind local
 ```
 
 `workbench` is the default and the right label for workbench runs; use another
-label only when the run targets a different surface. Then fill
+label only when the run targets a different surface. Name the run after the
+surface root id (e.g. `approval-dock`, `tool-call`): `design pick` hashes the
+largest element whose id contains `<slug>-`. Then fill
 `target/design/runs/<slug>/brief.md` before capturing: write it in Chinese
 (product docs are Chinese-first), answer only the applicable prompts, and keep
 it short. The template already lists the required states; the first capture
@@ -91,7 +93,9 @@ the rule catalog, source dispositions, checks, evidence, and ledger.
   [copy](../../../docs/design/rules/copy.md)
 - Experience SSOT: [`workbench-experience.md`](../../../docs/workbench-experience.md)
 - Component contracts: [`workbench-component-contracts.md`](../../../docs/workbench-component-contracts.md)
-- Decision: [ADR 0014](../../../docs/decisions/0014-adopt-design-evidence-loop.md)
+- Decision: [ADR 0014](../../../docs/decisions/0014-adopt-design-evidence-loop.md),
+  [ADR 0015](../../../docs/decisions/0015-approval-dock-pattern.md),
+  [ADR 0016](../../../docs/decisions/0016-tool-call-card.md)
 
 Do not copy rule assertions into this skill, a brief, or a PR. Change the
 catalog and its check instead; use `rule-maintenance` when the procedure itself
@@ -99,7 +103,9 @@ changes.
 
 ## 5. Finish
 
-Before committing a code change, run `just ci`. Co-evolve the experience
+Before committing a code change, run `just ci`. `cargo xtask design metrics`
+reports the four repository baselines (compliance, gate capture, rework, rule
+survival); they are proxies, not per-PR telemetry. Co-evolve the experience
 document, component contract, or ADR in the same change when the boundary
 actually changes. Keep evidence current through `cargo xtask design promote`;
 never hand-edit golden or the ledger.

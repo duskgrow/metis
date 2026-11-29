@@ -50,6 +50,7 @@ pub(super) fn validate(root: &Path, slug: &str, require_review: bool) -> Result<
             report(&issues)
         };
     }
+    check_state_distinctness(&run, &state, &mut issues);
     let pick = check_pick(&run, &mut issues);
     check_gates(&run, &state, &mut issues);
     check_polish(&run, require_review, &mut issues);
@@ -198,11 +199,16 @@ fn check_states(run: &Path, state: &super::state::State, issues: &mut Vec<Issue>
                 "re-run capture",
             ),
         }
-        check_state_semantics(run, name, issues);
+        check_state_semantics(run, state, name, issues);
     }
 }
 
-fn check_state_semantics(run: &Path, state: &str, issues: &mut Vec<Issue>) {
+fn check_state_semantics(
+    run: &Path,
+    run_state: &super::state::State,
+    state: &str,
+    issues: &mut Vec<Issue>,
+) {
     let elements = match load_elements(&run.join("states").join(state).join("elements.json")) {
         Ok(elements) => elements,
         Err(error) => {
@@ -210,7 +216,18 @@ fn check_state_semantics(run: &Path, state: &str, issues: &mut Vec<Issue>) {
             return;
         }
     };
-    let dock = find_dock(&elements);
+    let dock = find_surface(&elements, &run_state.slug);
+    if run_state.surface != "approval" {
+        if dock.is_none() {
+            push(
+                issues,
+                &format!("states/{state}"),
+                format!("the {} surface is absent", run_state.slug),
+                "capture this state with the surface visible",
+            );
+        }
+        return;
+    }
     match state {
         "pending" => {
             let Some(_dock) = dock else {
@@ -287,19 +304,65 @@ fn check_state_semantics(run: &Path, state: &str, issues: &mut Vec<Issue>) {
     }
 }
 
-fn check_gates(run: &Path, _state: &super::state::State, issues: &mut Vec<Issue>) {
-    check_spine(&run.join("states").join("pending"), issues);
-    check_min_window(run, issues);
+fn check_gates(run: &Path, state: &super::state::State, issues: &mut Vec<Issue>) {
+    if state.surface == "approval" {
+        check_spine(&run.join("states").join("pending"), &state.slug, issues);
+    }
+    check_min_window(run, &state.slug, issues);
     for (scale, percent) in [("1.25", "125"), ("1.5", "150")] {
-        check_text_scale(run, percent, scale, issues);
+        check_text_scale(run, percent, scale, &state.slug, issues);
     }
 }
 
-fn check_spine(directory: &Path, issues: &mut Vec<Issue>) {
+/// Pattern surfaces other than the approval dock must express each required
+/// state in their own visible text. The approval dock keeps its stronger
+/// state semantics above; this is the portable gate.
+fn check_state_distinctness(run: &Path, state: &super::state::State, issues: &mut Vec<Issue>) {
+    if state.surface == "approval" {
+        return;
+    }
+    let mut texts = Vec::new();
+    for name in &state.required_states {
+        let path = run.join("states").join(name).join("elements.json");
+        let Ok(elements) = load_elements(&path) else {
+            continue;
+        };
+        let Some(surface) = find_surface(&elements, &state.slug) else {
+            continue;
+        };
+        let root = last_path(surface).unwrap_or_default().to_owned();
+        let mut labels = elements
+            .iter()
+            .filter(|element| {
+                path_contains(element, &root) && role(element) == Some("Label") && visible(element)
+            })
+            .filter_map(|element| element.get("value").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        labels.sort();
+        if !labels.is_empty() {
+            texts.push((name.clone(), labels));
+        }
+    }
+    for (index, (left_name, left)) in texts.iter().enumerate() {
+        for (right_name, right) in texts.iter().skip(index + 1) {
+            if left == right {
+                push(
+                    issues,
+                    &format!("states/{left_name} vs states/{right_name}"),
+                    "the surface renders the same visible text in both states",
+                    "express the state in the surface text, not only in color (STA-08)",
+                );
+            }
+        }
+    }
+}
+
+fn check_spine(directory: &Path, slug: &str, issues: &mut Vec<Issue>) {
     let Ok(elements) = load_elements(&directory.join("elements.json")) else {
         return;
     };
-    let Some(dock) = find_dock(&elements) else {
+    let Some(dock) = find_surface(&elements, slug) else {
         return;
     };
     let dock_id = last_path(dock).unwrap_or_default().to_owned();
@@ -368,7 +431,7 @@ fn check_spine(directory: &Path, issues: &mut Vec<Issue>) {
     }
 }
 
-fn check_min_window(run: &Path, issues: &mut Vec<Issue>) {
+fn check_min_window(run: &Path, slug: &str, issues: &mut Vec<Issue>) {
     let directory = run.join("min").join("pending");
     if !gate_meta(&directory, 1120., 760., None, "min/pending", issues) {
         return;
@@ -385,10 +448,10 @@ fn check_min_window(run: &Path, issues: &mut Vec<Issue>) {
             return;
         }
     };
-    gate_dock_fits(&elements, 1120., 760., "min/pending", issues);
+    gate_surface_fits(&elements, 1120., 760., slug, "min/pending", issues);
 }
 
-fn check_text_scale(run: &Path, percent: &str, scale: &str, issues: &mut Vec<Issue>) {
+fn check_text_scale(run: &Path, percent: &str, scale: &str, slug: &str, issues: &mut Vec<Issue>) {
     let directory = run.join(format!("text-{percent}")).join("pending");
     let expected: f64 = scale.parse().expect("static scale");
     if !gate_meta(
@@ -413,14 +476,15 @@ fn check_text_scale(run: &Path, percent: &str, scale: &str, issues: &mut Vec<Iss
             return;
         }
     };
-    gate_dock_fits(
+    gate_surface_fits(
         &elements,
         1440.,
         900.,
+        slug,
         &format!("text-{percent}/pending"),
         issues,
     );
-    gate_no_overlap(&elements, &format!("text-{percent}/pending"), issues);
+    gate_no_overlap(&elements, slug, &format!("text-{percent}/pending"), issues);
 }
 
 fn gate_meta(
@@ -473,74 +537,119 @@ fn gate_meta(
     true
 }
 
-fn gate_dock_fits(
+fn gate_surface_fits(
     elements: &[Value],
     width: f64,
     height: f64,
+    slug: &str,
     label: &str,
     issues: &mut Vec<Issue>,
 ) {
-    let Some(dock) = find_dock(elements) else {
+    let Some(surface) = find_surface(elements, slug) else {
         push(
             issues,
             label,
-            "the dock is missing from this capture",
-            "capture the pending approval state",
+            format!("the {slug} surface is missing from this capture"),
+            "capture the pending state with the surface visible",
         );
         return;
     };
-    if let Some((x, y, w, h)) = bounds(dock)
+    if let Some((x, y, w, h)) = bounds(surface)
         && (x < 0. || y < 0. || x + w > width + 0.5 || y + h > height + 0.5)
     {
         push(
             issues,
             label,
-            format!("the dock overflows the window: x={x} y={y} w={w} h={h}"),
-            "keep the dock inside the window (LAY-03)",
+            format!("the surface overflows the window: x={x} y={y} w={w} h={h}"),
+            "keep the surface inside the window (LAY-03)",
         );
     }
-    match find_named(elements, "approval-allow-") {
-        Some(allow) => {
-            if !visible(allow) {
+    let root = last_path(surface).unwrap_or_default().to_owned();
+    let mut buttons = 0usize;
+    for element in elements {
+        if !path_contains(element, &root) || role(element) != Some("Button") {
+            continue;
+        }
+        buttons += 1;
+        if !visible(element) {
+            push(
+                issues,
+                label,
+                "a surface action is not visible",
+                "keep every action visible at this size",
+            );
+        }
+        if let Some((x, y, w, h)) = bounds(element) {
+            if w < 24. || h < 24. {
                 push(
                     issues,
                     label,
-                    "the allow action is not visible",
-                    "keep the primary action visible",
+                    format!("a surface action is {w}x{h}, smaller than 24x24"),
+                    "give every action a 24x24 hit target (A11Y-03)",
                 );
             }
-            if disabled(allow) == Some(true) {
+            if x + w > width + 0.5 || y + h > height + 0.5 {
                 push(
                     issues,
                     label,
-                    "the allow action is disabled",
-                    "capture an answerable pending state",
-                );
-            }
-            if let Some((x, y, w, h)) = bounds(allow)
-                && (x + w > width + 0.5 || y + h > height + 0.5)
-            {
-                push(
-                    issues,
-                    label,
-                    "the allow action falls outside the window",
-                    "keep the primary action reachable (LAY-03)",
+                    "a surface action falls outside the window",
+                    "keep every action reachable (LAY-03)",
                 );
             }
         }
-        None => push(issues, label, "the allow action is missing", "re-capture"),
+    }
+    if buttons == 0 {
+        push(
+            issues,
+            label,
+            "the surface has no disclosure or action button",
+            "keep the surface keyboard reachable (A11Y-02)",
+        );
+    }
+    if slug == "approval-dock" {
+        match find_named(elements, "approval-allow-") {
+            Some(allow) => {
+                if !visible(allow) {
+                    push(
+                        issues,
+                        label,
+                        "the allow action is not visible",
+                        "keep the primary action visible",
+                    );
+                }
+                if disabled(allow) == Some(true) {
+                    push(
+                        issues,
+                        label,
+                        "the allow action is disabled",
+                        "capture an answerable pending state",
+                    );
+                }
+                if let Some((x, y, w, h)) = bounds(allow)
+                    && (x + w > width + 0.5 || y + h > height + 0.5)
+                {
+                    push(
+                        issues,
+                        label,
+                        "the allow action falls outside the window",
+                        "keep the primary action reachable (LAY-03)",
+                    );
+                }
+            }
+            None => push(issues, label, "the allow action is missing", "re-capture"),
+        }
     }
 }
 
-fn gate_no_overlap(elements: &[Value], label: &str, issues: &mut Vec<Issue>) {
-    let Some(dock) = find_dock(elements) else {
+fn gate_no_overlap(elements: &[Value], slug: &str, label: &str, issues: &mut Vec<Issue>) {
+    let Some(dock) = find_surface(elements, slug) else {
         return;
     };
     let dock_id = last_path(dock).unwrap_or_default().to_owned();
     let rects: Vec<_> = elements
         .iter()
         .filter(|element| path_contains(element, &dock_id))
-        .filter(|element| matches!(role(element), Some("Label" | "Button")))
+        .filter(|element| role(element) == Some("Label"))
         .filter_map(|element| bounds(element).map(|rect| (rect, element)))
         .collect();
     for (index, (left, left_element)) in rects.iter().enumerate() {
@@ -885,13 +994,14 @@ fn read_json(path: &Path) -> Result<Value, String> {
     json::parse(&text).map_err(|err| format!("parse {}: {err}", path.display()))
 }
 
-fn find_dock(elements: &[Value]) -> Option<&Value> {
+fn find_surface<'a>(elements: &'a [Value], slug: &str) -> Option<&'a Value> {
+    let marker = format!("{slug}-");
     let mut best: Option<(&Value, f64)> = None;
     for element in elements {
         let Some(name) = last_path(element) else {
             continue;
         };
-        if !name.contains("approval-dock-") {
+        if !name.contains(&marker) {
             continue;
         }
         let Some((_, _, width, height)) = bounds(element) else {

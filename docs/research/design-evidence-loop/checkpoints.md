@@ -98,12 +98,18 @@
 
 ## S6 · 复制（PR-6）
 
-| #   | 检查点                      | 怎么验证               | 证据 | 判定  |
-| --- | --------------------------- | ---------------------- | ---- | ----- |
-| 6.1 | 第二 surface 无新增流程代码 | diff 只含 surface 文件 |      | agent |
-| 6.2 | 全链路复用                  | 跑一遍 status→promote  |      | agent |
-| 6.3 | 重复问题已固化              | 规则 ID 列表           |      | agent |
-| 6.4 | 四指标可计算                | 一段脚本或清单         |      | agent |
+| #   | 检查点                      | 怎么验证               | 证据                                                                                                                                                                                                          | 判定  |
+| --- | --------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
+| 6.1 | 第二 surface 无新增流程代码 | diff 只含 surface 文件 | tool-call 只加 `session/tool_call.rs`、测试、catalog/checks 条目；没有 surface 分支或专用脚本。`pick` / `runcheck` / `promote` 的改动是把 approval-dock 假设改成按 run slug 定位 surface 的泛化，不是新流程。 | agent |
+| 6.2 | 全链路复用                  | 跑一遍 status→promote  | `design status --run tool-call` → `phase: promoted`；golden 12 个文件已索引；`docs/design/evidence/tool-call.json`、ADR 0016、账本已写入；`design check --run tool-call` 通过。                               | agent |
+| 6.3 | 重复问题已固化              | 规则 ID 列表           | STA-07 → `design-lint/selection-shape`（注入 05）；STA-08 → `card_states_carry_distinct_text`（注入 13）；A11Y-03/04、LAY-03 → `gate_surface_fits`；PROC-05 → before/after 哈希。                             | agent |
+| 6.4 | 四指标可计算                | 一段脚本或清单         | `cargo xtask design metrics`：合规率 26/34（76.5%）、门捕获率 13/13（最近一次完整 selftest）、返工率 0/2、规则存活率 32/40（80%）；口径与限制见 `retro.md`。                                                  | agent |
+
+> PR-6 交付记录：tool-call 方向 A（维护者原话「密度和使用体验优先」）、四状态
+> golden、ADR 0016、`design metrics`、STA-07/08 门、JSON UTF-8 修复。隔离评审
+> 首轮抓到 decided 卡丢失参数/原因，修复后重评：hierarchy 4 / density 4 /
+> alignment 5 / states 5 / copy 4 / a11y 4。S3.8 的 Windows 运行仍未验证；
+> S5.4 的真实 PR 使用仍待人类提交。
 
 ## S7 · 稳态
 

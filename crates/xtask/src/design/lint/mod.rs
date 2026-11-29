@@ -11,6 +11,7 @@ mod lexer;
 pub mod px_literal;
 pub mod raw_color;
 pub mod scroll_owner;
+pub mod selection_shape;
 pub mod theme_write_path;
 
 use std::{
@@ -41,13 +42,14 @@ pub struct Hit {
     pub line_text: String,
 }
 
-pub fn check_ids() -> [&'static str; 6] {
+pub fn check_ids() -> [&'static str; 7] {
     [
         raw_color::CHECK,
         px_literal::CHECK,
         a11y_name::CHECK,
         theme_write_path::CHECK,
         scroll_owner::CHECK,
+        selection_shape::CHECK,
         copy_mix::CHECK,
     ]
 }
@@ -81,6 +83,7 @@ pub fn scan(root: &Path) -> Result<Vec<Hit>, String> {
         a11y_name::check(&source, &tokens, &mask, &mut hits);
         theme_write_path::check(&source, &tokens, &mask, &mut hits);
         scroll_owner::check(&source, &tokens, &mask, &mut hits);
+        selection_shape::check(&source, &tokens, &mask, &mut hits);
         copy_mix::check(&source, &tokens, &mask, &mut hits);
     }
     hits.sort_by(|left, right| {
@@ -302,6 +305,7 @@ mod tests {
             fn icon() { let _ = Button::new("x").icon("x"); }
             fn theme() { Theme::global_mut(cx); }
             fn scroll() { a.overflow_y_scroll(); b.overflow_y_scroll(); }
+            fn select() { row.when(selected, |item| item.border_l_2()); }
             fn copy() { let _ = "给 Agent 发消息"; }
             "#,
         )

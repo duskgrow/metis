@@ -229,7 +229,21 @@ impl Parser<'_> {
                 byte if byte < 0x20 => {
                     return Err(format!("control byte {byte:#04x} in JSON string"));
                 }
-                byte => value.push(byte as char),
+                byte if byte < 0x80 => value.push(byte as char),
+                _ => {
+                    // The scanner reads bytes, but JSON strings are UTF-8. Decode
+                    // the whole scalar from the byte that was just consumed so a
+                    // maintainer's Chinese quote survives the pick -> packet path.
+                    let start = self.position - 1;
+                    let rest = std::str::from_utf8(&self.bytes[start..])
+                        .map_err(|_| "invalid UTF-8 in JSON string".to_owned())?;
+                    let character = rest
+                        .chars()
+                        .next()
+                        .ok_or_else(|| "truncated UTF-8 in JSON string".to_owned())?;
+                    value.push(character);
+                    self.position = start + character.len_utf8();
+                }
             }
         }
     }
@@ -366,6 +380,21 @@ mod tests {
             value.get("text").and_then(Value::as_str),
             Some("你好\n\"ok\"")
         );
+    }
+
+    #[test]
+    fn decodes_raw_utf8_strings() {
+        let input = r#"{"quote":["密度和使用体验优先"]}"#;
+        let value = parse(input).expect("parse UTF-8 JSON");
+        assert_eq!(
+            value
+                .get("quote")
+                .and_then(Value::as_array)
+                .and_then(|lines| lines.first())
+                .and_then(Value::as_str),
+            Some("密度和使用体验优先")
+        );
+        assert_eq!(to_string(&value), input);
     }
 
     #[test]

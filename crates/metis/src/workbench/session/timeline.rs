@@ -22,9 +22,11 @@ use gpui_kit::{
 use super::{
     ConnectionState, FocusAnchor, MainView, Region, ResolvedTokens, SessionKey, SessionProjection,
     TimelineItem, ToolCallProjection, Workbench, session_id,
-    tool_call::{self, ToolCardContext, ToolCardVariant, ToolToggleHandler},
+    tool_call::{self, ToolCardContext, ToolToggleHandler},
 };
 use crate::workbench::markdown::{AgentMarkdown, LinkConfirmation};
+
+const JUMP_BUTTON_OFFSET: f32 = 12.;
 
 struct TimelineSession {
     items: Rc<Vec<TimelineItem>>,
@@ -336,7 +338,6 @@ impl Render for SessionTimeline {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let parent = self.parent.upgrade().expect("timeline owner is alive");
         let tokens = parent.read(cx).theme.resolved().clone();
-        let variant = parent.read(cx).tool_card_variant;
         let Some(state) = self.states.get(&self.session) else {
             return div();
         };
@@ -361,7 +362,6 @@ impl Render for SessionTimeline {
                     &tool_focus,
                     &open_tools,
                     connection,
-                    variant,
                     &pending_link,
                     &tokens,
                     window,
@@ -384,13 +384,17 @@ impl Render for SessionTimeline {
             .child(timeline)
             .when(show_jump, |this| {
                 this.child(
-                    div().absolute().bottom(px(12.)).right(px(12.)).child(
-                        Button::new("jump-to-latest")
-                            .label("Jump to latest")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.jump_to_latest(window, cx);
-                            })),
-                    ),
+                    div()
+                        .absolute()
+                        .bottom(px(JUMP_BUTTON_OFFSET))
+                        .right(px(JUMP_BUTTON_OFFSET))
+                        .child(
+                            Button::new("jump-to-latest")
+                                .label("Jump to latest")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.jump_to_latest(window, cx);
+                                })),
+                        ),
                 )
             })
             .children(pending.map(|target| {
@@ -413,7 +417,6 @@ fn render_item(
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
     connection: ConnectionState,
-    variant: ToolCardVariant,
     pending_link: &Arc<Mutex<Option<String>>>,
     tokens: &ResolvedTokens,
     _window: &mut Window,
@@ -473,7 +476,6 @@ fn render_item(
                 focus,
                 tokens: tokens.clone(),
                 on_toggle: Rc::new(on_toggle),
-                variant,
             }
             .into_any_element()
         }
@@ -488,7 +490,6 @@ struct ToolCallView {
     focus: FocusHandle,
     tokens: ResolvedTokens,
     on_toggle: ToolToggleHandler,
-    variant: ToolCardVariant,
 }
 
 impl RenderOnce for ToolCallView {
@@ -501,6 +502,6 @@ impl RenderOnce for ToolCallView {
             tokens: self.tokens,
             on_toggle: self.on_toggle,
         };
-        tool_call::render(self.variant, &card)
+        tool_call::render(&card)
     }
 }

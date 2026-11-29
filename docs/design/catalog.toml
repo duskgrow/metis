@@ -179,9 +179,9 @@ source = "metis-experience#composer"
 [[rule]]
 id = "STA-07"
 title = "选中态由条目自身表面表达"
-assertion = "不使用左侧彩条或单边框作为选中标记"
-layer = "golden"
-enforced_by = "design-capture/selection-shape"
+assertion = "选中行不用左侧彩条或左边框作为选中标记；其他选中形状由评审与截图证据承担"
+layer = "lint"
+enforced_by = "design-lint/selection-shape"
 severity = "warning"
 source = "gpui-kit-guides#interaction-states; huashu-design#anti-slop"
 

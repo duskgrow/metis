@@ -1,8 +1,8 @@
 # 缺陷注入清单。
 #
 # selftest 在临时 worktree 里逐个应用 patch，运行对应的 check，并断言它以预期
-# 标记失败。05 / 10 是视觉门，PR-3 阶段标记 deferred；patch 仍会做 apply --check，
-# 防止 fixture 静默失效。其余注入必须被自动捕获，自动捕获数低于 10 直接失败。
+# 标记失败。所有注入都必须被自动捕获，自动捕获数低于 10 直接失败；deferred
+# 只用于尚未落地的门，且仍会做 apply --check，防止 fixture 静默失效。
 
 [meta]
 schema = 1
@@ -35,10 +35,8 @@ expect = "LAY-01"
 [[defect]]
 id = "05-selection-left-bar"
 patch = "05-selection-left-bar.patch"
-check = "design-capture/selection-shape"
-expect = "selection"
-deferred = "PR-6"
-reason = "选中态形状属于 navigation surface；需要像素 golden 或行级元素，不在审批 dock 试点里碰其他 surface"
+check = "design-lint/selection-shape"
+expect = "STA-07"
 
 [[defect]]
 id = "06-disabled-equals-readonly"
@@ -81,3 +79,9 @@ id = "12-golden-updated-without-evidence"
 patch = "12-golden-updated-without-evidence.patch"
 check = "design-golden/integrity"
 expect = "unrecorded.txt"
+
+[[defect]]
+id = "13-card-status-invisible"
+patch = "13-card-status-invisible.patch"
+check = "workbench-test/status-not-color-only"
+expect = "card_states_carry_distinct_text"

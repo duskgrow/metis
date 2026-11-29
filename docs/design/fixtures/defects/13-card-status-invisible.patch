@@ -1,0 +1,12 @@
+diff --git a/crates/metis/src/workbench/session/tool_call.rs b/crates/metis/src/workbench/session/tool_call.rs
+--- a/crates/metis/src/workbench/session/tool_call.rs
++++ b/crates/metis/src/workbench/session/tool_call.rs
+@@ -63,7 +63,7 @@
+                     .text_color(card.tokens.metis.foreground_secondary)
+                     .child(Label::new(card.call.arguments.to_string())),
+             )
+-            .child(card.status_element(&status)),
++            .child(Label::new("Pending")),
+     );
+     let content = div()
+         .flex_col()

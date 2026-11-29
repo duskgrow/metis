@@ -16,11 +16,12 @@ docs/research/design-evidence-loop/
   README.md                     # 本文件：目录与验收原则
   brief.md                      # S0 七问（过程改造的 New pattern brief）
   checkpoints.md                # S0–S7 检查点与证据
+  retro.md                      # PR-6 复盘：四项指标、触发过的规则、删掉的东西
   work-orders/
     01-docs-and-rules.md        # PR-1（已完成，过程记录）
-    02-capture-channel.md       # PR-2：隐藏子命令 + status/new/capture
-    03-gates.md                 # PR-3：lint + coverage + selftest + CI
-    04-pilot-and-rollout.md     # PR-4/5/6 + S7 退役
+    02-capture-channel.md       # PR-2（已完成）：隐藏子命令 + status/new/capture
+    03-gates.md                 # PR-3（已完成）：lint + coverage + selftest + CI
+    04-pilot-and-rollout.md     # PR-4/5/6（已完成）+ S7 退役清单
   payload/
     agent-uiux-gpui-metis.md    # 调研（dated evidence）
     metis-design-retrofit-plan.md  # 方案（dated evidence）

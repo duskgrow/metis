@@ -16,7 +16,7 @@ use gpui_kit::{Context, Window, component::ThemeMode};
 use super::session::{
     ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
     QueueItemProjection, SessionIntent, SessionPermissionPolicy, SessionProjection, TimelineItem,
-    ToolCallProjection, ToolCardVariant, Workbench, WorkbenchProjection,
+    ToolCallProjection, Workbench, WorkbenchProjection,
 };
 use crate::workbench::{
     history::ApprovalDecision,
@@ -275,14 +275,12 @@ fn new_preview(
     projection: WorkbenchProjection,
     theme: ThemeMode,
     text_scale: f32,
-    variant: ToolCardVariant,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Workbench {
     let effects: EffectHandler = Rc::new(RefCell::new(|_| EffectResult::Recorded));
     let mut view = Workbench::new(projection, &effects, text_scale, window, cx);
     view.set_theme(theme, window, cx);
-    view.set_tool_card_variant(variant);
     view.set_design_open_tools(true, cx);
     view.mount(window, cx);
     view
@@ -297,7 +295,6 @@ pub(crate) fn open_design_preview(
     state: &str,
     theme: ThemeMode,
     text_scale: f32,
-    variant: ToolCardVariant,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<Entity<Workbench>, String> {
@@ -306,7 +303,7 @@ pub(crate) fn open_design_preview(
             "unknown design state {state:?}; expected default, pending, decided, queue, offline, stale, host-filter"
         )
     })?;
-    Ok(cx.new(|cx| new_preview(projection, theme, text_scale, variant, window, cx)))
+    Ok(cx.new(|cx| new_preview(projection, theme, text_scale, window, cx)))
 }
 
 pub(super) fn open_preview(
@@ -406,10 +403,7 @@ fn open_preview_in(
             |window, cx| {
                 let view =
                     cx.new(|cx| Workbench::new(projection, &effects, text_scale, window, cx));
-                view.update(cx, |this, cx| {
-                    this.set_tool_card_variant(ToolCardVariant::A);
-                    this.mount(window, cx);
-                });
+                view.update(cx, |this, cx| this.mount(window, cx));
                 view
             },
         )

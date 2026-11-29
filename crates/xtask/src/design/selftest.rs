@@ -15,7 +15,7 @@ use std::{
 use super::{
     catalog::design_path,
     checks::Checks,
-    date,
+    date, json,
     state::workspace_root,
     toml::{self, Table},
 };
@@ -152,6 +152,9 @@ fn execute(root: &Path, today: &str, filter: Option<&str>, keep: bool) -> Result
         "  caught {caught}/{} (deferred {deferred}); minimum {MIN_CAUGHT}",
         outcomes.len()
     );
+    if filter.is_none() {
+        write_summary(root, caught, deferred, outcomes.len(), failures.len())?;
+    }
     if !failures.is_empty() {
         let mut message = format!(
             "error: design selftest failed:\n  {}",
@@ -167,6 +170,35 @@ fn execute(root: &Path, today: &str, filter: Option<&str>, keep: bool) -> Result
         ));
     }
     Ok(())
+}
+
+fn write_summary(
+    root: &Path,
+    caught: usize,
+    deferred: usize,
+    total: usize,
+    failures: usize,
+) -> Result<(), String> {
+    let summary = json::Value::Object(vec![
+        ("schema".to_owned(), json::Value::Number("1".to_owned())),
+        ("caught".to_owned(), json::Value::Number(caught.to_string())),
+        (
+            "deferred".to_owned(),
+            json::Value::Number(deferred.to_string()),
+        ),
+        ("total".to_owned(), json::Value::Number(total.to_string())),
+        (
+            "failures".to_owned(),
+            json::Value::Number(failures.to_string()),
+        ),
+    ]);
+    let path = root
+        .join("target")
+        .join("design")
+        .join("selftest")
+        .join("last.json");
+    fs::write(&path, json::to_string(&summary) + "\n")
+        .map_err(|err| format!("write {}: {err}", path.display()))
 }
 
 struct Harness {

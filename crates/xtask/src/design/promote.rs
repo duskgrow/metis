@@ -187,16 +187,10 @@ fn execute(
         (
             "gates".to_owned(),
             Value::Array(
-                [
-                    "bounds-spine",
-                    "min-window",
-                    "hit-target",
-                    "text-scale",
-                    "stale-offline-action",
-                ]
-                .into_iter()
-                .map(|gate| Value::String(gate.to_owned()))
-                .collect(),
+                validated_gates(&state.surface)
+                    .iter()
+                    .map(|gate| Value::String((*gate).to_owned()))
+                    .collect(),
             ),
         ),
     ]);
@@ -241,6 +235,29 @@ fn execute(
         "next: update docs/research/design-evidence-loop/checkpoints.md and RESUME.md in the same commit"
     );
     Ok(())
+}
+
+/// The run-level gates that actually ran for this surface. Keep the list in
+/// step with `runcheck`: the approval dock has its own spine and stale/offline
+/// assertions; other pattern surfaces share the portable gates.
+fn validated_gates(surface: &str) -> &'static [&'static str] {
+    if surface == "approval" {
+        &[
+            "bounds-spine",
+            "min-window",
+            "hit-target",
+            "text-scale",
+            "stale-offline-action",
+        ]
+    } else {
+        &[
+            "surface-bounds",
+            "min-window",
+            "hit-target",
+            "text-scale",
+            "state-distinct",
+        ]
+    }
 }
 
 fn value(arguments: &mut std::slice::Iter<'_, String>, label: &str) -> Result<String, ExitCode> {

@@ -9,3 +9,11 @@
 - 密度: 高：metadata 字号与紧凑行距，最小窗口和 150% 文本下仍不重叠
 - 强调: Allow once 用 primary，Reject 次之；不可用原因用文字说明而非仅置灰
 - 证据: docs/design/evidence/approval-dock.json
+
+## tool-call · 2026-11-29
+
+- surface: tool-call
+- 构图: 单行摘要 + 单一代码面展开体
+- 密度: 高密度；折叠行 24px，正文 8/28px 内边距
+- 强调: 状态词右对齐，正文标签分层，颜色只作辅助
+- 证据: docs/design/evidence/tool-call.json

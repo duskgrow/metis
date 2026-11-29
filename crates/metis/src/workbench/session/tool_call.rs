@@ -1,15 +1,9 @@
 //! The tool-call card: the transcript's durable record of one Host call.
 //!
-//! PR-6 compares three dev-only directions for the card. Production cold start
-//! always renders the default direction; the design probe selects another only
-//! for the pick capture. The chosen direction is collapsed to this module after
-//! the maintainer's pick, with the losing variant files removed.
-
-mod variant_a;
-#[cfg(feature = "design-probe")]
-mod variant_b;
-#[cfg(feature = "design-probe")]
-mod variant_c;
+//! The direction was chosen by the maintainer in PR-6's pick gate (density and
+//! use experience first): one compact status row, with the approval/execution
+//! state as text on the right and one code surface for the expanded body. The
+//! losing directions stay in git history.
 
 use std::rc::Rc;
 
@@ -25,32 +19,6 @@ use gpui_kit::{
 use super::{ApprovalDecision, ApprovalState, ConnectionState, ExecutionState, ToolCallProjection};
 use crate::workbench::theme::ResolvedTokens;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum ToolCardVariant {
-    #[default]
-    A,
-    #[cfg(feature = "design-probe")]
-    B,
-    #[cfg(feature = "design-probe")]
-    C,
-}
-
-impl ToolCardVariant {
-    #[cfg(feature = "design-probe")]
-    pub(crate) fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "a" => Ok(Self::A),
-            "b" => Ok(Self::B),
-            "c" => Ok(Self::C),
-            other => Err(format!(
-                "unknown tool-call direction {other:?}; expected a, b, or c"
-            )),
-        }
-    }
-}
-
-pub(super) type ToolToggleHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
-
 pub(super) struct ToolCardContext {
     pub(super) call: ToolCallProjection,
     pub(super) connection: ConnectionState,
@@ -60,13 +28,94 @@ pub(super) struct ToolCardContext {
     pub(super) on_toggle: ToolToggleHandler,
 }
 
+pub(super) type ToolToggleHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
 const FOCUS_RING_BLUR: f32 = 0.;
 const FOCUS_RING_WIDTH: f32 = 2.;
 const MIN_HIT_TARGET: f32 = 24.;
 
-/// One disclosure button for every direction: the summary is the only control
-/// and the body is rendered by the direction only while `open`.
-pub(super) fn summary_button(card: &ToolCardContext, child: impl IntoElement) -> Button {
+pub(super) fn render(card: &ToolCardContext) -> AnyElement {
+    let call_id = card.call.key.call_id.clone();
+    let status = card.status();
+    let summary = summary_button(
+        card,
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .w_4()
+                    .flex_none()
+                    .child(if card.open { "▾" } else { "▸" }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .child(Label::new(card.call.title.to_string())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(card.tokens.metis.foreground_secondary)
+                    .child(Label::new(card.call.arguments.to_string())),
+            )
+            .child(card.status_element(&status)),
+    );
+    let content = div()
+        .flex_col()
+        .child(summary)
+        .when(card.open, |this| this.child(body(card)));
+
+    div()
+        .id(format!("tool-call-{call_id}"))
+        .test_support()
+        .flex_col()
+        .border_l_1()
+        .border_color(card.tokens.projected.border)
+        .child(content)
+        .into_any_element()
+}
+
+fn body(card: &ToolCardContext) -> AnyElement {
+    let BodyText {
+        arguments,
+        cwd,
+        reason,
+        notice,
+        output,
+    } = card.body_text();
+    div()
+        .id(format!("tool-body-{}", card.call.key.call_id))
+        .test_support()
+        .flex_col()
+        .gap_1()
+        .pt_2()
+        .pr_2()
+        .pb_2()
+        .pl_7()
+        .bg(card.tokens.metis.code_surface)
+        .text_color(card.tokens.metis.foreground_secondary)
+        .text_size(card.tokens.projected.mono_font_size)
+        .child(Label::new(format!("Arguments\n{arguments}")))
+        .children(cwd.map(|cwd| Label::new(format!("Working directory\n{cwd}"))))
+        .children(reason.map(|reason| Label::new(format!("Reason\n{reason}"))))
+        .children(notice.map(|notice| {
+            div()
+                .id(format!("tool-notice-{}", card.call.key.call_id))
+                .test_support()
+                .child(Label::new(format!("Notice\n{notice}")))
+        }))
+        .child(Label::new(format!("Output\n{output}")))
+        .into_any_element()
+}
+
+/// One disclosure button for the card: the summary is the only control and the
+/// body is rendered only while `open`.
+fn summary_button(card: &ToolCardContext, child: impl IntoElement) -> Button {
     let call_id = card.call.key.call_id.clone();
     let open = card.open;
     let on_toggle = Rc::clone(&card.on_toggle);
@@ -96,16 +145,6 @@ pub(super) fn summary_button(card: &ToolCardContext, child: impl IntoElement) ->
         .on_click(move |_, window, cx| on_toggle(!open, window, cx))
 }
 
-pub(super) fn render(variant: ToolCardVariant, card: &ToolCardContext) -> AnyElement {
-    match variant {
-        ToolCardVariant::A => variant_a::render(card),
-        #[cfg(feature = "design-probe")]
-        ToolCardVariant::B => variant_b::render(card),
-        #[cfg(feature = "design-probe")]
-        ToolCardVariant::C => variant_c::render(card),
-    }
-}
-
 /// The card's one status vocabulary. Execution and approval are different
 /// dimensions, so the approval decision wins the label and execution becomes
 /// the detail; neither dimension is ever inferred from color.
@@ -116,7 +155,7 @@ pub(super) struct ToolStatus {
 }
 
 impl ToolStatus {
-    pub(super) fn line(&self) -> String {
+    fn line(&self) -> String {
         match self.detail {
             Some(detail) => format!("{} · {}", self.label, detail),
             None => self.label.to_owned(),
@@ -125,12 +164,12 @@ impl ToolStatus {
 }
 
 impl ToolCardContext {
-    pub(super) fn status(&self) -> ToolStatus {
+    fn status(&self) -> ToolStatus {
         let execution = execution_detail(self.call.execution);
         match self.call.approval {
             ApprovalState::Pending if self.connection == ConnectionState::Offline => ToolStatus {
                 label: "Offline",
-                detail: Some("decision unavailable"),
+                detail: Some("decisions unavailable"),
                 attention: true,
             },
             ApprovalState::Pending => ToolStatus {
@@ -169,7 +208,7 @@ impl ToolCardContext {
         }
     }
 
-    pub(super) fn status_color(&self, status: &ToolStatus) -> Hsla {
+    fn status_color(&self, status: &ToolStatus) -> Hsla {
         if status.attention {
             self.tokens.metis.status_info
         } else {
@@ -177,7 +216,7 @@ impl ToolCardContext {
         }
     }
 
-    pub(super) fn status_element(&self, status: &ToolStatus) -> AnyElement {
+    fn status_element(&self, status: &ToolStatus) -> AnyElement {
         let call_id = &self.call.key.call_id;
         div()
             .id(format!("tool-status-{call_id}"))
@@ -189,10 +228,18 @@ impl ToolCardContext {
             .into_any_element()
     }
 
-    pub(super) fn body_text(&self) -> BodyText {
+    fn body_text(&self) -> BodyText {
         let output = match (&self.call.output, self.call.execution) {
             (Some(output), _) => output.to_string(),
             (None, ExecutionState::Running) => "No output yet.".to_owned(),
+            (None, ExecutionState::NotExecuted)
+                if matches!(
+                    self.call.approval,
+                    ApprovalState::Stale | ApprovalState::Decided(ApprovalDecision::Reject)
+                ) =>
+            {
+                "Not run.".to_owned()
+            }
             (None, ExecutionState::NotExecuted) => "Not run yet.".to_owned(),
             _ => "No output reported.".to_owned(),
         };
@@ -200,10 +247,6 @@ impl ToolCardContext {
             arguments: self.call.arguments.to_string(),
             cwd: self.call.cwd.as_ref().map(ToString::to_string),
             reason: self.call.reason.as_ref().map(ToString::to_string),
-            details: matches!(
-                self.call.approval,
-                ApprovalState::Pending | ApprovalState::Submitting | ApprovalState::Stale
-            ),
             notice: self.notice(),
             output,
         }
@@ -219,7 +262,7 @@ impl ToolCardContext {
                 Some("This call was rejected; it will not run.")
             }
             ApprovalState::Pending if self.connection == ConnectionState::Offline => {
-                Some("The Host is offline; the decision is unavailable until it reconnects.")
+                Some("The Host is offline; decisions are unavailable until it reconnects.")
             }
             _ => None,
         }
@@ -227,15 +270,11 @@ impl ToolCardContext {
 }
 
 pub(super) struct BodyText {
-    pub(super) arguments: String,
-    pub(super) cwd: Option<String>,
-    pub(super) reason: Option<String>,
-    /// Arguments, cwd, and reason belong to the undecided call. Once a decision
-    /// exists, the card shows its ordinary output and the dock's context is not
-    /// repeated in the transcript.
-    pub(super) details: bool,
-    pub(super) notice: Option<&'static str>,
-    pub(super) output: String,
+    arguments: String,
+    cwd: Option<String>,
+    reason: Option<String>,
+    notice: Option<&'static str>,
+    output: String,
 }
 
 fn execution_label(execution: ExecutionState) -> &'static str {

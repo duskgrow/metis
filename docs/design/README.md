@@ -17,6 +17,7 @@
 - 已提交证据索引：[`evidence/index.toml`](evidence/index.toml)
 - 外观账本：[`ledger.md`](ledger.md)
 - 审批 dock 决策：[ADR 0015](../decisions/0015-approval-dock-pattern.md)
+- tool-call 卡决策：[ADR 0016](../decisions/0016-tool-call-card.md)
 - 规则说明：[tokens](rules/tokens.md)、[layout](rules/layout.md)、
   [states](rules/states.md)、[copy](rules/copy.md)
 
@@ -28,17 +29,19 @@
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
 | `xtask design lint`     | `workbench/**` 的裸颜色、裸像素、图标名称、主题写路径、滚动、混排                                                                            | 退出 1，输出 `file:line RULE-ID`                 |
 | `xtask design coverage` | 来源章节 ↔ 处置、规则 ↔ check、prose checkpoint、例外有效期                                                                                  | 退出 1，按文件 / 条目 / 缺什么 / 怎么补 四段输出 |
-| `xtask design selftest` | 12 个缺陷注入是否被对应门捕获                                                                                                                | 自动捕获 < 10 或 patch 失效时退出 1              |
+| `xtask design selftest` | 13 个缺陷注入是否被对应门捕获                                                                                                                | 自动捕获 < 10 或 patch 失效时退出 1              |
+| `xtask design metrics`  | 合规率、门捕获率、返工率、规则存活率的仓库基线                                                                                               | 只报告，不阻断                                   |
 | `xtask design check`    | 无参数：`evidence/golden/` 是否全部被索引且哈希一致；`--run`：brief 与采集匹配；pattern run 再加四状态、pick、结构门、before/after 与 review | 退出 1，指出缺什么与下一步                       |
 
 `design lint --report` 只打印基线，不阻断；`--rule <check-id>` 用于单条调试。
 `just ci` 用 `design lint --deny-warnings` 运行，因此草稿里的裸像素与混排也会阻断；
 本地直接运行 `design lint` 是只看报告的模式。
 `design coverage` 把没有实现的 `enforced_by` 视为失败，除非 `checks.toml` 明确
-写了 `pending = "PR-4|PR-5|PR-6"` 和原因。当前 40 条规则里 24 条有可执行实现、
-10 条明确 pending、6 条是 prose（由 review checkpoint 承接）。这个数字是状态，
+写了 `pending = "PR-4|PR-5"` 和原因。当前 40 条规则里 26 条有可执行实现、
+8 条明确 pending、6 条是 prose（由 review checkpoint 承接）。这个数字是状态，
 不是成绩：pending 的规则在对应 PR 落地前不会假装已执行。STA-07（选中态形状）
-属于 navigation surface，随第二个 surface 的试点（PR-6）落地。
+由 `design-lint/selection-shape` 拦截「选中分支里加左边框/左彩条」这一已知退化，
+其余选中形状仍由评审与截图证据承担。
 
 ## 静态 lint 的边界
 
@@ -81,9 +84,11 @@ run。
 
 `design selftest` 在 `target/design/selftest/worktree` 建一个 detached worktree，
 同步当前工作树（未提交时也成立），逐个应用 `fixtures/defects/*.patch`，运行
-对应 check，要求它以预期规则 ID 或测试名失败。尚未落地的注入（当前只有
-`05-selection-left-bar`，属于 navigation surface）标记 `deferred = "PR-6"`，仍会做
-`git apply --check`，防止 fixture 静默腐烂。
+对应 check，要求它以预期规则 ID 或测试名失败。当前 13 个注入全部有自动门；
+`05-selection-left-bar` 由 `design-lint/selection-shape` 捕获，
+`13-card-status-invisible` 由 `card_states_carry_distinct_text` 捕获。完整一轮
+会把 `caught / total` 写进 `target/design/selftest/last.json`，供
+`design metrics` 读取。deferred 只留给尚未落地的门，仍会做 `git apply --check`。
 
 `design check` 无参数时只校验已提交的证据索引。`--run <slug>` 校验一次
 试点的完整链：四状态截图与确定性、pick 原话与方向距离、bounds/最小窗口/
@@ -99,5 +104,5 @@ PR-2 到 PR-6 的工单、检查点和调研依据在
 新会话从那里的 [`RESUME.md`](../research/design-evidence-loop/RESUME.md) 开始。
 它是 2026-11-28 的过程证据，不是规则正本；当前规则与处置以本目录的 TOML 为准。
 
-当前状态：PR-1 到 PR-5 已完成并本地提交；审批 dock 的 golden、账本与
-ADR 0015 已入库，下一个试点是 tool-call 卡（PR-6）。
+当前状态：PR-1 到 PR-6 已完成并本地提交；审批 dock 与 tool-call 卡的 golden、
+账本和 ADR 0015 / 0016 已入库。下一阶段是 S7 的季度 audit 与交接包退役。
