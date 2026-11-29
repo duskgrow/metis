@@ -7,10 +7,12 @@
 //!   tolerates git's text-file fallback on platforms without symlink support);
 //! - `AGENTS.md` exists, stays within the always-on line budget, carries its
 //!   freshness note, and lists every discovered skill (and no stale ones);
+//! - every `cargo xtask design <sub>` documented in `AGENTS.md` or a skill
+//!   resolves on this binary (`--help` exits 0);
 //! - `CLAUDE.md` is only a reference to AGENTS.md, never a second copy;
 //! - relative `.md` links in agent-facing and project Markdown resolve.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -29,6 +31,14 @@ const ALLOWED_KEYS: [&str; 5] = [
     "license",
     "allowed-tools",
     "metadata",
+];
+
+/// The `design` subcommand surface. Adding or removing a subcommand in
+/// `design/mod.rs` updates this list in the same change; `agent-check` then
+/// proves each one still parses and keeps the skill honest.
+const DESIGN_SUBCOMMANDS: [&str; 10] = [
+    "status", "new", "capture", "pick", "packet", "promote", "lint", "coverage", "selftest",
+    "check",
 ];
 
 /// Entry point: `agent-check` (no arguments).
@@ -66,13 +76,15 @@ pub fn run(args: &[String]) -> ExitCode {
         skills_inventory_valid.then_some(skill_files.as_slice()),
         &mut failures,
     );
+    check_design_commands(root, &skill_files, &mut failures);
     check_claude_md(root, &mut failures);
     check_internal_links(root, &mut failures);
 
     if failures.is_empty() {
         println!(
-            "agent-doc smoke check ok: {} skill(s), AGENTS.md, CLAUDE.md, .claude/skills",
-            skill_files.len()
+            "agent-doc smoke check ok: {} skill(s), AGENTS.md, CLAUDE.md, .claude/skills, {} design command(s)",
+            skill_files.len(),
+            DESIGN_SUBCOMMANDS.len()
         );
         return ExitCode::SUCCESS;
     }
@@ -300,6 +312,113 @@ fn check_claude_skills_link(root: &Path, failures: &mut Vec<String>) {
         _ => failures
             .push(".claude/skills: missing — it must symlink to ../.agents/skills".to_string()),
     }
+}
+
+/// Verify that every design command a fresh agent can read in `AGENTS.md` or a
+/// skill still resolves on this binary. A dead command in the entry docs is
+/// worse than no command: the agent follows it and hits an error instead of
+/// the run state.
+fn check_design_commands(root: &Path, skill_files: &[PathBuf], failures: &mut Vec<String>) {
+    let mut docs = Vec::with_capacity(skill_files.len() + 1);
+    docs.push(root.join("AGENTS.md"));
+    docs.extend(skill_files.iter().cloned());
+
+    let mut documented: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for path in docs {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for subcommand in find_design_subcommands(&text) {
+            documented
+                .entry(subcommand)
+                .or_default()
+                .insert(rel.clone());
+        }
+    }
+
+    for (subcommand, files) in &documented {
+        if !DESIGN_SUBCOMMANDS.contains(&subcommand.as_str()) {
+            let files = files.iter().cloned().collect::<Vec<_>>().join(", ");
+            failures.push(format!(
+                "{files}: unknown design subcommand {subcommand:?} (known: {})",
+                DESIGN_SUBCOMMANDS.join(", ")
+            ));
+        }
+    }
+
+    for subcommand in DESIGN_SUBCOMMANDS {
+        if let Err(error) = verify_design_subcommand(subcommand) {
+            failures.push(format!("design {subcommand}: --help failed: {error}"));
+        }
+    }
+}
+
+/// Extract the token after `design ` in a documented xtask invocation. Only
+/// concrete commands count; a placeholder such as `design <status>` is skipped
+/// because its first token is empty.
+fn find_design_subcommands(text: &str) -> BTreeSet<String> {
+    const PREFIXES: [&str; 2] = ["cargo xtask design ", "cargo run -q -p xtask -- design "];
+    let mut found = BTreeSet::new();
+    for prefix in PREFIXES {
+        let mut rest = text;
+        while let Some(index) = rest.find(prefix) {
+            rest = &rest[index + prefix.len()..];
+            let candidate = rest
+                .split(|character: char| {
+                    character.is_whitespace()
+                        || matches!(
+                            character,
+                            '`' | '"'
+                                | '\''
+                                | '('
+                                | ')'
+                                | '['
+                                | ']'
+                                | '<'
+                                | '>'
+                                | ','
+                                | ';'
+                                | ':'
+                                | '|'
+                        )
+                })
+                .next()
+                .unwrap_or_default()
+                .trim_matches('.');
+            if !candidate.is_empty() && !candidate.starts_with('-') {
+                found.insert(candidate.to_string());
+            }
+        }
+    }
+    found
+}
+
+fn verify_design_subcommand(subcommand: &str) -> Result<(), String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("cannot locate the xtask binary: {error}"))?;
+    let output = std::process::Command::new(executable)
+        .arg("design")
+        .arg(subcommand)
+        .arg("--help")
+        .output()
+        .map_err(|error| format!("cannot spawn `--help`: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let status = output.status;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    Err(format!("exit {status}: {}", detail.trim()))
 }
 
 fn check_agents_md(root: &Path, skill_files: Option<&[PathBuf]>, failures: &mut Vec<String>) {
@@ -748,6 +867,23 @@ mod tests {
         assert_eq!(failures.len(), 1);
         let (_, failures) = parse("description: >- folded\n");
         assert_eq!(failures.len(), 1);
+    }
+
+    #[test]
+    fn design_commands_are_extracted_only_from_xtask_invocations() {
+        let text = "Run `cargo xtask design status` then `cargo xtask design check --run x`.\n\
+                    Also `cargo run -q -p xtask -- design lint --report`.\n\
+                    `cargo xtask design` alone and `design status` do not count.\n\
+                    `cargo xtask design new <slug>` and `cargo xtask design --help`.\n";
+        assert_eq!(
+            find_design_subcommands(text),
+            BTreeSet::from([
+                "check".to_string(),
+                "lint".to_string(),
+                "new".to_string(),
+                "status".to_string(),
+            ])
+        );
     }
 
     #[test]
