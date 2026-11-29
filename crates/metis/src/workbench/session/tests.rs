@@ -1923,7 +1923,7 @@ fn approval_dock_bounds_spine_holds(cx: &mut TestAppContext) {
             .collect();
         assert!(
             labels.len() >= 4,
-            "heading, arguments, cwd, and reason labels: {labels:?}"
+            "heading, arguments, working directory, and reason labels: {labels:?}"
         );
         let left = labels[0].bounds().origin.x;
         for label in &labels {
@@ -2089,7 +2089,7 @@ fn approval_dock_precedes_the_editor_and_stays_outside_the_tool_card(cx: &mut Te
             "Approval for this tool call",
             "read_file",
             "/workspace/a/long/path.rs",
-            "cwd /workspace",
+            "Working directory /workspace",
             "Verify the current Host snapshot before accepting changes.",
         ] {
             assert!(
