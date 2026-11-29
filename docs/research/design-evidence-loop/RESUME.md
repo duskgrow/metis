@@ -12,13 +12,13 @@
 | PR-4    | 已完成并本地提交：`3066b4b`（三方向）、`c920847`（收敛方向 A）、`01a40ce`（固定 dock）；门禁、pick/packet/promote 与证据在收尾提交 |
 | 验证    | PR-4 `just ci` 全绿；`design check --run approval-dock` 通过；selftest 11 自动捕获 / 1 deferred（05 → PR-6）                       |
 | 远程 PR | 无；按约定由维护者本地审核，agent 不 push、不开 PR                                                                                 |
-| 检查点  | S0–S3 完成（S3.8 Windows 未运行，不能写成通过）；S4.1–S4.6、S4.8 完成；S4.7 待维护者并排确认                                       |
+| 检查点  | S0–S4 完成（S3.8 Windows 未运行，不能写成通过）；S5 起空白                                                                         |
 | 下一步  | PR-5：把流程写进入口（`workbench-ui` skill、PR 模板、agent-check）                                                                 |
 
 ## 2. 新会话阅读顺序
 
 1. 本文件。
-2. [`checkpoints.md`](checkpoints.md)：S0–S4 有证据，S4.7 待维护者确认。
+2. [`checkpoints.md`](checkpoints.md)：S0–S4 有证据。
 3. [`work-orders/03-gates.md`](work-orders/03-gates.md) 与
    [`work-orders/04-pilot-and-rollout.md`](work-orders/04-pilot-and-rollout.md)。
 4. [`docs/design/README.md`](../../design/README.md)、
