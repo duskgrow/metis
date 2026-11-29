@@ -56,38 +56,43 @@ pub(super) fn render(dock: &DockContext, cx: &mut Context<Composer>) -> AnyEleme
                 .min_w_0()
                 .flex_col()
                 .gap_1()
+                // `Label` paints `theme.foreground` itself, so the token has to
+                // sit on the label; a color on this wrapper never reaches it.
+                .child(div().child(
+                    Label::new(dock.heading.clone()).text_color(tokens.projected.muted_foreground),
+                ))
                 .child(
-                    div()
-                        .text_color(tokens.projected.muted_foreground)
-                        .child(Label::new(dock.heading.clone())),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(tokens.metis.foreground_secondary)
-                        .child(Label::new(format!("{}\n{}", call.title, call.arguments))),
+                    div().flex_1().min_w_0().child(
+                        Label::new(format!("{}\n{}", call.title, call.arguments))
+                            .text_color(tokens.metis.foreground_secondary),
+                    ),
                 )
                 .children(call.cwd.clone().map(|cwd| {
                     div()
                         .id(format!("approval-cwd-{call_id}"))
                         .test_support()
-                        .text_color(tokens.projected.muted_foreground)
-                        .child(Label::new(format!("Working directory {cwd}")))
+                        .child(
+                            Label::new(format!("Working directory {cwd}"))
+                                .text_color(tokens.projected.muted_foreground),
+                        )
                 }))
                 .children(call.reason.clone().map(|reason| {
                     div()
                         .id(format!("approval-reason-{call_id}"))
                         .test_support()
-                        .text_color(tokens.metis.foreground_secondary)
-                        .child(Label::new(format!("Reason: {}", reason.as_ref())))
+                        .child(
+                            Label::new(format!("Reason: {}", reason.as_ref()))
+                                .text_color(tokens.metis.foreground_secondary),
+                        )
                 }))
                 .children(dock.notice.clone().map(|notice| {
                     div()
                         .id(format!("approval-unavailable-{call_id}"))
                         .test_support()
-                        .text_color(tokens.projected.muted_foreground)
-                        .child(Label::new(format!("Notice: {notice}")))
+                        .child(
+                            Label::new(format!("Notice: {notice}"))
+                                .text_color(tokens.projected.muted_foreground),
+                        )
                 })),
         )
         .child(actions(dock, &call_id, cx))
