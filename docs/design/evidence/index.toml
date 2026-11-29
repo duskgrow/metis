@@ -108,15 +108,15 @@ id = "tool-call/decided.bounds.txt"
 path = "docs/design/evidence/golden/tool-call/decided.bounds.txt"
 sha256 = "d6b4c2afb461992ae5b2b211c256eca82970b9a89c573592a05da4719e0d2bdd"
 run = "tool-call"
-commit = "0389e1ccd2ebfc9b679212d085d5cf1f62930ec0"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
 captured_at = "2026-11-29"
 
 [[evidence]]
 id = "tool-call/decided.elements.json"
 path = "docs/design/evidence/golden/tool-call/decided.elements.json"
-sha256 = "c8db1ee8cef1ade48529548f1ed11311b4e87cc0d2a0d1fca9d8200039564c66"
+sha256 = "07e85778820bf52030e7343f29e7f361de30ac3f870b5ab4bd3b182152df263b"
 run = "tool-call"
-commit = "0389e1ccd2ebfc9b679212d085d5cf1f62930ec0"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
 captured_at = "2026-11-29"
 
 [[evidence]]
@@ -124,7 +124,7 @@ id = "tool-call/decided.png"
 path = "docs/design/evidence/golden/tool-call/decided.png"
 sha256 = "b83dcac98ca06206a5c28ecc299fba7a85a28b89b13cbf277a30d31daf5d6383"
 run = "tool-call"
-commit = "0389e1ccd2ebfc9b679212d085d5cf1f62930ec0"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
 captured_at = "2026-11-29"
 
 [[evidence]]
@@ -132,15 +132,15 @@ id = "tool-call/offline.bounds.txt"
 path = "docs/design/evidence/golden/tool-call/offline.bounds.txt"
 sha256 = "9fa78a07bcfae1be1d1299cd4513567a3e3a4724430e4ccb4e399c4027067d8b"
 run = "tool-call"
-commit = "0389e1ccd2ebfc9b679212d085d5cf1f62930ec0"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
 captured_at = "2026-11-29"
 
 [[evidence]]
 id = "tool-call/offline.elements.json"
 path = "docs/design/evidence/golden/tool-call/offline.elements.json"
-sha256 = "6d3d7e650f12ab2e288f4d942afadf65ef079dc2c0052a900cb4a97ac6132b61"
+sha256 = "da1a4a75425774e8fd552540e2dc1928e99eaccf816f3abab88427d99672a9bb"
 run = "tool-call"
-commit = "0389e1ccd2ebfc9b679212d085d5cf1f62930ec0"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
 captured_at = "2026-11-29"
 
 [[evidence]]
@@ -148,7 +148,7 @@ id = "tool-call/offline.png"
 path = "docs/design/evidence/golden/tool-call/offline.png"
 sha256 = "dd77ffb94b083f380f41dad4b37da177afecf51e1a1da9af8d233e16537b7d26"
 run = "tool-call"
-commit = "0389e1ccd2ebfc9b679212d085d5cf1f62930ec0"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
 captured_at = "2026-11-29"
 
 [[evidence]]
@@ -156,15 +156,15 @@ id = "tool-call/pending.bounds.txt"
 path = "docs/design/evidence/golden/tool-call/pending.bounds.txt"
 sha256 = "7d520d4d6e3a443374ab2534855109bc8205371e4920e61af2a05b45bb829f56"
 run = "tool-call"
-commit = "0389e1ccd2ebfc9b679212d085d5cf1f62930ec0"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
 captured_at = "2026-11-29"
 
 [[evidence]]
 id = "tool-call/pending.elements.json"
 path = "docs/design/evidence/golden/tool-call/pending.elements.json"
-sha256 = "38e832da2e858f314fc98a7aaadf2ed3e93d0d0bb25e3c136be3f51e4cf7cad9"
+sha256 = "cd21196e2bfc0e811df3b708c343387ff36be22751f8723be27739bf3a3eb790"
 run = "tool-call"
-commit = "0389e1ccd2ebfc9b679212d085d5cf1f62930ec0"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
 captured_at = "2026-11-29"
 
 [[evidence]]
@@ -172,7 +172,7 @@ id = "tool-call/pending.png"
 path = "docs/design/evidence/golden/tool-call/pending.png"
 sha256 = "582fd939ffa09580dc1be2aa2e2ea2b37e391e4e2c30ddbeda1492f6f7e7d1e3"
 run = "tool-call"
-commit = "0389e1ccd2ebfc9b679212d085d5cf1f62930ec0"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
 captured_at = "2026-11-29"
 
 [[evidence]]
@@ -180,15 +180,15 @@ id = "tool-call/stale.bounds.txt"
 path = "docs/design/evidence/golden/tool-call/stale.bounds.txt"
 sha256 = "63b9d0ba752c8e9b01d217ec9f416f1cd8cadd54c32791c98500b6d2cdcb5ac0"
 run = "tool-call"
-commit = "0389e1ccd2ebfc9b679212d085d5cf1f62930ec0"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
 captured_at = "2026-11-29"
 
 [[evidence]]
 id = "tool-call/stale.elements.json"
 path = "docs/design/evidence/golden/tool-call/stale.elements.json"
-sha256 = "afa1b48300319a29a3a986fe184b735cadc6e54bb4bbbe23bd4d54483e37679f"
+sha256 = "43474301d26c0bbca11f24b76266b738a835881d900cdae1b5ff5a9caa00f0d0"
 run = "tool-call"
-commit = "0389e1ccd2ebfc9b679212d085d5cf1f62930ec0"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
 captured_at = "2026-11-29"
 
 [[evidence]]
@@ -196,7 +196,7 @@ id = "tool-call/stale.png"
 path = "docs/design/evidence/golden/tool-call/stale.png"
 sha256 = "bd384ae09c5b1e26842801498c45bb1fb3e323219328dd958c1a290f6b323c84"
 run = "tool-call"
-commit = "0389e1ccd2ebfc9b679212d085d5cf1f62930ec0"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
 captured_at = "2026-11-29"
 
 [meta]
