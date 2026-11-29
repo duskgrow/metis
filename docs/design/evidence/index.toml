@@ -8,102 +8,6 @@
 # git 历史里；不要为同一次修改同时保留多代截图。
 
 [[evidence]]
-id = "approval-dock/decided.bounds.txt"
-path = "docs/design/evidence/golden/approval-dock/decided.bounds.txt"
-sha256 = "3556f6f13d3a3a793ffb4de244f8614b16bc24c58f0b681fb4621b6400f35dac"
-run = "approval-dock"
-commit = "01a40ce533169d78475dd8558ff41802a497079b"
-captured_at = "2026-11-29"
-
-[[evidence]]
-id = "approval-dock/decided.elements.json"
-path = "docs/design/evidence/golden/approval-dock/decided.elements.json"
-sha256 = "8f1c1e7ee86373c3d3b861704fd1c46de642b1e8d8901c9aa9379978be3c8554"
-run = "approval-dock"
-commit = "01a40ce533169d78475dd8558ff41802a497079b"
-captured_at = "2026-11-29"
-
-[[evidence]]
-id = "approval-dock/decided.png"
-path = "docs/design/evidence/golden/approval-dock/decided.png"
-sha256 = "f21becc5b02619dc7e4d3217cd01a46dd6147d3802d1b07e085d05115166febf"
-run = "approval-dock"
-commit = "01a40ce533169d78475dd8558ff41802a497079b"
-captured_at = "2026-11-29"
-
-[[evidence]]
-id = "approval-dock/offline.bounds.txt"
-path = "docs/design/evidence/golden/approval-dock/offline.bounds.txt"
-sha256 = "fe49dd00f30fbe663c1d3186cc0ce1ef05ddae66739e353f17eacc839efe408a"
-run = "approval-dock"
-commit = "01a40ce533169d78475dd8558ff41802a497079b"
-captured_at = "2026-11-29"
-
-[[evidence]]
-id = "approval-dock/offline.elements.json"
-path = "docs/design/evidence/golden/approval-dock/offline.elements.json"
-sha256 = "6684e94709d4a13809d2b4052d15c6dc4ea6ab73427e9158c731940b248b0adf"
-run = "approval-dock"
-commit = "01a40ce533169d78475dd8558ff41802a497079b"
-captured_at = "2026-11-29"
-
-[[evidence]]
-id = "approval-dock/offline.png"
-path = "docs/design/evidence/golden/approval-dock/offline.png"
-sha256 = "0a833a0ed1bd8f36c8ac4e7e21b147a0a463c6f17cd68d8b31724bd426c3d2f6"
-run = "approval-dock"
-commit = "01a40ce533169d78475dd8558ff41802a497079b"
-captured_at = "2026-11-29"
-
-[[evidence]]
-id = "approval-dock/pending.bounds.txt"
-path = "docs/design/evidence/golden/approval-dock/pending.bounds.txt"
-sha256 = "c0e216b8cae057509ebde3786f7ddd455e2dc1f6714ce0fe1d68341e5979e208"
-run = "approval-dock"
-commit = "01a40ce533169d78475dd8558ff41802a497079b"
-captured_at = "2026-11-29"
-
-[[evidence]]
-id = "approval-dock/pending.elements.json"
-path = "docs/design/evidence/golden/approval-dock/pending.elements.json"
-sha256 = "091e30e9e9e306f889a05021fce9804e138d6317aeffddb1b85ea7cb27c316ef"
-run = "approval-dock"
-commit = "01a40ce533169d78475dd8558ff41802a497079b"
-captured_at = "2026-11-29"
-
-[[evidence]]
-id = "approval-dock/pending.png"
-path = "docs/design/evidence/golden/approval-dock/pending.png"
-sha256 = "25cff1d244546f6385e349277b6d0bb798cf3c7788660ee4d13551afc034f687"
-run = "approval-dock"
-commit = "01a40ce533169d78475dd8558ff41802a497079b"
-captured_at = "2026-11-29"
-
-[[evidence]]
-id = "approval-dock/stale.bounds.txt"
-path = "docs/design/evidence/golden/approval-dock/stale.bounds.txt"
-sha256 = "fe49dd00f30fbe663c1d3186cc0ce1ef05ddae66739e353f17eacc839efe408a"
-run = "approval-dock"
-commit = "01a40ce533169d78475dd8558ff41802a497079b"
-captured_at = "2026-11-29"
-
-[[evidence]]
-id = "approval-dock/stale.elements.json"
-path = "docs/design/evidence/golden/approval-dock/stale.elements.json"
-sha256 = "7a29f17077dc0aae2bdf3eb134e3fb5117693304ddead4eb9f5f189d310a2c26"
-run = "approval-dock"
-commit = "01a40ce533169d78475dd8558ff41802a497079b"
-captured_at = "2026-11-29"
-
-[[evidence]]
-id = "approval-dock/stale.png"
-path = "docs/design/evidence/golden/approval-dock/stale.png"
-sha256 = "0faedf0d33e053e5121a0e80ca101e80fc54ad895c1392e94c67ebe5ad757ae3"
-run = "approval-dock"
-commit = "01a40ce533169d78475dd8558ff41802a497079b"
-captured_at = "2026-11-29"
-
-[[evidence]]
 id = "tool-call/decided.bounds.txt"
 path = "docs/design/evidence/golden/tool-call/decided.bounds.txt"
 sha256 = "d6b4c2afb461992ae5b2b211c256eca82970b9a89c573592a05da4719e0d2bdd"
@@ -197,6 +101,102 @@ path = "docs/design/evidence/golden/tool-call/stale.png"
 sha256 = "bd384ae09c5b1e26842801498c45bb1fb3e323219328dd958c1a290f6b323c84"
 run = "tool-call"
 commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/decided.bounds.txt"
+path = "docs/design/evidence/golden/approval-dock/decided.bounds.txt"
+sha256 = "d6b4c2afb461992ae5b2b211c256eca82970b9a89c573592a05da4719e0d2bdd"
+run = "approval-dock"
+commit = "ab369f7d31a5b8c3a676145249ebc576f28eece5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/decided.elements.json"
+path = "docs/design/evidence/golden/approval-dock/decided.elements.json"
+sha256 = "07e85778820bf52030e7343f29e7f361de30ac3f870b5ab4bd3b182152df263b"
+run = "approval-dock"
+commit = "ab369f7d31a5b8c3a676145249ebc576f28eece5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/decided.png"
+path = "docs/design/evidence/golden/approval-dock/decided.png"
+sha256 = "b83dcac98ca06206a5c28ecc299fba7a85a28b89b13cbf277a30d31daf5d6383"
+run = "approval-dock"
+commit = "ab369f7d31a5b8c3a676145249ebc576f28eece5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/offline.bounds.txt"
+path = "docs/design/evidence/golden/approval-dock/offline.bounds.txt"
+sha256 = "9fa78a07bcfae1be1d1299cd4513567a3e3a4724430e4ccb4e399c4027067d8b"
+run = "approval-dock"
+commit = "ab369f7d31a5b8c3a676145249ebc576f28eece5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/offline.elements.json"
+path = "docs/design/evidence/golden/approval-dock/offline.elements.json"
+sha256 = "10bd8d9d97e1b3917b2e58240e0fd6f0dce1a7d6f2bc812df2405a28df3a9d86"
+run = "approval-dock"
+commit = "ab369f7d31a5b8c3a676145249ebc576f28eece5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/offline.png"
+path = "docs/design/evidence/golden/approval-dock/offline.png"
+sha256 = "2f7753e2fa6157175ad3432b8a24aa83e258737e4713ffd395aea710de9bcd2e"
+run = "approval-dock"
+commit = "ab369f7d31a5b8c3a676145249ebc576f28eece5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/pending.bounds.txt"
+path = "docs/design/evidence/golden/approval-dock/pending.bounds.txt"
+sha256 = "7d520d4d6e3a443374ab2534855109bc8205371e4920e61af2a05b45bb829f56"
+run = "approval-dock"
+commit = "ab369f7d31a5b8c3a676145249ebc576f28eece5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/pending.elements.json"
+path = "docs/design/evidence/golden/approval-dock/pending.elements.json"
+sha256 = "6f7c0233d8c30a976213c52a6081d7ed7a79a47f0cfe583ce1bdac9c7e5e33b0"
+run = "approval-dock"
+commit = "ab369f7d31a5b8c3a676145249ebc576f28eece5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/pending.png"
+path = "docs/design/evidence/golden/approval-dock/pending.png"
+sha256 = "466e8af55ffcec92af5c3de0fc7d6fdeeac4018f6a778480390cacaa0d4c4242"
+run = "approval-dock"
+commit = "ab369f7d31a5b8c3a676145249ebc576f28eece5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/stale.bounds.txt"
+path = "docs/design/evidence/golden/approval-dock/stale.bounds.txt"
+sha256 = "63b9d0ba752c8e9b01d217ec9f416f1cd8cadd54c32791c98500b6d2cdcb5ac0"
+run = "approval-dock"
+commit = "ab369f7d31a5b8c3a676145249ebc576f28eece5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/stale.elements.json"
+path = "docs/design/evidence/golden/approval-dock/stale.elements.json"
+sha256 = "982e8c886f223b4195915358e7116cfbea3609b84af7c0512b7330dec0ae2103"
+run = "approval-dock"
+commit = "ab369f7d31a5b8c3a676145249ebc576f28eece5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/stale.png"
+path = "docs/design/evidence/golden/approval-dock/stale.png"
+sha256 = "4e61e0e89dff2cfa6210bff48f60881f8de149bbd77a56c7ef208acf70265676"
+run = "approval-dock"
+commit = "ab369f7d31a5b8c3a676145249ebc576f28eece5"
 captured_at = "2026-11-29"
 
 [meta]

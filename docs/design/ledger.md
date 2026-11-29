@@ -17,3 +17,11 @@
 - 密度: 高密度；折叠行 24px，正文 8/28px 内边距
 - 强调: 状态词右对齐，正文标签分层，颜色只作辅助
 - 证据: docs/design/evidence/tool-call.json
+
+## approval-dock · 2026-11-29
+
+- surface: approval
+- 构图: 单块行内：标题、身份、参数、Working directory、Reason、Notice、动作；决定固定在 composer 顶部
+- 密度: 高：metadata 字号与紧凑行距，最小窗口和 150% 文本下仍不重叠
+- 强调: Allow once 用 primary，Reject 次之；Reason / Notice 用文字标签，不只靠置灰
+- 证据: docs/design/evidence/approval-dock.json

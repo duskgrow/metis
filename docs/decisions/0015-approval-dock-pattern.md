@@ -55,15 +55,21 @@ B 与 C 的实现保留在 git 历史（`3066b4b` 与之前的提交），工作
 - 四状态、最小窗口、125% / 150% 文本都有可执行断言；`design check --run`
   在没有 golden 时也能校验捕获、pick、before/after 与结构门。
 
-已知不足（隔离评审 `review.json` 记录，未在本轮修改）：
+已知不足（2026-11-29 复评记录，未在本次 copy 更新中修改）：
 
-- 禁用原因与 reason 同为次要色，层级不够；reason 也没有标签。
+- 禁用原因与 reason 已有 `Notice:` / `Reason:` 标签，但仍与正文同色；层级继续
+  由字体与位置承担。
 - `View tool call` 带下拉箭头，暗示菜单；它与决策按钮的基线不齐。
 - 125% / 150% 下 session header 的文字越过固定高度，属于 header surface 的
   问题，按试点边界留给后续单。
 - 禁用按钮的文字对比度低于 brief 的「保留文本对比度」要求。
 
 权限 scope 是后续产品方向：当规则可以自动放行时，dock 不出现，本轮不实现。
+
+2026-11-29 更新：dock 与 tool-call 卡统一 `Working directory` / `Reason` /
+`Notice` 三个词，并重采四状态、最小窗口与 125% / 150%。隔离评审复评：
+hierarchy 3 / density 4 / alignment 4 / states 4 / copy 3 / a11y 3；阅读顺序
+与 header 150% 溢出仍是未修的结构性问题。
 
 ## 证据
 

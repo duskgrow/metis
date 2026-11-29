@@ -119,6 +119,7 @@ PR-1 到 PR-6 的 brief、检查点与复盘在
 它是 2026-11-28 的 dated evidence，不是规则正本；当前规则与处置以本目录的 TOML 为准，
 执行入口是 [`workbench-ui` skill](../../.agents/skills/workbench-ui/SKILL.md)。
 
-当前状态：PR-1 到 PR-6 与 S7 首次季度 audit 已完成并本地提交；审批 dock 与
-tool-call 卡的 golden、账本和 ADR 0015 / 0016 已入库；交接包已按退役清单收缩
-为过程证据。
+当前状态：PR-1 到 PR-6 与 S7 已完成并本地提交；审批 dock 与 tool-call 卡的
+golden、账本和 ADR 0015 / 0016 已入库；交接包已按退役清单收缩为过程证据。
+2026-11-29 的 dock 标签更新（`Working directory` / `Reason` / `Notice`）已重采并
+promote；账本保留同日两条记录，返工率因此为 1/2。

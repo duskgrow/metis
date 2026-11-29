@@ -58,15 +58,13 @@ B 与 C 的实现留在 git 历史（`0389e1c`），工作树只保留 A。
   复用；pick 以 run slug 作为 surface 根，不再写死 approval-dock。
 - 入口 skill 不需要为第二个 surface 增加特例。
 
-已知不足（隔离评审 `review.json` 记录，未在本轮修改）：
+已知不足（2026-11-29 复评记录，未在本次 copy 更新中修改）：
 
-- dock 在 stale / offline 下仍把说明紧贴 Reason，没有 `Notice` 标签；同一句
-  在卡与 dock 的呈现方式不同。
-- dock 仍写 `cwd`，卡写 `Working directory`；两个 surface 的标签尚未统一。
-- session header 的 `Host actions unavailable` 与卡/notice 的 `decisions
-  unavailable` 名词范围不同，属于 header surface。
 - 评审未覆盖：hover/focus、aria 顺序、真实长输出、light 主题、Rejected /
   Failed、最小窗口与文本缩放组合、减少动效。
+
+2026-11-29 更新：dock 已改用 `Working directory` / `Reason` / `Notice`，与卡
+一致；session header 保留更上层的 `Host actions unavailable`（见决策第 5 条）。
 
 ## 证据
 
