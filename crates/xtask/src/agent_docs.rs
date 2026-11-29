@@ -36,9 +36,9 @@ const ALLOWED_KEYS: [&str; 5] = [
 /// The `design` subcommand surface. Adding or removing a subcommand in
 /// `design/mod.rs` updates this list in the same change; `agent-check` then
 /// proves each one still parses and keeps the skill honest.
-const DESIGN_SUBCOMMANDS: [&str; 11] = [
-    "status", "new", "capture", "pick", "packet", "promote", "lint", "coverage", "metrics",
-    "selftest", "check",
+const DESIGN_SUBCOMMANDS: [&str; 12] = [
+    "audit", "status", "new", "capture", "pick", "packet", "promote", "lint", "coverage",
+    "metrics", "selftest", "check",
 ];
 
 /// Entry point: `agent-check` (no arguments).

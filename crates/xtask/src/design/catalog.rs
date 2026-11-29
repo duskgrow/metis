@@ -28,6 +28,14 @@ pub struct Source {
     pub id: String,
     pub title: String,
     pub kind: String,
+    pub repo: Option<String>,
+    pub commit: Option<String>,
+    pub paths: Vec<String>,
+    pub locator: Option<String>,
+    pub retrieved_at: Option<String>,
+    pub verified_by: Option<String>,
+    pub verified_at: Option<String>,
+    pub verification: Option<String>,
     pub sections: Vec<String>,
 }
 
@@ -77,7 +85,12 @@ impl Catalog {
 }
 
 #[derive(Clone, Debug, Default)]
+// `sources` mirrors the file name and every call site reads `sources.sources`;
+// renaming the collection would obscure the domain word without gaining clarity.
+#[allow(clippy::struct_field_names)]
 pub struct Sources {
+    pub project: Option<String>,
+    pub last_reviewed: Option<String>,
     pub sources: Vec<Source>,
     pub dispositions: Vec<Disposition>,
 }
@@ -85,6 +98,13 @@ pub struct Sources {
 impl Sources {
     pub fn load(root: &Path) -> Result<Self, String> {
         let source_document = load_document(root, SOURCES)?;
+        let meta = source_document.table("meta");
+        let project = meta
+            .and_then(|meta| meta.string("project"))
+            .map(str::to_owned);
+        let last_reviewed = meta
+            .and_then(|meta| meta.string("last_reviewed"))
+            .map(str::to_owned);
         let mut sources = Vec::new();
         for (index, table) in source_document.tables_named("source").enumerate() {
             let label = format!("{SOURCES}: [[source]] #{}", index + 1);
@@ -92,6 +112,14 @@ impl Sources {
                 id: required(table, "id", &label)?,
                 title: required(table, "title", &label)?,
                 kind: required(table, "kind", &label)?,
+                repo: table.string("repo").map(str::to_owned),
+                commit: table.string("commit").map(str::to_owned),
+                paths: table.strings("paths").unwrap_or_default(),
+                locator: table.string("locator").map(str::to_owned),
+                retrieved_at: table.string("retrieved_at").map(str::to_owned),
+                verified_by: table.string("verified_by").map(str::to_owned),
+                verified_at: table.string("verified_at").map(str::to_owned),
+                verification: table.string("verification").map(str::to_owned),
                 sections: table.strings("sections").unwrap_or_default(),
             });
         }
@@ -108,6 +136,8 @@ impl Sources {
             });
         }
         Ok(Self {
+            project,
+            last_reviewed,
             sources,
             dispositions,
         })

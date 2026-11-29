@@ -133,6 +133,13 @@ design-check:
 design-selftest:
     cargo run -q -p xtask -- design selftest
 
+# Quarterly source, disposition, and rule-survival audit. Offline and read-only
+# by default; `--refresh` asks external Git sources for their current HEAD and
+# reports unreachable ones without invalidating their rules. Not part of `ci`:
+# its findings need a human decision, not a red build.
+design-audit:
+    cargo run -q -p xtask -- design audit
+
 # Bump rust-toolchain.toml's channel to the latest stable release. The weekly
 # toolchain-update workflow wraps this in a validated PR; requires curl.
 toolchain-bump:

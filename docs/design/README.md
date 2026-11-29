@@ -43,6 +43,19 @@
 由 `design-lint/selection-shape` 拦截「选中分支里加左边框/左彩条」这一已知退化，
 其余选中形状仍由评审与截图证据承担。
 
+## 季度 audit
+
+`just design-audit`（`cargo xtask design audit`）是季度复核入口，不进 `ci`：
+
+- 列出每个来源的 pin、章节与处置数量、验证回执和到期状态；
+- 对仓库内来源比较锁定 commit 与工作树的标题，指出新增与删除的章节；
+- 列出所有规则仍为 pending 的处置，以及 pending 规则和原因；
+- 计算规则存活率；低于 60% 时退出 1。
+
+默认离线且只读。`--refresh` 用 `git ls-remote` 询问外部 Git 来源的当前 HEAD；
+不可达的来源按 `unreachable <date>` 报告，规则不失效。审计不会自动改写
+`sources.lock.toml`：来源是否过期、pin 是否移动，仍由人复核后提交。
+
 ## 静态 lint 的边界
 
 `design lint` 是词法级扫描，不是编译器：

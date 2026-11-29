@@ -22,6 +22,9 @@
 # 失效。判断来源是否真实，以可独立复核的证据为准（commit、哈希/归档、human
 # 回执）；只有 agent 自述不足以作为唯一依据。
 #
+# 季度复核入口：`cargo xtask design audit`（`--refresh` 检查外部 Git 来源的
+# HEAD）。审计只报告，不自动改写本文件。
+#
 # section 是原文标题的稳定 slug；点号表示上级标题下的子节。
 # gpui-kit-guides 对应 design-guides.md 的标题；非逐字 slug 的映射：
 #   components = Components and composition

@@ -728,6 +728,14 @@ mod tests {
             id: "src".to_owned(),
             title: "Source".to_owned(),
             kind: "git".to_owned(),
+            repo: None,
+            commit: None,
+            paths: Vec::new(),
+            locator: None,
+            retrieved_at: None,
+            verified_by: None,
+            verified_at: None,
+            verification: None,
             sections: vec![section.to_owned()],
         }
     }
@@ -763,6 +771,7 @@ mod tests {
         let sources = Sources {
             sources: vec![source("s")],
             dispositions: Vec::new(),
+            ..Sources::default()
         };
         let mut issues = Vec::new();
         check_sections(&sources, &mut issues);
@@ -781,6 +790,7 @@ mod tests {
                 why: Some("  ".to_owned()),
                 rules: Vec::new(),
             }],
+            ..Sources::default()
         };
         let mut issues = Vec::new();
         check_dispositions(&Catalog::default(), &sources, &mut issues);
@@ -798,6 +808,7 @@ mod tests {
         let sources = Sources {
             sources: vec![source("s")],
             dispositions: Vec::new(),
+            ..Sources::default()
         };
         let mut issues = Vec::new();
         check_rule_shape(&rule, &mut BTreeSet::new(), &sources, &mut issues);
@@ -922,6 +933,7 @@ mod tests {
         let sources = Sources {
             sources: vec![source("s")],
             dispositions: Vec::new(),
+            ..Sources::default()
         };
         let mut issues = Vec::new();
         check_rule_shape(&rule, &mut BTreeSet::new(), &sources, &mut issues);

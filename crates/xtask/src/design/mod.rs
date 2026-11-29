@@ -2,6 +2,7 @@
 
 use std::process::ExitCode;
 
+mod audit;
 mod capture;
 mod catalog;
 mod checks;
@@ -29,6 +30,7 @@ pub fn run(args: &[String]) -> ExitCode {
     };
     let rest = &args[1..];
     match command.as_str() {
+        "audit" => audit::run(rest),
         "status" => status::run(rest),
         "new" => new::run(rest),
         "capture" => capture::run(rest),
@@ -56,8 +58,9 @@ fn usage() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: design <status | new | capture | pick | packet | promote | lint | coverage | metrics | selftest | check> [options]"
+        "usage: design <audit | status | new | capture | pick | packet | promote | lint | coverage | metrics | selftest | check> [options]"
     );
+    eprintln!("  audit    [--today YYYY-MM-DD] [--refresh]");
     eprintln!("  status   [--run <slug>]");
     eprintln!(
         "  new      <slug> [--surface <surface>] [--kind pattern|baseline|local] [--states a,b]"
