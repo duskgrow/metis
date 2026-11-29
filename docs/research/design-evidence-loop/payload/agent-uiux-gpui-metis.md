@@ -308,7 +308,8 @@ cargo run -p metis --example ui_variants -- \
 
 ### 改造顺序（不估时间）
 
-具体阶段、检查点与六个可独立合并的 PR，见[改造执行方案](metis-design-retrofit-plan.md) 第 6 节。这里只保留三条顺序原则：
+具体阶段、检查点与六个可独立合并的 PR，已收进 [`docs/design/`](../../../design/README.md)
+与 [ADR 0014](../../../decisions/0014-adopt-design-evidence-loop.md)。这里只保留三条顺序原则：
 
 1. **先证明「看得到」**：做一个 dev-only 的采集通道。注意实现形态是隐藏子命令 `__design-probe`，不是 `examples/ui_probe.rs`——UI 在 bin crate 的私有模块里，example 是独立 crate，拿不到 `pub(super)`。
 2. **再把规则变成门**：catalog + lint + coverage + 变异自测，让「有没有漏」变成构建问题。

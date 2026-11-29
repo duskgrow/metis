@@ -231,9 +231,7 @@ fn execute(
     println!("evidence: {evidence_path}");
     println!("golden: {GOLDEN}/{slug}/");
     println!("ledger: {LEDGER}");
-    println!(
-        "next: update docs/research/design-evidence-loop/checkpoints.md and RESUME.md in the same commit"
-    );
+    println!("next: update docs/research/design-evidence-loop/checkpoints.md in the same commit");
     Ok(())
 }
 

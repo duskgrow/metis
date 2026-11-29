@@ -2,7 +2,7 @@
 
 > 按 [`workbench-ui`](../../../.agents/skills/workbench-ui/SKILL.md) 的 New pattern 七问填写。
 > 对象是过程与工具，不是某个界面；产品语义、公开 API、键盘行为和状态含义不变。
-> 内容整理自 ADR 0014 与 `payload/metis-design-retrofit-plan.md`，作为 S0 的检查依据。
+> 内容整理自 ADR 0014 与当时的改造方案（2026-11-28，git 历史可查），作为 S0 的检查依据。
 
 ## 1. 任务与现状问题
 

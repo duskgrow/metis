@@ -114,11 +114,11 @@ run。
 
 ## 过程工作包
 
-PR-2 到 PR-6 的工单、检查点和调研依据在
+PR-1 到 PR-6 的 brief、检查点与复盘在
 [docs/research/design-evidence-loop](../research/design-evidence-loop/README.md)。
-新会话从那里的 [`RESUME.md`](../research/design-evidence-loop/RESUME.md) 开始。
-它是 2026-11-28 的过程证据，不是规则正本；当前规则与处置以本目录的 TOML 为准。
+它是 2026-11-28 的 dated evidence，不是规则正本；当前规则与处置以本目录的 TOML 为准，
+执行入口是 [`workbench-ui` skill](../../.agents/skills/workbench-ui/SKILL.md)。
 
 当前状态：PR-1 到 PR-6 与 S7 首次季度 audit 已完成并本地提交；审批 dock 与
-tool-call 卡的 golden、账本和 ADR 0015 / 0016 已入库；交接包退役在 S7 的下一
-步执行。
+tool-call 卡的 golden、账本和 ADR 0015 / 0016 已入库；交接包已按退役清单收缩
+为过程证据。
