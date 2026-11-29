@@ -117,8 +117,9 @@ a11y 3）→ `design check --run` → `design promote`。approval-dock 的 golde
 append-only 并加回归测试；更新后返工率是 **1/2 = 50%**——这次主动重采就是一次
 真实的返工，不是指标出错。
 
-评审仍记录两条未修的结构性问题：决策按钮在阅读顺序上先于身份/原因；150%
-下 session header 的文字越过固定高度。它们不属于本次 copy 更新。
+评审仍记录两条结构性问题：决策按钮在阅读顺序上先于身份/原因（未修）；150%
+下 session header 的文字越过固定高度（已由 `2f6e01f` 修复：header 高度随
+text scale 缩放，文本缩放测试新增 header 断言）。
 
 ### 7.3 逃逸缺陷归因
 
