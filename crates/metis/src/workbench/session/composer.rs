@@ -23,7 +23,7 @@ use super::{
     ApprovalDecision, ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
     FocusAnchor, MainView, QueueItemProjection, Region, SessionIntent, SessionKey,
     SessionPermissionPolicy, SessionProjection, StatsInput, ToolCallKey, ToolCallProjection,
-    Workbench, host_bridge::PromptReceipt, logical_id, session_id,
+    Workbench, approval_dock, host_bridge::PromptReceipt, logical_id, session_id,
 };
 use crate::workbench::stats::{ContextSegmentKind, StatsProjection};
 
@@ -737,6 +737,20 @@ impl Composer {
         }
     }
 
+    /// Forward a dock source request to the owning Workbench, which owns the
+    /// timeline lookup and focus restoration.
+    pub(super) fn reveal_tool_call(
+        &mut self,
+        call: &ToolCallKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(parent) = self.parent.upgrade() else {
+            return;
+        };
+        parent.update(cx, |parent, cx| parent.reveal_tool_call(call, window, cx));
+    }
+
     pub(super) fn decide(
         &mut self,
         call: ToolCallKey,
@@ -902,6 +916,7 @@ impl Render for Composer {
         let stats_focus = state.stats_focus.clone();
         let open_stats = state.open_stats.clone();
         let parent = self.parent.upgrade().expect("composer owner is alive");
+        let dock_variant = parent.read(cx).dock_variant;
         let menu_listener = window.listener_for(&parent, |this, open: &bool, window, cx| {
             this.model_menu_changed(*open, window, cx);
         });
@@ -928,121 +943,22 @@ impl Render for Composer {
                 .is_some_and(|(_, input)| !input.read(cx).value().trim().is_empty());
         let feedback = self.feedback.clone();
         let approval_dock = self.approval.clone().map(|call| {
-            let call_id = call.key.call_id.clone();
-            let focus = state.approval_focus.clone();
-            let expected_generation = self.generation;
             let can_approve = self.connection == ConnectionState::Online
                 && call.key.session == self.session
                 && matches!(call.approval, ApprovalState::Pending);
-            let allow_call = call.key.clone();
-            let reject_call = call.key.clone();
-            let source_call = call.key.clone();
-            let heading = if matches!(call.approval, ApprovalState::Submitting) {
-                "Approval for this tool call · Submitting"
-            } else {
-                "Approval for this tool call"
-            };
-            div()
-                .id(format!("approval-dock-{call_id}"))
-                .test_support()
-                .flex()
-                .items_start()
-                .gap_2()
-                .py_2()
-                .border_t_1()
-                .border_color(tokens.metis.border_subtle)
-                .track_focus(&focus)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_color(tokens.projected.muted_foreground)
-                                .child(Label::new(heading)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_color(tokens.metis.foreground_secondary)
-                                        .child(Label::new(format!(
-                                            "{}\n{}",
-                                            call.title, call.arguments
-                                        ))),
-                                )
-                                .child(
-                                    Button::new(format!("approval-source-{call_id}"))
-                                        .ghost()
-                                        .label("View tool call")
-                                        .dropdown_caret(true)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if let Some(parent) = this.parent.upgrade() {
-                                                parent.update(cx, |parent, cx| {
-                                                    parent.reveal_tool_call(
-                                                        &source_call,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            }
-                                        })),
-                                ),
-                        )
-                        .children(call.cwd.clone().map(|cwd| {
-                            div()
-                                .id(format!("approval-cwd-{call_id}"))
-                                .test_support()
-                                .text_color(tokens.projected.muted_foreground)
-                                .child(Label::new(format!("cwd {cwd}")))
-                        }))
-                        .children(call.reason.clone().map(|reason| {
-                            div()
-                                .id(format!("approval-reason-{call_id}"))
-                                .test_support()
-                                .text_color(tokens.metis.foreground_secondary)
-                                .child(Label::new(reason.as_ref()))
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            Button::new(format!("approval-reject-{call_id}"))
-                                .label("Reject")
-                                .disabled(!can_approve)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.decide(
-                                        reject_call.clone(),
-                                        ApprovalDecision::Reject,
-                                        expected_generation,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new(format!("approval-allow-{call_id}"))
-                                .primary()
-                                .label("Allow once")
-                                .disabled(!can_approve)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.decide(
-                                        allow_call.clone(),
-                                        ApprovalDecision::AllowOnce,
-                                        expected_generation,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
+            approval_dock::DockContext {
+                heading: approval_dock::heading(call.approval),
+                notice: approval_dock::unavailable_notice(
+                    self.connection,
+                    call.approval,
+                    can_approve,
+                ),
+                call,
+                generation: self.generation,
+                can_approve,
+                focus: state.approval_focus.clone(),
+                tokens: tokens.clone(),
+            }
         });
 
         div()
@@ -1061,7 +977,7 @@ impl Render for Composer {
                     this.select_effort(&action.selection, window, cx);
                 }
             }))
-            .children(approval_dock)
+            .children(approval_dock.map(|dock| approval_dock::render(dock_variant, &dock, cx)))
             .children((!queue.is_empty()).then(|| {
                 div()
                     .id("session-queue")

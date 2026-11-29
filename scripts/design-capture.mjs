@@ -37,6 +37,7 @@ function parseArguments(argv) {
     theme: "dark",
     scale: "1.0",
     commit: "unknown",
+    variant: undefined,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
@@ -67,10 +68,13 @@ function parseArguments(argv) {
       case "--commit":
         options.commit = value();
         break;
+      case "--variant":
+        options.variant = value();
+        break;
       case "-h":
       case "--help":
         console.log(
-          "usage: design-capture.mjs --binary <metis> --out <dir> --states a,b [--size WxH] [--theme dark|light] [--scale N] [--commit <sha>]",
+          "usage: design-capture.mjs --binary <metis> --out <dir> --states a,b [--size WxH] [--theme dark|light] [--scale N] [--variant a|b|c] [--commit <sha>",
         );
         process.exit(0);
         break;
@@ -87,6 +91,9 @@ function parseArguments(argv) {
   options.height = Number(match[2]);
   assert.ok(options.width > 0 && options.height > 0, "size must be positive");
   assert.ok(["dark", "light"].includes(options.theme), "theme must be dark or light");
+  if (options.variant !== undefined) {
+    assert.ok(["a", "b", "c"].includes(options.variant), "variant must be a, b, or c");
+  }
   return options;
 }
 
@@ -302,6 +309,7 @@ async function captureState(children, options, environment, state) {
       "--emit-json",
       "--commit",
       options.commit,
+      ...(options.variant === undefined ? [] : ["--variant", options.variant]),
     ],
     environment,
   );
@@ -347,6 +355,13 @@ async function captureState(children, options, environment, state) {
   }
   const secondHash = firstHash;
   copyFileSync(first, join(stateDirectory, "shot.png"));
+  if (options.variant !== undefined) {
+    capture(
+      "grim",
+      ["-t", "ppm", "-o", "HEADLESS-1", join(stateDirectory, "shot.ppm")],
+      environment,
+    );
+  }
   await stopProcess(probe);
 
   for (const name of ["elements.json", "bounds.txt", "meta.json"]) {
@@ -360,6 +375,10 @@ async function captureState(children, options, environment, state) {
   const metaPath = join(stateDirectory, "meta.json");
   const meta = JSON.parse(readFileSync(metaPath, "utf8"));
   meta.renderer = "headless-sway+grim";
+  if (options.variant !== undefined) {
+    meta.variant = options.variant;
+    meta.shot_ppm_sha256 = sha256File(join(stateDirectory, "shot.ppm"));
+  }
   meta.fontconfig = process.env.METIS_NATIVE_FONTCONFIG_FILE
     ?? process.env.FONTCONFIG_FILE
     ?? "system";

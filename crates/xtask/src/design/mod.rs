@@ -12,6 +12,8 @@ mod hash;
 mod json;
 mod lint;
 mod new;
+mod pick;
+mod ppm;
 mod selftest;
 mod state;
 mod status;
@@ -26,6 +28,7 @@ pub fn run(args: &[String]) -> ExitCode {
         "status" => status::run(rest),
         "new" => new::run(rest),
         "capture" => capture::run(rest),
+        "pick" => pick::run(rest),
         "lint" => lint::run(rest),
         "coverage" => coverage::run(rest),
         "selftest" => selftest::run(rest),
@@ -46,14 +49,17 @@ fn usage() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: design <status | new | capture | lint | coverage | selftest | check> [options]"
+        "usage: design <status | new | capture | pick | lint | coverage | selftest | check> [options]"
     );
     eprintln!("  status   [--run <slug>]");
     eprintln!(
         "  new      <slug> [--surface <surface>] [--kind pattern|baseline|local] [--states a,b]"
     );
     eprintln!(
-        "  capture  [--run <slug>] [--all-states | --state <state>...] [--baseline] [--size WxH] [--theme dark|light] [--scale N] [--no-build]"
+        "  capture  [--run <slug>] [--all-states | --state <state>] [--baseline] [--variant a|b|c] [--size WxH] [--theme dark|light] [--scale N] [--no-build]"
+    );
+    eprintln!(
+        "  pick     [--run <slug>] --variant a|b|c --quote \"<maintainer words>\" [--quote ...] [--min-distance N]"
     );
     eprintln!("  lint     [--report] [--rule <check-id>] [--deny-warnings] [--root <path>]");
     eprintln!("  coverage [--root <path>] [--today YYYY-MM-DD]");

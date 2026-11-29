@@ -23,6 +23,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut size = "1440x900".to_owned();
     let mut theme = "dark".to_owned();
     let mut scale = "1.0".to_owned();
+    let mut variant: Option<String> = None;
     let mut build = true;
     let mut arguments = args.iter();
     while let Some(argument) = arguments.next() {
@@ -50,6 +51,15 @@ pub fn run(args: &[String]) -> ExitCode {
                 None => return usage("--scale needs a value"),
             },
             "--no-build" => build = false,
+            "--variant" => match arguments.next() {
+                Some(value) => {
+                    if !matches!(value.as_str(), "a" | "b" | "c") {
+                        return usage("--variant must be a, b, or c");
+                    }
+                    variant = Some(value.clone());
+                }
+                None => return usage("--variant needs a value"),
+            },
             "-h" | "--help" => {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -66,6 +76,9 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     if !baseline && all_states && !states.is_empty() {
         return usage("use either --all-states or --state, not both");
+    }
+    if variant.is_some() && (baseline || all_states || states.len() != 1) {
+        return usage("--variant takes exactly one --state; it is a pick-stage capture");
     }
     if cfg!(windows) {
         eprintln!(
@@ -92,6 +105,7 @@ pub fn run(args: &[String]) -> ExitCode {
             &size,
             &theme,
             &scale,
+            variant.as_deref(),
             build,
         )
     };
@@ -113,6 +127,7 @@ fn capture_run(
     size: &str,
     theme: &str,
     scale: &str,
+    variant: Option<&str>,
     build: bool,
 ) -> Result<(), String> {
     let slug = resolve_run(root, requested)?;
@@ -146,9 +161,18 @@ fn capture_run(
             ));
         }
     }
-    let out = run.join("states");
-    capture_states(root, &states, &out, size, theme, scale, build)?;
-    let index = write_index(&out, &state.required_states)?;
+    let out = match variant {
+        Some(variant) => run.join("variants").join(variant),
+        None => run.join("states"),
+    };
+    capture_states(root, &states, &out, size, theme, scale, variant, build)?;
+    let index = write_index(&out, &states)?;
+    if variant.is_some() {
+        println!("captured variant: {}", states.join(", "));
+        println!("deterministic: yes");
+        println!("out: {}", display(root, &out));
+        return Ok(());
+    }
     let all_present = state
         .required_states
         .iter()
@@ -158,13 +182,15 @@ fn capture_run(
         .phase
         .push_str(if all_present { "captured" } else { "brief" });
     state.commit = git_commit(root);
-    state.set_artifact(
-        "capture",
-        Artifact {
-            path: "states/index.json".to_owned(),
-            sha256: index,
-        },
-    );
+    if all_present {
+        state.set_artifact(
+            "capture",
+            Artifact {
+                path: "states/index.json".to_owned(),
+                sha256: index,
+            },
+        );
+    }
     state.write(&state_path)?;
     println!("captured: {}", states.join(", "));
     println!("deterministic: yes");
@@ -185,7 +211,7 @@ fn capture_baseline(
         .map(|state| (*state).to_owned())
         .collect();
     let out = baseline_dir(root);
-    capture_states(root, &states, &out, size, theme, scale, build)?;
+    capture_states(root, &states, &out, size, theme, scale, None, build)?;
     write_index(&out, &states)?;
     println!("captured baseline: {}", states.join(", "));
     println!("deterministic: yes");
@@ -227,6 +253,7 @@ fn check_brief(root: &Path, run: &Path, state: &State) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_states(
     root: &Path,
     states: &[String],
@@ -234,6 +261,7 @@ fn capture_states(
     size: &str,
     theme: &str,
     scale: &str,
+    variant: Option<&str>,
     build: bool,
 ) -> Result<(), String> {
     if build {
@@ -269,7 +297,8 @@ fn capture_states(
             "restore scripts/design-capture.mjs",
         ));
     }
-    let capture_status = Command::new("node")
+    let mut command = Command::new("node");
+    command
         .arg(&script)
         .arg("--binary")
         .arg(&binary)
@@ -284,15 +313,16 @@ fn capture_states(
         .arg("--scale")
         .arg(scale)
         .arg("--commit")
-        .arg(git_commit(root))
-        .current_dir(root)
-        .status()
-        .map_err(|err| {
-            fail(
-                &format!("node: {err}"),
-                "enter the dev shell (direnv allow or nix develop)",
-            )
-        })?;
+        .arg(git_commit(root));
+    if let Some(variant) = variant {
+        command.args(["--variant", variant]);
+    }
+    let capture_status = command.current_dir(root).status().map_err(|err| {
+        fail(
+            &format!("node: {err}"),
+            "enter the dev shell (direnv allow or nix develop)",
+        )
+    })?;
     if !capture_status.success() {
         return Err(fail(
             "a deterministic capture",
@@ -304,7 +334,7 @@ fn capture_states(
             ),
         ));
     }
-    verify_states(states, out)?;
+    verify_states(states, out, variant.is_some())?;
     Ok(())
 }
 
@@ -336,7 +366,7 @@ fn write_index(out: &Path, states: &[String]) -> Result<String, String> {
     sha256_file(&index_path)
 }
 
-fn verify_states(states: &[String], out: &Path) -> Result<(), String> {
+fn verify_states(states: &[String], out: &Path, require_ppm: bool) -> Result<(), String> {
     for state in states {
         let directory = out.join(state);
         let shot = directory.join("shot.png");
@@ -376,6 +406,12 @@ fn verify_states(states: &[String], out: &Path) -> Result<(), String> {
                 "re-run capture",
             ));
         }
+        if require_ppm && !directory.join("shot.ppm").is_file() {
+            return Err(fail(
+                &format!("{}", directory.join("shot.ppm").display()),
+                &format!("re-run capture for {state} with --variant"),
+            ));
+        }
         let elements_path = directory.join("elements.json");
         let elements = fs::read_to_string(&elements_path)
             .map_err(|err| format!("read {}: {err}", elements_path.display()))?;
@@ -410,6 +446,6 @@ fn usage(message: &str) -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: design capture [--run <slug>] [--all-states | --state <state>...] [--baseline] [--size WxH] [--theme dark|light] [--scale N] [--no-build]"
+        "usage: design capture [--run <slug>] [--all-states | --state <state>] [--baseline] [--variant a|b|c] [--size WxH] [--theme dark|light] [--scale N] [--no-build]"
     );
 }

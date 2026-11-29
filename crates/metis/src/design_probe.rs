@@ -20,6 +20,7 @@ use gpui_kit::{
 use miette::{Result, miette};
 
 use crate::workbench::preview::{is_known_state, open_design_preview};
+use crate::workbench::session::DockVariant;
 
 #[derive(clap::Args)]
 pub(crate) struct DesignProbeArgs {
@@ -38,6 +39,9 @@ pub(crate) struct DesignProbeArgs {
     /// Directory for elements.json, bounds.txt, and meta.json
     #[arg(long)]
     out: PathBuf,
+    /// Dev-only dock direction: a, b, or c
+    #[arg(long, default_value = "a")]
+    variant: String,
     /// Emit a ready line for an external capture process
     #[arg(long)]
     emit_json: bool,
@@ -58,6 +62,7 @@ pub(crate) fn run(_args: DesignProbeArgs) -> Result<()> {
 pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
     let (width, height) = parse_size(&args.size)?;
     let theme = parse_theme(&args.theme)?;
+    let dock = DockVariant::parse(&args.variant).map_err(|error| miette!("{error}"))?;
     if !is_known_state(&args.state) {
         return Err(miette!(
             "unknown design state {:?}; expected default, pending, decided, queue, offline, stale, host-filter",
@@ -89,6 +94,7 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
             let out = out.clone();
             let commit = args.commit.clone();
             let scale = args.scale;
+            let variant_name = args.variant.clone();
             let emit_json = args.emit_json;
             let theme_name = if theme.is_dark() { "dark" } else { "light" };
             let (window, _view) = gpui_kit::open_window(
@@ -103,7 +109,8 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
                 },
                 cx,
                 |window, cx| {
-                    open_design_preview(&state, theme, window, cx).expect("validated design state")
+                    open_design_preview(&state, theme, dock, window, cx)
+                        .expect("validated design state")
                 },
             )
             .expect("open design probe window");
@@ -129,6 +136,7 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
                         theme_name,
                         scale,
                         &commit,
+                        &variant_name,
                     )
                     .expect("write design probe artifacts");
                     if emit_json {
@@ -186,6 +194,7 @@ fn export(
     theme: &str,
     scale: f32,
     commit: &str,
+    variant: &str,
 ) -> Result<()> {
     let elements: Vec<serde_json::Value> = window
         .elements()
@@ -243,6 +252,7 @@ fn export(
     let meta = serde_json::json!({
         "schema": 1,
         "state": state,
+        "variant": variant,
         "size": [width, height],
         "theme": theme,
         "scale": scale,
