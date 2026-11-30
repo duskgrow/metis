@@ -1,0 +1,387 @@
+# 来源章节处置。
+#
+# 每个 source section 一条；verdict = adopt | adapt | reject。
+# - reject 必须有非空 why，且 rules = []；
+# - adopt / adapt 至少指向一条 catalog.toml 中的规则；
+# - 不允许 section 没有处置（PR-3 的 coverage 会检查）。
+#
+# adopt 表示原则可直接执行；adapt 表示保留思想但改变载体或默认值；
+# reject 表示媒介、平台或产品语义不匹配，并写明原因。
+
+[meta]
+schema = 1
+last_reviewed = "2026-11-28"
+
+# ---- gpui-kit design guides ----
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "design-thesis"
+verdict = "adopt"
+why = "清晰先于个性、组合先于发明、token 先于字面值；与体验原则的内容优先和状态诚实一致。"
+rules = ["TOK-01", "LAY-04"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "learning-from-shadcn"
+verdict = "adapt"
+why = "借用可组合、开放代码与可靠默认值的方法，不照搬 Web 的指针、悬停和页面导航假设。"
+rules = ["PROC-08", "LAY-04"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "start-from-the-task"
+verdict = "adopt"
+why = "先写主任务、对象、必须可用的动作与状态，再排布局；作为 brief 的必填项。"
+rules = ["PROC-01", "PROC-02"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "visual-language"
+verdict = "adopt"
+why = "层级、颜色、间距、比例和表面是一个系统，不从单个控件拼出风格。"
+rules = ["TOK-01", "LAY-02"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "visual-language.color"
+verdict = "adopt"
+why = "只按语义角色取色；状态色不装饰、不单靠颜色表达；对比度从 token 计算。"
+rules = ["TOK-01", "TOK-03", "TOK-04", "TOK-06", "STA-08"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "visual-language.radius-spacing-density"
+verdict = "adapt"
+why = "半径与间距取有限刻度；gpui-kit 的 spacing token 不能按应用持久化，Metis 必须持有完整快照。"
+rules = ["TOK-02", "LAY-03", "LAY-05"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "visual-language.alignment"
+verdict = "adopt"
+why = "对齐脊柱精确到渲染像素，等距关系实际相等；由 capture 的 bounds 断言验证。"
+rules = ["LAY-02"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "visual-language.typography"
+verdict = "adapt"
+why = "字号与图标使用有限刻度；字体资产、文本缩放和中文换行需要 Metis 单独验收。"
+rules = ["TOK-06", "A11Y-04"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "layout-patterns"
+verdict = "adopt"
+why = "桌面壳、侧栏、工具栏、面板与可调整区域优先；滚动所有权和最小窗口必须成立。"
+rules = ["LAY-01", "LAY-03", "LAY-05"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "components"
+verdict = "adapt"
+why = "优先组合现有组件；Metis 只经 gpui-kit 组合，不新增直接 GPUI 依赖。"
+rules = ["TOK-04", "LAY-04"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "interaction-states"
+verdict = "adopt"
+why = "hover/focus/pressed/selected/disabled/loading/validation/danger 必须有区别；选中态由条目表面表达；状态切换后仍保留决策所需记录。"
+rules = ["STA-01", "STA-02", "STA-07", "STA-09"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "feedback-overlays"
+verdict = "adopt"
+why = "Escape 关闭最上层并把焦点还给触发点；浮层不抢焦点。"
+rules = ["STA-05"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "motion"
+verdict = "adopt"
+why = "动效说明真实状态变化，时长来自 token；减少动效在出现第一个过渡时与 MOT-01 同批补测。"
+rules = ["MOT-01"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "data-heavy"
+verdict = "adapt"
+why = "表格、列表、树的密度与键盘语义保留；虚拟列表的键盘语义在虚拟化落地后补测。"
+rules = ["A11Y-03"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "interface-language"
+verdict = "adopt"
+why = "按钮写对象加动词，错误说明原因与恢复；界面语言与用户面向的语言一致。"
+rules = ["COPY-01", "COPY-03"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "internationalization-and-platform-fit"
+verdict = "adapt"
+why = "同一 surface 只使用一种界面语言；平台约定优先于翻译形状。"
+rules = ["COPY-02"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "ai-generated-interfaces"
+verdict = "adopt"
+why = "agent 产出 UI 必须先写 brief、再采集证据；不能凭训练数据回答设计问题。"
+rules = ["PROC-01", "PROC-03", "PROC-06"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "accessibility-checklist"
+verdict = "adopt"
+why = "可访问名称、键盘路径、命中区域、非颜色状态与对比度在完成前逐项检查。"
+rules = ["A11Y-01", "A11Y-02", "A11Y-03", "STA-08", "TOK-06"]
+
+[[disposition]]
+source = "gpui-kit-guides"
+section = "review-checklist"
+verdict = "adopt"
+why = "评审按清单逐项对照，不以整体观感代替具体问题。"
+rules = ["PROC-04", "PROC-06"]
+
+# ---- Metis experience source ----
+
+[[disposition]]
+source = "metis-experience"
+section = "principles"
+verdict = "adopt"
+why = "上下文明确、内容优先、注意力有用途、状态诚实、高频操作高效、可访问性内建；作为体验正本的原则层。"
+rules = ["A11Y-02", "STA-08"]
+
+[[disposition]]
+source = "metis-experience"
+section = "navigation"
+verdict = "adapt"
+why = "Host → Project → Worktree → Session 的领域归属与三套展开状态是产品语义，不转成通用视觉规则；只把来源返回与焦点恢复纳入测试。"
+rules = ["STA-05"]
+
+[[disposition]]
+source = "metis-experience"
+section = "main-views"
+verdict = "adopt"
+why = "Session / Diff / Subagent 三视图与来源返回；返回时恢复来源视图的本地状态和入口焦点。"
+rules = ["LAY-03", "STA-05"]
+
+[[disposition]]
+source = "metis-experience"
+section = "composer"
+verdict = "adopt"
+why = "草稿、Queue、焦点、选区与滚动按 Session 保留；流式与审批异步更新不抢焦点、不重置选区。"
+rules = ["STA-03", "STA-06", "DATA-01"]
+
+[[disposition]]
+source = "metis-experience"
+section = "stats"
+verdict = "adopt"
+why = "Activity / Usage / Context 三域独立，缺失不补零、不跨域推导；摘要与详情来自同一数据域。当前由流式身份与状态诚实规则承接，专用统计断言在后续 PR 补齐。"
+rules = ["DATA-01", "STA-08"]
+
+[[disposition]]
+source = "metis-experience"
+section = "diff-review"
+verdict = "adopt"
+why = "Mark reviewed、Feedback、Approval 是独立事实，不互相补齐；旧审批不可提交，错误说明恢复路径。"
+rules = ["STA-04", "COPY-03"]
+
+[[disposition]]
+source = "metis-experience"
+section = "subagent"
+verdict = "adopt"
+why = "只读 Subagent 复用 transcript 投影，不实例化 Session 动作区；返回时恢复父视图与入口焦点。"
+rules = ["STA-05", "LAY-03"]
+
+[[disposition]]
+source = "metis-experience"
+section = "state-semantics"
+verdict = "adopt"
+why = "连接、执行、审批、行动、变更、验证与审查是独立轴；断连、重连和导航不能复活旧操作，状态切换不能丢掉决策所需记录。"
+rules = ["STA-04", "STA-06", "DATA-01", "STA-09"]
+
+[[disposition]]
+source = "metis-experience"
+section = "design-system-boundary"
+verdict = "adopt"
+why = "语义 token 是正本，主题只改解析值，不改信息架构、键盘行为与状态含义。"
+rules = ["TOK-01", "TOK-03", "TOK-04", "TOK-05", "PROC-09"]
+
+# ---- huashu-design ----
+
+[[disposition]]
+source = "huashu-design"
+section = "three-direction-gate"
+verdict = "adapt"
+why = "方向门有效，但交付物必须是可编译的 GPUI 变体，而不是 HTML 初稿。"
+rules = ["PROC-02"]
+
+[[disposition]]
+source = "huashu-design"
+section = "six-candidates"
+verdict = "adapt"
+why = "六选三适合新 surface 的第一次探索；Local 改动不适用。"
+rules = ["PROC-02"]
+
+[[disposition]]
+source = "huashu-design"
+section = "brand-asset-protocol"
+verdict = "adapt"
+why = "Metis 没有外部品牌资产，但不猜色、从既有来源取色等价为只读 token 快照。"
+rules = ["TOK-04"]
+
+[[disposition]]
+source = "huashu-design"
+section = "gate-files"
+verdict = "adopt"
+why = "文件不在等于环节没做，直接转成状态机前置工件。"
+rules = ["PROC-01", "PROC-03"]
+
+[[disposition]]
+source = "huashu-design"
+section = "polish-loop"
+verdict = "adopt"
+why = "看自己的截图再改，是 agent 设计质量的最大变量。"
+rules = ["PROC-05", "PROC-06"]
+
+[[disposition]]
+source = "huashu-design"
+section = "design-lint"
+verdict = "adapt"
+why = "只量事实的思路保留；实现从 HTML/CSS 解析改为 Rust 语法级扫描。"
+rules = ["TOK-01", "TOK-02", "STA-05", "COPY-02"]
+
+[[disposition]]
+source = "huashu-design"
+section = "appearance-ledger"
+verdict = "adopt"
+why = "防止每个 surface 长一个样。"
+rules = ["PROC-07"]
+
+[[disposition]]
+source = "huashu-design"
+section = "anti-slop"
+verdict = "adopt"
+why = "选与桌面相关的子集：左侧选中条、emoji 图标、嵌套卡片、编造数据；由布局、选中态与命中区域规则承接。"
+rules = ["LAY-04", "STA-07", "STA-08", "A11Y-03"]
+
+[[disposition]]
+source = "huashu-design"
+section = "style-specimens-92"
+verdict = "reject"
+why = "HTML 原生风格库是 Web 媒介产物；Metis 的视觉来自 token 与组件系统，不来自样张。"
+rules = []
+
+[[disposition]]
+source = "huashu-design"
+section = "html-deliverables"
+verdict = "reject"
+why = "原型、deck 与动画用于营销物料，不是产品 UI 的实现契约。"
+rules = []
+
+# ---- oil-ui ----
+
+[[disposition]]
+source = "oil-ui"
+section = "how-it-designs"
+verdict = "adopt"
+why = "认品类、翻译形容词、找具体参照、先定首屏给谁，适用于新 surface 的 brief。"
+rules = ["PROC-02"]
+
+[[disposition]]
+source = "oil-ui"
+section = "three-directions-differ"
+verdict = "adopt"
+why = "两方向在布局、字体、色彩、主图上最多共享一个特征；用感知哈希做机器校验。"
+rules = ["PROC-02"]
+
+[[disposition]]
+source = "oil-ui"
+section = "comparison-page"
+verdict = "adapt"
+why = "同屏对比保留，载体换成原生变体窗口加 contact sheet。"
+rules = ["PROC-02"]
+
+[[disposition]]
+source = "oil-ui"
+section = "blind-review"
+verdict = "adopt"
+why = "隔离评审者、六维评分、只看截图；评审是建议不是批准。"
+rules = ["PROC-04"]
+
+[[disposition]]
+source = "oil-ui"
+section = "subtraction"
+verdict = "adopt"
+why = "收尾减法：删掉没有贡献的元素与容器。"
+rules = ["LAY-04"]
+
+[[disposition]]
+source = "oil-ui"
+section = "design-md-conflict"
+verdict = "adapt"
+why = "Metis 没有 DESIGN.md，等价物是 experience、contracts 与 ADR 三份正本的冲突检查。"
+rules = ["PROC-08"]
+
+[[disposition]]
+source = "oil-ui"
+section = "pro-renovation"
+verdict = "adopt"
+why = "去噪、升级布局、重做流程的三步法，用于存量 surface。"
+rules = ["PROC-02"]
+
+[[disposition]]
+source = "oil-ui"
+section = "card-prototypes-19"
+verdict = "reject"
+why = "Web 卡片原型库与 Metis 的桌面信息架构无关。"
+rules = []
+
+# ---- ui-ux-pro-max ----
+
+[[disposition]]
+source = "ui-ux-pro-max"
+section = "design-system-search"
+verdict = "adapt"
+why = "只作为离线候选生成器，输出经人筛选后进入 token，不参与布局决策。"
+rules = ["TOK-04"]
+
+[[disposition]]
+source = "ui-ux-pro-max"
+section = "dtcg-tokens"
+verdict = "adopt"
+why = "DTCG 是 token 导出与对比的通用形状，可用于 tokens.json 的 schema。"
+rules = ["TOK-05"]
+
+[[disposition]]
+source = "ui-ux-pro-max"
+section = "design-dials"
+verdict = "adapt"
+why = "只保留 density 旋钮；variance 与 motion 属于营销页语义。"
+rules = ["LAY-05"]
+
+[[disposition]]
+source = "ui-ux-pro-max"
+section = "ux-guidelines-141"
+verdict = "adapt"
+why = "取无障碍、表单、焦点、错误恢复子集；移动端条目全部剔除。"
+rules = ["A11Y-01", "A11Y-02", "COPY-04"]
+
+[[disposition]]
+source = "ui-ux-pro-max"
+section = "stacks-23"
+verdict = "reject"
+why = "没有 GPUI 栈；照抄会引入 React 与 Shadcn 的 API 假设。"
+rules = []
+
+[[disposition]]
+source = "ui-ux-pro-max"
+section = "touch-44"
+verdict = "reject"
+why = "桌面 medium 密度的按钮是 20/24/32，44px 触控目标不适用。"
+rules = []

@@ -1,0 +1,12 @@
+diff --git a/crates/metis/src/workbench/session/approval_dock.rs b/crates/metis/src/workbench/session/approval_dock.rs
+--- a/crates/metis/src/workbench/session/approval_dock.rs
++++ b/crates/metis/src/workbench/session/approval_dock.rs
+@@ -58,7 +58,7 @@
+                 .gap_1()
+                 // `Label` paints `theme.foreground` itself, so the token has to
+                 // sit on the label; a color on this wrapper never reaches it.
+-                .child(div().child(
++                .child(div().pl(gpui_kit::px(1.)).child(
+                     Label::new(dock.heading.clone()).text_color(tokens.projected.muted_foreground),
+                 ))
+                 .child(

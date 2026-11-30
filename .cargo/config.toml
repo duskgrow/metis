@@ -1,0 +1,4 @@
+# `cargo xtask …` is the short, stable entry point for design-workflow commands.
+# Quality gates still run only through `just` (see AGENTS.md).
+[alias]
+xtask = "run -q -p xtask --"

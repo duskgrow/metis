@@ -1,244 +1,16 @@
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 use gpui_kit::{
-    Bounds, Entity, Focusable as _, Point, TestAppContext, VisualTestContext, WindowBounds,
-    WindowHandle, WindowOptions,
+    Entity, Focusable as _, Role, TestAppContext, VisualTestContext, WindowHandle,
     base::{Root, test_support},
     component::{Theme, ThemeMode, tree::TreeItem},
-    px, size,
+    px,
     test::TestWindowExt as _,
 };
 
 use super::*;
-use crate::workbench::{
-    identity::{ProjectKey, WorktreeKey},
-    stats::{ActivityInput, ContextBreakdown, ContextInput, UsageInput},
-};
-
-fn session(id: &str) -> SessionKey {
-    SessionKey::new(
-        WorktreeKey::new(ProjectKey::new("host", "project"), "worktree"),
-        id,
-    )
-}
-
-fn models() -> Vec<ModelSpec> {
-    vec![
-        ModelSpec {
-            id: "model-a".to_owned(),
-            label: "Model A".to_owned(),
-            default_effort: Some("Low".to_owned()),
-            efforts: vec!["Low".to_owned(), "High".to_owned()],
-        },
-        ModelSpec {
-            id: "model-b".to_owned(),
-            label: "Model B".to_owned(),
-            default_effort: Some("High".to_owned()),
-            efforts: vec!["Low".to_owned(), "High".to_owned()],
-        },
-    ]
-}
-
-fn session_projection(id: &str) -> SessionProjection {
-    let key = session(id);
-    let call = ToolCallProjection {
-        key: ToolCallKey::new(key.clone(), "call-1"),
-        title: "read_file".into(),
-        arguments: "/workspace/a/long/path.rs".into(),
-        cwd: Some("/workspace".into()),
-        reason: Some("Verify the current Host snapshot before accepting changes.".into()),
-        execution: ExecutionState::NotExecuted,
-        approval: ApprovalState::NotRequested,
-        output: None,
-    };
-    SessionProjection {
-        key: key.clone(),
-        title: format!("Session {id}"),
-        generation: 1,
-        execution: ExecutionState::NotExecuted,
-        items: Rc::new(vec![
-            TimelineItem::User {
-                id: "user-1".to_owned(),
-                text: "请检查这个文件".into(),
-            },
-            TimelineItem::Model {
-                id: "model-1".to_owned(),
-                markdown: "我会先阅读文件，再保留现有行为。".into(),
-            },
-            TimelineItem::Tool(call),
-        ]),
-        queue: Vec::new(),
-        permission: SessionPermissionPolicy::AskEachTime,
-        models: models(),
-        initial_model: Some("model-a".to_owned()),
-        stats: StatsInput {
-            activity: Some(ActivityInput {
-                turns: 2,
-                steps: 3,
-                llm_ms: 1200,
-                tool_ms: 300,
-                ttft_ms: 400,
-                ttft_steps: 2,
-                decode_ms: 1000,
-                decode_tokens: 20,
-            }),
-            usage: Some(UsageInput {
-                uncached_input: 100,
-                cache_read: 50,
-                cache_write: 0,
-                output: 25,
-            }),
-            context: Some(ContextInput {
-                context_window: Some(1000),
-                projected_tokens: 250,
-                breakdown: Some(ContextBreakdown {
-                    system: 50,
-                    tools: 50,
-                    messages: 150,
-                }),
-            }),
-        },
-        subagents: Vec::new(),
-    }
-}
-
-fn rehome(session: &mut SessionProjection, project: &str, worktree: &str) {
-    rehome_on_host(session, "host", project, worktree);
-}
-
-fn rehome_on_host(session: &mut SessionProjection, host: &str, project: &str, worktree: &str) {
-    let key = SessionKey::new(
-        WorktreeKey::new(ProjectKey::new(host, project), worktree),
-        session.key.session_id.clone(),
-    );
-    session.key = key.clone();
-    for item in Rc::make_mut(&mut session.items).iter_mut() {
-        if let TimelineItem::Tool(call) = item {
-            call.key = ToolCallKey::new(key.clone(), call.key.call_id.clone());
-        }
-    }
-    for subagent in &mut session.subagents {
-        subagent.key.parent = key.clone();
-    }
-}
-
-fn preview() -> WorkbenchProjection {
-    WorkbenchProjection {
-        connection: ConnectionState::Online,
-        sessions: vec![session_projection("one"), session_projection("two")],
-    }
-}
-
-fn pending_preview() -> WorkbenchProjection {
-    let mut projection = preview();
-    let TimelineItem::Tool(call) = &mut Rc::make_mut(&mut projection.sessions[0].items)[2] else {
-        panic!("tool fixture");
-    };
-    call.approval = ApprovalState::Pending;
-    projection
-}
-
-fn decided_preview() -> WorkbenchProjection {
-    let mut projection = pending_preview();
-    let TimelineItem::Tool(call) = &mut Rc::make_mut(&mut projection.sessions[0].items)[2] else {
-        panic!("tool fixture");
-    };
-    call.approval = ApprovalState::Decided(ApprovalDecision::AllowOnce);
-    call.execution = ExecutionState::Running;
-    call.output = Some("Host output arrives on the original call.".into());
-    projection
-}
-
-fn queued_preview() -> WorkbenchProjection {
-    let mut projection = pending_preview();
-    projection.sessions[0].queue = vec![
-        QueueItemProjection {
-            id: "q1".to_owned(),
-            text: "排队：先核对 Host 快照".to_owned(),
-        },
-        QueueItemProjection {
-            id: "q2".to_owned(),
-            text: "排队：保留现有测试".to_owned(),
-        },
-    ];
-    projection.sessions[1].queue = vec![QueueItemProjection {
-        id: "q1".to_owned(),
-        text: "第二个 Session 的 Queue".to_owned(),
-    }];
-    projection
-}
-
-/// A Session mid-turn with two queued prompts and no approval in the way, so
-/// only the turn boundary decides whether the Queue drains.
-fn queued_running_preview() -> WorkbenchProjection {
-    let mut projection = preview();
-    projection.sessions[0].execution = ExecutionState::Running;
-    projection.sessions[0].queue = vec![
-        QueueItemProjection {
-            id: "q1".to_owned(),
-            text: "排队：先核对 Host 快照".to_owned(),
-        },
-        QueueItemProjection {
-            id: "q2".to_owned(),
-            text: "排队：保留现有测试".to_owned(),
-        },
-    ];
-    projection
-}
-
-fn ended_queued_preview(execution: ExecutionState) -> WorkbenchProjection {
-    let mut projection = queued_running_preview();
-    projection.sessions[0].execution = execution;
-    projection
-}
-
-fn open_preview(
-    cx: &mut TestAppContext,
-    projection: WorkbenchProjection,
-) -> (
-    WindowHandle<Root>,
-    Entity<Workbench>,
-    Rc<RefCell<Vec<SessionIntent>>>,
-) {
-    open_preview_with(cx, projection, EffectResult::Recorded)
-}
-
-fn open_preview_with(
-    cx: &mut TestAppContext,
-    projection: WorkbenchProjection,
-    effect: EffectResult,
-) -> (
-    WindowHandle<Root>,
-    Entity<Workbench>,
-    Rc<RefCell<Vec<SessionIntent>>>,
-) {
-    cx.update(gpui_kit::init);
-    let intents = Rc::new(RefCell::new(Vec::new()));
-    let recorded = Rc::clone(&intents);
-    let effects: EffectHandler = Rc::new(RefCell::new(move |intent| {
-        recorded.borrow_mut().push(intent);
-        effect
-    }));
-    cx.update(|cx| {
-        let (window, view) = gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(1100.), px(720.)),
-                })),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                let view = cx.new(|cx| Workbench::new(projection, &effects, window, cx));
-                view.update(cx, |this, cx| this.mount(window, cx));
-                view
-            },
-        )
-        .expect("open Session preview");
-        (window.downcast::<Root>().expect("Base Root"), view, intents)
-    })
-}
+use crate::workbench::preview::*;
+use metis::session_transport::LocalSessionError;
 
 fn visual(handle: WindowHandle<Root>, cx: &TestAppContext) -> VisualTestContext {
     VisualTestContext::from_window(handle.into(), cx)
@@ -337,7 +109,7 @@ fn set_queue_text(cx: &mut VisualTestContext, view: &Entity<Workbench>, item_id:
 fn scroll_composer(cx: &mut VisualTestContext, delta: f32) {
     cx.update(|window, cx| {
         window.scroll(
-            "session-composer-region",
+            "session-composer-body",
             gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(delta))),
             cx,
         );
@@ -365,7 +137,7 @@ fn set_draft(
 fn replace(cx: &mut VisualTestContext, view: &Entity<Workbench>, projection: WorkbenchProjection) {
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
-            view.replace_projection(projection, window, cx);
+            view.replace_projection(projection, None, window, cx);
         });
     });
     settle(cx);
@@ -462,13 +234,8 @@ fn worktree_diff_loads_host_patch_and_returns_focus_to_its_entry(cx: &mut TestAp
     cx.update(|window, cx| window.click("worktree-diff", cx));
     settle(&mut cx);
     let request_id = match intents.borrow().as_slice() {
-        [
-            SessionIntent::GitDiff {
-                request_id,
-                worktree,
-            },
-        ] => {
-            assert_eq!(worktree, &session("one").worktree);
+        [SessionIntent::GitDiff { request_id, origin }] => {
+            assert_eq!(origin, &session("one"));
             *request_id
         }
         intents => panic!("expected one Worktree diff request, got {intents:?}"),
@@ -569,7 +336,7 @@ fn empty_worktree_diff_is_marked_stale_after_host_disconnect(cx: &mut TestAppCon
     cx.update(|window, _| assert!(window.find("worktree-diff-empty").visible()));
 
     let mut offline = preview();
-    offline.connection = ConnectionState::Offline;
+    offline.sessions[0].connection = ConnectionState::Offline;
     replace(&mut cx, &view, offline);
     cx.update(|window, _| {
         assert!(window.find("worktree-diff-empty").visible());
@@ -580,7 +347,7 @@ fn empty_worktree_diff_is_marked_stale_after_host_disconnect(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn offline_worktree_diff_is_explicit_and_sends_no_request(cx: &mut TestAppContext) {
     let mut projection = preview();
-    projection.connection = ConnectionState::Offline;
+    projection.sessions[0].connection = ConnectionState::Offline;
     let (handle, view, intents) = open_preview(cx, projection);
     let mut cx = visual(handle, cx);
     settle(&mut cx);
@@ -621,9 +388,10 @@ fn session_send_records_intent_without_clearing_draft_or_faking_host(cx: &mut Te
         intents.borrow().as_slice(),
         &[SessionIntent::Send {
             session: session("one"),
+            generation: 1,
             text: "draft to send".to_owned(),
-            model: "model-a".to_owned(),
-            effort: Some("Low".to_owned()),
+            selection: selection("model-a", Some("Low")),
+            retry_id: None,
         }]
     );
     assert_eq!(
@@ -638,6 +406,177 @@ fn session_send_records_intent_without_clearing_draft_or_faking_host(cx: &mut Te
             .len()),
         timeline_len,
         "a locally recorded Send must not synthesize a user message"
+    );
+}
+
+fn settle_prompt_for_test(cx: &mut VisualTestContext, view: &Entity<Workbench>, accepted: bool) {
+    let composer = view.read_with(cx, |view, _| view.composer.clone().expect("Composer"));
+    cx.update(|window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.settle_prompt(
+                super::host_bridge::PromptReceipt {
+                    session: session("one"),
+                    request_id: "host-request".to_owned(),
+                    accepted,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn late_prompt_acknowledgment_preserves_new_draft(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview_with(cx, preview(), EffectResult::PromptSubmitted);
+    let mut cx = visual(handle, cx);
+    set_draft(&mut cx, &view, "first draft", 0..0);
+    cx.update(|window, cx| window.click("composer-submit", cx));
+    settle(&mut cx);
+    assert_eq!(
+        input(&view, &cx).read_with(&cx, |input, _| input.value()),
+        "first draft"
+    );
+    set_draft(&mut cx, &view, "next draft", 1..5);
+    settle_prompt_for_test(&mut cx, &view, true);
+    settle(&mut cx);
+    let draft = input(&view, &cx);
+    assert_eq!(draft.read_with(&cx, |input, _| input.value()), "next draft");
+    assert_eq!(
+        draft.read_with(&cx, |input, _| input.selected_range()),
+        1..5
+    );
+}
+
+#[gpui_kit::test]
+fn timed_out_draft_keeps_its_retry_id_when_queued_during_a_running_turn(cx: &mut TestAppContext) {
+    let (handle, view, intents) = open_preview_with_handler(cx, preview(), |intent| {
+        if matches!(intent, SessionIntent::Send { .. }) {
+            EffectResult::PromptSubmitted
+        } else {
+            EffectResult::Recorded
+        }
+    });
+    let mut cx = visual(handle, cx);
+    set_draft(&mut cx, &view, "possibly admitted prompt", 0..0);
+    cx.update(|window, cx| window.click("composer-submit", cx));
+    settle(&mut cx);
+    settle_prompt_for_test(&mut cx, &view, false);
+    settle(&mut cx);
+
+    let mut running = preview();
+    running.sessions[0].execution = ExecutionState::Running;
+    replace(&mut cx, &view, running);
+    cx.update(|window, cx| {
+        assert_eq!(window.find("composer-submit").label(), Some("Queue"));
+        window.click("composer-submit", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(intents.borrow().len(), 2, "Queue is local, not a Host Send");
+    assert!(matches!(intents.borrow()[1], SessionIntent::Queue { .. }));
+
+    let mut idle = preview();
+    idle.sessions[0].execution = ExecutionState::Succeeded;
+    replace(&mut cx, &view, idle);
+    let recorded = intents.borrow();
+    assert_eq!(recorded.len(), 3);
+    match &recorded[0] {
+        SessionIntent::Send { retry_id, text, .. } => {
+            assert_eq!(retry_id, &None);
+            assert_eq!(text, "possibly admitted prompt");
+        }
+        intent => panic!("expected initial Send, got {intent:?}"),
+    }
+    match &recorded[2] {
+        SessionIntent::Send { retry_id, text, .. } => {
+            assert_eq!(retry_id.as_deref(), Some("host-request"));
+            assert_eq!(text, "possibly admitted prompt");
+        }
+        intent => panic!("expected queued Send, got {intent:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn editing_a_queued_timed_out_draft_uses_a_fresh_request_id(cx: &mut TestAppContext) {
+    let (handle, view, intents) = open_preview_with_handler(cx, preview(), |intent| {
+        if matches!(intent, SessionIntent::Send { .. }) {
+            EffectResult::PromptSubmitted
+        } else {
+            EffectResult::Recorded
+        }
+    });
+    let mut cx = visual(handle, cx);
+    set_draft(&mut cx, &view, "possibly admitted prompt", 0..0);
+    cx.update(|window, cx| window.click("composer-submit", cx));
+    settle(&mut cx);
+    settle_prompt_for_test(&mut cx, &view, false);
+    settle(&mut cx);
+
+    let mut running = preview();
+    running.sessions[0].execution = ExecutionState::Running;
+    replace(&mut cx, &view, running);
+    cx.update(|window, cx| window.click("composer-submit", cx));
+    settle(&mut cx);
+    let queued_id = match &intents.borrow()[1] {
+        SessionIntent::Queue { item_id, .. } => item_id.clone(),
+        intent => panic!("expected local Queue, got {intent:?}"),
+    };
+    set_queue_text(&mut cx, &view, &queued_id, "edited after timeout");
+
+    let mut idle = preview();
+    idle.sessions[0].execution = ExecutionState::Succeeded;
+    replace(&mut cx, &view, idle);
+    let recorded = intents.borrow();
+    assert_eq!(recorded.len(), 3);
+    match &recorded[2] {
+        SessionIntent::Send { retry_id, text, .. } => {
+            assert_eq!(retry_id, &None);
+            assert_eq!(text, "edited after timeout");
+        }
+        intent => panic!("expected queued Send, got {intent:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn failed_queue_handoff_retains_head_until_a_retry_is_acknowledged(cx: &mut TestAppContext) {
+    let (handle, view, intents) =
+        open_preview_with(cx, queued_running_preview(), EffectResult::PromptSubmitted);
+    let mut cx = visual(handle, cx);
+    let idle = ended_queued_preview(ExecutionState::Succeeded);
+    replace(&mut cx, &view, idle.clone());
+    let head = queue_input(&view, &cx, "q1");
+    cx.update(|window, _| assert_eq!(window.find("queue-cancel:q1").disabled(), Some(true)));
+
+    settle_prompt_for_test(&mut cx, &view, false);
+    replace(&mut cx, &view, idle.clone());
+    assert_eq!(
+        intents.borrow().len(),
+        1,
+        "an idle update cannot replay an unconfirmed submission"
+    );
+    assert_eq!(queue_input(&view, &cx, "q1").entity_id(), head.entity_id());
+    cx.update(|window, cx| window.click("queue-retry", cx));
+    match &intents.borrow()[1] {
+        SessionIntent::Send { retry_id, text, .. } => {
+            assert_eq!(retry_id.as_deref(), Some("host-request"));
+            assert_eq!(text, "排队：先核对 Host 快照");
+        }
+        intent => panic!("expected a retry, got {intent:?}"),
+    }
+
+    settle_prompt_for_test(&mut cx, &view, true);
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| {
+        view.current_projection()
+            .unwrap()
+            .queue
+            .iter()
+            .all(|item| item.id != "q1")
+    }));
+    assert_eq!(
+        intents.borrow().len(),
+        2,
+        "the second row waits for an idle turn"
     );
 }
 
@@ -663,14 +602,12 @@ fn session_queue_clears_recorded_draft_and_preserves_offline_draft(cx: &mut Test
             session: key,
             item_id,
             text,
-            model,
-            effort,
+            selection: chosen,
         } => {
             assert_eq!(key, &session("one"));
             assert!(item_id.contains("queue-intent:1"));
             assert_eq!(text, "draft to queue");
-            assert_eq!(model, "model-a");
-            assert_eq!(effort.as_deref(), Some("Low"));
+            assert_eq!(chosen, &selection("model-a", Some("Low")));
         }
         other => panic!("expected Queue intent, got {other:?}"),
     }
@@ -702,7 +639,7 @@ fn session_queue_clears_recorded_draft_and_preserves_offline_draft(cx: &mut Test
     );
 
     let mut offline = preview();
-    offline.connection = ConnectionState::Offline;
+    offline.sessions[0].connection = ConnectionState::Offline;
     offline.sessions[0].execution = ExecutionState::Running;
     replace(&mut cx, &view, offline);
     set_draft(&mut cx, &view, "offline draft", 0..7);
@@ -873,12 +810,17 @@ fn queue_cancel_removes_only_target_item_and_preserves_other_sessions(cx: &mut T
     let mut cx = visual(handle, cx);
     settle(&mut cx);
     let retained = queue_input(&view, &cx, "q1").entity_id();
-    cx.update(|window, _| {
-        assert_eq!(
-            window.find("session-composer-region").bounds().size.height,
-            px(384.)
-        );
-    });
+    let main = cx.update(|window, _| window.find("session-main").bounds());
+    let before = cx.update(|window, _| window.find("session-composer-region").bounds());
+    assert_eq!(
+        before.origin.y + before.size.height,
+        main.origin.y + main.size.height,
+        "the composer stays anchored to the window bottom"
+    );
+    assert!(
+        before.size.height < px(384.),
+        "the composer hugs its content instead of reserving the queue maximum: {before:?}"
+    );
     scroll_composer(&mut cx, -1000.);
     cx.update(|window, cx| window.click("queue-cancel:q2", cx));
     settle(&mut cx);
@@ -926,9 +868,15 @@ fn queue_cancel_removes_only_target_item_and_preserves_other_sessions(cx: &mut T
     );
     cx.update(|window, cx| {
         assert!(window.try_find("session-queue").is_none());
+        let after = window.find("session-composer-region").bounds();
+        assert!(
+            after.size.height < before.size.height,
+            "removing the queue lets the composer shrink: {after:?} vs {before:?}"
+        );
         assert_eq!(
-            window.find("session-composer-region").bounds().size.height,
-            px(320.)
+            after.origin.y + after.size.height,
+            main.origin.y + main.size.height,
+            "the composer stays anchored to the window bottom"
         );
         assert!(
             input(&view, cx)
@@ -1157,13 +1105,12 @@ fn queue_dispatches_head_when_the_turn_ends(cx: &mut TestAppContext) {
         SessionIntent::Send {
             session: key,
             text,
-            model,
-            effort,
+            selection: chosen,
+            ..
         } => {
             assert_eq!(key, &session("one"));
             assert_eq!(text, "排队：先核对 Host 快照");
-            assert_eq!(model, "model-a");
-            assert_eq!(effort.as_deref(), Some("Low"));
+            assert_eq!(chosen, &selection("model-a", Some("Low")));
         }
         other => panic!("expected Send intent, got {other:?}"),
     }
@@ -1304,7 +1251,7 @@ fn reconnect_drains_only_unsubmitted_items(cx: &mut TestAppContext) {
     // The connection drops before the Host starts the turn: the claim window
     // closes and nothing was handed over inside it.
     let mut offline = ended_queued_preview(ExecutionState::Succeeded);
-    offline.connection = ConnectionState::Offline;
+    offline.sessions[0].connection = ConnectionState::Offline;
     replace(&mut cx, &view, offline);
     assert_eq!(intents.borrow().len(), 1, "Offline cannot submit");
 
@@ -1481,7 +1428,7 @@ fn offline_or_unknown_never_dispatches(cx: &mut TestAppContext) {
     );
 
     let mut offline = ended_queued_preview(ExecutionState::Succeeded);
-    offline.connection = ConnectionState::Offline;
+    offline.sessions[0].connection = ConnectionState::Offline;
     replace(&mut cx, &view, offline);
     assert!(
         intents.borrow().is_empty(),
@@ -1512,15 +1459,15 @@ fn offline_or_unknown_never_dispatches(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn missing_model_selection_blocks_queue_dispatch(cx: &mut TestAppContext) {
     let mut running = queued_running_preview();
-    running.sessions[0].models = Vec::new();
-    running.sessions[0].initial_model = None;
+    running.sessions[0].models = Rc::default();
+    running.sessions[0].initial_selection = None;
     let (handle, view, intents) = open_preview(cx, running);
     let mut cx = visual(handle, cx);
     settle(&mut cx);
 
     let mut ended = ended_queued_preview(ExecutionState::Succeeded);
-    ended.sessions[0].models = Vec::new();
-    ended.sessions[0].initial_model = None;
+    ended.sessions[0].models = Rc::default();
+    ended.sessions[0].initial_selection = None;
     replace(&mut cx, &view, ended);
 
     assert!(
@@ -1606,7 +1553,12 @@ fn dispatch_and_retry_preserve_the_item_when_the_effect_is_unavailable(cx: &mut 
     // must not overwrite that answer.
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
-            view.replace_projection(ended_queued_preview(ExecutionState::Succeeded), window, cx);
+            view.replace_projection(
+                ended_queued_preview(ExecutionState::Succeeded),
+                None,
+                window,
+                cx,
+            );
             let composer = view.composer.clone().expect("Composer");
             composer.update(cx, |composer, cx| {
                 composer.show_notices(&["Host notice".to_owned()], cx);
@@ -1727,10 +1679,11 @@ fn queued_from_the_draft_is_dispatched_after_the_turn(cx: &mut TestAppContext) {
     );
 }
 
+#[allow(clippy::too_many_lines)]
 #[gpui_kit::test]
 fn reconnect_does_not_replay_queue_or_revive_stale_approval(cx: &mut TestAppContext) {
     let mut offline = queued_preview();
-    offline.connection = ConnectionState::Offline;
+    offline.sessions[0].connection = ConnectionState::Offline;
     let (handle, view, intents) = open_preview(cx, offline);
     let mut cx = visual(handle, cx);
     set_draft(&mut cx, &view, "重连期间保留草稿", 0..4);
@@ -1747,7 +1700,7 @@ fn reconnect_does_not_replay_queue_or_revive_stale_approval(cx: &mut TestAppCont
     settle(&mut cx);
     cx.update(|window, cx| {
         window.scroll(
-            "session-composer-region",
+            "session-composer-body",
             gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-1000.))),
             cx,
         );
@@ -1795,7 +1748,17 @@ fn reconnect_does_not_replay_queue_or_revive_stale_approval(cx: &mut TestAppCont
         timeline_len
     );
     cx.update(|window, _| {
-        assert!(window.try_find("approval-allow-call-1").is_none());
+        let allow = window.find("approval-allow-call-1");
+        assert_eq!(
+            allow.disabled(),
+            Some(true),
+            "a stale decision must not be actionable"
+        );
+        assert!(
+            allow.visible(),
+            "the stale dock stays visible to explain why it cannot be decided"
+        );
+        assert!(window.find("approval-unavailable-call-1").visible());
     });
 
     for key in [session("two"), session("one")] {
@@ -1806,7 +1769,7 @@ fn reconnect_does_not_replay_queue_or_revive_stale_approval(cx: &mut TestAppCont
     }
     assert!(intents.borrow().is_empty());
     assert_eq!(
-        view.read_with(&cx, |view, _| view.projection.connection),
+        view.read_with(&cx, |view, _| view.current_projection().unwrap().connection),
         ConnectionState::Online
     );
     assert!(view.read_with(&cx, |view, _| {
@@ -1852,7 +1815,15 @@ fn prototype_shell_uses_centered_reading_and_composer_tracks(cx: &mut TestAppCon
         assert_eq!(header.size.height, px(86.));
         assert_eq!(timeline.size.width, px(800.));
         assert_eq!(composer.size.width, px(800.));
-        assert_eq!(composer_region.size.height, px(192.));
+        assert_eq!(
+            composer_region.origin.y + composer_region.size.height,
+            main.origin.y + main.size.height,
+            "the composer hugs the window bottom"
+        );
+        assert!(
+            composer_region.size.height < px(192.),
+            "the composer is content-sized, not the fixed idle reserve: {composer_region:?}"
+        );
         for content in [timeline, composer] {
             let left = content.origin.x - main.origin.x;
             let right = main.origin.x + main.size.width - content.origin.x - content.size.width;
@@ -1908,6 +1879,197 @@ fn user_messages_have_no_author_label_and_use_locatable_bubbles(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn approval_dock_stays_visible_while_the_queue_scrolls(cx: &mut TestAppContext) {
+    let mut projection = queued_preview();
+    projection.sessions[0].queue = (0..12)
+        .map(|index| QueueItemProjection {
+            id: format!("q{index}"),
+            text: format!("排队消息 {index}"),
+        })
+        .collect();
+    let (handle, view, intents) = open_preview(cx, projection);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let scroll = view
+        .read_with(&cx, |view, cx| {
+            view.composer
+                .as_ref()
+                .expect("Composer")
+                .read(cx)
+                .body_scroll()
+                .cloned()
+        })
+        .expect("tracked composer body");
+    let dock_before = cx.update(|window, _| {
+        assert!(
+            scroll.max_offset().y > px(0.),
+            "the queue fixture must overflow the composer body"
+        );
+        assert!(window.find("approval-allow-call-1").visible());
+        window.find("approval-dock-call-1").bounds()
+    });
+    scroll.set_offset(gpui_kit::point(px(0.), px(-200.)));
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(
+            scroll.offset().y < px(0.),
+            "the composer body must scroll independently"
+        );
+        let dock = window.find("approval-dock-call-1").bounds();
+        assert_eq!(
+            dock.origin.y, dock_before.origin.y,
+            "the decision dock must not scroll with the queue"
+        );
+        assert!(window.find("approval-allow-call-1").visible());
+        assert_ne!(window.find("approval-allow-call-1").disabled(), Some(true));
+        window.click("approval-allow-call-1", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(intents.borrow().len(), 1);
+}
+
+#[gpui_kit::test]
+fn approval_dock_bounds_spine_holds(cx: &mut TestAppContext) {
+    let (handle, _view, _) = open_preview(cx, pending_preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let dock = window.find("approval-dock-call-1").bounds();
+        let elements = window.within("approval-dock-call-1").elements();
+        let labels: Vec<_> = elements
+            .iter()
+            .filter(|element| element.role() == Some(Role::Label))
+            .collect();
+        assert!(
+            labels.len() >= 4,
+            "heading, arguments, working directory, and reason labels: {labels:?}"
+        );
+        let left = labels[0].bounds().origin.x;
+        for label in &labels {
+            assert_eq!(
+                label.bounds().origin.x,
+                left,
+                "dock text must share one left spine: {label:?}"
+            );
+        }
+        let buttons: Vec<_> = elements
+            .iter()
+            .filter(|element| element.role() == Some(Role::Button))
+            .collect();
+        assert_eq!(
+            buttons.len(),
+            3,
+            "reject, allow, and source actions: {buttons:?}"
+        );
+        let right = buttons
+            .iter()
+            .map(|button| button.bounds().right())
+            .max()
+            .expect("dock actions");
+        assert!(
+            (right - dock.right()).abs() <= px(1.),
+            "dock actions must end on the dock edge: {right:?} vs {:?}",
+            dock.right()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn approval_dock_meets_the_minimum_hit_target(cx: &mut TestAppContext) {
+    let (handle, _view, _) = open_preview(cx, pending_preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let buttons: Vec<_> = window
+            .within("approval-dock-call-1")
+            .elements()
+            .into_iter()
+            .filter(|element| element.role() == Some(Role::Button))
+            .collect();
+        assert_eq!(buttons.len(), 3);
+        for button in buttons {
+            let size = button.bounds().size;
+            assert!(
+                size.width >= px(24.) && size.height >= px(24.),
+                "dock action is smaller than 24x24: {button:?}"
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn approval_dock_fits_the_minimum_window(cx: &mut TestAppContext) {
+    let (handle, _view, _) = open_preview_at(cx, pending_preview(), 1120., 760.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let dock = window.find("approval-dock-call-1").bounds();
+        assert!(dock.right() <= px(1120.), "dock overflows: {dock:?}");
+        assert!(dock.bottom() <= px(760.), "dock is cut off: {dock:?}");
+        let allow = window.find("approval-allow-call-1");
+        assert!(allow.visible());
+        assert!(allow.bounds().right() <= px(1120.));
+        assert!(allow.bounds().bottom() <= px(760.));
+    });
+}
+
+#[gpui_kit::test]
+fn approval_dock_survives_text_scale(cx: &mut TestAppContext) {
+    for text_scale in [1.25, 1.5] {
+        let (handle, _view, _) = open_preview_scaled(cx, pending_preview(), text_scale);
+        let mut cx = visual(handle, cx);
+        settle(&mut cx);
+        cx.update(|window, _| {
+            let dock = window.find("approval-dock-call-1").bounds();
+            assert!(dock.right() <= px(1100.), "dock overflows: {dock:?}");
+            assert!(dock.bottom() <= px(720.), "dock is cut off: {dock:?}");
+            let allow = window.find("approval-allow-call-1");
+            assert!(allow.visible());
+            assert!(allow.bounds().right() <= px(1100.));
+            assert!(allow.bounds().bottom() <= px(720.));
+            let header = window.find("session-header").bounds();
+            assert_eq!(
+                header.size.height,
+                px(86. * text_scale),
+                "{text_scale}x header height"
+            );
+            let connection = window.find("session-connection").bounds();
+            assert!(
+                connection.origin.y >= header.origin.y,
+                "{text_scale}x: connection status starts above the header: {connection:?} vs {header:?}"
+            );
+            assert!(
+                connection.bottom() <= header.bottom(),
+                "{text_scale}x: connection status escapes the header: {connection:?} vs {header:?}"
+            );
+            let timeline = window.find("session-timeline-content").bounds();
+            assert!(
+                timeline.origin.y >= header.bottom() - px(1.),
+                "{text_scale}x: timeline starts under the header: {timeline:?} vs {header:?}"
+            );
+            let elements = window.within("approval-dock-call-1").elements();
+            let rects: Vec<_> = elements
+                .iter()
+                .filter(|element| matches!(element.role(), Some(Role::Label | Role::Button)))
+                .map(gpui_kit::test::ElementSnapshot::bounds)
+                .collect();
+            for (index, left) in rects.iter().enumerate() {
+                for right in rects.iter().skip(index + 1) {
+                    let overlap = left.origin.x < right.right()
+                        && right.origin.x < left.right()
+                        && left.origin.y < right.bottom()
+                        && right.origin.y < left.bottom();
+                    assert!(
+                        !overlap,
+                        "text at {text_scale}x overlaps: {left:?} vs {right:?}"
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn approval_dock_precedes_the_editor_and_stays_outside_the_tool_card(cx: &mut TestAppContext) {
     let (handle, _view, _) = open_preview(cx, pending_preview());
     let mut cx = visual(handle, cx);
@@ -1929,7 +2091,16 @@ fn approval_dock_precedes_the_editor_and_stays_outside_the_tool_card(cx: &mut Te
         let composer_region = window.find("session-composer-region").bounds();
         let editor = window.find("composer-editor").bounds();
         let toolbar = window.find("composer-toolbar").bounds();
-        assert_eq!(composer_region.size.height, px(320.));
+        assert_eq!(
+            composer_region.origin.y + composer_region.size.height,
+            window.find("session-main").bounds().origin.y
+                + window.find("session-main").bounds().size.height,
+            "the composer hugs the window bottom"
+        );
+        assert!(
+            composer_region.size.height < px(320.),
+            "the composer is content-sized, not the fixed approval reserve: {composer_region:?}"
+        );
         assert!(
             dock.origin.y + dock.size.height <= editor.origin.y + px(1.),
             "decision dock must be above the editor: {dock:?} vs {editor:?}"
@@ -1966,7 +2137,7 @@ fn approval_dock_precedes_the_editor_and_stays_outside_the_tool_card(cx: &mut Te
             "Approval for this tool call",
             "read_file",
             "/workspace/a/long/path.rs",
-            "cwd /workspace",
+            "Working directory /workspace",
             "Verify the current Host snapshot before accepting changes.",
         ] {
             assert!(
@@ -1981,9 +2152,16 @@ fn approval_dock_precedes_the_editor_and_stays_outside_the_tool_card(cx: &mut Te
             );
         }
     });
+    let dock_before = cx.update(|window, _| window.find("approval-dock-call-1").bounds());
     cx.update(|window, cx| window.click("approval-source-call-1", cx));
     settle(&mut cx);
     cx.update(|window, _| {
+        let dock = window.find("approval-dock-call-1").bounds();
+        assert_eq!(
+            dock.origin.y, dock_before.origin.y,
+            "revealing the source must not move the decision dock"
+        );
+        assert!(window.find("approval-allow-call-1").visible());
         let summary = window.find("tool-call-1-summary");
         assert!(summary.visible());
         assert_eq!(summary.expanded(), Some(true));
@@ -2050,6 +2228,66 @@ fn approval_source_reveals_offscreen_tool_and_restores_its_logical_focus(cx: &mu
     );
     cx.update(|window, _| {
         assert_eq!(window.find("tool-call-1-summary").focused(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+fn approval_source_link_is_offered_only_in_pending_and_stale(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview(cx, pending_preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("approval-source-call-1").is_some(),
+            "a pending approval can still reveal its source call"
+        );
+    });
+
+    let mut stale = pending_preview();
+    let TimelineItem::Tool(call) = &mut Rc::make_mut(&mut stale.sessions[0].items)[2] else {
+        panic!("tool fixture");
+    };
+    call.approval = ApprovalState::Stale;
+    replace(&mut cx, &view, stale);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("approval-source-call-1").is_some(),
+            "an expired approval stays inspectable"
+        );
+    });
+
+    let mut offline = pending_preview();
+    offline.sessions[0].connection = ConnectionState::Offline;
+    replace(&mut cx, &view, offline);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("approval-source-call-1").is_none(),
+            "offline hides the source action instead of mixing it with disabled decisions"
+        );
+        assert_eq!(window.find("approval-allow-call-1").disabled(), Some(true));
+        let painted = test_support::texts(window);
+        assert!(
+            painted
+                .iter()
+                .any(|text| text.text().contains("Notice: The Host is offline")),
+            "the offline dock must still explain why it cannot decide: {painted:?}"
+        );
+    });
+
+    let mut submitting = pending_preview();
+    let TimelineItem::Tool(call) = &mut Rc::make_mut(&mut submitting.sessions[0].items)[2] else {
+        panic!("tool fixture");
+    };
+    call.approval = ApprovalState::Submitting;
+    replace(&mut cx, &view, submitting);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("approval-source-call-1").is_none(),
+            "a submitted decision hides the source action with the rest of the decision row"
+        );
     });
 }
 
@@ -2181,7 +2419,7 @@ fn session_approval_intent_updates_the_same_tool_card_without_an_execution_card(
     });
 
     let mut offline = pending_preview();
-    offline.connection = ConnectionState::Offline;
+    offline.sessions[0].connection = ConnectionState::Offline;
     replace(&mut cx, &view, offline);
     cx.update(|window, _| {
         assert_eq!(window.find("approval-allow-call-1").disabled(), Some(true));
@@ -2209,13 +2447,89 @@ fn session_approval_intent_updates_the_same_tool_card_without_an_execution_card(
             text.text()
                 .contains("Host output arrives on the original call.")
         }));
-        for unexpected in ["Allowed once", "Arguments"] {
-            assert!(
-                !painted.iter().any(|text| text.text().contains(unexpected)),
-                "a decided tool must show only its ordinary output: {painted:?}"
-            );
-        }
+        assert!(
+            !painted
+                .iter()
+                .any(|text| text.text().contains("Allowed once")),
+            "the decision must not create an approval note: {painted:?}"
+        );
+        assert_eq!(
+            painted
+                .iter()
+                .filter(|text| text.text().contains("Arguments"))
+                .count(),
+            1,
+            "the decided call keeps its context on the same card: {painted:?}"
+        );
     });
+}
+
+#[gpui_kit::test]
+fn card_states_carry_distinct_text(cx: &mut TestAppContext) {
+    let cases = [
+        ("pending", pending_preview(), "Waiting for approval"),
+        ("decided", decided_preview(), "Approved · running"),
+        ("stale", stale_preview(), "Approval expired"),
+        (
+            "offline",
+            offline_preview(),
+            "Offline · decisions unavailable",
+        ),
+    ];
+    let (handle, view, _) = open_preview(cx, pending_preview());
+    let mut cx = visual(handle, cx);
+    let mut seen = BTreeSet::new();
+    for (name, projection, expected) in cases {
+        replace(&mut cx, &view, projection);
+        settle(&mut cx);
+        cx.update(|window, _| {
+            let status = test_support::texts(window)
+                .into_iter()
+                .find(|text| {
+                    text.path()
+                        .iter()
+                        .any(|id| format!("{id:?}").contains("tool-status-call-1"))
+                })
+                .unwrap_or_else(|| panic!("{name}: the card status is painted"));
+            assert_eq!(status.text(), expected, "{name}: status text");
+            assert!(
+                seen.insert(status.text().to_owned()),
+                "{name}: the card repeats a state already shown"
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn card_keeps_the_record_in_every_state(cx: &mut TestAppContext) {
+    let cases = [
+        ("pending", pending_preview()),
+        ("decided", decided_preview()),
+        ("stale", stale_preview()),
+        ("offline", offline_preview()),
+    ];
+    let (handle, view, _) = open_preview(cx, pending_preview());
+    let mut cx = visual(handle, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| view.set_design_open_tools(true, cx));
+    });
+    settle(&mut cx);
+    for (name, projection) in cases {
+        replace(&mut cx, &view, projection);
+        settle(&mut cx);
+        cx.update(|window, _| {
+            let painted: Vec<String> = test_support::texts(window)
+                .into_iter()
+                .map(|text| text.text().to_owned())
+                .collect();
+            for label in ["Arguments", "Working directory", "Reason", "Output"] {
+                assert!(
+                    painted.iter().any(|text| text.contains(label)),
+                    "{name}: the card keeps {label}: {painted:?}"
+                );
+            }
+        });
+    }
 }
 
 #[gpui_kit::test]
@@ -2346,9 +2660,10 @@ fn session_menu_keyboard_maps_checked_submenus_and_model_default_effort(cx: &mut
         intents.borrow().as_slice(),
         &[SessionIntent::Send {
             session: session("one"),
+            generation: 1,
             text: "model intent".to_owned(),
-            model: "model-b".to_owned(),
-            effort: Some("Low".to_owned()),
+            selection: selection("model-b", Some("Low")),
+            retry_id: None,
         }]
     );
 }
@@ -2837,6 +3152,109 @@ fn host_filter_round_trip_preserves_nested_expansion_state(cx: &mut TestAppConte
             "Subagent expansion must survive the Host filter round-trip"
         );
     });
+}
+
+#[gpui_kit::test]
+fn readonly_project_path_is_distinguishable_from_a_disabled_button(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    let focus = view.read_with(&cx, |view, cx| {
+        view.navigation.read(cx).project_path_focus(cx)
+    });
+    let input = view.read_with(&cx, |view, cx| {
+        view.navigation.read(cx).project_path_input(cx)
+    });
+    view.update(&mut cx, |view, _| {
+        view.project_open = ProjectOpen::Opening {
+            focus: None,
+            following: None,
+        };
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        let presentation = input.read(cx).presentation();
+        assert!(
+            !presentation.is_disabled(),
+            "a readonly input must not set the disabled state"
+        );
+        assert!(
+            presentation.is_readonly(),
+            "the path stays readonly while opening"
+        );
+        assert_eq!(
+            window.find("project-open").disabled(),
+            Some(true),
+            "the open action is unavailable while opening"
+        );
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("project-path").focused(),
+            Some(true),
+            "a readonly input remains focusable"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn running_turn_keeps_the_transcript_visible_and_queues_instead_of_resubmitting(
+    cx: &mut TestAppContext,
+) {
+    let mut projection = preview();
+    projection.sessions[0].execution = ExecutionState::Running;
+    let (handle, _view, _) = open_preview(cx, projection);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let painted = test_support::texts(window);
+        assert!(
+            painted
+                .iter()
+                .any(|text| text.text().contains("请检查这个文件")),
+            "a running turn must keep the transcript visible"
+        );
+        assert_eq!(
+            window.find("composer-submit").label(),
+            Some("Queue"),
+            "a running turn queues instead of submitting again"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn composer_shrink_keeps_the_timeline_tail_anchored(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview(cx, pending_preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let follows_tail = |cx: &VisualTestContext| {
+        view.read_with(cx, |view, cx| {
+            view.timeline
+                .as_ref()
+                .expect("timeline")
+                .read(cx)
+                .scroller_state(cx)
+                .read(cx)
+                .is_following_tail()
+        })
+    };
+    assert!(follows_tail(&cx), "the timeline starts at its tail");
+    let before = cx.update(|window, _| window.find("session-composer-region").bounds().size.height);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.projection.sessions[0] = decided_preview().sessions[0].clone();
+            view.refresh_session_view(window, cx);
+        });
+    });
+    settle(&mut cx);
+    let after = cx.update(|window, _| window.find("session-composer-region").bounds().size.height);
+    assert!(
+        after < before,
+        "the decided dock leaves the composer smaller: {after:?} vs {before:?}"
+    );
+    assert!(
+        follows_tail(&cx),
+        "removing the dock must not break tail following"
+    );
 }
 
 #[path = "review_tests.rs"]

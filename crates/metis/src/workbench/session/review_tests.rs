@@ -23,7 +23,7 @@ fn deleted_session_falls_back_prunes_native_state_and_cannot_emit_old_effects(
 
     let mut remaining = preview();
     remaining.sessions.remove(1);
-    remaining.connection = ConnectionState::Offline;
+    remaining.sessions[0].connection = ConnectionState::Offline;
     replace(&mut cx, &view, remaining);
     assert_eq!(
         view.read_with(&cx, |view, _| {
@@ -83,14 +83,7 @@ fn deleted_session_falls_back_prunes_native_state_and_cannot_emit_old_effects(
         "deleted MessageScroller was released"
     );
 
-    replace(
-        &mut cx,
-        &view,
-        WorkbenchProjection {
-            connection: ConnectionState::Offline,
-            sessions: Vec::new(),
-        },
-    );
+    replace(&mut cx, &view, WorkbenchProjection::default());
     assert!(view.read_with(&cx, |view, _| view.controller.is_none()));
     assert!(view.read_with(&cx, |view, _| view.timeline.is_none()));
     assert!(view.read_with(&cx, |view, _| view.composer.is_none()));
@@ -134,7 +127,7 @@ fn stale_or_deleted_approval_closure_is_revalidated_before_recording(cx: &mut Te
     );
 
     let mut offline = pending_preview();
-    offline.connection = ConnectionState::Offline;
+    offline.sessions[0].connection = ConnectionState::Offline;
     offline.sessions[0].generation = 4;
     replace(&mut cx, &view, offline);
     composer.update(&mut cx, |composer, cx| {
@@ -352,8 +345,8 @@ fn unavailable_model_disables_send_instead_of_preserving_a_fake_capability(
     cx: &mut TestAppContext,
 ) {
     let mut projection = preview();
-    projection.sessions[0].models.clear();
-    projection.sessions[0].initial_model = None;
+    projection.sessions[0].models = Rc::default();
+    projection.sessions[0].initial_selection = None;
     let (handle, view, intents) = open_preview(cx, projection);
     let mut cx = visual(handle, cx);
     set_draft(&mut cx, &view, "cannot send", 0..3);

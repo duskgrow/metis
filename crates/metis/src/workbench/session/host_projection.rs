@@ -7,7 +7,10 @@
 use std::{collections::BTreeMap, rc::Rc};
 
 use metis::{
-    client::{ApprovalRequest, ClientError, ClientResult, HostEvent},
+    client::{
+        ApprovalRequest, ClientError, ClientResult, HostEvent, ModelSelection,
+        parse_model_selection,
+    },
     journal::{JournalUpdate, SessionJournal},
 };
 use serde_json::Value;
@@ -57,13 +60,20 @@ impl HostSessionReducer {
                 let events = parse_events(&events, &self.key)?;
                 let title = snapshot_title(frame, &self.key.session_id)?;
                 let mut state = ProjectionState::new(title, snapshot_execution(frame)?);
+                let selection = frame.pointer("/projections/values/modelSelection/next");
+                state.selection = selection
+                    .filter(|value| !value.is_null())
+                    .map(parse_model_selection)
+                    .transpose()?;
                 let mut live_approvals = self.live_approvals.clone();
                 let baseline_title = frame
                     .pointer("/projections/values/title")
                     .and_then(Value::as_str)
                     .is_some();
                 for event in events {
-                    if baseline_title && matches!(event, DomainEvent::Title(_)) {
+                    if baseline_title && matches!(event, DomainEvent::Title(_))
+                        || selection.is_some() && matches!(event, DomainEvent::ModelSelected(_))
+                    {
                         continue;
                     }
                     state.apply(event, &mut live_approvals);
@@ -166,9 +176,23 @@ impl HostSessionReducer {
         self.journal.cursor()
     }
 
+    pub(super) fn turn_end_seq(&self) -> Option<i64> {
+        self.state.turn_end_seq
+    }
+
+    pub(super) fn prompt_is_idle(&self) -> bool {
+        self.state.execution.is_idle()
+            && !self.state.items.iter().any(|entry| matches!(
+                &entry.item,
+                TimelineItem::Tool(call) if matches!(call.approval, ApprovalState::Pending | ApprovalState::Submitting)
+            ))
+    }
+
     pub(super) fn projection(&self) -> SessionProjection {
         SessionProjection {
             key: self.key.clone(),
+            connection: super::ConnectionState::Offline,
+            project_title: String::new(),
             title: self.state.title.clone(),
             generation: self.generation,
             execution: self.state.execution,
@@ -181,8 +205,10 @@ impl HostSessionReducer {
             ),
             queue: Vec::new(),
             permission: SessionPermissionPolicy::AskEachTime,
-            models: Vec::new(),
-            initial_model: None,
+            models: Rc::default(),
+            initial_selection: self.state.selection.clone(),
+            loading_models: false,
+            prompt_pending: false,
             stats: StatsInput::default(),
             subagents: Vec::new(),
         }
@@ -209,6 +235,8 @@ impl HostSessionReducer {
 struct ProjectionState {
     title: String,
     execution: ExecutionState,
+    turn_end_seq: Option<i64>,
+    selection: Option<ModelSelection>,
     items: Vec<SourcedItem>,
     tool_positions: BTreeMap<String, usize>,
     message_positions: BTreeMap<String, usize>,
@@ -221,6 +249,8 @@ impl ProjectionState {
         Self {
             title,
             execution,
+            turn_end_seq: None,
+            selection: None,
             items: Vec::new(),
             tool_positions: BTreeMap::new(),
             message_positions: BTreeMap::new(),
@@ -237,8 +267,12 @@ impl ProjectionState {
         match event {
             DomainEvent::Ignored => {}
             DomainEvent::Title(title) => self.title = title,
+            DomainEvent::ModelSelected(selection) => self.selection = Some(selection),
             DomainEvent::TurnStart => self.execution = ExecutionState::Running,
-            DomainEvent::TurnEnd(execution) => self.execution = execution,
+            DomainEvent::TurnEnd { execution, seq } => {
+                self.execution = execution;
+                self.turn_end_seq = Some(seq);
+            }
             DomainEvent::Message { seq, surface, item } => {
                 let replacement = self.replace_surface(surface);
                 self.insert_message(replacement, seq, item);
@@ -476,8 +510,12 @@ enum SurfaceOp {
 enum DomainEvent {
     Ignored,
     Title(String),
+    ModelSelected(ModelSelection),
     TurnStart,
-    TurnEnd(ExecutionState),
+    TurnEnd {
+        execution: ExecutionState,
+        seq: i64,
+    },
     Message {
         seq: i64,
         surface: SurfaceOp,
@@ -522,19 +560,11 @@ fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent>
             )?
             .to_owned(),
         )),
+        Some("model/selection") => Ok(DomainEvent::ModelSelected(parse_model_selection(
+            &event["data"],
+        )?)),
         Some("turn/start") => Ok(DomainEvent::TurnStart),
-        Some("turn/end") => {
-            let kind = event
-                .pointer("/data/reason/kind")
-                .and_then(Value::as_str)
-                .ok_or(ClientError::Protocol("Turn end omitted its reason"))?;
-            Ok(DomainEvent::TurnEnd(match kind {
-                "completed" => ExecutionState::Succeeded,
-                "error" => ExecutionState::Failed,
-                "aborted" => ExecutionState::Stopped,
-                _ => ExecutionState::Unknown,
-            }))
-        }
+        Some("turn/end") => parse_turn_end(event),
         Some("user/message") => Ok(DomainEvent::Message {
             seq: event_seq(event)?,
             surface: surface_op(event)?,
@@ -608,6 +638,23 @@ fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent>
         }
         _ => Ok(DomainEvent::Ignored),
     }
+}
+
+fn parse_turn_end(event: &Value) -> ClientResult<DomainEvent> {
+    let kind = event
+        .pointer("/data/reason/kind")
+        .and_then(Value::as_str)
+        .ok_or(ClientError::Protocol("Turn end omitted its reason"))?;
+    Ok(DomainEvent::TurnEnd {
+        seq: event_seq(event)?,
+        execution: match kind {
+            "completed" => ExecutionState::Succeeded,
+            "error" => ExecutionState::Failed,
+            "aborted" | "max-tokens" => ExecutionState::Stopped,
+            "blocked" => ExecutionState::NotExecuted,
+            _ => ExecutionState::Unknown,
+        },
+    })
 }
 
 fn parse_tool_result(event: &Value) -> ClientResult<DomainEvent> {
@@ -1187,7 +1234,7 @@ mod tests {
         assert_eq!(call.output.as_deref(), Some("/workspace"));
         assert_eq!(call.cwd, None);
         assert!(reducer.approval_request(&call.key, 1).is_none());
-        assert_eq!(projection.models, Vec::new());
+        assert!(projection.models.is_empty());
         assert_eq!(projection.queue, Vec::new());
         assert_eq!(projection.stats, StatsInput::default());
     }

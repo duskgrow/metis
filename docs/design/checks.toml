@@ -1,0 +1,224 @@
+# 规则到实现的映射。
+#
+# 每条非 prose 规则的 enforced_by 都必须在这里出现；没有实现的门必须写
+# pending = "<PR-n 或 YYYY-Qn>" 和非空 reason，不能假装已执行。
+# YYYY-Qn 是带截止日的延期；季度结束后 `design audit` 会把它报为 overdue。
+# prose 规则由 review_checkpoint 承接，不在这里登记。
+#
+# kind 取值：lint | test | capture | golden | ci
+# - lint：impl 指向 xtask 的规则实现；
+# - test：name 指向 crates/metis 中的 #[test] / #[gpui_kit::test]；
+# - capture / golden：impl 指向生成或断言证据的实现；
+# - ci：impl 或 command 指向已经存在的 xtask 命令。
+#
+# rule 可选；写了就必须等于引用它的 catalog 规则 id，防止映射漂移。
+# 未被规则引用的 check 只作为后续 PR 的基础设施，coverage 会列为 note。
+
+[meta]
+schema = 1
+last_reviewed = "2026-11-29"
+
+# ---- Token ----
+
+[checks."design-lint/raw-color"]
+kind = "lint"
+rule = "TOK-01"
+impl = "crates/xtask/src/design/lint/raw_color.rs"
+
+[checks."design-lint/px-literal"]
+kind = "lint"
+rule = "TOK-02"
+impl = "crates/xtask/src/design/lint/px_literal.rs"
+
+[checks."design-lint/theme-write-path"]
+kind = "lint"
+rule = "TOK-03"
+impl = "crates/xtask/src/design/lint/theme_write_path.rs"
+
+[checks."design-lint/token-bypass"]
+kind = "lint"
+rule = "TOK-04"
+pending = "2027-Q1"
+reason = "disclosure.rs 仍直接读 cx.theme()；等主题快照统一收口时实现，届时补 lint 与注入"
+
+[checks."design-tokens/export-and-compare"]
+kind = "test"
+rule = "TOK-05"
+pending = "2027-Q1"
+reason = "tokens.json 导出与 light/dark 成对检查依赖导出脚本；脚本落地时实现"
+
+[checks."design-contrast/token-pairs"]
+kind = "test"
+rule = "TOK-06"
+pending = "2027-Q1"
+reason = "对比度计算需要解析后的 token 对；与 TOK-05 的导出脚本同批实现"
+
+# ---- Layout ----
+
+[checks."design-lint/scroll-owner"]
+kind = "lint"
+rule = "LAY-01"
+impl = "crates/xtask/src/design/lint/scroll_owner.rs"
+
+[checks."workbench-test/bounds-spine"]
+kind = "test"
+rule = "LAY-02"
+name = "approval_dock_bounds_spine_holds"
+reason = "审批 dock 的文字行共用左脊、动作组右缘贴齐；人工证据是同次 capture 的截图"
+
+[checks."workbench-test/min-window"]
+kind = "test"
+rule = "LAY-03"
+name = "approval_dock_fits_the_minimum_window"
+
+# ---- States ----
+
+[checks."workbench-test/state-distinct"]
+kind = "test"
+rule = "STA-02"
+name = "readonly_project_path_is_distinguishable_from_a_disabled_button"
+
+[checks."workbench-test/loading-preserves-context"]
+kind = "test"
+rule = "STA-03"
+name = "running_turn_keeps_the_transcript_visible_and_queues_instead_of_resubmitting"
+
+[checks."workbench-test/stale-offline-action"]
+kind = "test"
+rule = "STA-04"
+name = "stale_or_deleted_approval_closure_is_revalidated_before_recording"
+
+[checks."workbench-test/focus-restore"]
+kind = "test"
+rule = "STA-05"
+name = "worktree_diff_loads_host_patch_and_returns_focus_to_its_entry"
+
+[checks."workbench-test/async-no-steal"]
+kind = "test"
+rule = "STA-06"
+name = "late_prompt_acknowledgment_preserves_new_draft"
+reason = "覆盖异步确认不改写草稿选区；焦点与滚动仍由 review checkpoint 承担"
+
+[checks."design-lint/selection-shape"]
+kind = "lint"
+rule = "STA-07"
+impl = "crates/xtask/src/design/lint/selection_shape.rs"
+reason = "选中分支中的左边框/左彩条是 STA-07 的已知退化形态；其他选中形状由评审与证据承担"
+
+[checks."workbench-test/status-not-color-only"]
+kind = "test"
+rule = "STA-08"
+name = "card_states_carry_distinct_text"
+reason = "tool-call 卡的 pending / decided / stale / offline 以不同文本出现；颜色不是唯一线索"
+
+[checks."workbench-test/tool-card-record"]
+kind = "test"
+rule = "STA-09"
+name = "card_keeps_the_record_in_every_state"
+reason = "四个状态下都断言 Arguments、Working directory、Reason 与 Output 仍可回读"
+
+# ---- Accessibility ----
+
+[checks."design-lint/a11y-name"]
+kind = "lint"
+rule = "A11Y-01"
+impl = "crates/xtask/src/design/lint/a11y_name.rs"
+
+[checks."workbench-test/keyboard-path"]
+kind = "test"
+rule = "A11Y-02"
+name = "session_menu_keyboard_maps_checked_submenus_and_model_default_effort"
+reason = "覆盖菜单键盘路径；完整 Tab 顺序仍由 review checkpoint 承担"
+
+[checks."workbench-test/hit-target"]
+kind = "test"
+rule = "A11Y-03"
+name = "approval_dock_meets_the_minimum_hit_target"
+reason = "审批 dock 的所有可点击元素参与断言；其他 surface 在各自的 PR 里补"
+
+[checks."workbench-test/text-scale"]
+kind = "test"
+rule = "A11Y-04"
+name = "approval_dock_survives_text_scale"
+reason = "125% / 150% 下 dock 不溢出、动作可见且文字不重叠；session header 的文本仍在其边界内"
+
+# ---- Copy ----
+
+[checks."design-lint/copy-mix"]
+kind = "lint"
+rule = "COPY-02"
+impl = "crates/xtask/src/design/lint/copy_mix.rs"
+
+[checks."design-lint/ellipsis"]
+kind = "lint"
+rule = "COPY-04"
+pending = "2027-Q1"
+reason = "省略号规则需要命令到浮层的清单；清单落地时实现"
+
+# ---- Motion ----
+
+[checks."design-lint/motion-literal"]
+kind = "lint"
+rule = "MOT-01"
+pending = "2027-Q1"
+reason = "主题已有 motion_duration，但工作台尚无过渡调用；出现第一个过渡时实现"
+
+# ---- Data-heavy ----
+
+[checks."workbench-test/stream-identity"]
+kind = "test"
+rule = "DATA-01"
+pending = "2027-Q1"
+reason = "timeline 元素 id 已存在，但流式身份断言未写；下一次 timeline 改动时实现"
+
+# ---- Process ----
+
+[checks."design/status"]
+kind = "ci"
+rule = "PROC-01"
+impl = "crates/xtask/src/design/status.rs"
+command = "status"
+
+[checks."design/variants"]
+kind = "ci"
+rule = "PROC-02"
+impl = "crates/xtask/src/design/pick.rs"
+command = "pick"
+
+[checks."design/capture"]
+kind = "ci"
+rule = "PROC-03"
+impl = "crates/xtask/src/design/capture.rs"
+command = "capture"
+
+[checks."design/review"]
+kind = "ci"
+rule = "PROC-04"
+impl = "crates/xtask/src/design/evidence.rs"
+command = "check"
+reason = "design check --run 校验 review.json 的六维、findings 与 not_checked"
+
+[checks."design/check"]
+kind = "ci"
+impl = "crates/xtask/src/design/evidence.rs"
+command = "check"
+reason = "before/after 的捕获哈希与 polish-log 由 check --run 校验；同时供 PROC-05 与 PROC-06 使用"
+
+[checks."design/promote"]
+kind = "ci"
+rule = "PROC-07"
+impl = "crates/xtask/src/design/promote.rs"
+command = "promote"
+
+[checks."design/coverage"]
+kind = "ci"
+rule = "PROC-09"
+impl = "crates/xtask/src/design/coverage.rs"
+command = "coverage"
+
+# 未被规则引用：PR-4 的 golden 更新门。当前由 selftest 的 12 号注入使用。
+[checks."design-golden/integrity"]
+kind = "golden"
+impl = "crates/xtask/src/design/evidence.rs"
+command = "check"
+reason = "committed 证据必须被索引且哈希一致；PR-4 把它接到 golden 更新流程"

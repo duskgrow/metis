@@ -1,11 +1,11 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
 };
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Render, RenderOnce,
-    SharedString, Subscription, WeakEntity, Window,
+    ScrollHandle, SharedString, Subscription, WeakEntity, Window,
     base::{Disableable as _, TestSupportExt as _},
     component::{
         button::{Button, ButtonVariants as _},
@@ -15,13 +15,16 @@ use gpui_kit::{
     },
     div,
     prelude::*,
+    px,
 };
+
+use metis::client::{CatalogModel, ModelRoute, ModelSelection};
 
 use super::{
     ApprovalDecision, ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
-    FocusAnchor, MainView, ModelSpec, QueueItemProjection, Region, SessionIntent, SessionKey,
+    FocusAnchor, MainView, QueueItemProjection, Region, SessionIntent, SessionKey,
     SessionPermissionPolicy, SessionProjection, StatsInput, ToolCallKey, ToolCallProjection,
-    Workbench, logical_id, session_id,
+    Workbench, approval_dock, host_bridge::PromptReceipt, logical_id, session_id,
 };
 use crate::workbench::stats::{ContextSegmentKind, StatsProjection};
 
@@ -35,22 +38,42 @@ enum StatsDomain {
 struct QueueItemState {
     id: String,
     input: Entity<TextareaState>,
+    retry: Option<QueueRetry>,
     _input_subscription: Subscription,
+}
+
+struct QueueRetry {
+    text: String,
+    request_id: String,
+}
+
+#[derive(Default)]
+enum QueueDispatch {
+    #[default]
+    Ready,
+    /// The preview recorded an intent without a live transport receipt.
+    Recorded,
+    Submitting {
+        text: String,
+    },
+    Paused {
+        text: String,
+        request_id: String,
+    },
 }
 
 struct ComposerSession {
     input: Entity<TextareaState>,
     queue: Vec<QueueItemState>,
-    /// Guards the window between handing a prompt to the transport and the Host
-    /// starting its turn: while it is set, a further idle projection is the same
-    /// idle period, not a new chance to hand over the next row.
-    dispatch_claim: bool,
+    dispatch: QueueDispatch,
+    body_scroll: ScrollHandle,
     queue_focus: FocusHandle,
     menu_focus: FocusHandle,
     stats_focus: BTreeMap<StatsDomain, FocusHandle>,
     approval_focus: FocusHandle,
-    model_id: Option<String>,
-    effort: Option<String>,
+    local_selection: Option<ModelSelection>,
+    submitted_draft: Option<String>,
+    draft_retry_id: Option<String>,
     next_queue_id: u64,
     open_stats: BTreeSet<StatsDomain>,
     _input_subscription: Subscription,
@@ -67,7 +90,10 @@ pub(super) struct Composer {
     execution: ExecutionState,
     approval: Option<ToolCallProjection>,
     permission: SessionPermissionPolicy,
-    models: Vec<ModelSpec>,
+    models: Rc<Vec<CatalogModel>>,
+    initial_selection: Option<ModelSelection>,
+    loading_models: bool,
+    prompt_pending: bool,
     stats: StatsInput,
     states: BTreeMap<SessionKey, ComposerSession>,
     feedback: Option<SharedString>,
@@ -78,7 +104,6 @@ pub(super) struct Composer {
 impl Composer {
     pub(super) fn new(
         projection: &SessionProjection,
-        connection: ConnectionState,
         parent: WeakEntity<Workbench>,
         effects: EffectHandler,
         window: &mut Window,
@@ -86,12 +111,15 @@ impl Composer {
     ) -> Self {
         let mut this = Self {
             session: projection.key.clone(),
-            connection,
+            connection: projection.connection,
             generation: projection.generation,
             execution: projection.execution,
-            approval: projection.pending_approval().cloned(),
+            approval: projection.decision_surface().cloned(),
             permission: projection.permission,
-            models: projection.models.clone(),
+            models: Rc::clone(&projection.models),
+            initial_selection: projection.initial_selection.clone(),
+            loading_models: projection.loading_models,
+            prompt_pending: projection.prompt_pending,
             stats: projection.stats.clone(),
             states: BTreeMap::new(),
             feedback: None,
@@ -105,7 +133,6 @@ impl Composer {
     pub(super) fn set_session(
         &mut self,
         projection: &SessionProjection,
-        connection: ConnectionState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -114,70 +141,83 @@ impl Composer {
         // A switch back to a known idle Session still hands its Queue head over.
         let dispatchable_session = self.states.contains_key(&projection.key);
         self.session = projection.key.clone();
-        self.connection = connection;
+        self.connection = projection.connection;
         self.generation = projection.generation;
         self.execution = projection.execution;
-        self.approval = projection.pending_approval().cloned();
+        self.approval = projection.decision_surface().cloned();
         self.permission = projection.permission;
         self.models.clone_from(&projection.models);
+        self.initial_selection
+            .clone_from(&projection.initial_selection);
+        self.loading_models = projection.loading_models;
+        self.prompt_pending = projection.prompt_pending;
         self.stats = projection.stats.clone();
         self.feedback = None;
         self.ensure_state(projection, window, cx);
         if dispatchable_session {
-            self.adopt_default_model(projection);
-            self.drain_queue(window, cx);
+            self.drain_queue(false, window, cx);
         }
         cx.notify();
     }
 
-    /// Hand at most the Queue head to the Host whenever the Session is
-    /// dispatchable. Level-triggered: every projection of an idle Session may
-    /// drain, and one claim then holds until the Host starts the turn.
-    fn drain_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The claim only guards the window between handing a prompt to the
-        // transport and the Host starting its turn. Once that window closes —
-        // the connection left Online, or a turn is in flight — the next idle
-        // projection may hand over the next row.
-        if (self.connection != ConnectionState::Online || !execution_is_idle(self.execution))
-            && let Some(state) = self.states.get_mut(&self.session)
+    fn can_dispatch(&self) -> bool {
+        self.connection == ConnectionState::Online
+            && self.approval.is_none()
+            && self.execution.is_idle()
+            && !self.prompt_pending
+    }
+
+    /// Hold one Queue head until the Host acknowledges its admission. After a
+    /// failed handoff, wait for the user so later idle events cannot replay it.
+    fn drain_queue(&mut self, retry: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.states.get_mut(&self.session) else {
+            return;
+        };
+        if (self.connection != ConnectionState::Online || !self.execution.is_idle())
+            && matches!(state.dispatch, QueueDispatch::Recorded)
         {
-            state.dispatch_claim = false;
+            state.dispatch = QueueDispatch::Ready;
         }
-        if self.connection != ConnectionState::Online
-            || self.approval.is_some()
-            || !execution_is_idle(self.execution)
-            || self
-                .states
-                .get(&self.session)
-                .is_none_or(|state| state.dispatch_claim)
-        {
+        if !self.can_dispatch() {
             return;
         }
-        // An empty or blank head is retried by a later projection: nothing was
-        // handed over, so no claim is taken.
         let Some(head) = self
             .queue_head(cx)
             .filter(|head| !head.text.trim().is_empty())
         else {
             return;
         };
-        let Some((model, effort)) = self.current_selection() else {
+        let dispatch = &self.states[&self.session].dispatch;
+        let retry_id = match dispatch {
+            QueueDispatch::Ready => head.retry_id,
+            QueueDispatch::Paused { text, request_id } if retry => {
+                (*text == head.text).then(|| request_id.clone())
+            }
+            _ => return,
+        };
+        let Some(selection) = self.current_selection() else {
             return;
         };
-        // No generation or observed-edge gate: an item leaves the Queue the
-        // moment its prompt is handed to the transport, so a reconnect or a
-        // session switch cannot replay it and only never-submitted items drain.
         let result = (self.effects.borrow_mut())(SessionIntent::Send {
             session: self.session.clone(),
-            text: head.text,
-            model,
-            effort,
+            generation: self.generation,
+            text: head.text.clone(),
+            selection: selection.clone(),
+            retry_id,
         });
+        let session = self.session.clone();
         match result {
+            EffectResult::PromptSubmitted => {
+                self.prompt_pending = true;
+                if let Some(state) = self.states.get_mut(&session) {
+                    state.dispatch = QueueDispatch::Submitting { text: head.text };
+                }
+                cx.notify();
+            }
             EffectResult::Recorded => {
-                self.remove_dispatched_item(&head.id, window, cx);
-                if let Some(state) = self.states.get_mut(&self.session) {
-                    state.dispatch_claim = true;
+                self.remove_dispatched_item(&session, &head.id, window, cx);
+                if let Some(state) = self.states.get_mut(&session) {
+                    state.dispatch = QueueDispatch::Recorded;
                 }
             }
             // Unavailable also covers a bounded transport channel that was
@@ -203,33 +243,17 @@ impl Composer {
         }
     }
 
-    /// A Session first seen without any Model offer keeps no selection; adopt
-    /// the projection's default once Models appear so the Queue can drain. An
-    /// explicit selection is never replaced.
-    fn adopt_default_model(&mut self, projection: &SessionProjection) {
-        let Some(state) = self.states.get_mut(&self.session) else {
-            return;
-        };
-        if state.model_id.is_some() {
-            return;
-        }
-        let model = projection
-            .initial_model
-            .as_ref()
-            .and_then(|model_id| projection.models.iter().find(|model| &model.id == model_id))
-            .or_else(|| projection.models.first());
-        let Some(model) = model else {
-            return;
-        };
-        state.model_id = Some(model.id.clone());
-        state.effort.clone_from(&model.default_effort);
-    }
-
     fn queue_head(&self, cx: &App) -> Option<QueueHead> {
         let head = self.states.get(&self.session)?.queue.first()?;
+        let text = head.input.read(cx).value().to_string();
         Some(QueueHead {
             id: head.id.clone(),
-            text: head.input.read(cx).value().to_string(),
+            retry_id: head
+                .retry
+                .as_ref()
+                .filter(|retry| retry.text == text)
+                .map(|retry| retry.request_id.clone()),
+            text,
         })
     }
 
@@ -237,6 +261,7 @@ impl Composer {
         session: &SessionKey,
         item: &QueueItemProjection,
         parent: WeakEntity<Workbench>,
+        retry_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> QueueItemState {
@@ -285,6 +310,10 @@ impl Composer {
         QueueItemState {
             id: item.id.clone(),
             input,
+            retry: retry_id.map(|request_id| QueueRetry {
+                text: item.text.clone(),
+                request_id,
+            }),
             _input_subscription: subscription,
         }
     }
@@ -347,7 +376,14 @@ impl Composer {
 
         let subscription_key = key.clone();
         let input_subscription = cx.subscribe(&input, move |this, _, event, cx| match event {
-            InputEvent::Change | InputEvent::Blur => cx.notify(),
+            InputEvent::Change => {
+                if let Some(state) = this.states.get_mut(&subscription_key) {
+                    state.submitted_draft = None;
+                    state.draft_retry_id = None;
+                }
+                cx.notify();
+            }
+            InputEvent::Blur => cx.notify(),
             InputEvent::Focus => {
                 let anchor = FocusAnchor::new(
                     MainView::Session(subscription_key.clone()),
@@ -389,18 +425,7 @@ impl Composer {
                 });
             });
         let (queue_focus, queue_focus_subscription) = Self::queue_focus_scope(window, cx);
-        let initial_model = projection
-            .initial_model
-            .clone()
-            .or_else(|| projection.models.first().map(|model| model.id.clone()));
-        let (model_id, effort) = initial_model.map_or((None, None), |model_id| {
-            let effort = projection
-                .models
-                .iter()
-                .find(|model| model.id == model_id)
-                .and_then(|model| model.default_effort.clone());
-            (Some(model_id), effort)
-        });
+
         let stats_focus = [
             StatsDomain::Activity,
             StatsDomain::Usage,
@@ -412,21 +437,24 @@ impl Composer {
         let queue = projection
             .queue
             .iter()
-            .map(|item| Self::new_queue_item(&key, item, self.parent.clone(), window, cx))
+            .map(|item| Self::new_queue_item(&key, item, self.parent.clone(), None, window, cx))
             .collect();
+        let next_queue_id = next_queue_id(&key, &projection.queue);
         self.states.insert(
             key,
             ComposerSession {
                 input,
                 queue,
-                dispatch_claim: false,
+                dispatch: QueueDispatch::Ready,
+                body_scroll: ScrollHandle::new(),
                 queue_focus,
                 menu_focus: cx.focus_handle(),
                 stats_focus,
                 approval_focus,
-                model_id,
-                effort,
-                next_queue_id: 0,
+                local_selection: None,
+                submitted_draft: None,
+                draft_retry_id: None,
+                next_queue_id,
                 open_stats: BTreeSet::new(),
                 _input_subscription: input_subscription,
                 _queue_focus_subscription: queue_focus_subscription,
@@ -442,6 +470,13 @@ impl Composer {
             .expect("current Composer state")
             .input
             .clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn body_scroll(&self) -> Option<&ScrollHandle> {
+        self.states
+            .get(&self.session)
+            .map(|state| &state.body_scroll)
     }
 
     pub(super) fn menu_focus(&self, _: &App) -> FocusHandle {
@@ -496,26 +531,25 @@ impl Composer {
         })
     }
 
-    // Queue contents are client-local, so injected snapshots must not erase edits.
-    pub(super) fn apply_local_queues(&self, projection: &mut super::WorkbenchProjection, cx: &App) {
-        for session in &mut projection.sessions {
-            if let Some(queue) = self.queue_snapshot(&session.key, cx) {
-                session.queue = queue;
-            }
+    // Queue contents are client-local; a Host snapshot cannot replace them.
+    pub(super) fn apply_local_queue(&self, session: &mut SessionProjection, cx: &App) {
+        if let Some(queue) = self.queue_snapshot(&session.key, cx) {
+            session.queue = queue;
         }
     }
 
     fn schedule_queue_sync(
         &self,
+        session: &SessionKey,
         removed_item: Option<String>,
         focus_item: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(queue) = self.queue_snapshot(&self.session, cx) else {
+        let Some(queue) = self.queue_snapshot(session, cx) else {
             return;
         };
-        let session = self.session.clone();
+        let session = session.clone();
         let parent = self.parent.clone();
         window.defer(cx, move |window, cx| {
             if let Some(parent) = parent.upgrade() {
@@ -533,6 +567,13 @@ impl Composer {
         let Some(index) = state.queue.iter().position(|item| item.id == item_id) else {
             return;
         };
+        if index == 0 && matches!(state.dispatch, QueueDispatch::Submitting { .. }) {
+            return;
+        }
+        let resume = index == 0 && matches!(state.dispatch, QueueDispatch::Paused { .. });
+        if resume {
+            state.dispatch = QueueDispatch::Ready;
+        }
         state.queue.remove(index);
         let focus_item = state
             .queue
@@ -541,7 +582,16 @@ impl Composer {
             .map(|item| item.id.clone());
         // Cancel is a user action on the focused row, so focus lands on the row
         // that takes its place, seeded from the removed anchor.
-        self.schedule_queue_sync(Some(item_id.to_owned()), focus_item, window, cx);
+        self.schedule_queue_sync(
+            &self.session,
+            Some(item_id.to_owned()),
+            focus_item,
+            window,
+            cx,
+        );
+        if resume {
+            self.drain_queue(false, window, cx);
+        }
         cx.notify();
     }
 
@@ -550,18 +600,19 @@ impl Composer {
     /// focus from the Composer draft.
     fn remove_dispatched_item(
         &mut self,
+        session: &SessionKey,
         item_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(state) = self.states.get_mut(&self.session) else {
+        let Some(state) = self.states.get_mut(session) else {
             return;
         };
         let Some(index) = state.queue.iter().position(|item| item.id == item_id) else {
             return;
         };
         state.queue.remove(index);
-        self.schedule_queue_sync(None, None, window, cx);
+        self.schedule_queue_sync(session, None, None, window, cx);
         cx.notify();
     }
 
@@ -574,25 +625,60 @@ impl Composer {
             .find_map(|item| (item.id == item_id).then(|| item.input.clone()))
     }
 
-    fn current_selection(&self) -> Option<(String, Option<String>)> {
-        let state = self.states.get(&self.session)?;
-        let model_id = state.model_id.clone()?;
-        let model = self.models.iter().find(|model| model.id == model_id)?;
-        let effort = if model.efforts.is_empty() {
-            None
-        } else {
-            let effort = state.effort.as_ref().or(model.default_effort.as_ref())?;
-            if !model.efforts.contains(effort) {
-                return None;
-            }
-            Some(effort.clone())
+    fn preferred_selection(&self) -> Option<&ModelSelection> {
+        self.states
+            .get(&self.session)?
+            .local_selection
+            .as_ref()
+            .or(self.initial_selection.as_ref())
+    }
+
+    fn current_selection(&self) -> Option<&ModelSelection> {
+        self.preferred_selection()
+            .filter(|selection| self.models.iter().any(|model| model.supports(selection)))
+    }
+
+    pub(super) fn settle_prompt(
+        &mut self,
+        receipt: PromptReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.states.get_mut(&receipt.session) else {
+            return;
         };
-        Some((model_id, effort))
+        if matches!(state.dispatch, QueueDispatch::Submitting { .. }) {
+            let QueueDispatch::Submitting { text } = std::mem::take(&mut state.dispatch) else {
+                unreachable!("matched a submitting Queue")
+            };
+            if receipt.accepted {
+                if let Some(item) = state.queue.first() {
+                    let id = item.id.clone();
+                    self.remove_dispatched_item(&receipt.session, &id, window, cx);
+                }
+            } else {
+                state.dispatch = QueueDispatch::Paused {
+                    text,
+                    request_id: receipt.request_id,
+                };
+            }
+        } else if let Some(text) = state.submitted_draft.take()
+            && state.input.read(cx).value().as_ref() == text
+        {
+            if receipt.accepted {
+                state.draft_retry_id = None;
+                state
+                    .input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            } else {
+                state.draft_retry_id = Some(receipt.request_id);
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn prune(&mut self, live: &BTreeSet<SessionKey>) {
         self.states.retain(|key, _| live.contains(key));
-        self.feedback = None;
     }
 
     pub(super) fn show_notices(&mut self, notices: &[String], cx: &mut Context<Self>) {
@@ -612,28 +698,40 @@ impl Composer {
         self.states.len()
     }
 
-    fn select_model(&mut self, model_id: &str, cx: &mut Context<Self>) {
-        let Some(model) = self.models.iter().find(|model| model.id == model_id) else {
+    fn select_model(&mut self, route: &ModelRoute, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.models.iter().find(|model| &model.route == route) else {
             return;
         };
-        if let Some(state) = self.states.get_mut(&self.session) {
-            state.model_id = Some(model.id.clone());
-            state.effort.clone_from(&model.default_effort);
-            cx.notify();
+        self.choose(
+            ModelSelection {
+                route: route.clone(),
+                effort: model.default_effort.clone(),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn select_effort(
+        &mut self,
+        selection: &ModelSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .preferred_selection()
+            .is_some_and(|current| current.route == selection.route)
+            && self.models.iter().any(|model| model.supports(selection))
+        {
+            self.choose(selection.clone(), window, cx);
         }
     }
 
-    fn select_effort(&mut self, effort: &str, cx: &mut Context<Self>) {
-        let Some(state) = self.states.get_mut(&self.session) else {
-            return;
-        };
-        let valid = state
-            .model_id
-            .as_ref()
-            .and_then(|model_id| self.models.iter().find(|model| &model.id == model_id))
-            .is_some_and(|model| model.efforts.iter().any(|item| item == effort));
-        if valid {
-            state.effort = Some(effort.to_owned());
+    fn choose(&mut self, selection: ModelSelection, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = self.states.get_mut(&self.session) {
+            state.local_selection = Some(selection);
+            self.feedback = None;
+            self.drain_queue(false, window, cx);
             cx.notify();
         }
     }
@@ -647,6 +745,20 @@ impl Composer {
             }
             cx.notify();
         }
+    }
+
+    /// Forward a dock source request to the owning Workbench, which owns the
+    /// timeline lookup and focus restoration.
+    pub(super) fn reveal_tool_call(
+        &mut self,
+        call: &ToolCallKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(parent) = self.parent.upgrade() else {
+            return;
+        };
+        parent.update(cx, |parent, cx| parent.reveal_tool_call(call, window, cx));
     }
 
     pub(super) fn decide(
@@ -676,7 +788,7 @@ impl Composer {
                 "Approval intent recorded locally; Host acceptance and execution remain unknown."
                     .into()
             }
-            EffectResult::Unavailable => {
+            EffectResult::Unavailable | EffectResult::PromptSubmitted => {
                 "No Host connection is attached; the approval was not sent.".into()
             }
         });
@@ -684,19 +796,25 @@ impl Composer {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selection = self.current_selection();
+        let selection = self.current_selection().cloned();
         let Some(state) = self.states.get_mut(&self.session) else {
             return;
         };
         let input = state.input.clone();
         let text = input.read(cx).value().to_string();
-        let Some(action) = primary_action(
+        let action = primary_action(
             self.connection,
             self.execution,
             self.approval.is_some(),
             selection.is_some(),
             &text,
-        ) else {
+        );
+        if state.submitted_draft.is_some()
+            || (action == Some(ComposerAction::Send) && self.prompt_pending)
+        {
+            return;
+        }
+        let Some(action) = action else {
             self.feedback = Some(if self.connection == ConnectionState::Offline {
                 "Offline: Send and Queue are unavailable; the draft is preserved.".into()
             } else if text.trim().is_empty() {
@@ -707,59 +825,68 @@ impl Composer {
             cx.notify();
             return;
         };
-        let (model, effort) = selection.expect("primary action requires a valid model");
+        let selection = selection.expect("primary action requires a valid model");
+        let queued_retry_id = state.draft_retry_id.clone();
         let (intent, queued_item) = match action {
             ComposerAction::Send => (
                 SessionIntent::Send {
                     session: self.session.clone(),
-                    text,
-                    model,
-                    effort,
+                    generation: self.generation,
+                    text: text.clone(),
+                    selection,
+                    retry_id: state.draft_retry_id.clone(),
                 },
                 None,
             ),
             ComposerAction::Queue => {
-                let id = loop {
-                    state.next_queue_id += 1;
-                    let id = format!(
-                        "{}:queue-intent:{}",
-                        session_id(&self.session),
-                        state.next_queue_id
-                    );
-                    if !state.queue.iter().any(|item| item.id == id) {
-                        break id;
-                    }
+                let id = allocate_queue_id(&self.session, state);
+                let item = QueueItemProjection {
+                    id,
+                    text: text.clone(),
                 };
-                let item = QueueItemProjection { id, text };
                 (
                     SessionIntent::Queue {
                         item_id: item.id.clone(),
                         session: self.session.clone(),
                         text: item.text.clone(),
-                        model,
-                        effort,
+                        selection,
                     },
                     Some(item),
                 )
             }
         };
         let result = (self.effects.borrow_mut())(intent);
-        let recorded = match result {
-            EffectResult::Recorded => true,
-            EffectResult::Unavailable => false,
-        };
-        if recorded && let Some(item) = queued_item {
+        if result == EffectResult::PromptSubmitted {
+            self.prompt_pending = true;
+            state.submitted_draft = Some(text);
+        }
+        if result == EffectResult::Recorded
+            && let Some(item) = queued_item
+        {
+            state.draft_retry_id = None;
             input.update(cx, |input, cx| input.set_value("", window, cx));
-            let item = Self::new_queue_item(&self.session, &item, self.parent.clone(), window, cx);
+            let retry_id = queued_retry_id;
+            let item = Self::new_queue_item(
+                &self.session,
+                &item,
+                self.parent.clone(),
+                retry_id,
+                window,
+                cx,
+            );
             if let Some(state) = self.states.get_mut(&self.session) {
                 state.queue.push(item);
             }
-            self.schedule_queue_sync(None, None, window, cx);
+            self.schedule_queue_sync(&self.session, None, None, window, cx);
         }
-        self.feedback = Some(if recorded {
-            "Intent recorded locally; no Host acceptance or execution is claimed.".into()
-        } else {
-            "No Host connection is attached; the draft was not sent.".into()
+        self.feedback = Some(match result {
+            EffectResult::Recorded => {
+                "Intent recorded locally; no Host acceptance or execution is claimed.".into()
+            }
+            EffectResult::PromptSubmitted => "Submitting to the Host…".into(),
+            EffectResult::Unavailable => {
+                "The prompt was not submitted; the draft is preserved.".into()
+            }
         });
         cx.notify();
     }
@@ -777,9 +904,10 @@ impl Render for Composer {
             .resolved()
             .clone();
         let Some(state) = self.states.get(&self.session) else {
-            return div();
+            return div().into_any_element();
         };
         let input = state.input.clone();
+        let body_scroll = state.body_scroll.clone();
         let draft = input.read(cx).value().to_string();
         let selection = self.current_selection();
         let action_kind = action_kind(self.execution, self.approval.is_some());
@@ -790,13 +918,19 @@ impl Render for Composer {
             selection.is_some(),
             &draft,
         );
-        let model_id = state.model_id.clone();
-        let effort = state.effort.clone();
+        let submit_disabled = action.is_none()
+            || state.submitted_draft.is_some()
+            || (action_kind == ComposerAction::Send && self.prompt_pending);
+        let preferred = self.preferred_selection().cloned();
         let menu_focus = state.menu_focus.clone();
         let queue_focus = state.queue_focus.clone();
         let stats_focus = state.stats_focus.clone();
         let open_stats = state.open_stats.clone();
         let parent = self.parent.upgrade().expect("composer owner is alive");
+        let body_cap = parent.read(cx).composer_body_cap(
+            window.viewport_size().height.into(),
+            self.approval.is_some(),
+        );
         let menu_listener = window.listener_for(&parent, |this, open: &bool, window, cx| {
             this.model_menu_changed(*open, window, cx);
         });
@@ -814,323 +948,384 @@ impl Render for Composer {
             .map(|item| (item.id.clone(), item.input.clone()))
             .collect::<Vec<_>>();
         let queue_len = queue.len();
+        let queue_submitting = matches!(state.dispatch, QueueDispatch::Submitting { .. });
+        let queue_paused = matches!(state.dispatch, QueueDispatch::Paused { .. });
+        let queue_can_retry = self.can_dispatch()
+            && selection.is_some()
+            && queue
+                .first()
+                .is_some_and(|(_, input)| !input.read(cx).value().trim().is_empty());
         let feedback = self.feedback.clone();
         let approval_dock = self.approval.clone().map(|call| {
-            let call_id = call.key.call_id.clone();
-            let focus = state.approval_focus.clone();
-            let expected_generation = self.generation;
             let can_approve = self.connection == ConnectionState::Online
                 && call.key.session == self.session
                 && matches!(call.approval, ApprovalState::Pending);
-            let allow_call = call.key.clone();
-            let reject_call = call.key.clone();
-            let source_call = call.key.clone();
-            let heading = if matches!(call.approval, ApprovalState::Submitting) {
-                "Approval for this tool call · Submitting"
-            } else {
-                "Approval for this tool call"
-            };
-            div()
-                .id(format!("approval-dock-{call_id}"))
-                .test_support()
-                .flex()
-                .items_start()
-                .gap_2()
-                .py_2()
-                .border_t_1()
-                .border_color(tokens.metis.border_subtle)
-                .track_focus(&focus)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_color(tokens.projected.muted_foreground)
-                                .child(Label::new(heading)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_color(tokens.metis.foreground_secondary)
-                                        .child(Label::new(format!(
-                                            "{}\n{}",
-                                            call.title, call.arguments
-                                        ))),
-                                )
-                                .child(
-                                    Button::new(format!("approval-source-{call_id}"))
-                                        .ghost()
-                                        .label("View tool call")
-                                        .dropdown_caret(true)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if let Some(parent) = this.parent.upgrade() {
-                                                parent.update(cx, |parent, cx| {
-                                                    parent.reveal_tool_call(
-                                                        &source_call,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            }
-                                        })),
-                                ),
-                        )
-                        .children(call.cwd.clone().map(|cwd| {
-                            div()
-                                .id(format!("approval-cwd-{call_id}"))
-                                .test_support()
-                                .text_color(tokens.projected.muted_foreground)
-                                .child(Label::new(format!("cwd {cwd}")))
-                        }))
-                        .children(call.reason.clone().map(|reason| {
-                            div()
-                                .id(format!("approval-reason-{call_id}"))
-                                .test_support()
-                                .text_color(tokens.metis.foreground_secondary)
-                                .child(Label::new(reason.as_ref()))
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            Button::new(format!("approval-reject-{call_id}"))
-                                .label("Reject")
-                                .disabled(!can_approve)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.decide(
-                                        reject_call.clone(),
-                                        ApprovalDecision::Reject,
-                                        expected_generation,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new(format!("approval-allow-{call_id}"))
-                                .primary()
-                                .label("Allow once")
-                                .disabled(!can_approve)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.decide(
-                                        allow_call.clone(),
-                                        ApprovalDecision::AllowOnce,
-                                        expected_generation,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
+            approval_dock::DockContext {
+                heading: approval_dock::heading(call.approval),
+                notice: approval_dock::unavailable_notice(
+                    self.connection,
+                    call.approval,
+                    can_approve,
+                ),
+                show_source: self.connection == ConnectionState::Online
+                    && matches!(call.approval, ApprovalState::Pending | ApprovalState::Stale),
+                call,
+                generation: self.generation,
+                can_approve,
+                focus: state.approval_focus.clone(),
+                tokens: tokens.clone(),
+            }
         });
 
         div()
+            .id("session-composer")
+            .test_support()
+            .flex()
             .flex_col()
+            .w_full()
             .gap_2()
             .py_2()
             .text_color(tokens.projected.foreground)
             .text_size(tokens.metis.metadata_font_size)
-            .on_action(cx.listener(|this, action: &SelectModel, _, cx| {
-                this.select_model(&action.0, cx);
+            .on_action(cx.listener(|this, action: &SelectModel, window, cx| {
+                if action.session == this.session && action.generation == this.generation {
+                    this.select_model(&action.route, window, cx);
+                }
             }))
-            .on_action(cx.listener(|this, action: &SelectEffort, _, cx| {
-                this.select_effort(&action.0, cx);
+            .on_action(cx.listener(|this, action: &SelectEffort, window, cx| {
+                if action.session == this.session && action.generation == this.generation {
+                    this.select_effort(&action.selection, window, cx);
+                }
             }))
-            .children(approval_dock)
-            .children((!queue.is_empty()).then(|| {
-                div()
-                    .id("session-queue")
-                    .test_support()
-                    .flex_col()
-                    .gap_2()
-                    .track_focus(&queue_focus)
-                    .child(Label::new(format!("Queue · {queue_len}")))
-                    .children(queue.into_iter().map(|(item_id, input)| {
-                        let cancel_id = item_id.clone();
-                        div()
-                            .id(format!("queue-item:{item_id}"))
-                            .test_support()
-                            .flex()
-                            .items_start()
-                            .gap_2()
-                            .p_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(tokens.projected.border)
-                            .bg(tokens.metis.code_surface)
-                            .child(
-                                div()
-                                    .id(format!("queue-editor:{item_id}"))
-                                    .test_support()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Textarea::new(&input).w_full().bordered(false)),
-                            )
-                            .child(
-                                Button::new(format!("queue-cancel:{item_id}"))
-                                    .label("Cancel")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.cancel_queue_item(&cancel_id, window, cx);
-                                    })),
-                            )
-                    }))
-            }))
-            .children(feedback.map(|feedback| {
-                div()
-                    .id("composer-feedback")
-                    .test_support()
-                    .text_color(tokens.metis.foreground_secondary)
-                    .child(Label::new(feedback))
-            }))
+            .children(approval_dock.map(|dock| approval_dock::render(&dock, cx)))
             .child(
                 div()
-                    .id("composer-card")
+                    .id("session-composer-body-region")
                     .test_support()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(tokens.projected.border)
-                    .bg(tokens.projected.popover)
                     .child(
                         div()
-                            .id("composer-editor")
+                            .id("session-composer-body")
                             .test_support()
-                            .child(Textarea::new(&input).w_full().bordered(false)),
-                    )
-                    .child(
-                        div()
-                            .id("composer-toolbar")
-                            .test_support()
-                            .flex()
-                            .items_center()
+                            .max_h(px(body_cap))
+                            .overflow_y_scroll()
+                            .track_scroll(&body_scroll)
+                            .flex_col()
                             .gap_2()
-                            .child(div().text_color(tokens.metis.foreground_secondary).child(
-                                Label::new(match self.permission {
-                                    SessionPermissionPolicy::AskEachTime => "Ask each time",
-                                }),
-                            ))
-                            .child(div().flex_1())
-                            .child(ModelEffortControl {
-                                models: self.models.clone(),
-                                model_id,
-                                effort,
-                                focus: menu_focus,
-                                on_open_change: Rc::new(move |open, window, cx| {
-                                    menu_listener(open, window, cx);
-                                }),
-                            })
+                            .children((!queue.is_empty()).then(|| {
+                                div()
+                                    .id("session-queue")
+                                    .test_support()
+                                    .flex_col()
+                                    .gap_2()
+                                    .track_focus(&queue_focus)
+                                    .child(Label::new(format!("Queue · {queue_len}")))
+                                    .children(queue.into_iter().enumerate().map(
+                                        |(index, (item_id, input))| {
+                                            let submitting = index == 0 && queue_submitting;
+                                            let paused = index == 0 && queue_paused;
+                                            let cancel_id = item_id.clone();
+                                            div()
+                                                .id(format!("queue-item:{item_id}"))
+                                                .test_support()
+                                                .flex()
+                                                .items_start()
+                                                .gap_2()
+                                                .p_1()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(tokens.projected.border)
+                                                .bg(tokens.metis.code_surface)
+                                                .child(
+                                                    div()
+                                                        .id(format!("queue-editor:{item_id}"))
+                                                        .test_support()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child(
+                                                            Textarea::new(&input)
+                                                                .w_full()
+                                                                .bordered(false)
+                                                                .disabled(submitting),
+                                                        ),
+                                                )
+                                                .children(
+                                                    submitting.then(|| Label::new("Submitting…")),
+                                                )
+                                                .children(paused.then(|| {
+                                                    Button::new("queue-retry")
+                                                        .label("Retry")
+                                                        .disabled(!queue_can_retry)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.drain_queue(true, window, cx);
+                                                            },
+                                                        ))
+                                                }))
+                                                .child(
+                                                    Button::new(format!("queue-cancel:{item_id}"))
+                                                        .label("Cancel")
+                                                        .disabled(submitting)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.cancel_queue_item(
+                                                                    &cancel_id, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                        },
+                                    ))
+                            }))
+                            .children(feedback.map(|feedback| {
+                                div()
+                                    .id("composer-feedback")
+                                    .test_support()
+                                    .text_color(tokens.metis.foreground_secondary)
+                                    .child(Label::new(feedback))
+                            }))
                             .child(
-                                Button::new("composer-submit")
-                                    .ghost()
-                                    .label(match action_kind {
-                                        ComposerAction::Send => "Send",
-                                        ComposerAction::Queue => "Queue",
-                                    })
-                                    .disabled(action.is_none())
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.submit(window, cx)),
+                                div()
+                                    .id("composer-card")
+                                    .test_support()
+                                    .flex_col()
+                                    .gap_1()
+                                    .p_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(tokens.projected.border)
+                                    .bg(tokens.projected.popover)
+                                    .child(
+                                        div()
+                                            .id("composer-editor")
+                                            .test_support()
+                                            .child(Textarea::new(&input).w_full().bordered(false)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("composer-toolbar")
+                                            .test_support()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_color(tokens.metis.foreground_secondary)
+                                                    .child(Label::new(match self.permission {
+                                                        SessionPermissionPolicy::AskEachTime => {
+                                                            "Ask each time"
+                                                        }
+                                                    })),
+                                            )
+                                            .child(div().flex_1())
+                                            .child(ModelEffortControl {
+                                                models: Rc::clone(&self.models),
+                                                preferred,
+                                                loading: self.loading_models,
+                                                session: self.session.clone(),
+                                                generation: self.generation,
+                                                focus: menu_focus,
+                                                on_open_change: Rc::new(move |open, window, cx| {
+                                                    menu_listener(open, window, cx);
+                                                }),
+                                            })
+                                            .child(
+                                                Button::new("composer-submit")
+                                                    .ghost()
+                                                    .label(match action_kind {
+                                                        ComposerAction::Send => "Send",
+                                                        ComposerAction::Queue => "Queue",
+                                                    })
+                                                    .disabled(submit_disabled)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.submit(window, cx);
+                                                        },
+                                                    )),
+                                            ),
                                     ),
                             ),
                     ),
             )
             .children(stats_dock)
+            .into_any_element()
     }
 }
 
 #[derive(Clone, Debug, PartialEq, gpui_kit::Action)]
 #[action(namespace = metis_workbench, no_json)]
-struct SelectModel(String);
+struct SelectModel {
+    session: SessionKey,
+    generation: u64,
+    route: ModelRoute,
+}
 
 #[derive(Clone, Debug, PartialEq, gpui_kit::Action)]
 #[action(namespace = metis_workbench, no_json)]
-struct SelectEffort(String);
+struct SelectEffort {
+    session: SessionKey,
+    generation: u64,
+    selection: ModelSelection,
+}
 
 #[derive(gpui_kit::IntoElement)]
 struct ModelEffortControl {
-    models: Vec<ModelSpec>,
-    model_id: Option<String>,
-    effort: Option<String>,
+    models: Rc<Vec<CatalogModel>>,
+    preferred: Option<ModelSelection>,
+    loading: bool,
+    session: SessionKey,
+    generation: u64,
     focus: FocusHandle,
     on_open_change: OpenChangeHandler,
 }
 
+impl ModelEffortControl {
+    fn trigger_label(&self) -> String {
+        let current = self.preferred.as_ref().and_then(|selection| {
+            self.models
+                .iter()
+                .find(|model| model.route == selection.route)
+        });
+        let model_name = current.map_or_else(
+            || {
+                if self.loading {
+                    "Loading models…"
+                } else if self.models.is_empty() || self.preferred.is_some() {
+                    "Model unavailable"
+                } else {
+                    "Select model"
+                }
+                .to_owned()
+            },
+            |model| {
+                model_label(
+                    model,
+                    self.models
+                        .iter()
+                        .any(|other| other.route != model.route && other.name == model.name),
+                )
+            },
+        );
+        let selected_effort = self
+            .preferred
+            .as_ref()
+            .and_then(|selection| selection.effort.as_deref());
+        let effort_label = current
+            .filter(|model| !model.efforts.is_empty())
+            .map(
+                |model| match selected_effort.or(model.default_effort.as_deref()) {
+                    Some(id) => model
+                        .efforts
+                        .iter()
+                        .find(|effort| effort.id == id)
+                        .map_or("Select effort", |effort| effort.name.as_str()),
+                    None => "Default",
+                },
+            );
+        match effort_label {
+            Some(effort) => format!("{model_name} + {effort}"),
+            None => model_name,
+        }
+    }
+}
+
 impl RenderOnce for ModelEffortControl {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let current = self
-            .model_id
-            .as_ref()
-            .and_then(|id| self.models.iter().find(|model| &model.id == id));
-        let model_label = current.map_or("Model unavailable", |model| model.label.as_str());
-        let effort_label = current.and_then(|model| {
-            if model.efforts.is_empty() {
-                None
-            } else {
-                self.effort.as_deref().or(model.default_effort.as_deref())
-            }
-        });
-        let label = effort_label.map_or_else(
-            || model_label.to_owned(),
-            |effort| format!("{model_label} + {effort}"),
-        );
-        let models = self.models.clone();
-        let selected_model = self.model_id.clone();
-        let selected_effort = self.effort.clone();
-        let current_efforts = current.map(|model| model.efforts.clone());
+        let label = self.trigger_label();
+        let disabled = self.models.is_empty();
+        let models = self.models;
+        let preferred = self.preferred;
+        let session = self.session;
+        let generation = self.generation;
         let action_context = self.focus.clone();
         let on_open_change = self.on_open_change;
         Button::new("model-effort")
             .ghost()
             .label(label)
             .dropdown_caret(true)
-            .disabled(current.is_none())
+            .disabled(disabled)
             .track_focus(&self.focus)
             .dropdown_menu(move |menu, window, cx| {
-                let models = models.clone();
-                let selected_model = selected_model.clone();
-                let selected_effort = selected_effort.clone();
+                let model_rows = Rc::clone(&models);
+                let model_session = session.clone();
+                let selected_route = preferred.as_ref().map(|selection| selection.route.clone());
+                let checked_route = selected_route.clone();
                 let menu = menu.action_context(action_context.clone()).submenu(
                     "Model",
                     window,
                     cx,
                     move |menu, _, _| {
-                        models.iter().fold(menu, |menu, model| {
+                        let mut names = HashMap::new();
+                        for model in model_rows.iter() {
+                            *names.entry(model.name.as_str()).or_insert(0usize) += 1;
+                        }
+                        model_rows.iter().fold(menu, |menu, model| {
                             menu.menu_with_check(
-                                model.label.clone(),
-                                selected_model.as_ref() == Some(&model.id),
-                                Box::new(SelectModel(model.id.clone())),
+                                model_label(model, names[model.name.as_str()] > 1),
+                                checked_route.as_ref() == Some(&model.route),
+                                Box::new(SelectModel {
+                                    session: model_session.clone(),
+                                    generation,
+                                    route: model.route.clone(),
+                                }),
                             )
                         })
                     },
                 );
-                if let Some(efforts) = current_efforts
-                    .clone()
-                    .filter(|efforts| !efforts.is_empty())
-                {
-                    menu.submenu("Effort", window, cx, move |menu, _, _| {
-                        efforts.iter().fold(menu, |menu, effort| {
-                            menu.menu_with_check(
-                                effort.clone(),
-                                selected_effort.as_ref() == Some(effort),
-                                Box::new(SelectEffort(effort.clone())),
-                            )
+                let Some(model) = selected_route
+                    .and_then(|route| models.iter().find(|model| model.route == route))
+                    .filter(|model| !model.efforts.is_empty())
+                else {
+                    return menu;
+                };
+                let selected_effort = preferred
+                    .as_ref()
+                    .and_then(|selection| selection.effort.clone())
+                    .or_else(|| model.default_effort.clone());
+                let route = model.route.clone();
+                let efforts = model.efforts.clone();
+                let has_default = model.default_effort.is_some();
+                let effort_session = session.clone();
+                menu.submenu("Effort", window, cx, move |menu, _, _| {
+                    let effort_action = |effort| {
+                        Box::new(SelectEffort {
+                            session: effort_session.clone(),
+                            generation,
+                            selection: ModelSelection {
+                                route: route.clone(),
+                                effort,
+                            },
                         })
+                    };
+                    let menu = if has_default {
+                        menu
+                    } else {
+                        menu.menu_with_check(
+                            "Default",
+                            selected_effort.is_none(),
+                            effort_action(None),
+                        )
+                    };
+                    efforts.iter().fold(menu, |menu, effort| {
+                        menu.menu_with_check(
+                            effort.name.clone(),
+                            selected_effort.as_ref() == Some(&effort.id),
+                            effort_action(Some(effort.id.clone())),
+                        )
                     })
-                } else {
-                    menu
-                }
+                })
             })
             .on_open_change(move |open, window, cx| on_open_change(open, window, cx))
+    }
+}
+
+fn model_label(model: &CatalogModel, duplicate: bool) -> String {
+    if duplicate {
+        format!(
+            "{} · {}/{}",
+            model.name, model.route.provider, model.route.model
+        )
+    } else {
+        model.name.clone()
     }
 }
 
@@ -1262,21 +1457,29 @@ fn stats_disclosure(
 
 struct QueueHead {
     id: String,
+    retry_id: Option<String>,
     text: String,
 }
 
-/// States in which the Host has no turn in flight. `Unknown` is excluded on
-/// purpose: an unknown Host state may still be executing, so submitting there
-/// would race the Host instead of waiting for the turn to end — fail closed.
-/// Manual Send stays available in `Unknown` because a human can judge the
-/// state; automated dispatch must not.
-fn execution_is_idle(execution: ExecutionState) -> bool {
-    matches!(
-        execution,
-        ExecutionState::NotExecuted
-            | ExecutionState::Succeeded
-            | ExecutionState::Failed
-            | ExecutionState::Stopped
+fn next_queue_id(session: &SessionKey, queue: &[QueueItemProjection]) -> u64 {
+    let prefix = format!("{}:queue-intent:", session_id(session));
+    queue
+        .iter()
+        .filter_map(|item| {
+            item.id
+                .strip_prefix(&prefix)
+                .and_then(|suffix| suffix.parse::<u64>().ok())
+        })
+        .max()
+        .unwrap_or_default()
+}
+
+fn allocate_queue_id(session: &SessionKey, state: &mut ComposerSession) -> String {
+    state.next_queue_id += 1;
+    format!(
+        "{}:queue-intent:{}",
+        session_id(session),
+        state.next_queue_id
     )
 }
 
@@ -1298,7 +1501,8 @@ pub(super) fn primary_action(
     if connection == ConnectionState::Offline || !model_available || draft.trim().is_empty() {
         return None;
     }
-    Some(action_kind(execution, approval_pending))
+    let action = action_kind(execution, approval_pending);
+    (action == ComposerAction::Queue || execution.is_idle()).then_some(action)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

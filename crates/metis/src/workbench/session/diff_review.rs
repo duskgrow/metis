@@ -29,7 +29,7 @@ impl DiffReview {
     pub(super) fn new(request: Option<(u64, EffectResult)>, cx: &mut Context<Self>) -> Self {
         let (request_id, status) = match request {
             Some((id, EffectResult::Recorded)) => (Some(id), DiffStatus::Loading),
-            Some((_, EffectResult::Unavailable)) => (
+            Some((_, EffectResult::Unavailable | EffectResult::PromptSubmitted)) => (
                 None,
                 DiffStatus::Error(
                     "Host connection is unavailable; the patch was not fetched.".to_owned(),

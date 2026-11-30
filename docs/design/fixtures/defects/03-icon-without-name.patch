@@ -1,0 +1,12 @@
+diff --git a/crates/metis/src/workbench/session/navigation.rs b/crates/metis/src/workbench/session/navigation.rs
+index 8a9ffce..571e06a 100644
+--- a/crates/metis/src/workbench/session/navigation.rs
++++ b/crates/metis/src/workbench/session/navigation.rs
+@@ -345,6 +345,7 @@ impl SessionNavigation {
+             window.listener_for(owner, |this, _: &gpui_kit::ClickEvent, window, cx| {
+                 this.open_project_from_navigation(window, cx);
+             });
++        let bad_icon = Button::new("bad-icon").icon("x");
+         div()
+             .id("project-open-form")
+             .test_support()

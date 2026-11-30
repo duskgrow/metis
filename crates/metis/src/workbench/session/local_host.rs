@@ -1,0 +1,468 @@
+//! Private Host lifetime and per-Session transport ownership for the Workbench.
+
+use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, rc::Rc};
+
+use gpui_kit::{Context, FocusHandle, SharedString, Task, Window};
+use metis::{
+    client::Project,
+    runtime::DshSupervisor,
+    session_transport::{LocalSession, LocalSessionConfig, LocalSessionError, SessionTransport},
+};
+
+use super::{
+    ConnectionState, EffectHandler, EffectResult, SessionIntent, SessionKey, Workbench,
+    WorkbenchProjection, bounded_status, host_bridge::HostSessionBridge,
+};
+use crate::workbench::identity::{ProjectKey, WorktreeKey};
+
+// Each open Session keeps a transport and an owner subscription to Host events.
+const MAX_LOCAL_SESSIONS: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static COLD_START_RESULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) struct ActiveSession {
+    pub(super) transport: SessionTransport,
+    pub(super) bridge: HostSessionBridge,
+    pump: Option<Task<()>>,
+}
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.pump.take();
+        self.transport.close_and_join();
+    }
+}
+
+pub(super) struct ActiveHost {
+    pub(super) local: LocalSession,
+    pub(super) sessions: Rc<RefCell<BTreeMap<SessionKey, ActiveSession>>>,
+}
+
+impl ActiveHost {
+    fn effect_handler(&self) -> EffectHandler {
+        let sessions = Rc::downgrade(&self.sessions);
+        Rc::new(RefCell::new(move |intent| {
+            let key = match &intent {
+                SessionIntent::Send { session, .. } | SessionIntent::Queue { session, .. } => {
+                    session
+                }
+                SessionIntent::Approval { call, .. } => &call.session,
+                SessionIntent::GitDiff { origin, .. } => origin,
+            };
+            let Some(sessions) = sessions.upgrade() else {
+                return EffectResult::Unavailable;
+            };
+            let mut sessions = sessions.borrow_mut();
+            let Some(session) = sessions.get_mut(key) else {
+                return EffectResult::Unavailable;
+            };
+            session.bridge.record(intent)
+        }))
+    }
+
+    fn follow(
+        &self,
+        project: &Project,
+        key: SessionKey,
+        previous_generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        let mut transport = self.local.project_client().spawn_transport(&key.session_id);
+        let events = transport.take_events().expect("new transport events");
+        let mut wake = transport.take_wake().expect("new transport wake");
+        let bridge = HostSessionBridge::new(
+            key.clone(),
+            project.title.clone(),
+            previous_generation,
+            transport.commands(),
+            events,
+        );
+        let session = key.clone();
+        let pump = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                #[cfg(not(test))]
+                let awake = wake.recv().await.is_some();
+                #[cfg(test)]
+                let awake = {
+                    // The deterministic GPUI scheduler cannot receive cross-thread wakes.
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(5))
+                        .await;
+                    !matches!(
+                        wake.try_recv(),
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+                    )
+                };
+                // A stopped worker can close the channel without a terminal
+                // event; drain once more so the UI can publish Offline.
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        this.drain_session(&session, window, cx);
+                    })
+                    .is_err()
+                    || !awake
+                {
+                    break;
+                }
+            }
+        });
+        self.sessions.borrow_mut().insert(
+            key,
+            ActiveSession {
+                transport,
+                bridge,
+                pump: Some(pump),
+            },
+        );
+    }
+}
+
+impl Drop for ActiveHost {
+    fn drop(&mut self) {
+        // Cancel all UI pumps and signal every worker before joining any of them.
+        let mut sessions = self.sessions.borrow_mut();
+        for session in sessions.values_mut() {
+            session.pump.take();
+            session.transport.request_close();
+        }
+        sessions.clear();
+        if let Err(error) = self.local.shutdown() {
+            tracing::warn!(%error, "failed to stop the local Workbench Host");
+        }
+    }
+}
+
+pub(super) enum ProjectOpen {
+    Idle(Option<SharedString>),
+    Opening {
+        // Auto-selection is owned by the initiating control. Navigation or
+        // moving focus elsewhere leaves the new Session in the sidebar.
+        focus: Option<FocusHandle>,
+        following: Option<SessionKey>,
+    },
+}
+
+impl Default for ProjectOpen {
+    fn default() -> Self {
+        Self::Idle(None)
+    }
+}
+
+fn session_key(project: &Project, session_id: impl Into<String>) -> SessionKey {
+    SessionKey::new(
+        WorktreeKey::new(ProjectKey::new("local", &project.project_id), &project.path),
+        session_id,
+    )
+}
+
+impl Workbench {
+    pub(crate) fn cold_start(
+        config: LocalSessionConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let effects: EffectHandler = Rc::new(RefCell::new(|_| EffectResult::Unavailable));
+        let mut this = Self::new(WorkbenchProjection::default(), &effects, 1.0, window, cx);
+        this.status_notice = Some("Starting the local Host…".into());
+        let view = cx.weak_entity();
+        let window_id = window.window_handle().window_id();
+        this.close_subscription = Some(cx.on_window_closed(move |cx, closed_id| {
+            if closed_id == window_id {
+                let _ = view.update(cx, |this, _| {
+                    this.host.take();
+                });
+            }
+        }));
+        this.quit_subscription = Some(cx.on_app_quit(|this, _| {
+            this.host.take();
+            async {}
+        }));
+        cx.spawn_in(window, async move |this, cx| {
+            let prepared = cx
+                .background_executor()
+                .spawn(
+                    async move { LocalSession::start_ephemeral(&DshSupervisor::system(), &config) },
+                )
+                .await;
+            #[cfg(test)]
+            COLD_START_RESULTS.with(|count| count.set(count.get() + 1));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.attach_local(prepared, window, cx);
+            });
+        })
+        .detach();
+        this
+    }
+
+    fn attach_local(
+        &mut self,
+        prepared: Result<LocalSession, LocalSessionError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let local = match prepared {
+            Ok(local) => local,
+            Err(error) => {
+                self.status_notice = Some(bounded_status(format!(
+                    "Local Host startup failed: {error}"
+                )));
+                cx.notify();
+                return;
+            }
+        };
+        let key = session_key(local.project(), local.session_id());
+        let host = ActiveHost {
+            local,
+            sessions: Rc::default(),
+        };
+        host.follow(host.local.project(), key.clone(), 0, window, cx);
+        self.effects = host.effect_handler();
+        self.host = Some(host);
+        self.status_notice = Some("Loading the first Session…".into());
+        self.drain_session(&key, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn project_form_state(&self) -> (bool, bool, Option<SharedString>) {
+        match &self.project_open {
+            ProjectOpen::Idle(notice) => {
+                let notice = if self.projection.sessions.len() >= MAX_LOCAL_SESSIONS {
+                    Some(format!("This window has reached its limit of {MAX_LOCAL_SESSIONS} open Sessions.").into())
+                } else {
+                    notice.clone()
+                };
+                (false, self.can_open_project(), notice)
+            }
+            ProjectOpen::Opening { .. } => (true, false, None),
+        }
+    }
+
+    fn can_open_project(&self) -> bool {
+        self.projection.sessions.len() < MAX_LOCAL_SESSIONS
+            && self.host.as_ref().is_some_and(|host| {
+                // Wait for cold start to resolve, but allow a new request even
+                // if all previously followed Sessions have gone offline.
+                !self.projection.sessions.is_empty() || host.sessions.borrow().is_empty()
+            })
+    }
+
+    pub(super) fn open_project_from_navigation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.project_open, ProjectOpen::Idle(_)) || !self.can_open_project() {
+            return;
+        }
+        let navigation = self.navigation.read(cx);
+        let value = navigation.project_path(cx);
+        let focus = navigation.project_path_focus(cx);
+        focus.focus(window, cx);
+        let path = PathBuf::from(value.as_str());
+        if !path.is_absolute() || value.contains(['\0', '\n', '\r']) {
+            self.set_project_open(
+                ProjectOpen::Idle(Some(
+                    "Enter an absolute folder path on this Host (without ~).".into(),
+                )),
+                cx,
+            );
+            return;
+        }
+        let client = self
+            .host
+            .as_ref()
+            .expect("ready local Host")
+            .local
+            .project_client();
+        self.set_project_open(
+            ProjectOpen::Opening {
+                focus: Some(focus),
+                following: None,
+            },
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.open_project(&path) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.follow_project(result, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn set_project_open(&mut self, state: ProjectOpen, cx: &mut Context<Self>) {
+        self.project_open = state;
+        self.navigation.update(cx, |_, cx| cx.notify());
+    }
+
+    fn follow_project(
+        &mut self,
+        result: Result<(Project, String), LocalSessionError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (
+            Some(host),
+            ProjectOpen::Opening {
+                following: None, ..
+            },
+        ) = (&self.host, &self.project_open)
+        else {
+            return;
+        };
+        let (project, id) = match result {
+            Ok(project) => project,
+            Err(error) => {
+                self.project_open_failed(&error.to_string(), cx);
+                return;
+            }
+        };
+        let key = session_key(&project, id);
+        let cached = self.projection.session(&key);
+        if cached.is_some_and(|session| session.connection == ConnectionState::Online) {
+            self.project_opened(key, window, cx);
+            return;
+        }
+        let needs_follow = host
+            .sessions
+            .borrow()
+            .get(&key)
+            .is_none_or(|active| active.bridge.has_terminated());
+        if needs_follow {
+            // Explicit reopen retries a failed follow without reusing an
+            // approval generation or discarding the cached Session's draft.
+            let generation = cached.map_or(0, |session| session.generation);
+            host.follow(&project, key.clone(), generation, window, cx);
+        }
+        if let ProjectOpen::Opening { following, .. } = &mut self.project_open {
+            *following = Some(key.clone());
+        }
+        self.drain_session(&key, window, cx);
+    }
+
+    fn project_opened(&mut self, key: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        let ProjectOpen::Opening { focus, .. } = &self.project_open else {
+            return;
+        };
+        let select = focus.as_ref().is_some_and(|focus| focus.is_focused(window));
+        self.navigation.update(cx, |navigation, cx| {
+            navigation.clear_project_path(window, cx);
+        });
+        let notice = (!select).then(|| "Project opened. Select its Session in the sidebar.".into());
+        self.set_project_open(ProjectOpen::Idle(notice), cx);
+        if select {
+            self.open_session(key, window, cx);
+        }
+    }
+
+    fn project_open_failed(&mut self, reason: &str, cx: &mut Context<Self>) {
+        self.set_project_open(
+            ProjectOpen::Idle(Some(bounded_status(format!(
+                "Could not open project: {reason}"
+            )))),
+            cx,
+        );
+    }
+
+    pub(super) fn cancel_project_auto_selection(&mut self) {
+        if let ProjectOpen::Opening { focus, .. } = &mut self.project_open {
+            *focus = None;
+        }
+    }
+
+    fn drain_session(&mut self, key: &SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        let following_project = matches!(&self.project_open, ProjectOpen::Opening { following: Some(session), .. } if key == session);
+        let initial = self.projection.session(key).is_none();
+        let Some(host) = &self.host else { return };
+        let (projection, diff, receipt) = {
+            let mut sessions = host.sessions.borrow_mut();
+            let Some(active) = sessions.get_mut(key) else {
+                return;
+            };
+            let bridge = &mut active.bridge;
+            let projection = bridge.poll();
+            if (initial || following_project) && bridge.has_terminated() {
+                let reason = bridge.take_notices().join("\n");
+                sessions.remove(key);
+                drop(sessions);
+                let reason = if reason.is_empty() {
+                    "The Session connection closed before its first snapshot."
+                } else {
+                    &reason
+                };
+                if following_project {
+                    self.project_open_failed(reason, cx);
+                } else {
+                    self.status_notice = Some(bounded_status(format!(
+                        "Local Host Session failed: {reason}"
+                    )));
+                    self.navigation.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                }
+                return;
+            }
+            (
+                projection.filter(|_| bridge.has_snapshot()),
+                bridge.take_git_diff_result(),
+                bridge.take_prompt_receipt(),
+            )
+        };
+        // Apply an already-fetched patch before reporting a close in the same batch.
+        if let Some(diff) = diff {
+            self.apply_git_diff_result(diff, cx);
+        }
+        if let Some(receipt) = receipt
+            && let Some(composer) = &self.composer
+        {
+            composer.update(cx, |composer, cx| {
+                composer.settle_prompt(receipt, window, cx);
+            });
+        }
+        if let Some(session) = projection {
+            let mut projection = self.projection.clone();
+            if let Some(previous) = projection
+                .sessions
+                .iter_mut()
+                .find(|previous| previous.key == session.key)
+            {
+                *previous = session;
+            } else {
+                projection.sessions.push(session);
+            }
+            self.status_notice = None;
+            self.replace_projection(projection, Some(key), window, cx);
+            if following_project {
+                self.project_opened(key.clone(), window, cx);
+            }
+        }
+        if self
+            .current_projection()
+            .is_some_and(|session| &session.key == key)
+        {
+            self.show_current_host_notices(cx);
+        }
+    }
+
+    pub(super) fn show_current_host_notices(&self, cx: &mut Context<Self>) {
+        let (Some(key), Some(composer), Some(host)) =
+            (self.source_session(), &self.composer, &self.host)
+        else {
+            return;
+        };
+        let notices = host
+            .sessions
+            .borrow_mut()
+            .get_mut(key)
+            .map(|active| active.bridge.take_notices());
+        if let Some(notices) = notices.filter(|notices| !notices.is_empty()) {
+            composer.update(cx, |composer, cx| composer.show_notices(&notices, cx));
+        }
+    }
+}

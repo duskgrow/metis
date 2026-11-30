@@ -1,0 +1,16 @@
+diff --git a/crates/metis/src/workbench/session.rs b/crates/metis/src/workbench/session.rs
+--- a/crates/metis/src/workbench/session.rs
++++ b/crates/metis/src/workbench/session.rs
+@@ -1215,7 +1215,11 @@
+                                 .bottom_0()
+                                 .flex()
+                                 .flex_col()
+-                                .children(timeline.map(|timeline| {
++                                .children(timeline.filter(|_| {
++                                    current.as_ref().is_none_or(|session| {
++                                        session.execution != ExecutionState::Running
++                                    })
++                                }).map(|timeline| {
+                                     div()
+                                         .id("session-timeline-region")
+                                         .test_support()

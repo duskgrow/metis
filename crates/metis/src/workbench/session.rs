@@ -1,19 +1,19 @@
 //! Native Workbench shell for Sessions and Worktree review.
 
+mod approval_dock;
 mod composer;
 mod diff_review;
 mod host_bridge;
 mod host_projection;
+mod local_host;
 mod navigation;
 mod timeline;
+mod tool_call;
 
-#[cfg(test)]
-use std::cell::Cell;
 use std::{cell::RefCell, fmt::Write as _, rc::Rc};
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Render, SharedString, Subscription, Task,
-    Window,
+    App, AppContext as _, Context, Entity, FocusHandle, Render, SharedString, Subscription, Window,
     base::TestSupportExt as _,
     component::{ThemeMode, button::Button, tree::TreeState},
     div,
@@ -27,17 +27,15 @@ use super::{
         ApprovalDecision, DIFF_ENTRY_ITEM_ID, FocusAnchor, MainView, NavigationSnapshot,
         NavigationState, Region,
     },
-    identity::{ProjectKey, SessionKey, SubagentKey, ToolCallKey, WorktreeKey},
+    identity::{SessionKey, SubagentKey, ToolCallKey, WorktreeKey},
     stats::StatsInput,
     theme::{ResolvedTokens, ThemeController},
 };
 use composer::Composer;
 use diff_review::DiffReview;
-use host_bridge::{GitDiffResult, HostSessionBridge};
-use metis::{
-    runtime::DshSupervisor,
-    session_transport::{LocalSession, LocalSessionConfig, LocalSessionError, SessionTransport},
-};
+use host_bridge::GitDiffResult;
+use local_host::{ActiveHost, ProjectOpen};
+use metis::client::{CatalogModel, ModelSelection};
 use navigation::SessionNavigation;
 use timeline::SessionTimeline;
 
@@ -45,20 +43,15 @@ const SIDEBAR_WIDTH: f32 = 268.;
 const SESSION_HEADER_HEIGHT: f32 = 86.;
 const SESSION_CONTENT_WIDTH: f32 = 800.;
 const SESSION_HEADER_WIDTH: f32 = 820.;
-const COMPOSER_REGION_HEIGHT: f32 = 192.;
-const COMPOSER_APPROVAL_HEIGHT: f32 = 320.;
-const COMPOSER_QUEUE_HEIGHT: f32 = 384.;
+/// The composer body's hard cap; a longer queue scrolls inside it.
+const COMPOSER_BODY_MAX_HEIGHT: f32 = 384.;
+/// Height the composer keeps outside its scrolling body with an approval dock.
+const COMPOSER_CHROME_HEIGHT: f32 = 180.;
+/// The same chrome when no dock is present: stats and pacing only.
+const COMPOSER_CHROME_COMPACT: f32 = 100.;
+/// The timeline keeps at least this much height above the composer.
+const MIN_TIMELINE_HEIGHT: f32 = 240.;
 const STATUS_NOTICE_BYTES: usize = 4 * 1024;
-
-#[cfg(test)]
-thread_local! {
-    static COLD_START_RESULTS: Cell<usize> = const { Cell::new(0) };
-}
-
-#[cfg(all(test, unix))]
-fn cold_start_result_count() -> usize {
-    COLD_START_RESULTS.with(Cell::get)
-}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum ConnectionState {
@@ -82,6 +75,15 @@ pub(super) enum ExecutionState {
     Stopped,
     #[allow(dead_code)] // Host projection state; not synthesized by this slice.
     Unknown,
+}
+
+impl ExecutionState {
+    fn is_idle(self) -> bool {
+        matches!(
+            self,
+            Self::NotExecuted | Self::Succeeded | Self::Failed | Self::Stopped
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -145,14 +147,6 @@ pub(super) struct SubagentProjection {
     pub(super) continuable: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct ModelSpec {
-    pub(super) id: String,
-    pub(super) label: String,
-    pub(super) default_effort: Option<String>,
-    pub(super) efforts: Vec<String>,
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum SessionPermissionPolicy {
     #[default]
@@ -162,25 +156,32 @@ pub(super) enum SessionPermissionPolicy {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct SessionProjection {
     pub(super) key: SessionKey,
+    pub(super) connection: ConnectionState,
+    pub(super) project_title: String,
     pub(super) title: String,
     pub(super) generation: u64,
     pub(super) execution: ExecutionState,
     pub(super) items: Rc<Vec<TimelineItem>>,
     pub(super) queue: Vec<QueueItemProjection>,
     pub(super) permission: SessionPermissionPolicy,
-    pub(super) models: Vec<ModelSpec>,
-    pub(super) initial_model: Option<String>,
+    pub(super) models: Rc<Vec<CatalogModel>>,
+    pub(super) initial_selection: Option<ModelSelection>,
+    pub(super) loading_models: bool,
+    pub(super) prompt_pending: bool,
     pub(super) stats: StatsInput,
     pub(super) subagents: Vec<SubagentProjection>,
 }
 
 impl SessionProjection {
-    pub(super) fn pending_approval(&self) -> Option<&ToolCallProjection> {
+    /// The unresolved decision surface: pending, submitting, or expired. A
+    /// stale card stays visible so the dock can explain why it is disabled;
+    /// it also keeps dispatch blocked until the Host replaces the call.
+    pub(super) fn decision_surface(&self) -> Option<&ToolCallProjection> {
         self.items.iter().find_map(|item| match item {
             TimelineItem::Tool(call)
                 if matches!(
                     call.approval,
-                    ApprovalState::Pending | ApprovalState::Submitting
+                    ApprovalState::Pending | ApprovalState::Submitting | ApprovalState::Stale
                 ) =>
             {
                 Some(call)
@@ -192,7 +193,6 @@ impl SessionProjection {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct WorkbenchProjection {
-    pub(super) connection: ConnectionState,
     pub(super) sessions: Vec<SessionProjection>,
 }
 
@@ -200,19 +200,30 @@ impl WorkbenchProjection {
     fn session(&self, key: &SessionKey) -> Option<&SessionProjection> {
         self.sessions.iter().find(|session| &session.key == key)
     }
+
+    fn same_navigation(&self, other: &Self) -> bool {
+        self.sessions.len() == other.sessions.len()
+            && self.sessions.iter().zip(&other.sessions).all(|(a, b)| {
+                a.key == b.key
+                    && a.title == b.title
+                    && a.project_title == b.project_title
+                    && a.subagents == b.subagents
+            })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum SessionIntent {
     GitDiff {
         request_id: u64,
-        worktree: WorktreeKey,
+        origin: SessionKey,
     },
     Send {
         session: SessionKey,
+        generation: u64,
         text: String,
-        model: String,
-        effort: Option<String>,
+        selection: ModelSelection,
+        retry_id: Option<String>,
     },
     /// Recorded client-locally: the Composer owns the queue, so this intent
     /// sends no Host command and `Recorded` does not mean the Host accepted
@@ -221,8 +232,7 @@ pub(super) enum SessionIntent {
         session: SessionKey,
         item_id: String,
         text: String,
-        model: String,
-        effort: Option<String>,
+        selection: ModelSelection,
     },
     Approval {
         call: ToolCallKey,
@@ -231,11 +241,12 @@ pub(super) enum SessionIntent {
     },
 }
 
-/// The injected effect handler decides whether an intent was merely recorded
-/// locally or could not be delivered; neither variant is Host acceptance.
+/// An effect reports local delivery. Host acceptance arrives separately.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum EffectResult {
     Recorded,
+    /// A prompt command was recorded by the live transport and will settle separately.
+    PromptSubmitted,
     Unavailable,
 }
 
@@ -255,7 +266,7 @@ impl MainViewController {
         let mut navigation = NavigationState::new(session.key.clone());
         let topology = Self::topology_for(navigation.current_view(), Some(session));
         let mut focus = FocusReducer::new(topology.clone());
-        let initial_anchor = session.pending_approval().map_or_else(
+        let initial_anchor = session.decision_surface().map_or_else(
             || navigation.focus().clone(),
             |call| {
                 FocusAnchor::new(MainView::Session(session.key.clone()), Region::Approval)
@@ -275,7 +286,7 @@ impl MainViewController {
     fn topology_for(view: &MainView, session: Option<&SessionProjection>) -> FocusTopology {
         let approval = session.and_then(|session| {
             session
-                .pending_approval()
+                .decision_surface()
                 .map(|call| call.key.call_id.clone())
         });
         let has_queue = session.is_some_and(|session| !session.queue.is_empty());
@@ -312,10 +323,10 @@ impl MainViewController {
             .current_session()
             .and_then(|key| projection.session(key));
         let topology = Self::topology_for(self.navigation.current_view(), session);
-        // Refreshing Host facts cannot move native focus out of a retained Diff.
-        let same_diff =
-            matches!(current, MainView::Diff { .. }) && &current == self.navigation.current_view();
-        let intent = if same_diff || self.focus.current().scope != FocusScope::Shell {
+        // Refreshing Host facts must not move focus in an unchanged view.
+        let intent = if &current == self.navigation.current_view()
+            || self.focus.current().scope != FocusScope::Shell
+        {
             self.focus.rebuild(topology)
         } else {
             self.focus
@@ -423,27 +434,6 @@ enum ResolvedFocus {
     Tree(Entity<TreeState>),
 }
 
-struct ActiveHost {
-    local: LocalSession,
-    transport: Option<SessionTransport>,
-    bridge: Rc<RefCell<HostSessionBridge>>,
-    pump: Option<Task<()>>,
-}
-
-impl Drop for ActiveHost {
-    fn drop(&mut self) {
-        // Stop waiting before closing the transport; its close signal also
-        // releases a pump that is already inside a background receive.
-        self.pump.take();
-        if let Some(transport) = &mut self.transport {
-            transport.close_and_join();
-        }
-        if let Err(error) = self.local.shutdown() {
-            tracing::warn!(%error, "failed to stop the local Workbench Host");
-        }
-    }
-}
-
 pub(crate) struct Workbench {
     theme: ThemeController,
     projection: WorkbenchProjection,
@@ -458,47 +448,21 @@ pub(crate) struct Workbench {
     header_focus: FocusHandle,
     effects: EffectHandler,
     host: Option<ActiveHost>,
+    project_open: ProjectOpen,
     status_notice: Option<SharedString>,
     quit_subscription: Option<Subscription>,
+    close_subscription: Option<Subscription>,
 }
 
 impl Workbench {
-    pub(crate) fn cold_start(
-        config: LocalSessionConfig,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let effects: EffectHandler = Rc::new(RefCell::new(|_| EffectResult::Unavailable));
-        let mut this = Self::new(WorkbenchProjection::default(), &effects, window, cx);
-        this.status_notice = Some("Starting the local Host; no Session is available yet.".into());
-        this.quit_subscription = Some(cx.on_app_quit(|this, _| {
-            this.host.take();
-            async {}
-        }));
-        cx.spawn_in(window, async move |this, cx| {
-            let prepared = cx
-                .background_executor()
-                .spawn(
-                    async move { LocalSession::start_ephemeral(&DshSupervisor::system(), &config) },
-                )
-                .await;
-            #[cfg(test)]
-            COLD_START_RESULTS.with(|count| count.set(count.get() + 1));
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.attach_local(prepared, window, cx);
-            });
-        })
-        .detach();
-        this
-    }
-
     pub(super) fn new(
         projection: WorkbenchProjection,
         effects: &EffectHandler,
+        text_scale: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let theme = ThemeController::new(ThemeMode::Light, cx);
+        let theme = ThemeController::new_scaled(ThemeMode::Light, text_scale, cx);
         let parent = cx.weak_entity();
         let first = projection.sessions.first();
         let controller = first.map(|session| {
@@ -520,16 +484,7 @@ impl Workbench {
         let timeline = first.map(|session| cx.new(|cx| SessionTimeline::new(session, parent, cx)));
         let parent = cx.weak_entity();
         let composer = first.map(|session| {
-            cx.new(|cx| {
-                Composer::new(
-                    session,
-                    projection.connection,
-                    parent,
-                    Rc::clone(effects),
-                    window,
-                    cx,
-                )
-            })
+            cx.new(|cx| Composer::new(session, parent, Rc::clone(effects), window, cx))
         });
         Self {
             theme,
@@ -545,108 +500,36 @@ impl Workbench {
             header_focus: cx.focus_handle(),
             effects: Rc::clone(effects),
             host: None,
+            project_open: ProjectOpen::default(),
             status_notice: None,
             quit_subscription: None,
+            close_subscription: None,
         }
     }
 
-    fn attach_local(
-        &mut self,
-        prepared: Result<LocalSession, LocalSessionError>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let local = match prepared {
-            Ok(local) => local,
-            Err(error) => {
-                self.status_notice = Some(bounded_status(format!(
-                    "Local Host startup failed: {error}"
-                )));
-                cx.notify();
-                return;
-            }
-        };
-        let project = local.project();
-        let session = SessionKey::new(
-            WorktreeKey::new(
-                ProjectKey::new("local", project.project_id.clone()),
-                project.path.clone(),
-            ),
-            local.session_id(),
-        );
-        let mut transport = local.spawn_transport();
-        let events = transport.take_events().expect("new transport events");
-        let wake = transport.take_wake().expect("new transport wake");
-        let bridge = Rc::new(RefCell::new(HostSessionBridge::new(
-            session,
-            transport.commands(),
-            events,
-        )));
-        self.effects = HostSessionBridge::effect_handler(&bridge);
-        let pump = cx.spawn_in(window, async move |this, cx| {
-            let mut wake = wake;
-            loop {
-                #[cfg(not(test))]
-                let awake = wake.recv().await.is_some();
-                #[cfg(test)]
-                let awake = {
-                    // GPUI's deterministic scheduler rejects cross-thread
-                    // wakes. Poll the same channel without registering one.
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(5))
-                        .await;
-                    !matches!(
-                        wake.try_recv(),
-                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
-                    )
-                };
-                if !awake {
-                    break;
-                }
-                if this.update_in(cx, Workbench::drain_host).is_err() {
-                    break;
-                }
-            }
-        });
-        self.host = Some(ActiveHost {
-            local,
-            transport: Some(transport),
-            bridge,
-            pump: Some(pump),
-        });
-        self.status_notice = Some("Connecting to the local Host…".into());
-        self.drain_host(window, cx);
+    /// Open every tool card for a design capture. This is probe-only: the
+    /// product keeps cards collapsed until the user opens one. Unit tests use
+    /// it to assert the collapsed record across states.
+    #[cfg(any(test, feature = "design-probe"))]
+    pub(crate) fn set_design_open_tools(&mut self, open: bool, cx: &mut Context<Self>) {
+        if let Some(timeline) = &self.timeline {
+            timeline.update(cx, |timeline, cx| timeline.set_design_open_tools(open, cx));
+        }
     }
 
-    fn drain_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(host) = &self.host else {
-            return;
-        };
-        let (projection, notices, diff_result) = {
-            let mut bridge = host.bridge.borrow_mut();
-            (
-                bridge.poll(),
-                bridge.take_notices(),
-                bridge.take_git_diff_result(),
-            )
-        };
-        // A completed read remains available even if the next event closed the Host.
-        if let Some(result) = diff_result {
-            self.apply_git_diff_result(result, cx);
-        }
-        if let Some(projection) = projection {
-            self.status_notice = None;
-            self.replace_projection(projection, window, cx);
-        }
-        if notices.is_empty() {
-            return;
-        }
-        if let Some(composer) = &self.composer {
-            composer.update(cx, |composer, cx| composer.show_notices(&notices, cx));
+    /// The composer body's scroll cap: the body never grows enough to squeeze
+    /// the timeline below its readable minimum. The chrome estimate covers the
+    /// dock, stats and pacing at the current text scale.
+    pub(super) fn composer_body_cap(&self, viewport_height: f32, with_dock: bool) -> f32 {
+        let scale = self.theme.text_scale();
+        let chrome = if with_dock {
+            COMPOSER_CHROME_HEIGHT
         } else {
-            self.status_notice = Some(bounded_status(notices.join("\n")));
-            cx.notify();
-        }
+            COMPOSER_CHROME_COMPACT
+        };
+        let available =
+            viewport_height - SESSION_HEADER_HEIGHT * scale - MIN_TIMELINE_HEIGHT - chrome * scale;
+        available.clamp(120. * scale, COMPOSER_BODY_MAX_HEIGHT * scale)
     }
 
     fn tokens(&self) -> ResolvedTokens {
@@ -666,7 +549,12 @@ impl Workbench {
             .and_then(|key| self.projection.session(key))
     }
 
-    fn set_theme(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_theme(
+        &mut self,
+        mode: ThemeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.theme.set_mode(mode, cx);
         if let Some(timeline) = &self.timeline {
             timeline.update(cx, SessionTimeline::remeasure);
@@ -725,6 +613,7 @@ impl Workbench {
             return;
         }
         self.diff_review = None;
+        self.cancel_project_auto_selection();
         self.navigation.update(cx, |navigation, cx| {
             navigation.select_session(&self.projection, &projection.key, cx);
         });
@@ -735,34 +624,32 @@ impl Workbench {
         }
         if let Some(composer) = &self.composer {
             composer.update(cx, |composer, cx| {
-                composer.set_session(&projection, self.projection.connection, window, cx);
+                composer.set_session(&projection, window, cx);
             });
         }
+        self.show_current_host_notices(cx);
         self.apply_pending_focus(window, cx);
         cx.notify();
     }
 
     fn open_worktree_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(worktree) = self
-            .current_projection()
-            .map(|session| session.key.worktree.clone())
-        else {
+        let Some(session) = self.current_projection() else {
             return;
         };
+        let origin = session.key.clone();
+        let connection = session.connection;
         let Some(controller) = &mut self.controller else {
             return;
         };
-        if !controller.open_diff(worktree.clone()) {
+        if !controller.open_diff(origin.worktree.clone()) {
             return;
         }
+        self.cancel_project_auto_selection();
 
-        let request = (self.projection.connection == ConnectionState::Online).then(|| {
+        let request = (connection == ConnectionState::Online).then(|| {
             self.next_diff_request += 1;
             let request_id = self.next_diff_request;
-            let effect = (self.effects.borrow_mut())(SessionIntent::GitDiff {
-                request_id,
-                worktree,
-            });
+            let effect = (self.effects.borrow_mut())(SessionIntent::GitDiff { request_id, origin });
             (request_id, effect)
         });
         self.diff_review = Some(cx.new(|cx| DiffReview::new(request, cx)));
@@ -784,6 +671,7 @@ impl Workbench {
             return;
         }
         self.diff_review = None;
+        self.cancel_project_auto_selection();
         if let Some(projection) = self.current_projection().cloned() {
             if let Some(timeline) = &self.timeline {
                 timeline.update(cx, |timeline, cx| {
@@ -792,10 +680,11 @@ impl Workbench {
             }
             if let Some(composer) = &self.composer {
                 composer.update(cx, |composer, cx| {
-                    composer.set_session(&projection, self.projection.connection, window, cx);
+                    composer.set_session(&projection, window, cx);
                 });
             }
         }
+        self.show_current_host_notices(cx);
         self.apply_pending_focus(window, cx);
         cx.notify();
     }
@@ -896,22 +785,33 @@ impl Workbench {
     }
 
     fn sync_diff_connection(&mut self, cx: &mut Context<Self>) {
-        let showing_diff = self.controller.as_ref().is_some_and(|controller| {
-            matches!(controller.navigation.current_view(), MainView::Diff { .. })
+        let diff_origin = self.controller.as_ref().and_then(|controller| {
+            match controller.navigation.current_view() {
+                MainView::Diff { origin, .. } => Some(origin),
+                _ => None,
+            }
         });
-        if !showing_diff {
+        let Some(origin) = diff_origin else {
             self.diff_review = None;
-        } else if self.projection.connection == ConnectionState::Offline
+            return;
+        };
+        if self
+            .projection
+            .session(origin)
+            .is_some_and(|session| session.connection == ConnectionState::Offline)
             && let Some(review) = &self.diff_review
         {
             review.update(cx, DiffReview::disconnect);
         }
     }
 
-    /// Replace Host facts while preserving native per-Session UI state.
+    /// Replace Host facts while preserving native per-Session UI state. A
+    /// refresh can retry the visible Queue even if the Host facts are unchanged;
+    /// an update from a background Session must not trigger that retry.
     fn replace_projection(
         &mut self,
         mut projection: WorkbenchProjection,
+        updated_session: Option<&SessionKey>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -919,98 +819,145 @@ impl Workbench {
 
         if let Some(composer) = &self.composer {
             composer.read_with(cx, |composer, cx| {
-                composer.apply_local_queues(&mut projection, cx);
-            });
-        }
-        let host_menu_open = self.controller.as_ref().is_some_and(|controller| {
-            matches!(
-                controller.focus.current().scope,
-                FocusScope::Overlay(id) if id == "host-filter"
-            )
-        });
-        let close_host_menu = host_menu_open && self.navigation.read(cx).hosts_changed(&projection);
-        let focus_header_after_close = close_host_menu && projection.sessions.is_empty();
-        if close_host_menu {
-            // DropdownMenu builds its items once per opening. Keep the stale
-            // popup focused until Cancel; an empty shell focuses Header next.
-            let header_focus = self.header_focus.clone();
-            window.defer(cx, move |window, cx| {
-                window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
-                if focus_header_after_close {
-                    header_focus.focus(window, cx);
+                for session in &mut projection.sessions {
+                    if updated_session.is_none_or(|key| key == &session.key) {
+                        composer.apply_local_queue(session, cx);
+                    }
                 }
             });
         }
+        let focus_header_after_close = self.close_stale_host_menu(&projection, window, cx);
         let previous_session = self.source_session().cloned();
+        let navigation_changed = !self.projection.same_navigation(&projection);
+
+        let refresh_current =
+            updated_session.is_none_or(|key| previous_session.as_ref() == Some(key));
         self.projection = projection;
-        let live = self
-            .projection
-            .sessions
-            .iter()
-            .map(|session| session.key.clone())
-            .collect::<BTreeSet<_>>();
-        if live.is_empty() {
+        let empty = self.projection.sessions.is_empty();
+        if empty {
             self.controller = None;
             self.timeline = None;
             self.composer = None;
         } else {
             let first = self.projection.sessions.first().expect("live Session");
-            let snapshot = navigation_snapshot(&self.projection, first.key.clone());
-            if let Some(controller) = &mut self.controller {
-                controller.replace_projection(&self.projection, snapshot);
-            } else {
-                self.controller = Some(MainViewController::new(first, snapshot));
+            match &mut self.controller {
+                Some(controller) if navigation_changed => {
+                    let snapshot = navigation_snapshot(&self.projection, first.key.clone());
+                    controller.replace_projection(&self.projection, snapshot);
+                }
+                Some(controller) if refresh_current => {
+                    let current = controller
+                        .current_session()
+                        .and_then(|key| self.projection.session(key));
+                    controller.sync_topology(current);
+                }
+                Some(_) => {}
+                None => {
+                    let snapshot = navigation_snapshot(&self.projection, first.key.clone());
+                    self.controller = Some(MainViewController::new(first, snapshot));
+                }
             }
             let selected = self.source_session().cloned();
             let reveal_selected = selected != previous_session;
-            self.navigation.update(cx, |navigation, cx| {
-                navigation.replace_projection(
-                    &self.projection,
-                    selected.as_ref(),
-                    reveal_selected,
-                    cx,
-                );
-            });
-            if let Some(projection) = self.current_projection().cloned() {
-                let connection = self.projection.connection;
-                if self.timeline.is_none() {
-                    let parent = cx.weak_entity();
-                    self.timeline =
-                        Some(cx.new(|cx| SessionTimeline::new(&projection, parent, cx)));
-                }
-                if self.composer.is_none() {
-                    let parent = cx.weak_entity();
-                    let effects = Rc::clone(&self.effects);
-                    self.composer = Some(cx.new(|cx| {
-                        Composer::new(&projection, connection, parent, effects, window, cx)
-                    }));
-                }
+            if navigation_changed || reveal_selected {
+                self.navigation.update(cx, |navigation, cx| {
+                    navigation.replace_projection(
+                        &self.projection,
+                        selected.as_ref(),
+                        reveal_selected,
+                        cx,
+                    );
+                });
+            }
+            if refresh_current || reveal_selected {
+                self.refresh_session_view(window, cx);
+            }
+        }
+        if navigation_changed {
+            if empty {
+                self.navigation.update(cx, |navigation, cx| {
+                    navigation.replace_projection(&self.projection, None, false, cx);
+                });
+            } else {
+                let live = self
+                    .projection
+                    .sessions
+                    .iter()
+                    .map(|session| session.key.clone())
+                    .collect::<BTreeSet<_>>();
                 if let Some(timeline) = &self.timeline {
-                    timeline.update(cx, |timeline, cx| {
-                        timeline.set_session(&projection, cx);
-                        timeline.prune(&live);
-                    });
+                    timeline.update(cx, |timeline, _| timeline.prune(&live));
                 }
                 if let Some(composer) = &self.composer {
-                    composer.update(cx, |composer, cx| {
-                        composer.set_session(&projection, connection, window, cx);
-                        composer.prune(&live);
-                    });
+                    composer.update(cx, |composer, _| composer.prune(&live));
                 }
             }
         }
-        self.navigation.update(cx, |navigation, cx| {
-            if live.is_empty() {
-                navigation.replace_projection(&self.projection, None, false, cx);
-            }
-        });
         self.sync_diff_connection(cx);
-        if self.controller.is_some() {
-            self.apply_pending_focus(window, cx);
+        if let Some(controller) = &mut self.controller {
+            if self
+                .navigation
+                .read(cx)
+                .project_path_focus(cx)
+                .is_focused(window)
+                && previous_session.as_ref()
+                    == Some(controller.navigation.current_view().source_session())
+            {
+                controller.take_focus_intent();
+            } else {
+                self.apply_pending_focus(window, cx);
+            }
         } else if !focus_header_after_close {
             self.header_focus.clone().focus(window, cx);
         }
         cx.notify();
+    }
+
+    fn close_stale_host_menu(
+        &self,
+        projection: &WorkbenchProjection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let host_menu_open = self.controller.as_ref().is_some_and(|controller| {
+            matches!(controller.focus.current().scope, FocusScope::Overlay(id) if id == "host-filter")
+        });
+        if !host_menu_open || !self.navigation.read(cx).hosts_changed(projection) {
+            return false;
+        }
+        // The dropdown builds its items once per opening. Dismiss it before
+        // moving focus to the empty shell.
+        let focus_header_after_close = projection.sessions.is_empty();
+        let header_focus = self.header_focus.clone();
+        window.defer(cx, move |window, cx| {
+            window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
+            if focus_header_after_close {
+                header_focus.focus(window, cx);
+            }
+        });
+        focus_header_after_close
+    }
+
+    fn refresh_session_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(projection) = self.current_projection().cloned() else {
+            return;
+        };
+        if let Some(timeline) = &self.timeline {
+            timeline.update(cx, |timeline, cx| timeline.set_session(&projection, cx));
+        } else {
+            let parent = cx.weak_entity();
+            self.timeline = Some(cx.new(|cx| SessionTimeline::new(&projection, parent, cx)));
+        }
+        if let Some(composer) = &self.composer {
+            composer.update(cx, |composer, cx| {
+                composer.set_session(&projection, window, cx);
+            });
+        } else {
+            let parent = cx.weak_entity();
+            let effects = Rc::clone(&self.effects);
+            self.composer =
+                Some(cx.new(|cx| Composer::new(&projection, parent, effects, window, cx)));
+        }
     }
 
     pub(crate) fn mount(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1103,6 +1050,9 @@ impl Render for Workbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.tokens();
         let mode = tokens.mode;
+        // The header is a fixed shell row; scale it with the text it holds so
+        // the connection line cannot fall below its border at 125/150%.
+        let header_height = SESSION_HEADER_HEIGHT * self.theme.text_scale();
         let current_view = self
             .controller
             .as_ref()
@@ -1127,25 +1077,24 @@ impl Render for Workbench {
                 let key = &session.key;
                 format!(
                     "{} · {} · {}",
-                    key.worktree.project.host_id,
-                    key.worktree.project.project_id,
-                    key.worktree.worktree_id
+                    key.worktree.project.host_id, session.project_title, key.worktree.worktree_id
                 )
             },
         );
-        let connection = match self.projection.connection {
+        let connection = match current
+            .as_ref()
+            .map_or(ConnectionState::Offline, |session| session.connection)
+        {
             ConnectionState::Online => "Online · Host connected",
             ConnectionState::Offline => "Offline · Host actions unavailable",
         };
-        let composer_height = current.as_ref().map_or(COMPOSER_REGION_HEIGHT, |session| {
-            if !session.queue.is_empty() {
-                COMPOSER_QUEUE_HEIGHT
-            } else if session.pending_approval().is_some() {
-                COMPOSER_APPROVAL_HEIGHT
-            } else {
-                COMPOSER_REGION_HEIGHT
-            }
-        });
+        let connection_line = div()
+            .text_color(tokens.projected.muted_foreground)
+            .text_size(tokens.metis.metadata_font_size)
+            .child(connection);
+        #[cfg(test)]
+        let connection_line = connection_line.id("session-connection").test_support();
+
         let navigation = self.navigation.clone();
         let timeline = self.timeline.clone();
         let composer = self.composer.clone();
@@ -1185,7 +1134,7 @@ impl Render for Workbench {
                             .top_0()
                             .id("session-header")
                             .test_support()
-                            .h(px(SESSION_HEADER_HEIGHT))
+                            .h(px(header_height))
                             .flex()
                             .justify_center()
                             .border_b_1()
@@ -1211,8 +1160,10 @@ impl Render for Workbench {
                                                     .child(title.to_owned()),
                                             )
                                             .when(
-                                                matches!(current_view.as_ref(), Some(MainView::Session(_)))
-                                                    && current.is_some(),
+                                                matches!(
+                                                    current_view.as_ref(),
+                                                    Some(MainView::Session(_))
+                                                ) && current.is_some(),
                                                 |row| {
                                                     row.child(
                                                         Button::new("worktree-diff")
@@ -1220,7 +1171,9 @@ impl Render for Workbench {
                                                             .track_focus(&self.diff_entry_focus)
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {
-                                                                    this.open_worktree_diff(window, cx);
+                                                                    this.open_worktree_diff(
+                                                                        window, cx,
+                                                                    );
                                                                 },
                                                             )),
                                                     )
@@ -1254,12 +1207,7 @@ impl Render for Workbench {
                                             .text_size(tokens.metis.metadata_font_size)
                                             .child(context),
                                     )
-                                    .child(
-                                        div()
-                                            .text_color(tokens.projected.muted_foreground)
-                                            .text_size(tokens.metis.metadata_font_size)
-                                            .child(connection),
-                                    ),
+                                    .child(connection_line),
                             ),
                     )
                     .children(match current_view {
@@ -1268,17 +1216,16 @@ impl Render for Workbench {
                                 .absolute()
                                 .left_0()
                                 .right_0()
-                                .top(px(SESSION_HEADER_HEIGHT))
+                                .top(px(header_height))
                                 .bottom_0()
+                                .flex()
+                                .flex_col()
                                 .children(timeline.map(|timeline| {
                                     div()
                                         .id("session-timeline-region")
                                         .test_support()
-                                        .absolute()
-                                        .left_0()
-                                        .right_0()
-                                        .top_0()
-                                        .bottom(px(composer_height))
+                                        .flex_1()
+                                        .min_h_0()
                                         .flex()
                                         .justify_center()
                                         .child(
@@ -1295,12 +1242,8 @@ impl Render for Workbench {
                                     div()
                                         .id("session-composer-region")
                                         .test_support()
-                                        .absolute()
-                                        .left_0()
-                                        .right_0()
-                                        .bottom_0()
-                                        .h(px(composer_height))
-                                        .overflow_y_scroll()
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
                                         .flex()
                                         .justify_center()
                                         .child(
@@ -1321,7 +1264,7 @@ impl Render for Workbench {
                                 .absolute()
                                 .left_0()
                                 .right_0()
-                                .top(px(SESSION_HEADER_HEIGHT))
+                                .top(px(header_height))
                                 .bottom_0()
                                 .flex()
                                 .flex_col()
@@ -1335,9 +1278,11 @@ impl Render for Workbench {
                                             this.return_to_origin(window, cx);
                                         })),
                                 )
-                                .children(self.diff_review.clone().map(|review| {
-                                    div().flex_1().min_h_0().child(review)
-                                }))
+                                .children(
+                                    self.diff_review
+                                        .clone()
+                                        .map(|review| div().flex_1().min_h_0().child(review)),
+                                )
                                 .into_any_element(),
                         ),
                         Some(MainView::Subagent { .. }) => Some(
@@ -1345,15 +1290,19 @@ impl Render for Workbench {
                                 .absolute()
                                 .left_0()
                                 .right_0()
-                                .top(px(SESSION_HEADER_HEIGHT))
+                                .top(px(header_height))
                                 .bottom_0()
                                 .p_4()
-                                .child("Subagent transcript is unavailable in this Host projection.")
-                                .child(Button::new("return-to-session").label("Return to Session").on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.return_to_origin(window, cx);
-                                    }),
-                                ))
+                                .child(
+                                    "Subagent transcript is unavailable in this Host projection.",
+                                )
+                                .child(
+                                    Button::new("return-to-session")
+                                        .label("Return to Session")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.return_to_origin(window, cx);
+                                        })),
+                                )
                                 .into_any_element(),
                         ),
                         None => Some(
@@ -1361,18 +1310,16 @@ impl Render for Workbench {
                                 .absolute()
                                 .left_0()
                                 .right_0()
-                                .top(px(SESSION_HEADER_HEIGHT))
+                                .top(px(header_height))
                                 .bottom_0()
                                 .items_center()
                                 .justify_center()
                                 .p_8()
-                                .child(
-                                    div()
-                                        .text_color(tokens.metis.foreground_secondary)
-                                        .child(self.status_notice.clone().unwrap_or_else(|| {
-                                            SharedString::new_static("No Host is connected. No Session or execution is being simulated.")
-                                        })),
-                                )
+                                .child(div().text_color(tokens.metis.foreground_secondary).child(
+                                    self.status_notice.clone().unwrap_or_else(|| {
+                                        SharedString::new_static("No Session is available.")
+                                    }),
+                                ))
                                 .into_any_element(),
                         ),
                     }),

@@ -68,7 +68,7 @@ pub(super) struct ToolCallKey {
 }
 
 impl ToolCallKey {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "design-probe"))]
     pub(super) fn new(session: SessionKey, call_id: impl Into<String>) -> Self {
         Self {
             session,

@@ -3,24 +3,28 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
     time::{Duration, Instant},
 };
 
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, Point, TestAppContext, VisualTestContext, WindowBounds,
-    WindowHandle, WindowOptions,
+    AppContext as _, Bounds, Entity, Focusable, Point, TestAppContext, VisualTestContext,
+    WindowBounds, WindowHandle, WindowOptions,
     base::{Root, test_support},
     px, size,
     test::TestWindowExt as _,
 };
 use metis::{
-    client::{ApprovalOutcome, ApprovalRequest, DshClientConfig},
+    client::{ApprovalOutcome, ApprovalRequest, DshClient, DshClientConfig},
     runtime::DshRuntimeConfig,
     session_transport::LocalSessionConfig,
 };
 use serde_json::json;
 
-use super::{ConnectionState, Workbench, cold_start_result_count};
+use super::{
+    ConnectionState, ExecutionState, SessionKey, TimelineItem, Workbench,
+    local_host::COLD_START_RESULTS,
+};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -74,6 +78,39 @@ fn cold_start_config(directory: &TestDirectory) -> LocalSessionConfig {
         client: DshClientConfig::default(),
         project_path: directory.path.clone(),
     }
+}
+
+fn model_fixture_config(directory: &TestDirectory) -> LocalSessionConfig {
+    let mut config = cold_start_config(directory);
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/metis-host/test/model-fixture.js");
+    let patch = json!([
+        { "id": "llm-deepseek", "disabled": true },
+        { "id": "llm-deepseek-account", "disabled": true },
+        { "id": "llm-pi-ai", "disabled": true },
+        { "id": "session-title-llm", "disabled": true },
+        { "id": "agent-default-model", "config": {
+            "provider": "metis-model-reasoning", "model": "metis-shared"
+        } },
+        { "insert": [{ "id": "metis-test-model", "name": fixture }] }
+    ]);
+    // Install the fixture in the ephemeral home before importing the normal Host entry point.
+    let wrapper = directory.path.join("start-model-host.mjs");
+    fs::write(
+        &wrapper,
+        format!(
+            r"import {{ writeFile }} from 'node:fs/promises';
+import {{ join }} from 'node:path';
+import {{ pathToFileURL }} from 'node:url';
+await writeFile(join(process.env.DSH_HOME, 'cordis.patch.yml'), JSON.stringify({patch}));
+await import(pathToFileURL({entrypoint}));
+",
+            entrypoint = json!(config.runtime.host_entrypoint),
+        ),
+    )
+    .expect("write model fixture Host wrapper");
+    config.runtime.host_entrypoint = wrapper;
+    config
 }
 
 fn run_artifacts(home: &Path) -> std::io::Result<Vec<PathBuf>> {
@@ -142,10 +179,12 @@ fn wait_for(
 }
 
 fn render(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
     cx.update(|window, cx| {
         window.render_frame(cx);
         window.render_frame(cx);
     });
+    cx.run_until_parked();
 }
 
 fn process_running(pid: u32) -> bool {
@@ -166,26 +205,18 @@ fn real_host_cold_start_projects_notices_and_cleans_up_on_window_close(cx: &mut 
     let mut cx = visual(handle, cx);
     wait_for(&mut cx, "the real Host snapshot", |cx| {
         view.read_with(cx, |view, _| {
-            view.projection.connection == ConnectionState::Online
-                && view
-                    .projection
-                    .sessions
-                    .first()
-                    .is_some_and(|session| session.generation == 1)
-                && view
-                    .host
-                    .as_ref()
-                    .is_some_and(|host| host.bridge.borrow().cursor().is_some())
+            view.current_projection().is_some_and(|session| {
+                session.connection == ConnectionState::Online && session.generation == 1
+            })
         })
     });
 
-    let (session_id, watchdog, host_process) = view.read_with(&cx, |view, _| {
+    let (key, watchdog, host_process) = view.read_with(&cx, |view, _| {
         let host = view.host.as_ref().expect("active local Host");
         (
             view.current_projection()
                 .expect("current Session")
                 .key
-                .session_id
                 .clone(),
             host.local.runtime().id(),
             host.local
@@ -197,11 +228,13 @@ fn real_host_cold_start_projects_notices_and_cleans_up_on_window_close(cx: &mut 
     let transport_thread = cx.update(|_, cx| {
         view.update(cx, |view, _| {
             view.host
-                .as_mut()
+                .as_ref()
                 .expect("active local Host")
+                .sessions
+                .borrow_mut()
+                .get_mut(&key)
+                .expect("active Session")
                 .transport
-                .as_mut()
-                .expect("active transport")
                 .thread()
                 .expect("transport thread")
         })
@@ -211,15 +244,17 @@ fn real_host_cold_start_projects_notices_and_cleans_up_on_window_close(cx: &mut 
             view.host
                 .as_ref()
                 .expect("active local Host")
+                .sessions
+                .borrow()
+                .get(&key)
+                .expect("active Session")
                 .transport
-                .as_ref()
-                .expect("active transport")
                 .commands()
                 .try_send(metis::session_transport::TransportCommand::Answer {
                     request: ApprovalRequest {
                         client_id: "foreign-generation".to_owned(),
                         event_id: "foreign-event".to_owned(),
-                        agent_id: session_id,
+                        agent_id: key.session_id,
                         request: json!({"callId": "call-1", "toolName": "bash"}),
                     },
                     outcome: ApprovalOutcome::Rejected,
@@ -275,6 +310,540 @@ fn real_host_cold_start_projects_notices_and_cleans_up_on_window_close(cx: &mut 
     transport_thread.join().expect("join transport thread");
 }
 
+fn open_project_path(cx: &mut VisualTestContext, view: &Entity<Workbench>, path: &Path) {
+    let input = view.read_with(cx, |view, cx| {
+        view.navigation.read(cx).project_path_input(cx)
+    });
+    let focus = input.read_with(cx, Focusable::focus_handle);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_value(path.to_str().expect("UTF-8 fixture path"), window, cx);
+        });
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+}
+
+fn current_key(view: &Entity<Workbench>, cx: &VisualTestContext) -> SessionKey {
+    view.read_with(cx, |view, _| {
+        view.current_projection()
+            .expect("current Session")
+            .key
+            .clone()
+    })
+}
+
+fn select_project_session_with_keys(
+    cx: &mut VisualTestContext,
+    view: &Entity<Workbench>,
+    key: &SessionKey,
+) {
+    let (field, tree) = view.read_with(cx, |view, cx| {
+        let navigation = view.navigation.read(cx);
+        (navigation.project_path_focus(cx), navigation.tree_state(cx))
+    });
+    let id = super::session_id(key);
+    cx.update(|window, cx| {
+        window.focus(&field, cx);
+        window.render_frame(cx);
+        window.press("tab", cx);
+        window.press("tab", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("session-navigation-tree").focused(), Some(true));
+        for _ in 0..5 {
+            if tree
+                .read(cx)
+                .selected_item()
+                .is_some_and(|item| item.id.as_str() == id)
+            {
+                window.press("enter", cx);
+                return;
+            }
+            window.press("down", cx);
+            window.render_frame(cx);
+        }
+        panic!("could not reach the target Session from the project form");
+    });
+}
+
+fn stage_project_fixture(path: &Path) {
+    fs::create_dir(path).expect("create Git fixture directory");
+    fs::write(path.join("second-project.txt"), "from the second project\n")
+        .expect("write Git fixture");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(["--no-pager", "--no-optional-locks"])
+            .args(args)
+            .current_dir(path)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("run Git fixture command");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "--", "second-project.txt"]);
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // Assert project opening, review and teardown in one window.
+fn real_host_opens_another_project_and_reviews_its_worktree_diff(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("project-open");
+    let second_project = directory.path.join("第二个项目 with spaces");
+    stage_project_fixture(&second_project);
+    let config = cold_start_config(&directory);
+    let home = config.runtime.home.clone();
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "the initial Host snapshot", |cx| {
+        view.read_with(cx, |view, _| view.project_form_state().1)
+    });
+    let initial = current_key(&view, &cx);
+    let (watchdog, host_process) = view.read_with(&cx, |view, _| {
+        let runtime = view.host.as_ref().unwrap().local.runtime();
+        (
+            runtime.id(),
+            runtime.host_process_id().expect("running Node Host"),
+        )
+    });
+    let composer = view.read_with(&cx, |view, _| view.composer.clone().unwrap());
+    let draft = composer.read_with(&cx, super::composer::Composer::input_state);
+    cx.update(|window, cx| {
+        draft.update(cx, |draft, cx| draft.set_value("保留这份草稿", window, cx));
+    });
+
+    open_project_path(&mut cx, &view, &second_project);
+    wait_for(&mut cx, "the second project to become selected", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.project_title == "第二个项目 with spaces")
+        })
+    });
+    let second = current_key(&view, &cx);
+    assert_ne!(second.worktree.project, initial.worktree.project);
+    view.read_with(&cx, |view, _| {
+        let host = view.host.as_ref().unwrap();
+        assert_eq!(host.local.runtime().id(), watchdog);
+        let sessions = host.sessions.borrow();
+        assert_eq!(sessions.len(), 2);
+        assert!(
+            sessions
+                .values()
+                .all(|session| session.bridge.cursor().is_some())
+        );
+        assert_eq!(view.projection.sessions.len(), 2);
+    });
+
+    render(&mut cx);
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    wait_for(&mut cx, "the Worktree diff response", |cx| {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            [
+                "worktree-diff-content",
+                "worktree-diff-error",
+                "worktree-diff-empty",
+                "worktree-diff-offline",
+            ]
+            .iter()
+            .any(|id| window.try_find(*id).is_some())
+        })
+    });
+    cx.update(|window, cx| {
+        assert!(
+            window.try_find("worktree-diff-content").is_some(),
+            "Diff failed: {:?}",
+            test_support::texts(window)
+                .iter()
+                .map(|text| text.text().to_string())
+                .collect::<Vec<_>>()
+        );
+        let mut file = window.within(("diff-file", 0_usize));
+        assert!(
+            file.find("collapse-file")
+                .label()
+                .is_some_and(|label| label.contains("second-project.txt"))
+        );
+        assert_eq!(
+            file.within(("new", 0_usize)).find("source").label(),
+            Some("from the second project")
+        );
+        window.click("return-to-session", cx);
+    });
+    assert_eq!(current_key(&view, &cx), second);
+
+    select_project_session_with_keys(&mut cx, &view, &initial);
+    render(&mut cx);
+    assert_eq!(current_key(&view, &cx), initial);
+    assert_eq!(
+        composer.read_with(&cx, super::composer::Composer::input_state),
+        draft
+    );
+    assert_eq!(
+        draft.read_with(&cx, |draft, _| draft.value()),
+        "保留这份草稿"
+    );
+
+    open_project_path(&mut cx, &view, &second_project.join("."));
+    wait_for(&mut cx, "the existing project Session", |cx| {
+        current_key(&view, cx) == second
+    });
+    let commands = view.read_with(&cx, |view, _| {
+        let sessions = view.host.as_ref().unwrap().sessions.borrow();
+        assert_eq!(
+            sessions.len(),
+            2,
+            "reopening must not start another transport"
+        );
+        sessions
+            .values()
+            .map(|session| session.transport.commands())
+            .collect::<Vec<_>>()
+    });
+    // The window owns the Host even when a caller still holds the view.
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert_eq!(
+        run_artifacts(&home).expect("read Workbench home"),
+        [] as [PathBuf; 0]
+    );
+    assert!(commands.iter().all(tokio::sync::mpsc::Sender::is_closed));
+    assert!(!process_running(watchdog));
+    assert!(!process_running(host_process));
+    drop(view);
+}
+
+#[gpui_kit::test]
+fn real_host_prompt_receipt_settles_only_its_background_session(cx: &mut TestAppContext) {
+    const PROMPT: &str = "第一项目的提示词";
+    const OTHER_DRAFT: &str = "第二项目的草稿";
+    let directory = TestDirectory::new("project-receipt");
+    let second_project = directory.path.join("second");
+    fs::create_dir(&second_project).expect("create another project");
+    let (handle, view) = open_cold_start(cx, model_fixture_config(&directory));
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "the first Session and its model catalog", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.models.len() == 2)
+        })
+    });
+    let first = current_key(&view, &cx);
+    let composer = view.read_with(&cx, |view, _| view.composer.clone().expect("Composer"));
+    let first_input = composer.read_with(&cx, super::composer::Composer::input_state);
+
+    open_project_path(&mut cx, &view, &second_project);
+    wait_for(&mut cx, "the second Session", |cx| {
+        current_key(&view, cx) != first
+    });
+    let second = current_key(&view, &cx);
+    let second_input = composer.read_with(&cx, super::composer::Composer::input_state);
+    cx.update(|window, cx| {
+        second_input.update(cx, |input, cx| input.set_value(OTHER_DRAFT, window, cx));
+        view.update(cx, |view, cx| view.open_session(first.clone(), window, cx));
+        first_input.update(cx, |input, cx| input.set_value(PROMPT, window, cx));
+    });
+    render(&mut cx);
+
+    cx.update(|window, cx| {
+        window.click("composer-submit", cx);
+        // Switch in the same UI update, before the event pump can deliver a receipt.
+        assert_eq!(first_input.read(cx).value(), PROMPT);
+        view.update(cx, |view, cx| view.open_session(second.clone(), window, cx));
+    });
+    wait_for(
+        &mut cx,
+        "the Host receipt and first Session's transcript",
+        |cx| {
+            first_input.read_with(cx, |input, _| input.value().is_empty())
+                && view.read_with(cx, |view, _| {
+                    view.projection.session(&first).is_some_and(|session| {
+                        session.items.iter().any(|item| {
+                        matches!(item, TimelineItem::User { text, .. } if text.as_ref() == PROMPT)
+                    })
+                    })
+                })
+        },
+    );
+    assert_eq!(current_key(&view, &cx), second);
+    assert_eq!(
+        second_input.read_with(&cx, |input, _| input.value()),
+        OTHER_DRAFT
+    );
+    view.read_with(&cx, |view, _| {
+        assert!(
+            view.current_projection()
+                .unwrap()
+                .items
+                .iter()
+                .all(|item| !matches!(item, TimelineItem::User { .. }))
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn reopening_a_project_recovers_its_session_after_the_follow_ends(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("project-reopen");
+    let (handle, view) = open_cold_start(cx, cold_start_config(&directory));
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "the first Session", |cx| {
+        view.read_with(cx, |view, _| view.current_projection().is_some())
+    });
+    let (key, generation, watchdog, composer) = view.read_with(&cx, |view, _| {
+        let session = view.current_projection().unwrap();
+        (
+            session.key.clone(),
+            session.generation,
+            view.host.as_ref().unwrap().local.runtime().id(),
+            view.composer.clone().unwrap(),
+        )
+    });
+    let draft = composer.read_with(&cx, super::composer::Composer::input_state);
+    cx.update(|window, cx| {
+        draft.update(cx, |draft, cx| draft.set_value("Unsent draft", window, cx));
+        let host = view.read(cx).host.as_ref().unwrap();
+        host.sessions.borrow()[&key].transport.request_close();
+    });
+    wait_for(&mut cx, "the ended follow to become Offline", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection().unwrap().connection == ConnectionState::Offline
+        })
+    });
+    assert!(view.read_with(&cx, |view, _| view.project_form_state().1));
+
+    open_project_path(&mut cx, &view, &directory.path);
+    wait_for(&mut cx, "a fresh follow generation", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection().is_some_and(|session| {
+                session.key == key
+                    && session.connection == ConnectionState::Online
+                    && session.generation > generation
+            }) && !view.project_form_state().0
+        })
+    });
+    assert_eq!(
+        composer.read_with(&cx, super::composer::Composer::input_state),
+        draft
+    );
+    assert_eq!(
+        draft.read_with(&cx, |draft, _| draft.value()),
+        "Unsent draft"
+    );
+    view.read_with(&cx, |view, _| {
+        let host = view.host.as_ref().unwrap();
+        assert_eq!(host.local.runtime().id(), watchdog);
+        assert_eq!(host.sessions.borrow().len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn failed_project_open_preserves_the_path_and_current_session(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("project-open-failure");
+    let config = cold_start_config(&directory);
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "the initial Host snapshot", |cx| {
+        view.read_with(cx, |view, _| view.project_form_state().1)
+    });
+    let initial = current_key(&view, &cx);
+    let missing = directory.path.join("does-not-exist");
+    open_project_path(&mut cx, &view, &missing);
+    wait_for(&mut cx, "the Host's rejected project path", |cx| {
+        view.read_with(cx, |view, _| {
+            let (opening, _, notice) = view.project_form_state();
+            !opening && notice.is_some_and(|notice| notice.contains("project/open"))
+        })
+    });
+    let focus = view.read_with(&cx, |view, cx| {
+        let sidebar = view.navigation.read(cx);
+        assert_eq!(sidebar.project_path(cx), missing.to_str().unwrap());
+        sidebar.project_path_focus(cx)
+    });
+    cx.update(|window, _| assert!(focus.is_focused(window)));
+    assert_eq!(current_key(&view, &cx), initial);
+
+    fs::create_dir(&missing).expect("prepare a valid retry path");
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("project-open", cx);
+        view.update(cx, |view, cx| view.open_worktree_diff(window, cx));
+    });
+    wait_for(
+        &mut cx,
+        "successful open without overriding Diff navigation",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                !view.project_form_state().0 && view.projection.sessions.len() == 2
+            })
+        },
+    );
+    assert!(view.read_with(&cx, |view, _| matches!(
+        view.controller.as_ref().unwrap().navigation.current_view(),
+        super::MainView::Diff { origin, .. } if origin == &initial
+    )));
+}
+
+#[gpui_kit::test]
+fn real_host_composer_sends_and_dispatches_locally_queued_text(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("model-selection");
+    let config = model_fixture_config(&directory);
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "both Host model routes", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.models.len() == 2)
+        })
+    });
+    let composer = view.read_with(&cx, |view, _| view.composer.clone().expect("Composer"));
+    let input = composer.read_with(&cx, super::composer::Composer::input_state);
+    let model_focus = composer.read_with(&cx, super::composer::Composer::menu_focus);
+    render(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.find("model-effort").label(),
+            Some("Metis Shared · metis-model-reasoning/metis-shared + Low")
+        );
+        window.focus(&model_focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let mut menu = window.within("popup-menu");
+        menu.press("down", cx);
+        menu.press("down", cx);
+        menu.press("left", cx);
+        window.render_frame(cx);
+        let mut submenu = window.within("submenu");
+        assert_eq!(submenu.find(0usize).checked(), Some(true));
+        submenu.click(1usize, cx);
+    });
+    render(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.find("model-effort").label(),
+            Some("Metis Shared · metis-model-reasoning/metis-shared + High")
+        );
+        input.update(cx, |input, cx| {
+            input.set_value("METIS_MODEL_HOLD 第一条", window, cx);
+        });
+    });
+    render(&mut cx);
+    cx.update(|window, cx| window.click("composer-submit", cx));
+    wait_for(&mut cx, "an accepted prompt and a held Host turn", |cx| {
+        input.read_with(cx, |input, _| input.value().is_empty())
+            && view.read_with(cx, |view, _| view.current_projection().is_some_and(|session| {
+                session.execution == ExecutionState::Running && session.items.iter().any(|item| {
+                    matches!(item, TimelineItem::User { text, .. } if text.as_ref() == "METIS_MODEL_HOLD 第一条")
+                })
+            }))
+    });
+
+    render(&mut cx);
+    cx.update(|window, cx| {
+        window.focus(&model_focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let mut menu = window.within("popup-menu");
+        menu.press("down", cx);
+        menu.press("left", cx);
+        window.render_frame(cx);
+        let mut submenu = window.within("submenu");
+        assert_eq!(submenu.find(0usize).checked(), Some(true));
+        submenu.click(1usize, cx);
+    });
+    render(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.find("model-effort").label(),
+            Some("Metis Shared · metis-model-plain/metis-shared")
+        );
+        input.update(cx, |input, cx| {
+            input.set_value("第二条，进入本地队列", window, cx);
+        });
+    });
+    render(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(window.find("composer-submit").label(), Some("Queue"));
+        window.click("composer-submit", cx);
+    });
+    render(&mut cx);
+    cx.update(|window, _| assert!(window.try_find("session-queue").is_some()));
+    assert_host_inbox_empty(&view, &cx);
+
+    fs::write(directory.path.join("metis-test-model.release"), "").expect("release held turn");
+    wait_for(&mut cx, "the direct and queued model replies", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection().is_some_and(|session| {
+                session.execution == ExecutionState::Succeeded
+                    && session
+                        .items
+                        .iter()
+                        .filter(|item| matches!(item, TimelineItem::Model { .. }))
+                        .count()
+                        == 2
+            })
+        })
+    });
+    assert_fixture_replies(&view, &cx);
+}
+
+fn assert_fixture_replies(view: &Entity<Workbench>, cx: &VisualTestContext) {
+    view.read_with(cx, |view, _| {
+        let session = view.current_projection().expect("Session projection");
+        let replies: Vec<_> = session
+            .items
+            .iter()
+            .filter_map(|item| {
+                if let TimelineItem::Model { markdown, .. } = item {
+                    Some(markdown.as_ref())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            replies[0].contains("`metis-model-reasoning/metis-shared`\n\nEffort: `high`"),
+            "{}",
+            replies[0]
+        );
+        assert!(
+            replies[1].contains(
+                "`metis-model-plain/metis-shared`\n\nEffort: `none`\n\nPrompt: 第二条，进入本地队列"
+            ),
+            "{}",
+            replies[1]
+        );
+        assert_eq!(session.queue, []);
+    });
+}
+
+fn assert_host_inbox_empty(view: &Entity<Workbench>, cx: &VisualTestContext) {
+    let (url, id) = view.read_with(cx, |view, _| {
+        let host = view.host.as_ref().expect("private Host");
+        (
+            host.local.runtime().auth_url().to_owned(),
+            host.local.session_id().to_owned(),
+        )
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let client = DshClient::connect(&url, DshClientConfig::default())
+            .await
+            .expect("test observer");
+        let state = client.state(&id).await.expect("read Host inbox");
+        assert_eq!(state["running"], true);
+        assert_eq!(state["queue"], json!([]));
+        client.close().await.expect("close observer");
+    });
+}
+
 #[gpui_kit::test]
 fn cold_start_failure_stays_offline_and_removes_the_ephemeral_home(cx: &mut TestAppContext) {
     let directory = TestDirectory::new("failure");
@@ -302,7 +871,7 @@ fn closing_before_startup_finishes_still_cleans_up_the_late_result(cx: &mut Test
     let directory = TestDirectory::new("close-during-startup");
     let config = cold_start_config(&directory);
     let home = config.runtime.home.clone();
-    let completed = cold_start_result_count();
+    let completed = COLD_START_RESULTS.with(std::cell::Cell::get);
     let (handle, view) = open_cold_start(cx, config);
     let mut cx = visual(handle, cx);
     cx.update(|window, _| window.remove_window());
@@ -310,7 +879,7 @@ fn closing_before_startup_finishes_still_cleans_up_the_late_result(cx: &mut Test
     let deadline = Instant::now() + WAIT;
     loop {
         cx.run_until_parked();
-        if cold_start_result_count() > completed
+        if COLD_START_RESULTS.with(std::cell::Cell::get) > completed
             && run_artifacts(&home)
                 .expect("read ephemeral parent")
                 .is_empty()

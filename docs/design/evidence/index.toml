@@ -1,0 +1,275 @@
+# Committed 视觉证据索引。
+#
+# 每个 [[evidence]] 指向 docs/design/evidence/golden/ 下的一个文件，并记录产生
+# 它的 run、commit、抓取日期与 SHA-256。`cargo xtask design check` 会拒绝未索引
+# 的文件、缺失的文件和哈希不一致的文件。
+#
+# golden 按 surface 替换而不是累积：工作树只保留当前版本的状态图，旧版本留在
+# git 历史里；不要为同一次修改同时保留多代截图。
+
+[[evidence]]
+id = "tool-call/decided.bounds.txt"
+path = "docs/design/evidence/golden/tool-call/decided.bounds.txt"
+sha256 = "d6b4c2afb461992ae5b2b211c256eca82970b9a89c573592a05da4719e0d2bdd"
+run = "tool-call"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "tool-call/decided.elements.json"
+path = "docs/design/evidence/golden/tool-call/decided.elements.json"
+sha256 = "07e85778820bf52030e7343f29e7f361de30ac3f870b5ab4bd3b182152df263b"
+run = "tool-call"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "tool-call/decided.png"
+path = "docs/design/evidence/golden/tool-call/decided.png"
+sha256 = "b83dcac98ca06206a5c28ecc299fba7a85a28b89b13cbf277a30d31daf5d6383"
+run = "tool-call"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "tool-call/offline.bounds.txt"
+path = "docs/design/evidence/golden/tool-call/offline.bounds.txt"
+sha256 = "9fa78a07bcfae1be1d1299cd4513567a3e3a4724430e4ccb4e399c4027067d8b"
+run = "tool-call"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "tool-call/offline.elements.json"
+path = "docs/design/evidence/golden/tool-call/offline.elements.json"
+sha256 = "da1a4a75425774e8fd552540e2dc1928e99eaccf816f3abab88427d99672a9bb"
+run = "tool-call"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "tool-call/offline.png"
+path = "docs/design/evidence/golden/tool-call/offline.png"
+sha256 = "dd77ffb94b083f380f41dad4b37da177afecf51e1a1da9af8d233e16537b7d26"
+run = "tool-call"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "tool-call/pending.bounds.txt"
+path = "docs/design/evidence/golden/tool-call/pending.bounds.txt"
+sha256 = "7d520d4d6e3a443374ab2534855109bc8205371e4920e61af2a05b45bb829f56"
+run = "tool-call"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "tool-call/pending.elements.json"
+path = "docs/design/evidence/golden/tool-call/pending.elements.json"
+sha256 = "cd21196e2bfc0e811df3b708c343387ff36be22751f8723be27739bf3a3eb790"
+run = "tool-call"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "tool-call/pending.png"
+path = "docs/design/evidence/golden/tool-call/pending.png"
+sha256 = "582fd939ffa09580dc1be2aa2e2ea2b37e391e4e2c30ddbeda1492f6f7e7d1e3"
+run = "tool-call"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "tool-call/stale.bounds.txt"
+path = "docs/design/evidence/golden/tool-call/stale.bounds.txt"
+sha256 = "63b9d0ba752c8e9b01d217ec9f416f1cd8cadd54c32791c98500b6d2cdcb5ac0"
+run = "tool-call"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "tool-call/stale.elements.json"
+path = "docs/design/evidence/golden/tool-call/stale.elements.json"
+sha256 = "43474301d26c0bbca11f24b76266b738a835881d900cdae1b5ff5a9caa00f0d0"
+run = "tool-call"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "tool-call/stale.png"
+path = "docs/design/evidence/golden/tool-call/stale.png"
+sha256 = "bd384ae09c5b1e26842801498c45bb1fb3e323219328dd958c1a290f6b323c84"
+run = "tool-call"
+commit = "31c8191ab3211d3befd7cc93d03511cb0ce15a44"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/decided.bounds.txt"
+path = "docs/design/evidence/golden/approval-dock/decided.bounds.txt"
+sha256 = "d6b4c2afb461992ae5b2b211c256eca82970b9a89c573592a05da4719e0d2bdd"
+run = "approval-dock"
+commit = "6a91a6e4afb0fa34bde2bea956f90c009a93d3f5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/decided.elements.json"
+path = "docs/design/evidence/golden/approval-dock/decided.elements.json"
+sha256 = "dfa0824ad61858623f7ede39b8fa63a8c8fe852820b8f16a4e00a54793207b41"
+run = "approval-dock"
+commit = "6a91a6e4afb0fa34bde2bea956f90c009a93d3f5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/decided.png"
+path = "docs/design/evidence/golden/approval-dock/decided.png"
+sha256 = "b83dcac98ca06206a5c28ecc299fba7a85a28b89b13cbf277a30d31daf5d6383"
+run = "approval-dock"
+commit = "6a91a6e4afb0fa34bde2bea956f90c009a93d3f5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/offline.bounds.txt"
+path = "docs/design/evidence/golden/approval-dock/offline.bounds.txt"
+sha256 = "02d866f5b0fe94232515105d598aadefcd9451cb4d520e2717b864321e5c5a54"
+run = "approval-dock"
+commit = "6a91a6e4afb0fa34bde2bea956f90c009a93d3f5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/offline.elements.json"
+path = "docs/design/evidence/golden/approval-dock/offline.elements.json"
+sha256 = "06a02d823e4ff4527a45b962544bf5684d3f95259f54acfb7e2159614c724904"
+run = "approval-dock"
+commit = "6a91a6e4afb0fa34bde2bea956f90c009a93d3f5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/offline.png"
+path = "docs/design/evidence/golden/approval-dock/offline.png"
+sha256 = "68173ee138d9244663230afb198acda26804dcf949b9e11eae89c079b6510361"
+run = "approval-dock"
+commit = "6a91a6e4afb0fa34bde2bea956f90c009a93d3f5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/pending.bounds.txt"
+path = "docs/design/evidence/golden/approval-dock/pending.bounds.txt"
+sha256 = "f1ec131e36eb05e60e6630dc4dd3caaab3c2548e95ed443fcae42aed684643b7"
+run = "approval-dock"
+commit = "6a91a6e4afb0fa34bde2bea956f90c009a93d3f5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/pending.elements.json"
+path = "docs/design/evidence/golden/approval-dock/pending.elements.json"
+sha256 = "f6bf32351c0248b52b83652cc29ce0ee442b8efa32efad4962c0839067ee959c"
+run = "approval-dock"
+commit = "6a91a6e4afb0fa34bde2bea956f90c009a93d3f5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/pending.png"
+path = "docs/design/evidence/golden/approval-dock/pending.png"
+sha256 = "0a1ecaedb8cf564c12572301da3d77ac4ca1e640c749c0a0a4c7bb85b9947be3"
+run = "approval-dock"
+commit = "6a91a6e4afb0fa34bde2bea956f90c009a93d3f5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/stale.bounds.txt"
+path = "docs/design/evidence/golden/approval-dock/stale.bounds.txt"
+sha256 = "444b3a61b191802baf4b72e2f77f987a4f718596bdade17153d798ab62c1898d"
+run = "approval-dock"
+commit = "6a91a6e4afb0fa34bde2bea956f90c009a93d3f5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/stale.elements.json"
+path = "docs/design/evidence/golden/approval-dock/stale.elements.json"
+sha256 = "09b3fed4114e3a368578a6023456a28d6b727d88cf52f48cb64cabc7a4c1d781"
+run = "approval-dock"
+commit = "6a91a6e4afb0fa34bde2bea956f90c009a93d3f5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "approval-dock/stale.png"
+path = "docs/design/evidence/golden/approval-dock/stale.png"
+sha256 = "8e6544cd9082d9fb627dcd1da22e5b3f6925ed741d31f44b5c0d637e084fcfd0"
+run = "approval-dock"
+commit = "6a91a6e4afb0fa34bde2bea956f90c009a93d3f5"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/default.bounds.txt"
+path = "docs/design/evidence/golden/composer/default.bounds.txt"
+sha256 = "6b3aca0e154284cff2e7dc53111fa255f555fec2cee8e4fc8cc46b8a69448699"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/default.elements.json"
+path = "docs/design/evidence/golden/composer/default.elements.json"
+sha256 = "e01831a280248ce60c585530f23828b7abe36c83c2f3a9f4cb4bf1c9915e6ae9"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/default.png"
+path = "docs/design/evidence/golden/composer/default.png"
+sha256 = "d30adbd6b9d9a6a81c5394944db533c8dd83fea0b018386a36919b3e87ea7b0f"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/pending.bounds.txt"
+path = "docs/design/evidence/golden/composer/pending.bounds.txt"
+sha256 = "7c7c00e7a88ac97213e3e5b82785970f6b7ef34d44b6daaf1c190cb54943e44e"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/pending.elements.json"
+path = "docs/design/evidence/golden/composer/pending.elements.json"
+sha256 = "4a59a8e3ecb4b31c18ea4475aa389105c7cad756c9a5d1156330c14e6daa97b2"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/pending.png"
+path = "docs/design/evidence/golden/composer/pending.png"
+sha256 = "92d43d70b798ac449e2ebb126fd90cd8fb848e3ea510eb8a7ac6bcd6eb59c59e"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/queue.bounds.txt"
+path = "docs/design/evidence/golden/composer/queue.bounds.txt"
+sha256 = "2d5afe0bdc2085fbfcd1bc254cc0d4045d60a865fede1e348b1066eb8af6b7b4"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/queue.elements.json"
+path = "docs/design/evidence/golden/composer/queue.elements.json"
+sha256 = "c35686ba333e10bd7a8d08b1a69b1130fb9601d156d79c30173c4a31207b3272"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[[evidence]]
+id = "composer/queue.png"
+path = "docs/design/evidence/golden/composer/queue.png"
+sha256 = "b044a83b1b1fd12c3e66f640eee3d33015eced720b30762f49b91796cf988950"
+run = "composer"
+commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
+captured_at = "2026-11-29"
+
+[meta]
+schema = 1

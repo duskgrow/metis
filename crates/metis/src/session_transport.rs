@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, watch};
 use crate::{
     client::{
         ApprovalOutcome, ApprovalRequest, ClientError, ClientResult, DshClient, DshClientConfig,
-        DshStream, HostEvent, HostEvents, Project,
+        DshStream, HostEvent, HostEvents, ModelCatalog, ModelSelection, Project,
     },
     runtime::{DshRuntime, DshRuntimeConfig, DshSupervisor},
 };
@@ -46,8 +46,7 @@ pub struct LocalSessionConfig {
 /// The authentication URL remains private and is never included in diagnostics.
 pub struct LocalSession {
     runtime: DshRuntime,
-    auth_url: String,
-    client: DshClientConfig,
+    client: LocalProjectClient,
     project: Project,
     session_id: String,
     // Declared after the runtime so an unobserved drop stops the Host before
@@ -269,9 +268,8 @@ impl LocalSession {
         Ok(session)
     }
 
-    /// Start the supervised Host, open the configured project, create or reuse
-    /// its Session, and close the short-lived setup client. Any error drops the
-    /// runtime owner, which cleans up the supervised process tree.
+    /// Start the supervised Host and prepare the configured project's Session.
+    /// Any setup error drops the runtime owner, cleaning up the process tree.
     pub fn start(
         supervisor: &DshSupervisor,
         config: &LocalSessionConfig,
@@ -279,43 +277,14 @@ impl LocalSession {
         let runtime = supervisor
             .start(&config.runtime)
             .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
-        let auth_url = runtime.auth_url().to_owned();
-        let project_path = config
-            .project_path
-            .to_str()
-            .ok_or(LocalSessionError::ProjectPathNotUtf8)?
-            .to_owned();
-        let async_runtime = tokio::runtime::Runtime::new().map_err(LocalSessionError::Executor)?;
-        let (project, session_id) = async_runtime.block_on(async {
-            let client = DshClient::connect(&auth_url, config.client)
-                .await
-                .map_err(|source| LocalSessionError::Client {
-                    operation: "connection",
-                    source: Box::new(source),
-                })?;
-            let project = client.open_project(&project_path).await.map_err(|source| {
-                LocalSessionError::Client {
-                    operation: "project/open",
-                    source: Box::new(source),
-                }
-            })?;
-            let session_id =
-                client
-                    .create_session(&project.project_id)
-                    .await
-                    .map_err(|source| LocalSessionError::Client {
-                        operation: "session/create",
-                        source: Box::new(source),
-                    })?;
-            // The dedicated transport owns the long-lived connection. Setup
-            // close failure does not invalidate the already-created Session.
-            let _ = client.close().await;
-            Ok::<_, LocalSessionError>((project, session_id))
-        })?;
+        let client = LocalProjectClient {
+            auth_url: runtime.auth_url().to_owned(),
+            config: config.client,
+        };
+        let (project, session_id) = client.open_project(&config.project_path)?;
         Ok(Self {
             runtime,
-            auth_url,
-            client: config.client,
+            client,
             project,
             session_id,
             owned_home: None,
@@ -340,33 +309,90 @@ impl LocalSession {
     /// Start a new client generation bound to the prepared Session.
     #[must_use]
     pub fn spawn_transport(&self) -> SessionTransport {
-        SessionTransport::spawn(&self.auth_url, &self.session_id, self.client)
+        self.client.spawn_transport(&self.session_id)
     }
 
-    /// Stop the supervised Host after its transport has been closed.
+    /// Get a handle for opening more projects without moving the Host owner.
+    #[must_use]
+    pub fn project_client(&self) -> LocalProjectClient {
+        self.client.clone()
+    }
+
+    /// Stop the supervised Host after its transports have been closed.
     pub fn shutdown(&mut self) -> crate::Result<()> {
         self.runtime.shutdown()
     }
 }
 
-/// Intents accepted by the transport. Session identity is bound at spawn time;
-/// model/effort selection is not yet submitted to the Host. The caller owns
-/// prompt request ids so a retry can reuse the same identity unchanged.
+/// Operations on an already-running Workbench Host without exposing its credentials.
+#[derive(Clone)]
+pub struct LocalProjectClient {
+    auth_url: String,
+    config: DshClientConfig,
+}
+
+impl LocalProjectClient {
+    /// Start a dedicated client generation bound to a Session on this Host.
+    #[must_use]
+    pub fn spawn_transport(&self, session_id: &str) -> SessionTransport {
+        SessionTransport::spawn(&self.auth_url, session_id, self.config)
+    }
+
+    /// Open a project and select its most recent Session, creating one if needed.
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn open_project(&self, path: &Path) -> Result<(Project, String), LocalSessionError> {
+        let project_path = path.to_str().ok_or(LocalSessionError::ProjectPathNotUtf8)?;
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(LocalSessionError::Executor)?;
+        executor.block_on(async {
+            let client = DshClient::connect(&self.auth_url, self.config)
+                .await
+                .map_err(|source| LocalSessionError::Client {
+                    operation: "connection",
+                    source: Box::new(source),
+                })?;
+            let project = client.open_project(project_path).await.map_err(|source| {
+                LocalSessionError::Client {
+                    operation: "project/open",
+                    source: Box::new(source),
+                }
+            })?;
+            let session_id = match project.recent_session_ids.first() {
+                Some(id) => id.clone(),
+                None => client
+                    .create_session(&project.project_id)
+                    .await
+                    .map_err(|source| LocalSessionError::Client {
+                        operation: "session/create",
+                        source: Box::new(source),
+                    })?,
+            };
+            // The follow transport owns its own connection; setup close does
+            // not invalidate the Host's project and Session response.
+            let _ = client.close().await;
+            Ok((project, session_id))
+        })
+    }
+}
+
+/// Intents accepted by the transport. Session identity is bound at spawn time.
+/// The caller owns prompt request ids so a retry can reuse the same identity.
 #[derive(Debug)]
 pub enum TransportCommand {
     Prompt {
         request_id: String,
         text: String,
+        /// Apply this Session selection before sending. `None` uses the Host's current selection.
+        selection: Option<ModelSelection>,
     },
     Answer {
         request: ApprovalRequest,
         outcome: ApprovalOutcome,
     },
     /// Read the patch for a project already opened on this Host.
-    GitDiff {
-        request_id: u64,
-        project_id: String,
-    },
+    GitDiff { request_id: u64, project_id: String },
 }
 
 /// Ordered transport notifications. Frames retain the Host JSON unchanged.
@@ -378,6 +404,13 @@ pub enum TransportEvent {
     },
     FollowFrame(Value),
     Host(HostEvent),
+    /// The model catalog is read once per connection, independently of follow.
+    ModelCatalog(ClientResult<ModelCatalog>),
+    /// Host acknowledgment. A new selected prompt also carries its admission cut.
+    PromptAccepted {
+        request_id: String,
+        admitted_through: Option<i64>,
+    },
     /// A recorded intent failed; no success state is inferred. `request_id`
     /// correlates a failed prompt so the caller can retry it unchanged.
     CommandFailed {
@@ -485,12 +518,17 @@ impl SessionTransport {
         self.thread.take()
     }
 
+    /// Signal shutdown without waiting for the transport thread.
+    pub fn request_close(&self) {
+        let _ = self.close.send(true);
+    }
+
     /// Close orderly and join the thread. The close signal interrupts
     /// backpressured publishes, so this cannot deadlock on an undrained event
     /// queue; never call from the transport thread itself.
     pub fn close_and_join(&mut self) {
         self.events.take();
-        let _ = self.close.send(true);
+        self.request_close();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -501,7 +539,7 @@ impl Drop for SessionTransport {
     fn drop(&mut self) {
         // Detached on purpose: a UI drop must not block on Host shutdown. The
         // signal plus the sender's own drop both wake the transport thread.
-        let _ = self.close.send(true);
+        self.request_close();
     }
 }
 
@@ -548,13 +586,16 @@ async fn closed(close: &mut watch::Receiver<bool>) {
 
 /// The RPC surface the command worker needs; tests substitute a scripted
 /// implementation instead of standing up a fake Host.
-trait SessionCommands: Send + 'static {
+trait SessionCommands: Send + Sync + 'static {
+    fn model_catalog(&self)
+    -> impl std::future::Future<Output = ClientResult<ModelCatalog>> + Send;
     fn prompt(
         &self,
         session_id: &str,
         request_id: &str,
         text: &str,
-    ) -> impl std::future::Future<Output = ClientResult<()>> + Send;
+        selection: Option<&ModelSelection>,
+    ) -> impl std::future::Future<Output = ClientResult<Option<i64>>> + Send;
     fn answer(
         &self,
         request: &ApprovalRequest,
@@ -568,13 +609,24 @@ trait SessionCommands: Send + 'static {
 }
 
 impl SessionCommands for DshClient {
-    fn prompt(
+    async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
+        DshClient::model_catalog(self).await
+    }
+
+    async fn prompt(
         &self,
         session_id: &str,
         request_id: &str,
         text: &str,
-    ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
-        DshClient::prompt(self, session_id, request_id, text)
+        selection: Option<&ModelSelection>,
+    ) -> ClientResult<Option<i64>> {
+        if let Some(selection) = selection {
+            self.prompt_with_selection(session_id, request_id, text, selection)
+                .await
+        } else {
+            DshClient::prompt(self, session_id, request_id, text).await?;
+            Ok(None)
+        }
     }
 
     fn answer(
@@ -748,7 +800,7 @@ async fn pump<F: FrameStream, E: EventStream>(
                             let event = match full.into_inner() {
                                 TransportCommand::Prompt { request_id, .. } => {
                                     TransportEvent::CommandFailed {
-                                        operation: "session/prompt",
+                                        operation: "prompt submission",
                                         error,
                                         request_id: Some(request_id),
                                     }
@@ -816,33 +868,58 @@ async fn shutdown_worker(
     let _ = worker.await;
 }
 
-/// Execute recorded intents sequentially, report failures without inferring
-/// success, and close the owned client on the way out.
+/// Model discovery can wait on providers while history, Git and approval actions proceed.
 async fn run_worker<C: SessionCommands>(
     client: C,
     session_id: String,
-    mut commands: mpsc::Receiver<TransportCommand>,
+    commands: mpsc::Receiver<TransportCommand>,
     outbox: Outbox,
     mut close: watch::Receiver<bool>,
+) {
+    let mut catalog_close = close.clone();
+    let catalog = async {
+        let result = client.model_catalog().await;
+        let _ = outbox
+            .publish(TransportEvent::ModelCatalog(result), &mut catalog_close)
+            .await;
+    };
+    {
+        let work = run_commands(&client, &session_id, commands, &outbox, &mut close);
+        tokio::pin!(work);
+        tokio::select! {
+            () = catalog => work.await,
+            () = &mut work => {},
+        }
+    }
+    tokio::select! {
+        () = client.close() => {}
+        () = closed(&mut close) => {}
+    }
+}
+
+async fn run_commands<C: SessionCommands>(
+    client: &C,
+    session_id: &str,
+    mut commands: mpsc::Receiver<TransportCommand>,
+    outbox: &Outbox,
+    close: &mut watch::Receiver<bool>,
 ) {
     loop {
         let command = tokio::select! {
             command = commands.recv() => command,
-            () = closed(&mut close) => return,
+            () = closed(close) => return,
         };
         let Some(command) = command else {
             break;
         };
         let event = match command {
-            TransportCommand::Prompt { request_id, text } => client
-                .prompt(&session_id, &request_id, &text)
-                .await
-                .err()
-                .map(|error| TransportEvent::CommandFailed {
-                    operation: "session/prompt",
-                    error,
-                    request_id: Some(request_id),
-                }),
+            TransportCommand::Prompt {
+                request_id,
+                text,
+                selection,
+            } => {
+                Some(submit_prompt(client, session_id, request_id, &text, selection.as_ref()).await)
+            }
             TransportCommand::Answer { request, outcome } => {
                 client.answer(&request, outcome).await.err().map(|error| {
                     TransportEvent::CommandFailed {
@@ -861,14 +938,37 @@ async fn run_worker<C: SessionCommands>(
             }),
         };
         if let Some(event) = event
-            && outbox.publish(event, &mut close).await.is_err()
+            && outbox.publish(event, close).await.is_err()
         {
             return;
         }
     }
-    tokio::select! {
-        () = client.close() => {}
-        () = closed(&mut close) => {}
+}
+
+async fn submit_prompt<C: SessionCommands>(
+    client: &C,
+    session_id: &str,
+    request_id: String,
+    text: &str,
+    selection: Option<&ModelSelection>,
+) -> TransportEvent {
+    match client
+        .prompt(session_id, &request_id, text, selection)
+        .await
+    {
+        Ok(admitted_through) => TransportEvent::PromptAccepted {
+            request_id,
+            admitted_through,
+        },
+        Err(error) => TransportEvent::CommandFailed {
+            operation: if selection.is_some() {
+                "workbench/prompt"
+            } else {
+                "session/prompt"
+            },
+            error,
+            request_id: Some(request_id),
+        },
     }
 }
 
@@ -1011,6 +1111,7 @@ mod tests {
     struct FakeCommands {
         state: Arc<Mutex<FakeState>>,
         prompt_error: bool,
+
         answer_error: bool,
         pending: bool,
     }
@@ -1022,6 +1123,7 @@ mod tests {
                 Self {
                     state: Arc::clone(&state),
                     prompt_error: false,
+
                     answer_error: false,
                     pending: false,
                 },
@@ -1037,12 +1139,17 @@ mod tests {
     }
 
     impl SessionCommands for FakeCommands {
+        async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
+            std::future::pending().await
+        }
+
         fn prompt(
             &self,
             _session_id: &str,
             request_id: &str,
             _text: &str,
-        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            _selection: Option<&ModelSelection>,
+        ) -> impl std::future::Future<Output = ClientResult<Option<i64>>> + Send {
             self.state
                 .lock()
                 .expect("fake state")
@@ -1057,7 +1164,7 @@ mod tests {
                 if error {
                     Err(ClientError::Protocol("scripted prompt failure"))
                 } else {
-                    Ok(())
+                    Ok(None)
                 }
             }
         }
@@ -1103,6 +1210,7 @@ mod tests {
         TransportCommand::Prompt {
             request_id: request_id.to_owned(),
             text: "text".to_owned(),
+            selection: None,
         }
     }
 
@@ -1277,7 +1385,7 @@ mod tests {
         })
         .await
         .expect("queue-full report is not blocked by the stuck RPC");
-        assert_eq!(failure, ("session/prompt", Some("overflow".to_owned())));
+        assert_eq!(failure, ("prompt submission", Some("overflow".to_owned())));
 
         // Aborting a stuck worker must not delay shutdown; the pump stops
         // once the intent sender is gone.

@@ -111,6 +111,35 @@ snapshot-review:
 agent-check:
     cargo run -q -p xtask -- agent-check
 
+# Design gates: static rule lints, catalog/source coverage, and defect selftest.
+# `design lint --deny-warnings` is the CI mode: a new bare pixel or mixed-script
+# string blocks, while the existing baseline is pinned in
+# docs/design/lint-allow.toml with an owner and an expiry. Run `design lint`
+# without the flag for the advisory local view.
+design-lint:
+    cargo run -q -p xtask -- design lint --deny-warnings
+
+design-coverage:
+    cargo run -q -p xtask -- design coverage
+
+# Committed visual evidence must be indexed and hash-consistent. The store is
+# empty until PR-4; the command still runs so the gate is exercised.
+design-check:
+    cargo run -q -p xtask -- design check
+
+# Apply the 12 defect fixtures in a throwaway worktree. Test-backed injections
+# compile the metis test binary, so this is slower than the static gates; it is
+# still pure CI (no GPU or display).
+design-selftest:
+    cargo run -q -p xtask -- design selftest
+
+# Quarterly source, disposition, and rule-survival audit. Offline and read-only
+# by default; `--refresh` asks external Git sources for their current HEAD and
+# reports unreachable ones without invalidating their rules. Not part of `ci`:
+# its findings need a human decision, not a red build.
+design-audit:
+    cargo run -q -p xtask -- design audit
+
 # Bump rust-toolchain.toml's channel to the latest stable release. The weekly
 # toolchain-update workflow wraps this in a validated PR; requires curl.
 toolchain-bump:
@@ -129,7 +158,7 @@ pr-guard pr="":
 
 # Core local quality gate; CI adds platform and hosting checks. The template
 # repository additionally runs bootstrap smoke. pr-preflight also runs dist-check.
-ci: lint test doc deny agent-check
+ci: lint test doc deny agent-check design-check design-lint design-coverage design-selftest
     @echo "just ci: all green ✅"
 
 # Add an internal crate (unpublished by default; rules in CONTRIBUTING.md "Adding a crate")
