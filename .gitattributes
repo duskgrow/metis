@@ -8,3 +8,6 @@ justfile text eol=lf
 *.ts text eol=lf
 *.js text eol=lf
 *.mjs text eol=lf
+# design evidence hashes are over raw bytes; keep its text artifacts LF on every runner
+docs/design/evidence/golden/**/*.json text eol=lf
+docs/design/evidence/golden/**/*.txt text eol=lf
