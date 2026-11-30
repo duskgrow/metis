@@ -361,6 +361,100 @@ fn unavailable_model_disables_send_instead_of_preserving_a_fake_capability(
     assert!(intents.borrow().is_empty());
 }
 
+#[gpui_kit::test]
+fn stop_is_visible_while_running_and_clears_when_the_generation_or_execution_changes(
+    cx: &mut TestAppContext,
+) {
+    let mut running = preview();
+    running.sessions[0].execution = ExecutionState::Running;
+    let (handle, view, intents) = open_preview(cx, running.clone());
+    let mut cx = visual(handle, cx);
+
+    cx.update(|window, _| {
+        assert_eq!(window.find("session-stop").label(), Some("Stop"));
+        assert_ne!(window.find("session-stop").disabled(), Some(true));
+    });
+    cx.update(|window, cx| window.click("session-stop", cx));
+    settle(&mut cx);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::Cancel {
+            session: session("one"),
+            generation: 1,
+        }]
+    );
+    cx.update(|window, _| {
+        assert_eq!(window.find("session-stop").label(), Some("Stopping…"));
+        assert_eq!(window.find("session-stop").disabled(), Some(true));
+    });
+
+    let mut next_generation = running.clone();
+    next_generation.sessions[0].generation = 2;
+    replace(&mut cx, &view, next_generation);
+    cx.update(|window, _| {
+        assert_eq!(window.find("session-stop").label(), Some("Stop"));
+        assert_ne!(window.find("session-stop").disabled(), Some(true));
+    });
+
+    let mut stopped = running.clone();
+    stopped.sessions[0].generation = 3;
+    stopped.sessions[0].execution = ExecutionState::Stopped;
+    replace(&mut cx, &view, stopped);
+    cx.update(|window, _| assert!(window.try_find("session-stop").is_none()));
+
+    let mut offline = running;
+    offline.sessions[0].connection = ConnectionState::Offline;
+    replace(&mut cx, &view, offline);
+    cx.update(|window, _| assert!(window.try_find("session-stop").is_none()));
+}
+
+#[gpui_kit::test]
+fn stop_stays_inside_the_header_at_scaled_text(cx: &mut TestAppContext) {
+    let mut running = preview();
+    running.sessions[0].execution = ExecutionState::Running;
+    running.sessions[0].title =
+        "A very long session title that must not push the stop action out of view".into();
+    let (handle, _, _) = open_preview_scaled(cx, running, 1.5);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| {
+        let stop = window.find("session-stop").bounds();
+        let header = window.find("session-header").bounds();
+        assert!(
+            stop.right() <= header.right(),
+            "stop overflows the header: {stop:?}"
+        );
+        assert!(
+            stop.size.width >= px(24.) && stop.size.height >= px(24.),
+            "stop hit target is too small: {stop:?}"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn rejected_stop_keeps_the_action_available_and_explains_failure(cx: &mut TestAppContext) {
+    let mut running = preview();
+    running.sessions[0].execution = ExecutionState::Running;
+    let (handle, view, intents) = open_preview_with(cx, running, EffectResult::Unavailable);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, cx| window.click("session-stop", cx));
+    settle(&mut cx);
+
+    assert_eq!(intents.borrow().len(), 1);
+    cx.update(|window, _| {
+        assert_eq!(window.find("session-stop").label(), Some("Stop"));
+        assert_ne!(window.find("session-stop").disabled(), Some(true));
+    });
+    let feedback = view.read_with(&cx, |view, cx| {
+        view.composer
+            .as_ref()
+            .and_then(|composer| composer.read(cx).feedback())
+    });
+    assert!(
+        feedback.is_some_and(|feedback| feedback.contains("Stop was not sent")),
+        "a rejected stop must explain that nothing was sent"
+    );
+}
+
 #[test]
 fn action_availability_requires_a_valid_model() {
     assert_eq!(

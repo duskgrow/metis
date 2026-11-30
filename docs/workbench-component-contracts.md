@@ -104,6 +104,7 @@ Worktree Diff 已从 Session Header 接入 Host patch、Unified/Split 原生查�
 - 模型目录按连接加载，模型身份由 provider 和 model 共同确定。模型选择按 Session 保存。Send 和空闲派发使用提交时的选择，Host 绑定该次提示词的路由。参见 [ADR 0013](decisions/0013-bind-workbench-prompts-to-model-selection.md)。
 - 本地入队只更新界面。Session 在线、空闲、无待处理审批且拥有有效选择时，Composer 可按先进先出派发非空队首。接收回执到来前保留条目。未确认接收的条目暂停派发，用户可手动重试或取消。内容未修改的重试使用原请求标识，已经接收的提示词由 Host 去重。
 - 派发是 Host 驱动的更新，不把焦点移入其他 Queue 行；只有用户取消才把焦点交给相邻存活行。
+- Session 视图的 Header 在运行中提供 Stop，走 `session/cancel`。Intent 排队只表示请求已发出；执行状态以 Host 的 `TurnEnd` 为准，语义见[体验正本](workbench-experience.md)。传输失败时 Composer 反馈说明停止未完成并恢复 Stop 可用。
 - streaming 和审批异步更新不得抢走 draft、其他工具或 popover 的焦点，也不得重置 selection/scroll；jump-to-latest 恢复 tail，按钮即将隐藏且仍持有焦点时先聚焦对应 ToolSummary，再移除或禁用按钮。
 
 ### 5.4 三域统计数据边界

@@ -51,6 +51,7 @@ impl ActiveHost {
                 }
                 SessionIntent::Approval { call, .. } => &call.session,
                 SessionIntent::GitDiff { origin, .. } => origin,
+                SessionIntent::Cancel { session, .. } => session,
             };
             let Some(sessions) = sessions.upgrade() else {
                 return EffectResult::Unavailable;
@@ -381,7 +382,7 @@ impl Workbench {
         let following_project = matches!(&self.project_open, ProjectOpen::Opening { following: Some(session), .. } if key == session);
         let initial = self.projection.session(key).is_none();
         let Some(host) = &self.host else { return };
-        let (projection, diff, receipt) = {
+        let (projection, diff, receipt, cancel_failed) = {
             let mut sessions = host.sessions.borrow_mut();
             let Some(active) = sessions.get_mut(key) else {
                 return;
@@ -412,8 +413,12 @@ impl Workbench {
                 projection.filter(|_| bridge.has_snapshot()),
                 bridge.take_git_diff_result(),
                 bridge.take_prompt_receipt(),
+                bridge.take_cancel_failed(),
             )
         };
+        if cancel_failed {
+            self.stopping.remove(key);
+        }
         // Apply an already-fetched patch before reporting a close in the same batch.
         if let Some(diff) = diff {
             self.apply_git_diff_result(diff, cx);
