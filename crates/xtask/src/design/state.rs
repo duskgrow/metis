@@ -143,7 +143,22 @@ fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
 
 pub fn workspace_root() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    root.canonicalize().unwrap_or(root)
+    let root = root.canonicalize().unwrap_or(root);
+    strip_verbatim_prefix(root)
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            if let Some(rest) = rest.strip_prefix("UNC\\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 pub fn runs_dir(root: &Path) -> PathBuf {
