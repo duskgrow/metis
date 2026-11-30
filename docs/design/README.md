@@ -19,8 +19,11 @@
 - 审批 dock 决策：[ADR 0015](../decisions/0015-approval-dock-pattern.md)
 - tool-call 卡决策：[ADR 0016](../decisions/0016-tool-call-card.md)
 - composer 高度决策：[ADR 0017](../decisions/0017-composer-height-policy.md)
+- workbench shell 决策：[ADR 0018](../decisions/0018-workbench-shell-document-flow.md)
 - 规则说明：[tokens](rules/tokens.md)、[layout](rules/layout.md)、
   [states](rules/states.md)、[copy](rules/copy.md)
+- 竞品界面与键盘调研（2026-11-30）：[第一轮](../research/agent-workbench-survey.md)、
+  [第二轮](../research/agent-workbench-survey-round2.md)
 
 ## 执行层
 
@@ -132,3 +135,10 @@ dock 层级、surface 语言混排）。新的 agent 从 `design status --run co
 ADR 0017 的“下一步”继续。运行态的 brief / pick / review / polish log 仍只在
 `target/design/runs/`，不入库；决策原话在 `evidence/composer.json` 的 `quote`，
 评审结论在 ADR 0017。
+
+workbench-shell run（2026-11-30）由维护者在三个方向中选 A 的文档流骨架，并把
+B 的卡片保留为“运行中 Turn”状态；`design promote` 写入
+`evidence/workbench-shell.json` 与 `golden/workbench-shell/`，ADR 0018 记录
+被拒方向、review rail 决策与 5 条评审 finding（侧栏调试表单、卡片边界对比度、
+rail 逐文件状态、review 留白、150% 滚动锚定）。新的 agent 从
+`design status --run workbench-shell` 与 ADR 0018 的“下一步”继续。

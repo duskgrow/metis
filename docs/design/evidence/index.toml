@@ -271,5 +271,101 @@ run = "composer"
 commit = "7105dae39f6f6d98676f9bdf65de6cf69e9e4bda"
 captured_at = "2026-11-29"
 
+[[evidence]]
+id = "workbench-shell/decided.bounds.txt"
+path = "docs/design/evidence/golden/workbench-shell/decided.bounds.txt"
+sha256 = "fc75fb25ac88f56d0079ca74ea404909f6d28fe565329c93897c49b9a66d9ae3"
+run = "workbench-shell"
+commit = "f0a61f69e926b25241d7c63092721ce34fa80690"
+captured_at = "2026-11-30"
+
+[[evidence]]
+id = "workbench-shell/decided.elements.json"
+path = "docs/design/evidence/golden/workbench-shell/decided.elements.json"
+sha256 = "dc801e2b3ae571fe8c7055dd5c7f5065cb1de11fbf555d1f05f053a40aae4bef"
+run = "workbench-shell"
+commit = "f0a61f69e926b25241d7c63092721ce34fa80690"
+captured_at = "2026-11-30"
+
+[[evidence]]
+id = "workbench-shell/decided.png"
+path = "docs/design/evidence/golden/workbench-shell/decided.png"
+sha256 = "393f142343ee2e6445b7933d25389b8ff760011b9bfa8df6769e0ca760423405"
+run = "workbench-shell"
+commit = "f0a61f69e926b25241d7c63092721ce34fa80690"
+captured_at = "2026-11-30"
+
+[[evidence]]
+id = "workbench-shell/offline.bounds.txt"
+path = "docs/design/evidence/golden/workbench-shell/offline.bounds.txt"
+sha256 = "c7e1bcff29a77628887c95e9cacc4f9055ec65851fb92ab3bd237040cefdaf8e"
+run = "workbench-shell"
+commit = "f0a61f69e926b25241d7c63092721ce34fa80690"
+captured_at = "2026-11-30"
+
+[[evidence]]
+id = "workbench-shell/offline.elements.json"
+path = "docs/design/evidence/golden/workbench-shell/offline.elements.json"
+sha256 = "0242a582f2a8c6b3d57a0a80e590376d545a55b4e7851f0fee518d57ae131b61"
+run = "workbench-shell"
+commit = "f0a61f69e926b25241d7c63092721ce34fa80690"
+captured_at = "2026-11-30"
+
+[[evidence]]
+id = "workbench-shell/offline.png"
+path = "docs/design/evidence/golden/workbench-shell/offline.png"
+sha256 = "c33f4598b20af3bfe920c6d3ea01630d11da1de06a9fafe6d8021857369e3b97"
+run = "workbench-shell"
+commit = "f0a61f69e926b25241d7c63092721ce34fa80690"
+captured_at = "2026-11-30"
+
+[[evidence]]
+id = "workbench-shell/pending.bounds.txt"
+path = "docs/design/evidence/golden/workbench-shell/pending.bounds.txt"
+sha256 = "a833734d9c2b30de9947fbd89619a07e167f71571c26824e63bdd4b23bf78c13"
+run = "workbench-shell"
+commit = "f0a61f69e926b25241d7c63092721ce34fa80690"
+captured_at = "2026-11-30"
+
+[[evidence]]
+id = "workbench-shell/pending.elements.json"
+path = "docs/design/evidence/golden/workbench-shell/pending.elements.json"
+sha256 = "10821f4815047fcd92bc41afe480e7fb4117526f33525eda75ddd66dcae527f1"
+run = "workbench-shell"
+commit = "f0a61f69e926b25241d7c63092721ce34fa80690"
+captured_at = "2026-11-30"
+
+[[evidence]]
+id = "workbench-shell/pending.png"
+path = "docs/design/evidence/golden/workbench-shell/pending.png"
+sha256 = "2621b982754fca3101333a5d39e760bf094cc769cecb4c5969bd0ec384c3e305"
+run = "workbench-shell"
+commit = "f0a61f69e926b25241d7c63092721ce34fa80690"
+captured_at = "2026-11-30"
+
+[[evidence]]
+id = "workbench-shell/stale.bounds.txt"
+path = "docs/design/evidence/golden/workbench-shell/stale.bounds.txt"
+sha256 = "713ee1ef8dceb6e08ed6607811cde94d3d42cac3dc85cb091b9a4eeb4c321fa2"
+run = "workbench-shell"
+commit = "f0a61f69e926b25241d7c63092721ce34fa80690"
+captured_at = "2026-11-30"
+
+[[evidence]]
+id = "workbench-shell/stale.elements.json"
+path = "docs/design/evidence/golden/workbench-shell/stale.elements.json"
+sha256 = "8b29ca7ba8490e36bdb952eb2ac9475aace1a4dee01940aae4135e9b9c5ee008"
+run = "workbench-shell"
+commit = "f0a61f69e926b25241d7c63092721ce34fa80690"
+captured_at = "2026-11-30"
+
+[[evidence]]
+id = "workbench-shell/stale.png"
+path = "docs/design/evidence/golden/workbench-shell/stale.png"
+sha256 = "a4b0f25e31851b26d97ecdc75d7f4c6e28f556fea4289b9226c03232a1b5d43a"
+run = "workbench-shell"
+commit = "f0a61f69e926b25241d7c63092721ce34fa80690"
+captured_at = "2026-11-30"
+
 [meta]
 schema = 1
