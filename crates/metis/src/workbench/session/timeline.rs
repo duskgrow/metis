@@ -5,9 +5,9 @@ use std::{
 };
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, Render,
-    RenderOnce, Role, StatefulInteractiveElement as _, StyleRefinement, Subscription, WeakEntity,
-    Window,
+    App, AppContext as _, Bounds, Context, Entity, FocusHandle, InteractiveElement as _,
+    ListOffset, Pixels, Render, RenderOnce, Role, StatefulInteractiveElement as _, StyleRefinement,
+    Subscription, WeakEntity, Window,
     base::TestSupportExt as _,
     component::{
         button::Button,
@@ -163,6 +163,8 @@ struct TimelineSession {
     rows: Rc<Vec<TimelineRow>>,
     tool_focus: BTreeMap<String, FocusHandle>,
     open_tools: BTreeSet<String>,
+    tool_bounds: Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
+    active_card_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     _scroll_subscription: Subscription,
 }
 
@@ -237,6 +239,11 @@ impl SessionTimeline {
             .collect::<BTreeSet<_>>();
         state.tool_focus.retain(|id, _| calls.contains(id.as_str()));
         state.open_tools.retain(|id| calls.contains(id.as_str()));
+        state
+            .tool_bounds
+            .lock()
+            .expect("lock tool bounds")
+            .retain(|id, _| calls.contains(id.as_str()));
         state.item_ids = item_ids;
         for item in self.items.iter() {
             match item {
@@ -290,6 +297,8 @@ impl SessionTimeline {
                 rows: Rc::new(Vec::new()),
                 tool_focus: BTreeMap::new(),
                 open_tools: BTreeSet::new(),
+                tool_bounds: Arc::new(Mutex::new(BTreeMap::new())),
+                active_card_bounds: Arc::new(Mutex::new(None)),
                 _scroll_subscription: scroll_subscription,
             },
         );
@@ -406,13 +415,51 @@ impl SessionTimeline {
             return false;
         };
         let in_active_turn = matches!(state.rows.get(row), Some(TimelineRow::ActiveTurn { .. }));
+        let active_offset = if in_active_turn {
+            let tool = state
+                .tool_bounds
+                .lock()
+                .expect("lock tool bounds")
+                .get(call_id)
+                .copied();
+            let card = *state
+                .active_card_bounds
+                .lock()
+                .expect("lock active card bounds");
+            match (tool, card) {
+                (Some(tool), Some(card)) => {
+                    let rem = window.rem_size();
+                    let card_margin = rems(0.5) * rem;
+                    let row_padding = if row == 0 {
+                        card_margin
+                    } else {
+                        rems(0.) * rem
+                    };
+                    Some(
+                        (tool.origin.y - card.origin.y + card_margin + row_padding)
+                            .max(rems(0.) * rem),
+                    )
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         state.open_tools.insert(call_id.to_owned());
         state.scroller.update(cx, |scroller, cx| {
             scroller.remeasure_items(row..row + 1, cx);
             if in_active_turn {
-                // The active Turn is one row whose newest content sits at its
-                // tail; align the tail so the call can actually be seen.
-                scroller.scroll_to_end(cx);
+                if let Some(offset) = active_offset {
+                    scroller.scroll_to_offset(
+                        ListOffset {
+                            item_ix: row,
+                            offset_in_item: offset,
+                        },
+                        cx,
+                    );
+                } else {
+                    scroller.scroll_to_end(cx);
+                }
             } else {
                 scroller.scroll_to_item(row, cx);
             }
@@ -480,6 +527,8 @@ impl Render for SessionTimeline {
         let markdown = state.markdown.clone();
         let tool_focus = state.tool_focus.clone();
         let open_tools = state.open_tools.clone();
+        let tool_bounds = Arc::clone(&state.tool_bounds);
+        let active_card_bounds = Arc::clone(&state.active_card_bounds);
         let connection = state.connection;
         let entity = cx.entity().clone();
         let pending_link = Arc::clone(&self.pending_link);
@@ -497,6 +546,8 @@ impl Render for SessionTimeline {
                     &markdown,
                     &tool_focus,
                     &open_tools,
+                    &tool_bounds,
+                    &active_card_bounds,
                     connection,
                     &pending_link,
                     &tokens,
@@ -554,6 +605,8 @@ fn render_row(
     markdown: &BTreeMap<String, Entity<TextViewState>>,
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
+    tool_bounds: &Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
+    active_card_bounds: &Arc<Mutex<Option<Bounds<Pixels>>>>,
     connection: ConnectionState,
     pending_link: &Arc<Mutex<Option<String>>>,
     tokens: &ResolvedTokens,
@@ -570,6 +623,7 @@ fn render_row(
                 markdown,
                 tool_focus,
                 open_tools,
+                tool_bounds,
                 connection,
                 pending_link,
                 tokens,
@@ -587,6 +641,8 @@ fn render_row(
             markdown,
             tool_focus,
             open_tools,
+            tool_bounds,
+            active_card_bounds,
             connection,
             pending_link,
             tokens,
@@ -640,6 +696,8 @@ fn render_active_turn(
     markdown: &BTreeMap<String, Entity<TextViewState>>,
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
+    tool_bounds: &Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
+    active_card_bounds: &Arc<Mutex<Option<Bounds<Pixels>>>>,
     connection: ConnectionState,
     pending_link: &Arc<Mutex<Option<String>>>,
     tokens: &ResolvedTokens,
@@ -648,7 +706,7 @@ fn render_active_turn(
 ) -> gpui_kit::AnyElement {
     let title = format!("Turn {} · Process", header.number);
     let status = header.status;
-    div()
+    let card = div()
         .id("session-active-turn")
         .test_support()
         .w_full()
@@ -704,6 +762,7 @@ fn render_active_turn(
                             markdown,
                             tool_focus,
                             open_tools,
+                            tool_bounds,
                             connection,
                             pending_link,
                             tokens,
@@ -711,7 +770,15 @@ fn render_active_turn(
                             cx,
                         ))
                 })),
-        )
+        );
+    let bounds_map = Arc::clone(active_card_bounds);
+    div()
+        .on_children_prepainted(move |children, _, _| {
+            if let Some(bounds) = children.first().copied() {
+                *bounds_map.lock().expect("lock active card bounds") = Some(bounds);
+            }
+        })
+        .child(card)
         .into_any_element()
 }
 
@@ -722,6 +789,7 @@ fn render_item(
     markdown: &BTreeMap<String, Entity<TextViewState>>,
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
+    tool_bounds: &Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
     connection: ConnectionState,
     pending_link: &Arc<Mutex<Option<String>>>,
     tokens: &ResolvedTokens,
@@ -775,15 +843,26 @@ fn render_item(
                     timeline.toggle_tool(&toggle_id, open, cx);
                 });
             };
-            ToolCallView {
-                call,
-                connection,
-                open,
-                focus,
-                tokens: tokens.clone(),
-                on_toggle: Rc::new(on_toggle),
-            }
-            .into_any_element()
+            let bounds_map = Arc::clone(tool_bounds);
+            let bounds_id = call_id.clone();
+            div()
+                .on_children_prepainted(move |children, _, _| {
+                    if let Some(bounds) = children.first().copied() {
+                        bounds_map
+                            .lock()
+                            .expect("lock tool bounds")
+                            .insert(bounds_id.clone(), bounds);
+                    }
+                })
+                .child(ToolCallView {
+                    call,
+                    connection,
+                    open,
+                    focus,
+                    tokens: tokens.clone(),
+                    on_toggle: Rc::new(on_toggle),
+                })
+                .into_any_element()
         }
     }
 }

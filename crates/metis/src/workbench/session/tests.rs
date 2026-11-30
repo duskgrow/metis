@@ -1942,10 +1942,27 @@ fn reveal_scrolls_to_a_call_inside_a_tall_active_turn(cx: &mut TestAppContext) {
         })
         .collect::<Vec<_>>();
     Rc::make_mut(&mut projection.sessions[0].items).splice(2..2, fillers);
+    Rc::make_mut(&mut projection.sessions[0].items).push(TimelineItem::Tool(ToolCallProjection {
+        key: ToolCallKey::new(session("one"), "call-2"),
+        title: "bash".into(),
+        arguments: "pwd".into(),
+        cwd: None,
+        reason: None,
+        execution: ExecutionState::NotExecuted,
+        approval: ApprovalState::NotRequested,
+        output: None,
+    }));
+    let trailing = (0..30)
+        .map(|index| TimelineItem::Model {
+            id: format!("trailing-{index}"),
+            markdown: format!("后续输出 {index}").into(),
+        })
+        .collect::<Vec<_>>();
+    Rc::make_mut(&mut projection.sessions[0].items).splice(33..33, trailing);
     projection.sessions[0].turns = Rc::new(vec![TurnSpan {
         number: 1,
         start: 0,
-        len: 33,
+        len: 64,
     }]);
     let (handle, view, _) = open_preview(cx, projection);
     let mut cx = visual(handle, cx);

@@ -104,7 +104,9 @@ pick 的度量状态：`design pick` 当前度量 `variants/<v>/pending`，因�
 - **150% 下用户消息在视口外**：卡片的 tail-follow 让首条用户消息滚出视口，
   评审记录为「用户消息消失」；这是滚动锚定行为，不是内容删除。生产 Turn IA
   后卡片头也在同一条滚动行内，长 Turn 或审批 dock 挤压视口时卡头会与用户
-  消息一起滚出；固定卡头或持久状态条需要新的设计裁决，不在本 run 内解决。
+  消息一起滚出；时间线滚动条在内容溢出时还会压住卡片右缘（150% 下卡片填充
+  止于 x=1237）。固定卡头、持久状态条或滚动条 gutter 需要新的设计裁决，不在
+  本 run 内解决。
 - 其他未验证：light theme、rail 在 1120×760 / 125% / 150% 下的换行、键盘焦点
   环与 `J/K/N/P/R/C`、真实流式输出与长 queue、混合中英文 copy 的产品级裁决。
 - **rail 未进入 golden 的 required states**：本 run 的 required states 在 rail
