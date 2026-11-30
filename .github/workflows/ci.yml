@@ -31,7 +31,9 @@ jobs:
       # hit API rate limits and made successful runs emit cache warnings.
       # cargo registry + target/ cache. Not rust-cache: its key detection shells
       # out through `nix develop -c` (~75s of flake eval per job); a static key
-      # over the lockfile + toolchain pin expresses the same identity instantly.
+      # over the flake lock, Cargo lock and toolchain pin expresses the same
+      # identity instantly. The flake lock is in the restore prefix too: a Nix
+      # toolchain change must not restore build scripts from the previous store.
       # (test-windows keeps rust-cache: rustup is native there, detection free.)
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -39,8 +41,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: v0-rust-${{ github.job }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: v0-rust-${{ github.job }}-${{ runner.os }}-
+          key: v1-rust-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: v1-rust-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
       - run: nix develop -c prek run --all-files --show-diff-on-failure
 
   test:
@@ -61,8 +63,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: v0-rust-${{ github.job }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: v0-rust-${{ github.job }}-${{ runner.os }}-
+          key: v1-rust-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: v1-rust-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
       - run: nix develop -c just ci
 
   # Nix has no native Windows support: this job takes the rustup native route
