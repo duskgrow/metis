@@ -11,6 +11,9 @@ targets = [
 
 [advisories]
 yanked = "deny"
+# Cover transitive crates too: the ignores below are for unmaintained crates that are not
+# workspace dependencies, and cargo-deny's workspace default leaves them unmatched.
+unmaintained = "all"
 # Precise, reasoned exceptions for unmaintained upstream crates. These are
 # maintenance notices, not vulnerability advisories: every one of them is
 # pinned inside GPUI/Kits' own dependency graph and cannot be upgraded from
