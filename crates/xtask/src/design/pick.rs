@@ -2,7 +2,7 @@
 //!
 //! The executing agent must not choose. This command only records words the
 //! maintainer supplied, after proving the three directions actually differ:
-//! each `variants/<v>/pending/shot.ppm` is hashed with a 256-bit difference
+//! each `variants/<v>/<state>/shot.ppm` is hashed with a 256-bit difference
 //! hash over the run's surface bounds and every pair must clear
 //! `--min-distance`. The surface element is the one whose path id contains
 //! `<run slug>-`, so the run slug names the surface root. `--dry-run` prints
@@ -14,7 +14,7 @@ use super::{
     date,
     json::{self, Value},
     ppm,
-    state::{Artifact, State, resolve_run, run_dir, sha256_file, workspace_root},
+    state::{Artifact, State, is_known_state, resolve_run, run_dir, sha256_file, workspace_root},
 };
 
 const VARIANTS: [&str; 3] = ["a", "b", "c"];
@@ -25,6 +25,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut chosen = None;
     let mut quote = Vec::new();
     let mut min_distance = DEFAULT_MIN_DISTANCE;
+    let mut state = "pending".to_owned();
     let mut dry_run = false;
     let mut arguments = args.iter();
     while let Some(argument) = arguments.next() {
@@ -41,6 +42,17 @@ pub fn run(args: &[String]) -> ExitCode {
                     chosen = Some(value.clone());
                 }
                 None => return usage("--variant needs a value"),
+            },
+            "--state" => match arguments.next() {
+                Some(value) => {
+                    if !is_known_state(value) {
+                        return usage(
+                            "--state must be a known state (default, pending, decided, queue, offline, stale, review, host-filter)",
+                        );
+                    }
+                    state.clone_from(value);
+                }
+                None => return usage("--state needs a value"),
             },
             "--quote" => match arguments.next() {
                 Some(value) => quote.push(value.clone()),
@@ -65,7 +77,7 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     }
     let result = if dry_run {
-        inspect(requested.as_deref(), min_distance)
+        inspect(requested.as_deref(), &state, min_distance)
     } else {
         let Some(chosen) = chosen else {
             return usage("--variant is required; the agent must not choose a direction");
@@ -73,6 +85,7 @@ pub fn run(args: &[String]) -> ExitCode {
         record(
             requested.as_deref(),
             &chosen,
+            &state,
             &quote,
             min_distance,
             &date::today_iso(),
@@ -87,11 +100,11 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-fn inspect(requested: Option<&str>, min_distance: u32) -> Result<(), String> {
+fn inspect(requested: Option<&str>, pick_state: &str, min_distance: u32) -> Result<(), String> {
     let root = workspace_root();
     let slug = resolve_run(&root, requested)?;
     let run = run_dir(&root, &slug);
-    let (variants, distances) = measure(&run, &slug, min_distance)?;
+    let (variants, distances) = measure(&run, &slug, pick_state, min_distance)?;
     for variant in &variants {
         println!("variant {} {}", variant.name, ppm::hex(&variant.hash));
     }
@@ -105,6 +118,7 @@ fn inspect(requested: Option<&str>, min_distance: u32) -> Result<(), String> {
 fn record(
     requested: Option<&str>,
     chosen: &str,
+    pick_state: &str,
     quote: &[String],
     min_distance: u32,
     today: &str,
@@ -132,7 +146,7 @@ fn record(
     let run = run_dir(&root, &slug);
     let state_path = run.join("state.json");
     let mut state = State::load(&state_path)?;
-    let (measured, distances) = measure(&run, &slug, min_distance)?;
+    let (measured, distances) = measure(&run, &slug, pick_state, min_distance)?;
 
     let mut variants = Vec::new();
     for variant in &measured {
@@ -141,7 +155,7 @@ fn record(
             Value::Object(vec![
                 (
                     "shot".to_owned(),
-                    Value::String(format!("variants/{}/pending/shot.png", variant.name)),
+                    Value::String(format!("variants/{}/{}/shot.png", variant.name, pick_state)),
                 ),
                 (
                     "sha256".to_owned(),
@@ -160,6 +174,7 @@ fn record(
         ("schema".to_owned(), Value::Number("1".to_owned())),
         ("run".to_owned(), Value::String(slug.clone())),
         ("chosen".to_owned(), Value::String(chosen.to_owned())),
+        ("state".to_owned(), Value::String(pick_state.to_owned())),
         (
             "quote".to_owned(),
             Value::Array(
@@ -211,18 +226,23 @@ struct Measured {
 
 type Measurements = (Vec<Measured>, Vec<(String, u32)>);
 
-fn measure(run: &Path, slug: &str, min_distance: u32) -> Result<Measurements, String> {
+fn measure(
+    run: &Path,
+    slug: &str,
+    pick_state: &str,
+    min_distance: u32,
+) -> Result<Measurements, String> {
     let mut measured = Vec::new();
     for variant in VARIANTS {
-        let directory = run.join("variants").join(variant).join("pending");
+        let directory = run.join("variants").join(variant).join(pick_state);
         let png = directory.join("shot.png");
         let ppm_path = directory.join("shot.ppm");
         let elements_path = directory.join("elements.json");
         if !png.is_file() || !ppm_path.is_file() || !elements_path.is_file() {
             return Err(fail(
-                &format!("variants/{variant}/pending/shot.png, shot.ppm, and elements.json"),
+                &format!("variants/{variant}/{pick_state}/shot.png, shot.ppm, and elements.json"),
                 &format!(
-                    "cargo run -q -p xtask -- design capture --run {slug} --variant {variant} --state pending"
+                    "cargo run -q -p xtask -- design capture --run {slug} --variant {variant} --state {pick_state}"
                 ),
             ));
         }
@@ -336,6 +356,6 @@ fn usage(message: &str) -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: design pick [--run <slug>] (--variant a|b|c --quote \"<maintainer words>\" [--quote ...] | --dry-run) [--min-distance N]"
+        "usage: design pick [--run <slug>] (--variant a|b|c --quote \"<maintainer words>\" [--quote ...] | --dry-run) [--state <state>] [--min-distance N]"
     );
 }

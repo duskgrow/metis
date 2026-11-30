@@ -247,6 +247,17 @@ pub(super) fn stale_preview() -> WorkbenchProjection {
     projection
 }
 
+/// The `review` probe state: a pending decision plus a queued prompt, so the
+/// rail is compared against the densest part of the Session surface.
+pub(super) fn review_preview() -> WorkbenchProjection {
+    let mut projection = pending_preview();
+    projection.sessions[0].queue = vec![QueueItemProjection {
+        id: "q1".to_owned(),
+        text: "排队：核对 review rail".to_owned(),
+    }];
+    projection
+}
+
 pub(super) fn host_filter_projection() -> WorkbenchProjection {
     let mut projection = preview();
     let mut remote = session_projection("remote");
@@ -263,6 +274,7 @@ fn projection_for_state(state: &str) -> Option<WorkbenchProjection> {
         "queue" => Some(queued_preview()),
         "offline" => Some(offline_preview()),
         "stale" => Some(stale_preview()),
+        "review" => Some(review_preview()),
         "host-filter" => Some(host_filter_projection()),
         _ => None,
     }
@@ -273,6 +285,7 @@ fn projection_for_state(state: &str) -> Option<WorkbenchProjection> {
 #[cfg(feature = "design-probe")]
 fn new_preview(
     projection: WorkbenchProjection,
+    review_open: bool,
     theme: ThemeMode,
     text_scale: f32,
     window: &mut Window,
@@ -283,6 +296,7 @@ fn new_preview(
     view.set_theme(theme, window, cx);
     view.set_design_open_tools(true, cx);
     view.mount(window, cx);
+    view.set_design_review(review_open, cx);
     view
 }
 
@@ -300,10 +314,11 @@ pub(crate) fn open_design_preview(
 ) -> Result<Entity<Workbench>, String> {
     let projection = projection_for_state(state).ok_or_else(|| {
         format!(
-            "unknown design state {state:?}; expected default, pending, decided, queue, offline, stale, host-filter"
+            "unknown design state {state:?}; expected default, pending, decided, queue, offline, stale, review, host-filter"
         )
     })?;
-    Ok(cx.new(|cx| new_preview(projection, theme, text_scale, window, cx)))
+    let review_open = state == "review";
+    Ok(cx.new(|cx| new_preview(projection, review_open, theme, text_scale, window, cx)))
 }
 
 pub(super) fn open_preview(

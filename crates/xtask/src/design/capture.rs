@@ -202,7 +202,7 @@ fn capture_run(
         if !is_known_state(state_name) {
             return Err(fail(
                 &format!("known state, found {state_name:?}"),
-                "use default, pending, decided, queue, offline, or stale",
+                "use default, pending, decided, queue, offline, stale, review, or host-filter",
             ));
         }
     }

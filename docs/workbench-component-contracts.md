@@ -72,7 +72,7 @@ Back/Forward 只恢复视图和本地导航上下文，不回滚 Host 连接、S
 
 最小 Session 切片由 `Workbench` 组合 Navigation、Timeline 与 Composer。`MainViewController` 只拥有本地导航和焦点，Host projection 与 effect 从外部注入，renderer 不伪造领域事实。Navigation 持有三套展开状态；原生 Textarea/MessageScroller 是 draft、selection 与 scroll 实际恢复的唯一 owner，生产路径的 `NavigationState` 只保存视图历史及按 Session 的 FocusAnchor，不复制这些原生状态。具体组件树见 [`session.rs`](../crates/metis/src/workbench/session.rs)。
 
-Worktree Diff 已从 Session Header 接入 Host patch、Unified/Split 原生查看、Offline/空/错误状态与来源返回；独立 [Editor](../crates/metis/tests/workbench_editor.rs)/[Diff](../crates/metis/tests/workbench_diff.rs) probe 仍只验证组件边界，不代表完整冷启动或 OS 原生验收已经完成。reviewed/Feedback/Approval 动作仍未接入产品 Diff。Subagent transcript 尚无 Host 投影，因此继续保留不可交互的返回占位。
+Worktree Diff 已从 Session Header 接入 Host patch、Unified/Split 原生查看、Offline/空/错误状态与来源返回；独立 [Editor](../crates/metis/tests/workbench_editor.rs)/[Diff](../crates/metis/tests/workbench_diff.rs) probe 仍只验证组件边界，不代表完整冷启动或 OS 原生验收已经完成。ADR 0018 决定改为右侧 review rail；接线与 reviewed/Feedback/Approval 动作仍待实现。Subagent transcript 尚无 Host 投影，因此继续保留不可交互的返回占位。
 
 ## 5. 关键行为契约
 

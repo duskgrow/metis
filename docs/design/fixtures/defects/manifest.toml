@@ -6,7 +6,7 @@
 
 [meta]
 schema = 1
-last_reviewed = "2026-11-29"
+last_reviewed = "2026-11-30"
 
 [[defect]]
 id = "01-raw-color"
