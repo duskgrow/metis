@@ -162,7 +162,7 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 
 局部实现的保留偏差已经体验与工程双评审，范围和回收条件如下：
 
-- 阅读轴目前保留 User/Model/Tool 平铺；完整 Turn → Process → Tool 和 Test/Review 结果槽在真实 Host projection 接入时实现，并验证运行、失败、停止与渐进展开，不提前晋升 Stable。
+- 阅读轴已按 Turn 分组：历史 Turn 保持文档流，运行、审批、过期和离线状态下的当前 Turn 是唯一卡片；Turn 结束后内容回到文档流。长 Turn 的卡头随 tail-follow 滚动，固定卡头或持久状态条待新设计裁决；Test/Review 结果槽与 Process 子分组仍待真实 Host projection 接入，不提前晋升 Stable。
 - Session Header 显示 Host 返回的项目名称和 Worktree 路径，分支尚未显示。Diff 的 reviewed/Feedback/Approval 动作仍未接入；Subagent transcript 尚无 Host 投影，当前保持只读占位。
 - Composer 目前按审批/Queue 模块分档并在溢出时局部滚动，尚未实现原型的内容测量与逐级收缩；后续原生自适应布局落地时回收，200%、窄布局和高 DPI 仍按第 5 项验收。
 - Permission 详情与侧栏底部工具随对应动作流程接入；主题切换 probe 在正式入口定案后移除或替换。

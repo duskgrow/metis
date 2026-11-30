@@ -47,7 +47,7 @@ Metis 让个人用户在一个工作台中操作多台主机上的智能体，�
 
 **当前状态与交付顺序**
 
-当前切片已完成纯行为模型、Light/Dark 主题写路径、Markdown 安全适配、Disclosure、Session headless 纵切、未绑定产品键位的 `FocusTopology`、Host 快照与有序事件的纯投影适配、Host 异步传输与 UI 线程桥接、Queue 的本地排队与空闲派发，以及产品入口的本地冷启动；已有行为测试、headless probes、局部 Session 真实帧审查和真实 Host 提示词／审批闭环集成测试通过。原型固化收尾已完成，但这些局部成果不代表完整原生流程已经接通。
+当前切片已完成纯行为模型、Light/Dark 主题写路径、Markdown 安全适配、Disclosure、Session headless 纵切、未绑定产品键位的 `FocusTopology`、Host 快照与有序事件的纯投影适配、Host 异步传输与 UI 线程桥接、Queue 的本地排队与空闲派发、按 Turn 分组的阅读轴（历史文档流 + 运行中 Turn 卡），以及产品入口的本地冷启动；已有行为测试、headless probes、局部 Session 真实帧审查和真实 Host 提示词／审批闭环集成测试通过。原型固化收尾已完成，但这些局部成果不代表完整原生流程已经接通。
 
 工作台从启动目录进入首个 Session，也可以在同一窗口打开本机其他项目。侧栏切换 Session 时保留各自的草稿和队列，并可从当前 Session 查看所属 Worktree 的真实 Git 补丁。启动失败时工作台显示错误；断线后不会自动重连。
 
