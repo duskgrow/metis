@@ -12,6 +12,8 @@ mod tool_call;
 
 use std::{cell::RefCell, collections::BTreeMap, fmt::Write as _, rc::Rc};
 
+#[cfg(feature = "design-probe")]
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Render, SharedString, Subscription, Window,
     base::{Disableable as _, TestSupportExt as _},
@@ -43,6 +45,29 @@ const SIDEBAR_WIDTH: f32 = 268.;
 const SESSION_HEADER_HEIGHT: f32 = 86.;
 const SESSION_CONTENT_WIDTH: f32 = 800.;
 const SESSION_HEADER_WIDTH: f32 = 820.;
+#[cfg(feature = "design-probe")]
+const DESIGN_RAIL_WIDTH: f32 = 380.;
+
+#[cfg(feature = "design-probe")]
+const DESIGN_REVIEW_PATCH: &str = r"diff --git a/src/session.rs b/src/session.rs
+index 1111111..2222222 100644
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -1,3 +1,4 @@
+ fn render() {
+-    old();
++    new();
++    rail();
+ }
+diff --git a/src/theme.rs b/src/theme.rs
+index 3333333..4444444 100644
+--- a/src/theme.rs
++++ b/src/theme.rs
+@@ -1,2 +1,3 @@
+ pub struct Theme {
++    pub rail: bool,
+ }
+";
 /// The composer body's hard cap; a longer queue scrolls inside it.
 const COMPOSER_BODY_MAX_HEIGHT: f32 = 384.;
 /// Height the composer keeps outside its scrolling body with an approval dock.
@@ -459,6 +484,9 @@ pub(crate) struct Workbench {
     /// Sessions whose stop request was queued for the shown generation. The
     /// Host's `TurnEnd` (or a failed command) clears the entry.
     stopping: BTreeMap<SessionKey, u64>,
+    /// Design-probe review rail; unset in the product.
+    #[cfg_attr(not(feature = "design-probe"), allow(dead_code))]
+    design_review_open: bool,
     quit_subscription: Option<Subscription>,
     close_subscription: Option<Subscription>,
 }
@@ -512,6 +540,7 @@ impl Workbench {
             project_open: ProjectOpen::default(),
             status_notice: None,
             stopping: BTreeMap::new(),
+            design_review_open: false,
             quit_subscription: None,
             close_subscription: None,
         }
@@ -525,6 +554,339 @@ impl Workbench {
         if let Some(timeline) = &self.timeline {
             timeline.update(cx, |timeline, cx| timeline.set_design_open_tools(open, cx));
         }
+    }
+
+    /// Open the dev-only review rail for the `review` state and seed a
+    /// representative Worktree patch. Production leaves the rail closed until
+    /// the Diff entry is wired to it.
+    #[cfg(feature = "design-probe")]
+    pub(super) fn set_design_review(&mut self, review_open: bool, cx: &mut Context<Self>) {
+        self.design_review_open = review_open;
+        if review_open && self.diff_review.is_none() {
+            let review = cx.new(|cx| DiffReview::new(Some((1, EffectResult::Recorded)), cx));
+            review.update(cx, |review, cx| {
+                review.complete(
+                    GitDiffResult {
+                        request_id: 1,
+                        result: Ok(DESIGN_REVIEW_PATCH.to_owned()),
+                    },
+                    cx,
+                );
+            });
+            self.diff_review = Some(review);
+        }
+        cx.notify();
+    }
+
+    /// The active Turn card is probe-only until the production Turn IA groups
+    /// items by Turn. With one Turn in every fixture the whole timeline is the
+    /// active Turn; the header reports the Host state that keeps it open.
+    #[cfg(feature = "design-probe")]
+    fn active_turn_header(&self) -> Option<String> {
+        let session = self.current_projection()?;
+        let status = if session.connection == ConnectionState::Offline {
+            "Host offline"
+        } else if session
+            .decision_surface()
+            .is_some_and(|call| matches!(call.approval, ApprovalState::Stale))
+        {
+            "Approval expired"
+        } else if let Some(call) = session.decision_surface() {
+            if matches!(call.approval, ApprovalState::Submitting) {
+                "Submitting decision"
+            } else {
+                "Waiting for approval"
+            }
+        } else if session.execution == ExecutionState::Running
+            || session.items.iter().any(|item| {
+                matches!(item, TimelineItem::Tool(call) if call.execution == ExecutionState::Running)
+            })
+        {
+            "Working"
+        } else {
+            return None;
+        };
+        let steps = session
+            .stats
+            .activity
+            .as_ref()
+            .map(|activity| activity.steps);
+        Some(match steps {
+            Some(steps) if steps > 0 => format!("{status} · {steps} steps"),
+            _ => status.to_owned(),
+        })
+    }
+
+    #[cfg(feature = "design-probe")]
+    fn session_view(
+        &self,
+        timeline: Option<Entity<SessionTimeline>>,
+        composer: Option<Entity<Composer>>,
+        tokens: &ResolvedTokens,
+        header_height: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        self.design_session_view(timeline, composer, tokens, header_height, cx)
+    }
+
+    #[cfg(not(feature = "design-probe"))]
+    #[allow(clippy::unused_self)] // Signature parity with the design-probe variant.
+    fn session_view(
+        &self,
+        timeline: Option<Entity<SessionTimeline>>,
+        composer: Option<Entity<Composer>>,
+        tokens: &ResolvedTokens,
+        header_height: f32,
+        _cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(header_height))
+            .bottom_0()
+            .child(Self::session_chat_content(timeline, composer, tokens, None))
+            .into_any_element()
+    }
+
+    #[cfg(feature = "design-probe")]
+    fn design_session_view(
+        &self,
+        timeline: Option<Entity<SessionTimeline>>,
+        composer: Option<Entity<Composer>>,
+        tokens: &ResolvedTokens,
+        header_height: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let active_turn = self.active_turn_header();
+        let chat = Self::session_chat_content(timeline, composer, tokens, active_turn.as_deref());
+        let rail = self
+            .design_review_open
+            .then(|| self.review_rail(tokens, cx));
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(header_height))
+            .bottom_0()
+            .flex()
+            .child(div().flex_1().min_w_0().h_full().child(chat))
+            .children(rail)
+            .into_any_element()
+    }
+
+    /// The chat column shared by the product and the design shell. The active
+    /// Turn card is probe-only until the production Turn IA groups items by
+    /// Turn; the timeline/composer identities stay stable for focus and scroll
+    /// tests.
+    fn session_chat_content(
+        timeline: Option<Entity<SessionTimeline>>,
+        composer: Option<Entity<Composer>>,
+        tokens: &ResolvedTokens,
+        active_turn: Option<&str>,
+    ) -> gpui_kit::AnyElement {
+        let timeline_region = timeline.map(|timeline| {
+            let region = div()
+                .id("session-timeline-region")
+                .test_support()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("session-timeline-content")
+                        .test_support()
+                        .w_full()
+                        .max_w(px(SESSION_CONTENT_WIDTH))
+                        .h_full()
+                        .child(timeline),
+                );
+            match active_turn {
+                Some(meta) => div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("session-active-turn")
+                            .test_support()
+                            .w_full()
+                            .max_w(px(SESSION_CONTENT_WIDTH))
+                            .flex_1()
+                            .min_h_0()
+                            .my_2()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(tokens.projected.border)
+                            .bg(tokens.projected.popover)
+                            .child(
+                                div()
+                                    .id("session-active-turn-header")
+                                    .test_support()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_4()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(tokens.metis.border_subtle)
+                                    .child("Turn 1 · Process")
+                                    .child(
+                                        div()
+                                            .text_size(tokens.metis.metadata_font_size)
+                                            .text_color(tokens.metis.foreground_secondary)
+                                            .child(meta.to_owned()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("session-active-turn-body")
+                                    .test_support()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(region),
+                            ),
+                    )
+                    .into_any_element(),
+                None => region.into_any_element(),
+            }
+        });
+        let composer_region = composer.map(|composer| {
+            div()
+                .id("session-composer-region")
+                .test_support()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("session-composer-content")
+                        .test_support()
+                        .w_full()
+                        .max_w(px(SESSION_CONTENT_WIDTH))
+                        .child(composer),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .children(timeline_region)
+            .children(composer_region)
+            .into_any_element()
+    }
+
+    /// The rail is a probe fixture: the production rail must derive the file
+    /// list, counts and reviewed state from `DiffState` instead of restating
+    /// the patch.
+    #[cfg(feature = "design-probe")]
+    fn review_rail(&self, tokens: &ResolvedTokens, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let file_row = |path: &str, counts: &str| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .text_size(tokens.projected.mono_font_size)
+                .child(div().min_w_0().overflow_hidden().child(path.to_owned()))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(tokens.metis.foreground_secondary)
+                        .child(counts.to_owned()),
+                )
+        };
+        div()
+            .id("session-review-rail")
+            .test_support()
+            .w(px(DESIGN_RAIL_WIDTH))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(tokens.projected.border)
+            .bg(tokens.projected.background)
+            .child(
+                div()
+                    .id("review-rail-header")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(tokens.metis.border_subtle)
+                    .child(
+                        div().flex_col().gap_1().child("Review").child(
+                            div()
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.metis.foreground_secondary)
+                                .child("Worktree · 2 files"),
+                        ),
+                    )
+                    .child(
+                        Button::new("review-rail-close")
+                            .label("Close")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.design_review_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("review-rail-actions")
+                    .test_support()
+                    .flex()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(tokens.metis.border_subtle)
+                    .child(
+                        Button::new("review-mark-reviewed")
+                            .label("Mark reviewed")
+                            .primary(),
+                    )
+                    .child(Button::new("review-send-feedback").label("Send feedback")),
+            )
+            .child(
+                div()
+                    .id("review-rail-files")
+                    .test_support()
+                    .flex_col()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(tokens.metis.border_subtle)
+                    .child(file_row("src/session.rs", "+2 −1"))
+                    .child(file_row("src/theme.rs", "+1 −0")),
+            )
+            .child(
+                div()
+                    .id("review-rail-diff")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.diff_review.clone().map_or_else(
+                        || div().child("Diff unavailable").into_any_element(),
+                        |review| div().size_full().child(review).into_any_element(),
+                    )),
+            )
+            .into_any_element()
     }
 
     /// The composer body's scroll cap: the body never grows enough to squeeze
@@ -1163,6 +1525,8 @@ impl Render for Workbench {
         let composer = self.composer.clone();
 
         div()
+            .id("workbench-shell-root")
+            .test_support()
             .flex()
             .size_full()
             .min_w_0()
@@ -1298,52 +1662,9 @@ impl Render for Workbench {
                             ),
                     )
                     .children(match current_view {
-                        Some(MainView::Session(_)) => Some(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .top(px(header_height))
-                                .bottom_0()
-                                .flex()
-                                .flex_col()
-                                .children(timeline.map(|timeline| {
-                                    div()
-                                        .id("session-timeline-region")
-                                        .test_support()
-                                        .flex_1()
-                                        .min_h_0()
-                                        .flex()
-                                        .justify_center()
-                                        .child(
-                                            div()
-                                                .id("session-timeline-content")
-                                                .test_support()
-                                                .w_full()
-                                                .max_w(px(SESSION_CONTENT_WIDTH))
-                                                .h_full()
-                                                .child(timeline),
-                                        )
-                                }))
-                                .children(composer.map(|composer| {
-                                    div()
-                                        .id("session-composer-region")
-                                        .test_support()
-                                        .flex_shrink_0()
-                                        .overflow_hidden()
-                                        .flex()
-                                        .justify_center()
-                                        .child(
-                                            div()
-                                                .id("session-composer-content")
-                                                .test_support()
-                                                .w_full()
-                                                .max_w(px(SESSION_CONTENT_WIDTH))
-                                                .child(composer),
-                                        )
-                                }))
-                                .into_any_element(),
-                        ),
+                        Some(MainView::Session(_)) => {
+                            Some(self.session_view(timeline, composer, &tokens, header_height, cx))
+                        }
                         Some(MainView::Diff { .. }) => Some(
                             div()
                                 .id("worktree-diff-page")

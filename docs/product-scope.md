@@ -51,7 +51,7 @@ Metis 让个人用户在一个工作台中操作多台主机上的智能体，�
 
 工作台从启动目录进入首个 Session，也可以在同一窗口打开本机其他项目。侧栏切换 Session 时保留各自的草稿和队列，并可从当前 Session 查看所属 Worktree 的真实 Git 补丁。启动失败时工作台显示错误；断线后不会自动重连。
 
-Composer 使用 Host 模型目录。原生 Send 和本地队列派发已在 GPUI 无头环境中通过真实 Host 与本地测试适配器验证，覆盖模型、Effort 与中文提示词。Worktree Diff 已从 Session Header 接入真实 Git 补丁，支持 Unified/Split 查看以及离线、空改动和错误状态。
+Composer 使用 Host 模型目录。原生 Send 和本地队列派发已在 GPUI 无头环境中通过真实 Host 与本地测试适配器验证，覆盖模型、Effort 与中文提示词。Worktree Diff 已从 Session Header 接入真实 Git 补丁，支持 Unified/Split 查看以及离线、空改动和错误状态；ADR 0018 决定改为右侧 review rail，接线待实现。
 
 下一步是在桌面环境验收从冷启动、添加项目到差异审查的流程，并实测流式与大文件性能。Subagent transcript 与 Diff 审查动作仍待接入。工程接手入口和验证范围见上文组件契约。
 

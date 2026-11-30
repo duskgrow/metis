@@ -4,26 +4,32 @@
 //! This is a dev-only tool. It does not classify or judge the UI, and the
 //! `design-probe` feature is off by default.
 
+use std::path::PathBuf;
+
+#[cfg(not(windows))]
 use std::{
     fmt::Write as _,
     io::{self, Write as _},
-    path::PathBuf,
     time::Duration,
 };
 
+#[cfg(not(windows))]
 use gpui_kit::{
     Bounds, Point, WindowBounds, WindowOptions,
     component::{Theme, ThemeMode},
     px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
-use miette::{Result, miette};
+use miette::Result;
+#[cfg(not(windows))]
+use miette::miette;
 
+#[cfg(not(windows))]
 use crate::workbench::preview::{is_known_state, open_design_preview};
 
 #[derive(clap::Args)]
 pub(crate) struct DesignProbeArgs {
-    /// Fixture state: default, pending, decided, queue, offline, stale, or host-filter
+    /// Fixture state: default, pending, decided, queue, offline, stale, review, or host-filter
     #[arg(long)]
     state: String,
     /// Window content size, e.g. 1440x900
@@ -41,9 +47,6 @@ pub(crate) struct DesignProbeArgs {
     /// Directory for elements.json, bounds.txt, and meta.json
     #[arg(long)]
     out: PathBuf,
-    /// Dev-only composer height direction: a, b, or c
-    #[arg(long, default_value = "a")]
-    variant: String,
     /// Emit a ready line for an external capture process
     #[arg(long)]
     emit_json: bool,
@@ -70,17 +73,11 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
             args.text_scale
         ));
     }
-    // The label stays in meta.json for the pick record; the chosen composer
-    // layout renders every label after the collapse.
-    if !matches!(args.variant.as_str(), "a" | "b" | "c") {
-        return Err(miette!(
-            "unknown composer direction {:?}; expected a, b, or c",
-            args.variant
-        ));
-    }
+    // The review state is the only state that opens the rail; every state
+    // renders the chosen document shell and the active Turn card.
     if !is_known_state(&args.state) {
         return Err(miette!(
-            "unknown design state {:?}; expected default, pending, decided, queue, offline, stale, host-filter",
+            "unknown design state {:?}; expected default, pending, decided, queue, offline, stale, review, host-filter",
             args.state
         ));
     }
@@ -110,7 +107,6 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
             let commit = args.commit.clone();
             let scale = args.scale;
             let text_scale = args.text_scale;
-            let variant_name = args.variant.clone();
             let emit_json = args.emit_json;
             let theme_name = if theme.is_dark() { "dark" } else { "light" };
             let (window, _view) = gpui_kit::open_window(
@@ -153,7 +149,6 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
                         scale,
                         text_scale,
                         &commit,
-                        &variant_name,
                     )
                     .expect("write design probe artifacts");
                     if emit_json {
@@ -212,7 +207,6 @@ fn export(
     scale: f32,
     text_scale: f32,
     commit: &str,
-    variant: &str,
 ) -> Result<()> {
     let elements: Vec<serde_json::Value> = window
         .elements()
@@ -270,7 +264,6 @@ fn export(
     let meta = serde_json::json!({
         "schema": 1,
         "state": state,
-        "variant": variant,
         "size": [width, height],
         "theme": theme,
         "scale": scale,

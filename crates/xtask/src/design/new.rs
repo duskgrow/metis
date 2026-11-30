@@ -87,7 +87,7 @@ fn create(
                 for state in states {
                     if !state::is_known_state(state) {
                         return Err(format!(
-                            "unknown state {state:?}; expected default, pending, decided, queue, offline, stale, host-filter"
+                            "unknown state {state:?}; expected default, pending, decided, queue, offline, stale, review, host-filter"
                         ));
                     }
                 }

@@ -1,16 +1,18 @@
 diff --git a/crates/metis/src/workbench/session.rs b/crates/metis/src/workbench/session.rs
 --- a/crates/metis/src/workbench/session.rs
 +++ b/crates/metis/src/workbench/session.rs
-@@ -1215,7 +1215,11 @@
-                                 .bottom_0()
-                                 .flex()
-                                 .flex_col()
--                                .children(timeline.map(|timeline| {
-+                                .children(timeline.filter(|_| {
-+                                    current.as_ref().is_none_or(|session| {
-+                                        session.execution != ExecutionState::Running
-+                                    })
-+                                }).map(|timeline| {
-                                     div()
-                                         .id("session-timeline-region")
-                                         .test_support()
+@@ -630,10 +630,14 @@
+     fn session_view(
+         &self,
+         timeline: Option<Entity<SessionTimeline>>,
+         composer: Option<Entity<Composer>>,
+         tokens: &ResolvedTokens,
+         header_height: f32,
+         _cx: &mut Context<Self>,
+     ) -> gpui_kit::AnyElement {
++        let timeline = timeline.filter(|_| {
++            self.current_projection()
++                .is_none_or(|session| session.execution != ExecutionState::Running)
++        });
+         div()
+             .absolute()

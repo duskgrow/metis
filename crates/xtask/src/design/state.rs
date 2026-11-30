@@ -13,13 +13,14 @@ use super::{
 
 pub const BASELINE_STATES: [&str; 6] =
     ["default", "pending", "decided", "queue", "offline", "stale"];
-pub const KNOWN_STATES: [&str; 7] = [
+pub const KNOWN_STATES: [&str; 8] = [
     "default",
     "pending",
     "decided",
     "queue",
     "offline",
     "stale",
+    "review",
     "host-filter",
 ];
 
