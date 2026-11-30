@@ -1,12 +1,12 @@
 diff --git a/crates/metis/src/workbench/session.rs b/crates/metis/src/workbench/session.rs
 --- a/crates/metis/src/workbench/session.rs
 +++ b/crates/metis/src/workbench/session.rs
-@@ -630,10 +630,14 @@
+@@ -658,11 +658,15 @@
      fn session_view(
          &self,
          timeline: Option<Entity<SessionTimeline>>,
          composer: Option<Entity<Composer>>,
-         tokens: &ResolvedTokens,
+         _tokens: &ResolvedTokens,
          header_height: f32,
          _cx: &mut Context<Self>,
      ) -> gpui_kit::AnyElement {
@@ -16,3 +16,4 @@ diff --git a/crates/metis/src/workbench/session.rs b/crates/metis/src/workbench/
 +        });
          div()
              .absolute()
+             .left_0()

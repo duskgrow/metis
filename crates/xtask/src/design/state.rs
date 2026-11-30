@@ -13,7 +13,7 @@ use super::{
 
 pub const BASELINE_STATES: [&str; 6] =
     ["default", "pending", "decided", "queue", "offline", "stale"];
-pub const KNOWN_STATES: [&str; 8] = [
+pub const KNOWN_STATES: [&str; 9] = [
     "default",
     "pending",
     "decided",
@@ -21,6 +21,7 @@ pub const KNOWN_STATES: [&str; 8] = [
     "offline",
     "stale",
     "review",
+    "post-turn",
     "host-filter",
 ];
 

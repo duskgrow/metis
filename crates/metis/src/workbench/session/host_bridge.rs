@@ -973,7 +973,7 @@ mod tests {
         send(
             &fixture,
             TransportEvent::FollowFrame(
-                json!({ "type": "event", "event": event(1, "turn/end", json!({ "reason": {"kind": "completed"} })) }),
+                json!({ "type": "event", "event": event(1, "turn/end", json!({ "turn": 1, "reason": {"kind": "completed"} })) }),
             ),
         );
         assert!(!fixture.bridge.borrow_mut().poll().unwrap().prompt_pending);

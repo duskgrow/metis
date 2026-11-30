@@ -29,7 +29,7 @@ use crate::workbench::preview::{is_known_state, open_design_preview};
 
 #[derive(clap::Args)]
 pub(crate) struct DesignProbeArgs {
-    /// Fixture state: default, pending, decided, queue, offline, stale, review, or host-filter
+    /// Fixture state: default, pending, decided, queue, offline, stale, review, post-turn, or host-filter
     #[arg(long)]
     state: String,
     /// Window content size, e.g. 1440x900
@@ -77,7 +77,7 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
     // renders the chosen document shell and the active Turn card.
     if !is_known_state(&args.state) {
         return Err(miette!(
-            "unknown design state {:?}; expected default, pending, decided, queue, offline, stale, review, host-filter",
+            "unknown design state {:?}; expected default, pending, decided, queue, offline, stale, review, post-turn, host-filter",
             args.state
         ));
     }

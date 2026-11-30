@@ -14,9 +14,9 @@ use gpui_kit::{
 use gpui_kit::{Context, Window, component::ThemeMode};
 
 use super::session::{
-    ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
+    ActiveTurn, ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
     QueueItemProjection, SessionIntent, SessionPermissionPolicy, SessionProjection, TimelineItem,
-    ToolCallProjection, Workbench, WorkbenchProjection,
+    ToolCallProjection, TurnSpan, Workbench, WorkbenchProjection,
 };
 use crate::workbench::{
     history::ApprovalDecision,
@@ -96,6 +96,15 @@ pub(super) fn session_projection(id: &str) -> SessionProjection {
             },
             TimelineItem::Tool(call),
         ]),
+        turns: Rc::new(vec![TurnSpan {
+            number: 1,
+            start: 0,
+            len: 3,
+        }]),
+        active_turn: Some(ActiveTurn {
+            number: 1,
+            steps: 3,
+        }),
         queue: Vec::new(),
         permission: SessionPermissionPolicy::AskEachTime,
         models: models(),
@@ -247,6 +256,34 @@ pub(super) fn stale_preview() -> WorkbenchProjection {
     projection
 }
 
+pub(super) fn post_turn_preview() -> WorkbenchProjection {
+    let mut projection = preview();
+    let items = Rc::make_mut(&mut projection.sessions[0].items);
+    items.push(TimelineItem::User {
+        id: "user-2".to_owned(),
+        text: "第二条消息".into(),
+    });
+    items.push(TimelineItem::Model {
+        id: "model-2".to_owned(),
+        markdown: "第二条回复".into(),
+    });
+    projection.sessions[0].turns = Rc::new(vec![
+        TurnSpan {
+            number: 1,
+            start: 0,
+            len: 3,
+        },
+        TurnSpan {
+            number: 2,
+            start: 3,
+            len: 2,
+        },
+    ]);
+    projection.sessions[0].active_turn = None;
+    projection.sessions[0].execution = ExecutionState::Succeeded;
+    projection
+}
+
 /// The `review` probe state: a pending decision plus a queued prompt, so the
 /// rail is compared against the densest part of the Session surface.
 pub(super) fn review_preview() -> WorkbenchProjection {
@@ -275,6 +312,7 @@ fn projection_for_state(state: &str) -> Option<WorkbenchProjection> {
         "offline" => Some(offline_preview()),
         "stale" => Some(stale_preview()),
         "review" => Some(review_preview()),
+        "post-turn" => Some(post_turn_preview()),
         "host-filter" => Some(host_filter_projection()),
         _ => None,
     }
@@ -314,7 +352,7 @@ pub(crate) fn open_design_preview(
 ) -> Result<Entity<Workbench>, String> {
     let projection = projection_for_state(state).ok_or_else(|| {
         format!(
-            "unknown design state {state:?}; expected default, pending, decided, queue, offline, stale, review, host-filter"
+            "unknown design state {state:?}; expected default, pending, decided, queue, offline, stale, review, post-turn, host-filter"
         )
     })?;
     let review_open = state == "review";
