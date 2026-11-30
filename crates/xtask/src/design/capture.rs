@@ -120,8 +120,7 @@ pub fn run(args: &[String]) -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    #[cfg(target_os = "macos")]
-    {
+    if cfg!(target_os = "macos") {
         eprintln!(
             "error: macOS capture is not implemented in PR-2; use the Linux CI artifact or a Linux/WSL2 checkout"
         );

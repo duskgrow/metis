@@ -178,7 +178,7 @@ impl SessionNavigation {
         self.project_path.read(cx).focus_handle(cx)
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn project_path_input(&self, _: &App) -> Entity<InputState> {
         self.project_path.clone()
     }
