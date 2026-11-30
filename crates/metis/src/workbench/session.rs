@@ -10,11 +10,11 @@ mod navigation;
 mod timeline;
 mod tool_call;
 
-use std::{cell::RefCell, fmt::Write as _, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, fmt::Write as _, rc::Rc};
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Render, SharedString, Subscription, Window,
-    base::TestSupportExt as _,
+    base::{Disableable as _, TestSupportExt as _},
     component::{ThemeMode, button::Button, tree::TreeState},
     div,
     prelude::*,
@@ -239,6 +239,12 @@ pub(super) enum SessionIntent {
         decision: ApprovalDecision,
         generation: u64,
     },
+    /// Request cancellation of the Session's active turn. `Recorded` only
+    /// means the command was queued; the Host's `TurnEnd` owns the execution state.
+    Cancel {
+        session: SessionKey,
+        generation: u64,
+    },
 }
 
 /// An effect reports local delivery. Host acceptance arrives separately.
@@ -450,6 +456,9 @@ pub(crate) struct Workbench {
     host: Option<ActiveHost>,
     project_open: ProjectOpen,
     status_notice: Option<SharedString>,
+    /// Sessions whose stop request was queued for the shown generation. The
+    /// Host's `TurnEnd` (or a failed command) clears the entry.
+    stopping: BTreeMap<SessionKey, u64>,
     quit_subscription: Option<Subscription>,
     close_subscription: Option<Subscription>,
 }
@@ -502,6 +511,7 @@ impl Workbench {
             host: None,
             project_open: ProjectOpen::default(),
             status_notice: None,
+            stopping: BTreeMap::new(),
             quit_subscription: None,
             close_subscription: None,
         }
@@ -655,6 +665,39 @@ impl Workbench {
         self.diff_review = Some(cx.new(|cx| DiffReview::new(request, cx)));
         self.apply_pending_focus(window, cx);
         cx.notify();
+    }
+
+    fn stop_active_turn(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.current_projection().cloned() else {
+            return;
+        };
+        if session.connection != ConnectionState::Online
+            || session.execution != ExecutionState::Running
+            || self.stopping.contains_key(&session.key)
+        {
+            return;
+        }
+        let generation = session.generation;
+        let result = (self.effects.borrow_mut())(SessionIntent::Cancel {
+            session: session.key.clone(),
+            generation,
+        });
+        match result {
+            EffectResult::Recorded | EffectResult::PromptSubmitted => {
+                self.stopping.insert(session.key, generation);
+                cx.notify();
+            }
+            EffectResult::Unavailable => {
+                if let Some(composer) = &self.composer {
+                    composer.update(cx, |composer, cx| {
+                        composer.show_notices(
+                            &["Stop was not sent; the Host connection is unavailable.".to_owned()],
+                            cx,
+                        );
+                    });
+                }
+            }
+        }
     }
 
     fn apply_git_diff_result(&self, result: GitDiffResult, cx: &mut Context<Self>) {
@@ -833,6 +876,7 @@ impl Workbench {
         let refresh_current =
             updated_session.is_none_or(|key| previous_session.as_ref() == Some(key));
         self.projection = projection;
+        self.clear_settled_stops();
         let empty = self.projection.sessions.is_empty();
         if empty {
             self.controller = None;
@@ -911,6 +955,18 @@ impl Workbench {
             self.header_focus.clone().focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Drops local stop requests once the Host changed the generation, ended
+    /// the turn, or went offline. A failed cancel is cleared by the bridge.
+    fn clear_settled_stops(&mut self) {
+        self.stopping.retain(|key, generation| {
+            self.projection.session(key).is_some_and(|session| {
+                session.connection == ConnectionState::Online
+                    && session.execution == ExecutionState::Running
+                    && session.generation == *generation
+            })
+        });
     }
 
     fn close_stale_host_menu(
@@ -1068,6 +1124,13 @@ impl Render for Workbench {
                 self.projection.session(key)
             })
             .cloned();
+        let stopping = current
+            .as_ref()
+            .is_some_and(|session| self.stopping.get(&session.key) == Some(&session.generation));
+        let can_stop = current.as_ref().is_some_and(|session| {
+            session.connection == ConnectionState::Online
+                && session.execution == ExecutionState::Running
+        });
         let title = current
             .as_ref()
             .map_or("No Session selected", |session| session.title.as_str());
@@ -1156,6 +1219,8 @@ impl Render for Workbench {
                                             .child(
                                                 div()
                                                     .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
                                                     .text_size(px(16.))
                                                     .child(title.to_owned()),
                                             )
@@ -1174,6 +1239,28 @@ impl Render for Workbench {
                                                                     this.open_worktree_diff(
                                                                         window, cx,
                                                                     );
+                                                                },
+                                                            )),
+                                                    )
+                                                },
+                                            )
+                                            .when(
+                                                matches!(
+                                                    current_view.as_ref(),
+                                                    Some(MainView::Session(_))
+                                                ) && can_stop,
+                                                |row| {
+                                                    row.child(
+                                                        Button::new("session-stop")
+                                                            .label(if stopping {
+                                                                "Stopping…"
+                                                            } else {
+                                                                "Stop"
+                                                            })
+                                                            .disabled(stopping)
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.stop_active_turn(cx);
                                                                 },
                                                             )),
                                                     )

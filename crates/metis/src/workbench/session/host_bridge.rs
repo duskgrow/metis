@@ -73,6 +73,7 @@ pub(super) struct HostSessionBridge {
 
     dirty: bool,
     notices: VecDeque<String>,
+    cancel_failed: bool,
     pending_git_diff: Option<u64>,
     git_diff_result: Option<GitDiffResult>,
 }
@@ -101,6 +102,7 @@ impl HostSessionBridge {
 
             dirty: false,
             notices: VecDeque::new(),
+            cancel_failed: false,
             pending_git_diff: None,
             git_diff_result: None,
         }
@@ -150,6 +152,11 @@ impl HostSessionBridge {
 
     pub(super) fn take_notices(&mut self) -> Vec<String> {
         self.notices.drain(..).collect()
+    }
+
+    /// Reports that the last stop request failed, so the UI can re-enable Stop.
+    pub(super) fn take_cancel_failed(&mut self) -> bool {
+        std::mem::take(&mut self.cancel_failed)
     }
 
     pub(super) fn take_git_diff_result(&mut self) -> Option<GitDiffResult> {
@@ -234,6 +241,9 @@ impl HostSessionBridge {
                 error,
                 request_id,
             } => {
+                if operation == "session/cancel" {
+                    self.cancel_failed = true;
+                }
                 if self
                     .pending_prompt
                     .as_ref()
@@ -376,6 +386,18 @@ impl HostSessionBridge {
                     request_id,
                     project_id: self.session.worktree.project.project_id.clone(),
                 }
+            }
+            SessionIntent::Cancel {
+                session,
+                generation,
+            } => {
+                if session != self.session || generation != self.generation {
+                    return EffectResult::Unavailable;
+                }
+                return self
+                    .commands
+                    .try_send(TransportCommand::Cancel)
+                    .map_or(EffectResult::Unavailable, |()| EffectResult::Recorded);
             }
             SessionIntent::Approval {
                 call,
@@ -690,6 +712,72 @@ mod tests {
         assert_eq!(projection.project_title, "Project");
         assert_eq!(projection.generation, 1);
         assert!(fixture.bridge.borrow_mut().poll().is_none());
+    }
+
+    #[test]
+    fn stop_matches_the_session_generation_and_reports_command_failure() {
+        let mut fixture = fixture();
+        connect(&fixture);
+        fixture.bridge.borrow_mut().poll();
+
+        assert_eq!(
+            send_intent(
+                &fixture,
+                SessionIntent::Cancel {
+                    session: SessionKey::new(session_key().worktree, "other-session"),
+                    generation: 1,
+                }
+            ),
+            EffectResult::Unavailable
+        );
+        assert!(fixture.commands.try_recv().is_err());
+
+        assert_eq!(
+            send_intent(
+                &fixture,
+                SessionIntent::Cancel {
+                    session: session_key(),
+                    generation: 2,
+                }
+            ),
+            EffectResult::Unavailable
+        );
+        assert!(fixture.commands.try_recv().is_err());
+
+        assert_eq!(
+            send_intent(
+                &fixture,
+                SessionIntent::Cancel {
+                    session: session_key(),
+                    generation: 1,
+                }
+            ),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::Cancel)
+        ));
+
+        send(
+            &fixture,
+            TransportEvent::CommandFailed {
+                operation: "session/cancel",
+                error: ClientError::ConnectionClosed,
+                request_id: None,
+            },
+        );
+        fixture.bridge.borrow_mut().poll();
+        assert!(fixture.bridge.borrow_mut().take_cancel_failed());
+        assert!(!fixture.bridge.borrow_mut().take_cancel_failed());
+        assert!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .take_notices()
+                .iter()
+                .any(|notice| notice.contains("session/cancel"))
+        );
     }
 
     #[test]

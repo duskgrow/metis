@@ -391,6 +391,9 @@ pub enum TransportCommand {
         request: ApprovalRequest,
         outcome: ApprovalOutcome,
     },
+    /// Request cancellation of the active turn. Acceptance means the Host
+    /// received the request, not that the turn already stopped.
+    Cancel,
     /// Read the patch for a project already opened on this Host.
     GitDiff { request_id: u64, project_id: String },
 }
@@ -601,6 +604,10 @@ trait SessionCommands: Send + Sync + 'static {
         request: &ApprovalRequest,
         outcome: ApprovalOutcome,
     ) -> impl std::future::Future<Output = ClientResult<()>> + Send;
+    fn cancel(
+        &self,
+        session_id: &str,
+    ) -> impl std::future::Future<Output = ClientResult<()>> + Send;
     fn git_diff(
         &self,
         project_id: &str,
@@ -635,6 +642,13 @@ impl SessionCommands for DshClient {
         outcome: ApprovalOutcome,
     ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
         DshClient::answer(self, request, outcome)
+    }
+
+    fn cancel(
+        &self,
+        session_id: &str,
+    ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+        DshClient::cancel(self, session_id)
     }
 
     fn git_diff(
@@ -810,6 +824,11 @@ async fn pump<F: FrameStream, E: EventStream>(
                                     error,
                                     request_id: None,
                                 },
+                                TransportCommand::Cancel => TransportEvent::CommandFailed {
+                                    operation: "session/cancel",
+                                    error,
+                                    request_id: None,
+                                },
                                 TransportCommand::GitDiff { request_id, .. } => {
                                     TransportEvent::GitDiff { request_id, result: Err(error) }
                                 }
@@ -912,31 +931,39 @@ async fn run_commands<C: SessionCommands>(
         let Some(command) = command else {
             break;
         };
-        let event = match command {
-            TransportCommand::Prompt {
-                request_id,
-                text,
-                selection,
-            } => {
-                Some(submit_prompt(client, session_id, request_id, &text, selection.as_ref()).await)
-            }
-            TransportCommand::Answer { request, outcome } => {
-                client.answer(&request, outcome).await.err().map(|error| {
+        let event =
+            match command {
+                TransportCommand::Prompt {
+                    request_id,
+                    text,
+                    selection,
+                } => Some(
+                    submit_prompt(client, session_id, request_id, &text, selection.as_ref()).await,
+                ),
+                TransportCommand::Answer { request, outcome } => {
+                    client.answer(&request, outcome).await.err().map(|error| {
+                        TransportEvent::CommandFailed {
+                            operation: "$events/result",
+                            error,
+                            request_id: None,
+                        }
+                    })
+                }
+                TransportCommand::Cancel => client.cancel(session_id).await.err().map(|error| {
                     TransportEvent::CommandFailed {
-                        operation: "$events/result",
+                        operation: "session/cancel",
                         error,
                         request_id: None,
                     }
-                })
-            }
-            TransportCommand::GitDiff {
-                request_id,
-                project_id,
-            } => Some(TransportEvent::GitDiff {
-                request_id,
-                result: client.git_diff(&project_id).await,
-            }),
-        };
+                }),
+                TransportCommand::GitDiff {
+                    request_id,
+                    project_id,
+                } => Some(TransportEvent::GitDiff {
+                    request_id,
+                    result: client.git_diff(&project_id).await,
+                }),
+            };
         if let Some(event) = event
             && outbox.publish(event, close).await.is_err()
         {
@@ -1189,6 +1216,18 @@ mod tests {
             }
         }
 
+        fn cancel(
+            &self,
+            _session_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            self.state
+                .lock()
+                .expect("fake state")
+                .calls
+                .push("cancel".to_owned());
+            async { Ok(()) }
+        }
+
         fn git_diff(
             &self,
             project_id: &str,
@@ -1310,6 +1349,33 @@ mod tests {
             state.lock().expect("fake state").calls,
             ["git-diff:project-1"]
         );
+    }
+
+    #[tokio::test]
+    async fn worker_forwards_cancel_without_inventing_execution_state() {
+        let (commands, state) = FakeCommands::recording();
+        let (command_sender, command_receiver) = mpsc::channel(2);
+        let (outbox, mut events, _wake) = outbox_channels(2);
+        let (_close_sender, close) = watch::channel(false);
+        let worker = tokio::spawn(run_worker(
+            commands,
+            "session-1".to_owned(),
+            command_receiver,
+            outbox,
+            close,
+        ));
+        command_sender
+            .send(TransportCommand::Cancel)
+            .await
+            .expect("send cancel");
+        drop(command_sender);
+        worker.await.expect("worker finishes");
+
+        assert!(
+            events.try_recv().is_err(),
+            "an accepted cancel must not synthesize an execution state"
+        );
+        assert_eq!(state.lock().expect("fake state").calls, ["cancel"]);
     }
 
     #[tokio::test]
