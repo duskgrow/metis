@@ -278,7 +278,12 @@ fn run_workbench() -> miette::Result<()> {
     let application = {
         use gpui_kit::{GraphicalEnvironment, WindowingModes};
 
-        if GraphicalEnvironment::detect().guess_compositor() == "Headless" {
+        // gpui reports the compositor as an untyped string; accept either casing until the
+        // upstream API returns an enum.
+        if GraphicalEnvironment::detect()
+            .guess_compositor()
+            .eq_ignore_ascii_case("headless")
+        {
             return Err(metis::Error::DisplayUnavailable.into());
         }
         gpui_kit::platform::linux(WindowingModes::WAYLAND | WindowingModes::X11)
