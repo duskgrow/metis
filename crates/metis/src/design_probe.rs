@@ -4,21 +4,27 @@
 //! This is a dev-only tool. It does not classify or judge the UI, and the
 //! `design-probe` feature is off by default.
 
+use std::path::PathBuf;
+
+#[cfg(not(windows))]
 use std::{
     fmt::Write as _,
     io::{self, Write as _},
-    path::PathBuf,
     time::Duration,
 };
 
+#[cfg(not(windows))]
 use gpui_kit::{
     Bounds, Point, WindowBounds, WindowOptions,
     component::{Theme, ThemeMode},
     px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
-use miette::{Result, miette};
+use miette::Result;
+#[cfg(not(windows))]
+use miette::miette;
 
+#[cfg(not(windows))]
 use crate::workbench::preview::{is_known_state, open_design_preview};
 
 #[derive(clap::Args)]
