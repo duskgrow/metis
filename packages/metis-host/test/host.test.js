@@ -7,13 +7,17 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { writeItem } from "@metis/work";
+
 const hostPath = fileURLToPath(new URL("../lib/host.js", import.meta.url));
 let nextRpcId = 0;
 
 async function launch(t, { modelFixture = false, env = process.env } = {}) {
   const home = await mkdtemp(join(tmpdir(), "metis-host-"));
   if (modelFixture) {
-    const fixture = fileURLToPath(new URL("./model-fixture.js", import.meta.url));
+    const fixture = fileURLToPath(
+      new URL("./model-fixture.js", import.meta.url),
+    );
     await writeFile(
       join(home, "cordis.patch.yml"),
       JSON.stringify([
@@ -109,7 +113,12 @@ async function requestRpc(webUrl, cookie, method, request) {
 }
 
 async function postRpc(webUrl, cookie, method, request) {
-  const { response, rpcId } = await requestRpc(webUrl, cookie, method, request);
+  const { response, rpcId } = await requestRpc(
+    webUrl,
+    cookie,
+    method,
+    request,
+  );
   assert.equal(response.status, 200);
   const envelope = await response.json();
   assert.equal(envelope.type, "server-response");
@@ -154,321 +163,502 @@ async function assertWebSocketRejected(webUrl, cookie) {
     request.once("error", reject);
     request.end();
   });
-  assert.equal(status, 401, "unauthenticated WebSocket upgrade must be rejected");
+  assert.equal(
+    status,
+    401,
+    "unauthenticated WebSocket upgrade must be rejected",
+  );
 }
 
-test("the private host requires authentication and boots public dsh capabilities without a frontend", {
-  timeout: 30_000,
-}, async (t) => {
-  const host = await launch(t);
-  const { webUrl, authUrl } = await waitReady(host);
-  const url = new URL(webUrl);
-  assert.equal(url.protocol, "http:");
-  assert.equal(url.hostname, "127.0.0.1");
-  assert.ok(Number(url.port) > 0);
-  assert.equal(new URL(authUrl).pathname, "/connect");
-  assert.match(host.logs(), /\[metis\] host plugin loaded/u);
+test(
+  "the private host requires authentication and boots public dsh capabilities without a frontend",
+  {
+    timeout: 30_000,
+  },
+  async (t) => {
+    const host = await launch(t);
+    const { webUrl, authUrl } = await waitReady(host);
+    const url = new URL(webUrl);
+    assert.equal(url.protocol, "http:");
+    assert.equal(url.hostname, "127.0.0.1");
+    assert.ok(Number(url.port) > 0);
+    assert.equal(new URL(authUrl).pathname, "/connect");
+    assert.match(host.logs(), /\[metis\] host plugin loaded/u);
 
-  const connect = await fetch(authUrl, {
-    redirect: "manual",
-    signal: AbortSignal.timeout(10_000),
-  });
-  assert.equal(connect.status, 302);
-  const setCookie = connect.headers.get("set-cookie");
-  assert.ok(setCookie);
-  const cookie = setCookie.split(";", 1)[0];
-  assert.ok(cookie.includes("="));
+    const connect = await fetch(authUrl, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(connect.status, 302);
+    const setCookie = connect.headers.get("set-cookie");
+    assert.ok(setCookie);
+    const cookie = setCookie.split(";", 1)[0];
+    assert.ok(cookie.includes("="));
 
-  for (const candidate of [undefined, forgeCookieSignature(cookie)]) {
-    const { response, rpcId } = await requestRpc(
-      webUrl,
-      candidate,
-      "project/open",
-      { path: host.home },
-    );
-    const body = await response.text();
-    assert.equal(
-      response.status,
-      401,
-      `unauthenticated ${rpcId} must be rejected: ${body}`,
-    );
-    await assertWebSocketRejected(webUrl, candidate);
-  }
+    for (const candidate of [undefined, forgeCookieSignature(cookie)]) {
+      const { response, rpcId } = await requestRpc(
+        webUrl,
+        candidate,
+        "project/open",
+        { path: host.home },
+      );
+      const body = await response.text();
+      assert.equal(
+        response.status,
+        401,
+        `unauthenticated ${rpcId} must be rejected: ${body}`,
+      );
+      await assertWebSocketRejected(webUrl, candidate);
+    }
 
-  const opened = await postRpc(webUrl, cookie, "project/open", {
-    path: host.home,
-  });
-  assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
-  assert.equal(opened.result.value.path, await realpath(host.home));
-  assert.equal(typeof opened.result.value.projectId, "string");
+    const opened = await postRpc(webUrl, cookie, "project/open", {
+      path: host.home,
+    });
+    assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
+    assert.equal(opened.result.value.path, await realpath(host.home));
+    assert.equal(typeof opened.result.value.projectId, "string");
 
-  const read = await postRpc(webUrl, cookie, "project/read", {
-    projectId: opened.result.value.projectId,
-    path: "host-profile/package.json",
-  });
-  assert.equal(read.result.ok, true, JSON.stringify(read.result));
-  assert.match(read.result.value.content, /metis-private-host/u);
+    const read = await postRpc(webUrl, cookie, "project/read", {
+      projectId: opened.result.value.projectId,
+      path: "host-profile/package.json",
+    });
+    assert.equal(read.result.ok, true, JSON.stringify(read.result));
+    assert.match(read.result.value.content, /metis-private-host/u);
 
-  const created = await postRpc(webUrl, cookie, "session/create", {
-    workspaceId: opened.result.value.projectId,
-  });
-  assert.equal(created.result.ok, true, JSON.stringify(created.result));
-  assert.equal(typeof created.result.value.sessionId, "string");
+    const created = await postRpc(webUrl, cookie, "session/create", {
+      workspaceId: opened.result.value.projectId,
+    });
+    assert.equal(created.result.ok, true, JSON.stringify(created.result));
+    assert.equal(typeof created.result.value.sessionId, "string");
 
-  const cancelled = await postRpc(webUrl, cookie, "session/cancel", {
-    sessionId: created.result.value.sessionId,
-  });
-  assert.deepEqual(cancelled.result, { ok: true, value: { accepted: true } });
-
-  const invalidAuth = new URL("/connect", webUrl);
-  invalidAuth.searchParams.set("token", "A".repeat(43));
-  const rejected = await fetch(invalidAuth, { redirect: "manual" });
-  assert.equal(rejected.status, 401);
-
-  const index = await fetch(webUrl);
-  assert.equal(index.status, 404);
-  assert.equal(await index.text(), "");
-
-  host.child.stdin.write("METIS_SHUTDOWN\n");
-  const status = await host.exited;
-  assert.deepEqual(status, { code: 0, signal: null });
-  await assert.rejects(fetch(webUrl, { signal: AbortSignal.timeout(1_000) }));
-});
-
-test("Git reads ignore launcher overrides and stay inside the opened project", {
-  timeout: 30_000,
-}, async (t) => {
-  const sandbox = await mkdtemp(join(tmpdir(), "metis-git-"));
-  t.after(() => rm(sandbox, { recursive: true, force: true }));
-  const repo = join(sandbox, "repo");
-  const project = join(repo, "project");
-  await mkdir(project, { recursive: true });
-  const env = {
-    ...Object.fromEntries(
-      Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")),
-    ),
-    HOME: sandbox,
-    XDG_CONFIG_HOME: sandbox,
-  };
-  const git = (...args) =>
-    execFileSync("git", args, {
-      cwd: repo,
-      env: { ...env, GIT_CONFIG_NOSYSTEM: "1" },
-      timeout: 5_000,
+    const cancelled = await postRpc(webUrl, cookie, "session/cancel", {
+      sessionId: created.result.value.sessionId,
+    });
+    assert.deepEqual(cancelled.result, {
+      ok: true,
+      value: { accepted: true },
     });
 
-  git("init", "--quiet", "--template=");
-  await writeFile(join(repo, ".gitattributes"), "*.txt filter=MetisFixture\n");
-  await writeFile(join(repo, "outside.txt"), "outside before\n");
-  await writeFile(join(project, "tracked.txt"), "before\n");
-  git("add", "--", ".");
-  git("-c", "user.name=Metis Test", "-c", "user.email=metis@example.test", "commit", "--quiet", "-m", "base");
+    const invalidAuth = new URL("/connect", webUrl);
+    invalidAuth.searchParams.set("token", "A".repeat(43));
+    const rejected = await fetch(invalidAuth, { redirect: "manual" });
+    assert.equal(rejected.status, 401);
 
-  await writeFile(join(project, "staged.txt"), "staged addition\n");
-  git("add", "--", "project/staged.txt");
-  await writeFile(join(repo, "outside.txt"), "outside after\n");
-  await writeFile(join(project, "tracked.txt"), "after\n");
-  await writeFile(join(project, "untracked.txt"), "untracked addition\n");
-  // Exercise included filter config without defining any executable command.
-  await writeFile(
-    join(repo, ".git", "filters.conf"),
-    "[filter \"MetisFixture\"]\n\tclean =\n\tsmudge =\n\tprocess =\n\trequired = true\n",
-  );
-  git("config", "--local", "include.path", "filters.conf");
-  git("config", "--local", "diff.noprefix", "false");
-  git("config", "--local", "diff.mnemonicPrefix", "false");
-  // Observe Git's real arguments without configuring or invoking any helper.
-  const tracePath = join(sandbox, "git-trace.jsonl");
-  git("config", "--global", "trace2.eventTarget", tracePath);
+    const index = await fetch(webUrl);
+    assert.equal(index.status, 404);
+    assert.equal(await index.text(), "");
 
-  const host = await launch(t, {
-    env: {
-      ...env,
-      GIT_DIR: join(sandbox, "unused.git"),
-      GIT_WORK_TREE: sandbox,
-      GIT_INDEX_FILE: join(sandbox, "unused-index"),
-      GIT_CONFIG_GLOBAL: join(sandbox, "unused-config"),
-      GIT_CONFIG_COUNT: "1",
-      GIT_CONFIG_KEY_0: "diff.noprefix",
-      GIT_CONFIG_VALUE_0: "true",
-      GIT_CONFIG_PARAMETERS: "'diff.mnemonicPrefix=true'",
-    },
-  });
-  const { webUrl, authUrl } = await waitReady(host);
-  const connect = await fetch(authUrl, {
-    redirect: "manual",
-    signal: AbortSignal.timeout(10_000),
-  });
-  assert.equal(connect.status, 302);
-  const setCookie = connect.headers.get("set-cookie");
-  assert.ok(setCookie);
-  const cookie = setCookie.split(";", 1)[0];
-  const opened = await postRpc(webUrl, cookie, "project/open", { path: project });
-  assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
-  const request = { projectId: opened.result.value.projectId };
+    host.child.stdin.write("METIS_SHUTDOWN\n");
+    const status = await host.exited;
+    assert.deepEqual(status, { code: 0, signal: null });
+    await assert.rejects(
+      fetch(webUrl, { signal: AbortSignal.timeout(1_000) }),
+    );
+  },
+);
 
-  const status = await postRpc(webUrl, cookie, "git/status", request);
-  assert.equal(status.result.ok, true, JSON.stringify(status.result));
-  assert.deepEqual(status.result.value.status.split("\0").filter(Boolean).sort(), [
-    " M project/tracked.txt",
-    "?? project/untracked.txt",
-    "A  project/staged.txt",
-  ]);
-  const diff = await postRpc(webUrl, cookie, "git/diff", request);
-  assert.equal(diff.result.ok, true, JSON.stringify(diff.result));
-  const { patch } = diff.result.value;
-  assert.match(patch, /^diff --git a\/project\/tracked\.txt b\/project\/tracked\.txt$/mu);
-  assert.match(patch, /^-before\n\+after$/mu);
-  assert.match(patch, /^\+staged addition$/mu);
-  assert.doesNotMatch(patch, /outside\.txt|untracked\.txt/u);
+test(
+  "Git reads ignore launcher overrides and stay inside the opened project",
+  {
+    timeout: 30_000,
+  },
+  async (t) => {
+    const sandbox = await mkdtemp(join(tmpdir(), "metis-git-"));
+    t.after(() => rm(sandbox, { recursive: true, force: true }));
+    const repo = join(sandbox, "repo");
+    const project = join(repo, "project");
+    await mkdir(project, { recursive: true });
+    const env = {
+      ...Object.fromEntries(
+        Object.entries(process.env).filter(
+          ([key]) => !key.toUpperCase().startsWith("GIT_"),
+        ),
+      ),
+      HOME: sandbox,
+      XDG_CONFIG_HOME: sandbox,
+    };
+    const git = (...args) =>
+      execFileSync("git", args, {
+        cwd: repo,
+        env: { ...env, GIT_CONFIG_NOSYSTEM: "1" },
+        timeout: 5_000,
+      });
 
-  const starts = (await readFile(tracePath, "utf8")).trim().split("\n")
-    .map((line) => JSON.parse(line))
-    .filter(({ event }) => event === "start");
-  for (
-    const [operation, flags] of [
-      ["status", ["status.submoduleSummary=false"]],
-      ["diff", ["--no-ext-diff", "--no-textconv", "--submodule=short"]],
-    ]
-  ) {
-    const call = starts.find(({ argv }) => argv.includes(operation));
-    assert.ok(call, `trace should include git ${operation}`);
-    const argv = call.argv.map((arg) => arg.toLowerCase());
+    git("init", "--quiet", "--template=");
+    await writeFile(
+      join(repo, ".gitattributes"),
+      "*.txt filter=MetisFixture\n",
+    );
+    await writeFile(join(repo, "outside.txt"), "outside before\n");
+    await writeFile(join(project, "tracked.txt"), "before\n");
+    git("add", "--", ".");
+    git(
+      "-c",
+      "user.name=Metis Test",
+      "-c",
+      "user.email=metis@example.test",
+      "commit",
+      "--quiet",
+      "-m",
+      "base",
+    );
+
+    await writeFile(join(project, "staged.txt"), "staged addition\n");
+    git("add", "--", "project/staged.txt");
+    await writeFile(join(repo, "outside.txt"), "outside after\n");
+    await writeFile(join(project, "tracked.txt"), "after\n");
+    await writeFile(join(project, "untracked.txt"), "untracked addition\n");
+    // Exercise included filter config without defining any executable command.
+    await writeFile(
+      join(repo, ".git", "filters.conf"),
+      "[filter \"MetisFixture\"]\n\tclean =\n\tsmudge =\n\tprocess =\n\trequired = true\n",
+    );
+    git("config", "--local", "include.path", "filters.conf");
+    git("config", "--local", "diff.noprefix", "false");
+    git("config", "--local", "diff.mnemonicPrefix", "false");
+    // Observe Git's real arguments without configuring or invoking any helper.
+    const tracePath = join(sandbox, "git-trace.jsonl");
+    git("config", "--global", "trace2.eventTarget", tracePath);
+
+    const host = await launch(t, {
+      env: {
+        ...env,
+        GIT_DIR: join(sandbox, "unused.git"),
+        GIT_WORK_TREE: sandbox,
+        GIT_INDEX_FILE: join(sandbox, "unused-index"),
+        GIT_CONFIG_GLOBAL: join(sandbox, "unused-config"),
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "diff.noprefix",
+        GIT_CONFIG_VALUE_0: "true",
+        GIT_CONFIG_PARAMETERS: "'diff.mnemonicPrefix=true'",
+      },
+    });
+    const { webUrl, authUrl } = await waitReady(host);
+    const connect = await fetch(authUrl, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(connect.status, 302);
+    const setCookie = connect.headers.get("set-cookie");
+    assert.ok(setCookie);
+    const cookie = setCookie.split(";", 1)[0];
+    const opened = await postRpc(webUrl, cookie, "project/open", {
+      path: project,
+    });
+    assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
+    const request = { projectId: opened.result.value.projectId };
+
+    const status = await postRpc(webUrl, cookie, "git/status", request);
+    assert.equal(status.result.ok, true, JSON.stringify(status.result));
+    assert.deepEqual(
+      status.result.value.status.split("\0").filter(Boolean).sort(),
+      [
+        " M project/tracked.txt",
+        "?? project/untracked.txt",
+        "A  project/staged.txt",
+      ],
+    );
+    const diff = await postRpc(webUrl, cookie, "git/diff", request);
+    assert.equal(diff.result.ok, true, JSON.stringify(diff.result));
+    const { patch } = diff.result.value;
+    assert.match(
+      patch,
+      /^diff --git a\/project\/tracked\.txt b\/project\/tracked\.txt$/mu,
+    );
+    assert.match(patch, /^-before\n\+after$/mu);
+    assert.match(patch, /^\+staged addition$/mu);
+    assert.doesNotMatch(patch, /outside\.txt|untracked\.txt/u);
+
+    const starts = (await readFile(tracePath, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter(({ event }) => event === "start");
     for (
-      const arg of [
-        "core.fsmonitor=",
-        "--ignore-submodules=dirty",
-        "filter.metisfixture.clean=",
-        "filter.metisfixture.smudge=",
-        "filter.metisfixture.process=",
-        "filter.metisfixture.required=false",
-        ...flags,
+      const [operation, flags] of [
+        ["status", ["status.submoduleSummary=false"]],
+        ["diff", ["--no-ext-diff", "--no-textconv", "--submodule=short"]],
       ]
     ) {
-      assert.ok(argv.includes(arg.toLowerCase()), `git ${operation} should receive ${arg}`);
+      const call = starts.find(({ argv }) => argv.includes(operation));
+      assert.ok(call, `trace should include git ${operation}`);
+      const argv = call.argv.map((arg) => arg.toLowerCase());
+      for (
+        const arg of [
+          "core.fsmonitor=",
+          "--ignore-submodules=dirty",
+          "filter.metisfixture.clean=",
+          "filter.metisfixture.smudge=",
+          "filter.metisfixture.process=",
+          "filter.metisfixture.required=false",
+          ...flags,
+        ]
+      ) {
+        assert.ok(
+          argv.includes(arg.toLowerCase()),
+          `git ${operation} should receive ${arg}`,
+        );
+      }
     }
-  }
-});
+  },
+);
 
-test("workbench prompts validate selection, bind it durably, and deduplicate settled retries", {
-  timeout: 30_000,
-}, async (t) => {
-  const host = await launch(t, { modelFixture: true });
-  const { webUrl, authUrl } = await waitReady(host);
-  const connect = await fetch(authUrl, {
-    redirect: "manual",
-    signal: AbortSignal.timeout(10_000),
-  });
-  assert.equal(connect.status, 302);
-  const setCookie = connect.headers.get("set-cookie");
-  assert.ok(setCookie);
-  const cookie = setCookie.split(";", 1)[0];
+test(
+  "workbench prompts validate selection, bind it durably, and deduplicate settled retries",
+  {
+    timeout: 30_000,
+  },
+  async (t) => {
+    const host = await launch(t, { modelFixture: true });
+    const { webUrl, authUrl } = await waitReady(host);
+    const connect = await fetch(authUrl, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(connect.status, 302);
+    const setCookie = connect.headers.get("set-cookie");
+    assert.ok(setCookie);
+    const cookie = setCookie.split(";", 1)[0];
 
-  const opened = await postRpc(webUrl, cookie, "project/open", { path: host.home });
-  assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
-  const created = await postRpc(webUrl, cookie, "session/create", {
-    workspaceId: opened.result.value.projectId,
-  });
-  assert.equal(created.result.ok, true, JSON.stringify(created.result));
-  const sessionId = created.result.value.sessionId;
-  const state = async () => {
-    const response = await postRpc(webUrl, cookie, "session/state", { sessionId });
-    assert.equal(response.result.ok, true, JSON.stringify(response.result));
-    return response.result.value;
-  };
-  const initialState = await state();
+    const opened = await postRpc(webUrl, cookie, "project/open", {
+      path: host.home,
+    });
+    assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
+    const created = await postRpc(webUrl, cookie, "session/create", {
+      workspaceId: opened.result.value.projectId,
+    });
+    assert.equal(created.result.ok, true, JSON.stringify(created.result));
+    const sessionId = created.result.value.sessionId;
+    const state = async () => {
+      const response = await postRpc(webUrl, cookie, "session/state", {
+        sessionId,
+      });
+      assert.equal(
+        response.result.ok,
+        true,
+        JSON.stringify(response.result),
+      );
+      return response.result.value;
+    };
+    const initialState = await state();
 
-  const invalid = await postRpc(webUrl, cookie, "workbench/prompt", {
-    sessionId,
-    requestId: "invalid-effort",
-    text: "must not be admitted",
-    provider: "metis-model-reasoning",
-    model: "metis-shared",
-    reasoningEffort: "unsupported",
-  });
-  assert.equal(invalid.result.ok, false);
-  assert.equal(invalid.result.error.code, "session/model-unavailable");
-  const afterInvalid = await state();
-  assert.equal(afterInvalid.running, false);
-  assert.equal(afterInvalid.cursor, initialState.cursor);
-  assert.deepEqual(afterInvalid.queue, initialState.queue);
+    const invalid = await postRpc(webUrl, cookie, "workbench/prompt", {
+      sessionId,
+      requestId: "invalid-effort",
+      text: "must not be admitted",
+      provider: "metis-model-reasoning",
+      model: "metis-shared",
+      reasoningEffort: "unsupported",
+    });
+    assert.equal(invalid.result.ok, false);
+    assert.equal(invalid.result.error.code, "session/model-unavailable");
+    const afterInvalid = await state();
+    assert.equal(afterInvalid.running, false);
+    assert.equal(afterInvalid.cursor, initialState.cursor);
+    assert.deepEqual(afterInvalid.queue, initialState.queue);
 
-  const requestId = "fixture-route-effort";
-  const accepted = await postRpc(webUrl, cookie, "workbench/prompt", {
-    sessionId,
-    requestId,
-    text: "Verify the selected fixture route and effort.",
-    provider: "metis-model-reasoning",
-    model: "metis-shared",
-    reasoningEffort: "high",
-  });
-  assert.equal(accepted.result.ok, true, JSON.stringify(accepted.result));
-  assert.equal(accepted.result.value.accepted, true);
-  assert.ok(Number.isSafeInteger(accepted.result.value.admittedThrough));
+    const requestId = "fixture-route-effort";
+    const accepted = await postRpc(webUrl, cookie, "workbench/prompt", {
+      sessionId,
+      requestId,
+      text: "Verify the selected fixture route and effort.",
+      provider: "metis-model-reasoning",
+      model: "metis-shared",
+      reasoningEffort: "high",
+    });
+    assert.equal(accepted.result.ok, true, JSON.stringify(accepted.result));
+    assert.equal(accepted.result.value.accepted, true);
+    assert.ok(Number.isSafeInteger(accepted.result.value.admittedThrough));
 
-  const deadline = Date.now() + 10_000;
-  let settledState;
-  while (Date.now() < deadline) {
-    settledState = await state();
-    if (!settledState.running && settledState.cursor > accepted.result.value.admittedThrough) break;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  assert.ok(
-    settledState && !settledState.running && settledState.cursor > accepted.result.value.admittedThrough,
-    `prompt did not settle: ${JSON.stringify(settledState)}`,
-  );
+    const deadline = Date.now() + 10_000;
+    let settledState;
+    while (Date.now() < deadline) {
+      settledState = await state();
+      if (
+        !settledState.running
+        && settledState.cursor > accepted.result.value.admittedThrough
+      ) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(
+      settledState
+        && !settledState.running
+        && settledState.cursor > accepted.result.value.admittedThrough,
+      `prompt did not settle: ${JSON.stringify(settledState)}`,
+    );
 
-  const page = await postRpc(webUrl, cookie, "session/page", {
-    address: { kind: "session", sessionId },
-    throughSeq: settledState.cursor,
-  });
-  assert.equal(page.result.ok, true, JSON.stringify(page.result));
-  const events = page.result.value.records.map((record) => record.event);
-  const selection = events.find((event) => event.type === "model/selection");
-  assert.ok(selection, "durable Session page should contain the selected model");
-  assert.equal(selection.data.provider, "metis-model-reasoning");
-  assert.equal(selection.data.model, "metis-shared");
-  assert.equal(selection.data.reasoningEffort, "high");
-  const assistantMessages = events.filter((event) => event.type === "assistant/message");
-  assert.equal(assistantMessages.length, 1);
-  assert.equal(assistantMessages[0].data.message.source.provider, "metis-model-reasoning");
-  assert.equal(assistantMessages[0].data.message.source.model, "metis-shared");
-  const output = assistantMessages[0].data.message.content
-    .filter((part) => part.type === "text")
-    .map((part) => part.text)
-    .join("\n");
-  assert.match(output, /Effort: `high`/u);
+    const page = await postRpc(webUrl, cookie, "session/page", {
+      address: { kind: "session", sessionId },
+      throughSeq: settledState.cursor,
+    });
+    assert.equal(page.result.ok, true, JSON.stringify(page.result));
+    const events = page.result.value.records.map((record) => record.event);
+    const selection = events.find(
+      (event) => event.type === "model/selection",
+    );
+    assert.ok(
+      selection,
+      "durable Session page should contain the selected model",
+    );
+    assert.equal(selection.data.provider, "metis-model-reasoning");
+    assert.equal(selection.data.model, "metis-shared");
+    assert.equal(selection.data.reasoningEffort, "high");
+    const assistantMessages = events.filter(
+      (event) => event.type === "assistant/message",
+    );
+    assert.equal(assistantMessages.length, 1);
+    assert.equal(
+      assistantMessages[0].data.message.source.provider,
+      "metis-model-reasoning",
+    );
+    assert.equal(
+      assistantMessages[0].data.message.source.model,
+      "metis-shared",
+    );
+    const output = assistantMessages[0].data.message.content
+      .filter((part) => part.type === "text")
+      .map((part) => part.text)
+      .join("\n");
+    assert.match(output, /Effort: `high`/u);
 
-  const retry = await postRpc(webUrl, cookie, "workbench/prompt", {
-    sessionId,
-    requestId,
-    text: "Verify the selected fixture route and effort.",
-    provider: "metis-model-reasoning",
-    model: "metis-shared",
-    reasoningEffort: "high",
-  });
-  assert.equal(retry.result.ok, true, JSON.stringify(retry.result));
-  assert.deepEqual(retry.result.value, { accepted: true });
-  const afterRetry = await state();
-  assert.equal(afterRetry.cursor, settledState.cursor, "settled retry must not append a second turn");
-});
+    const retry = await postRpc(webUrl, cookie, "workbench/prompt", {
+      sessionId,
+      requestId,
+      text: "Verify the selected fixture route and effort.",
+      provider: "metis-model-reasoning",
+      model: "metis-shared",
+      reasoningEffort: "high",
+    });
+    assert.equal(retry.result.ok, true, JSON.stringify(retry.result));
+    assert.deepEqual(retry.result.value, { accepted: true });
+    const afterRetry = await state();
+    assert.equal(
+      afterRetry.cursor,
+      settledState.cursor,
+      "settled retry must not append a second turn",
+    );
+  },
+);
 
-test("closing the watchdog pipe during boot stops the host before readiness", {
-  timeout: 30_000,
-}, async (t) => {
-  const host = await launch(t);
-  host.child.stdin.end();
-  const result = await Promise.race([host.ready, host.exited]);
-  assert.deepEqual(result, { code: 0, signal: null }, host.logs());
-});
+test(
+  "closing the watchdog pipe during boot stops the host before readiness",
+  {
+    timeout: 30_000,
+  },
+  async (t) => {
+    const host = await launch(t);
+    host.child.stdin.end();
+    const result = await Promise.race([host.ready, host.exited]);
+    assert.deepEqual(result, { code: 0, signal: null }, host.logs());
+  },
+);
 
-test("closing the watchdog pipe stops the host after readiness", {
-  timeout: 30_000,
-}, async (t) => {
-  const host = await launch(t);
-  const { webUrl } = await waitReady(host);
-  host.child.stdin.end();
-  const status = await host.exited;
-  assert.deepEqual(status, { code: 0, signal: null });
-  await assert.rejects(fetch(webUrl, { signal: AbortSignal.timeout(1_000) }));
-});
+test(
+  "closing the watchdog pipe stops the host after readiness",
+  {
+    timeout: 30_000,
+  },
+  async (t) => {
+    const host = await launch(t);
+    const { webUrl } = await waitReady(host);
+    host.child.stdin.end();
+    const status = await host.exited;
+    assert.deepEqual(status, { code: 0, signal: null });
+    await assert.rejects(
+      fetch(webUrl, { signal: AbortSignal.timeout(1_000) }),
+    );
+  },
+);
+
+test(
+  "work RPC reads the item graph and maps claim errors",
+  {
+    timeout: 30_000,
+  },
+  async (t) => {
+    const store = await mkdtemp(join(tmpdir(), "metis-work-store-"));
+    const host = await launch(t, {
+      env: { ...process.env, XDG_STATE_HOME: store },
+    });
+    const { webUrl, authUrl } = await waitReady(host);
+    const connect = await fetch(authUrl, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(connect.status, 302);
+    const setCookie = connect.headers.get("set-cookie");
+    assert.ok(setCookie);
+    const cookie = setCookie.split(";", 1)[0];
+
+    const project = await mkdtemp(join(tmpdir(), "metis-work-project-"));
+    try {
+      await writeFile(join(project, "README.md"), "readme\n");
+      await writeFile(join(project, "proof.txt"), "ok\n");
+      for (
+        const args of [
+          ["init", "-q", "-b", "main"],
+          ["config", "user.email", "test@example.com"],
+          ["config", "user.name", "Test"],
+          ["add", "-A"],
+          ["commit", "-qm", "test"],
+        ]
+      ) {
+        execFileSync("git", ["-C", project, ...args], {
+          stdio: "pipe",
+        });
+      }
+
+      // The ledger lives outside the project; seed it through the store root
+      // the host process sees via XDG_STATE_HOME.
+      writeItem(project, {
+        schema: 1,
+        id: "A-1",
+        title: "first",
+        area: "harness",
+        decision: "proposed",
+        owner: "loon",
+        opened: "2026-12-01",
+        exit: "works",
+        check: { kind: "file", path: "proof.txt" },
+        evidence: ["README.md"],
+        writes: [],
+        invalidates: [],
+        dependsOn: [],
+      }, store);
+
+      const opened = await postRpc(webUrl, cookie, "project/open", {
+        path: project,
+      });
+      assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
+      const projectId = opened.result.value.projectId;
+
+      const state = await postRpc(webUrl, cookie, "work/state", {
+        projectId,
+      });
+      assert.equal(state.result.ok, true, JSON.stringify(state.result));
+      assert.equal(state.result.value.items.length, 1);
+      assert.equal(state.result.value.items[0].item.id, "A-1");
+      assert.equal(state.result.value.items[0].phase, "proposed");
+
+      const card = await postRpc(webUrl, cookie, "work/card", {
+        projectId,
+        itemId: "A-1",
+      });
+      assert.equal(card.result.ok, true, JSON.stringify(card.result));
+      assert.equal(card.result.value.id, "A-1");
+      assert.deepEqual(card.result.value.blockedBy, []);
+
+      const claim = await postRpc(webUrl, cookie, "work/claim", {
+        projectId,
+        itemId: "A-1",
+        agent: "test",
+      });
+      assert.equal(claim.result.ok, false);
+      assert.equal(claim.result.error.code, "work/not-accepted");
+    } finally {
+      await rm(project, { recursive: true, force: true });
+    }
+  },
+);

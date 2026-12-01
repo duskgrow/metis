@@ -49,11 +49,14 @@ lint: _js-install
     cargo clippy --workspace --all-targets -- -D warnings
     # The design probe is dev-only; lint it so the capture path cannot rot.
     cargo clippy -p metis --features design-probe --all-targets -- -D warnings
+    pnpm --filter @metis/work typecheck
     pnpm --filter @metis/dsh-host typecheck
     actionlint -ignore 'SC2086' -ignore 'SC2129'
 
 # Tests: compile the plugin before Rust's runtime tests, then run all Rust and JavaScript checks
 test: _js-install
+    pnpm --filter @metis/work build
+    pnpm --filter @metis/work test
     pnpm --filter @metis/dsh-host test
     node --test scripts/check-js-licenses.test.mjs
     node --test scripts/normalize-dependabot-pr.test.mjs
@@ -166,3 +169,48 @@ ci: lint test doc deny agent-check design-check design-lint design-coverage desi
 # Add an internal crate (unpublished by default; rules in CONTRIBUTING.md "Adding a crate")
 new-crate name:
     cargo run -q -p xtask -- new-crate {{ quote(name) }}
+
+# Work ledger: reference client over the host-side store (rules: docs/work/README.md).
+# The agent contract is the dsh tools, and the store lives outside the repository, so
+# none of this is a project quality gate. Only `accepted` items are work.
+_work-build: _js-install
+    pnpm --filter @metis/work build
+
+work-inbox: _work-build
+    node packages/metis-work/lib/cli.js inbox
+
+work-card id: _work-build
+    node packages/metis-work/lib/cli.js card {{ quote(id) }}
+
+work-status: _work-build
+    node packages/metis-work/lib/cli.js status
+
+work-check: _work-build
+    node packages/metis-work/lib/cli.js check
+
+work-test: _work-build
+    pnpm --filter @metis/work test
+
+work-brief: _work-build
+    node packages/metis-work/lib/cli.js brief
+
+work-init: _work-build
+    node packages/metis-work/lib/cli.js init
+
+work-submit id artifact="": _work-build
+    node packages/metis-work/lib/cli.js submit {{ quote(id) }}{{ if artifact == "" { "" } else { " --artifact " + quote(artifact) } }}
+
+work-propose title area: _work-build
+    node packages/metis-work/lib/cli.js propose --title {{ quote(title) }} --area {{ quote(area) }}
+
+work-claim id actor="agent": _work-build
+    node packages/metis-work/lib/cli.js claim {{ quote(id) }} --actor {{ quote(actor) }}
+
+work-checkpoint id demo="" note="": _work-build
+    node packages/metis-work/lib/cli.js checkpoint {{ quote(id) }} --demo {{ quote(demo) }} --note {{ quote(note) }}
+
+work-release id: _work-build
+    node packages/metis-work/lib/cli.js release {{ quote(id) }}
+
+work-decide id decision reason="": _work-build
+    node packages/metis-work/lib/cli.js decide {{ quote(id) }} {{ quote(decision) }} {{ quote(reason) }} --owner
