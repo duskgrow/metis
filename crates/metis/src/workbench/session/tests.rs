@@ -278,9 +278,10 @@ fn session_controller_first_focus_and_overlay_return_are_pure_intents() {
 
 #[gpui_kit::test]
 fn worktree_diff_loads_host_patch_and_returns_focus_to_its_entry(cx: &mut TestAppContext) {
-    let (handle, view, intents) = open_preview(cx, preview());
+    let (handle, view, intents) = open_preview_at(cx, preview(), 1440., 900.);
     let mut cx = visual(handle, cx);
     settle(&mut cx);
+    set_draft(&mut cx, &view, "rail draft", 2..6);
 
     cx.update(|window, cx| window.click("worktree-diff", cx));
     settle(&mut cx);
@@ -293,8 +294,13 @@ fn worktree_diff_loads_host_patch_and_returns_focus_to_its_entry(cx: &mut TestAp
     };
     assert!(view.read_with(&cx, |view, _| matches!(
         view.controller.as_ref().unwrap().navigation.current_view(),
-        MainView::Diff { .. }
+        MainView::Session(_)
     )));
+    assert!(view.read_with(&cx, |view, _| {
+        view.review_rail
+            .as_ref()
+            .is_some_and(|rail| rail.source == session("one"))
+    }));
 
     let patch = concat!(
         "diff --git a/example.txt b/example.txt\n",
@@ -319,14 +325,25 @@ fn worktree_diff_loads_host_patch_and_returns_focus_to_its_entry(cx: &mut TestAp
     settle(&mut cx);
 
     let diff_state = view.read_with(&cx, |view, cx| {
-        view.diff_review
+        view.review_rail
             .as_ref()
-            .expect("DiffReview")
+            .expect("ReviewRail")
+            .review
             .read(cx)
             .state()
     });
     cx.update(|window, cx| {
+        assert!(window.find("session-review-rail").visible());
         assert!(window.find("worktree-diff-content").visible());
+        let painted = test_support::texts(window);
+        assert!(
+            painted
+                .iter()
+                .any(|text| text.text() == "Worktree · 1 file")
+        );
+        assert!(painted.iter().any(|text| text.text() == "M"));
+        assert!(painted.iter().any(|text| text.text() == "example.txt"));
+        assert!(painted.iter().any(|text| text.text() == "+1 −1"));
         let mut file = window.within(("diff-file", 0_usize));
         assert!(
             file.find("collapse-file")
@@ -349,13 +366,19 @@ fn worktree_diff_loads_host_patch_and_returns_focus_to_its_entry(cx: &mut TestAp
         gpui_kit::component::diff::DiffMode::Split
     );
 
-    cx.update(|window, cx| window.click("return-to-session", cx));
+    cx.update(|window, cx| window.click("review-rail-close", cx));
     settle(&mut cx);
-    assert!(view.read_with(&cx, |view, _| matches!(
-        view.controller.as_ref().unwrap().navigation.current_view(),
-        MainView::Session(_)
-    )));
+    assert!(view.read_with(&cx, |view, _| view.review_rail.is_none()));
+    assert_eq!(
+        input(&view, &cx).read_with(&cx, |input, _| input.value()),
+        "rail draft"
+    );
+    assert_eq!(
+        input(&view, &cx).read_with(&cx, |input, _| input.selected_range()),
+        2..6
+    );
     cx.update(|window, _| {
+        assert!(window.try_find("session-review-rail").is_none());
         assert_eq!(window.find("worktree-diff").focused(), Some(true));
     });
 }
@@ -392,6 +415,7 @@ fn empty_worktree_diff_is_marked_stale_after_host_disconnect(cx: &mut TestAppCon
     cx.update(|window, _| {
         assert!(window.find("worktree-diff-empty").visible());
         assert!(window.find("worktree-diff-stale").visible());
+        assert!(window.find("session-review-rail").visible());
     });
 }
 
@@ -407,19 +431,344 @@ fn offline_worktree_diff_is_explicit_and_sends_no_request(cx: &mut TestAppContex
     settle(&mut cx);
     cx.update(|window, _| {
         assert!(window.find("worktree-diff-offline").visible());
-        assert!(window.find("worktree-diff-page").visible());
+        assert!(window.find("session-review-rail").visible());
+        assert!(
+            test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == "Host offline")
+        );
     });
     assert!(intents.borrow().is_empty());
 
-    cx.update(|window, cx| window.click("return-to-session", cx));
+    cx.update(|window, cx| window.click("review-rail-close", cx));
     settle(&mut cx);
     cx.update(|window, _| {
+        assert!(window.try_find("session-review-rail").is_none());
         assert_eq!(window.find("worktree-diff").focused(), Some(true));
     });
     assert!(view.read_with(&cx, |view, _| matches!(
         view.controller.as_ref().unwrap().navigation.current_view(),
         MainView::Session(_)
     )));
+}
+
+#[gpui_kit::test]
+fn escape_closes_review_rail_and_restores_entry_focus(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    set_draft(&mut cx, &view, "escape keeps this", 3..7);
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    let entry = view.read_with(&cx, |view, _| view.diff_entry_focus.clone());
+    cx.update(|window, cx| entry.focus(window, cx));
+
+    cx.update(|window, cx| window.press("escape", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.review_rail.is_none()));
+    assert_eq!(
+        input(&view, &cx).read_with(&cx, |input, _| input.value()),
+        "escape keeps this"
+    );
+    assert_eq!(
+        input(&view, &cx).read_with(&cx, |input, _| input.selected_range()),
+        3..7
+    );
+    cx.update(|window, _| {
+        assert!(window.try_find("session-review-rail").is_none());
+        assert_eq!(window.find("worktree-diff").focused(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+fn review_rail_sits_beside_chat_with_a_gutter_when_width_allows(cx: &mut TestAppContext) {
+    let (handle, _view, _) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let navigation = window.find("session-navigation").bounds();
+        let chat = window.find("session-chat-region").bounds();
+        let rail = window.find("session-review-rail").bounds();
+        let main = window.find("session-main").bounds();
+        assert_eq!(navigation.size.width, px(268.));
+        assert!(chat.size.width >= px(480.));
+        assert_eq!(rail.size.width, px(380.));
+        assert_eq!(rail.origin.x, chat.right() + px(16.));
+        assert!(rail.right() <= main.right());
+        assert!(window.find("session-review-rail").visible());
+        assert!(
+            test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == "Loading the current Worktree diff…")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn review_rail_compacts_chrome_to_keep_chat_usable_at_the_minimum_window(cx: &mut TestAppContext) {
+    let (handle, _view, _) = open_preview_at(cx, preview(), 1120., 760.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let navigation = window.find("session-navigation").bounds();
+        let chat = window.find("session-chat-region").bounds();
+        let composer = window.find("session-composer-region").bounds();
+        let submit = window.find("composer-submit").bounds();
+        let rail = window.find("session-review-rail").bounds();
+        let main = window.find("session-main").bounds();
+        assert_eq!(navigation.size.width, px(240.));
+        assert!(chat.size.width >= px(480.));
+        assert_eq!(rail.size.width, px(360.));
+        assert_eq!(rail.origin.x, chat.right() + px(16.));
+        assert!(composer.right() <= rail.left());
+        assert!(submit.right() <= rail.left());
+        assert!(rail.right() <= main.right());
+        assert!(window.find("session-review-rail").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn review_rail_overlays_chat_below_the_side_by_side_threshold(cx: &mut TestAppContext) {
+    let (handle, _view, _) = open_preview_at(cx, preview(), 1080., 760.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let navigation = window.find("session-navigation").bounds();
+        let chat = window.find("session-chat-region").bounds();
+        let rail = window.find("session-review-rail").bounds();
+        let main = window.find("session-main").bounds();
+        assert_eq!(navigation.size.width, px(268.));
+        assert!(chat.size.width >= px(480.));
+        assert_eq!(rail.size.width, px(380.));
+        assert!(rail.origin.x < chat.right());
+        assert!(rail.right() <= main.right());
+        assert!(window.find("session-review-rail").visible());
+        assert!(
+            test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == "Loading the current Worktree diff…")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn review_rail_keeps_the_minimum_window_layout_at_scaled_text(cx: &mut TestAppContext) {
+    let (handle, _view, _) = open_preview_at_scaled(cx, preview(), 1120., 760., 1.5);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let navigation = window.find("session-navigation").bounds();
+        let chat = window.find("session-chat-region").bounds();
+        let rail = window.find("session-review-rail").bounds();
+        assert_eq!(navigation.size.width, px(240.));
+        assert!(chat.size.width >= px(480.));
+        assert_eq!(rail.size.width, px(360.));
+        assert_eq!(rail.origin.x, chat.right() + px(16.));
+        assert!(rail.right() <= px(1120.));
+        assert!(window.find("session-review-rail").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn switching_sessions_in_the_same_worktree_keeps_the_rail_and_retargets_its_request(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, intents) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    assert_eq!(intents.borrow().len(), 1);
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.open_session(session("two"), window, cx));
+    });
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| {
+        view.review_rail
+            .as_ref()
+            .is_some_and(|rail| rail.source == session("two"))
+    }));
+    assert!(matches!(
+        intents.borrow().as_slice(),
+        [
+            SessionIntent::GitDiff { origin: first, .. },
+            SessionIntent::GitDiff { origin: second, .. },
+        ] if first == &session("one") && second == &session("two")
+    ));
+    assert_eq!(
+        view.read_with(&cx, |view, _| {
+            view.controller
+                .as_ref()
+                .and_then(MainViewController::current_session)
+                .cloned()
+        }),
+        Some(session("two"))
+    );
+    cx.update(|window, _| assert!(window.find("session-review-rail").visible()));
+}
+
+#[gpui_kit::test]
+fn switching_worktrees_closes_the_rail(cx: &mut TestAppContext) {
+    let mut projection = preview();
+    let other_worktree = crate::workbench::identity::WorktreeKey::new(
+        projection.sessions[1].key.worktree.project.clone(),
+        "other",
+    );
+    let other = SessionKey::new(other_worktree, "two");
+    projection.sessions[1].key = other.clone();
+    let (handle, view, _) = open_preview_at(cx, projection, 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.open_session(other.clone(), window, cx));
+    });
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.review_rail.is_none()));
+    assert_eq!(
+        view.read_with(&cx, |view, _| {
+            view.controller
+                .as_ref()
+                .and_then(MainViewController::current_session)
+                .cloned()
+        }),
+        Some(other)
+    );
+    cx.update(|window, _| assert!(window.try_find("session-review-rail").is_none()));
+}
+
+#[gpui_kit::test]
+fn loaded_patch_goes_stale_when_its_source_disconnects(cx: &mut TestAppContext) {
+    let (handle, view, intents) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    let request_id = match intents.borrow().as_slice() {
+        [SessionIntent::GitDiff { request_id, .. }] => *request_id,
+        intents => panic!("expected a Worktree diff request, got {intents:?}"),
+    };
+    let patch = concat!(
+        "diff --git a/one.txt b/one.txt\n",
+        "--- a/one.txt\n",
+        "+++ b/one.txt\n",
+        "@@ -1 +1 @@\n",
+        "-old one\n",
+        "+new one\n",
+        "diff --git a/two.txt b/two.txt\n",
+        "--- a/two.txt\n",
+        "+++ b/two.txt\n",
+        "@@ -1 +1 @@\n",
+        "-old two\n",
+        "+new two\n",
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.apply_git_diff_result(
+                GitDiffResult {
+                    request_id,
+                    result: Ok(patch.to_owned()),
+                },
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("worktree-diff-content").visible());
+        assert!(
+            test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == "Worktree · 2 files")
+        );
+    });
+
+    let mut offline = preview();
+    offline.sessions[0].connection = ConnectionState::Offline;
+    replace(&mut cx, &view, offline);
+    cx.update(|window, _| {
+        assert!(window.find("worktree-diff-stale").visible());
+        assert!(
+            test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == "Worktree · 2 files · stale")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn unavailable_diff_effect_is_reported_instead_of_left_loading(cx: &mut TestAppContext) {
+    let (handle, view, intents) = open_preview_with(cx, preview(), EffectResult::Unavailable);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    assert_eq!(intents.borrow().len(), 1);
+    assert!(view.read_with(&cx, |view, _| view.review_rail.is_some()));
+    cx.update(|window, _| {
+        assert!(window.find("worktree-diff-error").visible());
+        assert!(
+            test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == "Diff unavailable")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn escape_while_the_composer_owns_focus_keeps_the_draft_focused(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    set_draft(&mut cx, &view, "keep typing", 2..7);
+    let input_focus = view.read_with(&cx, |view, cx| {
+        view.composer
+            .as_ref()
+            .expect("Composer")
+            .read(cx)
+            .input_focus(cx)
+    });
+
+    cx.update(|window, cx| window.press("escape", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.review_rail.is_none()));
+    cx.update(|window, _| assert!(input_focus.is_focused(window)));
+    assert_eq!(
+        input(&view, &cx).read_with(&cx, |input, _| input.value()),
+        "keep typing"
+    );
+}
+
+#[gpui_kit::test]
+fn deleting_the_rail_source_retargets_to_a_surviving_session(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+
+    let mut remaining = preview();
+    remaining.sessions.remove(0);
+    replace(&mut cx, &view, remaining);
+    assert!(view.read_with(&cx, |view, _| {
+        view.review_rail
+            .as_ref()
+            .is_some_and(|rail| rail.source == session("two"))
+    }));
+    cx.update(|window, _| assert!(window.find("session-review-rail").visible()));
 }
 
 #[gpui_kit::test]

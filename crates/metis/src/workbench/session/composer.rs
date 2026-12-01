@@ -518,6 +518,27 @@ impl Composer {
             .clone()
     }
 
+    /// Whether any Composer-owned control currently owns native focus. Used to
+    /// keep `Esc` from pulling focus out of a draft or Queue edit when it closes
+    /// a rail that was opened earlier.
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        let Some(state) = self.states.get(&self.session) else {
+            return false;
+        };
+        state.input.read(cx).focus_handle(cx).is_focused(window)
+            || state.menu_focus.is_focused(window)
+            || state.approval_focus.is_focused(window)
+            || state.queue_focus.is_focused(window)
+            || state
+                .stats_focus
+                .values()
+                .any(|focus| focus.is_focused(window))
+            || state
+                .queue
+                .iter()
+                .any(|item| item.input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     fn queue_snapshot(&self, session: &SessionKey, cx: &App) -> Option<Vec<QueueItemProjection>> {
         self.states.get(session).map(|state| {
             state

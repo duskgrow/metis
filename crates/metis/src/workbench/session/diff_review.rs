@@ -1,5 +1,5 @@
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, Focusable as _, Render, Window,
+    App, Context, Entity, Render, Window,
     base::{Selectable as _, TestSupportExt as _},
     component::{
         button::{Button, ButtonGroup},
@@ -86,9 +86,33 @@ impl DiffReview {
         cx.notify();
     }
 
-    pub(super) fn content_focus(&self, cx: &App) -> Option<FocusHandle> {
-        matches!(&self.status, DiffStatus::Ready { .. })
-            .then(|| self.state.read(cx).focus_handle(cx))
+    pub(super) fn files(&self, cx: &App) -> Vec<DiffFile> {
+        self.state.read(cx).files().to_vec()
+    }
+
+    /// Header summary for the review rail. Counts and status come from the
+    /// same `DiffState` the rail renders, never from a second patch source.
+    pub(super) fn rail_summary(&self, cx: &App) -> String {
+        match &self.status {
+            DiffStatus::Loading => "Loading the current Worktree diff…".to_owned(),
+            DiffStatus::Offline => "Host offline".to_owned(),
+            DiffStatus::Empty { stale: false } => "No tracked file changes".to_owned(),
+            DiffStatus::Empty { stale: true } => "No tracked file changes · stale".to_owned(),
+            DiffStatus::Ready { stale } => {
+                let count = self.state.read(cx).files().len();
+                let files = if count == 1 {
+                    "1 file".to_owned()
+                } else {
+                    format!("{count} files")
+                };
+                if *stale {
+                    format!("Worktree · {files} · stale")
+                } else {
+                    format!("Worktree · {files}")
+                }
+            }
+            DiffStatus::Error(_) => "Diff unavailable".to_owned(),
+        }
     }
 
     #[cfg(test)]

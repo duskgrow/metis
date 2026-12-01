@@ -4,15 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
 use super::identity::ToolCallKey;
-use super::identity::{SessionKey, SubagentKey, WorktreeKey};
+#[cfg(test)]
+use super::identity::WorktreeKey;
+use super::identity::{SessionKey, SubagentKey};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum MainView {
     Session(SessionKey),
-    Diff {
-        worktree: WorktreeKey,
-        origin: SessionKey,
-    },
     #[allow(dead_code)] // No native transcript source yet.
     Subagent {
         key: SubagentKey,
@@ -22,10 +20,7 @@ pub(super) enum MainView {
 impl MainView {
     pub(super) fn source_session(&self) -> &SessionKey {
         match self {
-            Self::Session(session)
-            | Self::Diff {
-                origin: session, ..
-            } => session,
+            Self::Session(session) => session,
             Self::Subagent { key } => &key.parent,
         }
     }
@@ -41,7 +36,6 @@ pub(super) enum Region {
     Queue,
     Composer,
     SourceHeader,
-    DiffContent,
     Transcript,
 }
 
@@ -140,9 +134,6 @@ impl NavigationSnapshot {
     fn contains_view(&self, view: &MainView) -> bool {
         match view {
             MainView::Session(session) => self.sessions.contains(session),
-            MainView::Diff { worktree, origin } => {
-                self.sessions.contains(origin) && &origin.worktree == worktree
-            }
             MainView::Subagent { key } => {
                 self.sessions.contains(&key.parent) && self.subagents.contains_key(key)
             }
@@ -243,24 +234,6 @@ impl NavigationState {
         self.navigate(MainView::Session(session), snapshot, None)
     }
 
-    pub(super) fn open_diff(
-        &mut self,
-        worktree: WorktreeKey,
-        snapshot: &NavigationSnapshot,
-    ) -> bool {
-        let MainView::Session(origin) = &self.current.view else {
-            return false;
-        };
-        let origin = origin.clone();
-        let view = MainView::Diff { worktree, origin };
-        if !snapshot.contains_view(&view) {
-            return false;
-        }
-
-        self.set_source_focus(&view);
-        self.navigate(view, snapshot, None)
-    }
-
     #[cfg(test)]
     pub(super) fn open_subagent(
         &mut self,
@@ -294,11 +267,10 @@ impl NavigationState {
     }
 
     pub(super) fn return_to_origin(&mut self, snapshot: &NavigationSnapshot) -> bool {
-        let origin = match &self.current.view {
-            MainView::Diff { origin, .. } => origin.clone(),
-            MainView::Subagent { key } => key.parent.clone(),
-            MainView::Session(_) => return false,
+        let MainView::Subagent { key } = &self.current.view else {
+            return false;
         };
+        let origin = key.parent.clone();
         if !snapshot.sessions.contains(&origin) {
             self.fallback_to_session(snapshot);
             return false;
@@ -365,12 +337,6 @@ impl NavigationState {
 
     fn set_source_focus(&mut self, target: &MainView) {
         let focus = match (&self.current.view, target) {
-            (MainView::Session(current), MainView::Diff { origin, .. }) if current == origin => {
-                Some(
-                    FocusAnchor::new(self.current.view.clone(), Region::Header)
-                        .with_item(DIFF_ENTRY_ITEM_ID),
-                )
-            }
             (MainView::Session(current), MainView::Subagent { key }) if current == &key.parent => {
                 Some(
                     FocusAnchor::new(self.current.view.clone(), Region::Timeline)
@@ -411,9 +377,7 @@ impl NavigationState {
                 || FocusAnchor::new(view.clone(), Region::Composer),
                 |local| local.focus.clone(),
             ),
-            MainView::Diff { .. } | MainView::Subagent { .. } => {
-                FocusAnchor::new(view.clone(), Region::SourceHeader)
-            }
+            MainView::Subagent { .. } => FocusAnchor::new(view.clone(), Region::SourceHeader),
         }
     }
 
@@ -541,108 +505,6 @@ mod tests {
     }
 
     #[test]
-    fn diff_belongs_to_worktree_and_origin_restores_session_state() {
-        let parent = session("main", "parent");
-        let snapshot = NavigationSnapshot::new(parent.clone());
-        let mut navigation = NavigationState::new(parent.clone());
-        {
-            let local = navigation.session_local_mut(&parent);
-            local.draft = "draft".to_owned();
-            local.selection = Some(TextSelection { start: 1, end: 3 });
-            local.scroll = Some(scroll("message-7", 12));
-        }
-        navigation.set_focus(Region::Composer, None);
-
-        assert!(navigation.open_diff(worktree("main"), &snapshot));
-        assert_eq!(
-            navigation.current_view(),
-            &MainView::Diff {
-                worktree: worktree("main"),
-                origin: parent.clone(),
-            }
-        );
-
-        assert!(navigation.return_to_origin(&snapshot));
-        assert_eq!(
-            navigation.current_view(),
-            &MainView::Session(parent.clone())
-        );
-        assert_eq!(navigation.focus().region, Region::Header);
-        assert_eq!(
-            navigation.focus().item_id.as_deref(),
-            Some(DIFF_ENTRY_ITEM_ID)
-        );
-        assert_eq!(navigation.focus().view, MainView::Session(parent.clone()));
-        let local = navigation
-            .session_local(&parent)
-            .expect("parent local state");
-        assert_eq!(local.draft, "draft");
-        assert_eq!(local.selection, Some(TextSelection { start: 1, end: 3 }));
-        assert_eq!(local.scroll, Some(scroll("message-7", 12)));
-
-        assert!(navigation.forward(&snapshot));
-        assert_eq!(
-            navigation.current_view(),
-            &MainView::Diff {
-                worktree: worktree("main"),
-                origin: parent,
-            }
-        );
-    }
-
-    #[test]
-    fn diff_rejects_cross_worktree_and_unknown_origin_targets() {
-        let parent = session("main", "parent");
-        let snapshot = NavigationSnapshot::new(parent.clone());
-        let mut navigation = NavigationState::new(parent.clone());
-
-        assert!(!navigation.open_diff(worktree("other"), &snapshot));
-        assert_eq!(
-            navigation.current_view(),
-            &MainView::Session(parent.clone())
-        );
-
-        let unknown_origin = session("main", "unknown");
-        assert!(!navigation.restore(
-            MainView::Diff {
-                worktree: worktree("main"),
-                origin: unknown_origin,
-            },
-            &snapshot,
-        ));
-        assert_eq!(navigation.current_view(), &MainView::Session(parent));
-        assert!(!navigation.back(&snapshot));
-        assert!(!navigation.forward(&snapshot));
-    }
-
-    #[test]
-    fn restored_diff_still_records_its_origin_entry_focus() {
-        let parent = session("main", "parent");
-        let snapshot = NavigationSnapshot::new(parent.clone());
-        let mut navigation = NavigationState::new(parent.clone());
-        navigation.set_focus(Region::Composer, None);
-
-        assert!(navigation.restore(
-            MainView::Diff {
-                worktree: worktree("main"),
-                origin: parent.clone(),
-            },
-            &snapshot,
-        ));
-        assert!(navigation.return_to_origin(&snapshot));
-        assert_eq!(
-            navigation.current_view(),
-            &MainView::Session(parent.clone())
-        );
-        assert_eq!(navigation.focus().region, Region::Header);
-        assert_eq!(
-            navigation.focus().item_id.as_deref(),
-            Some(DIFF_ENTRY_ITEM_ID)
-        );
-        assert_eq!(navigation.focus().view, MainView::Session(parent));
-    }
-
-    #[test]
     fn reviewed_single_feedback_and_approval_do_not_fill_each_other() {
         let mut facts = DomainFacts::default();
         let reviewed = worktree("reviewed");
@@ -674,26 +536,6 @@ mod tests {
         facts.record_approval(call.clone(), ApprovalDecision::AllowOnce);
         assert_eq!(facts.approval(&call), Some(ApprovalDecision::AllowOnce));
         assert_eq!(facts.review(&approved), None);
-    }
-
-    #[test]
-    fn history_preserves_review_feedback_and_approval_facts() {
-        let parent = session("main", "parent");
-        let snapshot = NavigationSnapshot::new(parent.clone());
-        let mut navigation = NavigationState::new(parent);
-        let mut facts = DomainFacts::default();
-        let call = ToolCallKey::new(session("main", "parent"), "call");
-        facts.mark_reviewed(worktree("main"));
-        assert!(facts.send_feedback(worktree("main"), "feedback"));
-        facts.record_approval(call, ApprovalDecision::Reject);
-        let before = facts.clone();
-
-        assert!(navigation.open_diff(worktree("main"), &snapshot));
-        assert!(navigation.back(&snapshot));
-        assert!(navigation.forward(&snapshot));
-        assert!(navigation.back(&snapshot));
-
-        assert_eq!(facts, before);
     }
 
     #[test]

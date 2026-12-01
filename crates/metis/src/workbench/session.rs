@@ -12,12 +12,16 @@ mod tool_call;
 
 use std::{cell::RefCell, collections::BTreeMap, fmt::Write as _, rc::Rc};
 
-#[cfg(feature = "design-probe")]
-use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Render, SharedString, Subscription, Window,
     base::{Disableable as _, TestSupportExt as _},
-    component::{ThemeMode, button::Button, tree::TreeState},
+    component::{
+        ThemeMode,
+        button::Button,
+        diff::{DiffFile, DiffFileStatus},
+        label::Label,
+        tree::TreeState,
+    },
     div,
     prelude::*,
     px,
@@ -29,7 +33,7 @@ use super::{
         ApprovalDecision, DIFF_ENTRY_ITEM_ID, FocusAnchor, MainView, NavigationSnapshot,
         NavigationState, Region,
     },
-    identity::{SessionKey, SubagentKey, ToolCallKey, WorktreeKey},
+    identity::{SessionKey, SubagentKey, ToolCallKey},
     stats::StatsInput,
     theme::{ResolvedTokens, ThemeController},
 };
@@ -42,11 +46,17 @@ use navigation::SessionNavigation;
 use timeline::SessionTimeline;
 
 const SIDEBAR_WIDTH: f32 = 268.;
+const SIDEBAR_COMPACT_WIDTH: f32 = 240.;
 const SESSION_HEADER_HEIGHT: f32 = 86.;
 const SESSION_CONTENT_WIDTH: f32 = 800.;
 const SESSION_HEADER_WIDTH: f32 = 820.;
-#[cfg(feature = "design-probe")]
-const DESIGN_RAIL_WIDTH: f32 = 380.;
+const REVIEW_RAIL_WIDTH: f32 = 380.;
+const REVIEW_RAIL_COMPACT_WIDTH: f32 = 360.;
+const REVIEW_RAIL_GUTTER: f32 = 16.;
+const REVIEW_RAIL_FILES_MAX_HEIGHT: f32 = 180.;
+const REVIEW_RAIL_FILE_LIST_MAX: usize = 100;
+const REVIEW_FILE_STATUS_WIDTH: f32 = 16.;
+const SESSION_CHAT_MIN_WIDTH: f32 = 480.;
 
 #[cfg(feature = "design-probe")]
 const DESIGN_REVIEW_PATCH: &str = r"diff --git a/src/session.rs b/src/session.rs
@@ -420,7 +430,7 @@ impl MainViewController {
     pub(super) fn current_session(&self) -> Option<&SessionKey> {
         match self.navigation.current_view() {
             MainView::Session(session) => Some(session),
-            MainView::Diff { .. } | MainView::Subagent { .. } => None,
+            MainView::Subagent { .. } => None,
         }
     }
 
@@ -466,18 +476,6 @@ impl MainViewController {
             return false;
         }
         let topology = Self::topology_for(self.navigation.current_view(), Some(projection));
-        self.pending_focus = Some(
-            self.focus
-                .restore(topology, self.navigation.focus().clone()),
-        );
-        true
-    }
-
-    fn open_diff(&mut self, worktree: WorktreeKey) -> bool {
-        if !self.navigation.open_diff(worktree, &self.snapshot) {
-            return false;
-        }
-        let topology = Self::topology_for(self.navigation.current_view(), None);
         self.pending_focus = Some(
             self.focus
                 .restore(topology, self.navigation.focus().clone()),
@@ -553,9 +551,69 @@ impl MainViewController {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RailLayout {
+    Closed,
+    SideBySide,
+    Overlay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ShellLayout {
+    sidebar_width: f32,
+    rail_width: f32,
+    rail_gutter: f32,
+    rail_layout: RailLayout,
+}
+
+impl ShellLayout {
+    fn for_window(window: &Window, rail_open: bool) -> Self {
+        let viewport_width = window.viewport_size().width.as_f32();
+        if !rail_open {
+            return Self {
+                sidebar_width: SIDEBAR_WIDTH,
+                rail_width: REVIEW_RAIL_WIDTH,
+                rail_gutter: 0.,
+                rail_layout: RailLayout::Closed,
+            };
+        }
+        if viewport_width - SIDEBAR_WIDTH
+            >= SESSION_CHAT_MIN_WIDTH + REVIEW_RAIL_GUTTER + REVIEW_RAIL_WIDTH
+        {
+            return Self {
+                sidebar_width: SIDEBAR_WIDTH,
+                rail_width: REVIEW_RAIL_WIDTH,
+                rail_gutter: REVIEW_RAIL_GUTTER,
+                rail_layout: RailLayout::SideBySide,
+            };
+        }
+        if viewport_width - SIDEBAR_COMPACT_WIDTH
+            >= SESSION_CHAT_MIN_WIDTH + REVIEW_RAIL_GUTTER + REVIEW_RAIL_COMPACT_WIDTH
+        {
+            return Self {
+                sidebar_width: SIDEBAR_COMPACT_WIDTH,
+                rail_width: REVIEW_RAIL_COMPACT_WIDTH,
+                rail_gutter: REVIEW_RAIL_GUTTER,
+                rail_layout: RailLayout::SideBySide,
+            };
+        }
+        Self {
+            sidebar_width: SIDEBAR_WIDTH,
+            rail_width: REVIEW_RAIL_WIDTH,
+            rail_gutter: 0.,
+            rail_layout: RailLayout::Overlay,
+        }
+    }
+}
+
 enum ResolvedFocus {
     Handle(FocusHandle),
     Tree(Entity<TreeState>),
+}
+
+struct ReviewRail {
+    source: SessionKey,
+    review: Entity<DiffReview>,
 }
 
 pub(crate) struct Workbench {
@@ -565,7 +623,7 @@ pub(crate) struct Workbench {
     navigation: Entity<SessionNavigation>,
     timeline: Option<Entity<SessionTimeline>>,
     composer: Option<Entity<Composer>>,
-    diff_review: Option<Entity<DiffReview>>,
+    review_rail: Option<ReviewRail>,
     next_diff_request: u64,
     diff_entry_focus: FocusHandle,
     source_return_focus: FocusHandle,
@@ -577,9 +635,6 @@ pub(crate) struct Workbench {
     /// Sessions whose stop request was queued for the shown generation. The
     /// Host's `TurnEnd` (or a failed command) clears the entry.
     stopping: BTreeMap<SessionKey, u64>,
-    /// Design-probe review rail; unset in the product.
-    #[cfg_attr(not(feature = "design-probe"), allow(dead_code))]
-    design_review_open: bool,
     quit_subscription: Option<Subscription>,
     close_subscription: Option<Subscription>,
 }
@@ -623,7 +678,7 @@ impl Workbench {
             navigation,
             timeline,
             composer,
-            diff_review: None,
+            review_rail: None,
             next_diff_request: 0,
             diff_entry_focus: cx.focus_handle(),
             source_return_focus: cx.focus_handle(),
@@ -633,7 +688,6 @@ impl Workbench {
             project_open: ProjectOpen::default(),
             status_notice: None,
             stopping: BTreeMap::new(),
-            design_review_open: false,
             quit_subscription: None,
             close_subscription: None,
         }
@@ -649,82 +703,95 @@ impl Workbench {
         }
     }
 
-    /// Open the dev-only review rail for the `review` state and seed a
-    /// representative Worktree patch. Production leaves the rail closed until
-    /// the Diff entry is wired to it.
+    /// Seed the probe-only `review` state with a representative Worktree
+    /// patch. Production opens the same rail from the Diff entry.
     #[cfg(feature = "design-probe")]
     pub(super) fn set_design_review(&mut self, review_open: bool, cx: &mut Context<Self>) {
-        self.design_review_open = review_open;
-        if review_open && self.diff_review.is_none() {
-            let review = cx.new(|cx| DiffReview::new(Some((1, EffectResult::Recorded)), cx));
-            review.update(cx, |review, cx| {
-                review.complete(
-                    GitDiffResult {
-                        request_id: 1,
-                        result: Ok(DESIGN_REVIEW_PATCH.to_owned()),
-                    },
-                    cx,
-                );
-            });
-            self.diff_review = Some(review);
+        if !review_open {
+            self.review_rail = None;
+            cx.notify();
+            return;
         }
+        if self.review_rail.is_some() {
+            return;
+        }
+        let Some(session) = self.current_projection().cloned() else {
+            return;
+        };
+        let review = cx.new(|cx| DiffReview::new(Some((1, EffectResult::Recorded)), cx));
+        review.update(cx, |review, cx| {
+            review.complete(
+                GitDiffResult {
+                    request_id: 1,
+                    result: Ok(DESIGN_REVIEW_PATCH.to_owned()),
+                },
+                cx,
+            );
+        });
+        self.review_rail = Some(ReviewRail {
+            source: session.key,
+            review,
+        });
         cx.notify();
     }
 
-    #[cfg(feature = "design-probe")]
     fn session_view(
         &self,
         timeline: Option<Entity<SessionTimeline>>,
         composer: Option<Entity<Composer>>,
         tokens: &ResolvedTokens,
         header_height: f32,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::AnyElement {
-        self.design_session_view(timeline, composer, tokens, header_height, cx)
-    }
-
-    #[cfg(not(feature = "design-probe"))]
-    #[allow(clippy::unused_self)] // Signature parity with the design-probe variant.
-    fn session_view(
-        &self,
-        timeline: Option<Entity<SessionTimeline>>,
-        composer: Option<Entity<Composer>>,
-        _tokens: &ResolvedTokens,
-        header_height: f32,
-        _cx: &mut Context<Self>,
-    ) -> gpui_kit::AnyElement {
-        div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .top(px(header_height))
-            .bottom_0()
-            .child(Self::session_chat_content(timeline, composer))
-            .into_any_element()
-    }
-
-    #[cfg(feature = "design-probe")]
-    fn design_session_view(
-        &self,
-        timeline: Option<Entity<SessionTimeline>>,
-        composer: Option<Entity<Composer>>,
-        tokens: &ResolvedTokens,
-        header_height: f32,
+        layout: ShellLayout,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let chat = Self::session_chat_content(timeline, composer);
         let rail = self
-            .design_review_open
-            .then(|| self.review_rail(tokens, cx));
+            .review_rail
+            .as_ref()
+            .map(|_| self.review_rail(tokens, layout.rail_width, cx));
+        let side_by_side = layout.rail_layout == RailLayout::SideBySide;
+
+        let mut row = div()
+            .id("session-with-review")
+            .test_support()
+            .relative()
+            .flex()
+            .w_full()
+            .h_full();
+        if side_by_side {
+            row = row.gap(px(layout.rail_gutter));
+        }
+        row = row.child(
+            div()
+                .id("session-chat-region")
+                .test_support()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(chat),
+        );
+        if let Some(rail) = rail {
+            row = if side_by_side {
+                row.child(rail)
+            } else {
+                row.child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .child(rail),
+                )
+            };
+        }
         div()
             .absolute()
             .left_0()
             .right_0()
             .top(px(header_height))
             .bottom_0()
-            .flex()
-            .child(div().flex_1().min_w_0().h_full().child(chat))
-            .children(rail)
+            .child(row)
             .into_any_element()
     }
 
@@ -779,32 +846,31 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The rail is a probe fixture: the production rail must derive the file
-    /// list, counts and reviewed state from `DiffState` instead of restating
-    /// the patch.
-    #[cfg(feature = "design-probe")]
-    fn review_rail(&self, tokens: &ResolvedTokens, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let file_row = |path: &str, counts: &str| {
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_3()
-                .py_1()
-                .text_size(tokens.projected.mono_font_size)
-                .child(div().min_w_0().overflow_hidden().child(path.to_owned()))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(tokens.metis.foreground_secondary)
-                        .child(counts.to_owned()),
-                )
+    /// The rail derives its summary and file list from the current
+    /// `DiffState`; review actions land with the review-actions slice.
+    fn review_rail(
+        &self,
+        tokens: &ResolvedTokens,
+        rail_width: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let Some(rail) = &self.review_rail else {
+            return div().into_any_element();
         };
+        let review = rail.review.clone();
+        let summary = review.read(cx).rail_summary(cx);
+        let files = review.read(cx).files(cx);
+        let visible_files = files.len().min(REVIEW_RAIL_FILE_LIST_MAX);
+        let hidden_files = files.len().saturating_sub(visible_files);
+        let file_rows = files
+            .iter()
+            .take(visible_files)
+            .enumerate()
+            .map(|(index, file)| rail_file_row(tokens, index, file));
         div()
             .id("session-review-rail")
             .test_support()
-            .w(px(DESIGN_RAIL_WIDTH))
+            .w(px(rail_width))
             .h_full()
             .flex_none()
             .flex()
@@ -825,60 +891,58 @@ impl Workbench {
                     .border_b_1()
                     .border_color(tokens.metis.border_subtle)
                     .child(
-                        div().flex_col().gap_1().child("Review").child(
+                        div().flex_col().gap_1().child(Label::new("Review")).child(
                             div()
+                                .id("review-rail-summary")
+                                .test_support()
                                 .text_size(tokens.metis.metadata_font_size)
                                 .text_color(tokens.metis.foreground_secondary)
-                                .child("Worktree · 2 files"),
+                                .child(
+                                    Label::new(summary)
+                                        .text_color(tokens.metis.foreground_secondary),
+                                ),
                         ),
                     )
                     .child(
                         Button::new("review-rail-close")
                             .label("Close")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.design_review_open = false;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_review_rail(true, window, cx);
                             })),
                     ),
             )
-            .child(
-                div()
-                    .id("review-rail-actions")
-                    .test_support()
-                    .flex()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(tokens.metis.border_subtle)
-                    .child(
-                        Button::new("review-mark-reviewed")
-                            .label("Mark reviewed")
-                            .primary(),
-                    )
-                    .child(Button::new("review-send-feedback").label("Send feedback")),
-            )
-            .child(
+            .children((!files.is_empty()).then(|| {
                 div()
                     .id("review-rail-files")
                     .test_support()
+                    .flex_shrink_0()
+                    .max_h(px(REVIEW_RAIL_FILES_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .flex()
                     .flex_col()
                     .py_1()
                     .border_b_1()
                     .border_color(tokens.metis.border_subtle)
-                    .child(file_row("src/session.rs", "+2 −1"))
-                    .child(file_row("src/theme.rs", "+1 −0")),
-            )
+                    .children(file_rows)
+                    .children((hidden_files > 0).then(|| {
+                        div()
+                            .id("review-rail-files-more")
+                            .test_support()
+                            .px_3()
+                            .py_1()
+                            .child(
+                                Label::new(format!("+{hidden_files} more files"))
+                                    .text_color(tokens.metis.foreground_secondary),
+                            )
+                    }))
+            }))
             .child(
                 div()
                     .id("review-rail-diff")
                     .test_support()
                     .flex_1()
                     .min_h_0()
-                    .child(self.diff_review.clone().map_or_else(
-                        || div().child("Diff unavailable").into_any_element(),
-                        |review| div().size_full().child(review).into_any_element(),
-                    )),
+                    .child(review),
             )
             .into_any_element()
     }
@@ -978,7 +1042,7 @@ impl Workbench {
         if !controller.open_session(session, &projection) {
             return;
         }
-        self.diff_review = None;
+        self.replace_review_rail_source(&projection, cx);
         self.cancel_project_auto_selection();
         self.navigation.update(cx, |navigation, cx| {
             navigation.select_session(&self.projection, &projection.key, cx);
@@ -998,28 +1062,100 @@ impl Workbench {
         cx.notify();
     }
 
-    fn open_worktree_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.current_projection() else {
+    /// A same-Worktree Session switch keeps the rail open but re-owns its
+    /// request to the newly selected Session; a different Worktree closes it.
+    fn replace_review_rail_source(&mut self, session: &SessionProjection, cx: &mut Context<Self>) {
+        let Some(rail) = self.review_rail.as_ref() else {
             return;
         };
-        let origin = session.key.clone();
-        let connection = session.connection;
-        let Some(controller) = &mut self.controller else {
+        if rail.source.worktree != session.key.worktree {
+            self.review_rail = None;
+            return;
+        }
+        if rail.source == session.key {
+            return;
+        }
+        let source = session.key.clone();
+        let request = (session.connection == ConnectionState::Online).then(|| {
+            self.next_diff_request += 1;
+            let request_id = self.next_diff_request;
+            let effect = (self.effects.borrow_mut())(SessionIntent::GitDiff {
+                request_id,
+                origin: source.clone(),
+            });
+            (request_id, effect)
+        });
+        let review = cx.new(|cx| DiffReview::new(request, cx));
+        self.review_rail = Some(ReviewRail { source, review });
+    }
+
+    fn open_worktree_diff(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.current_projection().cloned() else {
             return;
         };
-        if !controller.open_diff(origin.worktree.clone()) {
+        let worktree = session.key.worktree.clone();
+        if self
+            .review_rail
+            .as_ref()
+            .is_some_and(|rail| rail.source.worktree == worktree)
+        {
+            if let Some(rail) = &mut self.review_rail {
+                rail.source = session.key.clone();
+            }
+            self.note_focus(
+                FocusAnchor::new(MainView::Session(session.key), Region::Header)
+                    .with_item(DIFF_ENTRY_ITEM_ID),
+                cx,
+            );
+            cx.notify();
             return;
         }
         self.cancel_project_auto_selection();
 
+        let connection = session.connection;
+        let source = session.key.clone();
         let request = (connection == ConnectionState::Online).then(|| {
             self.next_diff_request += 1;
             let request_id = self.next_diff_request;
-            let effect = (self.effects.borrow_mut())(SessionIntent::GitDiff { request_id, origin });
+            let effect = (self.effects.borrow_mut())(SessionIntent::GitDiff {
+                request_id,
+                origin: source.clone(),
+            });
             (request_id, effect)
         });
-        self.diff_review = Some(cx.new(|cx| DiffReview::new(request, cx)));
-        self.apply_pending_focus(window, cx);
+        let review = cx.new(|cx| DiffReview::new(request, cx));
+        self.review_rail = Some(ReviewRail {
+            source: session.key.clone(),
+            review,
+        });
+        self.note_focus(
+            FocusAnchor::new(MainView::Session(session.key), Region::Header)
+                .with_item(DIFF_ENTRY_ITEM_ID),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Close the rail and optionally restore the Diff entry focus. Rail
+    /// visibility is a device-local layout preference; it never changes the
+    /// selected Session. `Esc` keeps Composer-owned focus where it is.
+    fn close_review_rail(
+        &mut self,
+        restore_entry_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.review_rail.take().is_none() {
+            return;
+        }
+        if restore_entry_focus && let Some(session) = self.current_projection().cloned() {
+            self.note_focus(
+                FocusAnchor::new(MainView::Session(session.key), Region::Header)
+                    .with_item(DIFF_ENTRY_ITEM_ID),
+                cx,
+            );
+            self.diff_entry_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -1057,7 +1193,7 @@ impl Workbench {
     }
 
     fn apply_git_diff_result(&self, result: GitDiffResult, cx: &mut Context<Self>) {
-        if let Some(review) = &self.diff_review {
+        if let Some(review) = self.review_rail.as_ref().map(|rail| &rail.review) {
             review.update(cx, |review, cx| review.complete(result, cx));
         }
     }
@@ -1069,7 +1205,6 @@ impl Workbench {
         if !controller.return_to_origin(&self.projection) {
             return;
         }
-        self.diff_review = None;
         self.cancel_project_auto_selection();
         if let Some(projection) = self.current_projection().cloned() {
             if let Some(timeline) = &self.timeline {
@@ -1184,21 +1319,30 @@ impl Workbench {
     }
 
     fn sync_diff_connection(&mut self, cx: &mut Context<Self>) {
-        let diff_origin = self.controller.as_ref().and_then(|controller| {
-            match controller.navigation.current_view() {
-                MainView::Diff { origin, .. } => Some(origin),
-                _ => None,
-            }
-        });
-        let Some(origin) = diff_origin else {
-            self.diff_review = None;
+        let Some(source) = self.review_rail.as_ref().map(|rail| rail.source.clone()) else {
             return;
         };
-        if self
-            .projection
-            .session(origin)
-            .is_some_and(|session| session.connection == ConnectionState::Offline)
-            && let Some(review) = &self.diff_review
+        let Some(session) = self.projection.session(&source) else {
+            let replacement = self.review_rail.as_ref().and_then(|rail| {
+                self.projection
+                    .sessions
+                    .iter()
+                    .find(|session| session.key.worktree == rail.source.worktree)
+                    .cloned()
+            });
+            if let Some(replacement) = replacement {
+                self.replace_review_rail_source(&replacement, cx);
+            } else {
+                self.review_rail = None;
+            }
+            return;
+        };
+        if session.key.worktree != source.worktree {
+            self.review_rail = None;
+            return;
+        }
+        if session.connection == ConnectionState::Offline
+            && let Some(review) = self.review_rail.as_ref().map(|rail| rail.review.clone())
         {
             review.update(cx, DiffReview::disconnect);
         }
@@ -1238,6 +1382,7 @@ impl Workbench {
             self.controller = None;
             self.timeline = None;
             self.composer = None;
+            self.review_rail = None;
         } else {
             let first = self.projection.sessions.first().expect("live Session");
             match &mut self.controller {
@@ -1417,12 +1562,6 @@ impl Workbench {
             Region::Header if target.anchor.item_id.as_deref() == Some(DIFF_ENTRY_ITEM_ID) => {
                 Some(ResolvedFocus::Handle(self.diff_entry_focus.clone()))
             }
-            Region::DiffContent => Some(ResolvedFocus::Handle(
-                self.diff_review
-                    .as_ref()
-                    .and_then(|review| review.read(cx).content_focus(cx))
-                    .unwrap_or_else(|| self.source_return_focus.clone()),
-            )),
             Region::SourceHeader | Region::Transcript => {
                 Some(ResolvedFocus::Handle(self.source_return_focus.clone()))
             }
@@ -1459,12 +1598,13 @@ impl Workbench {
 
 impl Render for Workbench {
     #[allow(clippy::too_many_lines)] // Stable shell geometry stays in one place.
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.tokens();
         let mode = tokens.mode;
         // The header is a fixed shell row; scale it with the text it holds so
         // the connection line cannot fall below its border at 125/150%.
         let header_height = SESSION_HEADER_HEIGHT * self.theme.text_scale();
+        let layout = ShellLayout::for_window(window, self.review_rail.is_some());
         let current_view = self
             .controller
             .as_ref()
@@ -1474,7 +1614,6 @@ impl Render for Workbench {
             .and_then(|view| {
                 let key = match view {
                     MainView::Session(key) => key,
-                    MainView::Diff { origin, .. } => origin,
                     MainView::Subagent { key } => &key.parent,
                 };
                 self.projection.session(key)
@@ -1526,11 +1665,30 @@ impl Render for Workbench {
             .min_w_0()
             .bg(tokens.projected.background)
             .text_color(tokens.projected.foreground)
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key != "escape" || this.review_rail.is_none() {
+                        return;
+                    }
+                    let overlay_open = this.controller.as_ref().is_some_and(|controller| {
+                        matches!(controller.focus.current().scope, FocusScope::Overlay(_))
+                    });
+                    if overlay_open {
+                        return;
+                    }
+                    let composer_owns_focus = this
+                        .composer
+                        .as_ref()
+                        .is_some_and(|composer| composer.read(cx).owns_focus(window, cx));
+                    this.close_review_rail(!composer_owns_focus, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .id("session-navigation")
                     .test_support()
-                    .w(px(SIDEBAR_WIDTH))
+                    .w(px(layout.sidebar_width))
                     .h_full()
                     .flex_none()
                     .bg(tokens.metis.navigation_surface)
@@ -1593,10 +1751,8 @@ impl Render for Workbench {
                                                             .label("Review Diff")
                                                             .track_focus(&self.diff_entry_focus)
                                                             .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.open_worktree_diff(
-                                                                        window, cx,
-                                                                    );
+                                                                |this, _, _, cx| {
+                                                                    this.open_worktree_diff(cx);
                                                                 },
                                                             )),
                                                     )
@@ -1656,37 +1812,14 @@ impl Render for Workbench {
                             ),
                     )
                     .children(match current_view {
-                        Some(MainView::Session(_)) => {
-                            Some(self.session_view(timeline, composer, &tokens, header_height, cx))
-                        }
-                        Some(MainView::Diff { .. }) => Some(
-                            div()
-                                .id("worktree-diff-page")
-                                .test_support()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .top(px(header_height))
-                                .bottom_0()
-                                .flex()
-                                .flex_col()
-                                .p_4()
-                                .gap_3()
-                                .child(
-                                    Button::new("return-to-session")
-                                        .label("Return to Session")
-                                        .track_focus(&self.source_return_focus)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.return_to_origin(window, cx);
-                                        })),
-                                )
-                                .children(
-                                    self.diff_review
-                                        .clone()
-                                        .map(|review| div().flex_1().min_h_0().child(review)),
-                                )
-                                .into_any_element(),
-                        ),
+                        Some(MainView::Session(_)) => Some(self.session_view(
+                            timeline,
+                            composer,
+                            &tokens,
+                            header_height,
+                            layout,
+                            cx,
+                        )),
                         Some(MainView::Subagent { .. }) => Some(
                             div()
                                 .absolute()
@@ -1701,6 +1834,7 @@ impl Render for Workbench {
                                 .child(
                                     Button::new("return-to-session")
                                         .label("Return to Session")
+                                        .track_focus(&self.source_return_focus)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.return_to_origin(window, cx);
                                         })),
@@ -1741,6 +1875,64 @@ fn navigation_snapshot(
         }
     }
     snapshot
+}
+
+fn rail_file_row(tokens: &ResolvedTokens, index: usize, file: &DiffFile) -> gpui_kit::AnyElement {
+    div()
+        .id(format!("review-file-{index}"))
+        .test_support()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1()
+        .text_size(tokens.projected.mono_font_size)
+        .child(
+            div()
+                .id(format!("review-file-{index}-status"))
+                .test_support()
+                .w(px(REVIEW_FILE_STATUS_WIDTH))
+                .flex_none()
+                .text_color(tokens.metis.foreground_secondary)
+                .child(
+                    Label::new(rail_status_letter(file.status()))
+                        .text_color(tokens.metis.foreground_secondary),
+                ),
+        )
+        .child(
+            div()
+                .id(format!("review-file-{index}-path"))
+                .test_support()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(Label::new(file.path().clone())),
+        )
+        .child(
+            div()
+                .id(format!("review-file-{index}-counts"))
+                .test_support()
+                .flex_none()
+                .text_color(tokens.metis.foreground_secondary)
+                .child(
+                    Label::new(format!("+{} −{}", file.additions(), file.deletions()))
+                        .text_color(tokens.metis.foreground_secondary),
+                ),
+        )
+        .into_any_element()
+}
+
+fn rail_status_letter(status: DiffFileStatus) -> &'static str {
+    match status {
+        DiffFileStatus::Added => "A",
+        DiffFileStatus::Deleted => "D",
+        DiffFileStatus::Modified => "M",
+        DiffFileStatus::Renamed => "R",
+        DiffFileStatus::Copied => "C",
+        DiffFileStatus::Unchanged => "U",
+        DiffFileStatus::Conflicted => "!",
+        _ => "?",
+    }
 }
 
 fn bounded_status(mut notice: String) -> SharedString {

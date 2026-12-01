@@ -1,19 +1,14 @@
 diff --git a/crates/metis/src/workbench/session.rs b/crates/metis/src/workbench/session.rs
 --- a/crates/metis/src/workbench/session.rs
 +++ b/crates/metis/src/workbench/session.rs
-@@ -658,11 +658,15 @@
-     fn session_view(
-         &self,
-         timeline: Option<Entity<SessionTimeline>>,
-         composer: Option<Entity<Composer>>,
-         _tokens: &ResolvedTokens,
-         header_height: f32,
-         _cx: &mut Context<Self>,
+@@ -746,6 +746,10 @@ impl Workbench {
      ) -> gpui_kit::AnyElement {
 +        let timeline = timeline.filter(|_| {
 +            self.current_projection()
 +                .is_none_or(|session| session.execution != ExecutionState::Running)
 +        });
-         div()
-             .absolute()
-             .left_0()
+         let chat = Self::session_chat_content(timeline, composer);
+         let rail = self
+             .review_rail
+             .as_ref()
+             .map(|_| self.review_rail(tokens, layout.rail_width, cx));

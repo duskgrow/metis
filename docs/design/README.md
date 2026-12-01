@@ -141,6 +141,8 @@ B 的卡片保留为“运行中 Turn”状态；`design promote` 写入
 `evidence/workbench-shell.json` 与 `golden/workbench-shell/`，ADR 0018 记录
 被拒方向、review rail 决策与 5 条评审 finding（侧栏调试表单、卡片边界对比度、
 rail 逐文件状态、review 留白、150% 滚动锚定）。2026-12-01 生产 Turn IA 落地，
-四个必需状态与 2+ Turn 的 post-turn 状态已重采；新的 agent 从
-`design status --run workbench-shell` 与 ADR 0018 的“下一步”第 2 项
-（rail 接线）继续。
+四个必需状态与 2+ Turn 的 post-turn 状态已重采；随后 rail 接线落地（生产
+review rail、真实 `DiffState`、开关焦点与 1440/1120/150 的最小窗口布局），
+但只是运行态验证，review 动作、125% 采集与 golden 晋升尚未完成。新的 agent 从
+`design status --run workbench-shell` 与 ADR 0018 的“下一步”第 3 项
+（review 动作）继续。

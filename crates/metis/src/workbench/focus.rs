@@ -15,7 +15,7 @@ impl FocusTopology {
     pub(super) fn new(view: MainView, approval: Option<String>, has_queue: bool) -> Self {
         let approval = match view {
             MainView::Session(_) => approval,
-            MainView::Diff { .. } | MainView::Subagent { .. } => None,
+            MainView::Subagent { .. } => None,
         };
         let regions = match &view {
             MainView::Session(_) => {
@@ -29,7 +29,6 @@ impl FocusTopology {
                 regions.push(Region::Composer);
                 regions
             }
-            MainView::Diff { .. } => vec![Region::SourceHeader, Region::DiffContent],
             MainView::Subagent { .. } => vec![Region::SourceHeader, Region::Transcript],
         };
         Self {
@@ -307,9 +306,7 @@ fn default_main_anchor(topology: &FocusTopology) -> FocusAnchor {
                 FocusAnchor::new(topology.view.clone(), Region::Approval).with_item(call_id.clone())
             },
         ),
-        MainView::Diff { .. } | MainView::Subagent { .. } => {
-            FocusAnchor::new(topology.view.clone(), Region::SourceHeader)
-        }
+        MainView::Subagent { .. } => FocusAnchor::new(topology.view.clone(), Region::SourceHeader),
     }
 }
 
@@ -351,16 +348,14 @@ fn normalize_anchor(topology: &FocusTopology, mut anchor: FocusAnchor) -> FocusA
 
     match topology.view {
         MainView::Session(_) => FocusAnchor::new(topology.view.clone(), Region::Composer),
-        MainView::Diff { .. } | MainView::Subagent { .. } => {
-            FocusAnchor::new(topology.view.clone(), Region::SourceHeader)
-        }
+        MainView::Subagent { .. } => FocusAnchor::new(topology.view.clone(), Region::SourceHeader),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workbench::history::{DIFF_ENTRY_ITEM_ID, NavigationSnapshot, NavigationState};
+    use crate::workbench::history::{NavigationSnapshot, NavigationState};
     use crate::workbench::identity::{ProjectKey, SessionKey, SubagentKey, WorktreeKey};
 
     fn worktree(id: &str) -> WorktreeKey {
@@ -373,14 +368,6 @@ mod tests {
 
     fn session_view(id: &str) -> MainView {
         MainView::Session(session(id))
-    }
-
-    fn diff_view() -> MainView {
-        let origin = session("origin");
-        MainView::Diff {
-            worktree: origin.worktree.clone(),
-            origin,
-        }
     }
 
     fn subagent_view() -> MainView {
@@ -476,44 +463,34 @@ mod tests {
     }
 
     #[test]
-    fn diff_and_subagent_have_only_source_and_content_regions() {
-        for (view, content, regions) in [
-            (
-                diff_view(),
-                Region::DiffContent,
-                &[Region::SourceHeader, Region::DiffContent][..],
-            ),
-            (
-                subagent_view(),
-                Region::Transcript,
-                &[Region::SourceHeader, Region::Transcript][..],
-            ),
-        ] {
-            let topology = FocusTopology::new(view, None, false);
-            assert_eq!(topology.regions(), regions);
-            let mut focus = FocusReducer::new(topology);
-            assert_shell(
-                &expect_focus(focus.reduce(FocusMove::Right)).anchor,
-                Region::SourceHeader,
-                None,
-            );
-            assert_shell(
-                &expect_focus(focus.reduce(FocusMove::Down)).anchor,
-                content,
-                None,
-            );
-            assert_eq!(focus.reduce(FocusMove::Down), FocusIntent::Noop);
-            assert_shell(
-                &expect_focus(focus.reduce(FocusMove::Left)).anchor,
-                Region::Navigation,
-                None,
-            );
-            assert_shell(
-                &expect_focus(focus.reduce(FocusMove::Right)).anchor,
-                content,
-                None,
-            );
-        }
+    fn subagent_has_only_source_and_transcript_regions() {
+        let topology = FocusTopology::new(subagent_view(), None, false);
+        assert_eq!(
+            topology.regions(),
+            &[Region::SourceHeader, Region::Transcript]
+        );
+        let mut focus = FocusReducer::new(topology);
+        assert_shell(
+            &expect_focus(focus.reduce(FocusMove::Right)).anchor,
+            Region::SourceHeader,
+            None,
+        );
+        assert_shell(
+            &expect_focus(focus.reduce(FocusMove::Down)).anchor,
+            Region::Transcript,
+            None,
+        );
+        assert_eq!(focus.reduce(FocusMove::Down), FocusIntent::Noop);
+        assert_shell(
+            &expect_focus(focus.reduce(FocusMove::Left)).anchor,
+            Region::Navigation,
+            None,
+        );
+        assert_shell(
+            &expect_focus(focus.reduce(FocusMove::Right)).anchor,
+            Region::Transcript,
+            None,
+        );
     }
 
     #[test]
@@ -671,15 +648,17 @@ mod tests {
     }
 
     #[test]
-    fn history_anchors_survive_diff_back_forward_and_topology_rebuilds() {
+    fn history_anchors_survive_subagent_back_forward_and_topology_rebuilds() {
         let parent = session("parent");
-        let snapshot = NavigationSnapshot::new(parent.clone());
+        let child = SubagentKey::new(parent.clone(), "child");
+        let mut snapshot = NavigationSnapshot::new(parent.clone());
+        snapshot.add_subagent(child.clone(), false);
         let mut navigation = NavigationState::new(parent.clone());
-        assert!(navigation.open_diff(worktree("main"), &snapshot));
-        let diff = navigation.current_view().clone();
-        let mut focus = FocusReducer::new(FocusTopology::new(diff.clone(), None, false));
+        assert!(navigation.open_subagent(child, &snapshot));
+        let subagent = navigation.current_view().clone();
+        let mut focus = FocusReducer::new(FocusTopology::new(subagent.clone(), None, false));
         expect_focus(focus.restore(
-            FocusTopology::new(diff.clone(), None, false),
+            FocusTopology::new(subagent.clone(), None, false),
             navigation.focus().clone(),
         ));
         expect_focus(focus.reduce(FocusMove::Down));
@@ -687,7 +666,7 @@ mod tests {
 
         assert!(navigation.back(&snapshot));
         let source_anchor = navigation.focus().clone();
-        assert_shell(&source_anchor, Region::Header, Some(DIFF_ENTRY_ITEM_ID));
+        assert_shell(&source_anchor, Region::Timeline, Some("child"));
         let session_topology = FocusTopology::new(MainView::Session(parent), None, false);
         expect_focus(focus.restore(session_topology.clone(), source_anchor.clone()));
         assert_eq!(focus.rebuild(session_topology), FocusIntent::Noop);
@@ -695,9 +674,9 @@ mod tests {
 
         assert!(navigation.forward(&snapshot));
         expect_focus(focus.restore(
-            FocusTopology::new(diff, None, false),
+            FocusTopology::new(subagent, None, false),
             navigation.focus().clone(),
         ));
-        assert_shell(focus.shell_anchor(), Region::DiffContent, None);
+        assert_shell(focus.shell_anchor(), Region::Transcript, None);
     }
 }
