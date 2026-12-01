@@ -11,3 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      release heading leak into the Release PR body. -->
 
 ## [Unreleased]
+## [0.1.0](https://github.com/duskgrow/metis/releases/tag/v0.1.0) - 2026-12-01
+### Features
+- add model selection, multi-project, and the design evidence loop ([#14](https://github.com/duskgrow/metis/pull/14))
+- integrate dsh sessions, projects, and recovery ([#5](https://github.com/duskgrow/metis/pull/5))
+- add workbench shell with private dsh host ([#4](https://github.com/duskgrow/metis/pull/4))
+### Host
+- Add portable headless runtime and package ([#6](https://github.com/duskgrow/metis/pull/6))
+### Other
+- initialize metis workspace
+### Workbench
+- wire the session review rail ([#20](https://github.com/duskgrow/metis/pull/20))
+- group the timeline by Turn ([#19](https://github.com/duskgrow/metis/pull/19))
+- add document-flow shell probe and review rail ([#17](https://github.com/duskgrow/metis/pull/17))
+- add Stop for the active turn ([#16](https://github.com/duskgrow/metis/pull/16))
+- match gpui's headless compositor case-insensitively ([#15](https://github.com/duskgrow/metis/pull/15))
+- add the native Session and component probes ([#10](https://github.com/duskgrow/metis/pull/10))
