@@ -17,11 +17,12 @@
     "@deepseek-ai/dsh-file-reference-local": "0.2.2-rc.3",
     "@deepseek-ai/dsh-host-webserver": "0.2.2-rc.3",
     "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.3",
-    "@deepseek-ai/dsh-workspace": "0.2.2-rc.3"
+    "@deepseek-ai/dsh-workspace": "0.2.2-rc.3",
+    "@metis/work": "workspace:*"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "pnpm --filter @metis/work build && tsc -p tsconfig.json",
+    "typecheck": "pnpm --filter @metis/work build && tsc -p tsconfig.json --noEmit",
     "test": "pnpm run build && node --test"
   }
 }

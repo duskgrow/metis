@@ -1,6 +1,6 @@
 # AGENTS.md
 
-<!-- Freshness: Commands tracks the justfile; NEVER tracks the generated-file list and .github/; Skills tracks .agents/skills/. Last reviewed: 2026-11 -->
+<!-- Freshness: Commands tracks the justfile; NEVER tracks the generated-file list and .github/; Skills tracks .agents/skills/. Last reviewed: 2026-12 -->
 
 ## Commands (just is the only entry point; never bypass the quality gates)
 
@@ -15,6 +15,7 @@
 - Headless package / extracted-archive smoke: `just headless-package` / `just headless-smoke`
 - Opt-in Workbench performance acceptance: `just perf-workbench` (release, single-thread; not part of `just ci`)
 - Toolchain bump: `just toolchain-bump` (also run weekly by CI, which opens a validated PR)
+- Work ledger: `just work-status` / `work-inbox` / `work-card` (reference client; rules: `docs/work/README.md`)
 
 ## Environment
 
@@ -36,6 +37,18 @@
 - `workbench-ui` — proportional UI/UX process: no brief for local changes, at most one page for new reusable or cross-surface patterns
 
 Done = `just ci` green + the `pr-preflight` checklist clean.
+
+## Work ledger (store lives outside the repository)
+
+- The ledger is a host-side store under `<state-root>/metis/work/<projectKey>/`. NEVER add ledger files — items, receipts, cycles, config — to the repository: a clone must have zero trace of it, and other agents must stay oblivious.
+- The agent-facing contract is the dsh work tools (D-5); the CLI is a reference client. Its only text is `docs/work/agent-contract.md`, injected by the capability at session start — never copied into a project or duplicated in a skill. Never expose `decide` or `verify` as agent tools: the first is the owner's judgment, the second is the runner's independent execution path.
+- Only `accepted` items are work. `proposed` awaits the maintainer's triage — never plan or report from it as committed work. `deferred`/`dropped` need a reason.
+- Agents may propose items and edit evidence or exit criteria of proposed items, but never change `decision`, never write the store directly, never delete items.
+- `depends_on` is a readiness gate: do not start a card while a dependency lacks a current receipt; `work claim` returns `work/not-ready`.
+- `submit` is the only path into acceptance. It rejects a dirty tree, changes outside `writes`, and budget overruns; a runner in a detached worktree then executes the item's `check`.
+- Done means a runner receipt that is still current on the integration branch — not code written, not a local check passing. Demo receipts are signed by a human with an artifact.
+- Answering "what is left" from memory, chat context or inference is a defect: cite item ids, or say unknown.
+- Never add `work:<id>` markers, ledgers or gap lists to code or docs; a new gap is `work_propose`, and the store stays the only list.
 
 ## NEVER
 
