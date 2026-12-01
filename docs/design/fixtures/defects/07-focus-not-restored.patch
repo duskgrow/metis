@@ -1,12 +1,14 @@
 diff --git a/crates/metis/src/workbench/session.rs b/crates/metis/src/workbench/session.rs
-index ca3d957..0ddf960 100644
 --- a/crates/metis/src/workbench/session.rs
 +++ b/crates/metis/src/workbench/session.rs
-@@ -649,7 +649,6 @@ impl Workbench {
-             }
+@@ -1151,9 +1151,8 @@ impl Workbench {
+         if restore_entry_focus && let Some(session) = self.current_projection().cloned() {
+             self.note_focus(
+                 FocusAnchor::new(MainView::Session(session.key), Region::Header)
+                     .with_item(DIFF_ENTRY_ITEM_ID),
+                 cx,
+             );
+-            self.diff_entry_focus.focus(window, cx);
          }
-         self.show_current_host_notices(cx);
--        self.apply_pending_focus(window, cx);
          cx.notify();
      }
- 

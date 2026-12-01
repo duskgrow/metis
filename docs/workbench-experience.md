@@ -27,7 +27,7 @@ Project、Worktree 和父 Session 的 subagent 分别拥有独立的展开状态
 
 ## 主区视图与连续体验
 
-主区同时只呈现 Session、Diff 或只读 Subagent 三种视图之一。Diff 和只读 Subagent 保留清晰的来源与返回路径，返回时恢复来源视图的本地状态和原入口焦点；普通导航与 Back/Forward 只改变视图和本地导航上下文，不回滚 Host、审批、执行、验证或审查事实。ADR 0018 已决定把 Diff 改为 Session 右侧的 review rail；当前生产仍是整页 Diff，rail 接线待实现。
+主区同时只呈现 Session 或只读 Subagent 两种视图之一。Diff 是 Session 右侧的 review rail，不是与 Session 平级的视图：打开与关闭只改变设备本地布局，不进入 Back/Forward，也不改变选中的 Session。只读 Subagent 保留清晰的来源与返回路径，返回时恢复来源视图的本地状态和原入口焦点；普通导航与 Back/Forward 只改变视图和本地导航上下文，不回滚 Host、审批、执行、验证或审查事实。
 
 ### Agent-first Session 阅读轴
 
@@ -51,7 +51,9 @@ Composer 的辅助统计分为 Activity、Usage、Context 三个独立数据域�
 
 ### Worktree Diff 审查
 
-Diff 是 Worktree 的临时审查页，不是与 Session 平级的持久 tab。从 Session 打开时只把该 Session 作为来源，返回后恢复其草稿、选区、滚动和 Diff 入口焦点；这不改变 Diff 的 Worktree 归属。ADR 0018 已决定改为右侧 review rail；本节描述当前生产行为，rail 接线后更新。
+Diff 是 Session 右侧的 review rail，不是与 Session 平级的持久页或 tab。rail 属于 Worktree，打开它的 Session 只是来源；关闭后恢复来源 Session 的草稿、选区、滚动和 Diff 入口焦点。开关与宽度是设备本地布局偏好：同一 Worktree 的 Session 切换保留 rail，切到其他 Worktree 关闭 rail。窗口足够宽时 chat 与 rail 并排并留出 gutter；宽度不足时先缩为 360px rail + 240px sidebar 的紧凑并排，仍不足才让 rail 覆盖 chat，避免把主阅读轴压到 480px 以下。
+
+rail 当前只呈现补丁和文件状态，不伪造 reviewed 或 feedback；审查动作接入前不改变这些事实。
 
 Mark reviewed、Feedback 和 Approval 是独立事实与动作。Mark reviewed 只改变审查状态，不发送 Feedback，也不改变验证或 Approval；发送 Feedback 不自动标记 reviewed 或作出 Approval。三者不得互相补齐结果。
 

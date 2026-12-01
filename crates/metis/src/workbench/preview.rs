@@ -425,6 +425,24 @@ pub(super) fn open_preview_at(
     })
 }
 
+/// Open at an explicit content size and text scale; used by rail min-window
+/// and text-scale gates.
+pub(super) fn open_preview_at_scaled(
+    cx: &mut TestAppContext,
+    projection: WorkbenchProjection,
+    width: f32,
+    height: f32,
+    text_scale: f32,
+) -> (
+    WindowHandle<Root>,
+    Entity<Workbench>,
+    Rc<RefCell<Vec<SessionIntent>>>,
+) {
+    open_preview_in(cx, projection, (width, height), text_scale, |_| {
+        EffectResult::Recorded
+    })
+}
+
 fn open_preview_in(
     cx: &mut TestAppContext,
     projection: WorkbenchProjection,

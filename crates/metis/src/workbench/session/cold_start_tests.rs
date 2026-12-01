@@ -473,7 +473,7 @@ fn real_host_opens_another_project_and_reviews_its_worktree_diff(cx: &mut TestAp
             file.within(("new", 0_usize)).find("source").label(),
             Some("from the second project")
         );
-        window.click("return-to-session", cx);
+        window.click("review-rail-close", cx);
     });
     assert_eq!(current_key(&view, &cx), second);
 
@@ -671,7 +671,7 @@ fn failed_project_open_preserves_the_path_and_current_session(cx: &mut TestAppCo
     cx.update(|window, cx| {
         window.render_frame(cx);
         window.click("project-open", cx);
-        view.update(cx, |view, cx| view.open_worktree_diff(window, cx));
+        view.update(cx, super::Workbench::open_worktree_diff);
     });
     wait_for(
         &mut cx,
@@ -682,10 +682,11 @@ fn failed_project_open_preserves_the_path_and_current_session(cx: &mut TestAppCo
             })
         },
     );
-    assert!(view.read_with(&cx, |view, _| matches!(
-        view.controller.as_ref().unwrap().navigation.current_view(),
-        super::MainView::Diff { origin, .. } if origin == &initial
-    )));
+    assert!(view.read_with(&cx, |view, _| {
+        view.review_rail
+            .as_ref()
+            .is_some_and(|rail| rail.source == initial)
+    }));
 }
 
 #[gpui_kit::test]
