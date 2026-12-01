@@ -47,7 +47,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 Some(value) => {
                     if !is_known_state(value) {
                         return usage(
-                            "--state must be a known state (default, pending, decided, queue, offline, stale, review, host-filter)",
+                            "--state must be a known state (default, pending, decided, queue, offline, stale, review, post-turn, host-filter)",
                         );
                     }
                     state.clone_from(value);

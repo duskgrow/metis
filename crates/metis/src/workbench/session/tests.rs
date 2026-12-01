@@ -144,6 +144,57 @@ fn replace(cx: &mut VisualTestContext, view: &Entity<Workbench>, projection: Wor
 }
 
 #[test]
+fn active_turn_header_reports_the_four_open_states() {
+    assert_eq!(preview().sessions[0].active_turn_header(), None);
+    for (projection, expected) in [
+        (pending_preview(), "Waiting for approval · 3 steps"),
+        (decided_preview(), "Working · 3 steps"),
+        (stale_preview(), "Approval expired · 3 steps"),
+        (offline_preview(), "Host offline · 3 steps"),
+    ] {
+        let header = projection.sessions[0]
+            .active_turn_header()
+            .expect("active Turn header");
+        assert_eq!(header.number, 1);
+        assert_eq!(header.status.as_ref(), expected);
+    }
+
+    let mut one_step = decided_preview();
+    one_step.sessions[0].active_turn.as_mut().unwrap().steps = 1;
+    assert_eq!(
+        one_step.sessions[0]
+            .active_turn_header()
+            .unwrap()
+            .status
+            .as_ref(),
+        "Working · 1 step"
+    );
+    one_step.sessions[0].active_turn.as_mut().unwrap().steps = 0;
+    assert_eq!(
+        one_step.sessions[0]
+            .active_turn_header()
+            .unwrap()
+            .status
+            .as_ref(),
+        "Working"
+    );
+}
+
+#[test]
+fn active_turn_header_ignores_an_older_turns_stale_decision() {
+    let mut projection = two_turn_preview();
+    let TimelineItem::Tool(call) = &mut Rc::make_mut(&mut projection.sessions[0].items)[2] else {
+        panic!("tool fixture");
+    };
+    call.approval = ApprovalState::Stale;
+    let header = projection.sessions[0]
+        .active_turn_header()
+        .expect("active Turn header");
+    assert_eq!(header.number, 2);
+    assert_eq!(header.status.as_ref(), "Working · 2 steps");
+}
+
+#[test]
 fn session_action_availability_is_explicit_for_send_queue_offline_and_empty_draft() {
     assert_eq!(
         super::composer::primary_action(
@@ -1793,6 +1844,159 @@ fn reconnect_does_not_replay_queue_or_revive_stale_approval(cx: &mut TestAppCont
     });
 }
 
+fn two_turn_preview() -> WorkbenchProjection {
+    let mut projection = preview();
+    let items = Rc::make_mut(&mut projection.sessions[0].items);
+    items.push(TimelineItem::User {
+        id: "user-2".to_owned(),
+        text: "第二条消息".into(),
+    });
+    items.push(TimelineItem::Model {
+        id: "model-2".to_owned(),
+        markdown: "第二条回复".into(),
+    });
+    projection.sessions[0].turns = Rc::new(vec![
+        TurnSpan {
+            number: 1,
+            start: 0,
+            len: 3,
+        },
+        TurnSpan {
+            number: 2,
+            start: 3,
+            len: 2,
+        },
+    ]);
+    projection.sessions[0].active_turn = Some(ActiveTurn {
+        number: 2,
+        steps: 2,
+    });
+    projection.sessions[0].execution = ExecutionState::Running;
+    projection
+}
+
+#[gpui_kit::test]
+fn active_turn_card_groups_only_the_current_turn(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview(cx, two_turn_preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let card = window.find("session-active-turn");
+        assert!(card.visible());
+        let card = card.bounds();
+        let user2 = window.find("user-message-row-user-2").bounds();
+        assert!(
+            user2.origin.y >= card.origin.y - px(1.)
+                && user2.origin.y + user2.size.height <= card.origin.y + card.size.height + px(1.),
+            "the active Turn message is outside its card: {user2:?} vs {card:?}"
+        );
+        let user1 = window.find("user-message-row-user-1").bounds();
+        assert!(
+            user1.origin.y + user1.size.height <= card.origin.y + px(1.),
+            "the completed Turn stays in the document flow: {user1:?} vs {card:?}"
+        );
+        let texts = test_support::texts(window);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.text().contains("Turn 2 · Process"))
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.text().contains("Working · 2 steps"))
+        );
+        assert!(window.try_find("turn-header-1").is_none());
+    });
+    assert_eq!(
+        scroller(&view, &cx).read_with(&cx, |state, _| state.item_count()),
+        4,
+        "three history items plus the active Turn card"
+    );
+
+    let mut completed = two_turn_preview();
+    completed.sessions[0].execution = ExecutionState::Succeeded;
+    completed.sessions[0].active_turn = None;
+    replace(&mut cx, &view, completed);
+    cx.update(|window, _| {
+        assert!(window.try_find("session-active-turn").is_none());
+        assert!(window.find("turn-header-2").visible());
+        assert!(window.try_find("turn-header-1").is_none());
+        let texts = test_support::texts(window);
+        assert!(texts.iter().any(|text| text.text().contains("Turn 2")));
+    });
+    assert_eq!(
+        scroller(&view, &cx).read_with(&cx, |state, _| state.item_count()),
+        6,
+        "Turn 1 items plus the Turn 2 header and its items"
+    );
+}
+
+#[gpui_kit::test]
+fn reveal_scrolls_to_a_call_inside_a_tall_active_turn(cx: &mut TestAppContext) {
+    let mut projection = pending_preview();
+    let fillers = (0..30)
+        .map(|index| TimelineItem::Model {
+            id: format!("filler-{index}"),
+            markdown: format!("过程输出 {index}").into(),
+        })
+        .collect::<Vec<_>>();
+    Rc::make_mut(&mut projection.sessions[0].items).splice(2..2, fillers);
+    Rc::make_mut(&mut projection.sessions[0].items).push(TimelineItem::Tool(ToolCallProjection {
+        key: ToolCallKey::new(session("one"), "call-2"),
+        title: "bash".into(),
+        arguments: "pwd".into(),
+        cwd: None,
+        reason: None,
+        execution: ExecutionState::NotExecuted,
+        approval: ApprovalState::NotRequested,
+        output: None,
+    }));
+    let trailing = (0..30)
+        .map(|index| TimelineItem::Model {
+            id: format!("trailing-{index}"),
+            markdown: format!("后续输出 {index}").into(),
+        })
+        .collect::<Vec<_>>();
+    Rc::make_mut(&mut projection.sessions[0].items).splice(33..33, trailing);
+    projection.sessions[0].turns = Rc::new(vec![TurnSpan {
+        number: 1,
+        start: 0,
+        len: 64,
+    }]);
+    let (handle, view, _) = open_preview(cx, projection);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let timeline_scroller = scroller(&view, &cx);
+    timeline_scroller.update(&mut cx, |state, cx| state.scroll_to_item(0, cx));
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let timeline = window.find("session-timeline-region").bounds();
+        let before = window
+            .try_find("tool-call-1-summary")
+            .is_some_and(|element| {
+                let bounds = element.bounds();
+                bounds.origin.y < timeline.origin.y + timeline.size.height
+                    && bounds.origin.y + bounds.size.height > timeline.origin.y
+            });
+        assert!(!before, "the call must start outside the viewport");
+    });
+    cx.update(|window, cx| window.click("approval-source-call-1", cx));
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let summary = window.find("tool-call-1-summary");
+        assert!(summary.visible());
+        let timeline = window.find("session-timeline-region").bounds();
+        let summary = summary.bounds();
+        assert!(
+            summary.origin.y >= timeline.origin.y
+                && summary.origin.y + summary.size.height
+                    <= timeline.origin.y + timeline.size.height,
+            "the revealed call stays outside the viewport: {summary:?} vs {timeline:?}"
+        );
+    });
+}
+
 #[gpui_kit::test]
 fn prototype_shell_uses_centered_reading_and_composer_tracks(cx: &mut TestAppContext) {
     let (handle, _view, _) = open_preview(cx, preview());
@@ -2179,6 +2383,11 @@ fn approval_source_reveals_offscreen_tool_and_restores_its_logical_focus(cx: &mu
         })
         .collect::<Vec<_>>();
     Rc::make_mut(&mut projection.sessions[0].items).splice(0..0, history);
+    projection.sessions[0].turns = Rc::new(vec![TurnSpan {
+        number: 1,
+        start: 30,
+        len: 3,
+    }]);
     let (handle, view, _) = open_preview(cx, projection);
     let mut cx = visual(handle, cx);
     settle(&mut cx);
@@ -2372,15 +2581,17 @@ fn session_approval_intent_updates_the_same_tool_card_without_an_execution_card(
     let (handle, view, intents) = open_preview(cx, pending_preview());
     let mut cx = visual(handle, cx);
     settle(&mut cx);
-    let before = view.read_with(&cx, |view, _| {
+    let item_count = view.read_with(&cx, |view, _| {
         view.current_projection().unwrap().items.len()
     });
-    assert_eq!(
-        scroller(&view, &cx).read_with(&cx, |state, _| state.item_count()),
-        before
-    );
+    let before_rows = scroller(&view, &cx).read_with(&cx, |state, _| state.item_count());
     cx.update(|window, cx| window.click("approval-allow-call-1", cx));
     settle(&mut cx);
+    assert_eq!(
+        scroller(&view, &cx).read_with(&cx, |state, _| state.item_count()),
+        before_rows,
+        "a decision must not add or remove Timeline rows"
+    );
     assert_eq!(
         intents.borrow().as_slice(),
         &[SessionIntent::Approval {
@@ -2433,7 +2644,7 @@ fn session_approval_intent_updates_the_same_tool_card_without_an_execution_card(
             .unwrap()
             .items
             .len()),
-        before
+        item_count
     );
     cx.update(|window, cx| {
         assert_eq!(window.find_all("tool-call-1-summary").len(), 1);
@@ -2680,6 +2891,11 @@ fn session_theme_switch_preserves_draft_selection_scroll_focus_and_entities(
         })
         .collect::<Vec<_>>();
     Rc::make_mut(&mut projection.sessions[0].items).splice(0..0, extra);
+    projection.sessions[0].turns = Rc::new(vec![TurnSpan {
+        number: 1,
+        start: 24,
+        len: 3,
+    }]);
     let (handle, view, _) = open_preview(cx, projection);
     let mut cx = visual(handle, cx);
     set_draft(&mut cx, &view, "draft selection", 2..8);

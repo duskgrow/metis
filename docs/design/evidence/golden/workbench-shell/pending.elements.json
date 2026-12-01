@@ -342,10 +342,10 @@
     "disabled": null,
     "visible": true,
     "bounds": {
-      "x": 454.0,
-      "y": 93.0,
-      "width": 800.0,
-      "height": 552.0
+      "x": 268.0,
+      "y": 86.0,
+      "width": 1172.0,
+      "height": 566.0
     },
     "path": [
       "View(EntityId(13v1))",
@@ -355,7 +355,36 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")"
+      "Name(\"session-timeline-region\")"
+    ]
+  },
+  {
+    "role": null,
+    "label": null,
+    "description": null,
+    "value": null,
+    "placeholder": null,
+    "checked": null,
+    "selected": null,
+    "expanded": null,
+    "disabled": null,
+    "visible": true,
+    "bounds": {
+      "x": 454.0,
+      "y": 86.0,
+      "width": 800.0,
+      "height": 566.0
+    },
+    "path": [
+      "View(EntityId(13v1))",
+      "Name(\"gpui_component::window_border::WindowBorder\")",
+      "Name(\"window-backdrop\")",
+      "Name(\"root\")",
+      "View(EntityId(1v1))",
+      "Name(\"workbench-shell-root\")",
+      "Name(\"session-main\")",
+      "Name(\"session-timeline-region\")",
+      "Name(\"session-timeline-content\")"
     ]
   },
   {
@@ -402,10 +431,10 @@
     "disabled": null,
     "visible": true,
     "bounds": {
-      "x": 455.0,
-      "y": 94.0,
-      "width": 798.0,
-      "height": 38.0
+      "x": 454.0,
+      "y": 100.0,
+      "width": 800.0,
+      "height": 332.0
     },
     "path": [
       "View(EntityId(13v1))",
@@ -415,8 +444,127 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
+      "Name(\"session-timeline-region\")",
+      "Name(\"session-timeline-content\")",
+      "View(EntityId(6v1))",
+      "Name(\"gpui_component::message_scroller::MessageScroller\")",
+      "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
+      "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
+      "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")"
+    ]
+  },
+  {
+    "role": null,
+    "label": null,
+    "description": null,
+    "value": null,
+    "placeholder": null,
+    "checked": null,
+    "selected": null,
+    "expanded": null,
+    "disabled": null,
+    "visible": true,
+    "bounds": {
+      "x": 455.0,
+      "y": 101.0,
+      "width": 798.0,
+      "height": 32.0
+    },
+    "path": [
+      "View(EntityId(13v1))",
+      "Name(\"gpui_component::window_border::WindowBorder\")",
+      "Name(\"window-backdrop\")",
+      "Name(\"root\")",
+      "View(EntityId(1v1))",
+      "Name(\"workbench-shell-root\")",
+      "Name(\"session-main\")",
+      "Name(\"session-timeline-region\")",
+      "Name(\"session-timeline-content\")",
+      "View(EntityId(6v1))",
+      "Name(\"gpui_component::message_scroller::MessageScroller\")",
+      "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
+      "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
+      "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
       "Name(\"session-active-turn\")",
       "Name(\"session-active-turn-header\")"
+    ]
+  },
+  {
+    "role": "Label",
+    "label": null,
+    "description": null,
+    "value": "Turn 1 · Process",
+    "placeholder": null,
+    "checked": null,
+    "selected": null,
+    "expanded": null,
+    "disabled": null,
+    "visible": true,
+    "bounds": {
+      "x": 469.0,
+      "y": 108.0,
+      "width": 104.0,
+      "height": 17.0
+    },
+    "path": [
+      "View(EntityId(13v1))",
+      "Name(\"gpui_component::window_border::WindowBorder\")",
+      "Name(\"window-backdrop\")",
+      "Name(\"root\")",
+      "View(EntityId(1v1))",
+      "Name(\"workbench-shell-root\")",
+      "Name(\"session-main\")",
+      "Name(\"session-timeline-region\")",
+      "Name(\"session-timeline-content\")",
+      "View(EntityId(6v1))",
+      "Name(\"gpui_component::message_scroller::MessageScroller\")",
+      "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
+      "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
+      "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-header\")",
+      "Name(\"session-active-turn-title\")",
+      "Name(\"gpui_component::label::Label\")",
+      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/timeline.rs\", line: 678, column: 32 })"
+    ]
+  },
+  {
+    "role": "Label",
+    "label": null,
+    "description": null,
+    "value": "Waiting for approval · 3 steps",
+    "placeholder": null,
+    "checked": null,
+    "selected": null,
+    "expanded": null,
+    "disabled": null,
+    "visible": true,
+    "bounds": {
+      "x": 1074.0,
+      "y": 108.0,
+      "width": 165.0,
+      "height": 17.0
+    },
+    "path": [
+      "View(EntityId(13v1))",
+      "Name(\"gpui_component::window_border::WindowBorder\")",
+      "Name(\"window-backdrop\")",
+      "Name(\"root\")",
+      "View(EntityId(1v1))",
+      "Name(\"workbench-shell-root\")",
+      "Name(\"session-main\")",
+      "Name(\"session-timeline-region\")",
+      "Name(\"session-timeline-content\")",
+      "View(EntityId(6v1))",
+      "Name(\"gpui_component::message_scroller::MessageScroller\")",
+      "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
+      "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
+      "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-header\")",
+      "Name(\"gpui_component::label::Label\")",
+      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/timeline.rs\", line: 684, column: 32 })"
     ]
   },
   {
@@ -572,9 +720,9 @@
     "visible": true,
     "bounds": {
       "x": 455.0,
-      "y": 132.0,
+      "y": 133.0,
       "width": 798.0,
-      "height": 512.0
+      "height": 298.0
     },
     "path": [
       "View(EntityId(13v1))",
@@ -584,67 +732,13 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
-      "Name(\"session-timeline-content\")"
-    ]
-  },
-  {
-    "role": null,
-    "label": null,
-    "description": null,
-    "value": null,
-    "placeholder": null,
-    "checked": null,
-    "selected": null,
-    "expanded": null,
-    "disabled": null,
-    "visible": true,
-    "bounds": {
-      "x": 455.0,
-      "y": 132.0,
-      "width": 798.0,
-      "height": 512.0
-    },
-    "path": [
-      "View(EntityId(13v1))",
-      "Name(\"gpui_component::window_border::WindowBorder\")",
-      "Name(\"window-backdrop\")",
-      "Name(\"root\")",
-      "View(EntityId(1v1))",
-      "Name(\"workbench-shell-root\")",
-      "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
-      "Name(\"session-timeline-region\")"
-    ]
-  },
-  {
-    "role": null,
-    "label": null,
-    "description": null,
-    "value": null,
-    "placeholder": null,
-    "checked": null,
-    "selected": null,
-    "expanded": null,
-    "disabled": null,
-    "visible": true,
-    "bounds": {
-      "x": 455.0,
-      "y": 132.0,
-      "width": 798.0,
-      "height": 512.0
-    },
-    "path": [
-      "View(EntityId(13v1))",
-      "Name(\"gpui_component::window_border::WindowBorder\")",
-      "Name(\"window-backdrop\")",
-      "Name(\"root\")",
-      "View(EntityId(1v1))",
-      "Name(\"workbench-shell-root\")",
-      "Name(\"session-main\")",
+      "Name(\"session-timeline-content\")",
+      "View(EntityId(6v1))",
+      "Name(\"gpui_component::message_scroller::MessageScroller\")",
+      "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
+      "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
+      "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
       "Name(\"session-active-turn\")",
       "Name(\"session-active-turn-body\")"
     ]
@@ -662,7 +756,7 @@
     "visible": true,
     "bounds": {
       "x": 465.0,
-      "y": 139.0,
+      "y": 140.0,
       "width": 778.0,
       "height": 31.0
     },
@@ -674,8 +768,6 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
       "Name(\"session-timeline-content\")",
       "View(EntityId(6v1))",
@@ -683,6 +775,8 @@
       "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-body\")",
       "Name(\"user-message-row-user-1\")"
     ]
   },
@@ -699,7 +793,7 @@
     "visible": true,
     "bounds": {
       "x": 1125.0,
-      "y": 139.0,
+      "y": 140.0,
       "width": 118.0,
       "height": 31.0
     },
@@ -711,8 +805,6 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
       "Name(\"session-timeline-content\")",
       "View(EntityId(6v1))",
@@ -720,6 +812,8 @@
       "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-body\")",
       "Name(\"user-message-row-user-1\")",
       "Name(\"user-message-user-1\")"
     ]
@@ -737,7 +831,7 @@
     "visible": true,
     "bounds": {
       "x": 1135.0,
-      "y": 146.0,
+      "y": 147.0,
       "width": 98.0,
       "height": 17.0
     },
@@ -749,8 +843,6 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
       "Name(\"session-timeline-content\")",
       "View(EntityId(6v1))",
@@ -758,10 +850,12 @@
       "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-body\")",
       "Name(\"user-message-row-user-1\")",
       "Name(\"user-message-user-1\")",
       "Name(\"gpui_component::label::Label\")",
-      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/timeline.rs\", line: 442, column: 28 })"
+      "CodeLocation(Location { file: \"crates/metis/src/workbench/session/timeline.rs\", line: 748, column: 28 })"
     ]
   },
   {
@@ -1008,7 +1102,7 @@
     "visible": true,
     "bounds": {
       "x": 465.0,
-      "y": 249.0,
+      "y": 250.0,
       "width": 778.0,
       "height": 174.0
     },
@@ -1020,8 +1114,6 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
       "Name(\"session-timeline-content\")",
       "View(EntityId(6v1))",
@@ -1029,6 +1121,8 @@
       "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-body\")",
       "Name(\"metis::workbench::session::timeline::ToolCallView\")",
       "Name(\"tool-call-call-1\")"
     ]
@@ -1046,7 +1140,7 @@
     "visible": true,
     "bounds": {
       "x": 466.0,
-      "y": 249.0,
+      "y": 250.0,
       "width": 777.0,
       "height": 24.0
     },
@@ -1058,8 +1152,6 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
       "Name(\"session-timeline-content\")",
       "View(EntityId(6v1))",
@@ -1067,6 +1159,8 @@
       "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-body\")",
       "Name(\"metis::workbench::session::timeline::ToolCallView\")",
       "Name(\"tool-call-call-1\")",
       "Name(\"gpui_base::button::Button\")",
@@ -1086,7 +1180,7 @@
     "visible": true,
     "bounds": {
       "x": 490.0,
-      "y": 252.0,
+      "y": 253.0,
       "width": 57.0,
       "height": 17.0
     },
@@ -1098,8 +1192,6 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
       "Name(\"session-timeline-content\")",
       "View(EntityId(6v1))",
@@ -1107,6 +1199,8 @@
       "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-body\")",
       "Name(\"metis::workbench::session::timeline::ToolCallView\")",
       "Name(\"tool-call-call-1\")",
       "Name(\"gpui_base::button::Button\")",
@@ -1128,7 +1222,7 @@
     "visible": true,
     "bounds": {
       "x": 554.0,
-      "y": 252.0,
+      "y": 253.0,
       "width": 564.0,
       "height": 17.0
     },
@@ -1140,8 +1234,6 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
       "Name(\"session-timeline-content\")",
       "View(EntityId(6v1))",
@@ -1149,6 +1241,8 @@
       "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-body\")",
       "Name(\"metis::workbench::session::timeline::ToolCallView\")",
       "Name(\"tool-call-call-1\")",
       "Name(\"gpui_base::button::Button\")",
@@ -1170,7 +1264,7 @@
     "visible": true,
     "bounds": {
       "x": 1125.0,
-      "y": 252.0,
+      "y": 253.0,
       "width": 115.0,
       "height": 17.0
     },
@@ -1182,8 +1276,6 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
       "Name(\"session-timeline-content\")",
       "View(EntityId(6v1))",
@@ -1191,6 +1283,8 @@
       "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-body\")",
       "Name(\"metis::workbench::session::timeline::ToolCallView\")",
       "Name(\"tool-call-call-1\")",
       "Name(\"gpui_base::button::Button\")",
@@ -1213,7 +1307,7 @@
     "visible": true,
     "bounds": {
       "x": 1125.0,
-      "y": 252.0,
+      "y": 253.0,
       "width": 115.0,
       "height": 17.0
     },
@@ -1225,8 +1319,6 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
       "Name(\"session-timeline-content\")",
       "View(EntityId(6v1))",
@@ -1234,6 +1326,8 @@
       "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-body\")",
       "Name(\"metis::workbench::session::timeline::ToolCallView\")",
       "Name(\"tool-call-call-1\")",
       "Name(\"gpui_base::button::Button\")",
@@ -1254,7 +1348,7 @@
     "visible": true,
     "bounds": {
       "x": 466.0,
-      "y": 273.0,
+      "y": 274.0,
       "width": 777.0,
       "height": 150.0
     },
@@ -1266,8 +1360,6 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
       "Name(\"session-timeline-content\")",
       "View(EntityId(6v1))",
@@ -1275,6 +1367,8 @@
       "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-body\")",
       "Name(\"metis::workbench::session::timeline::ToolCallView\")",
       "Name(\"tool-call-call-1\")",
       "Name(\"tool-body-call-1\")"
@@ -1293,7 +1387,7 @@
     "visible": true,
     "bounds": {
       "x": 490.0,
-      "y": 280.0,
+      "y": 281.0,
       "width": 746.0,
       "height": 34.0
     },
@@ -1305,8 +1399,6 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
       "Name(\"session-timeline-content\")",
       "View(EntityId(6v1))",
@@ -1314,6 +1406,8 @@
       "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-body\")",
       "Name(\"metis::workbench::session::timeline::ToolCallView\")",
       "Name(\"tool-call-call-1\")",
       "Name(\"tool-body-call-1\")",
@@ -1334,7 +1428,7 @@
     "visible": true,
     "bounds": {
       "x": 490.0,
-      "y": 314.0,
+      "y": 315.0,
       "width": 746.0,
       "height": 34.0
     },
@@ -1346,8 +1440,6 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
       "Name(\"session-timeline-content\")",
       "View(EntityId(6v1))",
@@ -1355,6 +1447,8 @@
       "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-body\")",
       "Name(\"metis::workbench::session::timeline::ToolCallView\")",
       "Name(\"tool-call-call-1\")",
       "Name(\"tool-body-call-1\")",
@@ -1375,7 +1469,7 @@
     "visible": true,
     "bounds": {
       "x": 490.0,
-      "y": 348.0,
+      "y": 349.0,
       "width": 746.0,
       "height": 34.0
     },
@@ -1387,8 +1481,6 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
       "Name(\"session-timeline-content\")",
       "View(EntityId(6v1))",
@@ -1396,6 +1488,8 @@
       "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-body\")",
       "Name(\"metis::workbench::session::timeline::ToolCallView\")",
       "Name(\"tool-call-call-1\")",
       "Name(\"tool-body-call-1\")",
@@ -1416,7 +1510,7 @@
     "visible": true,
     "bounds": {
       "x": 490.0,
-      "y": 382.0,
+      "y": 383.0,
       "width": 746.0,
       "height": 34.0
     },
@@ -1428,8 +1522,6 @@
       "View(EntityId(1v1))",
       "Name(\"workbench-shell-root\")",
       "Name(\"session-main\")",
-      "Name(\"session-active-turn\")",
-      "Name(\"session-active-turn-body\")",
       "Name(\"session-timeline-region\")",
       "Name(\"session-timeline-content\")",
       "View(EntityId(6v1))",
@@ -1437,6 +1529,8 @@
       "Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"viewport\")",
       "NamedChild(Name(\"session-timeline:session:4:host:7:project:8:worktree:3:one\"), \"bounce\")",
+      "Name(\"session-active-turn\")",
+      "Name(\"session-active-turn-body\")",
       "Name(\"metis::workbench::session::timeline::ToolCallView\")",
       "Name(\"tool-call-call-1\")",
       "Name(\"tool-body-call-1\")",

@@ -81,3 +81,11 @@
 - 密度: 中高: 主列 800px 居中, card header 38px, composer 贴底; 1120x760 与 150% 下不越界
 - 强调: Mark reviewed 用 primary, Send feedback 次之; 运行中 Turn 以卡片头状态词区分, 历史保持文档流
 - 证据: docs/design/evidence/workbench-shell.json
+
+## workbench-shell · 2026-11-30
+
+- surface: workbench
+- 构图: 800px 文档流 + 运行中 Turn 卡; Diff 为 380px 右侧 review rail
+- 密度: 中高: 主列 800px 居中, card header 38px, composer 贴底; 1120x760 与 150% 下不越界
+- 强调: Mark reviewed 用 primary, Send feedback 次之; 运行中 Turn 以卡片头状态词区分, 历史保持文档流
+- 证据: docs/design/evidence/workbench-shell.json

@@ -725,6 +725,8 @@ mod tests {
             generation: 1,
             execution: ExecutionState::NotExecuted,
             items: Rc::new(Vec::new()),
+            turns: Rc::default(),
+            active_turn: None,
             queue: Vec::new(),
             permission: SessionPermissionPolicy::AskEachTime,
             models: Rc::default(),

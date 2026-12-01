@@ -178,6 +178,30 @@ pub(super) enum SessionPermissionPolicy {
     AskEachTime,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct TurnSpan {
+    pub(super) number: u32,
+    pub(super) start: usize,
+    pub(super) len: usize,
+}
+
+/// The Turn the Host has opened and not yet closed. Steps are the highest step
+/// number seen for it, so a snapshot window that starts mid-turn still reports
+/// the real count.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ActiveTurn {
+    pub(super) number: u32,
+    pub(super) steps: u32,
+}
+
+/// The active Turn card header as the Timeline should render it. `status`
+/// already carries the step count; `None` means the Turn is no longer current.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ActiveTurnHeader {
+    pub(super) number: u32,
+    pub(super) status: SharedString,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct SessionProjection {
     pub(super) key: SessionKey,
@@ -187,6 +211,11 @@ pub(super) struct SessionProjection {
     pub(super) generation: u64,
     pub(super) execution: ExecutionState,
     pub(super) items: Rc<Vec<TimelineItem>>,
+    /// Contiguous item ranges by Host Turn. Empty when the visible window has
+    /// no Turn metadata; those items stay in the document flow without a
+    /// Turn heading.
+    pub(super) turns: Rc<Vec<TurnSpan>>,
+    pub(super) active_turn: Option<ActiveTurn>,
     pub(super) queue: Vec<QueueItemProjection>,
     pub(super) permission: SessionPermissionPolicy,
     pub(super) models: Rc<Vec<CatalogModel>>,
@@ -212,6 +241,70 @@ impl SessionProjection {
                 Some(call)
             }
             _ => None,
+        })
+    }
+
+    fn active_turn_items(&self) -> Option<&[TimelineItem]> {
+        let active = self.active_turn.as_ref()?;
+        let span = self
+            .turns
+            .iter()
+            .find(|span| span.number == active.number)?;
+        let end = span.start.saturating_add(span.len);
+        self.items.get(span.start..end)
+    }
+
+    /// The active Turn's unresolved decision surface. A stale call from an
+    /// older Turn belongs to the approval dock, not this card's header.
+    fn active_turn_decision(&self) -> Option<&ToolCallProjection> {
+        self.active_turn_items()?
+            .iter()
+            .find_map(|item| match item {
+                TimelineItem::Tool(call)
+                    if matches!(
+                        call.approval,
+                        ApprovalState::Pending | ApprovalState::Submitting | ApprovalState::Stale
+                    ) =>
+                {
+                    Some(call)
+                }
+                _ => None,
+            })
+    }
+
+    /// Why the active Turn stays open as a bounded card, if it still is. The
+    /// card only exists while the Host turn is running, blocked on a decision,
+    /// or unreachable; a finished Turn returns to the document flow.
+    pub(super) fn active_turn_header(&self) -> Option<ActiveTurnHeader> {
+        let active = self.active_turn.as_ref()?;
+        let status = if self.connection == ConnectionState::Offline {
+            "Host offline"
+        } else if let Some(call) = self.active_turn_decision() {
+            match call.approval {
+                ApprovalState::Stale => "Approval expired",
+                ApprovalState::Submitting => "Submitting decision",
+                ApprovalState::Pending => "Waiting for approval",
+                _ => return None,
+            }
+        } else if self.execution == ExecutionState::Running
+            || self.active_turn_items().is_some_and(|items| {
+                items.iter().any(|item| {
+                    matches!(item, TimelineItem::Tool(call) if call.execution == ExecutionState::Running)
+                })
+            })
+        {
+            "Working"
+        } else {
+            return None;
+        };
+        let status = match active.steps {
+            0 => status.to_owned(),
+            1 => format!("{status} · 1 step"),
+            steps => format!("{status} · {steps} steps"),
+        };
+        Some(ActiveTurnHeader {
+            number: active.number,
+            status: status.into(),
         })
     }
 }
@@ -578,45 +671,6 @@ impl Workbench {
         cx.notify();
     }
 
-    /// The active Turn card is probe-only until the production Turn IA groups
-    /// items by Turn. With one Turn in every fixture the whole timeline is the
-    /// active Turn; the header reports the Host state that keeps it open.
-    #[cfg(feature = "design-probe")]
-    fn active_turn_header(&self) -> Option<String> {
-        let session = self.current_projection()?;
-        let status = if session.connection == ConnectionState::Offline {
-            "Host offline"
-        } else if session
-            .decision_surface()
-            .is_some_and(|call| matches!(call.approval, ApprovalState::Stale))
-        {
-            "Approval expired"
-        } else if let Some(call) = session.decision_surface() {
-            if matches!(call.approval, ApprovalState::Submitting) {
-                "Submitting decision"
-            } else {
-                "Waiting for approval"
-            }
-        } else if session.execution == ExecutionState::Running
-            || session.items.iter().any(|item| {
-                matches!(item, TimelineItem::Tool(call) if call.execution == ExecutionState::Running)
-            })
-        {
-            "Working"
-        } else {
-            return None;
-        };
-        let steps = session
-            .stats
-            .activity
-            .as_ref()
-            .map(|activity| activity.steps);
-        Some(match steps {
-            Some(steps) if steps > 0 => format!("{status} · {steps} steps"),
-            _ => status.to_owned(),
-        })
-    }
-
     #[cfg(feature = "design-probe")]
     fn session_view(
         &self,
@@ -635,7 +689,7 @@ impl Workbench {
         &self,
         timeline: Option<Entity<SessionTimeline>>,
         composer: Option<Entity<Composer>>,
-        tokens: &ResolvedTokens,
+        _tokens: &ResolvedTokens,
         header_height: f32,
         _cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
@@ -645,7 +699,7 @@ impl Workbench {
             .right_0()
             .top(px(header_height))
             .bottom_0()
-            .child(Self::session_chat_content(timeline, composer, tokens, None))
+            .child(Self::session_chat_content(timeline, composer))
             .into_any_element()
     }
 
@@ -658,8 +712,7 @@ impl Workbench {
         header_height: f32,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let active_turn = self.active_turn_header();
-        let chat = Self::session_chat_content(timeline, composer, tokens, active_turn.as_deref());
+        let chat = Self::session_chat_content(timeline, composer);
         let rail = self
             .design_review_open
             .then(|| self.review_rail(tokens, cx));
@@ -675,18 +728,15 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The chat column shared by the product and the design shell. The active
-    /// Turn card is probe-only until the production Turn IA groups items by
-    /// Turn; the timeline/composer identities stay stable for focus and scroll
-    /// tests.
+    /// The chat column shared by the product and the design shell. The
+    /// Timeline owns the active Turn card so focus and scroll identities stay
+    /// stable while the Turn moves between the card and the document flow.
     fn session_chat_content(
         timeline: Option<Entity<SessionTimeline>>,
         composer: Option<Entity<Composer>>,
-        tokens: &ResolvedTokens,
-        active_turn: Option<&str>,
     ) -> gpui_kit::AnyElement {
         let timeline_region = timeline.map(|timeline| {
-            let region = div()
+            div()
                 .id("session-timeline-region")
                 .test_support()
                 .flex_1()
@@ -701,63 +751,7 @@ impl Workbench {
                         .max_w(px(SESSION_CONTENT_WIDTH))
                         .h_full()
                         .child(timeline),
-                );
-            match active_turn {
-                Some(meta) => div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(
-                        div()
-                            .id("session-active-turn")
-                            .test_support()
-                            .w_full()
-                            .max_w(px(SESSION_CONTENT_WIDTH))
-                            .flex_1()
-                            .min_h_0()
-                            .my_2()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(tokens.projected.border)
-                            .bg(tokens.projected.popover)
-                            .child(
-                                div()
-                                    .id("session-active-turn-header")
-                                    .test_support()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px_4()
-                                    .py_2()
-                                    .border_b_1()
-                                    .border_color(tokens.metis.border_subtle)
-                                    .child("Turn 1 · Process")
-                                    .child(
-                                        div()
-                                            .text_size(tokens.metis.metadata_font_size)
-                                            .text_color(tokens.metis.foreground_secondary)
-                                            .child(meta.to_owned()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("session-active-turn-body")
-                                    .test_support()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .child(region),
-                            ),
-                    )
-                    .into_any_element(),
-                None => region.into_any_element(),
-            }
+                )
         });
         let composer_region = composer.map(|composer| {
             div()

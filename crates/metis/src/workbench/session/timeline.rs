@@ -5,8 +5,9 @@ use std::{
 };
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Render, RenderOnce, Subscription,
-    WeakEntity, Window,
+    App, AppContext as _, Bounds, Context, Entity, FocusHandle, InteractiveElement as _,
+    ListOffset, Pixels, Render, RenderOnce, Role, StatefulInteractiveElement as _, StyleRefinement,
+    Subscription, WeakEntity, Window,
     base::TestSupportExt as _,
     component::{
         button::Button,
@@ -16,17 +17,142 @@ use gpui_kit::{
     },
     div,
     prelude::*,
-    px, relative,
+    px, relative, rems,
 };
 
 use super::{
-    ConnectionState, FocusAnchor, MainView, Region, ResolvedTokens, SessionKey, SessionProjection,
-    TimelineItem, ToolCallProjection, Workbench, session_id,
+    ActiveTurnHeader, ConnectionState, FocusAnchor, MainView, Region, ResolvedTokens, SessionKey,
+    SessionProjection, TimelineItem, ToolCallProjection, Workbench, session_id,
     tool_call::{self, ToolCardContext, ToolToggleHandler},
 };
 use crate::workbench::markdown::{AgentMarkdown, LinkConfirmation};
 
 const JUMP_BUTTON_OFFSET: f32 = 12.;
+
+/// One virtual-list row. Completed Turns stay item-per-row so long histories
+/// keep their virtualization; the active Turn is one bounded card row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum TimelineRow {
+    Item {
+        index: usize,
+    },
+    TurnHeader {
+        number: u32,
+    },
+    ActiveTurn {
+        start: usize,
+        len: usize,
+        header: ActiveTurnHeader,
+    },
+}
+
+fn timeline_rows(projection: &SessionProjection, items: &[TimelineItem]) -> Vec<TimelineRow> {
+    let header = projection.active_turn_header();
+    let active_number = header.as_ref().map(|header| header.number);
+    let first_span_number = projection.turns.first().map(|span| span.number);
+    let mut rows = Vec::new();
+    let mut cursor = 0;
+    let mut active_rendered = false;
+    for span in projection.turns.iter() {
+        let start = span.start.min(items.len());
+        while cursor < start {
+            rows.push(TimelineRow::Item { index: cursor });
+            cursor += 1;
+        }
+        let end = start.saturating_add(span.len).min(items.len());
+        if Some(span.number) == active_number {
+            active_rendered = true;
+            rows.push(TimelineRow::ActiveTurn {
+                start,
+                len: end.saturating_sub(start),
+                header: header.clone().expect("active header for its Turn"),
+            });
+            cursor = end;
+            continue;
+        }
+        // Turn 1 needs no heading at the top of a Session; every later Turn
+        // and every window that starts above Turn 1 gets an explicit boundary.
+        if Some(span.number) != first_span_number || span.number > 1 {
+            rows.push(TimelineRow::TurnHeader {
+                number: span.number,
+            });
+        }
+        while cursor < end {
+            rows.push(TimelineRow::Item { index: cursor });
+            cursor += 1;
+        }
+    }
+    while cursor < items.len() {
+        rows.push(TimelineRow::Item { index: cursor });
+        cursor += 1;
+    }
+    if !active_rendered && let Some(header) = header {
+        rows.push(TimelineRow::ActiveTurn {
+            start: items.len(),
+            len: 0,
+            header,
+        });
+    }
+    rows
+}
+
+fn sync_scroller(
+    state: &TimelineSession,
+    previous_rows: &[TimelineRow],
+    previous_items: &[TimelineItem],
+    items: &[TimelineItem],
+    cx: &mut Context<SessionTimeline>,
+) {
+    let old_count = state.scroller.read(cx).item_count();
+    if old_count == state.rows.len() {
+        let mut changed = previous_rows
+            .iter()
+            .zip(state.rows.iter())
+            .enumerate()
+            .filter(|(_, (previous, current))| previous != current)
+            .map(|(index, _)| index)
+            .collect::<BTreeSet<_>>();
+        if previous_items.len() == items.len() {
+            for index in previous_items
+                .iter()
+                .zip(items.iter())
+                .enumerate()
+                .filter(|(_, (previous, current))| previous != current)
+                .map(|(index, _)| index)
+            {
+                if let Some(row) = row_for_item(&state.rows, index) {
+                    changed.insert(row);
+                }
+            }
+        }
+        for row in changed {
+            state.scroller.update(cx, |scroller, cx| {
+                scroller.remeasure_items(row..row + 1, cx);
+            });
+        }
+    } else {
+        let new_count = state.rows.len();
+        state.scroller.update(cx, |scroller, cx| {
+            scroller.splice(0..old_count, new_count, cx);
+        });
+    }
+}
+
+fn row_for_item(rows: &[TimelineRow], item: usize) -> Option<usize> {
+    rows.iter().position(|row| match row {
+        TimelineRow::Item { index } => *index == item,
+        TimelineRow::ActiveTurn { start, len, .. } => item >= *start && item < start + len,
+        TimelineRow::TurnHeader { .. } => false,
+    })
+}
+
+fn item_at_row(rows: &[TimelineRow], row: usize) -> Option<usize> {
+    match rows.get(row)? {
+        TimelineRow::Item { index } => Some(*index),
+        TimelineRow::ActiveTurn { start, len, .. } if *len > 0 => Some(*start),
+        TimelineRow::TurnHeader { .. } | TimelineRow::ActiveTurn { .. } => None,
+    }
+}
 
 struct TimelineSession {
     items: Rc<Vec<TimelineItem>>,
@@ -34,8 +160,11 @@ struct TimelineSession {
     scroller: Entity<MessageScrollerState>,
     markdown: BTreeMap<String, Entity<TextViewState>>,
     item_ids: Vec<String>,
+    rows: Rc<Vec<TimelineRow>>,
     tool_focus: BTreeMap<String, FocusHandle>,
     open_tools: BTreeSet<String>,
+    tool_bounds: Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
+    active_card_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     _scroll_subscription: Subscription,
 }
 
@@ -82,6 +211,8 @@ impl SessionTimeline {
             return;
         };
         state.connection = projection.connection;
+        let rows = Rc::new(timeline_rows(projection, &self.items));
+        let previous_rows = std::mem::replace(&mut state.rows, rows);
         let previous_items = std::mem::replace(&mut state.items, Rc::clone(&projection.items));
         let previous_markdown = previous_items
             .iter()
@@ -95,7 +226,6 @@ impl SessionTimeline {
             .iter()
             .map(TimelineItem::stable_id)
             .collect::<Vec<_>>();
-        let old_count = state.scroller.read(cx).item_count();
         // Evicted journal rows must not keep parsed Markdown or tool UI alive.
         let visible = item_ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
         state.markdown.retain(|id, _| visible.contains(id.as_str()));
@@ -109,6 +239,11 @@ impl SessionTimeline {
             .collect::<BTreeSet<_>>();
         state.tool_focus.retain(|id, _| calls.contains(id.as_str()));
         state.open_tools.retain(|id| calls.contains(id.as_str()));
+        state
+            .tool_bounds
+            .lock()
+            .expect("lock tool bounds")
+            .retain(|id, _| calls.contains(id.as_str()));
         state.item_ids = item_ids;
         for item in self.items.iter() {
             match item {
@@ -140,24 +275,7 @@ impl SessionTimeline {
                 TimelineItem::User { .. } => {}
             }
         }
-        if old_count == self.items.len() {
-            for index in previous_items
-                .iter()
-                .zip(self.items.iter())
-                .enumerate()
-                .filter(|(_, (previous, current))| previous != current)
-                .map(|(index, _)| index)
-            {
-                state.scroller.update(cx, |scroller, cx| {
-                    scroller.remeasure_items(index..index + 1, cx);
-                });
-            }
-        } else {
-            let new_count = self.items.len();
-            state.scroller.update(cx, |scroller, cx| {
-                scroller.splice(0..old_count, new_count, cx);
-            });
-        }
+        sync_scroller(state, &previous_rows, &previous_items, &self.items, cx);
         cx.notify();
     }
 
@@ -176,8 +294,11 @@ impl SessionTimeline {
                 scroller,
                 markdown: BTreeMap::new(),
                 item_ids: Vec::new(),
+                rows: Rc::new(Vec::new()),
                 tool_focus: BTreeMap::new(),
                 open_tools: BTreeSet::new(),
+                tool_bounds: Arc::new(Mutex::new(BTreeMap::new())),
+                active_card_bounds: Arc::new(Mutex::new(None)),
                 _scroll_subscription: scroll_subscription,
             },
         );
@@ -245,7 +366,9 @@ impl SessionTimeline {
             return;
         };
         let offset = state.scroller.read(cx).logical_scroll_top();
-        let item_id = state.item_ids.get(offset.item_ix).cloned();
+        let item_id = item_at_row(&state.rows, offset.item_ix)
+            .and_then(|index| state.item_ids.get(index))
+            .cloned();
         let tool_id = item_id
             .as_deref()
             .and_then(|id| id.strip_prefix("tool:"))
@@ -285,12 +408,61 @@ impl SessionTimeline {
         let Some(index) = state.item_ids.iter().position(|id| id == &stable_id) else {
             return false;
         };
+        let Some(row) = row_for_item(&state.rows, index) else {
+            return false;
+        };
         let Some(focus) = state.tool_focus.get(call_id).cloned() else {
             return false;
         };
+        let in_active_turn = matches!(state.rows.get(row), Some(TimelineRow::ActiveTurn { .. }));
+        let active_offset = if in_active_turn {
+            let tool = state
+                .tool_bounds
+                .lock()
+                .expect("lock tool bounds")
+                .get(call_id)
+                .copied();
+            let card = *state
+                .active_card_bounds
+                .lock()
+                .expect("lock active card bounds");
+            match (tool, card) {
+                (Some(tool), Some(card)) => {
+                    let rem = window.rem_size();
+                    let card_margin = rems(0.5) * rem;
+                    let row_padding = if row == 0 {
+                        card_margin
+                    } else {
+                        rems(0.) * rem
+                    };
+                    Some(
+                        (tool.origin.y - card.origin.y + card_margin + row_padding)
+                            .max(rems(0.) * rem),
+                    )
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         state.open_tools.insert(call_id.to_owned());
         state.scroller.update(cx, |scroller, cx| {
-            scroller.scroll_to_item(index, cx);
+            scroller.remeasure_items(row..row + 1, cx);
+            if in_active_turn {
+                if let Some(offset) = active_offset {
+                    scroller.scroll_to_offset(
+                        ListOffset {
+                            item_ix: row,
+                            offset_in_item: offset,
+                        },
+                        cx,
+                    );
+                } else {
+                    scroller.scroll_to_end(cx);
+                }
+            } else {
+                scroller.scroll_to_item(row, cx);
+            }
         });
         focus.focus(window, cx);
         cx.notify();
@@ -329,6 +501,14 @@ impl SessionTimeline {
             } else {
                 state.open_tools.remove(call_id);
             }
+            let stable_id = format!("tool:{call_id}");
+            if let Some(index) = state.item_ids.iter().position(|id| id == &stable_id)
+                && let Some(row) = row_for_item(&state.rows, index)
+            {
+                state.scroller.update(cx, |scroller, cx| {
+                    scroller.remeasure_items(row..row + 1, cx);
+                });
+            }
             cx.notify();
         }
     }
@@ -343,9 +523,12 @@ impl Render for SessionTimeline {
         };
         let scroller = state.scroller.clone();
         let items = Rc::clone(&self.items);
+        let rows = Rc::clone(&state.rows);
         let markdown = state.markdown.clone();
         let tool_focus = state.tool_focus.clone();
         let open_tools = state.open_tools.clone();
+        let tool_bounds = Arc::clone(&state.tool_bounds);
+        let active_card_bounds = Arc::clone(&state.active_card_bounds);
         let connection = state.connection;
         let entity = cx.entity().clone();
         let pending_link = Arc::clone(&self.pending_link);
@@ -354,13 +537,17 @@ impl Render for SessionTimeline {
             format!("session-timeline:{}", session_id(&self.session)),
             scroller,
             move |index, window, cx| {
-                let item = items[index].clone();
-                render_item(
-                    item,
+                let rows = &rows;
+                let row = rows[index].clone();
+                render_row(
+                    row,
+                    &items,
                     &entity,
                     &markdown,
                     &tool_focus,
                     &open_tools,
+                    &tool_bounds,
+                    &active_card_bounds,
                     connection,
                     &pending_link,
                     &tokens,
@@ -370,6 +557,7 @@ impl Render for SessionTimeline {
             },
         )
         .jump_button(false)
+        .with_row_style(StyleRefinement::default().px(rems(0.)))
         .size_full();
         let pending = self
             .pending_link
@@ -410,12 +598,198 @@ impl Render for SessionTimeline {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_row(
+    row: TimelineRow,
+    items: &[TimelineItem],
+    entity: &Entity<SessionTimeline>,
+    markdown: &BTreeMap<String, Entity<TextViewState>>,
+    tool_focus: &BTreeMap<String, FocusHandle>,
+    open_tools: &BTreeSet<String>,
+    tool_bounds: &Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
+    active_card_bounds: &Arc<Mutex<Option<Bounds<Pixels>>>>,
+    connection: ConnectionState,
+    pending_link: &Arc<Mutex<Option<String>>>,
+    tokens: &ResolvedTokens,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::AnyElement {
+    match row {
+        TimelineRow::Item { index } => div()
+            .w_full()
+            .px_3()
+            .child(render_item(
+                items[index].clone(),
+                entity,
+                markdown,
+                tool_focus,
+                open_tools,
+                tool_bounds,
+                connection,
+                pending_link,
+                tokens,
+                window,
+                cx,
+            ))
+            .into_any_element(),
+        TimelineRow::TurnHeader { number } => render_turn_header(number, tokens),
+        TimelineRow::ActiveTurn { start, len, header } => render_active_turn(
+            start,
+            len,
+            header,
+            items,
+            entity,
+            markdown,
+            tool_focus,
+            open_tools,
+            tool_bounds,
+            active_card_bounds,
+            connection,
+            pending_link,
+            tokens,
+            window,
+            cx,
+        ),
+    }
+}
+
+fn render_turn_header(number: u32, tokens: &ResolvedTokens) -> gpui_kit::AnyElement {
+    div()
+        .id(format!("turn-header-{number}"))
+        .test_support()
+        .flex()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .px_3()
+        .pt_4()
+        .pb_1()
+        .child(
+            div()
+                .flex_1()
+                .border_t_1()
+                .border_color(tokens.metis.border_subtle),
+        )
+        .child(
+            div()
+                .id(format!("turn-header-heading-{number}"))
+                .role(Role::Heading)
+                .text_size(tokens.metis.metadata_font_size)
+                .text_color(tokens.metis.foreground_secondary)
+                .child(Label::new(format!("Turn {number}"))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .border_t_1()
+                .border_color(tokens.metis.border_subtle),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_active_turn(
+    start: usize,
+    len: usize,
+    header: ActiveTurnHeader,
+    items: &[TimelineItem],
+    entity: &Entity<SessionTimeline>,
+    markdown: &BTreeMap<String, Entity<TextViewState>>,
+    tool_focus: &BTreeMap<String, FocusHandle>,
+    open_tools: &BTreeSet<String>,
+    tool_bounds: &Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
+    active_card_bounds: &Arc<Mutex<Option<Bounds<Pixels>>>>,
+    connection: ConnectionState,
+    pending_link: &Arc<Mutex<Option<String>>>,
+    tokens: &ResolvedTokens,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::AnyElement {
+    let title = format!("Turn {} · Process", header.number);
+    let status = header.status;
+    let card = div()
+        .id("session-active-turn")
+        .test_support()
+        .w_full()
+        .my_2()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded_lg()
+        .border_1()
+        .border_color(tokens.projected.border)
+        .bg(tokens.projected.popover)
+        .child(
+            div()
+                .id("session-active-turn-header")
+                .test_support()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(tokens.metis.border_subtle)
+                .child(
+                    div()
+                        .id("session-active-turn-title")
+                        .role(Role::Heading)
+                        .child(Label::new(title)),
+                )
+                .child(
+                    div()
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.metis.foreground_secondary)
+                        .child(Label::new(status)),
+                ),
+        )
+        .child(
+            div()
+                .id("session-active-turn-body")
+                .test_support()
+                .flex()
+                .flex_col()
+                .w_full()
+                .px_3()
+                .children((start..start + len).enumerate().map(|(offset, index)| {
+                    div()
+                        .w_full()
+                        .when(offset == 0, gpui_kit::Styled::pt_2)
+                        .when(offset + 1 == len, gpui_kit::Styled::pb_2)
+                        .when(offset + 1 < len, gpui_kit::Styled::pb_8)
+                        .child(render_item(
+                            items[index].clone(),
+                            entity,
+                            markdown,
+                            tool_focus,
+                            open_tools,
+                            tool_bounds,
+                            connection,
+                            pending_link,
+                            tokens,
+                            window,
+                            cx,
+                        ))
+                })),
+        );
+    let bounds_map = Arc::clone(active_card_bounds);
+    div()
+        .on_children_prepainted(move |children, _, _| {
+            if let Some(bounds) = children.first().copied() {
+                *bounds_map.lock().expect("lock active card bounds") = Some(bounds);
+            }
+        })
+        .child(card)
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_item(
     item: TimelineItem,
     entity: &Entity<SessionTimeline>,
     markdown: &BTreeMap<String, Entity<TextViewState>>,
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
+    tool_bounds: &Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
     connection: ConnectionState,
     pending_link: &Arc<Mutex<Option<String>>>,
     tokens: &ResolvedTokens,
@@ -469,15 +843,26 @@ fn render_item(
                     timeline.toggle_tool(&toggle_id, open, cx);
                 });
             };
-            ToolCallView {
-                call,
-                connection,
-                open,
-                focus,
-                tokens: tokens.clone(),
-                on_toggle: Rc::new(on_toggle),
-            }
-            .into_any_element()
+            let bounds_map = Arc::clone(tool_bounds);
+            let bounds_id = call_id.clone();
+            div()
+                .on_children_prepainted(move |children, _, _| {
+                    if let Some(bounds) = children.first().copied() {
+                        bounds_map
+                            .lock()
+                            .expect("lock tool bounds")
+                            .insert(bounds_id.clone(), bounds);
+                    }
+                })
+                .child(ToolCallView {
+                    call,
+                    connection,
+                    open,
+                    focus,
+                    tokens: tokens.clone(),
+                    on_toggle: Rc::new(on_toggle),
+                })
+                .into_any_element()
         }
     }
 }

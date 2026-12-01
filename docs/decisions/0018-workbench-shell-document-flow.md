@@ -102,8 +102,11 @@ pick 的度量状态：`design pick` 当前度量 `variants/<v>/pending`，因�
   距 rail 边界只有 1–2px；需要在生产实现里加 rail 侧 gutter，或让 rail 在窄窗
   口覆盖而非挤压。
 - **150% 下用户消息在视口外**：卡片的 tail-follow 让首条用户消息滚出视口，
-  评审记录为「用户消息消失」；这是滚动锚定行为，不是内容删除，但需要在实际
-  产品中确认 Turn 头能承担身份提示。
+  评审记录为「用户消息消失」；这是滚动锚定行为，不是内容删除。生产 Turn IA
+  后卡片头也在同一条滚动行内，长 Turn 或审批 dock 挤压视口时卡头会与用户
+  消息一起滚出；时间线滚动条在内容溢出时还会压住卡片右缘（150% 下卡片填充
+  止于 x=1237）。固定卡头、持久状态条或滚动条 gutter 需要新的设计裁决，不在
+  本 run 内解决。
 - 其他未验证：light theme、rail 在 1120×760 / 125% / 150% 下的换行、键盘焦点
   环与 `J/K/N/P/R/C`、真实流式输出与长 queue、混合中英文 copy 的产品级裁决。
 - **rail 未进入 golden 的 required states**：本 run 的 required states 在 rail
@@ -113,8 +116,10 @@ pick 的度量状态：`design pick` 当前度量 `variants/<v>/pending`，因�
   `1120 − 268 − 380 = 472px` 的 chat 低于 480 目标的问题。
 - **pick 度量在 pending**：工具当时只度量 pending；维护者在 review 截图上选择。
   `design pick --state` 已加入，下一次 run 直接从决策表面度量。
-- **fixture 只有一个 Turn**：历史文档流与「Turn 结束后卡片折回文档」没有截图
-  证据；生产 Turn IA 必须补 2+ Turn 的 post-turn 状态。
+- **fixture 只有一个 Turn**：原 run 没有历史文档流与「Turn 结束后卡片折回
+  文档」的截图证据；生产 Turn IA 已补 `post-turn` probe 状态并重采 2+ Turn
+  的 post-turn 状态（运行态在 `target/`，不入库），golden 仍保留本 run 的
+  设计裁决。
 - **rail 数据是 probe fixture**：文件列表、`+2 −1` / `+1 −0` 与 `Worktree · 2
   files` 都是硬编码；生产必须从 `DiffState` 派生，避免与真实 patch 漂移。
 - **变体采集路径已折叠**：`design capture --variant` 在下一轮变体代码加入前
@@ -122,7 +127,7 @@ pick 的度量状态：`design pick` 当前度量 `variants/<v>/pending`，因�
 
 ## 下一步
 
-1. **生产 Turn IA**：按 Turn 分组 timeline，只给当前 Turn 套卡片；卡片头读取
+1. **生产 Turn IA**（已完成 2026-12-01）：按 Turn 分组 timeline，只给当前 Turn 套卡片；卡片头读取
    Host 状态与步骤数，Turn 结束后折叠回文档流。验收：active Turn 测试 + 四个
    必需状态复采。
 2. **rail 接线**：Diff 入口打开 rail、`Esc` 关闭并恢复焦点/草稿/滚动；补 rail

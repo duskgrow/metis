@@ -16,8 +16,8 @@ use metis::{
 use serde_json::Value;
 
 use super::{
-    ApprovalState, ExecutionState, SessionKey, SessionPermissionPolicy, SessionProjection,
-    SharedText, TimelineItem, ToolCallKey, ToolCallProjection,
+    ActiveTurn, ApprovalState, ExecutionState, SessionKey, SessionPermissionPolicy,
+    SessionProjection, SharedText, TimelineItem, ToolCallKey, ToolCallProjection, TurnSpan,
 };
 use crate::workbench::{history::ApprovalDecision, stats::StatsInput};
 
@@ -203,6 +203,11 @@ impl HostSessionReducer {
                     .map(|entry| entry.item.clone())
                     .collect(),
             ),
+            turns: Rc::new(turn_spans(&self.state.items)),
+            active_turn: self.state.current_turn.map(|number| ActiveTurn {
+                number,
+                steps: self.state.max_step,
+            }),
             queue: Vec::new(),
             permission: SessionPermissionPolicy::AskEachTime,
             models: Rc::default(),
@@ -236,6 +241,9 @@ struct ProjectionState {
     title: String,
     execution: ExecutionState,
     turn_end_seq: Option<i64>,
+    current_turn: Option<u32>,
+    max_step: u32,
+    last_ended_turn: Option<u32>,
     selection: Option<ModelSelection>,
     items: Vec<SourcedItem>,
     tool_positions: BTreeMap<String, usize>,
@@ -250,6 +258,9 @@ impl ProjectionState {
             title,
             execution,
             turn_end_seq: None,
+            current_turn: None,
+            max_step: 0,
+            last_ended_turn: None,
             selection: None,
             items: Vec::new(),
             tool_positions: BTreeMap::new(),
@@ -268,44 +279,51 @@ impl ProjectionState {
             DomainEvent::Ignored => {}
             DomainEvent::Title(title) => self.title = title,
             DomainEvent::ModelSelected(selection) => self.selection = Some(selection),
-            DomainEvent::TurnStart => self.execution = ExecutionState::Running,
-            DomainEvent::TurnEnd { execution, seq } => {
-                self.execution = execution;
-                self.turn_end_seq = Some(seq);
-            }
-            DomainEvent::Message { seq, surface, item } => {
-                let replacement = self.replace_surface(surface);
-                self.insert_message(replacement, seq, item);
-            }
-            DomainEvent::ToolCall { seq, call } => {
-                let call_id = call.key.call_id.clone();
-                if let Some(existing) = self.tool_mut(&call_id) {
-                    existing.title = call.title;
-                    existing.arguments = call.arguments;
-                } else {
-                    self.tool_positions.insert(call_id, self.items.len());
-                    self.items.push(SourcedItem {
-                        seq,
-                        item: TimelineItem::Tool(call),
-                    });
+            DomainEvent::TurnStart { turn } => {
+                if self.begin_turn(turn) {
+                    self.execution = ExecutionState::Running;
                 }
             }
+            DomainEvent::TurnEnd {
+                turn,
+                execution,
+                seq,
+            } => {
+                if self.end_turn(turn) {
+                    self.execution = execution;
+                    self.turn_end_seq = Some(seq);
+                }
+            }
+            DomainEvent::Step { turn, step } => self.note_step(turn, step),
+            DomainEvent::Message {
+                seq,
+                turn,
+                step,
+                surface,
+                item,
+            } => self.apply_message(seq, StepContext { turn, step }, surface, item),
+            DomainEvent::ToolCall {
+                seq,
+                turn,
+                step,
+                call,
+            } => self.apply_tool_call(seq, StepContext { turn, step }, call),
             DomainEvent::ToolResult {
                 seq,
+                turn,
+                step,
                 surface,
                 call_id,
                 execution,
                 output,
-            } => {
-                self.replace_surface(surface);
-                if self.tool_positions.contains_key(&call_id) {
-                    self.results.insert(call_id.clone(), SourcedResult { seq });
-                    if let Some(call) = self.tool_mut(&call_id) {
-                        call.execution = execution;
-                        call.output = Some(output);
-                    }
-                }
-            }
+            } => self.apply_tool_result(
+                seq,
+                StepContext { turn, step },
+                surface,
+                &call_id,
+                execution,
+                output,
+            ),
             DomainEvent::ApprovalAsked {
                 id,
                 call_id,
@@ -342,6 +360,106 @@ impl ProjectionState {
             }
         }
         self.evict(live_approvals);
+    }
+
+    fn apply_message(
+        &mut self,
+        seq: i64,
+        step: StepContext,
+        surface: SurfaceOp,
+        item: Option<TimelineItem>,
+    ) {
+        self.note_step_opt(step.turn, step.step);
+        let item_turn = step.turn.or(self.current_turn);
+        let replacement = self.replace_surface(surface);
+        self.insert_message(replacement, seq, item_turn, item);
+    }
+
+    fn apply_tool_call(&mut self, seq: i64, step: StepContext, call: ToolCallProjection) {
+        self.note_step_opt(step.turn, step.step);
+        let item_turn = step.turn.or(self.current_turn);
+        let call_id = call.key.call_id.clone();
+        if let Some(existing) = self.tool_mut(&call_id) {
+            existing.title = call.title;
+            existing.arguments = call.arguments;
+        } else {
+            self.tool_positions.insert(call_id, self.items.len());
+            self.items.push(SourcedItem {
+                seq,
+                turn: item_turn,
+                item: TimelineItem::Tool(call),
+            });
+        }
+    }
+
+    fn apply_tool_result(
+        &mut self,
+        seq: i64,
+        step: StepContext,
+        surface: SurfaceOp,
+        call_id: &str,
+        execution: ExecutionState,
+        output: SharedText,
+    ) {
+        self.note_step_opt(step.turn, step.step);
+        self.replace_surface(surface);
+        if self.tool_positions.contains_key(call_id) {
+            self.results
+                .insert(call_id.to_owned(), SourcedResult { seq });
+            if let Some(call) = self.tool_mut(call_id) {
+                call.execution = execution;
+                call.output = Some(output);
+            }
+        }
+    }
+
+    fn begin_turn(&mut self, turn: u32) -> bool {
+        if self.current_turn == Some(turn)
+            || self.current_turn.is_some_and(|current| turn < current)
+            || self.last_ended_turn.is_some_and(|ended| turn <= ended)
+        {
+            return false;
+        }
+        self.current_turn = Some(turn);
+        self.max_step = 0;
+        true
+    }
+
+    fn end_turn(&mut self, turn: u32) -> bool {
+        if self.last_ended_turn.is_some_and(|ended| turn <= ended)
+            || self.current_turn.is_some_and(|current| turn < current)
+        {
+            return false;
+        }
+        self.last_ended_turn = Some(self.last_ended_turn.map_or(turn, |ended| ended.max(turn)));
+        if self.current_turn.is_none_or(|current| current <= turn) {
+            self.current_turn = None;
+            self.max_step = 0;
+        }
+        true
+    }
+
+    /// A late settlement for a closed Turn still belongs to its own Turn, but
+    /// must not revive the active card or overwrite the current step count.
+    fn note_step(&mut self, turn: u32, step: u32) {
+        if self.last_ended_turn.is_some_and(|ended| turn <= ended) {
+            return;
+        }
+        match self.current_turn {
+            Some(current) if turn < current => return,
+            Some(current) if turn == current => {}
+            _ => {
+                self.current_turn = Some(turn);
+                self.max_step = 0;
+            }
+        }
+        self.max_step = self.max_step.max(step);
+    }
+
+    fn note_step_opt(&mut self, turn: Option<u32>, step: Option<u32>) {
+        if let (Some(turn), Some(step)) = (turn, step) {
+            self.note_step(turn, step);
+        }
     }
 
     fn replace_surface(&mut self, surface: SurfaceOp) -> Option<usize> {
@@ -384,19 +502,26 @@ impl ProjectionState {
         Some(index)
     }
 
-    fn insert_message(&mut self, replacement: Option<usize>, seq: i64, item: Option<TimelineItem>) {
+    fn insert_message(
+        &mut self,
+        replacement: Option<usize>,
+        seq: i64,
+        turn: Option<u32>,
+        item: Option<TimelineItem>,
+    ) {
         let Some(item) = item else {
             return;
         };
         if let Some(index) = replacement {
-            self.items.insert(index, SourcedItem { seq, item });
+            self.items.insert(index, SourcedItem { seq, turn, item });
             self.rebuild_indexes();
         } else if let Some(index) = self.message_positions.get(&item.stable_id()).copied() {
             self.items[index].item = item;
+            self.items[index].turn = turn.or(self.items[index].turn);
         } else {
             self.message_positions
                 .insert(item.stable_id(), self.items.len());
-            self.items.push(SourcedItem { seq, item });
+            self.items.push(SourcedItem { seq, turn, item });
         }
     }
 
@@ -485,7 +610,45 @@ impl ProjectionState {
 #[derive(Clone)]
 struct SourcedItem {
     seq: i64,
+    turn: Option<u32>,
     item: TimelineItem,
+}
+
+/// Group the bounded item window into contiguous Turn ranges. Leading items
+/// without a Turn (a snapshot window can start mid-turn, and user messages do
+/// not carry the Host's Turn field) take the first known Turn; interior gaps
+/// take the previous one.
+fn turn_spans(items: &[SourcedItem]) -> Vec<TurnSpan> {
+    let first_known = items.iter().find_map(|entry| entry.turn);
+    let mut spans: Vec<TurnSpan> = Vec::new();
+    let mut current: Option<u32> = None;
+    let mut start = 0;
+    for (index, entry) in items.iter().enumerate() {
+        let turn = entry.turn.or(current).or(first_known);
+        match (current, turn) {
+            (Some(current), Some(turn)) if current == turn => {}
+            (_, Some(turn)) => {
+                if let Some(previous) = current {
+                    spans.push(TurnSpan {
+                        number: previous,
+                        start,
+                        len: index - start,
+                    });
+                }
+                current = Some(turn);
+                start = index;
+            }
+            (_, None) => {}
+        }
+    }
+    if let Some(number) = current {
+        spans.push(TurnSpan {
+            number,
+            start,
+            len: items.len() - start,
+        });
+    }
+    spans
 }
 
 struct SourcedResult {
@@ -502,6 +665,12 @@ struct ApprovalAudit {
 }
 
 #[derive(Clone, Copy)]
+struct StepContext {
+    turn: Option<u32>,
+    step: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
 enum SurfaceOp {
     Append,
     Replace { start: i64, end: i64 },
@@ -511,22 +680,37 @@ enum DomainEvent {
     Ignored,
     Title(String),
     ModelSelected(ModelSelection),
-    TurnStart,
+    TurnStart {
+        turn: u32,
+    },
     TurnEnd {
+        turn: u32,
         execution: ExecutionState,
         seq: i64,
     },
+    /// A step boundary or an attempt that never produced a visible message;
+    /// counted for the active Turn header but not rendered.
+    Step {
+        turn: u32,
+        step: u32,
+    },
     Message {
         seq: i64,
+        turn: Option<u32>,
+        step: Option<u32>,
         surface: SurfaceOp,
         item: Option<TimelineItem>,
     },
     ToolCall {
         seq: i64,
+        turn: Option<u32>,
+        step: Option<u32>,
         call: ToolCallProjection,
     },
     ToolResult {
         seq: i64,
+        turn: Option<u32>,
+        step: Option<u32>,
         surface: SurfaceOp,
         call_id: String,
         execution: ExecutionState,
@@ -548,6 +732,26 @@ fn parse_events(events: &[Value], key: &SessionKey) -> ClientResult<Vec<DomainEv
     events.iter().map(|event| parse_event(event, key)).collect()
 }
 
+fn event_turn_step(event: &Value) -> ClientResult<(Option<u32>, Option<u32>)> {
+    let turn = event.pointer("/data/turn").map(value_u32).transpose()?;
+    let step = event.pointer("/data/step").map(value_u32).transpose()?;
+    Ok((turn, step))
+}
+
+fn required_event_turn(event: &Value, message: &'static str) -> ClientResult<u32> {
+    event
+        .pointer("/data/turn")
+        .ok_or(ClientError::Protocol(message))
+        .and_then(value_u32)
+}
+
+fn value_u32(value: &Value) -> ClientResult<u32> {
+    let number = value.as_u64().ok_or(ClientError::Protocol(
+        "Turn metadata was not a non-negative integer",
+    ))?;
+    u32::try_from(number).map_err(|_| ClientError::Protocol("Turn metadata exceeded u32"))
+}
+
 fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent> {
     match event.get("type").and_then(Value::as_str) {
         Some("session/title") => Ok(DomainEvent::Title(
@@ -563,10 +767,14 @@ fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent>
         Some("model/selection") => Ok(DomainEvent::ModelSelected(parse_model_selection(
             &event["data"],
         )?)),
-        Some("turn/start") => Ok(DomainEvent::TurnStart),
+        Some("turn/start") => Ok(DomainEvent::TurnStart {
+            turn: required_event_turn(event, "Turn start omitted its turn")?,
+        }),
         Some("turn/end") => parse_turn_end(event),
         Some("user/message") => Ok(DomainEvent::Message {
             seq: event_seq(event)?,
+            turn: None,
+            step: None,
             surface: surface_op(event)?,
             item: human_message(
                 event
@@ -574,35 +782,27 @@ fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent>
                     .ok_or(ClientError::Protocol("User message omitted its payload"))?,
             )?,
         }),
-        Some("assistant/message") => Ok(DomainEvent::Message {
-            seq: event_seq(event)?,
-            surface: surface_op(event)?,
-            item: assistant_message(event.pointer("/data/message").ok_or(
-                ClientError::Protocol("Assistant message omitted its message"),
-            )?)?,
-        }),
-        Some("tool/call") => {
-            let data = event
-                .get("data")
-                .ok_or(ClientError::Protocol("Tool call omitted its payload"))?;
-            let call_id = required_string(data, "callId", "Tool call omitted callId")?;
-            let call = ToolCallProjection {
-                key: ToolCallKey {
-                    session: session.clone(),
-                    call_id: call_id.to_owned(),
-                },
-                title: required_string(data, "name", "Tool call omitted its name")?.into(),
-                arguments: required_string(data, "arguments", "Tool call omitted its arguments")?
-                    .into(),
-                cwd: None,
-                reason: None,
-                execution: ExecutionState::Unknown,
-                approval: ApprovalState::NotRequested,
-                output: None,
-            };
-            Ok(DomainEvent::ToolCall {
+        Some("assistant/message") => {
+            let (turn, step) = event_turn_step(event)?;
+            Ok(DomainEvent::Message {
                 seq: event_seq(event)?,
-                call,
+                turn,
+                step,
+                surface: surface_op(event)?,
+                item: assistant_message(event.pointer("/data/message").ok_or(
+                    ClientError::Protocol("Assistant message omitted its message"),
+                )?)?,
+            })
+        }
+        Some("tool/call") => parse_tool_call(event, session),
+        Some(
+            "step/start" | "step/end" | "assistant/attempt" | "developer/message"
+            | "system/message",
+        ) => {
+            let (turn, step) = event_turn_step(event)?;
+            Ok(match (turn, step) {
+                (Some(turn), Some(step)) => DomainEvent::Step { turn, step },
+                _ => DomainEvent::Ignored,
             })
         }
         Some("tool/result") => parse_tool_result(event),
@@ -640,12 +840,40 @@ fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent>
     }
 }
 
+fn parse_tool_call(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent> {
+    let data = event
+        .get("data")
+        .ok_or(ClientError::Protocol("Tool call omitted its payload"))?;
+    let (turn, step) = event_turn_step(event)?;
+    let call_id = required_string(data, "callId", "Tool call omitted callId")?;
+    let call = ToolCallProjection {
+        key: ToolCallKey {
+            session: session.clone(),
+            call_id: call_id.to_owned(),
+        },
+        title: required_string(data, "name", "Tool call omitted its name")?.into(),
+        arguments: required_string(data, "arguments", "Tool call omitted its arguments")?.into(),
+        cwd: None,
+        reason: None,
+        execution: ExecutionState::Unknown,
+        approval: ApprovalState::NotRequested,
+        output: None,
+    };
+    Ok(DomainEvent::ToolCall {
+        seq: event_seq(event)?,
+        turn,
+        step,
+        call,
+    })
+}
+
 fn parse_turn_end(event: &Value) -> ClientResult<DomainEvent> {
     let kind = event
         .pointer("/data/reason/kind")
         .and_then(Value::as_str)
         .ok_or(ClientError::Protocol("Turn end omitted its reason"))?;
     Ok(DomainEvent::TurnEnd {
+        turn: required_event_turn(event, "Turn end omitted its turn")?,
         seq: event_seq(event)?,
         execution: match kind {
             "completed" => ExecutionState::Succeeded,
@@ -658,6 +886,7 @@ fn parse_turn_end(event: &Value) -> ClientResult<DomainEvent> {
 }
 
 fn parse_tool_result(event: &Value) -> ClientResult<DomainEvent> {
+    let (turn, step) = event_turn_step(event)?;
     let data = event
         .get("data")
         .ok_or(ClientError::Protocol("Tool result omitted its payload"))?;
@@ -692,6 +921,8 @@ fn parse_tool_result(event: &Value) -> ClientResult<DomainEvent> {
     };
     Ok(DomainEvent::ToolResult {
         seq: event_seq(event)?,
+        turn,
+        step,
         surface: surface_op(event)?,
         call_id: call_id.to_owned(),
         execution,
@@ -1046,6 +1277,54 @@ mod tests {
         )
     }
 
+    fn turn_start_at(seq: i64, turn: u32) -> Value {
+        event(seq, "turn/start", json!({ "turn": turn }))
+    }
+
+    fn turn_end_at(seq: i64, turn: u32, kind: &str) -> Value {
+        event(
+            seq,
+            "turn/end",
+            json!({ "turn": turn, "reason": { "kind": kind } }),
+        )
+    }
+
+    fn step_start(seq: i64, turn: u32, step: u32) -> Value {
+        event(seq, "step/start", json!({ "turn": turn, "step": step }))
+    }
+
+    fn assistant_at(seq: i64, turn: u32, step: u32, id: &str, text: &str) -> Value {
+        surface(
+            seq,
+            "assistant/message",
+            json!({
+                "turn": turn,
+                "step": step,
+                "message": {
+                    "id": id,
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": text }],
+                    "source": { "kind": "model", "provider": "provider", "model": "model" },
+                },
+                "stream": [],
+            }),
+        )
+    }
+
+    fn tool_call_at(seq: i64, turn: u32, step: u32, call_id: &str) -> Value {
+        event(
+            seq,
+            "tool/call",
+            json!({
+                "turn": turn,
+                "step": step,
+                "callId": call_id,
+                "name": "bash",
+                "arguments": "{\"command\":\"pwd\"}",
+            }),
+        )
+    }
+
     fn snapshot(
         events: &[Value],
         cursor: i64,
@@ -1237,6 +1516,141 @@ mod tests {
         assert!(projection.models.is_empty());
         assert_eq!(projection.queue, Vec::new());
         assert_eq!(projection.stats, StatsInput::default());
+    }
+
+    #[test]
+    fn turns_group_items_and_track_active_steps() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(&[], -1, None, true, false))
+            .unwrap();
+        for event in [
+            turn_start_at(0, 1),
+            user(1, "user-1", "first"),
+            assistant_at(2, 1, 1, "assistant-1", "one"),
+            tool_call_at(3, 1, 1, "call-1"),
+            turn_end_at(4, 1, "completed"),
+            turn_start_at(5, 2),
+            user(6, "user-2", "second"),
+            assistant_at(7, 2, 1, "assistant-2", "two"),
+        ] {
+            reducer.apply(&frame(event)).unwrap();
+        }
+        let projection = reducer.projection();
+        assert_eq!(projection.turns.len(), 2);
+        assert_eq!(
+            projection.turns[0],
+            TurnSpan {
+                number: 1,
+                start: 0,
+                len: 3,
+            }
+        );
+        assert_eq!(
+            projection.turns[1],
+            TurnSpan {
+                number: 2,
+                start: 3,
+                len: 2,
+            }
+        );
+        assert_eq!(
+            projection.active_turn,
+            Some(ActiveTurn {
+                number: 2,
+                steps: 1,
+            })
+        );
+
+        reducer.apply(&frame(step_start(8, 2, 2))).unwrap();
+        assert_eq!(
+            reducer.projection().active_turn,
+            Some(ActiveTurn {
+                number: 2,
+                steps: 2,
+            })
+        );
+
+        reducer
+            .apply(&frame(turn_end_at(9, 2, "completed")))
+            .unwrap();
+        // A late settlement for the closed Turn joins its range without
+        // reviving the active card.
+        reducer
+            .apply(&frame(assistant_at(10, 2, 2, "assistant-late", "late")))
+            .unwrap();
+        let projection = reducer.projection();
+        assert_eq!(projection.active_turn, None);
+        assert_eq!(projection.turns.last().unwrap().len, 3);
+        assert_eq!(projection.items.len(), 6);
+    }
+
+    #[test]
+    fn a_late_turn_end_does_not_close_the_newer_turn() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(&[], -1, None, true, false))
+            .unwrap();
+        for event in [
+            turn_start_at(0, 1),
+            user(1, "user-1", "first"),
+            turn_start_at(2, 2),
+            user(3, "user-2", "second"),
+        ] {
+            reducer.apply(&frame(event)).unwrap();
+        }
+        reducer
+            .apply(&frame(turn_end_at(4, 1, "completed")))
+            .unwrap();
+        let projection = reducer.projection();
+        assert_eq!(projection.execution, ExecutionState::Running);
+        assert_eq!(
+            projection.active_turn,
+            Some(ActiveTurn {
+                number: 2,
+                steps: 0,
+            })
+        );
+
+        reducer
+            .apply(&frame(turn_end_at(5, 2, "completed")))
+            .unwrap();
+        let projection = reducer.projection();
+        assert_eq!(projection.execution, ExecutionState::Succeeded);
+        assert_eq!(projection.active_turn, None);
+    }
+
+    #[test]
+    fn a_window_starting_mid_turn_backfills_leading_messages() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(
+                &[
+                    user(0, "leading", "leading"),
+                    assistant_at(1, 7, 2, "mid", "mid-turn"),
+                ],
+                1,
+                None,
+                false,
+                false,
+            ))
+            .unwrap();
+        let projection = reducer.projection();
+        assert_eq!(
+            projection.turns.as_slice(),
+            &[TurnSpan {
+                number: 7,
+                start: 0,
+                len: 2,
+            }]
+        );
+        assert_eq!(
+            projection.active_turn,
+            Some(ActiveTurn {
+                number: 7,
+                steps: 2,
+            })
+        );
     }
 
     #[test]
