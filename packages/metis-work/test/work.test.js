@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -17,12 +17,13 @@ import {
   releaseWork,
   storePaths,
   submitWork,
+  userConfigPath,
   validate,
   writeCycle,
   writeItem,
 } from "../lib/index.js";
 
-process.env["METIS_CONFIG_HOME"] = mkdtempSync(
+process.env["METIS_HOME"] = mkdtempSync(
   join(tmpdir(), "metis-work-config-"),
 );
 
@@ -98,6 +99,22 @@ function cleanups(...directories) {
     }
   };
 }
+
+test("the default host root is ~/.metis", () => {
+  const saved = process.env["METIS_HOME"];
+  delete process.env["METIS_HOME"];
+  try {
+    const root = repo();
+    const home = join(homedir(), ".metis");
+    assert.equal(
+      storePaths(root).directory,
+      join(home, "work", projectKey(root)),
+    );
+    assert.equal(userConfigPath(), join(home, "config.toml"));
+  } finally {
+    process.env["METIS_HOME"] = saved;
+  }
+});
 
 test("phases follow dependencies and receipts, and go stale with invalidates", () => {
   const root = repo();

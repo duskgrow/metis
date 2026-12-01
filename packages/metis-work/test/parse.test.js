@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { decideWork, formatItem, parseItemText, readItem, storePaths, writeItem } from "../lib/index.js";
 
-process.env["METIS_CONFIG_HOME"] = mkdtempSync(
+process.env["METIS_HOME"] = mkdtempSync(
   join(tmpdir(), "metis-work-parse-config-"),
 );
 

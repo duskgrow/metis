@@ -24,7 +24,7 @@ core 不 import dsh。`Vcs`（git 查询）与 `CommandRunner`（执行 check）
 ### 定位
 
 ```
-<state-root>/metis/work/<projectKey>/
+~/.metis/work/<projectKey>/
   project.toml      身份与集成分支
   config.toml       词汇与策略（项目级）
   items/<id>.toml   判断
@@ -32,8 +32,8 @@ core 不 import dsh。`Vcs`（git 查询）与 `CommandRunner`（执行 check）
   events.jsonl      claim / heartbeat / checkpoint / submit / release / expire
 ```
 
-`<state-root>` 依次取 `METIS_STATE_HOME`、`XDG_STATE_HOME`、`LOCALAPPDATA`、
-`~/.local/state`。
+宿主根固定为 `~/.metis`，`METIS_HOME` 可整体覆盖。Metis 的其他宿主数据也在同一个根
+下：workbench 会话在 `runs/`，用户级配置是 `config.toml`。
 
 `projectKey` 是 git common directory 真实路径的 sha256 前 16 位：主 worktree 与所有
 linked worktree 得到同一个 key，因此同一份判断和同一份租约。运行态路径只允许来自
