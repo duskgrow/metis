@@ -29,11 +29,13 @@ Metis 的需求散落在 ADR 的「下一步」、`product-scope.md` 的勾选�
 ## store 在哪
 
 ```
-<state-root>/metis/work/<projectKey>/
+~/.metis/work/<projectKey>/
 ```
 
-`<state-root>` 取 `METIS_STATE_HOME`、`XDG_STATE_HOME`、`LOCALAPPDATA`、`~/.local/state`
-之一。`projectKey` 来自 git common directory 的真实路径，所以主 worktree 和所有 linked
+Metis 在宿主上只有一个根 `~/.metis`：账本在 `work/<projectKey>/`，workbench 会话在
+`runs/`，用户级配置是 `config.toml`。`METIS_HOME` 可以整体改根。
+
+`projectKey` 来自 git common directory 的真实路径，所以主 worktree 和所有 linked
 worktree 共用同一份判断与租约。仓库移动会换 key，可由 remote 重新关联。
 
 ## 阶段

@@ -10,9 +10,9 @@ export { appendEvent, readRuntime, runtimeDirectory } from "./runtime.js";
 export {
   DEFAULT_CONFIG,
   ensureStore,
+  metisHome,
   readConfig,
   readProject,
-  stateHome,
   storeDirectory,
   storePaths,
   userConfigPath,

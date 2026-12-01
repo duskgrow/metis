@@ -1,10 +1,13 @@
 /**
  * Store location and configuration.
  *
- * Everything the ledger owns lives under `<state-root>/metis/work/<projectKey>/`,
- * never inside the project. Runtime paths come from the user level and the
- * environment only: a project must not be able to redirect the lease log into a
- * repository, where two machines would then fight over one file.
+ * Everything Metis owns on the host lives under a single root, `~/.metis`:
+ * `work/<projectKey>/` for a ledger, `runs/` for workbench sessions,
+ * `config.toml` for user-level policy. One root, semantic subdirectories.
+ *
+ * Runtime paths come from the user level and the environment only: a project
+ * must not be able to redirect the lease log into a repository, where two
+ * machines would then fight over one file.
  */
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -35,36 +38,14 @@ export interface StorePaths {
   readonly config: string;
 }
 
-export function stateHome(): string {
-  if (process.env["METIS_STATE_HOME"] !== undefined) {
-    return resolve(process.env["METIS_STATE_HOME"]);
-  }
-  if (process.env["XDG_STATE_HOME"] !== undefined) {
-    return resolve(process.env["XDG_STATE_HOME"]);
-  }
-  if (process.env["LOCALAPPDATA"] !== undefined) {
-    return resolve(process.env["LOCALAPPDATA"]);
-  }
-  return resolve(homedir(), ".local", "state");
-}
-
-export function configHome(): string {
-  if (process.env["METIS_CONFIG_HOME"] !== undefined) {
-    return resolve(process.env["METIS_CONFIG_HOME"]);
-  }
-  if (process.env["XDG_CONFIG_HOME"] !== undefined) {
-    return resolve(process.env["XDG_CONFIG_HOME"]);
-  }
-  return resolve(homedir(), ".config");
+export function metisHome(): string {
+  const override = process.env["METIS_HOME"];
+  if (override !== undefined && override !== "") return resolve(override);
+  return resolve(homedir(), ".metis");
 }
 
 export function storeDirectory(projectRoot: string, override?: string): string {
-  return join(
-    override ?? stateHome(),
-    "metis",
-    "work",
-    projectKey(projectRoot),
-  );
+  return override ?? join(metisHome(), "work", projectKey(projectRoot));
 }
 
 export function storePaths(
@@ -84,7 +65,7 @@ export function storePaths(
 }
 
 export function userConfigPath(): string {
-  return join(configHome(), "metis", "work.toml");
+  return join(metisHome(), "config.toml");
 }
 
 function readRecord(path: string): TomlRecord | null {

@@ -190,15 +190,22 @@ impl HostLayout {
 fn workbench_session_config() -> metis::Result<metis::session_transport::LocalSessionConfig> {
     let packaged = HostLayout::locate()?;
     let project_path = std::env::current_dir().map_err(metis::Error::RuntimeLocate)?;
-    let user_home = std::env::home_dir().ok_or_else(|| {
-        metis::Error::RuntimeLocate(io::Error::new(
-            io::ErrorKind::NotFound,
-            "the user home directory is unavailable",
-        ))
-    })?;
+    // One host root for everything Metis owns: `~/.metis` unless METIS_HOME
+    // says otherwise, matching the ledger's resolution in @metis/work.
+    let metis_home = match std::env::var_os("METIS_HOME") {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => std::env::home_dir()
+            .ok_or_else(|| {
+                metis::Error::RuntimeLocate(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the user home directory is unavailable",
+                ))
+            })?
+            .join(".metis"),
+    };
     // Each launch atomically creates and later removes a child run directory;
     // the stable parent is only a container, never shared Host state.
-    let home = user_home.join(".metis").join("workbench-runs");
+    let home = metis_home.join("runs");
     Ok(metis::session_transport::LocalSessionConfig {
         runtime: metis::runtime::DshRuntimeConfig {
             metis_executable: packaged.executable,
