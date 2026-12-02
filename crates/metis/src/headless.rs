@@ -27,6 +27,8 @@ pub const HOST_LOCK_FILE_NAME: &str = "host.lock";
 pub const CONNECTION_FILE_NAME: &str = "connection.json";
 /// Name of the marker created in each secured Host state root.
 pub const STATE_ROOT_MARKER_NAME: &str = ".metis-state-root";
+/// Short-lived layout negotiation lock, keyed only by canonical Host home.
+const LAYOUT_LOCK_FILE_NAME: &str = ".metis-layout.lock";
 #[cfg(windows)]
 const CREDENTIALS_FILE_NAME: &str = "credentials.yaml";
 
@@ -145,9 +147,70 @@ fn state_root_marker(root: &Path) -> PathBuf {
     root.join(STATE_ROOT_MARKER_NAME)
 }
 
-fn ensure_state_root_marker(root: &Path) -> Result<()> {
+fn open_private_lock(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let lock = options.open(path).map_err(|source| Error::RuntimePrepare {
+        path: path.to_owned(),
+        source,
+    })?;
+    secure_private_path(path).map_err(|source| Error::RuntimePrepare {
+        path: path.to_owned(),
+        source,
+    })?;
+    Ok(lock)
+}
+
+struct LayoutNegotiationGuard {
+    _file: File,
+}
+
+impl LayoutNegotiationGuard {
+    fn acquire(home: &Path) -> Result<Self> {
+        let path = home.join(LAYOUT_LOCK_FILE_NAME);
+        let file = open_private_lock(&path)?;
+        file.lock()
+            .map_err(|source| Error::RuntimePrepare { path, source })?;
+        Ok(Self { _file: file })
+    }
+}
+
+struct StateRootMarker {
+    path: PathBuf,
+    created: bool,
+    committed: bool,
+}
+
+impl StateRootMarker {
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for StateRootMarker {
+    fn drop(&mut self) {
+        if self.created
+            && !self.committed
+            && let Err(error) = fs::remove_file(&self.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                %error,
+                path = %self.path.display(),
+                "failed to roll back an uncommitted Host state-root marker"
+            );
+        }
+    }
+}
+
+fn ensure_state_root_marker(root: &Path) -> Result<StateRootMarker> {
     let marker = state_root_marker(root);
-    let result = (|| {
+    let result = (|| -> std::result::Result<StateRootMarker, io::Error> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -155,8 +218,8 @@ fn ensure_state_root_marker(root: &Path) -> Result<()> {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
-        match options.open(&marker) {
-            Ok(_) => {}
+        let created = match options.open(&marker) {
+            Ok(_) => true,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 let metadata = fs::symlink_metadata(&marker)?;
                 if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
@@ -165,10 +228,17 @@ fn ensure_state_root_marker(root: &Path) -> Result<()> {
                         "the Metis state-root marker is not a regular file",
                     ));
                 }
+                false
             }
             Err(error) => return Err(error),
-        }
-        secure_private_path(&marker)
+        };
+        let state = StateRootMarker {
+            path: marker.clone(),
+            created,
+            committed: false,
+        };
+        secure_private_path(&marker)?;
+        Ok(state)
     })();
     result.map_err(|source| Error::RuntimePrepare {
         path: marker,
@@ -197,11 +267,12 @@ fn resolve_state_root(home: &Path, root_kind: HostStateRoot) -> Result<PathBuf> 
             .to_owned(),
         HostStateRoot::DedicatedHome => home.to_owned(),
     };
-    if root_kind == HostStateRoot::DedicatedHome
-        && home.file_name() == Some(std::ffi::OsStr::new(HOST_HOME_NAME))
-        && let Some(parent) = home.parent()
-    {
-        match fs::symlink_metadata(state_root_marker(parent)) {
+    let conflicting_marker = match root_kind {
+        HostStateRoot::DedicatedParent => Some(state_root_marker(home)),
+        HostStateRoot::DedicatedHome => home.parent().map(state_root_marker),
+    };
+    if let Some(marker) = conflicting_marker {
+        match fs::symlink_metadata(&marker) {
             Ok(_) => {
                 return Err(Error::RuntimePrepare {
                     path: home.to_owned(),
@@ -223,7 +294,7 @@ fn resolve_state_root(home: &Path, root_kind: HostStateRoot) -> Result<PathBuf> 
     Ok(root)
 }
 
-fn prepare_state_root(home: &Path, state_root: &Path) -> Result<()> {
+fn prepare_state_root(home: &Path, state_root: &Path) -> Result<StateRootMarker> {
     // Secure the designated root before dsh can create credentials or their
     // temporary files. DedicatedHome never targets its arbitrary parent.
     secure_private_path(state_root).map_err(|source| Error::RuntimePrepare {
@@ -231,30 +302,12 @@ fn prepare_state_root(home: &Path, state_root: &Path) -> Result<()> {
         source,
     })?;
     if state_root != home {
-        match fs::symlink_metadata(state_root_marker(home)) {
-            Ok(_) => {
-                return Err(Error::RuntimePrepare {
-                    path: home.to_owned(),
-                    source: io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "a fixed Host home cannot also be a dedicated state root",
-                    ),
-                });
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(Error::RuntimePrepare {
-                    path: home.to_owned(),
-                    source,
-                });
-            }
-        }
         secure_private_path(home).map_err(|source| Error::RuntimePrepare {
             path: home.to_owned(),
             source,
         })?;
     }
-    ensure_state_root_marker(state_root)?;
+    let marker = ensure_state_root_marker(state_root)?;
 
     #[cfg(windows)]
     {
@@ -286,7 +339,7 @@ fn prepare_state_root(home: &Path, state_root: &Path) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(marker)
 }
 
 /// The lifecycle that owns the running Host.
@@ -324,6 +377,15 @@ impl HostState {
     }
 
     pub(crate) fn acquire_with_root(home: &Path, root_kind: HostStateRoot) -> Result<Self> {
+        Self::acquire_with_root_inner(home, root_kind, || {}, || {})
+    }
+
+    fn acquire_with_root_inner(
+        home: &Path,
+        root_kind: HostStateRoot,
+        before_negotiation: impl FnOnce(),
+        after_negotiation: impl FnOnce(),
+    ) -> Result<Self> {
         fs::create_dir_all(home).map_err(|source| Error::RuntimePrepare {
             path: home.to_owned(),
             source,
@@ -334,27 +396,17 @@ impl HostState {
                 source,
             }
         })?);
+        before_negotiation();
+        // Layout selection and marker installation are serialized independently
+        // of the selected root. The contractual root lock is acquired before this
+        // short-lived guard is released, and owns the actual Host lifetime.
+        let negotiation = LayoutNegotiationGuard::acquire(&home)?;
+        after_negotiation();
         let state_root = resolve_state_root(&home, root_kind)?;
-        prepare_state_root(&home, &state_root)?;
+        let marker = prepare_state_root(&home, &state_root)?;
 
         let lock_path = state_root.join(HOST_LOCK_FILE_NAME);
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let lock = options
-            .open(&lock_path)
-            .map_err(|source| Error::RuntimePrepare {
-                path: lock_path.clone(),
-                source,
-            })?;
-        secure_private_path(&lock_path).map_err(|source| Error::RuntimePrepare {
-            path: lock_path.clone(),
-            source,
-        })?;
+        let lock = open_private_lock(&lock_path)?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -381,6 +433,8 @@ impl HostState {
                 });
             }
         }
+        marker.commit();
+        drop(negotiation);
         Ok(Self {
             home,
             #[cfg(windows)]
@@ -714,7 +768,12 @@ mod tests {
     use std::{
         fs,
         path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
         time::{Duration, UNIX_EPOCH},
     };
 
@@ -875,6 +934,155 @@ mod tests {
         let error = super::HostState::acquire(&other)
             .expect_err("fixed layout must not bypass the dedicated lock");
         assert!(matches!(error, crate::Error::RuntimePrepare { .. }));
+        drop(dedicated);
+
+        let arbitrary = directory.0.join("arbitrary-name");
+        let fixed = super::HostState::acquire(&arbitrary).expect("acquire arbitrary fixed home");
+        let error =
+            super::HostState::acquire_with_root(&arbitrary, super::HostStateRoot::DedicatedHome)
+                .expect_err("fixed layout detection must not depend on the home name");
+        assert!(matches!(error, crate::Error::RuntimePrepare { .. }));
+        drop(fixed);
+    }
+
+    fn publish_acquired_state(
+        root_kind: super::HostStateRoot,
+        mut state: super::HostState,
+    ) -> crate::Result<super::HostState> {
+        // Acquisition is the sole gate into dsh startup. Publish through the
+        // real atomic writer to prove the loser cannot delete or replace the
+        // winner's connection document.
+        let (instance, mode) = match root_kind {
+            super::HostStateRoot::DedicatedParent => (1, super::HostMode::Service),
+            super::HostStateRoot::DedicatedHome => (2, super::HostMode::Private),
+        };
+        super::write_connection_file(
+            &state.connection_file,
+            "http://127.0.0.1:1234/",
+            "http://127.0.0.1:1234/connect?credential=test",
+            4_242,
+            instance,
+            mode,
+            UNIX_EPOCH,
+        )?;
+        state.published = true;
+        Ok(state)
+    }
+
+    #[test]
+    fn first_concurrent_fixed_and_dedicated_layouts_negotiate_one_owner() {
+        let directory = temporary_directory();
+        let root = directory.0.join("state");
+        let home = root.join(super::HOST_HOME_NAME);
+        fs::create_dir_all(&home).expect("create first-start Host home");
+        let connection = home.join(super::CONNECTION_FILE_NAME);
+        fs::write(&connection, "stale connection").expect("write stale connection");
+
+        let ready = Arc::new(Barrier::new(2));
+        let release_first = Arc::new(Barrier::new(2));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (locking_sender, locking_receiver) = mpsc::channel();
+        let (negotiated_sender, negotiated_receiver) = mpsc::channel();
+        let start = |root_kind| {
+            let home = home.clone();
+            let ready = Arc::clone(&ready);
+            let release_first = Arc::clone(&release_first);
+            let entered = Arc::clone(&entered);
+            let locking_sender = locking_sender.clone();
+            let negotiated_sender = negotiated_sender.clone();
+            thread::spawn(move || {
+                let outcome = super::HostState::acquire_with_root_inner(
+                    &home,
+                    root_kind,
+                    || {
+                        locking_sender.send(root_kind).expect("report lock attempt");
+                        ready.wait();
+                    },
+                    || {
+                        let order = entered.fetch_add(1, Ordering::AcqRel);
+                        negotiated_sender
+                            .send(root_kind)
+                            .expect("report negotiated layout");
+                        if order == 0 {
+                            release_first.wait();
+                        }
+                    },
+                )
+                .and_then(|state| publish_acquired_state(root_kind, state));
+                (root_kind, outcome)
+            })
+        };
+        let fixed = start(super::HostStateRoot::DedicatedParent);
+        let dedicated = start(super::HostStateRoot::DedicatedHome);
+
+        for _ in 0..2 {
+            locking_receiver
+                .recv_timeout(Duration::from_secs(1))
+                .expect("both layouts reach the first-start negotiation");
+        }
+        negotiated_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("one layout enters the critical section");
+        assert!(
+            negotiated_receiver.try_recv().is_err(),
+            "the other layout entered before negotiation was released"
+        );
+        release_first.wait();
+
+        let results = [
+            fixed.join().expect("join fixed layout"),
+            dedicated.join().expect("join dedicated layout"),
+        ];
+        let mut owners = Vec::new();
+        let mut failures = Vec::new();
+        for (root_kind, outcome) in results {
+            match outcome {
+                Ok(state) => owners.push((root_kind, state)),
+                Err(error) => failures.push((root_kind, error)),
+            }
+        }
+        assert_eq!(owners.len(), 1, "exactly one layout may enter dsh");
+        assert_eq!(failures.len(), 1, "the competing layout must fail");
+        match &failures[0].1 {
+            crate::Error::RuntimePrepare { source, .. } => {
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+                assert!(source.to_string().contains("fixed Host home"));
+            }
+            crate::Error::RuntimeAlreadyRunning { .. } => {}
+            error => panic!("unexpected layout negotiation failure: {error}"),
+        }
+        assert!(owners[0].1.published);
+        let published: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(&connection).expect("winner connection survives"),
+        )
+        .expect("winner published complete JSON");
+        assert_eq!(published["pid"], 4_242);
+        assert_ne!(
+            root.join(super::STATE_ROOT_MARKER_NAME).exists(),
+            home.join(super::STATE_ROOT_MARKER_NAME).exists(),
+            "exactly one layout marker may be committed"
+        );
+    }
+
+    #[test]
+    fn failed_layout_negotiation_rolls_back_a_new_marker() {
+        let directory = temporary_directory();
+        let root = directory.0.join("state");
+        let home = root.join(super::HOST_HOME_NAME);
+        fs::create_dir_all(&home).expect("create Host home");
+        let lock = super::open_private_lock(&root.join(super::HOST_LOCK_FILE_NAME))
+            .expect("create external root owner");
+        lock.lock().expect("hold external root ownership");
+
+        let error = super::HostState::acquire(&home).expect_err("root owner excludes fixed start");
+        assert!(matches!(error, crate::Error::RuntimeAlreadyRunning { .. }));
+        assert!(!root.join(super::STATE_ROOT_MARKER_NAME).exists());
+        drop(lock);
+
+        let dedicated =
+            super::HostState::acquire_with_root(&home, super::HostStateRoot::DedicatedHome)
+                .expect("failed fixed negotiation does not pin the layout");
+        assert!(home.join(super::STATE_ROOT_MARKER_NAME).is_file());
         drop(dedicated);
     }
 
