@@ -11,12 +11,17 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     thread,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
+
+#[path = "host_discovery.rs"]
+pub mod host_discovery;
+
+pub use host_discovery::LocalHostRegistry;
 
 use crate::{
     client::{
@@ -34,9 +39,9 @@ const COMMAND_CAPACITY: usize = 16;
 /// Snapshot budget for the visible Session window.
 const FOLLOW_MESSAGE_LIMIT: u64 = 200;
 
-/// Everything needed to prepare the local Workbench's private Host and first
-/// project-attached Session. Construction is blocking; graphical callers run it
-/// on a background executor.
+/// Everything needed to attach to or start the local Workbench Host and prepare
+/// the first project-attached Session. Construction is blocking; graphical
+/// callers run it on a background executor.
 #[derive(Clone, Debug)]
 pub struct LocalSessionConfig {
     pub runtime: DshRuntimeConfig,
@@ -45,16 +50,31 @@ pub struct LocalSessionConfig {
     pub started_at: SystemTime,
 }
 
-/// A running local Host with its first Session ready for a dedicated transport.
-/// The authentication URL remains private and is never included in diagnostics.
+/// A project Session bound to a shared local Host. Each window owns one handle;
+/// only the last handle can stop a desktop-owned private Host.
 pub struct LocalSession {
-    runtime: DshRuntime,
-    client: LocalProjectClient,
+    shared: Option<Arc<SharedHost>>,
     project: Project,
     session_id: String,
-    // Declared after the runtime so an unobserved drop stops the Host before
-    // releasing its owner lock. ActiveHost also shuts down explicitly first.
+}
+
+pub(super) struct SharedHost {
+    client: LocalProjectClient,
+    ownership: LocalHostOwnership,
+    private: Option<PrivateHost>,
+}
+
+pub(super) struct PrivateHost {
+    runtime: DshRuntime,
     host_state: Arc<Mutex<HostState>>,
+}
+
+/// Whether this window attached to an existing Host or shares its desktop's
+/// private runtime owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalHostOwnership {
+    Attached(HostMode),
+    DesktopPrivate,
 }
 
 #[derive(Debug, Error)]
@@ -70,6 +90,17 @@ pub enum LocalSessionError {
         operation: &'static str,
         #[source]
         source: Box<ClientError>,
+    },
+    #[error("Host discovery at `{}` failed: {reason}", .home.display())]
+    Discovery { home: PathBuf, reason: String },
+    #[error(
+        "Host at `{}` held the ownership lock but did not become attachable within {timeout:?}: {reason}",
+        .home.display()
+    )]
+    DiscoveryTimeout {
+        home: PathBuf,
+        timeout: Duration,
+        reason: String,
     },
 }
 
@@ -91,7 +122,7 @@ fn stop_failed_start(runtime: &mut DshRuntime, state: &Arc<Mutex<HostState>>) {
 
 impl LocalSession {
     /// Compatibility entry point for Workbench cold start. Despite the historic
-    /// name, this always uses the stable configured Host home.
+    /// name, this attaches to an existing Host or uses the stable private home.
     pub fn start_ephemeral(
         supervisor: &DshSupervisor,
         config: &LocalSessionConfig,
@@ -99,69 +130,41 @@ impl LocalSession {
         Self::start(supervisor, config)
     }
 
-    /// Start the supervised Host and prepare the configured project's Session.
-    /// Any setup error drops the runtime owner, cleaning up the process tree while
-    /// retaining durable state in the canonical Host home.
+    /// Discover the configured Host with an isolated sharing registry.
     pub fn start(
         supervisor: &DshSupervisor,
         config: &LocalSessionConfig,
     ) -> Result<Self, LocalSessionError> {
-        let state = HostState::acquire(&config.runtime.home)
-            .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
-        let host_state = Arc::new(Mutex::new(state));
-        let mut runtime_config = config.runtime.clone();
-        lock_host_state(&host_state)
-            .home()
-            .clone_into(&mut runtime_config.home);
-        let mut runtime = match supervisor.start_detailed(&runtime_config) {
-            Ok(runtime) => runtime,
-            Err(failure) => {
-                let cleanup_failed = failure.cleanup_failed();
-                let error = failure.into_error();
-                let mut state = lock_host_state(&host_state);
-                if cleanup_failed {
-                    state.retain_failed_cleanup();
-                } else {
-                    let _ = state.retire_and_release();
-                }
-                return Err(LocalSessionError::Runtime(Box::new(error)));
-            }
-        };
-        let publish =
-            lock_host_state(&host_state).publish(&runtime, HostMode::Private, config.started_at);
-        if let Err(error) = publish {
-            stop_failed_start(&mut runtime, &host_state);
-            return Err(LocalSessionError::Runtime(Box::new(error)));
-        }
-        let client = LocalProjectClient {
-            auth_url: runtime.auth_url().to_owned(),
-            config: config.client,
-        };
-        let (project, session_id) = match client.open_project(&config.project_path) {
-            Ok(opened) => opened,
-            Err(error) => {
-                stop_failed_start(&mut runtime, &host_state);
-                return Err(error);
-            }
-        };
-        runtime.subscribe_cleanup({
-            let state = Arc::clone(&host_state);
-            move || {
-                let mut state = lock_host_state(&state);
-                if state.should_monitor()
-                    && let Err(error) = state.retire_and_release()
-                {
-                    tracing::warn!(%error, "failed to retire a cleaned private Host");
-                }
-            }
-        });
-        Ok(Self {
-            runtime,
-            client,
+        Self::start_shared(supervisor, config, &LocalHostRegistry::default())
+    }
+
+    /// Discover once per registry and canonical Host home. Windows using the same
+    /// registry share private ownership instead of attaching to one another.
+    pub fn start_shared(
+        supervisor: &DshSupervisor,
+        config: &LocalSessionConfig,
+        registry: &LocalHostRegistry,
+    ) -> Result<Self, LocalSessionError> {
+        host_discovery::start_shared(
+            supervisor,
+            &crate::runtime::SystemPlatform,
+            config,
+            registry,
+        )
+    }
+
+    fn from_shared(shared: Arc<SharedHost>, project: Project, session_id: String) -> Self {
+        Self {
+            shared: Some(shared),
             project,
             session_id,
-            host_state,
-        })
+        }
+    }
+
+    fn shared(&self) -> &SharedHost {
+        self.shared
+            .as_deref()
+            .expect("local Session Host handle is active")
     }
 
     #[must_use]
@@ -174,26 +177,83 @@ impl LocalSession {
         &self.session_id
     }
 
+    /// Desktop-private runtime diagnostics. Attached Hosts deliberately expose
+    /// no owner runtime because their lifecycle belongs to another process.
     #[must_use]
     pub fn runtime(&self) -> &DshRuntime {
-        &self.runtime
+        &self
+            .shared()
+            .private
+            .as_ref()
+            .expect("an attached Host has no desktop-owned runtime")
+            .runtime
+    }
+
+    #[must_use]
+    pub fn ownership(&self) -> LocalHostOwnership {
+        self.shared().ownership
     }
 
     /// Start a new client generation bound to the prepared Session.
     #[must_use]
     pub fn spawn_transport(&self) -> SessionTransport {
-        self.client.spawn_transport(&self.session_id)
+        self.shared().client.spawn_transport(&self.session_id)
     }
 
     /// Get a handle for opening more projects without moving the Host owner.
     #[must_use]
     pub fn project_client(&self) -> LocalProjectClient {
-        self.client.clone()
+        self.shared().client.clone()
     }
 
-    /// Stop, retire connection information, then release ownership. If stopping
-    /// fails, the lock remains held for a retry and the connection is withdrawn.
+    /// Release this window's handle. The last desktop owner stops its private
+    /// Host; attached and non-last handles never stop the shared Host.
     pub fn shutdown(&mut self) -> crate::Result<()> {
+        let Some(shared) = self.shared.take() else {
+            return Ok(());
+        };
+        match Arc::try_unwrap(shared) {
+            Err(shared) => {
+                drop(shared);
+                Ok(())
+            }
+            Ok(mut shared) => {
+                let result = shared.shutdown();
+                if result.is_err() {
+                    // Preserve the retryable runtime and its deliberately retained
+                    // ownership lock just as the previous single-owner API did.
+                    self.shared = Some(Arc::new(shared));
+                }
+                result
+            }
+        }
+    }
+}
+
+impl SharedHost {
+    fn shutdown(&mut self) -> crate::Result<()> {
+        let Some(private) = &mut self.private else {
+            return Ok(());
+        };
+        private.shutdown()?;
+        self.private.take();
+        Ok(())
+    }
+}
+
+impl Drop for SharedHost {
+    fn drop(&mut self) {
+        let Some(private) = &mut self.private else {
+            return;
+        };
+        if let Err(error) = private.shutdown_on_drop() {
+            tracing::warn!(%error, "failed to stop the desktop-owned private Host during drop");
+        }
+    }
+}
+
+impl PrivateHost {
+    fn shutdown(&mut self) -> crate::Result<()> {
         lock_host_state(&self.host_state).stop_monitoring();
         let cleanup = self.runtime.shutdown();
         let mut state = lock_host_state(&self.host_state);
@@ -205,17 +265,20 @@ impl LocalSession {
             }
         }
     }
-}
 
-impl Drop for LocalSession {
-    fn drop(&mut self) {
+    fn shutdown_on_drop(&mut self) -> crate::Result<()> {
         lock_host_state(&self.host_state).stop_monitoring();
         let cleanup = self.runtime.shutdown();
         let mut state = lock_host_state(&self.host_state);
-        if cleanup.is_ok() {
-            let _ = state.retire_and_release();
-        } else {
-            state.retain_failed_cleanup();
+        match cleanup {
+            Ok(()) => state.retire_and_release(),
+            Err(error) => {
+                // Field destruction must not release ownership unless the whole
+                // runtime tree was proven clean. The OS releases the forgotten
+                // lock only when this desktop process itself exits.
+                state.retain_failed_cleanup();
+                Err(error)
+            }
         }
     }
 }
@@ -228,6 +291,10 @@ pub struct LocalProjectClient {
 }
 
 impl LocalProjectClient {
+    fn new(auth_url: String, config: DshClientConfig) -> Self {
+        Self { auth_url, config }
+    }
+
     /// Start a dedicated client generation bound to a Session on this Host.
     #[must_use]
     pub fn spawn_transport(&self, session_id: &str) -> SessionTransport {
@@ -249,27 +316,35 @@ impl LocalProjectClient {
                     operation: "connection",
                     source: Box::new(source),
                 })?;
-            let project = client.open_project(project_path).await.map_err(|source| {
-                LocalSessionError::Client {
-                    operation: "project/open",
-                    source: Box::new(source),
-                }
-            })?;
-            let session_id = match project.recent_session_ids.first() {
-                Some(id) => id.clone(),
-                None => client
-                    .create_session(&project.project_id)
-                    .await
-                    .map_err(|source| LocalSessionError::Client {
-                        operation: "session/create",
-                        source: Box::new(source),
-                    })?,
-            };
+            let opened = Self::open_with_client(&client, project_path).await?;
             // The follow transport owns its own connection; setup close does
             // not invalidate the Host's project and Session response.
             let _ = client.close().await;
-            Ok((project, session_id))
+            Ok(opened)
         })
+    }
+
+    async fn open_with_client(
+        client: &DshClient,
+        project_path: &str,
+    ) -> Result<(Project, String), LocalSessionError> {
+        let project = client.open_project(project_path).await.map_err(|source| {
+            LocalSessionError::Client {
+                operation: "project/open",
+                source: Box::new(source),
+            }
+        })?;
+        let session_id = match project.recent_session_ids.first() {
+            Some(id) => id.clone(),
+            None => client
+                .create_session(&project.project_id)
+                .await
+                .map_err(|source| LocalSessionError::Client {
+                    operation: "session/create",
+                    source: Box::new(source),
+                })?,
+        };
+        Ok((project, session_id))
     }
 }
 

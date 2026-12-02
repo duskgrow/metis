@@ -83,6 +83,11 @@ host-state-smoke: _js-install
 host-daemon-smoke: host-state-smoke
     cargo nextest run -p metis --no-default-features --test runtime host_daemon
 
+# Exercise authenticated desktop attach, private fallback, shared windows and single-instance forwarding
+host-attach-smoke: host-daemon-smoke
+    cargo nextest run -p metis --no-default-features --lib session_transport::host_discovery::tests
+    cargo nextest run -p metis --no-default-features --test runtime host_attach
+
 # Exercise a real Editor through isolated Wayland, Fcitx5, cross-process clipboard and native pixels
 native-editor-smoke:
     node scripts/smoke-native-editor.mjs
