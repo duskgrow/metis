@@ -183,12 +183,12 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::cold_start_shared(config, LocalHostRegistry::default(), window, cx)
+        Self::cold_start_shared(config, &LocalHostRegistry::default(), window, cx)
     }
 
     pub(crate) fn cold_start_shared(
         config: LocalSessionConfig,
-        registry: LocalHostRegistry,
+        registry: &LocalHostRegistry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -208,13 +208,20 @@ impl Workbench {
             this.host.take();
             async {}
         }));
+        // Reserve the current owner before crossing to the background executor;
+        // closing this window cancels the reservation through the same slot lock.
+        let start = LocalSession::prepare_shared(&config, registry);
         cx.spawn_in(window, async move |this, cx| {
-            let prepared = cx
-                .background_executor()
-                .spawn(async move {
-                    LocalSession::start_shared(&DshSupervisor::system(), &config, &registry)
-                })
-                .await;
+            let prepared = match start {
+                Ok(start) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            LocalSession::start_prepared(&DshSupervisor::system(), &config, start)
+                        })
+                        .await
+                }
+                Err(error) => Err(error),
+            };
             #[cfg(test)]
             COLD_START_RESULTS.with(|count| count.set(count.get() + 1));
             let _ = this.update_in(cx, |this, window, cx| {

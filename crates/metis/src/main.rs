@@ -336,7 +336,7 @@ fn open_workbench_window(
 ) -> gpui_kit::Result<()> {
     gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, move |window, cx| {
         let view = cx.new(|cx| {
-            workbench::session::Workbench::cold_start_shared(config, registry, window, cx)
+            workbench::session::Workbench::cold_start_shared(config, &registry, window, cx)
         });
         view.update(cx, |this, cx| this.mount(window, cx));
         view
@@ -407,14 +407,17 @@ fn run_workbench() -> miette::Result<()> {
                     let async_cx = cx.to_async();
                     cx.foreground_executor()
                         .spawn(async move {
-                            while owner.next_window().await.is_some() {
+                            while let Some(request) = owner.next_window().await {
                                 let config = session_config.clone();
                                 let registry = registry.clone();
-                                async_cx.update(|cx| {
-                                    if let Err(error) = open_workbench_window(config, registry, cx) {
-                                        tracing::warn!(%error, "failed to open a forwarded Metis window");
-                                    }
+                                let outcome = async_cx.update(|cx| {
+                                    open_workbench_window(config, registry, cx)
+                                        .map_err(|error| error.to_string())
                                 });
+                                if let Err(error) = &outcome {
+                                    tracing::warn!(%error, "failed to open a forwarded Metis window");
+                                }
+                                request.complete(outcome);
                             }
                         })
                         .detach();

@@ -54,8 +54,18 @@ pub struct LocalSessionConfig {
 /// only the last handle can stop a desktop-owned private Host.
 pub struct LocalSession {
     shared: Option<Arc<SharedHost>>,
+    slot: Arc<host_discovery::HostSlot>,
     project: Project,
     session_id: String,
+}
+
+/// A synchronous window-lease reservation held across cold-start scheduling.
+/// Dropping it before start is still a per-slot release, not an ownerless gap.
+pub struct LocalSessionStart {
+    home: PathBuf,
+    slot: Arc<host_discovery::HostSlot>,
+    reserved: Option<Arc<SharedHost>>,
+    armed: bool,
 }
 
 pub(super) struct SharedHost {
@@ -120,6 +130,39 @@ fn stop_failed_start(runtime: &mut DshRuntime, state: &Arc<Mutex<HostState>>) {
     }
 }
 
+impl Drop for LocalSessionStart {
+    fn drop(&mut self) {
+        if self.armed {
+            let _operation = self.slot.operation();
+            self.reserved.take();
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+static PRIVATE_RETIRE_HOOK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_private_retire_hook_for_tests(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    *PRIVATE_RETIRE_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+}
+
+fn before_private_retire() {
+    #[cfg(debug_assertions)]
+    {
+        let hook = PRIVATE_RETIRE_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 impl LocalSession {
     /// Compatibility entry point for Workbench cold start. Despite the historic
     /// name, this attaches to an existing Host or uses the stable private home.
@@ -145,17 +188,38 @@ impl LocalSession {
         config: &LocalSessionConfig,
         registry: &LocalHostRegistry,
     ) -> Result<Self, LocalSessionError> {
-        host_discovery::start_shared(
-            supervisor,
-            &crate::runtime::SystemPlatform,
-            config,
-            registry,
-        )
+        let start = Self::prepare_shared(config, registry)?;
+        Self::start_prepared(supervisor, config, start)
     }
 
-    fn from_shared(shared: Arc<SharedHost>, project: Project, session_id: String) -> Self {
+    /// Reserve any live owner before a graphical caller schedules cold start.
+    /// This closes the ownerless interval between UI creation and its worker.
+    pub fn prepare_shared(
+        config: &LocalSessionConfig,
+        registry: &LocalHostRegistry,
+    ) -> Result<LocalSessionStart, LocalSessionError> {
+        host_discovery::prepare(config, registry)
+    }
+
+    /// Finish a previously reserved cold start. Discovery and owner retirement
+    /// are serialized by the slot until the returned window lease is installed.
+    pub fn start_prepared(
+        supervisor: &DshSupervisor,
+        config: &LocalSessionConfig,
+        start: LocalSessionStart,
+    ) -> Result<Self, LocalSessionError> {
+        host_discovery::start_prepared(supervisor, &crate::runtime::SystemPlatform, config, start)
+    }
+
+    fn from_shared(
+        shared: Arc<SharedHost>,
+        slot: Arc<host_discovery::HostSlot>,
+        project: Project,
+        session_id: String,
+    ) -> Self {
         Self {
             shared: Some(shared),
+            slot,
             project,
             session_id,
         }
@@ -209,6 +273,7 @@ impl LocalSession {
     /// Release this window's handle. The last desktop owner stops its private
     /// Host; attached and non-last handles never stop the shared Host.
     pub fn shutdown(&mut self) -> crate::Result<()> {
+        let _operation = self.slot.operation();
         let Some(shared) = self.shared.take() else {
             return Ok(());
         };
@@ -218,6 +283,9 @@ impl LocalSession {
                 Ok(())
             }
             Ok(mut shared) => {
+                if shared.private.is_some() {
+                    before_private_retire();
+                }
                 let result = shared.shutdown();
                 if result.is_err() {
                     // Preserve the retryable runtime and its deliberately retained
@@ -227,6 +295,15 @@ impl LocalSession {
                 result
             }
         }
+    }
+}
+
+impl Drop for LocalSession {
+    fn drop(&mut self) {
+        let _operation = self.slot.operation();
+        // The last strong owner drops `SharedHost` while holding the same slot
+        // lock used by discovery and explicit shutdown.
+        self.shared.take();
     }
 }
 
