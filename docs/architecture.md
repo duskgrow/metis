@@ -4,7 +4,7 @@ Metis 是面向个人开发者的多主机智能体工作台。用户可以从�
 
 ## 一个应用，两种发布包
 
-主机以系统 Git 为前置条件，其余运行组件随 Metis 提供。智能体运行时和连接管理由应用自动完成，没有需要分别启动或管理的组件。
+主机以系统 Git 为前置条件，其余运行组件随 Metis 提供。本地工作台自动接入已有 Host，或在没有 Host 时准备私有运行时；常驻 Host 可由系统服务或显式命令管理。Harness 等内部组件不需要用户分别启动。
 
 同一代码库提供两种发布包：
 
@@ -35,9 +35,29 @@ flowchart TD
 
 工作台从 Harness 读取可用模型和 Effort，在设备上保留每个 Session 的选择、草稿和本地队列。提示词交给 Host 接收时携带当前选择。Host 通过 Harness 的 inbox 和执行事件绑定路由，接收回执与执行结果分别由各自的接口确认。参见 [ADR 0013](decisions/0013-bind-workbench-prompts-to-model-selection.md)。
 
-一个本地工作台窗口使用一个私有 Host。该 Host 管理窗口内打开的项目，每个已接入的 Session 独立订阅事件并保有自己的连接状态。关闭窗口时先关停各 Session 的传输，再由 dsh 清理应用与智能体；异常退出由 Rust 监督层回收进程树。再次打开工作台会创建新的运行时。
+同一个 `METIS_HOME` 同时只有一个 Host。同一 OS 用户在规范化后的同一状态根上只运行一个桌面实例；再次启动只在现有桌面新增窗口，不同状态根使用独立的桌面进程。所有窗口共享当前 Host，每个已接入的 Session 独立订阅事件并保有自己的连接状态。
 
-用于持续运行或跨设备接入的主机复用同一 Host 并常驻运行，客户端断开不影响其管理的智能体。无显示运行包通过 `metis host --home <状态目录>` 启动；就绪后，当前实例的连接地址和认证入口保存在状态目录的 `connection.json`，标准输出仅发布该文件路径，不输出认证参数。该文件在 Unix 上仅当前用户可读写，并随 Host 正常停止而删除。SIGINT 与 SIGTERM 均进入同一应用级清理流程。
+桌面启动时先读取 `METIS_HOME/host/connection.json` 并检查 `METIS_HOME/host.lock`，只有认证接入成功才算 attach。连接文件变化、接入失败或锁状态变化会触发重新发现。锁已被持有但连接信息尚未就绪时，桌面进行有界等待；锁空闲时才启动一个桌面私有 Host。如果私有 Host 未赢得锁，桌面重新发现并接入持锁者，不启动第二个 Host。
+
+Metis 的唯一状态根是 `METIS_HOME`，默认为 `~/.metis`：
+
+```
+~/.metis/
+  config.toml             用户级配置
+  host/                   唯一的 Host home，保存 dsh 配置、凭据、会话与历史
+    connection.json       当前 Host 的连接地址与认证入口
+  host.lock               所有 Host 启动方式共用的独占锁
+  work/<projectKey>/      工作账本
+  cache/                  可以随时删除的中间产物
+```
+
+Host 进程在启动 dsh 前获取 `host.lock`，获锁后先删除残留的 `connection.json`，就绪后原子发布新文件。正常停止时，Host 在仍持锁的情况下删除自己的连接文件，再释放锁；异常退出由操作系统释放锁。不同的 `METIS_HOME` 是隔离的开发、测试或生产实例，可以并存；同一状态根下的常驻 Host 与桌面私有 Host 共用 `host/`，不会同时运行。
+
+关闭非最后一个窗口只结束该窗口的客户端传输，不停止共享 Host；关闭最后一个窗口即退出桌面。桌面正常退出或崩溃时，仅由它启动的私有 Host 及其本地智能体随之停止，异常退出由 Rust 监督层回收进程树；再次启动可以复用同一 Host home 中的配置、凭据和历史。桌面接入的常驻 Host 不受客户端断开或桌面退出影响。
+
+无显示运行包通过 `bin/metis host` 启动常驻 Host。常驻服务以桌面同一 OS 用户运行，由 systemd、launchd、Windows 登录任务或显式 CLI 管理，桌面不安装或启动服务。Host 就绪后，标准输出仅发布 `host/connection.json` 的路径，不输出认证参数；该文件在 Unix 上仅当前用户可读写。SIGINT 与 SIGTERM 均进入同一应用级清理流程。
+
+Host 接入与私有回退、系统服务安装和远程接入的交付顺序见[产品范围与里程碑](product-scope.md)，设计依据见 [ADR 0021](decisions/0021-host-service-and-attach.md)。
 
 Harness 重启后的历史恢复与运行状态恢复范围，见[集成调研](research/deepseek-harness.md)。发行依赖裁剪和 Linux 可移植性依据见[架构决策记录 0012](decisions/0012-package-portable-headless-host.md)。
 

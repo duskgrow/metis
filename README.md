@@ -22,9 +22,13 @@ and publishing the crate; see the Releasing section in CONTRIBUTING.md.
 
 Run `metis` to open the current directory in the workbench. To switch between projects in the same window, enter another project folder’s absolute path in the sidebar and select **Open Project**.
 
+For a given `METIS_HOME`, the desktop runs as a single instance with multiple windows, and all windows share the current Host. Startup attaches to an existing Host first and starts a desktop-owned private Host only when none is running. Closing a non-final window does not stop the shared Host; closing the last window or quitting the desktop stops only the private Host it started, while an attached persistent Host keeps running.
+
+`METIS_HOME` is the only state root and defaults to `~/.metis`. It contains user configuration, Host credentials and history, and the work ledger. The Host home is `host/`, current connection details are in `host/connection.json`, and the exclusive lock is `host.lock`. Different `METIS_HOME` values allow isolated development and production instances to run side by side.
+
 To use the DeepSeek API, set `DEEPSEEK_API_KEY` in the launch environment. The Composer reads the available models from the Host and sends prompts with the selected model and effort.
 
-Use `metis --help` for command help. In a headless package, run `bin/metis host --home <state-directory>` to start a persistent Host.
+Use `metis --help` for command help. In a headless package, run `bin/metis host` to start a persistent Host; persistent services can also be managed by systemd, launchd, or Windows logon tasks.
 
 ## Design
 
