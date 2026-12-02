@@ -2087,6 +2087,8 @@ fn reconnect_does_not_replay_queue_or_revive_stale_approval(cx: &mut TestAppCont
     let (handle, view, intents) = open_preview(cx, offline);
     let mut cx = visual(handle, cx);
     set_draft(&mut cx, &view, "重连期间保留草稿", 0..4);
+    let draft = input(&view, &cx);
+    let selection_before = draft.read_with(&cx, |input, _| input.selected_range());
     let queue = view.read_with(&cx, |view, _| {
         view.current_projection().unwrap().queue.clone()
     });
@@ -2127,9 +2129,14 @@ fn reconnect_does_not_replay_queue_or_revive_stale_approval(cx: &mut TestAppCont
         intents.borrow().is_empty(),
         "reconnect must not replay intents"
     );
+    assert_eq!(input(&view, &cx).entity_id(), draft.entity_id());
     assert_eq!(
-        input(&view, &cx).read_with(&cx, |input, _| input.value()),
+        draft.read_with(&cx, |input, _| input.value()),
         "重连期间保留草稿"
+    );
+    assert_eq!(
+        draft.read_with(&cx, |input, _| input.selected_range()),
+        selection_before
     );
     assert_eq!(
         view.read_with(&cx, |view, _| view
@@ -2191,6 +2198,73 @@ fn reconnect_does_not_replay_queue_or_revive_stale_approval(cx: &mut TestAppCont
                 .any(|text| { text.text().contains("Execution: Unknown · Not replayed") })
         );
     });
+}
+
+#[gpui_kit::test]
+fn reconnect_snapshots_preserve_a_nonzero_reading_anchor(cx: &mut TestAppContext) {
+    let mut initial = preview();
+    let items = Rc::make_mut(&mut initial.sessions[0].items);
+    *items = (0..24)
+        .map(|index| TimelineItem::User {
+            id: format!("history-{index}"),
+            text: format!("历史消息 {index}").into(),
+        })
+        .chain(items.iter().cloned())
+        .collect();
+    Rc::make_mut(&mut initial.sessions[0].turns)[0].start = 24;
+    let mut reconnected = initial.clone();
+    let (handle, view, _) = open_preview(cx, initial);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let timeline_scroller = scroller(&view, &cx);
+    timeline_scroller.update(&mut cx, |state, cx| {
+        assert!(state.scroll_to_item(12, cx));
+    });
+    cx.update(|window, cx| {
+        window.scroll(
+            "session-timeline-content",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(20.))),
+            cx,
+        );
+    });
+    settle(&mut cx);
+    let before = timeline_scroller.read_with(&cx, |state, _| state.logical_scroll_top());
+    assert!(before.item_ix > 0);
+    assert!(before.offset_in_item > px(0.));
+
+    reconnected.sessions[0].generation = 2;
+    Rc::make_mut(&mut reconnected.sessions[0].items).insert(
+        0,
+        TimelineItem::User {
+            id: "added-during-reconnect".to_owned(),
+            text: "断线期间的新消息".into(),
+        },
+    );
+    Rc::make_mut(&mut reconnected.sessions[0].turns)[0].start += 1;
+    let mut sliding = reconnected.clone();
+    replace(&mut cx, &view, reconnected);
+
+    assert_eq!(
+        scroller(&view, &cx).entity_id(),
+        timeline_scroller.entity_id()
+    );
+    let after = timeline_scroller.read_with(&cx, |state, _| state.logical_scroll_top());
+    assert_eq!(after.item_ix, before.item_ix + 1);
+    assert_eq!(after.offset_in_item, before.offset_in_item);
+
+    sliding.sessions[0].generation = 3;
+    let items = Rc::make_mut(&mut sliding.sessions[0].items);
+    items.remove(0);
+    items.push(TimelineItem::User {
+        id: "appended-during-second-reconnect".to_owned(),
+        text: "等量滑动窗口的新消息".into(),
+    });
+    Rc::make_mut(&mut sliding.sessions[0].turns)[0].start -= 1;
+    replace(&mut cx, &view, sliding);
+
+    let slid = timeline_scroller.read_with(&cx, |state, _| state.logical_scroll_top());
+    assert_eq!(slid.item_ix, after.item_ix - 1);
+    assert_eq!(slid.offset_in_item, after.offset_in_item);
 }
 
 fn two_turn_preview() -> WorkbenchProjection {

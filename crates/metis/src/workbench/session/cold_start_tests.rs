@@ -642,6 +642,88 @@ fn reopening_a_project_recovers_its_session_after_the_follow_ends(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn closed_transport_reconnects_automatically_and_preserves_the_draft(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("project-auto-reconnect");
+    let (handle, view) = open_cold_start(cx, cold_start_config(&directory));
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "the first Session", |cx| {
+        view.read_with(cx, |view, _| view.current_projection().is_some())
+    });
+    let (key, generation, watchdog, composer) = view.read_with(&cx, |view, _| {
+        let session = view.current_projection().unwrap();
+        (
+            session.key.clone(),
+            session.generation,
+            view.host.as_ref().unwrap().local.runtime().id(),
+            view.composer.clone().unwrap(),
+        )
+    });
+    let draft = composer.read_with(&cx, super::composer::Composer::input_state);
+    cx.update(|window, cx| {
+        draft.update(cx, |draft, cx| {
+            draft.set_value("Unsent across reconnect", window, cx);
+        });
+        let host = view.read(cx).host.as_ref().unwrap();
+        host.sessions.borrow()[&key].transport.request_close();
+    });
+    wait_for(&mut cx, "the ended follow to become Offline", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection().unwrap().connection == ConnectionState::Offline
+        })
+    });
+    assert!(
+        composer
+            .read_with(&cx, |composer, _| composer.feedback())
+            .is_some_and(|feedback| feedback.contains("Reconnecting automatically"))
+    );
+    let (url, session_id) = view.read_with(&cx, |view, _| {
+        let host = view.host.as_ref().unwrap();
+        (
+            host.local.runtime().auth_url().to_owned(),
+            host.local.session_id().to_owned(),
+        )
+    });
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let client = DshClient::connect(&url, DshClientConfig::default())
+                .await
+                .expect("test observer");
+            client
+                .rename_session(&session_id, "Renamed while offline")
+                .await
+                .expect("rename while the Workbench is disconnected");
+            client.close().await.expect("close observer");
+        });
+
+    wait_for(&mut cx, "an automatic fresh follow generation", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection().is_some_and(|session| {
+                session.key == key
+                    && session.connection == ConnectionState::Online
+                    && session.generation > generation
+                    && session.title == "Renamed while offline"
+            })
+        })
+    });
+    assert_eq!(
+        composer.read_with(&cx, super::composer::Composer::input_state),
+        draft
+    );
+    assert_eq!(
+        draft.read_with(&cx, |draft, _| draft.value()),
+        "Unsent across reconnect"
+    );
+    view.read_with(&cx, |view, _| {
+        let host = view.host.as_ref().unwrap();
+        assert_eq!(host.local.runtime().id(), watchdog);
+        assert_eq!(host.sessions.borrow().len(), 1);
+    });
+}
+
+#[gpui_kit::test]
 fn failed_project_open_preserves_the_path_and_current_session(cx: &mut TestAppContext) {
     let directory = TestDirectory::new("project-open-failure");
     let config = cold_start_config(&directory);

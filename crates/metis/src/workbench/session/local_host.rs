@@ -1,6 +1,6 @@
 //! Private Host lifetime and per-Session transport ownership for the Workbench.
 
-use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui_kit::{Context, FocusHandle, SharedString, Task, Window};
 use metis::{
@@ -17,6 +17,8 @@ use crate::workbench::identity::{ProjectKey, WorktreeKey};
 
 // Each open Session keeps a transport and an owner subscription to Host events.
 const MAX_LOCAL_SESSIONS: usize = 16;
+const RECONNECT_MIN_DELAY: Duration = Duration::from_millis(250);
+const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 thread_local! {
@@ -27,11 +29,14 @@ pub(super) struct ActiveSession {
     pub(super) transport: SessionTransport,
     pub(super) bridge: HostSessionBridge,
     pump: Option<Task<()>>,
+    reconnect: Option<Task<()>>,
+    reconnect_attempt: u32,
 }
 
 impl Drop for ActiveSession {
     fn drop(&mut self) {
         self.pump.take();
+        self.reconnect.take();
         self.transport.close_and_join();
     }
 }
@@ -66,9 +71,10 @@ impl ActiveHost {
 
     fn follow(
         &self,
-        project: &Project,
+        project_title: &str,
         key: SessionKey,
         previous_generation: u64,
+        reconnect_attempt: u32,
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) {
@@ -77,7 +83,7 @@ impl ActiveHost {
         let mut wake = transport.take_wake().expect("new transport wake");
         let bridge = HostSessionBridge::new(
             key.clone(),
-            project.title.clone(),
+            project_title.to_owned(),
             previous_generation,
             transport.commands(),
             events,
@@ -117,6 +123,8 @@ impl ActiveHost {
                 transport,
                 bridge,
                 pump: Some(pump),
+                reconnect: None,
+                reconnect_attempt,
             },
         );
     }
@@ -151,6 +159,12 @@ impl Default for ProjectOpen {
     fn default() -> Self {
         Self::Idle(None)
     }
+}
+
+fn reconnect_delay(attempt: u32) -> Duration {
+    RECONNECT_MIN_DELAY
+        .saturating_mul(1 << attempt.min(5))
+        .min(RECONNECT_MAX_DELAY)
 }
 
 fn session_key(project: &Project, session_id: impl Into<String>) -> SessionKey {
@@ -220,7 +234,7 @@ impl Workbench {
             local,
             sessions: Rc::default(),
         };
-        host.follow(host.local.project(), key.clone(), 0, window, cx);
+        host.follow(&host.local.project().title, key.clone(), 0, 0, window, cx);
         self.effects = host.effect_handler();
         self.host = Some(host);
         self.status_notice = Some("Loading the first Session…".into());
@@ -340,7 +354,7 @@ impl Workbench {
             // Explicit reopen retries a failed follow without reusing an
             // approval generation or discarding the cached Session's draft.
             let generation = cached.map_or(0, |session| session.generation);
-            host.follow(&project, key.clone(), generation, window, cx);
+            host.follow(&project.title, key.clone(), generation, 0, window, cx);
         }
         if let ProjectOpen::Opening { following, .. } = &mut self.project_open {
             *following = Some(key.clone());
@@ -378,11 +392,59 @@ impl Workbench {
         }
     }
 
+    fn schedule_reconnect(
+        &mut self,
+        key: &SessionKey,
+        attempt: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = &self.host else { return };
+        let task_key = key.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(reconnect_delay(attempt))
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(host) = this.host.as_ref() else {
+                    return;
+                };
+                let Some((project_title, generation)) = this
+                    .projection
+                    .session(&task_key)
+                    .map(|session| (session.project_title.clone(), session.generation))
+                else {
+                    return;
+                };
+                if !host
+                    .sessions
+                    .borrow()
+                    .get(&task_key)
+                    .is_some_and(|active| active.bridge.has_terminated())
+                {
+                    return;
+                }
+                host.follow(
+                    &project_title,
+                    task_key.clone(),
+                    generation,
+                    attempt.saturating_add(1),
+                    window,
+                    cx,
+                );
+                this.drain_session(&task_key, window, cx);
+            });
+        });
+        if let Some(active) = host.sessions.borrow_mut().get_mut(key) {
+            active.reconnect = Some(task);
+        }
+    }
+
     fn drain_session(&mut self, key: &SessionKey, window: &mut Window, cx: &mut Context<Self>) {
         let following_project = matches!(&self.project_open, ProjectOpen::Opening { following: Some(session), .. } if key == session);
         let initial = self.projection.session(key).is_none();
         let Some(host) = &self.host else { return };
-        let (projection, diff, receipt, cancel_failed) = {
+        let (projection, diff, receipt, cancel_failed, reconnect_attempt) = {
             let mut sessions = host.sessions.borrow_mut();
             let Some(active) = sessions.get_mut(key) else {
                 return;
@@ -409,11 +471,27 @@ impl Workbench {
                 }
                 return;
             }
+            // Only a cached Session can recover in place; first-connect failures
+            // keep the explicit startup and project-opening error paths.
+            let reconnect_attempt =
+                (!initial && bridge.has_terminated() && active.reconnect.is_none()).then(|| {
+                    bridge.note_reconnect();
+                    active.reconnect_attempt
+                });
+            let projection = projection.filter(|_| bridge.has_snapshot());
+            // A socket without a fresh snapshot has not recovered the Session.
+            if projection
+                .as_ref()
+                .is_some_and(|session| session.connection == ConnectionState::Online)
+            {
+                active.reconnect_attempt = 0;
+            }
             (
-                projection.filter(|_| bridge.has_snapshot()),
+                projection,
                 bridge.take_git_diff_result(),
                 bridge.take_prompt_receipt(),
                 bridge.take_cancel_failed(),
+                reconnect_attempt,
             )
         };
         if cancel_failed {
@@ -452,6 +530,9 @@ impl Workbench {
             .is_some_and(|session| &session.key == key)
         {
             self.show_current_host_notices(cx);
+        }
+        if let Some(attempt) = reconnect_attempt {
+            self.schedule_reconnect(key, attempt, window, cx);
         }
     }
 

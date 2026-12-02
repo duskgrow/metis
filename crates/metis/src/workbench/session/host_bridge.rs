@@ -154,6 +154,13 @@ impl HostSessionBridge {
         self.notices.drain(..).collect()
     }
 
+    pub(super) fn note_reconnect(&mut self) {
+        self.push_notice(
+            "Reconnecting automatically. Drafts, queued messages, and reading position are preserved."
+                .to_owned(),
+        );
+    }
+
     /// Reports that the last stop request failed, so the UI can re-enable Stop.
     pub(super) fn take_cancel_failed(&mut self) -> bool {
         std::mem::take(&mut self.cancel_failed)
