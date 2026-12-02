@@ -73,6 +73,12 @@ headless-package: _js-install
 headless-smoke: headless-package
     node scripts/smoke-headless.mjs
 
+# Exercise the fixed METIS_HOME layout, shared Host ownership and durable reuse
+host-state-smoke: _js-install
+    pnpm --filter @metis/dsh-host build
+    cargo nextest run -p metis --no-default-features --lib headless::tests
+    cargo nextest run -p metis --no-default-features --test runtime host_state
+
 # Exercise a real Editor through isolated Wayland, Fcitx5, cross-process clipboard and native pixels
 native-editor-smoke:
     node scripts/smoke-native-editor.mjs
