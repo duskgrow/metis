@@ -792,6 +792,90 @@ fn real_host_composer_sends_and_dispatches_locally_queued_text(cx: &mut TestAppC
     assert_fixture_replies(&view, &cx);
 }
 
+#[gpui_kit::test]
+fn real_host_assistant_streams_before_settlement(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("assistant-stream");
+    let config = model_fixture_config(&directory);
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "the Host model catalog", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| !session.models.is_empty())
+        })
+    });
+    let composer = view.read_with(&cx, |view, _| view.composer.clone().expect("Composer"));
+    let input = composer.read_with(&cx, super::composer::Composer::input_state);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_value("METIS_MODEL_HOLD 流式", window, cx);
+        });
+    });
+    render(&mut cx);
+    let started = Instant::now();
+    cx.update(|window, cx| window.click("composer-submit", cx));
+    wait_for(&mut cx, "the first streamed Assistant chunk", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection().is_some_and(|session| {
+                session.execution == ExecutionState::Running
+                    && session.items.iter().any(|item| {
+                        matches!(item, TimelineItem::Model { id, markdown }
+                            if id.starts_with("stream:") && markdown.as_ref().contains("Prompt: METIS_MODEL_HOLD 流式"))
+                    })
+            })
+        })
+    });
+    render(&mut cx);
+    cx.update(|window, _| {
+        let painted = test_support::texts(window);
+        assert!(
+            painted
+                .iter()
+                .any(|text| text.text().contains("Metis model fixture")),
+            "the first chunk must be painted before release"
+        );
+        assert!(
+            painted.iter().any(|text| text.text().contains("Prompt:")),
+            "the streamed prompt must be painted before release"
+        );
+    });
+    let first_visible = started.elapsed();
+    eprintln!(
+        "P0-1 first visible Assistant chunk: {} ms",
+        first_visible.as_millis()
+    );
+
+    fs::write(directory.path.join("metis-test-model.release"), "").expect("release held turn");
+    wait_for(&mut cx, "the durable Assistant settlement", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection().is_some_and(|session| {
+                session.execution == ExecutionState::Succeeded
+                    && session.items.iter().any(|item| {
+                        matches!(item, TimelineItem::Model { markdown, .. }
+                            if markdown.as_ref().contains("Prompt: METIS_MODEL_HOLD 流式"))
+                    })
+            })
+        })
+    });
+    view.read_with(&cx, |view, _| {
+        let session = view.current_projection().expect("Session projection");
+        let replies = session
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                TimelineItem::Model { id, markdown } => Some((id, markdown)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            replies.len(),
+            1,
+            "the stream must collapse into one message"
+        );
+        assert!(!replies[0].0.starts_with("stream:"));
+    });
+}
+
 fn assert_fixture_replies(view: &Entity<Workbench>, cx: &VisualTestContext) {
     view.read_with(cx, |view, _| {
         let session = view.current_projection().expect("Session projection");

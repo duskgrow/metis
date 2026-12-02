@@ -95,7 +95,7 @@ Worktree Diff 已从 Session Header 接入右侧 review rail：打开/关闭、`
 - `SessionPermissionPolicy::AskEachTime` 和 `AllowOnce` 必须映射到体验正本指定的 Session 与 `ToolCallKey` 作用域，原生视图不得另存一份授权正本；提交前校验 Session/call 归属、当前 Host/Event 代际和审批有效性，旧回答在断连、重连、被取代或其他客户端已决定后不得继续提交。
 - Offline/Cached、Stale、Unknown 和 Not replayed 按体验正本投影为不同事实；Host 未确认执行结果时保持 `Execution: Unknown`，不由连接或本地重放行为推断执行结果。
 
-纯 Host 适配器以完整校验后的快照和连续事件原子更新投影；重连快照只重建一次，live append 增量应用，保留的 Timeline 窗口有界。持久 `approval/asked` 与当前 `$events` 代际的唯一匹配请求同时存在时才允许回答；取消、决定、断代、实时候选歧义或容量溢出均失败关闭。由于 `$events.event_id` 不是 durable approval ID，同一 ToolCall 多个 durable 审批代际的未决请求保持 Stale，不按 `callId` 猜测请求的新旧；已确认决定仍按 outcome 投影。`cancelled`/`unavailable` 不映射成用户拒绝，`TOOL_NOT_STARTED`/`TOOL_OUTCOME_UNKNOWN` 也不映射成执行失败。无 `callId` 的 Host 审批、流式 Assistant chunk、历史分页与淘汰后恢复、统计和 Host Queue 尚未形成产品投影。
+纯 Host 适配器以完整校验后的快照和连续事件原子更新投影；重连快照只重建一次，live append 增量应用，保留的 Timeline 窗口有界。Assistant 瞬态帧按 attemptId 和连续 index 折叠为当前 Turn 的稳定文本项，opening baseline 恢复未结算前缀；durable settlement 替换瞬态项，abandoned 清除。增量和结算更新保留用户的阅读锚点。持久 `approval/asked` 与当前 `$events` 代际的唯一匹配请求同时存在时才允许回答；取消、决定、断代、实时候选歧义或容量溢出均失败关闭。由于 `$events.event_id` 不是 durable approval ID，同一 ToolCall 多个 durable 审批代际的未决请求保持 Stale，不按 `callId` 猜测请求的新旧；已确认决定仍按 outcome 投影。`cancelled`/`unavailable` 不映射成用户拒绝，`TOOL_NOT_STARTED`/`TOOL_OUTCOME_UNKNOWN` 也不映射成执行失败。无 `callId` 的 Host 审批、历史分页与淘汰后恢复、统计和 Host Queue 尚未形成产品投影。
 
 ### 5.3 Composer 原生连续状态
 
