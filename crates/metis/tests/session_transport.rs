@@ -6,7 +6,7 @@ mod support;
 use std::{
     fs,
     process::Command,
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use metis::{
@@ -47,6 +47,8 @@ fn start_transport(directory: TestDirectory, approval_fixture: bool) -> Transpor
             },
             client: DshClientConfig::default(),
             project_path: directory.path.clone(),
+            started_at: UNIX_EPOCH,
+            exit_poll_interval: Duration::from_millis(5),
         },
     )
     .expect("prepare local project Session");
@@ -252,28 +254,34 @@ fn real_host_git_diff_round_trips_success_and_project_errors() {
 }
 
 #[test]
-fn ephemeral_homes_are_removed_after_success_and_startup_failure() {
-    let directory = TestDirectory::new("ephemeral-home-cleanup");
-    let home = directory.path.join("workbench-runs");
+fn durable_home_survives_success_and_startup_failure() {
+    let directory = TestDirectory::new("durable-home-retention");
+    let root = directory.path.join("state");
+    let home = root.join("host");
     let mut runtime = runtime_config(&directory, real_dsh_entrypoint());
     runtime.home.clone_from(&home);
     let config = LocalSessionConfig {
         runtime,
         client: DshClientConfig::default(),
         project_path: directory.path.clone(),
+        started_at: UNIX_EPOCH,
+        exit_poll_interval: Duration::from_millis(5),
     };
+    let connection = home.join(metis::headless::CONNECTION_FILE_NAME);
     let mut local = LocalSession::start_ephemeral(&DshSupervisor::system(), &config)
-        .expect("start ephemeral Host");
-    let runs = run_artifacts(&home);
-    assert_eq!(runs.len(), 2, "run directory and its owner lock");
-    let run_home = runs
-        .iter()
-        .find(|entry| entry.file_type().expect("run file type").is_dir())
-        .expect("run directory")
-        .path();
-    local.shutdown().expect("stop ephemeral Host");
+        .expect("start private Host");
+    assert!(connection.is_file());
+    assert!(run_artifacts(&home).is_empty());
+    let durable = home.join("host-profile").join("package.json");
+    assert!(durable.is_file());
+
+    local.shutdown().expect("stop private Host");
+    assert!(home.is_dir());
+    assert!(durable.is_file());
+    assert!(!connection.exists());
     drop(local);
-    assert!(!run_home.exists());
+    assert!(home.is_dir());
+    assert!(durable.is_file());
 
     let mut missing_runtime = runtime_config(&directory, real_dsh_entrypoint());
     missing_runtime.home.clone_from(&home);
@@ -283,12 +291,14 @@ fn ephemeral_homes_are_removed_after_success_and_startup_failure() {
             &DshSupervisor::system(),
             &LocalSessionConfig {
                 runtime: missing_runtime,
-                project_path: directory.path.clone(),
                 ..config
             },
         )
         .is_err()
     );
+    assert!(home.is_dir());
+    assert!(durable.is_file());
+    assert!(!connection.exists());
     assert!(run_artifacts(&home).is_empty());
 }
 

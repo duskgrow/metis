@@ -4,7 +4,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use gpui_kit::{
@@ -71,12 +71,14 @@ fn cold_start_config(directory: &TestDirectory) -> LocalSessionConfig {
             metis_executable: layout.executable,
             node_executable: layout.node_executable,
             host_entrypoint: layout.host_entrypoint,
-            home: directory.path.join("workbench-runs"),
+            home: directory.path.join("state").join("host"),
             startup_timeout: WAIT,
             shutdown_timeout: Duration::from_secs(15),
         },
         client: DshClientConfig::default(),
         project_path: directory.path.clone(),
+        started_at: UNIX_EPOCH,
+        exit_poll_interval: Duration::from_millis(5),
     }
 }
 
@@ -94,7 +96,7 @@ fn model_fixture_config(directory: &TestDirectory) -> LocalSessionConfig {
         } },
         { "insert": [{ "id": "metis-test-model", "name": fixture }] }
     ]);
-    // Install the fixture in the ephemeral home before importing the normal Host entry point.
+    // Install the fixture in the stable home before importing the normal Host entry point.
     let wrapper = directory.path.join("start-model-host.mjs");
     fs::write(
         &wrapper,
@@ -280,12 +282,15 @@ fn real_host_cold_start_projects_notices_and_cleans_up_on_window_close(cx: &mut 
         }));
     });
 
-    let runs = run_artifacts(&home).expect("read ephemeral artifacts");
-    assert_eq!(runs.len(), 2, "run directory and its owner lock");
-    let run_home = runs
-        .into_iter()
-        .find(|path| path.is_dir())
-        .expect("run directory");
+    let connection = home.join(metis::headless::CONNECTION_FILE_NAME);
+    let durable = home.join("host-profile").join("package.json");
+    assert!(home.is_dir());
+    assert!(durable.is_file());
+    assert!(connection.is_file());
+    assert_eq!(
+        run_artifacts(&home).expect("read stable artifacts"),
+        [] as [PathBuf; 0]
+    );
     cx.update(|window, cx| {
         window.remove_window();
         cx.shutdown();
@@ -293,21 +298,28 @@ fn real_host_cold_start_projects_notices_and_cleans_up_on_window_close(cx: &mut 
     drop(view);
     let deadline = Instant::now() + WAIT;
     while !transport_thread.is_finished()
-        || run_home.exists()
+        || connection.exists()
         || process_running(watchdog)
         || process_running(host_process)
     {
         assert!(
             Instant::now() < deadline,
-            "timed out closing the real Workbench Host: transport_finished={} run_home_exists={} watchdog_running={} host_running={}",
+            "timed out closing the real Workbench Host: transport_finished={} connection_exists={} watchdog_running={} host_running={}",
             transport_thread.is_finished(),
-            run_home.exists(),
+            connection.exists(),
             process_running(watchdog),
             process_running(host_process),
         );
         std::thread::sleep(Duration::from_millis(25));
     }
     transport_thread.join().expect("join transport thread");
+    assert!(home.is_dir());
+    assert!(durable.is_file());
+    assert!(!connection.exists());
+    assert_eq!(
+        run_artifacts(&home).expect("read retained artifacts"),
+        [] as [PathBuf; 0]
+    );
 }
 
 fn open_project_path(cx: &mut VisualTestContext, view: &Entity<Workbench>, path: &Path) {
@@ -508,6 +520,8 @@ fn real_host_opens_another_project_and_reviews_its_worktree_diff(cx: &mut TestAp
     // The window owns the Host even when a caller still holds the view.
     cx.update(|window, _| window.remove_window());
     cx.run_until_parked();
+    assert!(home.is_dir());
+    assert!(!home.join(metis::headless::CONNECTION_FILE_NAME).exists());
     assert_eq!(
         run_artifacts(&home).expect("read Workbench home"),
         [] as [PathBuf; 0]
@@ -1012,7 +1026,7 @@ fn assert_host_inbox_empty(view: &Entity<Workbench>, cx: &VisualTestContext) {
 }
 
 #[gpui_kit::test]
-fn cold_start_failure_stays_offline_and_removes_the_ephemeral_home(cx: &mut TestAppContext) {
+fn cold_start_failure_stays_offline_and_retains_the_stable_home(cx: &mut TestAppContext) {
     let directory = TestDirectory::new("failure");
     let mut config = cold_start_config(&directory);
     config.runtime.metis_executable = directory.path.join("missing-metis");
@@ -1027,8 +1041,10 @@ fn cold_start_failure_stays_offline_and_removes_the_ephemeral_home(cx: &mut Test
         })
     });
     assert!(view.read_with(&cx, |view, _| view.projection.sessions.is_empty()));
+    assert!(home.is_dir());
+    assert!(!home.join(metis::headless::CONNECTION_FILE_NAME).exists());
     assert_eq!(
-        run_artifacts(&home).expect("read cleaned parent"),
+        run_artifacts(&home).expect("read retained stable home"),
         Vec::<PathBuf>::new()
     );
 }
@@ -1047,9 +1063,8 @@ fn closing_before_startup_finishes_still_cleans_up_the_late_result(cx: &mut Test
     loop {
         cx.run_until_parked();
         if COLD_START_RESULTS.with(std::cell::Cell::get) > completed
-            && run_artifacts(&home)
-                .expect("read ephemeral parent")
-                .is_empty()
+            && !home.join(metis::headless::CONNECTION_FILE_NAME).exists()
+            && run_artifacts(&home).expect("read stable parent").is_empty()
         {
             break;
         }
@@ -1059,4 +1074,5 @@ fn closing_before_startup_finishes_still_cleans_up_the_late_result(cx: &mut Test
         );
         std::thread::sleep(Duration::from_millis(25));
     }
+    assert!(home.is_dir());
 }
