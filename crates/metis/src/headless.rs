@@ -25,6 +25,8 @@ pub const HOST_HOME_NAME: &str = "host";
 pub const HOST_LOCK_FILE_NAME: &str = "host.lock";
 /// Name of the per-home file containing the current Host launch credentials.
 pub const CONNECTION_FILE_NAME: &str = "connection.json";
+/// Name of the marker created in each secured Host state root.
+pub const STATE_ROOT_MARKER_NAME: &str = ".metis-state-root";
 #[cfg(windows)]
 const CREDENTIALS_FILE_NAME: &str = "credentials.yaml";
 
@@ -91,6 +93,24 @@ $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
 )
 $acl.AddAccessRule($rule)
 Set-Acl -LiteralPath $target -AclObject $acl
+
+# A successful Set-Acl call is not proof of the resulting descriptor. Verify
+# the exact private ACE and, for directories, its child inheritance contract.
+$verified = Get-Acl -LiteralPath $target
+$rules = @($verified.Access)
+if (-not $verified.AreAccessRulesProtected -or $rules.Count -ne 1) {
+    throw 'Metis private path retained inherited or additional access rules'
+}
+$actual = $rules[0]
+$current = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+if ($actual.IsInherited -or
+    $actual.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -ne $current.Value -or
+    $actual.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or
+    ($actual.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -ne [System.Security.AccessControl.FileSystemRights]::FullControl -or
+    $actual.InheritanceFlags -ne $inheritance -or
+    $actual.PropagationFlags -ne [System.Security.AccessControl.PropagationFlags]::None) {
+    throw 'Metis private path ACL verification failed'
+}
 ";
 
 #[cfg(not(windows))]
@@ -121,6 +141,154 @@ fn secure_private_path(path: &Path) -> io::Result<()> {
     )))
 }
 
+fn state_root_marker(root: &Path) -> PathBuf {
+    root.join(STATE_ROOT_MARKER_NAME)
+}
+
+fn ensure_state_root_marker(root: &Path) -> Result<()> {
+    let marker = state_root_marker(root);
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&marker) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let metadata = fs::symlink_metadata(&marker)?;
+                if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "the Metis state-root marker is not a regular file",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        secure_private_path(&marker)
+    })();
+    result.map_err(|source| Error::RuntimePrepare {
+        path: marker,
+        source,
+    })
+}
+
+/// The explicitly designated, stable state root used for inherited ACLs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostStateRoot {
+    /// `METIS_HOME`, the dedicated parent of its fixed `host` directory.
+    DedicatedParent,
+    /// An explicit `--home`, itself a dedicated self-contained state root.
+    DedicatedHome,
+}
+
+fn resolve_state_root(home: &Path, root_kind: HostStateRoot) -> Result<PathBuf> {
+    let root = match root_kind {
+        HostStateRoot::DedicatedParent => home
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| Error::RuntimePrepare {
+                path: home.to_owned(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "Host home has no state root"),
+            })?
+            .to_owned(),
+        HostStateRoot::DedicatedHome => home.to_owned(),
+    };
+    if root_kind == HostStateRoot::DedicatedHome
+        && home.file_name() == Some(std::ffi::OsStr::new(HOST_HOME_NAME))
+        && let Some(parent) = home.parent()
+    {
+        match fs::symlink_metadata(state_root_marker(parent)) {
+            Ok(_) => {
+                return Err(Error::RuntimePrepare {
+                    path: home.to_owned(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a fixed Host home cannot also be a dedicated state root",
+                    ),
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(Error::RuntimePrepare {
+                    path: home.to_owned(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(root)
+}
+
+fn prepare_state_root(home: &Path, state_root: &Path) -> Result<()> {
+    // Secure the designated root before dsh can create credentials or their
+    // temporary files. DedicatedHome never targets its arbitrary parent.
+    secure_private_path(state_root).map_err(|source| Error::RuntimePrepare {
+        path: state_root.to_owned(),
+        source,
+    })?;
+    if state_root != home {
+        match fs::symlink_metadata(state_root_marker(home)) {
+            Ok(_) => {
+                return Err(Error::RuntimePrepare {
+                    path: home.to_owned(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a fixed Host home cannot also be a dedicated state root",
+                    ),
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(Error::RuntimePrepare {
+                    path: home.to_owned(),
+                    source,
+                });
+            }
+        }
+        secure_private_path(home).map_err(|source| Error::RuntimePrepare {
+            path: home.to_owned(),
+            source,
+        })?;
+    }
+    ensure_state_root_marker(state_root)?;
+
+    #[cfg(windows)]
+    {
+        // A credential document from an earlier version may predate the
+        // private root. Restrict it before dsh reads or replaces it.
+        let credentials = state_root.join(CREDENTIALS_FILE_NAME);
+        match fs::symlink_metadata(&credentials) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                secure_private_path(&credentials).map_err(|source| Error::RuntimePrepare {
+                    path: credentials,
+                    source,
+                })?;
+            }
+            Ok(_) => {
+                return Err(Error::RuntimePrepare {
+                    path: credentials,
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "the credentials path is not a regular file",
+                    ),
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(Error::RuntimePrepare {
+                    path: credentials,
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The lifecycle that owns the running Host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostMode {
@@ -142,6 +310,8 @@ impl HostMode {
 #[derive(Debug)]
 pub(crate) struct HostState {
     home: PathBuf,
+    #[cfg(windows)]
+    state_root: PathBuf,
     connection_file: PathBuf,
     published: bool,
     stopping: bool,
@@ -150,6 +320,10 @@ pub(crate) struct HostState {
 
 impl HostState {
     pub(crate) fn acquire(home: &Path) -> Result<Self> {
+        Self::acquire_with_root(home, HostStateRoot::DedicatedParent)
+    }
+
+    pub(crate) fn acquire_with_root(home: &Path, root_kind: HostStateRoot) -> Result<Self> {
         fs::create_dir_all(home).map_err(|source| Error::RuntimePrepare {
             path: home.to_owned(),
             source,
@@ -160,24 +334,10 @@ impl HostState {
                 source,
             }
         })?);
-        let root = home
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .ok_or_else(|| Error::RuntimePrepare {
-                path: home.clone(),
-                source: io::Error::new(io::ErrorKind::InvalidInput, "Host home has no state root"),
-            })?
-            .to_owned();
-        // Never rewrite the state root ACL: an explicit `--home` may place it
-        // inside an arbitrary existing directory, and creation checks would
-        // still leave a symlink-swap race. Only the explicit Host home and
-        // concrete Metis files are ACL targets.
-        secure_private_path(&home).map_err(|source| Error::RuntimePrepare {
-            path: home.clone(),
-            source,
-        })?;
+        let state_root = resolve_state_root(&home, root_kind)?;
+        prepare_state_root(&home, &state_root)?;
 
-        let lock_path = root.join(HOST_LOCK_FILE_NAME);
+        let lock_path = state_root.join(HOST_LOCK_FILE_NAME);
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -223,6 +383,8 @@ impl HostState {
         }
         Ok(Self {
             home,
+            #[cfg(windows)]
+            state_root,
             connection_file,
             published: false,
             stopping: false,
@@ -244,11 +406,7 @@ impl HostState {
         {
             // The private state root already restricts every dsh temporary file.
             // Apply an explicit ACE to the credential document after dsh creates it.
-            let credentials = self
-                .home
-                .parent()
-                .expect("acquired Host home has a state root")
-                .join(CREDENTIALS_FILE_NAME);
+            let credentials = self.state_root.join(CREDENTIALS_FILE_NAME);
             // Fake process fixtures do not boot dsh and therefore have no
             // credential document. Real Hosts fail explicitly if ACL setup fails.
             if credentials.is_file() {
@@ -357,7 +515,17 @@ impl Headless {
     /// Start the Host and publish its connection file only after it is ready.
     /// One persistent Host exclusively owns its canonical state directory at a time.
     pub fn start(supervisor: &DshSupervisor, config: &HeadlessConfig) -> Result<Self> {
-        let mut state = HostState::acquire(&config.runtime.home)?;
+        Self::start_with_root(supervisor, config, HostStateRoot::DedicatedParent)
+    }
+
+    /// Start with an explicitly designated state root. An explicit CLI home is
+    /// self-contained; the fixed Workbench/default layout uses its parent.
+    pub fn start_with_root(
+        supervisor: &DshSupervisor,
+        config: &HeadlessConfig,
+        root_kind: HostStateRoot,
+    ) -> Result<Self> {
+        let mut state = HostState::acquire_with_root(&config.runtime.home, root_kind)?;
         let mut runtime_config = config.runtime.clone();
         state.home().clone_into(&mut runtime_config.home);
         let mut runtime = match supervisor.start_detailed(&runtime_config) {
@@ -662,6 +830,7 @@ mod tests {
 
         let first = super::HostState::acquire(&home).expect("acquire fixed Host state");
         assert!(root.join(super::HOST_LOCK_FILE_NAME).exists());
+        assert!(root.join(super::STATE_ROOT_MARKER_NAME).is_file());
         assert!(!stale.exists());
         assert!(durable.exists());
         let error = super::HostState::acquire(&home).expect_err("second owner must be rejected");
@@ -670,6 +839,43 @@ mod tests {
         let reacquired = super::HostState::acquire(&home).expect("released fixed lock is reusable");
         assert!(durable.exists());
         drop(reacquired);
+    }
+
+    #[test]
+    fn dedicated_home_owns_its_state_without_marking_or_locking_its_parent() {
+        let directory = temporary_directory();
+        let parent = directory.0.join("existing-parent");
+        let home = parent.join("custom-home");
+        fs::create_dir_all(&parent).expect("create existing parent");
+
+        let _state =
+            super::HostState::acquire_with_root(&home, super::HostStateRoot::DedicatedHome)
+                .expect("acquire self-contained Host state");
+        assert!(home.join(super::STATE_ROOT_MARKER_NAME).is_file());
+        assert!(home.join(super::HOST_LOCK_FILE_NAME).is_file());
+        assert!(!parent.join(super::STATE_ROOT_MARKER_NAME).exists());
+        assert!(!parent.join(super::HOST_LOCK_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn fixed_and_dedicated_layouts_cannot_bypass_each_others_lock() {
+        let directory = temporary_directory();
+        let root = directory.0.join("state");
+        let home = root.join(super::HOST_HOME_NAME);
+        let fixed = super::HostState::acquire(&home).expect("acquire fixed Host state");
+        let error = super::HostState::acquire_with_root(&home, super::HostStateRoot::DedicatedHome)
+            .expect_err("dedicated layout must not bypass the fixed lock");
+        assert!(matches!(error, crate::Error::RuntimePrepare { .. }));
+        drop(fixed);
+
+        let other = directory.0.join("other");
+        let dedicated =
+            super::HostState::acquire_with_root(&other, super::HostStateRoot::DedicatedHome)
+                .expect("acquire dedicated Host state");
+        let error = super::HostState::acquire(&other)
+            .expect_err("fixed layout must not bypass the dedicated lock");
+        assert!(matches!(error, crate::Error::RuntimePrepare { .. }));
+        drop(dedicated);
     }
 
     #[cfg(unix)]
@@ -738,6 +944,11 @@ mod tests {
         assert!(super::WINDOWS_ACL_SCRIPT.contains("RemoveAccessRuleAll"));
         assert!(super::WINDOWS_ACL_SCRIPT.contains("WindowsIdentity]::GetCurrent().User"));
         assert!(super::WINDOWS_ACL_SCRIPT.contains("FileSystemRights]::FullControl"));
+        assert!(super::WINDOWS_ACL_SCRIPT.contains("ContainerInherit"));
+        assert!(super::WINDOWS_ACL_SCRIPT.contains("ObjectInherit"));
         assert!(super::WINDOWS_ACL_SCRIPT.contains("Set-Acl"));
+        assert!(super::WINDOWS_ACL_SCRIPT.contains("$verified = Get-Acl"));
+        assert!(super::WINDOWS_ACL_SCRIPT.contains("$actual.IsInherited"));
+        assert!(super::WINDOWS_ACL_SCRIPT.contains("$actual.InheritanceFlags -ne $inheritance"));
     }
 }

@@ -1,4 +1,4 @@
-import { mkdir, realpath, writeFile } from "node:fs/promises";
+import { lstat, mkdir, realpath, writeFile } from "node:fs/promises";
 
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +11,7 @@ import { runProfile } from "@deepseek-ai/dsh/profile-boot";
 const READY = "METIS_READY";
 const SHUTDOWN = "METIS_SHUTDOWN";
 const MAX_INPUT_BYTES = 1024;
+const STATE_ROOT_MARKER = ".metis-state-root";
 
 type RunningProfile = Awaited<ReturnType<typeof runProfile>>;
 
@@ -76,6 +77,19 @@ process.stdin.once("error", (error) => {
 });
 process.stdin.resume();
 
+async function hasDedicatedStateRoot(home: string): Promise<boolean> {
+  try {
+    const marker = await lstat(join(home, STATE_ROOT_MARKER));
+    if (!marker.isFile()) {
+      throw new Error("Metis state-root marker is not a regular file");
+    }
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 async function main(): Promise<void> {
   const home = process.env.DSH_HOME;
   if (!home) throw new Error("DSH_HOME is required");
@@ -86,7 +100,12 @@ async function main(): Promise<void> {
   // every dsh consumer and Metis profile uses the same physical Host home.
   const canonicalHome = await realpath(resolvedHome);
   process.env.DSH_HOME = canonicalHome;
-  const stateRoot = dirname(canonicalHome);
+  // Rust creates this marker only after the explicit home itself has been
+  // canonicalized and secured as a dedicated state root. Otherwise retain the
+  // fixed layout, where METIS_HOME is the parent of the Host home.
+  const stateRoot = (await hasDedicatedStateRoot(canonicalHome))
+    ? canonicalHome
+    : dirname(canonicalHome);
   const profileDir = join(canonicalHome, "host-profile");
   await mkdir(profileDir, { recursive: true });
   await mkdir(join(stateRoot, "sessions"), { recursive: true });
