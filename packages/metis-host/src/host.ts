@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { loadLayeredEnv, loadProfileDirectory, reportSkippedBundles } from "@deepseek-ai/dsh-app-boot";
@@ -80,8 +80,17 @@ async function main(): Promise<void> {
   const home = process.env.DSH_HOME;
   if (!home) throw new Error("DSH_HOME is required");
 
-  const profileDir = join(resolve(home), "host-profile");
+  const resolvedHome = resolve(home);
+  // Canonical Metis launchers use <METIS_HOME>/host. Standalone dsh callers
+  // with a custom DSH_HOME keep their original self-contained storage layout.
+  const fixedLayout = basename(resolvedHome) === "host";
+  const stateRoot = fixedLayout ? dirname(resolvedHome) : resolvedHome;
+  const profileDir = join(resolvedHome, "host-profile");
   await mkdir(profileDir, { recursive: true });
+  if (fixedLayout) {
+    await mkdir(join(stateRoot, "sessions"), { recursive: true });
+    await mkdir(join(resolvedHome, "cache"), { recursive: true });
+  }
   await writeFile(
     join(profileDir, "package.json"),
     `${
@@ -105,6 +114,22 @@ async function main(): Promise<void> {
     `${
       JSON.stringify(
         [
+          ...(fixedLayout
+            ? [
+              {
+                id: "credentials",
+                config: { path: join(stateRoot, "credentials.yaml") },
+              },
+              {
+                id: "session-persistence-jsonl",
+                config: { root: join(stateRoot, "sessions") },
+              },
+              {
+                id: "storage-json",
+                config: { root: join(resolvedHome, "cache") },
+              },
+            ]
+            : []),
           {
             insert: [
               {

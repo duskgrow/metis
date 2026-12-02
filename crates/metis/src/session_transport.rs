@@ -11,6 +11,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     thread,
+    time::SystemTime,
 };
 
 use serde_json::Value;
@@ -22,6 +23,7 @@ use crate::{
         ApprovalOutcome, ApprovalRequest, ClientError, ClientResult, DshClient, DshClientConfig,
         DshStream, HostEvent, HostEvents, ModelCatalog, ModelSelection, Project,
     },
+    headless::{HostMode, HostState, is_fixed_host_home},
     runtime::{DshRuntime, DshRuntimeConfig, DshSupervisor},
 };
 
@@ -50,8 +52,9 @@ pub struct LocalSession {
     project: Project,
     session_id: String,
     // Declared after the runtime so an unobserved drop stops the Host before
-    // removing its state. ActiveHost also shuts down explicitly first.
+    // releasing its owner lock. ActiveHost also shuts down explicitly first.
     owned_home: Option<OwnedHome>,
+    host_state: Option<HostState>,
 }
 
 struct OwnedHome {
@@ -252,13 +255,16 @@ pub enum LocalSessionError {
 }
 
 impl LocalSession {
-    /// Start with an isolated child of `runtime.home` and remove that child
-    /// after the Host stops. The stable parent and caller-owned configuration
-    /// are never deleted.
+    /// Start the desktop-owned Host. Canonical `METIS_HOME/host` configurations
+    /// retain and reuse durable state; legacy custom run parents remain ephemeral.
     pub fn start_ephemeral(
         supervisor: &DshSupervisor,
         config: &LocalSessionConfig,
     ) -> Result<Self, LocalSessionError> {
+        if is_fixed_host_home(&config.runtime.home) {
+            return Self::start_private_at(supervisor, config, SystemTime::now());
+        }
+
         let home = OwnedHome::create(&config.runtime.home)
             .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
         let mut config = config.clone();
@@ -266,6 +272,35 @@ impl LocalSession {
         let mut session = Self::start(supervisor, &config)?;
         session.owned_home = Some(home);
         Ok(session)
+    }
+
+    /// Start a private Host in the fixed state layout with an injected clock.
+    pub fn start_private_at(
+        supervisor: &DshSupervisor,
+        config: &LocalSessionConfig,
+        started_at: SystemTime,
+    ) -> Result<Self, LocalSessionError> {
+        let mut state = HostState::acquire(&config.runtime.home)
+            .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
+        let runtime = supervisor
+            .start(&config.runtime)
+            .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
+        state
+            .publish(&runtime, HostMode::Private, started_at)
+            .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
+        let client = LocalProjectClient {
+            auth_url: runtime.auth_url().to_owned(),
+            config: config.client,
+        };
+        let (project, session_id) = client.open_project(&config.project_path)?;
+        Ok(Self {
+            runtime,
+            client,
+            project,
+            session_id,
+            owned_home: None,
+            host_state: Some(state),
+        })
     }
 
     /// Start the supervised Host and prepare the configured project's Session.
@@ -288,6 +323,7 @@ impl LocalSession {
             project,
             session_id,
             owned_home: None,
+            host_state: None,
         })
     }
 
@@ -320,7 +356,13 @@ impl LocalSession {
 
     /// Stop the supervised Host after its transports have been closed.
     pub fn shutdown(&mut self) -> crate::Result<()> {
-        self.runtime.shutdown()
+        let cleanup = self.runtime.shutdown();
+        let remove = match self.host_state.as_mut() {
+            Some(state) => state.retire(),
+            None => Ok(()),
+        };
+        cleanup?;
+        remove
     }
 }
 

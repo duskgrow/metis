@@ -47,9 +47,9 @@ enum CliCommand {
 
 #[derive(Args)]
 struct HostArgs {
-    /// Directory for persistent Host state and the private connection file
+    /// Host home override; defaults to the fixed host directory under `METIS_HOME`
     #[arg(long, value_name = "PATH")]
-    home: PathBuf,
+    home: Option<PathBuf>,
     /// Node.js executable; defaults to the packaged sibling executable
     #[arg(long, value_name = "PATH")]
     node: Option<PathBuf>,
@@ -87,11 +87,20 @@ fn main() -> miette::Result<()> {
 }
 
 fn run_host(args: HostArgs) -> miette::Result<()> {
+    let HostArgs {
+        home,
+        node,
+        host_entrypoint,
+    } = args;
     let packaged = HostLayout::locate()?;
-    let node_executable = args.node.unwrap_or(packaged.node_executable);
-    let host_entrypoint = match args.host_entrypoint {
+    let node_executable = node.unwrap_or(packaged.node_executable);
+    let host_entrypoint = match host_entrypoint {
         Some(path) => path,
         None => packaged.host_entrypoint,
+    };
+    let home = match home {
+        Some(home) => home,
+        None => metis_home()?.join(metis::headless::HOST_HOME_NAME),
     };
     let async_runtime = tokio::runtime::Runtime::new().map_err(metis::Error::RuntimeExecutor)?;
     let mut signals = {
@@ -105,7 +114,7 @@ fn run_host(args: HostArgs) -> miette::Result<()> {
                 metis_executable: packaged.executable,
                 node_executable,
                 host_entrypoint,
-                home: args.home,
+                home,
                 startup_timeout: Duration::from_secs(30),
                 shutdown_timeout: Duration::from_secs(15),
             },
@@ -190,22 +199,7 @@ impl HostLayout {
 fn workbench_session_config() -> metis::Result<metis::session_transport::LocalSessionConfig> {
     let packaged = HostLayout::locate()?;
     let project_path = std::env::current_dir().map_err(metis::Error::RuntimeLocate)?;
-    // One host root for everything Metis owns: `~/.metis` unless METIS_HOME
-    // says otherwise, matching the ledger's resolution in @metis/work.
-    let metis_home = match std::env::var_os("METIS_HOME") {
-        Some(value) if !value.is_empty() => PathBuf::from(value),
-        _ => std::env::home_dir()
-            .ok_or_else(|| {
-                metis::Error::RuntimeLocate(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "the user home directory is unavailable",
-                ))
-            })?
-            .join(".metis"),
-    };
-    // Each launch atomically creates and later removes a child run directory;
-    // the stable parent is only a container, never shared Host state.
-    let home = metis_home.join("runs");
+    let home = metis_home()?.join(metis::headless::HOST_HOME_NAME);
     Ok(metis::session_transport::LocalSessionConfig {
         runtime: metis::runtime::DshRuntimeConfig {
             metis_executable: packaged.executable,
@@ -218,6 +212,20 @@ fn workbench_session_config() -> metis::Result<metis::session_transport::LocalSe
         client: metis::client::DshClientConfig::default(),
         project_path,
     })
+}
+
+fn metis_home() -> metis::Result<PathBuf> {
+    match std::env::var_os("METIS_HOME") {
+        Some(value) if !value.is_empty() => Ok(PathBuf::from(value)),
+        _ => Ok(std::env::home_dir()
+            .ok_or_else(|| {
+                metis::Error::RuntimeLocate(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the user home directory is unavailable",
+                ))
+            })?
+            .join(".metis")),
+    }
 }
 
 fn installation_layout_error() -> metis::Error {

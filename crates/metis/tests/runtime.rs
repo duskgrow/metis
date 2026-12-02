@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
@@ -28,6 +28,7 @@ use metis::{
     headless::{CONNECTION_FILE_NAME, Headless, HeadlessConfig},
     journal::SessionJournal,
     runtime::{DshRuntimeConfig, DshSupervisor},
+    session_transport::{LocalSession, LocalSessionConfig, LocalSessionError},
 };
 
 const CRASH_FIXTURE_ENV: &str = "METIS_TEST_CRASH_FIXTURE";
@@ -83,6 +84,39 @@ fn with_host_control(script: &str) -> String {
 
 fn with_web_server(script: &str) -> String {
     with_host_control(&format!("{FAKE_WEB_SERVER}\n{script}"))
+}
+
+fn assert_connection(path: &Path, mode: &str, started_at: Option<u64>) -> serde_json::Value {
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path).expect("read Host connection file"))
+            .expect("parse Host connection file");
+    assert_eq!(value["mode"], mode);
+    assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+    assert!(value["pid"].as_u64().is_some_and(|pid| pid > 0));
+    assert!(
+        value["instance"]
+            .as_u64()
+            .is_some_and(|instance| instance > 0)
+    );
+    match started_at {
+        Some(expected) => assert_eq!(value["startedAt"], expected),
+        None => assert!(
+            value["startedAt"]
+                .as_u64()
+                .is_some_and(|started_at| started_at > 0)
+        ),
+    }
+    assert!(
+        value["webUrl"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("http://127.0.0.1:"))
+    );
+    assert!(
+        value["authUrl"]
+            .as_str()
+            .is_some_and(|url| url.contains("/connect?token="))
+    );
+    value
 }
 
 #[test]
@@ -150,6 +184,185 @@ async fn headless_exit_retires_connection_file() {
         .expect_err("Host exit while its owner is alive must fail");
     assert!(matches!(error, Error::RuntimeDshExit(_)));
     assert!(!connection_file.exists());
+}
+
+#[test]
+fn host_state_service_and_private_share_lock_and_durable_home() {
+    let directory = TestDirectory::new("host-state-ownership");
+    let root = directory.path.join("state");
+    let home = root.join("host");
+    let script = directory.write(
+        "host-state-service.cjs",
+        &with_web_server("setInterval(() => {}, 1000);"),
+    );
+    let mut service_runtime = runtime_config(&directory, script);
+    service_runtime.home.clone_from(&home);
+    let service_config = HeadlessConfig {
+        runtime: service_runtime.clone(),
+        poll_interval: Duration::from_millis(5),
+    };
+    let private_config = LocalSessionConfig {
+        runtime: DshRuntimeConfig {
+            host_entrypoint: real_dsh_entrypoint(),
+            ..service_runtime
+        },
+        client: DshClientConfig::default(),
+        project_path: directory.path.clone(),
+    };
+    let connection_file = home.join(CONNECTION_FILE_NAME);
+
+    let private = LocalSession::start_ephemeral(&DshSupervisor::system(), &private_config)
+        .expect("start canonical private Host");
+    assert_connection(&connection_file, "private", None);
+    assert!(root.join("host.lock").is_file());
+    assert!(!home.join(".host.lock").exists());
+    assert!(home.join("host-profile").is_dir());
+    assert!(home.join("cache").is_dir());
+    assert!(home.join("cache").join("workspace.json").is_file());
+    assert!(!home.join("storages").exists());
+    assert!(root.join("credentials.yaml").is_file());
+    assert!(!home.join(".credentials.yaml").exists());
+    assert!(root.join("sessions").is_dir());
+    assert!(
+        fs::read_dir(root.join("sessions"))
+            .expect("read canonical session root")
+            .next()
+            .is_some()
+    );
+    assert!(!home.join("sessions").exists());
+    assert!(!root.join("runs").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            fs::metadata(root.join("credentials.yaml"))
+                .expect("credentials metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    let Err(error) = Headless::start_at(
+        &DshSupervisor::system(),
+        &service_config,
+        UNIX_EPOCH + Duration::from_secs(2),
+    ) else {
+        panic!("service must not replace a private Host");
+    };
+    assert!(matches!(error, Error::RuntimeAlreadyRunning { .. }));
+
+    let durable = home.join("host-profile").join("durable-marker");
+    fs::write(&durable, "preserve across owners").expect("write durable marker");
+    drop(private);
+    assert!(!connection_file.exists());
+    assert!(durable.is_file());
+
+    let service = Headless::start_at(
+        &DshSupervisor::system(),
+        &service_config,
+        UNIX_EPOCH + Duration::from_secs(2),
+    )
+    .expect("private shutdown releases the fixed Host lock");
+    assert!(durable.is_file());
+    assert_connection(&connection_file, "service", Some(2_000));
+
+    let Err(error) = LocalSession::start_ephemeral(&DshSupervisor::system(), &private_config)
+    else {
+        panic!("private Host must not replace a service Host");
+    };
+    assert!(matches!(
+        error,
+        LocalSessionError::Runtime(source)
+            if matches!(*source, Error::RuntimeAlreadyRunning { .. })
+    ));
+
+    drop(service);
+    assert!(!connection_file.exists());
+    assert!(durable.is_file());
+}
+
+#[tokio::test]
+async fn host_state_stale_connection_lock_release_and_distinct_roots() {
+    let directory = TestDirectory::new("host-state-recovery");
+    let script = directory.write(
+        "host-state-restart.cjs",
+        &with_web_server("setInterval(() => {}, 1000);"),
+    );
+    let first_root = directory.path.join("first-state");
+    let second_root = directory.path.join("second-state");
+    let first_home = first_root.join("host");
+    let second_home = second_root.join("host");
+    fs::create_dir_all(&first_home).expect("create stale Host home");
+    let first_connection = first_home.join(CONNECTION_FILE_NAME);
+    fs::write(&first_connection, "stale credentials").expect("write stale connection");
+    let mut first_runtime = runtime_config(&directory, script);
+    first_runtime.home.clone_from(&first_home);
+    let first_config = HeadlessConfig {
+        runtime: first_runtime.clone(),
+        poll_interval: Duration::from_millis(5),
+    };
+    let second_config = HeadlessConfig {
+        runtime: DshRuntimeConfig {
+            home: second_home.clone(),
+            ..first_runtime
+        },
+        poll_interval: Duration::from_millis(5),
+    };
+
+    let first = Headless::start_at(
+        &DshSupervisor::system(),
+        &first_config,
+        UNIX_EPOCH + Duration::from_secs(10),
+    )
+    .expect("stale connection does not block a free lock");
+    assert_connection(&first_connection, "service", Some(10_000));
+    let second = Headless::start_at(
+        &DshSupervisor::system(),
+        &second_config,
+        UNIX_EPOCH + Duration::from_secs(20),
+    )
+    .expect("a different METIS_HOME has independent ownership");
+    let second_connection = second_home.join(CONNECTION_FILE_NAME);
+    let first_url = assert_connection(&first_connection, "service", Some(10_000))["webUrl"]
+        .as_str()
+        .expect("first webUrl")
+        .to_owned();
+    let second_url = assert_connection(&second_connection, "service", Some(20_000))["webUrl"]
+        .as_str()
+        .expect("second webUrl")
+        .to_owned();
+    assert_ne!(first_url, second_url);
+    assert!(first_root.join("host.lock").is_file());
+    assert!(second_root.join("host.lock").is_file());
+
+    first
+        .wait(std::future::ready(Ok::<(), std::io::Error>(())))
+        .await
+        .expect("stop first Host");
+    assert!(!first_connection.exists());
+    assert!(second_connection.is_file());
+
+    let restarted = Headless::start_at(
+        &DshSupervisor::system(),
+        &first_config,
+        UNIX_EPOCH + Duration::from_secs(30),
+    )
+    .expect("normal shutdown releases the lock for a replacement");
+    assert_connection(&first_connection, "service", Some(30_000));
+    assert!(second_connection.is_file());
+    second
+        .wait(std::future::ready(Ok::<(), std::io::Error>(())))
+        .await
+        .expect("stopping one root leaves the other running");
+    assert!(!second_connection.exists());
+    assert!(first_connection.is_file());
+    restarted
+        .wait(std::future::ready(Ok::<(), std::io::Error>(())))
+        .await
+        .expect("stop restarted Host");
+    assert!(!first_connection.exists());
 }
 
 #[test]
