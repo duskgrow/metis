@@ -181,6 +181,53 @@ if (($rules[0].FileSystemRights -band $fullControl) -ne $fullControl) { exit 1 }
     );
 }
 
+#[cfg(target_os = "linux")]
+fn start_controlled_job(directory: &TestDirectory, local: &LocalSession) -> u32 {
+    let async_runtime = tokio::runtime::Runtime::new().expect("create test async runtime");
+    let auth_url = local.runtime().auth_url().to_owned();
+    let client = async_runtime
+        .block_on(DshClient::connect(&auth_url, DshClientConfig::default()))
+        .expect("connect private-Host client");
+    async_runtime
+        .block_on(client.prompt(
+            local.session_id(),
+            "private-exit-cleanup-request",
+            "METIS_RESTART_LIVE",
+        ))
+        .expect("start live Agent work before private Host exit");
+    let job = wait_for_job_pid(&directory.path, || local.runtime().output_snapshot());
+    wait_until(
+        || {
+            local
+                .runtime()
+                .output_snapshot()
+                .contains("[metis-test] assistant stream held open")
+        },
+        "private-Host assistant stream",
+    );
+    async_runtime
+        .block_on(client.close())
+        .expect("close controlled-job client");
+    job
+}
+
+#[cfg(windows)]
+fn acl_sddl(path: &Path) -> String {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-Acl -LiteralPath $env:METIS_TEST_ACL_TARGET).Sddl",
+        ])
+        .env("METIS_TEST_ACL_TARGET", path)
+        .output()
+        .expect("read Windows ACL SDDL");
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
 #[test]
 fn real_dsh_loads_plugin_and_stops() {
     let directory = TestDirectory::new("real-dsh");
@@ -241,12 +288,53 @@ async fn headless_exit_retires_connection_file() {
     .expect("start persistent Host");
     let connection_file = home.join(CONNECTION_FILE_NAME);
     assert_eq!(running.connection_file(), connection_file.as_path());
+    #[cfg(windows)]
+    assert!(
+        !running
+            .connection_file()
+            .to_string_lossy()
+            .starts_with(r"\\?\")
+    );
     let error = running
         .wait(std::future::pending::<std::io::Result<()>>())
         .await
         .expect_err("Host exit while its owner is alive must fail");
     assert!(matches!(error, Error::RuntimeDshExit(_)));
     assert!(!connection_file.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn host_state_preserves_existing_parent_acl_and_display_path() {
+    let directory = TestDirectory::new("host-state-existing-parent-acl");
+    let root = directory.path.join("existing-parent");
+    let home = root.join("custom-host");
+    fs::create_dir_all(&root).expect("create pre-existing parent");
+    let before = acl_sddl(&root);
+    let script = directory.write(
+        "host-state-existing-parent.cjs",
+        &with_web_server("setInterval(() => {}, 1000);"),
+    );
+    let mut runtime = runtime_config(&directory, script);
+    runtime.home = home;
+    let running = Headless::start(
+        &DshSupervisor::system(),
+        &HeadlessConfig {
+            runtime,
+            started_at: UNIX_EPOCH,
+            poll_interval: Duration::from_millis(5),
+        },
+    )
+    .expect("start Host below an existing parent");
+    assert_eq!(acl_sddl(&root), before);
+    assert!(
+        !running
+            .connection_file()
+            .to_string_lossy()
+            .starts_with(r"\\?\")
+    );
+    drop(running);
+    assert_eq!(acl_sddl(&root), before);
 }
 
 #[test]
@@ -340,14 +428,138 @@ fn host_state_service_and_private_share_lock_and_durable_home() {
     assert!(durable.is_file());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn host_state_failed_private_shutdown_retains_lock_for_retry() {
+    let directory = TestDirectory::new("host-state-private-shutdown-failure");
+    let root = directory.path.join("state");
+    let home = root.join("host");
+    let mut private_runtime = unresponsive_runtime_config(&directory);
+    private_runtime.home.clone_from(&home);
+    private_runtime.shutdown_timeout = Duration::ZERO;
+    let private_config = LocalSessionConfig {
+        runtime: private_runtime,
+        client: DshClientConfig::default(),
+        project_path: directory.path.clone(),
+        started_at: UNIX_EPOCH,
+        exit_poll_interval: Duration::from_millis(5),
+    };
+    let mut private = LocalSession::start(&DshSupervisor::system(), &private_config)
+        .expect("start private Host for shutdown failure");
+    let error = private.shutdown().expect_err("inject shutdown timeout");
+    assert!(matches!(error, Error::RuntimeShutdownTimeout(_)));
+    assert!(!home.join(CONNECTION_FILE_NAME).exists());
+
+    let script = directory.write(
+        "host-state-shutdown-failure-competitor.cjs",
+        &with_web_server("setInterval(() => {}, 1000);"),
+    );
+    let mut service_runtime = runtime_config(&directory, script);
+    service_runtime.home = home;
+    let service_config = HeadlessConfig {
+        runtime: service_runtime,
+        started_at: UNIX_EPOCH,
+        poll_interval: Duration::from_millis(5),
+    };
+    let Err(error) = Headless::start(&DshSupervisor::system(), &service_config) else {
+        panic!("successor acquired the lock after failed private shutdown");
+    };
+    assert!(matches!(error, Error::RuntimeAlreadyRunning { .. }));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn host_state_failed_private_drop_retains_ownership() {
+    let directory = TestDirectory::new("host-state-private-drop-failure");
+    let root = directory.path.join("state");
+    let home = root.join("host");
+    let mut private_runtime = unresponsive_runtime_config(&directory);
+    let patch =
+        fs::read(private_runtime.home.join("cordis.patch.yml")).expect("read fixture patch");
+    private_runtime.home.clone_from(&home);
+    private_runtime.shutdown_timeout = Duration::ZERO;
+    fs::create_dir_all(&home).expect("create private drop-failure home");
+    fs::write(home.join("cordis.patch.yml"), patch).expect("install fixture patch");
+    let private_config = LocalSessionConfig {
+        runtime: private_runtime,
+        client: DshClientConfig::default(),
+        project_path: directory.path.clone(),
+        started_at: UNIX_EPOCH,
+        exit_poll_interval: Duration::from_millis(5),
+    };
+    let private = LocalSession::start(&DshSupervisor::system(), &private_config)
+        .expect("start private Host for failed drop");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let published = fs::read(&connection).expect("read private connection");
+    drop(private);
+
+    let script = directory.write(
+        "host-state-private-drop-failure-competitor.cjs",
+        &with_web_server("setInterval(() => {}, 1000);"),
+    );
+    let mut service_runtime = runtime_config(&directory, script);
+    service_runtime.home = home;
+    let service_config = HeadlessConfig {
+        runtime: service_runtime,
+        started_at: UNIX_EPOCH,
+        poll_interval: Duration::from_millis(5),
+    };
+    let Err(error) = Headless::start(&DshSupervisor::system(), &service_config) else {
+        panic!("successor acquired the lock after failed private drop");
+    };
+    assert!(matches!(error, Error::RuntimeAlreadyRunning { .. }));
+    assert_eq!(
+        fs::read(&connection).expect("failed private drop preserves stale connection"),
+        published
+    );
+}
+
 #[cfg(unix)]
 #[test]
-fn host_state_private_exit_releases_while_owner_is_alive() {
+fn host_state_failed_headless_drop_retains_ownership() {
+    let directory = TestDirectory::new("host-state-headless-drop-failure");
+    let root = directory.path.join("state");
+    let home = root.join("host");
+    let script = directory.write(
+        "host-state-headless-drop-failure.cjs",
+        &with_web_server(UNRESPONSIVE_TREE_SCRIPT),
+    );
+    let mut runtime = runtime_config(&directory, script);
+    runtime.home.clone_from(&home);
+    runtime.shutdown_timeout = Duration::ZERO;
+    let config = HeadlessConfig {
+        runtime,
+        started_at: UNIX_EPOCH,
+        poll_interval: Duration::from_millis(5),
+    };
+    let running = Headless::start(&DshSupervisor::system(), &config)
+        .expect("start Host for failed-drop test");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let published = fs::read(&connection).expect("read published connection");
+    drop(running);
+
+    let Err(error) = Headless::start(&DshSupervisor::system(), &config) else {
+        panic!("successor acquired the lock after failed Headless drop");
+    };
+    assert!(matches!(error, Error::RuntimeAlreadyRunning { .. }));
+    assert_eq!(
+        fs::read(&connection).expect("failed-drop connection survives competition"),
+        published
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn host_state_private_exit_releases_only_after_runtime_cleanup() {
     let directory = TestDirectory::new("host-state-private-exit");
     let root = directory.path.join("state");
     let home = root.join("host");
-    let mut private_runtime = runtime_config(&directory, real_dsh_entrypoint());
+    let mut private_runtime = restart_runtime_config(&directory);
+    let fixture_patch =
+        fs::read(private_runtime.home.join("cordis.patch.yml")).expect("read fixture patch");
     private_runtime.home.clone_from(&home);
+    fs::create_dir_all(&home).expect("create stable fixture home");
+    fs::write(home.join("cordis.patch.yml"), fixture_patch).expect("install fixture patch");
     let private_config = LocalSessionConfig {
         runtime: private_runtime,
         client: DshClientConfig::default(),
@@ -359,19 +571,16 @@ fn host_state_private_exit_releases_while_owner_is_alive() {
         .expect("start private Host for abnormal-exit test");
     let connection_file = home.join(CONNECTION_FILE_NAME);
     assert_connection(&connection_file, "private", Some(4_000));
-    let host = private
-        .runtime()
-        .host_process_id()
-        .expect("private Host process id");
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(host.try_into().expect("Host PID fits in i32")),
-        nix::sys::signal::Signal::SIGKILL,
-    )
-    .expect("force private Host exit");
-    wait_until(
-        || processes_have_exited(&[host]),
-        "private Host abnormal exit",
-    );
+    let (watchdog, host) = {
+        let runtime = private.runtime();
+        (
+            runtime.id(),
+            runtime.host_process_id().expect("private Host process id"),
+        )
+    };
+    let job = start_controlled_job(&directory, &private);
+    let _cleanup = TestTreeGuard::containing(watchdog, &[watchdog, host, job]);
+    let scope = detached_scope_unit(watchdog, host, job);
 
     let script = directory.write(
         "host-state-after-private-exit.cjs",
@@ -384,6 +593,23 @@ fn host_state_private_exit_releases_while_owner_is_alive() {
         started_at: UNIX_EPOCH + Duration::from_secs(5),
         poll_interval: Duration::from_millis(5),
     };
+
+    // Node exits first; the successor must remain excluded while the watchdog
+    // is still writing status and cleaning the old Agent/process group.
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(host.try_into().expect("Host PID fits in i32")),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .expect("force private Host exit");
+    let Err(error) = Headless::start(&DshSupervisor::system(), &service_config) else {
+        panic!("successor started while the old Agent/watchdog were alive");
+    };
+    assert!(matches!(error, Error::RuntimeAlreadyRunning { .. }));
+    wait_until(
+        || processes_have_exited(&[watchdog, job]),
+        "old watchdog and Agent cleanup",
+    );
+
     let deadline = Instant::now() + Duration::from_secs(30);
     let service = loop {
         match Headless::start(&DshSupervisor::system(), &service_config) {
@@ -391,13 +617,15 @@ fn host_state_private_exit_releases_while_owner_is_alive() {
             Err(Error::RuntimeAlreadyRunning { .. }) => {
                 assert!(
                     Instant::now() < deadline,
-                    "exited private Host retained its lock while its owner was alive"
+                    "cleaned private runtime retained its lock while its owner was alive"
                 );
                 thread::sleep(Duration::from_millis(5));
             }
             Err(error) => panic!("unexpected replacement failure: {error}"),
         }
     };
+    assert!(processes_have_exited(&[watchdog, host, job]));
+    assert_scope_absent(&scope);
     assert_connection(&connection_file, "service", Some(5_000));
     assert!(home.join("host-profile").is_dir());
 

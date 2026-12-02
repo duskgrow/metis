@@ -28,6 +28,44 @@ pub const CONNECTION_FILE_NAME: &str = "connection.json";
 #[cfg(windows)]
 const CREDENTIALS_FILE_NAME: &str = "credentials.yaml";
 
+#[cfg(any(windows, test))]
+fn extended_path_display(wide: &[u16]) -> Option<Vec<u16>> {
+    const PREFIX: [u16; 4] = [92, 92, 63, 92];
+    const UNC: [u16; 4] = [85, 78, 67, 92];
+    if !wide.starts_with(&PREFIX) {
+        return None;
+    }
+    if wide.get(4..8) == Some(UNC.as_slice()) {
+        let mut display = vec![92, 92];
+        display.extend_from_slice(&wide[8..]);
+        return Some(display);
+    }
+    if wide
+        .get(4)
+        .is_some_and(|c| (65..=90).contains(c) || (97..=122).contains(c))
+        && wide.get(5) == Some(&58)
+    {
+        return Some(wide[4..].to_vec());
+    }
+    None
+}
+
+#[cfg(windows)]
+fn canonical_display_path(path: PathBuf) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    match extended_path_display(&wide) {
+        Some(display) => std::ffi::OsString::from_wide(&display).into(),
+        None => path,
+    }
+}
+
+#[cfg(not(windows))]
+fn canonical_display_path(path: PathBuf) -> PathBuf {
+    path
+}
+
 // icacls cannot atomically replace arbitrary existing ACEs with one principal.
 // Windows PowerShell ships with the .NET ACL API needed to fail closed here.
 #[cfg(any(windows, test))]
@@ -106,19 +144,29 @@ pub(crate) struct HostState {
     home: PathBuf,
     connection_file: PathBuf,
     published: bool,
+    stopping: bool,
     lock: Option<File>,
 }
 
 impl HostState {
     pub(crate) fn acquire(home: &Path) -> Result<Self> {
+        let root_existed = match home.parent().filter(|path| !path.as_os_str().is_empty()) {
+            Some(root) => root.try_exists().map_err(|source| Error::RuntimePrepare {
+                path: root.to_owned(),
+                source,
+            })?,
+            None => true,
+        };
         fs::create_dir_all(home).map_err(|source| Error::RuntimePrepare {
             path: home.to_owned(),
             source,
         })?;
-        let home = fs::canonicalize(home).map_err(|source| Error::RuntimePrepare {
-            path: home.to_owned(),
-            source,
-        })?;
+        let home = canonical_display_path(fs::canonicalize(home).map_err(|source| {
+            Error::RuntimePrepare {
+                path: home.to_owned(),
+                source,
+            }
+        })?);
         let root = home
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -127,10 +175,15 @@ impl HostState {
                 source: io::Error::new(io::ErrorKind::InvalidInput, "Host home has no state root"),
             })?
             .to_owned();
-        secure_private_path(&root).map_err(|source| Error::RuntimePrepare {
-            path: root.clone(),
-            source,
-        })?;
+        // `--home` explicitly designates the Host home as Metis-owned, but its
+        // parent may be an arbitrary existing directory such as Documents. Only
+        // tighten the parent ACL when this acquisition actually created it.
+        if !root_existed {
+            secure_private_path(&root).map_err(|source| Error::RuntimePrepare {
+                path: root.clone(),
+                source,
+            })?;
+        }
         secure_private_path(&home).map_err(|source| Error::RuntimePrepare {
             path: home.clone(),
             source,
@@ -184,6 +237,7 @@ impl HostState {
             home,
             connection_file,
             published: false,
+            stopping: false,
             lock: Some(lock),
         })
     }
@@ -236,6 +290,14 @@ impl HostState {
         &self.connection_file
     }
 
+    pub(crate) fn should_monitor(&self) -> bool {
+        self.lock.is_some() && !self.stopping
+    }
+
+    pub(crate) fn stop_monitoring(&mut self) {
+        self.stopping = true;
+    }
+
     pub(crate) fn retire(&mut self) -> Result<()> {
         if !self.published || self.lock.is_none() {
             return Ok(());
@@ -256,6 +318,17 @@ impl HostState {
         }
     }
 
+    /// Fail closed when runtime cleanup cannot be verified. Deliberately retain
+    /// the OS lock for the rest of this process lifetime; a successor may start
+    /// only after this process exits and the OS revokes ownership.
+    pub(crate) fn retain_failed_cleanup(&mut self) {
+        self.published = false;
+        self.stopping = true;
+        if let Some(lock) = self.lock.take() {
+            std::mem::forget(lock);
+        }
+    }
+
     /// Retire while owned, then release even when removal fails. A failed removal
     /// is left for the next lock owner; this former owner must never delete a
     /// connection file subsequently published by that new owner.
@@ -265,6 +338,7 @@ impl HostState {
         }
         let result = self.retire();
         self.published = false;
+        self.stopping = true;
         self.lock.take();
         result
     }
@@ -298,8 +372,15 @@ impl Headless {
         let mut state = HostState::acquire(&config.runtime.home)?;
         let mut runtime_config = config.runtime.clone();
         state.home().clone_into(&mut runtime_config.home);
-        let runtime = supervisor.start(&runtime_config)?;
-        state.publish(&runtime, HostMode::Service, config.started_at)?;
+        let mut runtime = supervisor.start(&runtime_config)?;
+        if let Err(error) = state.publish(&runtime, HostMode::Service, config.started_at) {
+            if runtime.shutdown().is_ok() {
+                let _ = state.retire_and_release();
+            } else {
+                state.retain_failed_cleanup();
+            }
+            return Err(error);
+        }
         Ok(Self {
             runtime,
             state,
@@ -349,8 +430,11 @@ impl Headless {
 
 impl Drop for Headless {
     fn drop(&mut self) {
-        let _ = self.runtime.shutdown();
-        let _ = self.state.retire_and_release();
+        if self.runtime.shutdown().is_ok() {
+            let _ = self.state.retire_and_release();
+        } else {
+            self.state.retain_failed_cleanup();
+        }
     }
 }
 
@@ -612,6 +696,40 @@ mod tests {
         let alias_owner = super::HostState::acquire(&alias).expect("released alias can start");
         assert_eq!(alias_owner.home(), first.home());
         assert!(!connection.exists());
+    }
+
+    #[test]
+    fn windows_extended_paths_have_stable_exchange_forms() {
+        let wide = |value: &str| value.encode_utf16().collect::<Vec<u16>>();
+        let display = |value: &str| {
+            let wide = super::extended_path_display(&wide(value)).expect("display path");
+            String::from_utf16(&wide).expect("UTF-16 display path")
+        };
+        assert_eq!(display(r"\\?\C:\state\host"), r"C:\state\host");
+        assert_eq!(
+            display(r"\\?\UNC\server\share\host"),
+            r"\\server\share\host"
+        );
+        assert!(super::extended_path_display(&wide(r"\\?\Volume{1234}\host")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_cleanup_retains_lock_and_stale_connection() {
+        let directory = temporary_directory();
+        let root = directory.0.join("state");
+        let home = root.join(super::HOST_HOME_NAME);
+        let mut state = super::HostState::acquire(&home).expect("acquire Host state");
+        let connection = home.join(super::CONNECTION_FILE_NAME);
+        fs::write(&connection, "unclean runtime").expect("write live connection");
+        state.published = true;
+
+        state.retain_failed_cleanup();
+        drop(state);
+        assert!(connection.is_file());
+        let error =
+            super::HostState::acquire(&home).expect_err("failed cleanup must stay exclusive");
+        assert!(matches!(error, crate::Error::RuntimeAlreadyRunning { .. }));
     }
 
     #[test]
