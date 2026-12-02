@@ -78,7 +78,6 @@ fn cold_start_config(directory: &TestDirectory) -> LocalSessionConfig {
         client: DshClientConfig::default(),
         project_path: directory.path.clone(),
         started_at: UNIX_EPOCH,
-        exit_poll_interval: Duration::from_millis(5),
     }
 }
 

@@ -13,11 +13,20 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
+#[cfg(target_os = "linux")]
+use metis::runtime::{ProcessContainment, RuntimePlatform, SystemPlatform};
+#[cfg(target_os = "linux")]
+use process_wrap::std::ChildWrapper;
+#[cfg(target_os = "linux")]
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 #[cfg(unix)]
 use support::fixture_runtime_config;
-use support::{
-    TestDirectory, approval_runtime_config, create_session_at, real_dsh_entrypoint, runtime_config,
-};
 
 use metis::{
     Error,
@@ -29,6 +38,9 @@ use metis::{
     journal::SessionJournal,
     runtime::{DshRuntimeConfig, DshSupervisor},
     session_transport::{LocalSession, LocalSessionConfig, LocalSessionError},
+};
+use support::{
+    TestDirectory, approval_runtime_config, create_session_at, real_dsh_entrypoint, runtime_config,
 };
 
 const CRASH_FIXTURE_ENV: &str = "METIS_TEST_CRASH_FIXTURE";
@@ -84,6 +96,70 @@ fn with_host_control(script: &str) -> String {
 
 fn with_web_server(script: &str) -> String {
     with_host_control(&format!("{FAKE_WEB_SERVER}\n{script}"))
+}
+
+#[cfg(target_os = "linux")]
+struct CleanupGatePlatform {
+    system: SystemPlatform,
+    armed: AtomicBool,
+    entered: AtomicBool,
+    released: AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+impl CleanupGatePlatform {
+    fn new() -> Self {
+        Self {
+            system: SystemPlatform,
+            armed: AtomicBool::new(false),
+            entered: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl RuntimePlatform for CleanupGatePlatform {
+    fn now(&self) -> Instant {
+        if self.armed.load(Ordering::Acquire) && !self.entered.swap(true, Ordering::AcqRel) {
+            while !self.released.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.system.now()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.system.sleep(duration);
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.system.create_dir_all(path)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.system.read(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+        self.system.read_dir(path)
+    }
+
+    fn write(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+        self.system.write(path, contents)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.system.remove_file(path)
+    }
+
+    fn spawn(
+        &self,
+        command: Command,
+        containment: ProcessContainment,
+    ) -> io::Result<Box<dyn ChildWrapper>> {
+        self.system.spawn(command, containment)
+    }
 }
 
 fn assert_connection(path: &Path, mode: &str, started_at: Option<u64>) -> serde_json::Value {
@@ -361,7 +437,6 @@ fn host_state_service_and_private_share_lock_and_durable_home() {
         client: DshClientConfig::default(),
         project_path: directory.path.clone(),
         started_at: UNIX_EPOCH + Duration::from_secs(1),
-        exit_poll_interval: Duration::from_millis(5),
     };
     let connection_file = home.join(CONNECTION_FILE_NAME);
 
@@ -442,7 +517,6 @@ fn host_state_failed_private_shutdown_retains_lock_for_retry() {
         client: DshClientConfig::default(),
         project_path: directory.path.clone(),
         started_at: UNIX_EPOCH,
-        exit_poll_interval: Duration::from_millis(5),
     };
     let mut private = LocalSession::start(&DshSupervisor::system(), &private_config)
         .expect("start private Host for shutdown failure");
@@ -485,7 +559,6 @@ fn host_state_failed_private_drop_retains_ownership() {
         client: DshClientConfig::default(),
         project_path: directory.path.clone(),
         started_at: UNIX_EPOCH,
-        exit_poll_interval: Duration::from_millis(5),
     };
     let private = LocalSession::start(&DshSupervisor::system(), &private_config)
         .expect("start private Host for failed drop");
@@ -565,7 +638,6 @@ fn host_state_private_exit_releases_only_after_runtime_cleanup() {
         client: DshClientConfig::default(),
         project_path: directory.path.clone(),
         started_at: UNIX_EPOCH + Duration::from_secs(4),
-        exit_poll_interval: Duration::from_millis(5),
     };
     let private = LocalSession::start_ephemeral(&DshSupervisor::system(), &private_config)
         .expect("start private Host for abnormal-exit test");
@@ -634,6 +706,132 @@ fn host_state_private_exit_releases_only_after_runtime_cleanup() {
     drop(service);
     assert!(!connection_file.exists());
     assert!(home.join("host-profile").is_dir());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn host_state_watchdog_kill_waits_for_forced_tree_cleanup() {
+    let directory = TestDirectory::new("host-state-watchdog-kill");
+    let root = directory.path.join("state");
+    let home = root.join("host");
+    let platform = Arc::new(CleanupGatePlatform::new());
+    let supervisor = DshSupervisor::new(platform.clone());
+    let mut private_runtime = unresponsive_runtime_config(&directory);
+    let patch =
+        fs::read(private_runtime.home.join("cordis.patch.yml")).expect("read fixture patch");
+    private_runtime.home.clone_from(&home);
+    fs::create_dir_all(&home).expect("create watchdog-kill fixture home");
+    fs::write(home.join("cordis.patch.yml"), patch).expect("install fixture patch");
+    let private_config = LocalSessionConfig {
+        runtime: private_runtime,
+        client: DshClientConfig::default(),
+        project_path: directory.path.clone(),
+        started_at: UNIX_EPOCH + Duration::from_secs(6),
+    };
+    let private = LocalSession::start(&supervisor, &private_config)
+        .expect("start private Host for watchdog-kill test");
+    let connection_file = home.join(CONNECTION_FILE_NAME);
+    assert_connection(&connection_file, "private", Some(6_000));
+    let job = start_controlled_job(&directory, &private);
+    let (watchdog, host) = {
+        let runtime = private.runtime();
+        (
+            runtime.id(),
+            runtime.host_process_id().expect("private Host process id"),
+        )
+    };
+    let _cleanup = TestTreeGuard::containing(watchdog, &[watchdog, host, job]);
+    let scope = detached_scope_unit(watchdog, host, job);
+
+    let script = directory.write(
+        "host-state-watchdog-kill-competitor.cjs",
+        &with_web_server("setInterval(() => {}, 1000);"),
+    );
+    let mut service_runtime = runtime_config(&directory, script);
+    service_runtime.home.clone_from(&home);
+    let service_config = HeadlessConfig {
+        runtime: service_runtime,
+        started_at: UNIX_EPOCH + Duration::from_secs(7),
+        poll_interval: Duration::from_millis(5),
+    };
+
+    platform.armed.store(true, Ordering::Release);
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(watchdog.try_into().expect("watchdog PID fits in i32")),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .expect("force watchdog abnormal death");
+    wait_until(
+        || platform.entered.load(Ordering::Acquire),
+        "supervisor observed watchdog death before forced cleanup",
+    );
+    assert!(
+        !processes_have_exited(&[host, job]),
+        "gate must hold old Host/Agent alive before forced cleanup"
+    );
+    let Err(error) = Headless::start(&DshSupervisor::system(), &service_config) else {
+        panic!("successor started before forced runtime cleanup");
+    };
+    assert!(matches!(error, Error::RuntimeAlreadyRunning { .. }));
+    assert!(connection_file.is_file());
+    platform.released.store(true, Ordering::Release);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let service = loop {
+        match Headless::start(&DshSupervisor::system(), &service_config) {
+            Ok(service) => break service,
+            Err(Error::RuntimeAlreadyRunning { .. }) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "forced runtime cleanup never handed off ownership"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("unexpected replacement failure: {error}"),
+        }
+    };
+    assert!(processes_have_exited(&[watchdog, host, job]));
+    assert_scope_absent(&scope);
+    assert_connection(&connection_file, "service", Some(7_000));
+    drop(private);
+    assert_connection(&connection_file, "service", Some(7_000));
+    drop(service);
+}
+
+#[cfg(unix)]
+#[test]
+fn host_state_startup_ready_and_cleanup_failure_retains_lock() {
+    let directory = TestDirectory::new("host-state-startup-cleanup-failure");
+    let root = directory.path.join("state");
+    let home = root.join("host");
+    let script = directory.write(
+        "host-state-startup-never-ready.cjs",
+        &with_host_control("setInterval(() => {}, 1000);"),
+    );
+    let mut runtime = runtime_config(&directory, script);
+    runtime.home.clone_from(&home);
+    runtime.startup_timeout = Duration::from_millis(50);
+    runtime.shutdown_timeout = Duration::ZERO;
+    let config = HeadlessConfig {
+        runtime,
+        started_at: UNIX_EPOCH,
+        poll_interval: Duration::from_millis(5),
+    };
+    let Err(error) = Headless::start(&DshSupervisor::system(), &config) else {
+        panic!("never-ready Host unexpectedly started");
+    };
+    match error {
+        Error::RuntimeStartupTimeout { output, .. } => assert!(
+            output.contains("Host startup cleanup was not proven complete"),
+            "startup error must expose cleanup failure: {output}"
+        ),
+        error => panic!("unexpected startup error: {error}"),
+    }
+    assert!(!home.join(CONNECTION_FILE_NAME).exists());
+    let Err(error) = Headless::start(&DshSupervisor::system(), &config) else {
+        panic!("successor acquired the lock after startup cleanup failure");
+    };
+    assert!(matches!(error, Error::RuntimeAlreadyRunning { .. }));
 }
 
 #[tokio::test]

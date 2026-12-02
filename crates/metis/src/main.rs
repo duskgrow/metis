@@ -213,7 +213,6 @@ fn workbench_session_config() -> metis::Result<metis::session_transport::LocalSe
         client: metis::client::DshClientConfig::default(),
         project_path,
         started_at: SystemTime::now(),
-        exit_poll_interval: Duration::from_millis(50),
     })
 }
 

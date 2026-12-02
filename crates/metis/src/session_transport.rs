@@ -9,10 +9,9 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Arc, Mutex, MutexGuard, mpsc as std_mpsc},
+    sync::{Arc, Mutex, MutexGuard},
     thread,
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 use serde_json::Value;
@@ -44,7 +43,6 @@ pub struct LocalSessionConfig {
     pub client: DshClientConfig,
     pub project_path: PathBuf,
     pub started_at: SystemTime,
-    pub exit_poll_interval: Duration,
 }
 
 /// A running local Host with its first Session ready for a dedicated transport.
@@ -57,7 +55,6 @@ pub struct LocalSession {
     // Declared after the runtime so an unobserved drop stops the Host before
     // releasing its owner lock. ActiveHost also shuts down explicitly first.
     host_state: Arc<Mutex<HostState>>,
-    exit_monitor: Option<thread::JoinHandle<()>>,
 }
 
 #[derive(Debug, Error)]
@@ -80,153 +77,6 @@ fn lock_host_state(state: &Arc<Mutex<HostState>>) -> MutexGuard<'_, HostState> {
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-const HOST_EXIT_MONITOR_SCRIPT: &str = r#"
-const fs = require("node:fs");
-const { execFileSync } = require("node:child_process");
-const pid = Number(process.argv[1]);
-const interval = Math.max(1, Number(process.argv[2]));
-function alive() {
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    if (error.code === "ESRCH") return false;
-    throw error;
-  }
-  if (process.platform === "linux") {
-    try {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-      const end = stat.lastIndexOf(")");
-      if (stat.slice(end + 2).startsWith("Z")) return false;
-    } catch (error) {
-      if (error.code === "ENOENT") return false;
-      throw error;
-    }
-  } else if (process.platform === "darwin") {
-    try {
-      const stat = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim();
-      if (stat === "" || stat.startsWith("Z")) return false;
-    } catch (error) {
-      if (error.status === 1) return false;
-      throw error;
-    }
-  }
-  return true;
-}
-function check() {
-  try {
-    if (!alive()) process.exit(0);
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exit(2);
-  }
-}
-check();
-const timer = setInterval(check, interval);
-process.on("SIGTERM", () => { clearInterval(timer); process.exit(2); });
-"#;
-
-fn spawn_exit_monitor(
-    runtime: &DshRuntime,
-    node: &Path,
-    state: Arc<Mutex<HostState>>,
-    poll_interval: Duration,
-) -> Result<thread::JoinHandle<()>, LocalSessionError> {
-    // The watchdog exits only after writing dsh-exit-status and completing its
-    // own dsh/Agent/process-group cleanup. A zombie has finished that cleanup
-    // too; its parent still needs to reap it, but no runtime writer remains.
-    let watchdog = runtime.id();
-    let poll_ms = poll_interval.as_millis().clamp(1, 60_000);
-    let program = node.to_owned();
-    let spawn_program = program.clone();
-    let (spawned, spawn_result) = std_mpsc::sync_channel(1);
-    let monitor = thread::Builder::new()
-        .name("metis-host-exit-monitor".into())
-        .spawn(move || {
-            let child = Command::new(&program)
-                .arg("-e")
-                .arg(HOST_EXIT_MONITOR_SCRIPT)
-                .arg(watchdog.to_string())
-                .arg(poll_ms.to_string())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn();
-            let child = match child {
-                Ok(child) => child,
-                Err(source) => {
-                    let _ = spawned.send(Err(source));
-                    return;
-                }
-            };
-            if spawned.send(Ok(())).is_err() {
-                let mut child = child;
-                let _ = child.kill();
-                let _ = child.wait();
-                return;
-            }
-            match child.wait_with_output() {
-                Ok(output) if output.status.success() => {
-                    let mut state = lock_host_state(&state);
-                    if state.should_monitor()
-                        && let Err(error) = state.retire_and_release()
-                    {
-                        tracing::warn!(%error, "failed to retire an exited private Host");
-                    }
-                }
-                Ok(output) => {
-                    tracing::warn!(
-                        status = %output.status,
-                        stderr = %String::from_utf8_lossy(&output.stderr),
-                        "private Host exit monitor failed; retaining ownership until owner cleanup"
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "failed to wait for the private Host exit monitor");
-                }
-            }
-        })
-        .map_err(LocalSessionError::Executor)?;
-    match spawn_result.recv() {
-        Ok(Ok(())) => Ok(monitor),
-        Ok(Err(source)) => {
-            let _ = monitor.join();
-            Err(LocalSessionError::Runtime(Box::new(
-                crate::Error::RuntimeSpawn {
-                    program: spawn_program,
-                    source,
-                },
-            )))
-        }
-        Err(source) => {
-            let _ = monitor.join();
-            Err(LocalSessionError::Executor(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                format!("Host exit monitor startup channel closed: {source}"),
-            )))
-        }
-    }
-}
-
-fn complete_exit_monitor_spawn(
-    spawn: Result<thread::JoinHandle<()>, LocalSessionError>,
-    state: &Arc<Mutex<HostState>>,
-    stop: impl FnOnce() -> crate::Result<()>,
-) -> Result<thread::JoinHandle<()>, LocalSessionError> {
-    match spawn {
-        Ok(monitor) => Ok(monitor),
-        Err(error) => {
-            let cleanup = stop();
-            let mut state = lock_host_state(state);
-            if cleanup.is_ok() {
-                let _ = state.retire_and_release();
-            } else {
-                state.retain_failed_cleanup();
-            }
-            Err(error)
-        }
-    }
 }
 
 fn stop_failed_start(runtime: &mut DshRuntime, state: &Arc<Mutex<HostState>>) {
@@ -258,12 +108,25 @@ impl LocalSession {
     ) -> Result<Self, LocalSessionError> {
         let state = HostState::acquire(&config.runtime.home)
             .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
-        let mut runtime_config = config.runtime.clone();
-        state.home().clone_into(&mut runtime_config.home);
-        let mut runtime = supervisor
-            .start(&runtime_config)
-            .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
         let host_state = Arc::new(Mutex::new(state));
+        let mut runtime_config = config.runtime.clone();
+        lock_host_state(&host_state)
+            .home()
+            .clone_into(&mut runtime_config.home);
+        let mut runtime = match supervisor.start_detailed(&runtime_config) {
+            Ok(runtime) => runtime,
+            Err(failure) => {
+                let cleanup_failed = failure.cleanup_failed();
+                let error = failure.into_error();
+                let mut state = lock_host_state(&host_state);
+                if cleanup_failed {
+                    state.retain_failed_cleanup();
+                } else {
+                    let _ = state.retire_and_release();
+                }
+                return Err(LocalSessionError::Runtime(Box::new(error)));
+            }
+        };
         let publish =
             lock_host_state(&host_state).publish(&runtime, HostMode::Private, config.started_at);
         if let Err(error) = publish {
@@ -281,23 +144,23 @@ impl LocalSession {
                 return Err(error);
             }
         };
-        let exit_monitor = complete_exit_monitor_spawn(
-            spawn_exit_monitor(
-                &runtime,
-                &config.runtime.node_executable,
-                Arc::clone(&host_state),
-                config.exit_poll_interval,
-            ),
-            &host_state,
-            || runtime.shutdown(),
-        )?;
+        runtime.subscribe_cleanup({
+            let state = Arc::clone(&host_state);
+            move || {
+                let mut state = lock_host_state(&state);
+                if state.should_monitor()
+                    && let Err(error) = state.retire_and_release()
+                {
+                    tracing::warn!(%error, "failed to retire a cleaned private Host");
+                }
+            }
+        });
         Ok(Self {
             runtime,
             client,
             project,
             session_id,
             host_state,
-            exit_monitor: Some(exit_monitor),
         })
     }
 
@@ -348,18 +211,11 @@ impl Drop for LocalSession {
     fn drop(&mut self) {
         lock_host_state(&self.host_state).stop_monitoring();
         let cleanup = self.runtime.shutdown();
-        {
-            let mut state = lock_host_state(&self.host_state);
-            if cleanup.is_ok() {
-                let _ = state.retire_and_release();
-            } else {
-                state.retain_failed_cleanup();
-            }
-        }
-        if cleanup.is_ok()
-            && let Some(monitor) = self.exit_monitor.take()
-        {
-            let _ = monitor.join();
+        let mut state = lock_host_state(&self.host_state);
+        if cleanup.is_ok() {
+            let _ = state.retire_and_release();
+        } else {
+            state.retain_failed_cleanup();
         }
     }
 }
@@ -1057,41 +913,6 @@ mod tests {
         let (events, receiver) = mpsc::channel(capacity);
         let (wake, wake_receiver) = mpsc::channel(1);
         (Outbox { events, wake }, receiver, wake_receiver)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn monitor_spawn_failure_stops_before_retaining_failed_ownership() {
-        use std::fs;
-
-        let parent = std::env::temp_dir().join(format!(
-            "metis-monitor-spawn-failure-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&parent);
-        let home = parent.join(crate::headless::HOST_HOME_NAME);
-        let state = Arc::new(Mutex::new(
-            HostState::acquire(&home).expect("acquire Host state"),
-        ));
-        let mut stopped = false;
-        let error = complete_exit_monitor_spawn(
-            Err(LocalSessionError::Executor(io::Error::other(
-                "injected monitor spawn failure",
-            ))),
-            &state,
-            || {
-                stopped = true;
-                assert!(lock_host_state(&state).should_monitor());
-                Err(crate::Error::RuntimeShutdownTimeout(Duration::ZERO))
-            },
-        )
-        .expect_err("injected monitor spawn failure");
-        assert!(matches!(error, LocalSessionError::Executor(_)));
-        assert!(stopped);
-        drop(state);
-        let error = HostState::acquire(&home).expect_err("failed cleanup retains ownership");
-        assert!(matches!(error, crate::Error::RuntimeAlreadyRunning { .. }));
-        fs::remove_dir_all(parent).expect("remove monitor failure test directory");
     }
 
     #[tokio::test]

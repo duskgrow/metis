@@ -21,7 +21,11 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, MutexGuard, mpsc},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -70,6 +74,47 @@ pub struct DshRuntimeConfig {
     pub shutdown_timeout: Duration,
 }
 
+/// Startup failure with explicit cleanup ownership. A retained runtime means
+/// cleanup was attempted but not proven complete; callers must not release a
+/// higher-level state lock in that case.
+pub struct DshStartError {
+    error: Error,
+    runtime: Option<Box<DshRuntime>>,
+}
+
+impl DshStartError {
+    #[must_use]
+    pub fn cleanup_failed(&self) -> bool {
+        self.runtime.is_some()
+    }
+
+    #[must_use]
+    pub fn into_error(self) -> Error {
+        let Self { error, runtime } = self;
+        drop(runtime);
+        error
+    }
+}
+
+impl std::fmt::Debug for DshStartError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DshStartError")
+            .field("error", &self.error)
+            .field("cleanup_failed", &self.cleanup_failed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<Error> for DshStartError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            runtime: None,
+        }
+    }
+}
+
 /// Starts private dsh runtimes using injected platform services.
 pub struct DshSupervisor {
     platform: Arc<dyn RuntimePlatform>,
@@ -86,6 +131,14 @@ impl DshSupervisor {
     }
 
     pub fn start(&self, config: &DshRuntimeConfig) -> Result<DshRuntime> {
+        self.start_detailed(config)
+            .map_err(DshStartError::into_error)
+    }
+
+    pub fn start_detailed(
+        &self,
+        config: &DshRuntimeConfig,
+    ) -> std::result::Result<DshRuntime, DshStartError> {
         self.platform
             .create_dir_all(&config.home)
             .map_err(|source| Error::RuntimePrepare {
@@ -122,7 +175,7 @@ impl DshSupervisor {
             Err(error) => {
                 let _ = child.start_kill();
                 let _ = child.wait();
-                return Err(error);
+                return Err(error.into());
             }
         };
         let (Some(stdout), Some(stderr)) = (child.stdout().take(), child.stderr().take()) else {
@@ -131,80 +184,137 @@ impl DshSupervisor {
             } else if let Err(error) = child.wait() {
                 tracing::warn!(%error, "failed to reap a watchdog after output capture failed");
             }
-            return Err(Error::RuntimeOutputCapture);
+            return Err(Error::RuntimeOutputCapture.into());
         };
         let output = Arc::new(Mutex::new(String::new()));
         let (host_events, events) = mpsc::sync_channel(4);
         let mut runtime = DshRuntime {
             id,
-            watchdog_identity,
-            host_identity: None,
-            pending_scope_cleanup: None,
-            watchdog_cleanup_done: false,
             web_url: None,
             auth_url: None,
-            child: Some(child),
             output: Arc::clone(&output),
-            readers: Vec::new(),
-            events,
+            process: Arc::new(Mutex::new(RuntimeProcess {
+                watchdog_identity,
+                host_identity: None,
+                pending_scope_cleanup: None,
+                watchdog_cleanup_done: false,
+                child: Some(child),
+                readers: Vec::new(),
+                events,
+                platform: Arc::clone(&self.platform),
+                shutdown_timeout: config.shutdown_timeout,
+                exit_status: None,
+                watchdog_reaped: false,
+                cleanup_complete: false,
+            })),
             platform: Arc::clone(&self.platform),
             shutdown_timeout: config.shutdown_timeout,
+            monitor: None,
+            cleanup_subscribers: Arc::new(Mutex::new(Vec::new())),
         };
         // Construct the cleanup guard before spawning reader threads: a thread
         // creation panic must not strand the already-spawned runtime.
-        runtime.readers.push(
+        lock_shared(&runtime.process).readers.push(
             spawn_host_reader(stdout, Arc::clone(&output), "dsh-host-stdout", host_events)
                 .map_err(|_| Error::RuntimeOutputCapture)?,
         );
-        runtime.readers.push(
+        lock_shared(&runtime.process).readers.push(
             spawn_output_reader(stderr, output, "dsh-stderr")
                 .map_err(|_| Error::RuntimeOutputCapture)?,
         );
 
         if let Err(error) = runtime.wait_until_ready(config) {
-            if let Err(cleanup_error) = runtime.shutdown() {
-                tracing::warn!(
-                    %error,
-                    %cleanup_error,
-                    "dsh startup failed and its runtime cleanup also failed"
-                );
-            }
-            // Cleanup closes the output pipes and gives reader threads a chance
-            // to append the actual startup failure before it is reported.
-            let output = runtime.output_snapshot();
-            return Err(match error {
-                Error::RuntimeStartupExit { status, .. } => {
-                    Error::RuntimeStartupExit { status, output }
-                }
-                Error::RuntimeStartupTimeout { timeout, .. } => {
-                    Error::RuntimeStartupTimeout { timeout, output }
-                }
-                Error::RuntimeStartupProtocol { message, .. } => {
-                    Error::RuntimeStartupProtocol { message, output }
-                }
-                error => error,
-            });
+            return Err(startup_cleanup_failure(runtime, error));
+        }
+        if let Err(source) = runtime.start_monitor() {
+            return Err(monitor_start_failure(runtime, source));
         }
         Ok(runtime)
     }
 }
 
+fn startup_cleanup_failure(mut runtime: DshRuntime, error: Error) -> DshStartError {
+    use std::fmt::Write as _;
+
+    let cleanup = runtime.shutdown();
+    // Cleanup closes the output pipes and gives reader threads a chance to
+    // append the actual startup failure before it is reported.
+    let mut output = runtime.output_snapshot();
+    if let Err(cleanup_error) = &cleanup {
+        let _ = write!(
+            output,
+            "\nHost startup cleanup was not proven complete: {cleanup_error}"
+        );
+    }
+    let error = match error {
+        Error::RuntimeStartupExit { status, .. } => Error::RuntimeStartupExit { status, output },
+        Error::RuntimeStartupTimeout { timeout, .. } => {
+            Error::RuntimeStartupTimeout { timeout, output }
+        }
+        Error::RuntimeStartupProtocol { message, .. } => {
+            Error::RuntimeStartupProtocol { message, output }
+        }
+        error => error,
+    };
+    DshStartError {
+        error,
+        runtime: if cleanup.is_err() {
+            Some(Box::new(runtime))
+        } else {
+            None
+        },
+    }
+}
+
+fn monitor_start_failure(mut runtime: DshRuntime, source: io::Error) -> DshStartError {
+    let cleanup = runtime.shutdown();
+    if let Err(cleanup_error) = &cleanup {
+        tracing::warn!(%cleanup_error, "runtime monitor startup and cleanup both failed");
+    }
+    DshStartError {
+        error: Error::RuntimeExecutor(source),
+        runtime: if cleanup.is_err() {
+            Some(Box::new(runtime))
+        } else {
+            None
+        },
+    }
+}
+
+type CleanupCallback = Box<dyn FnOnce() + Send + 'static>;
+
 /// A running private dsh instance. Dropping it performs the same cleanup as
 /// [`DshRuntime::shutdown`].
 pub struct DshRuntime {
     id: u32,
+    web_url: Option<String>,
+    auth_url: Option<String>,
+    output: Arc<Mutex<String>>,
+    process: Arc<Mutex<RuntimeProcess>>,
+    platform: Arc<dyn RuntimePlatform>,
+    shutdown_timeout: Duration,
+    monitor: Option<RuntimeMonitor>,
+    cleanup_subscribers: Arc<Mutex<Vec<CleanupCallback>>>,
+}
+
+struct RuntimeProcess {
     watchdog_identity: HostIdentity,
     host_identity: Option<HostIdentity>,
     pending_scope_cleanup: Option<PendingScopeCleanup>,
     watchdog_cleanup_done: bool,
-    web_url: Option<String>,
-    auth_url: Option<String>,
     child: Option<Box<dyn ChildWrapper>>,
-    output: Arc<Mutex<String>>,
     readers: Vec<JoinHandle<()>>,
     events: mpsc::Receiver<std::result::Result<HostControl, String>>,
     platform: Arc<dyn RuntimePlatform>,
     shutdown_timeout: Duration,
+    exit_status: Option<ExitStatus>,
+    watchdog_reaped: bool,
+    cleanup_complete: bool,
+}
+
+struct RuntimeMonitor {
+    stop: Arc<AtomicBool>,
+    join: JoinHandle<()>,
 }
 
 impl DshRuntime {
@@ -217,7 +327,9 @@ impl DshRuntime {
     /// PID of the Node.js Host, once its identity has been reported during startup.
     #[must_use]
     pub fn host_process_id(&self) -> Option<u32> {
-        self.host_identity.map(|identity| identity.pid)
+        lock_shared(&self.process)
+            .host_identity
+            .map(|identity| identity.pid)
     }
 
     /// The local dsh Host root.
@@ -235,11 +347,8 @@ impl DshRuntime {
     /// Return the watchdog exit status when it has exited, or `None` while the
     /// runtime is still active. The caller retains ownership for cleanup.
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
-        self.child
-            .as_mut()
-            .expect("runtime is active")
-            .try_wait()
-            .map_err(Error::RuntimeWait)
+        let mut process = self.lock_process_bounded()?;
+        try_wait_process(&mut process)
     }
 
     /// Recent combined stdout/stderr for diagnostics. The buffer is bounded;
@@ -249,12 +358,142 @@ impl DshRuntime {
         lock_output(&self.output).clone()
     }
 
+    fn lock_process_bounded(&self) -> Result<MutexGuard<'_, RuntimeProcess>> {
+        let timeout = self.shutdown_timeout + Duration::from_secs(5);
+        let deadline = self.platform.now() + timeout;
+        loop {
+            match self.process.try_lock() {
+                Ok(process) => return Ok(process),
+                Err(std::sync::TryLockError::Poisoned(error)) => {
+                    return Ok(error.into_inner());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let now = self.platform.now();
+                    if now >= deadline {
+                        return Err(Error::RuntimeShutdownTimeout(timeout));
+                    }
+                    self.platform.sleep(POLL_INTERVAL.min(deadline - now));
+                }
+            }
+        }
+    }
+
+    fn stop_monitor(&self) {
+        if let Some(monitor) = &self.monitor {
+            monitor.stop.store(true, Ordering::Release);
+        }
+    }
+
+    fn join_monitor(&mut self) {
+        let Some(monitor) = self.monitor.take() else {
+            return;
+        };
+        monitor.stop.store(true, Ordering::Release);
+        let deadline = self.platform.now() + Duration::from_secs(1);
+        while !monitor.join.is_finished() && self.platform.now() < deadline {
+            self.platform.sleep(POLL_INTERVAL);
+        }
+        if monitor.join.is_finished() {
+            let _ = monitor.join.join();
+        }
+        // An unfinished handle is dropped and detached; UI shutdown is bounded.
+    }
+
+    fn notify_cleanup(subscribers: &Arc<Mutex<Vec<CleanupCallback>>>) {
+        for callback in lock_shared(subscribers).drain(..) {
+            callback();
+        }
+    }
+
+    pub(crate) fn subscribe_cleanup(&self, callback: impl FnOnce() + Send + 'static) {
+        let mut callback: Option<CleanupCallback> = Some(Box::new(callback));
+        if lock_shared(&self.process).cleanup_complete {
+            callback.take().expect("cleanup callback present")();
+            return;
+        }
+        lock_shared(&self.cleanup_subscribers).push(callback.expect("cleanup callback present"));
+    }
+
+    fn start_monitor(&mut self) -> io::Result<()> {
+        if self.monitor.is_some() {
+            return Ok(());
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let monitor_stop = Arc::clone(&stop);
+        let process = Arc::clone(&self.process);
+        let platform = Arc::clone(&self.platform);
+        let subscribers = Arc::clone(&self.cleanup_subscribers);
+        let join = thread::Builder::new()
+            .name("metis-runtime-cleanup-monitor".into())
+            .spawn(move || loop {
+                if monitor_stop.load(Ordering::Acquire) {
+                    return;
+                }
+                let cleanup = {
+                    let mut process = lock_shared(&process);
+                    if process.cleanup_complete {
+                        Some(Ok(()))
+                    } else {
+                        match try_wait_process(&mut process) {
+                            Ok(Some(_)) => Some(shutdown_process(&mut process)),
+                            Ok(None) => None,
+                            Err(error) => {
+                                tracing::warn!(%error, "failed to inspect the supervised watchdog");
+                                return;
+                            }
+                        }
+                    }
+                };
+                if let Some(cleanup) = cleanup {
+                    monitor_stop.store(true, Ordering::Release);
+                    match cleanup {
+                        Ok(()) => Self::notify_cleanup(&subscribers),
+                        Err(error) => {
+                            tracing::warn!(%error, "supervised runtime cleanup failed; no completion handoff published");
+                        }
+                    }
+                    return;
+                }
+                platform.sleep(POLL_INTERVAL);
+            })?;
+        self.monitor = Some(RuntimeMonitor { stop, join });
+        Ok(())
+    }
+
+    /// Stop and reap the runtime, then publish exactly one successful cleanup
+    /// handoff. Failure never publishes completion and remains retryable.
+    pub fn shutdown(&mut self) -> Result<()> {
+        self.stop_monitor();
+        let result = self
+            .lock_process_bounded()
+            .and_then(|mut process| shutdown_process(&mut process));
+        if result.is_ok() {
+            Self::notify_cleanup(&self.cleanup_subscribers);
+        }
+        self.join_monitor();
+        result
+    }
+}
+
+impl RuntimeProcess {
     /// Stop the supervised process group/job and wait for its watchdog. Host
     /// disposal runs first; failed scope cleanup remains retryable after the
     /// final process-group/job kill.
-    pub fn shutdown(&mut self) -> Result<()> {
+    fn shutdown_process(&mut self) -> Result<()> {
+        if self.cleanup_complete {
+            return Ok(());
+        }
         let Some(mut child) = self.child.take() else {
-            return self.cleanup_pending_scopes();
+            if self.watchdog_reaped {
+                self.finish_cleanup_after_reap()?;
+                self.cleanup_complete = true;
+                return Ok(());
+            }
+            let result = self.cleanup_pending_scopes();
+            if result.is_ok() {
+                self.cleanup_complete = true;
+            }
+            return result;
         };
 
         // Closing the lifetime pipe asks the watchdog to signal dsh and clean
@@ -266,7 +505,10 @@ impl DshRuntime {
         let mut monitor_error = None;
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(status)) => {
+                    self.exit_status = Some(status);
+                    break;
+                }
                 Ok(None) => {}
                 Err(error) => {
                     monitor_error = Some(error);
@@ -291,16 +533,31 @@ impl DshRuntime {
                 return Err(Error::RuntimeKill(error));
             }
         }
-        if let Err(error) = child.wait() {
-            self.child = Some(child);
+        match child.wait() {
+            Ok(status) => {
+                self.exit_status = Some(status);
+                self.watchdog_reaped = true;
+            }
+            Err(error) => {
+                self.child = Some(child);
+                return Err(Error::RuntimeWait(error));
+            }
+        }
+        self.finish_cleanup_after_reap()?;
+        if let Some(error) = monitor_error {
             return Err(Error::RuntimeWait(error));
         }
-        // Once the watchdog is reaped it cannot spawn another cleanup command;
-        // only now is a single detached-command sweep sufficient.
+        if timed_out {
+            return Err(Error::RuntimeShutdownTimeout(self.shutdown_timeout));
+        }
+        self.cleanup_complete = true;
+        Ok(())
+    }
+
+    fn finish_cleanup_after_reap(&mut self) -> Result<()> {
+        // Repeat this verification on every retry after a post-reap failure.
+        // `child=None` alone is not proof that detached cleanup completed.
         let command_group_cleanup = kill_detached_command_groups(self.watchdog_identity).err();
-        // dsh and its descendants only inherit watchdog-owned pipes. Once the
-        // watchdog is reaped, the outer readers have finite input and can drain
-        // all remaining diagnostics without waiting for escaped descendants.
         self.finish_readers();
 
         // Only an explicit handoff proves scope cleanup. In particular, the
@@ -331,12 +588,6 @@ impl DshRuntime {
         if let Some(error) = command_group_cleanup {
             return Err(error);
         }
-        if let Some(error) = monitor_error {
-            return Err(Error::RuntimeWait(error));
-        }
-        if timed_out {
-            return Err(Error::RuntimeShutdownTimeout(self.shutdown_timeout));
-        }
         Ok(())
     }
 
@@ -364,23 +615,32 @@ impl DshRuntime {
         result
     }
 
+    fn finish_readers(&mut self) {
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
+}
+
+impl DshRuntime {
     fn wait_until_ready(&mut self, config: &DshRuntimeConfig) -> Result<()> {
         let deadline = self.platform.now() + config.startup_timeout;
+        let mut process = lock_shared(&self.process);
         let mut control_closed = false;
         loop {
             if !control_closed {
-                match self.events.try_recv() {
+                match process.events.try_recv() {
                     Ok(Ok(HostControl::HostIdentity(identity))) => {
-                        if self.host_identity.is_some() {
+                        if process.host_identity.is_some() {
                             return Err(Error::RuntimeStartupProtocol {
                                 message: "the Host sent duplicate identity events".to_owned(),
                                 output: self.output_snapshot(),
                             });
                         }
-                        self.host_identity = Some(identity);
+                        process.host_identity = Some(identity);
                     }
                     Ok(Ok(HostControl::CleanupDone)) => {
-                        self.watchdog_cleanup_done = true;
+                        process.watchdog_cleanup_done = true;
                     }
                     Ok(Ok(HostControl::Ready(HostReady { web_url, auth_url }))) => {
                         self.web_url = Some(web_url);
@@ -400,13 +660,7 @@ impl DshRuntime {
             }
             // stdout EOF can become visible before waitpid reports the Host's
             // exit. Always give process status priority over a protocol error.
-            if let Some(status) = self
-                .child
-                .as_mut()
-                .expect("runtime child present during startup")
-                .try_wait()
-                .map_err(Error::RuntimeWait)?
-            {
+            if let Some(status) = try_wait_process(&mut process)? {
                 let status = self
                     .platform
                     .read(&config.home.join(DSH_EXIT_STATUS_FILE_NAME))
@@ -437,14 +691,33 @@ impl DshRuntime {
             self.platform.sleep(POLL_INTERVAL.min(deadline - now));
         }
     }
+}
 
-    fn finish_readers(&mut self) {
-        for reader in self.readers.drain(..) {
-            let _ = reader.join();
-        }
+fn try_wait_process(process: &mut RuntimeProcess) -> Result<Option<ExitStatus>> {
+    if let Some(status) = process.exit_status {
+        return Ok(Some(status));
+    }
+    let Some(child) = process.child.as_mut() else {
+        return Ok(None);
+    };
+    let status = child.try_wait().map_err(Error::RuntimeWait)?;
+    if let Some(status) = status {
+        process.exit_status = Some(status);
+        Ok(Some(status))
+    } else {
+        Ok(None)
     }
 }
 
+fn shutdown_process(process: &mut RuntimeProcess) -> Result<()> {
+    process.shutdown_process()
+}
+
+fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 impl Drop for DshRuntime {
     fn drop(&mut self) {
         if let Err(error) = self.shutdown() {
@@ -1778,34 +2051,51 @@ mod tests {
         let (_events, receiver) = mpsc::channel();
         let mut runtime = DshRuntime {
             id: 0,
-            watchdog_identity: identity,
-            host_identity: Some(identity),
-            pending_scope_cleanup: Some(PendingScopeCleanup {
-                identity,
-                units: None,
-            }),
-            watchdog_cleanup_done: false,
             web_url: None,
             auth_url: None,
-            child: None,
             output: Arc::new(Mutex::new(String::new())),
-            readers: Vec::new(),
-            events: receiver,
+            process: Arc::new(Mutex::new(RuntimeProcess {
+                watchdog_identity: identity,
+                host_identity: Some(identity),
+                pending_scope_cleanup: Some(PendingScopeCleanup {
+                    identity,
+                    units: None,
+                }),
+                watchdog_cleanup_done: false,
+                child: None,
+                readers: Vec::new(),
+                events: receiver,
+                platform: Arc::new(SystemPlatform),
+                shutdown_timeout: Duration::ZERO,
+                exit_status: None,
+                watchdog_reaped: false,
+                cleanup_complete: false,
+            })),
             platform: Arc::new(SystemPlatform),
             shutdown_timeout: Duration::ZERO,
+            monitor: None,
+            cleanup_subscribers: Arc::new(Mutex::new(Vec::new())),
         };
 
         runtime
             .shutdown()
             .expect_err("the mismatched Host start time must fail discovery");
-        assert!(runtime.pending_scope_cleanup.is_some());
-        runtime
+        assert!(
+            lock_shared(&runtime.process)
+                .pending_scope_cleanup
+                .is_some()
+        );
+        lock_shared(&runtime.process)
             .pending_scope_cleanup
             .as_mut()
             .expect("retry state remains present")
             .units = Some(BTreeSet::new());
         runtime.shutdown().expect("retry with no remaining scopes");
-        assert!(runtime.pending_scope_cleanup.is_none());
+        assert!(
+            lock_shared(&runtime.process)
+                .pending_scope_cleanup
+                .is_none()
+        );
         runtime
             .shutdown()
             .expect("an already-clean runtime is idempotent");
