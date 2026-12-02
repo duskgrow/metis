@@ -56,6 +56,21 @@ struct HostArgs {
     /// Metis Host entry point; defaults to the packaged lib/metis-host directory
     #[arg(long, value_name = "PATH")]
     host_entrypoint: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<HostCommand>,
+}
+
+#[derive(Subcommand)]
+enum HostCommand {
+    /// Stop the service or desktop-private Host that owns this Host home
+    Stop(HostStopArgs),
+}
+
+#[derive(Args)]
+struct HostStopArgs {
+    /// Host home override; defaults to the fixed host directory under `METIS_HOME`
+    #[arg(long, value_name = "PATH")]
+    home: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -91,20 +106,18 @@ fn run_host(args: HostArgs) -> miette::Result<()> {
         home,
         node,
         host_entrypoint,
+        command,
     } = args;
+    if let Some(HostCommand::Stop(stop)) = command {
+        return run_host_stop(home.or(stop.home));
+    }
     let packaged = HostLayout::locate()?;
     let node_executable = node.unwrap_or(packaged.node_executable);
     let host_entrypoint = match host_entrypoint {
         Some(path) => path,
         None => packaged.host_entrypoint,
     };
-    let (home, root_kind) = match home {
-        Some(home) => (home, metis::headless::HostStateRoot::DedicatedHome),
-        None => (
-            metis_home()?.join(metis::headless::HOST_HOME_NAME),
-            metis::headless::HostStateRoot::DedicatedParent,
-        ),
-    };
+    let (home, root_kind) = host_home(home)?;
     let async_runtime = tokio::runtime::Runtime::new().map_err(metis::Error::RuntimeExecutor)?;
     let mut signals = {
         let _runtime = async_runtime.enter();
@@ -134,6 +147,27 @@ fn run_host(args: HostArgs) -> miette::Result<()> {
     async_runtime
         .block_on(running.wait(shutdown_signal(&mut signals)))
         .map_err(Into::into)
+}
+
+fn run_host_stop(home: Option<PathBuf>) -> miette::Result<()> {
+    let (home, root_kind) = host_home(home)?;
+    metis::headless::stop_with_root(
+        &metis::runtime::SystemPlatform,
+        &home,
+        root_kind,
+        Duration::from_secs(20),
+    )?;
+    Ok(())
+}
+
+fn host_home(home: Option<PathBuf>) -> metis::Result<(PathBuf, metis::headless::HostStateRoot)> {
+    match home {
+        Some(home) => Ok((home, metis::headless::HostStateRoot::DedicatedHome)),
+        None => Ok((
+            metis_home()?.join(metis::headless::HOST_HOME_NAME),
+            metis::headless::HostStateRoot::DedicatedParent,
+        )),
+    }
 }
 
 struct HostLayout {
@@ -371,7 +405,7 @@ fn init_tracing() {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use clap::CommandFactory as _;
+    use clap::{CommandFactory as _, Parser as _};
 
     #[test]
     fn packaged_and_source_host_layouts_are_discovered() {
@@ -406,6 +440,19 @@ mod tests {
         .expect("source layout");
         assert_eq!(layout.node_executable, PathBuf::from("node"));
         assert_eq!(layout.host_entrypoint, source_host);
+    }
+
+    #[test]
+    fn host_stop_accepts_a_dedicated_home() {
+        let cli = super::Cli::try_parse_from(["metis", "host", "stop", "--home", "host-home"])
+            .expect("parse host stop");
+        let Some(super::CliCommand::Host(args)) = cli.command else {
+            panic!("host command was not parsed");
+        };
+        let Some(super::HostCommand::Stop(stop)) = args.command else {
+            panic!("stop subcommand was not parsed");
+        };
+        assert_eq!(stop.home, Some(PathBuf::from("host-home")));
     }
 
     #[test]

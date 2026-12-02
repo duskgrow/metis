@@ -1,4 +1,4 @@
-//! Supervision for the private dsh runtime used by a workbench.
+//! Supervision for service and desktop-private dsh runtimes.
 //!
 //! The Node Host assembles dsh through its public profile-boot API. Line-based
 //! stdout events carry readiness without copying launch credentials into logs;
@@ -19,6 +19,7 @@
 use std::{
     collections::BTreeSet,
     io::{self, BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::{
@@ -38,6 +39,10 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DSH_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(100);
+const CONTROL_IO_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_CONTROL_REQUEST_BYTES: usize = 16 * 1024;
+const CONTROL_STOP_ACCEPTED: &[u8] = b"METIS_STOP_ACCEPTED\n";
+const CONTROL_STOP_REJECTED: &[u8] = b"METIS_STOP_REJECTED\n";
 const DSH_EXIT_STATUS_FILE_NAME: &str = "dsh-exit-status";
 #[cfg(target_os = "linux")]
 use std::process::Output;
@@ -63,8 +68,8 @@ pub struct DshRuntimeConfig {
     /// Built JavaScript entry point of the private Metis Host; the caller owns
     /// its packaged location.
     pub host_entrypoint: PathBuf,
-    /// Per-runtime dsh state directory, passed as `DSH_HOME`. The Host creates
-    /// its profile here, and the watchdog records an early Host exit beside it.
+    /// Stable dsh state directory, passed as `DSH_HOME`. The Host creates its
+    /// profile here, and the watchdog records an early Host exit beside it.
     pub home: PathBuf,
     /// Maximum time to wait for the Host's authenticated ready event.
     pub startup_timeout: Duration,
@@ -217,7 +222,7 @@ impl From<Error> for DshStartError {
     }
 }
 
-/// Starts private dsh runtimes using injected platform services.
+/// Starts local dsh runtimes using injected platform services.
 pub struct DshSupervisor {
     platform: Arc<dyn RuntimePlatform>,
 }
@@ -317,6 +322,8 @@ impl DshSupervisor {
             shutdown_timeout: config.shutdown_timeout,
             monitor: None,
             cleanup: Arc::new(Mutex::new(CleanupState::default())),
+            control_address: None,
+            stop_requested: Arc::new(AtomicBool::new(false)),
         };
         guard.runtime = Some(Box::new(runtime));
         // Construct the cleanup guard before spawning reader threads: a thread
@@ -346,9 +353,9 @@ impl DshSupervisor {
         if let Err(error) = ready {
             return Err(guard.fail_startup(error));
         }
-        let monitor = guard.runtime_mut().start_monitor();
-        if let Err(source) = monitor {
-            return Err(guard.fail(Error::RuntimeExecutor(source)));
+        let monitor = guard.runtime_mut().start_monitor(&config.home);
+        if let Err(error) = monitor {
+            return Err(guard.fail(error));
         }
         Ok(guard.into_runtime())
     }
@@ -356,7 +363,7 @@ impl DshSupervisor {
 
 type CleanupCallback = Box<dyn FnOnce() + Send + 'static>;
 
-/// A running private dsh instance. Dropping it performs the same cleanup as
+/// A running local dsh instance. Dropping it performs the same cleanup as
 /// [`DshRuntime::shutdown`].
 pub struct DshRuntime {
     id: u32,
@@ -368,6 +375,8 @@ pub struct DshRuntime {
     shutdown_timeout: Duration,
     monitor: Option<RuntimeMonitor>,
     cleanup: Arc<Mutex<CleanupState>>,
+    control_address: Option<SocketAddr>,
+    stop_requested: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -486,48 +495,101 @@ impl DshRuntime {
         subscribe_cleanup_state(&self.cleanup, callback, || {});
     }
 
-    fn start_monitor(&mut self) -> io::Result<()> {
+    pub(crate) fn control_address(&self) -> SocketAddr {
+        self.control_address
+            .expect("a ready runtime has a control listener")
+    }
+
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.stop_requested.load(Ordering::Acquire)
+    }
+
+    fn start_monitor(&mut self, home: &Path) -> Result<()> {
         if self.monitor.is_some() {
             return Ok(());
         }
+        let control_error = |source| Error::RuntimePrepare {
+            path: home.to_owned(),
+            source,
+        };
+        let listener = self
+            .platform
+            .bind_control()
+            .and_then(|listener| {
+                listener.set_nonblocking(true)?;
+                Ok(listener)
+            })
+            .map_err(control_error)?;
+        let address = listener.local_addr().map_err(control_error)?;
+        let identity = ControlIdentity {
+            home: home.to_owned(),
+            host_pid: lock_shared(&self.process)
+                .host_identity
+                .expect("a ready Host has an identity")
+                .pid,
+            watchdog_pid: self.id,
+            auth_url: self.auth_url.clone().expect("a ready Host has auth"),
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let monitor_stop = Arc::clone(&stop);
+        let stop_requested = Arc::clone(&self.stop_requested);
         let process = Arc::clone(&self.process);
         let platform = Arc::clone(&self.platform);
         let cleanup_state = Arc::clone(&self.cleanup);
         let join = thread::Builder::new()
             .name("metis-runtime-cleanup-monitor".into())
-            .spawn(move || loop {
-                if monitor_stop.load(Ordering::Acquire) {
-                    return;
-                }
-                let cleanup = {
-                    let mut process = lock_shared(&process);
-                    if process.cleanup_complete {
-                        Some(Ok(()))
-                    } else {
-                        match try_wait_process(&mut process) {
-                            Ok(Some(_)) => Some(shutdown_process(&mut process)),
-                            Ok(None) => None,
+            .spawn(move || {
+                let mut listener = Some(listener);
+                loop {
+                    if monitor_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(active_listener) = &listener {
+                        match active_listener.accept() {
+                            Ok((stream, _)) => {
+                                if handle_control_connection(stream, &identity) {
+                                    stop_requested.store(true, Ordering::Release);
+                                }
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                             Err(error) => {
-                                tracing::warn!(%error, "failed to inspect the supervised watchdog");
-                                return;
+                                tracing::warn!(%error, "Host stop control listener failed");
+                                listener = None;
                             }
                         }
                     }
-                };
-                if let Some(cleanup) = cleanup {
-                    monitor_stop.store(true, Ordering::Release);
-                    match cleanup {
-                        Ok(()) => Self::notify_cleanup(&cleanup_state),
-                        Err(error) => {
-                            tracing::warn!(%error, "supervised runtime cleanup failed; no completion handoff published");
+                    let cleanup = {
+                        let mut process = lock_shared(&process);
+                        if process.cleanup_complete {
+                            Some(Ok(()))
+                        } else if stop_requested.load(Ordering::Acquire) {
+                            Some(shutdown_process(&mut process))
+                        } else {
+                            match try_wait_process(&mut process) {
+                                Ok(Some(_)) => Some(shutdown_process(&mut process)),
+                                Ok(None) => None,
+                                Err(error) => {
+                                    tracing::warn!(%error, "failed to inspect the supervised watchdog");
+                                    return;
+                                }
+                            }
                         }
+                    };
+                    if let Some(cleanup) = cleanup {
+                        monitor_stop.store(true, Ordering::Release);
+                        match cleanup {
+                            Ok(()) => Self::notify_cleanup(&cleanup_state),
+                            Err(error) => {
+                                tracing::warn!(%error, "supervised runtime cleanup failed; no completion handoff published");
+                            }
+                        }
+                        return;
                     }
-                    return;
+                    platform.sleep(POLL_INTERVAL);
                 }
-                platform.sleep(POLL_INTERVAL);
-            })?;
+            })
+            .map_err(Error::RuntimeExecutor)?;
+        self.control_address = Some(address);
         self.monitor = Some(RuntimeMonitor { stop, join });
         Ok(())
     }
@@ -828,7 +890,7 @@ fn notify_cleanup_state(cleanup: &Arc<Mutex<CleanupState>>) {
 impl Drop for DshRuntime {
     fn drop(&mut self) {
         if let Err(error) = self.shutdown() {
-            tracing::warn!(%error, "failed to stop the private dsh runtime during drop");
+            tracing::warn!(%error, "failed to stop the dsh runtime during drop");
         }
     }
 }
@@ -855,7 +917,24 @@ struct HostReady {
     auth_url: String,
 }
 
-/// Clock, filesystem, and process creation used by runtime supervision.
+struct ControlIdentity {
+    home: PathBuf,
+    host_pid: u32,
+    watchdog_pid: u32,
+    auth_url: String,
+}
+
+/// Authenticated identity of one supervised runtime. The selected canonical
+/// home is supplied by the stopper rather than trusted from connection metadata.
+pub(crate) struct RuntimeControlTarget {
+    pub(crate) address: SocketAddr,
+    pub(crate) home: PathBuf,
+    pub(crate) host_pid: u32,
+    pub(crate) watchdog_pid: u32,
+    pub(crate) auth_url: String,
+}
+
+/// Clock, filesystem, network, and process creation used by runtime supervision.
 /// Production uses [`SystemPlatform`]; tests can inject deterministic clocks or
 /// filesystem failures without global state.
 pub trait RuntimePlatform: Send + Sync + 'static {
@@ -866,6 +945,8 @@ pub trait RuntimePlatform: Send + Sync + 'static {
     fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>>;
     fn write(&self, path: &Path, contents: &[u8]) -> io::Result<()>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
+    fn bind_control(&self) -> io::Result<TcpListener>;
+    fn connect_control(&self, address: SocketAddr) -> io::Result<TcpStream>;
 
     fn spawn(
         &self,
@@ -917,6 +998,14 @@ impl RuntimePlatform for SystemPlatform {
         std::fs::remove_file(path)
     }
 
+    fn bind_control(&self) -> io::Result<TcpListener> {
+        TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+    }
+
+    fn connect_control(&self, address: SocketAddr) -> io::Result<TcpStream> {
+        TcpStream::connect_timeout(&address, CONTROL_IO_TIMEOUT)
+    }
+
     fn spawn(
         &self,
         command: Command,
@@ -953,6 +1042,93 @@ impl RuntimePlatform for SystemPlatform {
             Ok(Box::new(child))
         }
     }
+}
+
+fn control_home_identity(home: &Path) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = home.as_os_str().as_encoded_bytes();
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    encoded
+}
+
+fn control_request(home: &Path, host_pid: u32, watchdog_pid: u32, auth_url: &str) -> Vec<u8> {
+    format!(
+        "METIS_STOP\t{}\t{host_pid}\t{watchdog_pid}\t{auth_url}\n",
+        control_home_identity(home)
+    )
+    .into_bytes()
+}
+
+fn handle_control_connection(mut stream: TcpStream, identity: &ControlIdentity) -> bool {
+    if stream
+        .set_read_timeout(Some(CONTROL_IO_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT)))
+        .is_err()
+    {
+        return false;
+    }
+    let mut request = Vec::new();
+    let mut buffer = [0_u8; 512];
+    let complete = loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break false,
+            Ok(read) => {
+                if request.len() + read > MAX_CONTROL_REQUEST_BYTES {
+                    break false;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request.contains(&b'\n') {
+                    break true;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    };
+    let expected = control_request(
+        &identity.home,
+        identity.host_pid,
+        identity.watchdog_pid,
+        &identity.auth_url,
+    );
+    let accepted = complete && request == expected;
+    let response = if accepted {
+        CONTROL_STOP_ACCEPTED
+    } else {
+        CONTROL_STOP_REJECTED
+    };
+    // A disconnected requester must not cancel an authenticated stop.
+    let _ = stream.write_all(response).and_then(|()| stream.flush());
+    accepted
+}
+
+pub(crate) fn request_runtime_stop(
+    platform: &dyn RuntimePlatform,
+    target: &RuntimeControlTarget,
+) -> io::Result<()> {
+    let mut stream = platform.connect_control(target.address)?;
+    stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT))?;
+    stream.set_read_timeout(Some(CONTROL_IO_TIMEOUT))?;
+    stream.write_all(&control_request(
+        &target.home,
+        target.host_pid,
+        target.watchdog_pid,
+        &target.auth_url,
+    ))?;
+    stream.flush()?;
+    let mut response = Vec::new();
+    stream.take(64).read_to_end(&mut response)?;
+    if response == CONTROL_STOP_ACCEPTED {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "the Host rejected stop credentials or process identity; reload connection metadata",
+    ))
 }
 
 /// Arguments for the binary's hidden watchdog mode. Not a stable user-facing
@@ -1992,6 +2168,14 @@ mod tests {
             SystemPlatform.remove_file(path)
         }
 
+        fn bind_control(&self) -> io::Result<TcpListener> {
+            SystemPlatform.bind_control()
+        }
+
+        fn connect_control(&self, address: SocketAddr) -> io::Result<TcpStream> {
+            SystemPlatform.connect_control(address)
+        }
+
         fn spawn(
             &self,
             _command: Command,
@@ -2439,6 +2623,8 @@ mod tests {
             shutdown_timeout: Duration::ZERO,
             monitor: None,
             cleanup: Arc::new(Mutex::new(CleanupState::default())),
+            control_address: None,
+            stop_requested: Arc::new(AtomicBool::new(false)),
         };
 
         runtime

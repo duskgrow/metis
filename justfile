@@ -79,6 +79,10 @@ host-state-smoke: _js-install
     cargo nextest run -p metis --no-default-features --lib headless::tests
     cargo nextest run -p metis --no-default-features --test runtime host_state
 
+# Exercise service/private ownership, authenticated stop, concurrent starts and crash recovery
+host-daemon-smoke: host-state-smoke
+    cargo nextest run -p metis --no-default-features --test runtime host_daemon
+
 # Exercise a real Editor through isolated Wayland, Fcitx5, cross-process clipboard and native pixels
 native-editor-smoke:
     node scripts/smoke-native-editor.mjs
