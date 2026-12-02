@@ -25,7 +25,63 @@ pub const HOST_HOME_NAME: &str = "host";
 pub const HOST_LOCK_FILE_NAME: &str = "host.lock";
 /// Name of the per-home file containing the current Host launch credentials.
 pub const CONNECTION_FILE_NAME: &str = "connection.json";
-const LEGACY_HOME_LOCK_FILE_NAME: &str = ".host.lock";
+#[cfg(windows)]
+const CREDENTIALS_FILE_NAME: &str = "credentials.yaml";
+
+// icacls cannot atomically replace arbitrary existing ACEs with one principal.
+// Windows PowerShell ships with the .NET ACL API needed to fail closed here.
+#[cfg(any(windows, test))]
+const WINDOWS_ACL_SCRIPT: &str = r"
+$ErrorActionPreference = 'Stop'
+$target = $env:METIS_ACL_TARGET
+$item = Get-Item -LiteralPath $target -Force
+$acl = Get-Acl -LiteralPath $target
+$acl.SetAccessRuleProtection($true, $false)
+foreach ($existing in @($acl.Access)) {
+    $acl.RemoveAccessRuleAll($existing)
+}
+$inheritance = [System.Security.AccessControl.InheritanceFlags]::None
+if ($item.PSIsContainer) {
+    $inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+}
+$rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+    [System.Security.Principal.WindowsIdentity]::GetCurrent().User,
+    [System.Security.AccessControl.FileSystemRights]::FullControl,
+    $inheritance,
+    [System.Security.AccessControl.PropagationFlags]::None,
+    [System.Security.AccessControl.AccessControlType]::Allow
+)
+$acl.AddAccessRule($rule)
+Set-Acl -LiteralPath $target -AclObject $acl
+";
+
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)] // Same fallible contract as the Windows implementation.
+fn secure_private_path(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn secure_private_path(path: &Path) -> io::Result<()> {
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            WINDOWS_ACL_SCRIPT,
+        ])
+        .env("METIS_ACL_TARGET", path)
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "Windows ACL update failed for `{}`: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
+}
 
 /// The lifecycle that owns the running Host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,19 +99,14 @@ impl HostMode {
     }
 }
 
-/// Exclusive ownership of one Host home and its published connection file.
-/// The OS releases the lock on abnormal exit; durable state is never removed.
+/// Exclusive ownership of one canonical Host home and its connection file.
+/// Durable state is never removed. The OS also releases the lock on process death.
 #[derive(Debug)]
 pub(crate) struct HostState {
+    home: PathBuf,
     connection_file: PathBuf,
     published: bool,
-    _lock: File,
-}
-
-/// Canonical state uses `<root>/host`; explicitly supplied legacy Host homes
-/// keep their original self-contained lock layout for API compatibility.
-pub(crate) fn is_fixed_host_home(home: &Path) -> bool {
-    home.file_name().is_some_and(|name| name == HOST_HOME_NAME)
+    lock: Option<File>,
 }
 
 impl HostState {
@@ -64,15 +115,28 @@ impl HostState {
             path: home.to_owned(),
             source,
         })?;
-        let lock_path = if is_fixed_host_home(home) {
-            let root = home
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            root.join(HOST_LOCK_FILE_NAME)
-        } else {
-            home.join(LEGACY_HOME_LOCK_FILE_NAME)
-        };
+        let home = fs::canonicalize(home).map_err(|source| Error::RuntimePrepare {
+            path: home.to_owned(),
+            source,
+        })?;
+        let root = home
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| Error::RuntimePrepare {
+                path: home.clone(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "Host home has no state root"),
+            })?
+            .to_owned();
+        secure_private_path(&root).map_err(|source| Error::RuntimePrepare {
+            path: root.clone(),
+            source,
+        })?;
+        secure_private_path(&home).map_err(|source| Error::RuntimePrepare {
+            path: home.clone(),
+            source,
+        })?;
+
+        let lock_path = root.join(HOST_LOCK_FILE_NAME);
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -86,12 +150,14 @@ impl HostState {
                 path: lock_path.clone(),
                 source,
             })?;
+        secure_private_path(&lock_path).map_err(|source| Error::RuntimePrepare {
+            path: lock_path.clone(),
+            source,
+        })?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                return Err(Error::RuntimeAlreadyRunning {
-                    home: home.to_owned(),
-                });
+                return Err(Error::RuntimeAlreadyRunning { home });
             }
             Err(TryLockError::Error(source)) => {
                 return Err(Error::RuntimePrepare {
@@ -101,8 +167,8 @@ impl HostState {
             }
         }
 
-        // Ownership makes a file left by a crashed predecessor stale. Remove it
-        // before boot so clients cannot connect using obsolete credentials.
+        // Ownership makes a file left by a crashed predecessor stale. Aliases
+        // resolve before this lock, so no contender can remove a live file.
         let connection_file = home.join(CONNECTION_FILE_NAME);
         match fs::remove_file(&connection_file) {
             Ok(()) => {}
@@ -115,10 +181,15 @@ impl HostState {
             }
         }
         Ok(Self {
+            home,
             connection_file,
             published: false,
-            _lock: lock,
+            lock: Some(lock),
         })
+    }
+
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
     }
 
     pub(crate) fn publish(
@@ -127,6 +198,24 @@ impl HostState {
         mode: HostMode,
         started_at: SystemTime,
     ) -> Result<()> {
+        #[cfg(windows)]
+        {
+            // The private state root already restricts every dsh temporary file.
+            // Apply an explicit ACE to the credential document after dsh creates it.
+            let credentials = self
+                .home
+                .parent()
+                .expect("acquired Host home has a state root")
+                .join(CREDENTIALS_FILE_NAME);
+            // Fake process fixtures do not boot dsh and therefore have no
+            // credential document. Real Hosts fail explicitly if ACL setup fails.
+            if credentials.is_file() {
+                secure_private_path(&credentials).map_err(|source| Error::RuntimePrepare {
+                    path: credentials,
+                    source,
+                })?;
+            }
+        }
         let host_pid = runtime
             .host_process_id()
             .expect("a ready Host has reported its process identity");
@@ -148,7 +237,7 @@ impl HostState {
     }
 
     pub(crate) fn retire(&mut self) -> Result<()> {
-        if !self.published {
+        if !self.published || self.lock.is_none() {
             return Ok(());
         }
         match fs::remove_file(&self.connection_file) {
@@ -166,18 +255,32 @@ impl HostState {
             }),
         }
     }
+
+    /// Retire while owned, then release even when removal fails. A failed removal
+    /// is left for the next lock owner; this former owner must never delete a
+    /// connection file subsequently published by that new owner.
+    pub(crate) fn retire_and_release(&mut self) -> Result<()> {
+        if self.lock.is_none() {
+            return Ok(());
+        }
+        let result = self.retire();
+        self.published = false;
+        self.lock.take();
+        result
+    }
 }
 
 impl Drop for HostState {
     fn drop(&mut self) {
-        let _ = self.retire();
+        let _ = self.retire_and_release();
     }
 }
 
-/// Runtime configuration and the interval used to notice an unexpected exit.
+/// Runtime configuration, startup timestamp, and unexpected-exit polling interval.
 #[derive(Clone, Debug)]
 pub struct HeadlessConfig {
     pub runtime: DshRuntimeConfig,
+    pub started_at: SystemTime,
     pub poll_interval: Duration,
 }
 
@@ -190,20 +293,13 @@ pub struct Headless {
 
 impl Headless {
     /// Start the Host and publish its connection file only after it is ready.
-    /// One persistent Host exclusively owns its state directory at a time.
+    /// One persistent Host exclusively owns its canonical state directory at a time.
     pub fn start(supervisor: &DshSupervisor, config: &HeadlessConfig) -> Result<Self> {
-        Self::start_at(supervisor, config, SystemTime::now())
-    }
-
-    /// Deterministic startup seam for tests and callers with an injected clock.
-    pub fn start_at(
-        supervisor: &DshSupervisor,
-        config: &HeadlessConfig,
-        started_at: SystemTime,
-    ) -> Result<Self> {
         let mut state = HostState::acquire(&config.runtime.home)?;
-        let runtime = supervisor.start(&config.runtime)?;
-        state.publish(&runtime, HostMode::Service, started_at)?;
+        let mut runtime_config = config.runtime.clone();
+        state.home().clone_into(&mut runtime_config.home);
+        let runtime = supervisor.start(&runtime_config)?;
+        state.publish(&runtime, HostMode::Service, config.started_at)?;
         Ok(Self {
             runtime,
             state,
@@ -211,7 +307,7 @@ impl Headless {
         })
     }
 
-    /// Path to the current launch credentials. The file is user-private on Unix.
+    /// Path to the current launch credentials. The file is user-private.
     #[must_use]
     pub fn connection_file(&self) -> &Path {
         self.state.connection_file()
@@ -238,9 +334,15 @@ impl Headless {
         };
 
         let cleanup = self.runtime.shutdown();
-        let remove = self.state.retire();
+        let retire = if cleanup.is_ok() {
+            self.state.retire_and_release()
+        } else {
+            // A failed stop retains the ownership lock for a retry, but withdraws
+            // connection information so no client attaches to a failed runtime.
+            self.state.retire()
+        };
         cleanup?;
-        remove?;
+        retire?;
         outcome
     }
 }
@@ -248,7 +350,7 @@ impl Headless {
 impl Drop for Headless {
     fn drop(&mut self) {
         let _ = self.runtime.shutdown();
-        let _ = self.state.retire();
+        let _ = self.state.retire_and_release();
     }
 }
 
@@ -316,6 +418,7 @@ fn write_connection_file(
         .map_err(|source| invalid_time(io::Error::new(io::ErrorKind::InvalidData, source)))?;
     let (temporary, mut file) = create_temporary_file(path, instance)?;
     let result = (|| {
+        secure_private_path(&temporary)?;
         serde_json::to_writer(
             &mut file,
             &json!({
@@ -339,7 +442,10 @@ fn write_connection_file(
         if path.exists() {
             fs::remove_file(path)?;
         }
-        fs::rename(&temporary, path)
+        fs::rename(&temporary, path)?;
+        // The rename preserves the temporary ACL. Set the final name explicitly
+        // too, so replacement never depends on directory inheritance alone.
+        secure_private_path(path)
     })();
     if let Err(source) = result {
         let _ = fs::remove_file(&temporary);
@@ -460,25 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_home_lock_rejects_overlap_and_retires_stale_credentials() {
-        let directory = temporary_directory();
-        let home = directory.0.join("home");
-        fs::create_dir(&home).expect("create Host home");
-        let stale = home.join(super::CONNECTION_FILE_NAME);
-        fs::write(&stale, "obsolete").expect("write stale credentials");
-
-        let first = super::HostState::acquire(&home).expect("acquire first home lock");
-        assert!(home.join(super::LEGACY_HOME_LOCK_FILE_NAME).exists());
-        assert!(!stale.exists());
-        let error = super::HostState::acquire(&home).expect_err("second owner must be rejected");
-        assert!(matches!(error, crate::Error::RuntimeAlreadyRunning { .. }));
-        drop(first);
-        let reacquired = super::HostState::acquire(&home).expect("released home lock is reusable");
-        drop(reacquired);
-    }
-
-    #[test]
-    fn fixed_home_lock_lives_beside_host_and_preserves_durable_state() {
+    fn home_lock_rejects_overlap_retires_stale_credentials_and_preserves_state() {
         let directory = temporary_directory();
         let root = directory.0.join("state");
         let home = root.join(super::HOST_HOME_NAME);
@@ -490,7 +578,6 @@ mod tests {
 
         let first = super::HostState::acquire(&home).expect("acquire fixed Host state");
         assert!(root.join(super::HOST_LOCK_FILE_NAME).exists());
-        assert!(!home.join(super::LEGACY_HOME_LOCK_FILE_NAME).exists());
         assert!(!stale.exists());
         assert!(durable.exists());
         let error = super::HostState::acquire(&home).expect_err("second owner must be rejected");
@@ -499,5 +586,40 @@ mod tests {
         let reacquired = super::HostState::acquire(&home).expect("released fixed lock is reusable");
         assert!(durable.exists());
         drop(reacquired);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_alias_cannot_bypass_lock_or_remove_live_connection() {
+        let directory = temporary_directory();
+        let root = directory.0.join("state");
+        let home = root.join(super::HOST_HOME_NAME);
+        fs::create_dir_all(&home).expect("create Host home");
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&home, &alias).expect("create Host home alias");
+        let mut first = super::HostState::acquire(&home).expect("acquire canonical Host home");
+        let connection = home.join(super::CONNECTION_FILE_NAME);
+        fs::write(&connection, "live connection").expect("publish live fixture");
+        first.published = true;
+
+        let error = super::HostState::acquire(&alias).expect_err("alias must share the lock");
+        assert!(matches!(error, crate::Error::RuntimeAlreadyRunning { .. }));
+        assert_eq!(
+            fs::read_to_string(&connection).expect("live connection survives"),
+            "live connection"
+        );
+        first.retire_and_release().expect("release canonical owner");
+        let alias_owner = super::HostState::acquire(&alias).expect("released alias can start");
+        assert_eq!(alias_owner.home(), first.home());
+        assert!(!connection.exists());
+    }
+
+    #[test]
+    fn windows_acl_script_replaces_inherited_access_with_current_user_only() {
+        assert!(super::WINDOWS_ACL_SCRIPT.contains("SetAccessRuleProtection($true, $false)"));
+        assert!(super::WINDOWS_ACL_SCRIPT.contains("RemoveAccessRuleAll"));
+        assert!(super::WINDOWS_ACL_SCRIPT.contains("WindowsIdentity]::GetCurrent().User"));
+        assert!(super::WINDOWS_ACL_SCRIPT.contains("FileSystemRights]::FullControl"));
+        assert!(super::WINDOWS_ACL_SCRIPT.contains("Set-Acl"));
     }
 }

@@ -7,11 +7,12 @@
 //! accident: streams and the independent close signal always keep progress.
 
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
     io,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex, MutexGuard, mpsc as std_mpsc},
     thread,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use serde_json::Value;
@@ -23,7 +24,7 @@ use crate::{
         ApprovalOutcome, ApprovalRequest, ClientError, ClientResult, DshClient, DshClientConfig,
         DshStream, HostEvent, HostEvents, ModelCatalog, ModelSelection, Project,
     },
-    headless::{HostMode, HostState, is_fixed_host_home},
+    headless::{HostMode, HostState},
     runtime::{DshRuntime, DshRuntimeConfig, DshSupervisor},
 };
 
@@ -42,6 +43,8 @@ pub struct LocalSessionConfig {
     pub runtime: DshRuntimeConfig,
     pub client: DshClientConfig,
     pub project_path: PathBuf,
+    pub started_at: SystemTime,
+    pub exit_poll_interval: Duration,
 }
 
 /// A running local Host with its first Session ready for a dedicated transport.
@@ -53,189 +56,8 @@ pub struct LocalSession {
     session_id: String,
     // Declared after the runtime so an unobserved drop stops the Host before
     // releasing its owner lock. ActiveHost also shuts down explicitly first.
-    owned_home: Option<OwnedHome>,
-    host_state: Option<HostState>,
-}
-
-struct OwnedHome {
-    path: PathBuf,
-    lock_path: PathBuf,
-    lock: Option<File>,
-}
-
-impl OwnedHome {
-    fn create(parent: &Path) -> crate::Result<Self> {
-        fs::create_dir_all(parent).map_err(|source| crate::Error::RuntimePrepare {
-            path: parent.to_owned(),
-            source,
-        })?;
-        // Allocation and stale recovery are serialized. An owner lock is
-        // acquired before its run directory is published, so a free lock can
-        // never belong to a half-initialized live allocation.
-        let allocation_path = parent.join(".allocation.lock");
-        let allocation = open_lock(&allocation_path, false)?;
-        allocation
-            .lock()
-            .map_err(|source| crate::Error::RuntimePrepare {
-                path: allocation_path,
-                source,
-            })?;
-        recover_stale_homes(parent)?;
-
-        for attempt in 0..100 {
-            let stem = format!("run-{}-{attempt}", std::process::id());
-            let path = parent.join(&stem);
-            let lock_path = parent.join(format!(".{stem}.lock"));
-            let lock = match open_lock(&lock_path, true) {
-                Ok(lock) => lock,
-                Err(crate::Error::RuntimePrepare { source, .. })
-                    if source.kind() == io::ErrorKind::AlreadyExists =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            if let Err(source) = lock.try_lock() {
-                drop(lock);
-                let _ = fs::remove_file(&lock_path);
-                let source = match source {
-                    TryLockError::WouldBlock => io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "new Workbench owner lock is unexpectedly held",
-                    ),
-                    TryLockError::Error(source) => source,
-                };
-                return Err(crate::Error::RuntimePrepare {
-                    path: lock_path,
-                    source,
-                });
-            }
-            match fs::create_dir(&path) {
-                Ok(()) => {
-                    return Ok(Self {
-                        path,
-                        lock_path,
-                        lock: Some(lock),
-                    });
-                }
-                Err(source) => {
-                    drop(lock);
-                    let _ = fs::remove_file(&lock_path);
-                    if source.kind() == io::ErrorKind::AlreadyExists {
-                        continue;
-                    }
-                    return Err(crate::Error::RuntimePrepare { path, source });
-                }
-            }
-        }
-        Err(crate::Error::RuntimePrepare {
-            path: parent.to_owned(),
-            source: io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "could not allocate an ephemeral Workbench Host directory",
-            ),
-        })
-    }
-}
-
-impl Drop for OwnedHome {
-    fn drop(&mut self) {
-        match fs::remove_dir_all(&self.path) {
-            Ok(()) => {
-                let _ = fs::remove_file(&self.lock_path);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let _ = fs::remove_file(&self.lock_path);
-            }
-            // Keep the lock path for a later recovery attempt if directory
-            // removal failed. Releasing the owner lock makes it eligible.
-            Err(_) => {}
-        }
-        self.lock.take();
-    }
-}
-
-fn open_lock(path: &Path, create_new: bool) -> crate::Result<File> {
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .create(!create_new)
-        .create_new(create_new);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options
-        .open(path)
-        .map_err(|source| crate::Error::RuntimePrepare {
-            path: path.to_owned(),
-            source,
-        })
-}
-
-fn recover_stale_homes(parent: &Path) -> crate::Result<()> {
-    let entries = fs::read_dir(parent).map_err(|source| crate::Error::RuntimePrepare {
-        path: parent.to_owned(),
-        source,
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|source| crate::Error::RuntimePrepare {
-            path: parent.to_owned(),
-            source,
-        })?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(stem) = name
-            .strip_prefix('.')
-            .and_then(|name| name.strip_suffix(".lock"))
-            .filter(|stem| stem.starts_with("run-"))
-        else {
-            continue;
-        };
-        let lock_path = entry.path();
-        let lock = match open_lock(&lock_path, false) {
-            Ok(lock) => lock,
-            Err(crate::Error::RuntimePrepare { source, .. })
-                if source.kind() == io::ErrorKind::NotFound =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        match lock.try_lock() {
-            Ok(()) => {
-                drop(lock);
-                let path = parent.join(stem);
-                match fs::remove_dir_all(&path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(source) => {
-                        return Err(crate::Error::RuntimePrepare { path, source });
-                    }
-                }
-                match fs::remove_file(&lock_path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(source) => {
-                        return Err(crate::Error::RuntimePrepare {
-                            path: lock_path,
-                            source,
-                        });
-                    }
-                }
-            }
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(source)) => {
-                return Err(crate::Error::RuntimePrepare {
-                    path: lock_path,
-                    source,
-                });
-            }
-        }
-    }
-    Ok(())
+    host_state: Arc<Mutex<HostState>>,
+    exit_monitor: Option<thread::JoinHandle<()>>,
 }
 
 #[derive(Debug, Error)]
@@ -254,76 +76,161 @@ pub enum LocalSessionError {
     },
 }
 
+const HOST_EXIT_MONITOR_SCRIPT: &str = r#"
+const pid = Number(process.argv[1]);
+const interval = Math.max(1, Number(process.argv[2]));
+function alive() {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error.code === "ESRCH") return false;
+    throw error;
+  }
+}
+function check() {
+  try {
+    if (!alive()) process.exit(0);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(2);
+  }
+}
+check();
+const timer = setInterval(check, interval);
+process.on("SIGTERM", () => { clearInterval(timer); process.exit(2); });
+"#;
+
+fn lock_host_state(state: &Arc<Mutex<HostState>>) -> MutexGuard<'_, HostState> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn spawn_exit_monitor(
+    runtime: &DshRuntime,
+    node: &Path,
+    state: Arc<Mutex<HostState>>,
+    poll_interval: Duration,
+) -> Result<thread::JoinHandle<()>, LocalSessionError> {
+    let host = runtime
+        .host_process_id()
+        .expect("a ready private Host has a process identity");
+    let poll_ms = poll_interval.as_millis().clamp(1, 60_000);
+    let program = node.to_owned();
+    let spawn_program = program.clone();
+    let (spawned, spawn_result) = std_mpsc::sync_channel(1);
+    let monitor = thread::Builder::new()
+        .name("metis-host-exit-monitor".into())
+        .spawn(move || {
+            let child = Command::new(&program)
+                .arg("-e")
+                .arg(HOST_EXIT_MONITOR_SCRIPT)
+                .arg(host.to_string())
+                .arg(poll_ms.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn();
+            let child = match child {
+                Ok(child) => child,
+                Err(source) => {
+                    let _ = spawned.send(Err(source));
+                    return;
+                }
+            };
+            if spawned.send(Ok(())).is_err() {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            match child.wait_with_output() {
+                Ok(output) if output.status.success() => {
+                    if let Err(error) = lock_host_state(&state).retire_and_release() {
+                        tracing::warn!(%error, "failed to retire an exited private Host");
+                    }
+                }
+                Ok(output) => {
+                    tracing::warn!(
+                        status = %output.status,
+                        stderr = %String::from_utf8_lossy(&output.stderr),
+                        "private Host exit monitor failed; retaining ownership until owner cleanup"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "failed to wait for the private Host exit monitor");
+                }
+            }
+        })
+        .map_err(LocalSessionError::Executor)?;
+    match spawn_result.recv() {
+        Ok(Ok(())) => Ok(monitor),
+        Ok(Err(source)) => {
+            let _ = monitor.join();
+            Err(LocalSessionError::Runtime(Box::new(
+                crate::Error::RuntimeSpawn {
+                    program: spawn_program,
+                    source,
+                },
+            )))
+        }
+        Err(source) => {
+            let _ = monitor.join();
+            Err(LocalSessionError::Executor(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("Host exit monitor startup channel closed: {source}"),
+            )))
+        }
+    }
+}
+
 impl LocalSession {
-    /// Start the desktop-owned Host. Canonical `METIS_HOME/host` configurations
-    /// retain and reuse durable state; legacy custom run parents remain ephemeral.
+    /// Compatibility entry point for Workbench cold start. Despite the historic
+    /// name, this always uses the stable configured Host home.
     pub fn start_ephemeral(
         supervisor: &DshSupervisor,
         config: &LocalSessionConfig,
     ) -> Result<Self, LocalSessionError> {
-        if is_fixed_host_home(&config.runtime.home) {
-            return Self::start_private_at(supervisor, config, SystemTime::now());
-        }
-
-        let home = OwnedHome::create(&config.runtime.home)
-            .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
-        let mut config = config.clone();
-        config.runtime.home.clone_from(&home.path);
-        let mut session = Self::start(supervisor, &config)?;
-        session.owned_home = Some(home);
-        Ok(session)
-    }
-
-    /// Start a private Host in the fixed state layout with an injected clock.
-    pub fn start_private_at(
-        supervisor: &DshSupervisor,
-        config: &LocalSessionConfig,
-        started_at: SystemTime,
-    ) -> Result<Self, LocalSessionError> {
-        let mut state = HostState::acquire(&config.runtime.home)
-            .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
-        let runtime = supervisor
-            .start(&config.runtime)
-            .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
-        state
-            .publish(&runtime, HostMode::Private, started_at)
-            .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
-        let client = LocalProjectClient {
-            auth_url: runtime.auth_url().to_owned(),
-            config: config.client,
-        };
-        let (project, session_id) = client.open_project(&config.project_path)?;
-        Ok(Self {
-            runtime,
-            client,
-            project,
-            session_id,
-            owned_home: None,
-            host_state: Some(state),
-        })
+        Self::start(supervisor, config)
     }
 
     /// Start the supervised Host and prepare the configured project's Session.
-    /// Any setup error drops the runtime owner, cleaning up the process tree.
+    /// Any setup error drops the runtime owner, cleaning up the process tree while
+    /// retaining durable state in the canonical Host home.
     pub fn start(
         supervisor: &DshSupervisor,
         config: &LocalSessionConfig,
     ) -> Result<Self, LocalSessionError> {
+        let mut state = HostState::acquire(&config.runtime.home)
+            .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
+        let mut runtime_config = config.runtime.clone();
+        state.home().clone_into(&mut runtime_config.home);
         let runtime = supervisor
-            .start(&config.runtime)
+            .start(&runtime_config)
+            .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
+        state
+            .publish(&runtime, HostMode::Private, config.started_at)
             .map_err(|error| LocalSessionError::Runtime(Box::new(error)))?;
         let client = LocalProjectClient {
             auth_url: runtime.auth_url().to_owned(),
             config: config.client,
         };
         let (project, session_id) = client.open_project(&config.project_path)?;
+        let host_state = Arc::new(Mutex::new(state));
+        let exit_monitor = spawn_exit_monitor(
+            &runtime,
+            &config.runtime.node_executable,
+            Arc::clone(&host_state),
+            config.exit_poll_interval,
+        )?;
         Ok(Self {
             runtime,
             client,
             project,
             session_id,
-            owned_home: None,
-            host_state: None,
+            host_state,
+            exit_monitor: Some(exit_monitor),
         })
     }
 
@@ -354,15 +261,28 @@ impl LocalSession {
         self.client.clone()
     }
 
-    /// Stop the supervised Host after its transports have been closed.
+    /// Stop, retire connection information, then release ownership. If stopping
+    /// fails, the lock remains held for a retry and the connection is withdrawn.
     pub fn shutdown(&mut self) -> crate::Result<()> {
+        match self.runtime.shutdown() {
+            Ok(()) => lock_host_state(&self.host_state).retire_and_release(),
+            Err(error) => {
+                let _ = lock_host_state(&self.host_state).retire();
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for LocalSession {
+    fn drop(&mut self) {
         let cleanup = self.runtime.shutdown();
-        let remove = match self.host_state.as_mut() {
-            Some(state) => state.retire(),
-            None => Ok(()),
-        };
-        cleanup?;
-        remove
+        let _ = lock_host_state(&self.host_state).retire_and_release();
+        if cleanup.is_ok()
+            && let Some(monitor) = self.exit_monitor.take()
+        {
+            let _ = monitor.join();
+        }
     }
 }
 
@@ -1059,37 +979,6 @@ mod tests {
         let (events, receiver) = mpsc::channel(capacity);
         let (wake, wake_receiver) = mpsc::channel(1);
         (Outbox { events, wake }, receiver, wake_receiver)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn owned_homes_preserve_active_runs_and_recover_released_stale_locks() {
-        let parent =
-            std::env::temp_dir().join(format!("metis-owned-home-recovery-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&parent);
-        let active = OwnedHome::create(&parent).expect("create active home");
-        let active_path = active.path.clone();
-        let second = OwnedHome::create(&parent).expect("create second active home");
-        assert!(active_path.exists());
-
-        let mut stale = OwnedHome::create(&parent).expect("create stale fixture");
-        let stale_path = stale.path.clone();
-        let stale_lock = stale.lock_path.clone();
-        fs::write(stale_path.join("stale-marker"), "abandoned").expect("write stale marker");
-        // Process death releases the OS lock but cannot run Drop. Reproduce
-        // that exact ownership state without spawning an unbounded child.
-        stale.lock.take();
-        std::mem::forget(stale);
-        let recovered = OwnedHome::create(&parent).expect("recover stale home");
-        assert!(!stale_path.join("stale-marker").exists());
-        assert!(active_path.exists());
-
-        drop(recovered);
-        assert!(!stale_path.exists());
-        assert!(!stale_lock.exists());
-        drop(active);
-        drop(second);
-        fs::remove_dir_all(&parent).expect("remove recovery test parent");
     }
 
     #[tokio::test]

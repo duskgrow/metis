@@ -13,7 +13,9 @@ const hostPath = fileURLToPath(new URL("../lib/host.js", import.meta.url));
 let nextRpcId = 0;
 
 async function launch(t, { modelFixture = false, env = process.env } = {}) {
-  const home = await mkdtemp(join(tmpdir(), "metis-host-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "metis-host-"));
+  const home = join(stateRoot, "host");
+  await mkdir(home, { recursive: true });
   if (modelFixture) {
     const fixture = fileURLToPath(
       new URL("./model-fixture.js", import.meta.url),
@@ -77,7 +79,7 @@ async function launch(t, { modelFixture = false, env = process.env } = {}) {
       child.kill("SIGKILL");
     }
     await exited;
-    await rm(home, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
   });
   return { child, exited, home, logs: () => logs, ready };
 }

@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand};
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 #[cfg(feature = "workbench")]
 use std::{
@@ -118,6 +118,7 @@ fn run_host(args: HostArgs) -> miette::Result<()> {
                 startup_timeout: Duration::from_secs(30),
                 shutdown_timeout: Duration::from_secs(15),
             },
+            started_at: SystemTime::now(),
             poll_interval: Duration::from_millis(250),
         },
     )?;
@@ -211,6 +212,8 @@ fn workbench_session_config() -> metis::Result<metis::session_transport::LocalSe
         },
         client: metis::client::DshClientConfig::default(),
         project_path,
+        started_at: SystemTime::now(),
+        exit_poll_interval: Duration::from_millis(50),
     })
 }
 
