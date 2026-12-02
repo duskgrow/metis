@@ -8,6 +8,7 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     future::Future,
     io::{self, Write},
+    net::SocketAddr,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -16,7 +17,10 @@ use serde_json::json;
 
 use crate::{
     Error, Result,
-    runtime::{DshRuntime, DshRuntimeConfig, DshSupervisor},
+    runtime::{
+        DshRuntime, DshRuntimeConfig, DshSupervisor, RuntimeControlTarget, RuntimePlatform,
+        request_runtime_stop,
+    },
 };
 
 /// Name of the fixed Host home below `METIS_HOME`.
@@ -473,10 +477,12 @@ impl HostState {
         let host_pid = runtime
             .host_process_id()
             .expect("a ready Host has reported its process identity");
+        let control_address = runtime.control_address().to_string();
         write_connection_file(
             &self.connection_file,
             runtime.web_url(),
             runtime.auth_url(),
+            &control_address,
             host_pid,
             runtime.id(),
             mode,
@@ -547,6 +553,268 @@ impl HostState {
 impl Drop for HostState {
     fn drop(&mut self) {
         let _ = self.retire_and_release();
+    }
+}
+
+fn stop_failure(message: impl Into<String>) -> Error {
+    Error::RuntimeShutdownRequest(io::Error::other(message.into()))
+}
+
+fn stop_io(context: &str, source: &io::Error) -> Error {
+    Error::RuntimeShutdownRequest(io::Error::new(
+        source.kind(),
+        format!("{context}: {source}"),
+    ))
+}
+
+struct StopConnection {
+    published: Vec<u8>,
+    target: RuntimeControlTarget,
+}
+
+fn read_stop_connection(home: &Path) -> Result<StopConnection> {
+    let path = home.join(CONNECTION_FILE_NAME);
+    let context = || {
+        format!(
+            "cannot read Host connection metadata at `{}`",
+            path.display()
+        )
+    };
+    let metadata = fs::symlink_metadata(&path).map_err(|source| stop_io(&context(), &source))?;
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return Err(stop_failure(format!(
+            "Host connection metadata at `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(stop_failure(format!(
+                "Host connection metadata at `{}` is accessible by other users",
+                path.display()
+            )));
+        }
+    }
+    let published = fs::read(&path).map_err(|source| stop_io(&context(), &source))?;
+    let invalid = |reason: &str| {
+        stop_failure(format!(
+            "invalid Host connection metadata at `{}`: {reason}",
+            path.display()
+        ))
+    };
+    let value: serde_json::Value = serde_json::from_slice(&published)
+        .map_err(|_| invalid("the document is not complete JSON"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid("the document is not an object"))?;
+    let text = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid("a required string field is missing"))
+    };
+    if !matches!(text("mode")?, "service" | "private") {
+        return Err(invalid("the lifecycle mode is unknown"));
+    }
+    text("version")?;
+    text("webUrl")?;
+    if object
+        .get("startedAt")
+        .and_then(serde_json::Value::as_u64)
+        .is_none()
+    {
+        return Err(invalid("startedAt is missing"));
+    }
+    let auth_url = text("authUrl")?;
+    if auth_url.len() > 8 * 1024
+        || auth_url
+            .bytes()
+            .any(|byte| matches!(byte, b'\t' | b'\r' | b'\n'))
+    {
+        return Err(invalid("authUrl cannot be used by the control protocol"));
+    }
+    let number = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or_else(|| invalid("a required process identity is missing"))
+    };
+    let host_pid = number("pid")?;
+    let watchdog_pid = number("instance")?;
+    let address = text("controlAddress")?
+        .parse::<SocketAddr>()
+        .map_err(|_| invalid("controlAddress is not a socket address"))?;
+    if !address.ip().is_loopback() || address.port() == 0 {
+        return Err(invalid("controlAddress is not a loopback listener"));
+    }
+    Ok(StopConnection {
+        published,
+        target: RuntimeControlTarget {
+            address,
+            home: home.to_owned(),
+            host_pid,
+            watchdog_pid,
+            auth_url: auth_url.to_owned(),
+        },
+    })
+}
+
+fn ensure_connection_unchanged(path: &Path, published: &[u8], missing_ok: bool) -> Result<()> {
+    match fs::read(path) {
+        Ok(current) if current == published => Ok(()),
+        Ok(_) => Err(stop_failure(format!(
+            "Host connection metadata at `{}` changed during stop; no successor was signalled",
+            path.display()
+        ))),
+        Err(error) if missing_ok && error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(stop_io(
+            &format!(
+                "cannot recheck Host connection metadata at `{}`",
+                path.display()
+            ),
+            &source,
+        )),
+    }
+}
+
+struct StopOwnership {
+    home: PathBuf,
+    connection_file: PathBuf,
+    lock_path: PathBuf,
+    lock: File,
+    _negotiation: LayoutNegotiationGuard,
+}
+
+fn stop_ownership(home: &Path, root_kind: HostStateRoot) -> Result<StopOwnership> {
+    let home = canonical_display_path(fs::canonicalize(home).map_err(|source| {
+        stop_io(
+            &format!("cannot resolve Host home `{}`", home.display()),
+            &source,
+        )
+    })?);
+    // Holding negotiation until the old lock is released excludes a successor.
+    // A stale request therefore cannot reach a replacement which reused a port,
+    // persistent dsh credential, or operating-system process identifier.
+    let negotiation = LayoutNegotiationGuard::acquire(&home).map_err(|error| {
+        stop_failure(format!(
+            "cannot negotiate Host layout at `{}`: {error}",
+            home.display()
+        ))
+    })?;
+    let state_root = resolve_state_root(&home, root_kind).map_err(|error| {
+        stop_failure(format!(
+            "cannot resolve Host state root at `{}`: {error}",
+            home.display()
+        ))
+    })?;
+    let marker = state_root_marker(&state_root);
+    match fs::symlink_metadata(&marker) {
+        Ok(metadata) if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(stop_failure(format!(
+                "Host state-root marker at `{}` is not a regular file",
+                marker.display()
+            )));
+        }
+        Err(source) => {
+            return Err(stop_io(
+                &format!(
+                    "cannot verify Host state-root marker at `{}`",
+                    marker.display()
+                ),
+                &source,
+            ));
+        }
+    }
+    let lock_path = state_root.join(HOST_LOCK_FILE_NAME);
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|source| {
+            stop_io(
+                &format!(
+                    "cannot open Host ownership lock at `{}`",
+                    lock_path.display()
+                ),
+                &source,
+            )
+        })?;
+    let connection_file = home.join(CONNECTION_FILE_NAME);
+    Ok(StopOwnership {
+        home,
+        connection_file,
+        lock_path,
+        lock,
+        _negotiation: negotiation,
+    })
+}
+
+/// Stop the runtime that currently owns this canonical Host home. No PID file
+/// is signalled: the request is authenticated and bound to the selected home,
+/// both process identities, and the listener published by that exact runtime.
+pub fn stop_with_root(
+    platform: &dyn RuntimePlatform,
+    home: &Path,
+    root_kind: HostStateRoot,
+    timeout: Duration,
+) -> Result<()> {
+    let ownership = stop_ownership(home, root_kind)?;
+    match ownership.lock.try_lock() {
+        Ok(()) => return Ok(()),
+        Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Error(source)) => {
+            return Err(stop_io(
+                &format!(
+                    "cannot inspect Host ownership lock at `{}`",
+                    ownership.lock_path.display()
+                ),
+                &source,
+            ));
+        }
+    }
+    let connection = read_stop_connection(&ownership.home)?;
+    ensure_connection_unchanged(&ownership.connection_file, &connection.published, false)?;
+    request_runtime_stop(platform, &connection.target).map_err(|source| {
+        stop_io(
+            &format!(
+                "Host at `{}` did not accept the authenticated stop request; it may be starting, cleaning up, or replaced",
+                ownership.home.display()
+            ),
+            &source,
+        )
+    })?;
+
+    let deadline = platform.now() + timeout;
+    loop {
+        ensure_connection_unchanged(&ownership.connection_file, &connection.published, true)?;
+        match ownership.lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(source)) => {
+                return Err(stop_io(
+                    &format!(
+                        "cannot recheck Host ownership lock at `{}`",
+                        ownership.lock_path.display()
+                    ),
+                    &source,
+                ));
+            }
+        }
+        let now = platform.now();
+        if now >= deadline {
+            return Err(stop_failure(format!(
+                "Host at `{}` accepted stop but did not release `{}` within {timeout:?}; inspect its owner and runtime cleanup",
+                ownership.home.display(),
+                ownership.lock_path.display()
+            )));
+        }
+        platform.sleep(Duration::from_millis(10).min(deadline - now));
     }
 }
 
@@ -625,7 +893,11 @@ impl Headless {
         tokio::pin!(shutdown);
         let outcome = loop {
             if let Some(status) = self.runtime.try_wait()? {
-                break Err(Error::RuntimeDshExit(status));
+                break if self.runtime.stop_requested() {
+                    Ok(())
+                } else {
+                    Err(Error::RuntimeDshExit(status))
+                };
             }
             tokio::select! {
                 result = &mut shutdown => {
@@ -708,6 +980,7 @@ fn write_connection_file(
     path: &Path,
     web_url: &str,
     auth_url: &str,
+    control_address: &str,
     pid: u32,
     instance: u32,
     mode: HostMode,
@@ -730,6 +1003,7 @@ fn write_connection_file(
             &json!({
                 "webUrl": web_url,
                 "authUrl": auth_url,
+                "controlAddress": control_address,
                 "version": env!("CARGO_PKG_VERSION"),
                 "pid": pid,
                 "instance": instance,
@@ -809,6 +1083,7 @@ mod tests {
             &path,
             "http://127.0.0.1:1234/",
             "http://127.0.0.1:1234/connect?credential=example",
+            "127.0.0.1:12345",
             4242,
             42,
             super::HostMode::Service,
@@ -825,6 +1100,7 @@ mod tests {
             value["authUrl"],
             "http://127.0.0.1:1234/connect?credential=example"
         );
+        assert_eq!(value["controlAddress"], "127.0.0.1:12345");
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(value["pid"], 4_242);
         assert_eq!(value["instance"], 42);
@@ -863,6 +1139,7 @@ mod tests {
             &path,
             "http://localhost/",
             "http://localhost/connect",
+            "127.0.0.1:12345",
             70,
             7,
             super::HostMode::Private,
@@ -960,6 +1237,7 @@ mod tests {
             &state.connection_file,
             "http://127.0.0.1:1234/",
             "http://127.0.0.1:1234/connect?credential=test",
+            "127.0.0.1:12345",
             4_242,
             instance,
             mode,

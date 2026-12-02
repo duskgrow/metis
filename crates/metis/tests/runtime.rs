@@ -9,34 +9,32 @@ use std::{
     net::TcpStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Arc, Barrier},
     thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
+use metis::runtime::SystemPlatform;
 #[cfg(target_os = "linux")]
-use metis::runtime::{ProcessContainment, RuntimePlatform, SystemPlatform};
+use metis::runtime::{ProcessContainment, RuntimePlatform};
 #[cfg(target_os = "linux")]
 use process_wrap::std::ChildWrapper;
 #[cfg(target_os = "linux")]
 use std::{
     io,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    net::{SocketAddr, TcpListener},
+    sync::atomic::{AtomicBool, Ordering},
 };
 #[cfg(unix)]
 use support::fixture_runtime_config;
 
-#[cfg(windows)]
-use metis::headless::HostStateRoot;
 use metis::{
     Error,
     client::{
         ApprovalOutcome, ApprovalRequest, ClientError, DshClient, DshClientConfig, DshStream,
         HostEvent,
     },
-    headless::{CONNECTION_FILE_NAME, Headless, HeadlessConfig},
+    headless::{CONNECTION_FILE_NAME, Headless, HeadlessConfig, HostStateRoot, stop_with_root},
     journal::SessionJournal,
     runtime::{DshRuntimeConfig, DshSupervisor},
     session_transport::{LocalSession, LocalSessionConfig, LocalSessionError},
@@ -155,6 +153,14 @@ impl RuntimePlatform for CleanupGatePlatform {
         self.system.remove_file(path)
     }
 
+    fn bind_control(&self) -> io::Result<TcpListener> {
+        self.system.bind_control()
+    }
+
+    fn connect_control(&self, address: SocketAddr) -> io::Result<TcpStream> {
+        self.system.connect_control(address)
+    }
+
     fn spawn(
         &self,
         command: Command,
@@ -169,6 +175,11 @@ fn assert_connection(path: &Path, mode: &str, started_at: Option<u64>) -> serde_
         serde_json::from_str(&fs::read_to_string(path).expect("read Host connection file"))
             .expect("parse Host connection file");
     assert_eq!(value["mode"], mode);
+    assert!(
+        value["controlAddress"]
+            .as_str()
+            .is_some_and(|address| address.starts_with("127.0.0.1:"))
+    );
     assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
     assert!(value["pid"].as_u64().is_some_and(|pid| pid > 0));
     assert!(
@@ -195,6 +206,13 @@ fn assert_connection(path: &Path, mode: &str, started_at: Option<u64>) -> serde_
             .is_some_and(|url| url.contains("/connect?token="))
     );
     value
+}
+
+fn connection_process_ids(value: &serde_json::Value) -> (u32, u32) {
+    let host = u32::try_from(value["pid"].as_u64().expect("Host PID")).expect("Host PID fits u32");
+    let watchdog = u32::try_from(value["instance"].as_u64().expect("watchdog PID"))
+        .expect("watchdog PID fits u32");
+    (host, watchdog)
 }
 
 fn assert_fixed_layout(root: &Path, home: &Path) {
@@ -225,6 +243,36 @@ fn assert_fixed_layout(root: &Path, home: &Path) {
                 & 0o777,
             0o600
         );
+    }
+}
+
+fn stop_host_via_cli(state_root: &Path) {
+    let output = Command::new(env!("CARGO_BIN_EXE_metis"))
+        .args(["host", "stop"])
+        .env("METIS_HOME", state_root)
+        .output()
+        .expect("run metis host stop");
+    assert!(
+        output.status.success(),
+        "host stop failed: {status}\n{stdout}{stderr}",
+        status = output.status,
+        stdout = String::from_utf8_lossy(&output.stdout),
+        stderr = String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn wait_for_child_success(child: &mut Child, description: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = child.try_wait().expect("poll child process") {
+            assert!(status.success(), "{description} failed: {status}");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {description}"
+        );
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -541,6 +589,331 @@ fn host_state_service_and_private_share_lock_and_durable_home() {
     drop(service);
     assert!(!connection_file.exists());
     assert!(durable.is_file());
+}
+
+#[test]
+fn host_daemon_cli_stops_service_then_private_and_releases_lock() {
+    let directory = TestDirectory::new("host-daemon-cli-stop");
+    let root = directory.path.join("state");
+    let home = root.join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let script = directory.write(
+        "host-daemon-service.cjs",
+        &with_web_server("setInterval(() => {}, 1000);"),
+    );
+    let mut service = ProcessGuard(
+        Command::new(env!("CARGO_BIN_EXE_metis"))
+            .arg("host")
+            .arg("--node")
+            .arg("node")
+            .arg("--host-entrypoint")
+            .arg(&script)
+            .env("METIS_HOME", &root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn service-owned Host CLI"),
+    );
+    wait_until(|| connection.is_file(), "service connection publication");
+    let published = assert_connection(&connection, "service", None);
+    let (service_host, service_watchdog) = connection_process_ids(&published);
+    let _service_cleanup =
+        TestTreeGuard::containing(service_watchdog, &[service_watchdog, service_host]);
+
+    stop_host_via_cli(&root);
+    wait_for_child_success(&mut service.0, "service CLI shutdown");
+    wait_until(
+        || processes_have_exited(&[service_watchdog, service_host]),
+        "service Host and watchdog shutdown",
+    );
+    assert!(!connection.exists());
+
+    let mut private_runtime = runtime_config(&directory, real_dsh_entrypoint());
+    private_runtime.home.clone_from(&home);
+    let private = LocalSession::start_ephemeral(
+        &DshSupervisor::system(),
+        &LocalSessionConfig {
+            runtime: private_runtime,
+            client: DshClientConfig::default(),
+            project_path: directory.path.clone(),
+            started_at: UNIX_EPOCH + Duration::from_secs(40),
+        },
+    )
+    .expect("private Host acquires the lock released by service CLI stop");
+    let published = assert_connection(&connection, "private", Some(40_000));
+    let private_watchdog = private.runtime().id();
+    let private_host = private
+        .runtime()
+        .host_process_id()
+        .expect("private Host PID");
+    assert_eq!(published["instance"], private_watchdog);
+    let _private_cleanup =
+        TestTreeGuard::containing(private_watchdog, &[private_watchdog, private_host]);
+
+    stop_host_via_cli(&root);
+    wait_until(
+        || processes_have_exited(&[private_watchdog, private_host]),
+        "private Host and watchdog shutdown",
+    );
+    assert!(!connection.exists());
+
+    let mut service_runtime = runtime_config(&directory, script);
+    service_runtime.home.clone_from(&home);
+    let service = Headless::start(
+        &DshSupervisor::system(),
+        &HeadlessConfig {
+            runtime: service_runtime,
+            started_at: UNIX_EPOCH + Duration::from_secs(50),
+            poll_interval: Duration::from_millis(5),
+        },
+    )
+    .expect("service reacquires the lock released by private CLI stop");
+    assert_connection(&connection, "service", Some(50_000));
+    drop(private);
+    assert_connection(&connection, "service", Some(50_000));
+    drop(service);
+    assert!(!connection.exists());
+}
+
+#[test]
+fn host_daemon_simultaneous_service_and_private_start_has_one_owner() {
+    let directory = TestDirectory::new("host-daemon-simultaneous-start");
+    let root = directory.path.join("state");
+    let home = root.join("host");
+    let script = directory.write(
+        "host-daemon-concurrent-service.cjs",
+        &with_web_server("setInterval(() => {}, 1000);"),
+    );
+    let mut service_runtime = runtime_config(&directory, script);
+    service_runtime.home.clone_from(&home);
+    let service_config = HeadlessConfig {
+        runtime: service_runtime.clone(),
+        started_at: UNIX_EPOCH + Duration::from_secs(60),
+        poll_interval: Duration::from_millis(5),
+    };
+    let private_config = LocalSessionConfig {
+        runtime: DshRuntimeConfig {
+            host_entrypoint: real_dsh_entrypoint(),
+            ..service_runtime
+        },
+        client: DshClientConfig::default(),
+        project_path: directory.path.clone(),
+        started_at: UNIX_EPOCH + Duration::from_secs(61),
+    };
+    let barrier = Arc::new(Barrier::new(3));
+    let service = {
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            barrier.wait();
+            Headless::start(&DshSupervisor::system(), &service_config)
+        })
+    };
+    let private = {
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            barrier.wait();
+            LocalSession::start_ephemeral(&DshSupervisor::system(), &private_config)
+        })
+    };
+    barrier.wait();
+    let service = service.join().expect("join service start");
+    let private = private.join().expect("join private start");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    match (service, private) {
+        (Ok(service), Err(error)) => {
+            assert!(matches!(
+                error,
+                LocalSessionError::Runtime(source)
+                    if matches!(*source, Error::RuntimeAlreadyRunning { .. })
+            ));
+            assert_connection(&connection, "service", Some(60_000));
+            drop(service);
+        }
+        (Err(error), Ok(mut private)) => {
+            assert!(matches!(error, Error::RuntimeAlreadyRunning { .. }));
+            assert_connection(&connection, "private", Some(61_000));
+            private.shutdown().expect("stop winning private Host");
+        }
+        (Ok(_service), Ok(_private)) => panic!("both lifecycle owners acquired the Host lock"),
+        (Err(service), Err(private)) => {
+            panic!("neither lifecycle owner started: service={service}; private={private}")
+        }
+    }
+    assert!(!connection.exists());
+}
+
+#[test]
+fn host_daemon_stop_rejects_successor_and_different_home_identities() {
+    let directory = TestDirectory::new("host-daemon-stop-identity");
+    let root = directory.path.join("state");
+    let home = root.join("host");
+    let script = directory.write(
+        "host-daemon-stop-identity.cjs",
+        &with_web_server("setInterval(() => {}, 1000);"),
+    );
+    let config = |started_at| {
+        let mut runtime = runtime_config(&directory, script.clone());
+        runtime.home.clone_from(&home);
+        HeadlessConfig {
+            runtime,
+            started_at: UNIX_EPOCH + Duration::from_secs(started_at),
+            poll_interval: Duration::from_millis(5),
+        }
+    };
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let first =
+        Headless::start(&DshSupervisor::system(), &config(70)).expect("start original Host");
+    let original: serde_json::Value =
+        serde_json::from_slice(&fs::read(&connection).expect("read original connection metadata"))
+            .expect("parse original connection metadata");
+    drop(first);
+
+    let successor =
+        Headless::start(&DshSupervisor::system(), &config(71)).expect("start successor Host");
+    let current: serde_json::Value =
+        serde_json::from_slice(&fs::read(&connection).expect("read successor connection metadata"))
+            .expect("parse successor connection metadata");
+    let (successor_host, successor_watchdog) = connection_process_ids(&current);
+    let mut stale = original;
+    stale["controlAddress"] = current["controlAddress"].clone();
+    fs::write(
+        &connection,
+        serde_json::to_vec(&stale).expect("serialize stale metadata"),
+    )
+    .expect("publish stale identity beside successor listener");
+    let error = stop_with_root(
+        &SystemPlatform,
+        &home,
+        HostStateRoot::DedicatedParent,
+        Duration::from_secs(1),
+    )
+    .expect_err("stale process identities must not stop the successor");
+    assert!(matches!(error, Error::RuntimeShutdownRequest(_)));
+    assert!(!processes_have_exited(&[
+        successor_watchdog,
+        successor_host
+    ]));
+    drop(successor);
+
+    let first =
+        Headless::start(&DshSupervisor::system(), &config(72)).expect("restart first state root");
+    let first_metadata: serde_json::Value = serde_json::from_slice(
+        &fs::read(&connection).expect("read first-home connection metadata"),
+    )
+    .expect("parse first-home connection metadata");
+    let (first_host, first_watchdog) = connection_process_ids(&first_metadata);
+    let other_root = directory.path.join("other-state");
+    let other_home = other_root.join("host");
+    let mut other_runtime = runtime_config(&directory, script);
+    other_runtime.home.clone_from(&other_home);
+    let other = Headless::start(
+        &DshSupervisor::system(),
+        &HeadlessConfig {
+            runtime: other_runtime,
+            started_at: UNIX_EPOCH + Duration::from_secs(73),
+            poll_interval: Duration::from_millis(5),
+        },
+    )
+    .expect("start a different METIS_HOME");
+    let other_connection = other_home.join(CONNECTION_FILE_NAME);
+    let other_metadata = fs::read(&other_connection).expect("read other-home metadata");
+    let other_value: serde_json::Value =
+        serde_json::from_slice(&other_metadata).expect("parse other-home metadata");
+    let (other_host, other_watchdog) = connection_process_ids(&other_value);
+    fs::write(&connection, other_metadata).expect("inject cross-home metadata");
+    let error = stop_with_root(
+        &SystemPlatform,
+        &home,
+        HostStateRoot::DedicatedParent,
+        Duration::from_secs(1),
+    )
+    .expect_err("metadata from another METIS_HOME must not authorize stop");
+    assert!(matches!(error, Error::RuntimeShutdownRequest(_)));
+    assert!(!processes_have_exited(&[
+        first_watchdog,
+        first_host,
+        other_watchdog,
+        other_host,
+    ]));
+    drop(first);
+    drop(other);
+}
+
+#[cfg(unix)]
+#[test]
+fn host_daemon_private_owner_crash_cleans_tree_and_allows_service_restart() {
+    if env::var_os(CRASH_FIXTURE_ENV).is_some() {
+        run_host_daemon_private_crash_fixture();
+        return;
+    }
+    let directory = TestDirectory::new("host-daemon-private-owner-crash");
+    let fixture = restart_runtime_config(&directory);
+    let patch = fs::read(fixture.home.join("cordis.patch.yml")).expect("read Agent fixture patch");
+    let root = directory.path.join("state");
+    let home = root.join("host");
+    fs::create_dir_all(&home).expect("create canonical private Host home");
+    fs::write(home.join("cordis.patch.yml"), patch).expect("install Agent fixture patch");
+    let mut owner = ProcessGuard(
+        Command::new(env::current_exe().expect("current integration-test executable"))
+            .args([
+                "host_daemon_private_owner_crash_cleans_tree_and_allows_service_restart",
+                "--exact",
+            ])
+            .env(CRASH_FIXTURE_ENV, "host-daemon-private")
+            .env(CRASH_HOME_ENV, &directory.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn private desktop-owner fixture"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !directory.path.join("ready").is_file() {
+        if let Some(status) = owner.0.try_wait().expect("poll private owner fixture") {
+            panic!("private owner fixture exited before becoming ready: {status}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for private owner startup and live Agent work"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let published = assert_connection(&connection, "private", Some(80_000));
+    let (host, connection_watchdog) = connection_process_ids(&published);
+    let watchdog = read_pid(&directory.path.join("ready"));
+    assert_eq!(watchdog, connection_watchdog);
+    let job = read_pid(&directory.path.join("metis-test-job.pid"));
+    let _cleanup = TestTreeGuard::containing(watchdog, &[watchdog, host, job]);
+    assert!(!processes_have_exited(&[watchdog, host, job]));
+
+    owner.0.kill().expect("force-kill private desktop owner");
+    owner.0.wait().expect("reap private desktop owner");
+    wait_until(
+        || processes_have_exited(&[watchdog, host, job]),
+        "private Host, watchdog and Agent cleanup after desktop crash",
+    );
+
+    let script = directory.write(
+        "host-daemon-after-private-crash.cjs",
+        &with_web_server("setInterval(() => {}, 1000);"),
+    );
+    let mut service_runtime = runtime_config(&directory, script);
+    service_runtime.home.clone_from(&home);
+    let service = Headless::start(
+        &DshSupervisor::system(),
+        &HeadlessConfig {
+            runtime: service_runtime,
+            started_at: UNIX_EPOCH + Duration::from_secs(81),
+            poll_interval: Duration::from_millis(5),
+        },
+    )
+    .expect("service recovers the released lock and stale connection after private crash");
+    assert_connection(&connection, "service", Some(81_000));
+    assert!(processes_have_exited(&[watchdog, host, job]));
+    drop(service);
+    assert!(!connection.exists());
 }
 
 #[cfg(target_os = "linux")]
@@ -1447,6 +1820,61 @@ fn run_crash_fixture_parent() {
 
     // Keep Drop from running: the outer test terminates this process directly.
     // Keeping the runtime binding alive is intentional.
+    loop {
+        thread::park();
+    }
+}
+
+#[cfg(unix)]
+fn run_host_daemon_private_crash_fixture() {
+    let directory = PathBuf::from(env::var_os(CRASH_HOME_ENV).expect("crash fixture home"));
+    let config = DshRuntimeConfig {
+        metis_executable: PathBuf::from(env!("CARGO_BIN_EXE_metis")),
+        node_executable: PathBuf::from("node"),
+        host_entrypoint: real_dsh_entrypoint(),
+        home: directory.join("state").join("host"),
+        startup_timeout: Duration::from_secs(30),
+        shutdown_timeout: Duration::from_secs(15),
+    };
+    let private = LocalSession::start_ephemeral(
+        &DshSupervisor::system(),
+        &LocalSessionConfig {
+            runtime: config,
+            client: DshClientConfig::default(),
+            project_path: directory.clone(),
+            started_at: UNIX_EPOCH + Duration::from_secs(80),
+        },
+    )
+    .expect("start private Host with canonical ownership");
+    let tokio = tokio::runtime::Runtime::new().expect("create private crash fixture runtime");
+    let client = tokio.block_on(async {
+        let client = DshClient::connect(private.runtime().auth_url(), DshClientConfig::default())
+            .await
+            .expect("connect private crash fixture client");
+        client
+            .prompt(
+                private.session_id(),
+                "host-daemon-private-owner-crash",
+                "METIS_RESTART_LIVE",
+            )
+            .await
+            .expect("start Agent work before desktop owner crash");
+        let _ = wait_for_job_pid(&directory, || private.runtime().output_snapshot());
+        wait_until(
+            || {
+                private
+                    .runtime()
+                    .output_snapshot()
+                    .contains("[metis-test] assistant stream held open")
+            },
+            "private-owner Agent assistant stream",
+        );
+        client
+    });
+    publish_watchdog_pid(&directory, private.runtime().id());
+
+    // The outer test kills this process directly, so none of these owners run Drop.
+    let _keep_alive = (tokio, private, client);
     loop {
         thread::park();
     }
