@@ -98,16 +98,19 @@ fn run_host(args: HostArgs) -> miette::Result<()> {
         Some(path) => path,
         None => packaged.host_entrypoint,
     };
-    let home = match home {
-        Some(home) => home,
-        None => metis_home()?.join(metis::headless::HOST_HOME_NAME),
+    let (home, root_kind) = match home {
+        Some(home) => (home, metis::headless::HostStateRoot::DedicatedHome),
+        None => (
+            metis_home()?.join(metis::headless::HOST_HOME_NAME),
+            metis::headless::HostStateRoot::DedicatedParent,
+        ),
     };
     let async_runtime = tokio::runtime::Runtime::new().map_err(metis::Error::RuntimeExecutor)?;
     let mut signals = {
         let _runtime = async_runtime.enter();
         shutdown_signals().map_err(metis::Error::RuntimeSignal)?
     };
-    let running = metis::headless::Headless::start(
+    let running = metis::headless::Headless::start_with_root(
         &metis::runtime::DshSupervisor::system(),
         &metis::headless::HeadlessConfig {
             runtime: metis::runtime::DshRuntimeConfig {
@@ -121,6 +124,7 @@ fn run_host(args: HostArgs) -> miette::Result<()> {
             started_at: SystemTime::now(),
             poll_interval: Duration::from_millis(250),
         },
+        root_kind,
     )?;
     let mut output = io::stdout().lock();
     writeln!(output, "{}", running.connection_file().display())

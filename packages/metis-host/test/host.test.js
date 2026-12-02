@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,10 +12,16 @@ import { projectKey, writeItem } from "@metis/work";
 const hostPath = fileURLToPath(new URL("../lib/host.js", import.meta.url));
 let nextRpcId = 0;
 
-async function launch(t, { modelFixture = false, env = process.env } = {}) {
+async function launch(
+  t,
+  { modelFixture = false, dedicatedHome = false, env = process.env } = {},
+) {
   const stateRoot = await mkdtemp(join(tmpdir(), "metis-host-"));
-  const home = join(stateRoot, "host");
+  const home = dedicatedHome ? stateRoot : join(stateRoot, "host");
   await mkdir(home, { recursive: true });
+  if (dedicatedHome) {
+    await writeFile(join(home, ".metis-state-root"), "");
+  }
   if (modelFixture) {
     const fixture = fileURLToPath(
       new URL("./model-fixture.js", import.meta.url),
@@ -171,6 +177,24 @@ async function assertWebSocketRejected(webUrl, cookie) {
     "unauthenticated WebSocket upgrade must be rejected",
   );
 }
+
+test(
+  "a dedicated Host home contains its credentials and session state",
+  { timeout: 30_000 },
+  async (t) => {
+    const host = await launch(t, { dedicatedHome: true });
+    await waitReady(host);
+
+    const credentials = join(host.home, "credentials.yaml");
+    assert.ok((await readFile(credentials)).length > 0);
+    const patch = JSON.parse(
+      await readFile(join(host.home, "host-profile", "cordis.patch.yml"), "utf8"),
+    );
+    assert.equal(patch[0].config.path, credentials);
+    assert.equal(patch[1].config.root, join(host.home, "sessions"));
+    assert.ok((await stat(join(host.home, "sessions"))).isDirectory());
+  },
+);
 
 test(
   "the private host requires authentication and boots public dsh capabilities without a frontend",

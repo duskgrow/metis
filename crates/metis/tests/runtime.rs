@@ -28,6 +28,8 @@ use std::{
 #[cfg(unix)]
 use support::fixture_runtime_config;
 
+#[cfg(windows)]
+use metis::headless::HostStateRoot;
 use metis::{
     Error,
     client::{
@@ -197,6 +199,7 @@ fn assert_connection(path: &Path, mode: &str, started_at: Option<u64>) -> serde_
 
 fn assert_fixed_layout(root: &Path, home: &Path) {
     assert!(root.join("host.lock").is_file());
+    assert!(root.join(".metis-state-root").is_file());
     assert!(!home.join(".host.lock").exists());
     assert!(home.join("host-profile").is_dir());
     assert!(home.join("cache").join("workspace.json").is_file());
@@ -227,16 +230,32 @@ fn assert_fixed_layout(root: &Path, home: &Path) {
 
 #[cfg(windows)]
 fn assert_current_user_only_acl(path: &Path) {
+    assert_windows_acl(path, false);
+}
+
+#[cfg(windows)]
+fn assert_private_inheritance_root(path: &Path) {
+    assert_windows_acl(path, true);
+}
+
+#[cfg(windows)]
+fn assert_windows_acl(path: &Path, inheritance_root: bool) {
     const SCRIPT: &str = r"
 $ErrorActionPreference = 'Stop'
 $acl = Get-Acl -LiteralPath $env:METIS_TEST_ACL_TARGET
 $rules = @($acl.Access)
 $current = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 1) { exit 1 }
+$inheritanceRoot = $env:METIS_TEST_ACL_INHERITANCE_ROOT -eq '1'
+if ($rules.Count -ne 1) { exit 1 }
+if ($inheritanceRoot -and (-not $acl.AreAccessRulesProtected -or $rules[0].IsInherited)) { exit 1 }
 $identity = $rules[0].IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
 $fullControl = [System.Security.AccessControl.FileSystemRights]::FullControl
 if ($identity -ne $current -or $rules[0].AccessControlType -ne 'Allow') { exit 1 }
 if (($rules[0].FileSystemRights -band $fullControl) -ne $fullControl) { exit 1 }
+if ($inheritanceRoot) {
+    $expected = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    if ($rules[0].InheritanceFlags -ne $expected) { exit 1 }
+}
 ";
     let output = Command::new("powershell.exe")
         .args([
@@ -247,11 +266,15 @@ if (($rules[0].FileSystemRights -band $fullControl) -ne $fullControl) { exit 1 }
             SCRIPT,
         ])
         .env("METIS_TEST_ACL_TARGET", path)
+        .env(
+            "METIS_TEST_ACL_INHERITANCE_ROOT",
+            if inheritance_root { "1" } else { "0" },
+        )
         .output()
         .expect("read Windows private-file ACL");
     assert!(
         output.status.success(),
-        "{} is not restricted to the current user: {}",
+        "{} does not have the expected private ACL: {}",
         path.display(),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -381,36 +404,52 @@ async fn headless_exit_retires_connection_file() {
 
 #[cfg(windows)]
 #[test]
-fn host_state_preserves_existing_parent_acl_and_display_path() {
+fn host_state_dedicated_home_preserves_parent_acl_across_credentials_replacement() {
     let directory = TestDirectory::new("host-state-existing-parent-acl");
-    let root = directory.path.join("existing-parent");
-    let home = root.join("custom-host");
-    fs::create_dir_all(&root).expect("create pre-existing parent");
-    let before = acl_sddl(&root);
-    let script = directory.write(
-        "host-state-existing-parent.cjs",
-        &with_web_server("setInterval(() => {}, 1000);"),
-    );
-    let mut runtime = runtime_config(&directory, script);
-    runtime.home = home;
-    let running = Headless::start(
+    let parent = directory.path.join("existing-parent");
+    let home = parent.join("custom-host");
+    fs::create_dir_all(&parent).expect("create pre-existing parent");
+    let before = acl_sddl(&parent);
+    let mut runtime = runtime_config(&directory, real_dsh_entrypoint());
+    runtime.home.clone_from(&home);
+    let running = Headless::start_with_root(
         &DshSupervisor::system(),
         &HeadlessConfig {
             runtime,
             started_at: UNIX_EPOCH,
             poll_interval: Duration::from_millis(5),
         },
+        HostStateRoot::DedicatedHome,
     )
-    .expect("start Host below an existing parent");
-    assert_eq!(acl_sddl(&root), before);
+    .expect("start Host in a dedicated home below an existing parent");
+    assert_eq!(acl_sddl(&parent), before);
+    assert_private_inheritance_root(&home);
     assert!(
         !running
             .connection_file()
             .to_string_lossy()
             .starts_with(r"\\?\")
     );
+
+    let credentials = home.join("credentials.yaml");
+    let original = fs::read(&credentials).expect("read first dsh credentials");
+    assert_current_user_only_acl(&credentials);
+
+    // dsh writes a temporary sibling and replaces the document. The new file
+    // has no explicit ACE, so only the verified root inheritance protects it.
+    let temporary = home.join(".credentials.yaml.acl-test.tmp");
+    fs::write(&temporary, &original).expect("write credentials replacement");
+    fs::remove_file(&credentials).expect("retire old credentials before Windows rename");
+    fs::rename(&temporary, &credentials).expect("atomically install credentials replacement");
+    assert_eq!(
+        fs::read(&credentials).expect("read replaced credentials"),
+        original
+    );
+    assert_current_user_only_acl(&credentials);
+    assert_eq!(acl_sddl(&parent), before);
+
     drop(running);
-    assert_eq!(acl_sddl(&root), before);
+    assert_eq!(acl_sddl(&parent), before);
 }
 
 #[test]
@@ -447,6 +486,7 @@ fn host_state_service_and_private_share_lock_and_durable_home() {
 
     #[cfg(windows)]
     {
+        assert_private_inheritance_root(&root);
         assert_current_user_only_acl(&root.join("credentials.yaml"));
         assert_current_user_only_acl(&connection_file);
     }

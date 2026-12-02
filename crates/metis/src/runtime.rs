@@ -74,24 +74,126 @@ pub struct DshRuntimeConfig {
     pub shutdown_timeout: Duration,
 }
 
-/// Startup failure with explicit cleanup ownership. A retained runtime means
-/// cleanup was attempted but not proven complete; callers must not release a
-/// higher-level state lock in that case.
+/// Startup failure with explicit cleanup ownership. A retained cleanup guard
+/// means cleanup was attempted but not proven complete; callers must not release
+/// a higher-level state lock in that case.
 pub struct DshStartError {
     error: Error,
+    cleanup: Option<StartupGuard>,
+}
+
+struct StartupGuard {
+    child: Option<Box<dyn ChildWrapper>>,
     runtime: Option<Box<DshRuntime>>,
+    cleaned: bool,
+}
+
+impl StartupGuard {
+    fn new(child: Box<dyn ChildWrapper>) -> Self {
+        Self {
+            child: Some(child),
+            runtime: None,
+            cleaned: false,
+        }
+    }
+
+    fn runtime_mut(&mut self) -> &mut DshRuntime {
+        self.runtime
+            .as_deref_mut()
+            .expect("startup runtime present")
+    }
+
+    fn fail(mut self, error: Error) -> DshStartError {
+        let cleanup = self.cleanup();
+        self.into_failure(error, cleanup.is_err())
+    }
+
+    fn fail_startup(mut self, error: Error) -> DshStartError {
+        use std::fmt::Write as _;
+
+        let cleanup = self.cleanup();
+        let mut output = self
+            .runtime
+            .as_ref()
+            .map_or_else(String::new, |runtime| runtime.output_snapshot());
+        if let Err(cleanup_error) = &cleanup {
+            let _ = write!(
+                output,
+                "\nHost startup cleanup was not proven complete: {cleanup_error}"
+            );
+        }
+        let error = match error {
+            Error::RuntimeStartupExit { status, .. } => {
+                Error::RuntimeStartupExit { status, output }
+            }
+            Error::RuntimeStartupTimeout { timeout, .. } => {
+                Error::RuntimeStartupTimeout { timeout, output }
+            }
+            Error::RuntimeStartupProtocol { message, .. } => {
+                Error::RuntimeStartupProtocol { message, output }
+            }
+            error => error,
+        };
+        self.into_failure(error, cleanup.is_err())
+    }
+
+    fn into_failure(self, error: Error, cleanup_failed: bool) -> DshStartError {
+        DshStartError {
+            error,
+            cleanup: if cleanup_failed { Some(self) } else { None },
+        }
+    }
+
+    fn cleanup(&mut self) -> Result<()> {
+        if self.cleaned {
+            return Ok(());
+        }
+        let result = if let Some(runtime) = self.runtime.as_deref_mut() {
+            runtime.shutdown()
+        } else if let Some(child) = self.child.as_mut() {
+            child
+                .start_kill()
+                .map_err(Error::RuntimeKill)
+                .and_then(|()| child.wait().map(|_| ()).map_err(Error::RuntimeWait))
+        } else {
+            Ok(())
+        };
+        if result.is_ok() {
+            self.cleaned = true;
+            self.child.take();
+        }
+        result
+    }
+
+    fn into_runtime(mut self) -> DshRuntime {
+        *self
+            .runtime
+            .take()
+            .expect("successful startup has a runtime")
+    }
+}
+
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        if !self.cleaned
+            && (self.child.is_some() || self.runtime.is_some())
+            && let Err(error) = self.cleanup()
+        {
+            tracing::warn!(%error, "startup cleanup retry did not prove runtime shutdown");
+        }
+    }
 }
 
 impl DshStartError {
     #[must_use]
     pub fn cleanup_failed(&self) -> bool {
-        self.runtime.is_some()
+        self.cleanup.is_some()
     }
 
     #[must_use]
     pub fn into_error(self) -> Error {
-        let Self { error, runtime } = self;
-        drop(runtime);
+        let Self { error, cleanup } = self;
+        drop(cleanup);
         error
     }
 }
@@ -110,7 +212,7 @@ impl From<Error> for DshStartError {
     fn from(error: Error) -> Self {
         Self {
             error,
-            runtime: None,
+            cleanup: None,
         }
     }
 }
@@ -139,6 +241,14 @@ impl DshSupervisor {
         &self,
         config: &DshRuntimeConfig,
     ) -> std::result::Result<DshRuntime, DshStartError> {
+        self.start_detailed_with_reader_hook(config, |_| Ok(()))
+    }
+
+    fn start_detailed_with_reader_hook(
+        &self,
+        config: &DshRuntimeConfig,
+        reader_hook: impl Fn(usize) -> io::Result<()>,
+    ) -> std::result::Result<DshRuntime, DshStartError> {
         self.platform
             .create_dir_all(&config.home)
             .map_err(|source| Error::RuntimePrepare {
@@ -162,7 +272,7 @@ impl DshSupervisor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = self
+        let child = self
             .platform
             .spawn(command, ProcessContainment::OwnedTree)
             .map_err(|source| Error::RuntimeSpawn {
@@ -170,25 +280,21 @@ impl DshSupervisor {
                 source,
             })?;
         let id = child.id();
+        let mut guard = StartupGuard::new(child);
         let watchdog_identity = match host_identity(self.platform.as_ref(), id) {
             Ok(identity) => identity,
-            Err(error) => {
-                let _ = child.start_kill();
-                let _ = child.wait();
-                return Err(error.into());
-            }
+            Err(error) => return Err(guard.fail(error)),
         };
-        let (Some(stdout), Some(stderr)) = (child.stdout().take(), child.stderr().take()) else {
-            if let Err(error) = child.start_kill() {
-                tracing::warn!(%error, "failed to stop a watchdog after output capture failed");
-            } else if let Err(error) = child.wait() {
-                tracing::warn!(%error, "failed to reap a watchdog after output capture failed");
-            }
-            return Err(Error::RuntimeOutputCapture.into());
+        let (stdout, stderr) = {
+            let child = guard.child.as_mut().expect("startup child present");
+            (child.stdout().take(), child.stderr().take())
+        };
+        let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
+            return Err(guard.fail(Error::RuntimeOutputCapture));
         };
         let output = Arc::new(Mutex::new(String::new()));
         let (host_events, events) = mpsc::sync_channel(4);
-        let mut runtime = DshRuntime {
+        let runtime = DshRuntime {
             id,
             web_url: None,
             auth_url: None,
@@ -198,7 +304,7 @@ impl DshSupervisor {
                 host_identity: None,
                 pending_scope_cleanup: None,
                 watchdog_cleanup_done: false,
-                child: Some(child),
+                child: Some(guard.child.take().expect("startup child present")),
                 readers: Vec::new(),
                 events,
                 platform: Arc::clone(&self.platform),
@@ -210,74 +316,41 @@ impl DshSupervisor {
             platform: Arc::clone(&self.platform),
             shutdown_timeout: config.shutdown_timeout,
             monitor: None,
-            cleanup_subscribers: Arc::new(Mutex::new(Vec::new())),
+            cleanup: Arc::new(Mutex::new(CleanupState::default())),
         };
+        guard.runtime = Some(Box::new(runtime));
         // Construct the cleanup guard before spawning reader threads: a thread
-        // creation panic must not strand the already-spawned runtime.
-        lock_shared(&runtime.process).readers.push(
+        // creation failure must not strand the already-spawned runtime.
+        if reader_hook(0).is_err() {
+            return Err(guard.fail(Error::RuntimeOutputCapture));
+        }
+        let Ok(reader) =
             spawn_host_reader(stdout, Arc::clone(&output), "dsh-host-stdout", host_events)
-                .map_err(|_| Error::RuntimeOutputCapture)?,
-        );
-        lock_shared(&runtime.process).readers.push(
-            spawn_output_reader(stderr, output, "dsh-stderr")
-                .map_err(|_| Error::RuntimeOutputCapture)?,
-        );
-
-        if let Err(error) = runtime.wait_until_ready(config) {
-            return Err(startup_cleanup_failure(runtime, error));
+        else {
+            return Err(guard.fail(Error::RuntimeOutputCapture));
+        };
+        lock_shared(&guard.runtime_mut().process)
+            .readers
+            .push(reader);
+        if reader_hook(1).is_err() {
+            return Err(guard.fail(Error::RuntimeOutputCapture));
         }
-        if let Err(source) = runtime.start_monitor() {
-            return Err(monitor_start_failure(runtime, source));
-        }
-        Ok(runtime)
-    }
-}
+        let Ok(reader) = spawn_output_reader(stderr, output, "dsh-stderr") else {
+            return Err(guard.fail(Error::RuntimeOutputCapture));
+        };
+        lock_shared(&guard.runtime_mut().process)
+            .readers
+            .push(reader);
 
-fn startup_cleanup_failure(mut runtime: DshRuntime, error: Error) -> DshStartError {
-    use std::fmt::Write as _;
-
-    let cleanup = runtime.shutdown();
-    // Cleanup closes the output pipes and gives reader threads a chance to
-    // append the actual startup failure before it is reported.
-    let mut output = runtime.output_snapshot();
-    if let Err(cleanup_error) = &cleanup {
-        let _ = write!(
-            output,
-            "\nHost startup cleanup was not proven complete: {cleanup_error}"
-        );
-    }
-    let error = match error {
-        Error::RuntimeStartupExit { status, .. } => Error::RuntimeStartupExit { status, output },
-        Error::RuntimeStartupTimeout { timeout, .. } => {
-            Error::RuntimeStartupTimeout { timeout, output }
+        let ready = guard.runtime_mut().wait_until_ready(config);
+        if let Err(error) = ready {
+            return Err(guard.fail_startup(error));
         }
-        Error::RuntimeStartupProtocol { message, .. } => {
-            Error::RuntimeStartupProtocol { message, output }
+        let monitor = guard.runtime_mut().start_monitor();
+        if let Err(source) = monitor {
+            return Err(guard.fail(Error::RuntimeExecutor(source)));
         }
-        error => error,
-    };
-    DshStartError {
-        error,
-        runtime: if cleanup.is_err() {
-            Some(Box::new(runtime))
-        } else {
-            None
-        },
-    }
-}
-
-fn monitor_start_failure(mut runtime: DshRuntime, source: io::Error) -> DshStartError {
-    let cleanup = runtime.shutdown();
-    if let Err(cleanup_error) = &cleanup {
-        tracing::warn!(%cleanup_error, "runtime monitor startup and cleanup both failed");
-    }
-    DshStartError {
-        error: Error::RuntimeExecutor(source),
-        runtime: if cleanup.is_err() {
-            Some(Box::new(runtime))
-        } else {
-            None
-        },
+        Ok(guard.into_runtime())
     }
 }
 
@@ -294,7 +367,13 @@ pub struct DshRuntime {
     platform: Arc<dyn RuntimePlatform>,
     shutdown_timeout: Duration,
     monitor: Option<RuntimeMonitor>,
-    cleanup_subscribers: Arc<Mutex<Vec<CleanupCallback>>>,
+    cleanup: Arc<Mutex<CleanupState>>,
+}
+
+#[derive(Default)]
+struct CleanupState {
+    complete: bool,
+    callbacks: Vec<CleanupCallback>,
 }
 
 struct RuntimeProcess {
@@ -399,19 +478,12 @@ impl DshRuntime {
         // An unfinished handle is dropped and detached; UI shutdown is bounded.
     }
 
-    fn notify_cleanup(subscribers: &Arc<Mutex<Vec<CleanupCallback>>>) {
-        for callback in lock_shared(subscribers).drain(..) {
-            callback();
-        }
+    fn notify_cleanup(cleanup: &Arc<Mutex<CleanupState>>) {
+        notify_cleanup_state(cleanup);
     }
 
     pub(crate) fn subscribe_cleanup(&self, callback: impl FnOnce() + Send + 'static) {
-        let mut callback: Option<CleanupCallback> = Some(Box::new(callback));
-        if lock_shared(&self.process).cleanup_complete {
-            callback.take().expect("cleanup callback present")();
-            return;
-        }
-        lock_shared(&self.cleanup_subscribers).push(callback.expect("cleanup callback present"));
+        subscribe_cleanup_state(&self.cleanup, callback, || {});
     }
 
     fn start_monitor(&mut self) -> io::Result<()> {
@@ -422,7 +494,7 @@ impl DshRuntime {
         let monitor_stop = Arc::clone(&stop);
         let process = Arc::clone(&self.process);
         let platform = Arc::clone(&self.platform);
-        let subscribers = Arc::clone(&self.cleanup_subscribers);
+        let cleanup_state = Arc::clone(&self.cleanup);
         let join = thread::Builder::new()
             .name("metis-runtime-cleanup-monitor".into())
             .spawn(move || loop {
@@ -447,7 +519,7 @@ impl DshRuntime {
                 if let Some(cleanup) = cleanup {
                     monitor_stop.store(true, Ordering::Release);
                     match cleanup {
-                        Ok(()) => Self::notify_cleanup(&subscribers),
+                        Ok(()) => Self::notify_cleanup(&cleanup_state),
                         Err(error) => {
                             tracing::warn!(%error, "supervised runtime cleanup failed; no completion handoff published");
                         }
@@ -468,7 +540,7 @@ impl DshRuntime {
             .lock_process_bounded()
             .and_then(|mut process| shutdown_process(&mut process));
         if result.is_ok() {
-            Self::notify_cleanup(&self.cleanup_subscribers);
+            Self::notify_cleanup(&self.cleanup);
         }
         self.join_monitor();
         result
@@ -718,6 +790,41 @@ fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+fn subscribe_cleanup_state(
+    cleanup: &Arc<Mutex<CleanupState>>,
+    callback: impl FnOnce() + Send + 'static,
+    before_register: impl FnOnce(),
+) {
+    let mut callback: Option<CleanupCallback> = Some(Box::new(callback));
+    let mut state = lock_shared(cleanup);
+    if state.complete {
+        drop(state);
+        callback.take().expect("cleanup callback present")();
+        return;
+    }
+    // The check and registration are one critical section. Tests can pause at
+    // this exact point to prove a concurrent notify cannot lose the callback.
+    before_register();
+    state
+        .callbacks
+        .push(callback.take().expect("cleanup callback present"));
+}
+
+fn notify_cleanup_state(cleanup: &Arc<Mutex<CleanupState>>) {
+    let callbacks = {
+        let mut state = lock_shared(cleanup);
+        if state.complete {
+            return;
+        }
+        state.complete = true;
+        std::mem::take(&mut state.callbacks)
+    };
+    // Callbacks can subscribe again or otherwise reenter runtime code.
+    for callback in callbacks {
+        callback();
+    }
+}
+
 impl Drop for DshRuntime {
     fn drop(&mut self) {
         if let Err(error) = self.shutdown() {
@@ -1776,6 +1883,263 @@ where
 mod tests {
     use super::*;
 
+    #[derive(Debug)]
+    struct StartupTestChild {
+        inner: Box<dyn ChildWrapper>,
+        fail_kill: Arc<AtomicBool>,
+        kill_attempts: Arc<std::sync::atomic::AtomicUsize>,
+        wait_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ChildWrapper for StartupTestChild {
+        fn inner(&self) -> &dyn ChildWrapper {
+            self.inner.as_ref()
+        }
+
+        fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
+            self.inner.as_mut()
+        }
+
+        fn into_inner(self: Box<Self>) -> Box<dyn ChildWrapper> {
+            self.inner
+        }
+
+        fn start_kill(&mut self) -> io::Result<()> {
+            self.kill_attempts.fetch_add(1, Ordering::AcqRel);
+            if self.fail_kill.swap(false, Ordering::AcqRel) {
+                return Err(io::Error::other("injected startup cleanup kill failure"));
+            }
+            self.inner.start_kill()
+        }
+
+        fn wait(&mut self) -> io::Result<ExitStatus> {
+            self.wait_attempts.fetch_add(1, Ordering::AcqRel);
+            self.inner.wait()
+        }
+    }
+
+    struct StartupTestPlatform {
+        fail_kill: Arc<AtomicBool>,
+        missing_stdout: bool,
+        kill_attempts: Arc<std::sync::atomic::AtomicUsize>,
+        wait_attempts: Arc<std::sync::atomic::AtomicUsize>,
+        #[cfg(target_os = "linux")]
+        fail_identity: bool,
+    }
+
+    impl StartupTestPlatform {
+        fn new(missing_stdout: bool) -> Self {
+            Self {
+                fail_kill: Arc::new(AtomicBool::new(true)),
+                missing_stdout,
+                kill_attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                wait_attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                #[cfg(target_os = "linux")]
+                fail_identity: false,
+            }
+        }
+
+        fn config() -> DshRuntimeConfig {
+            DshRuntimeConfig {
+                metis_executable: PathBuf::from("unused"),
+                node_executable: PathBuf::from("unused"),
+                host_entrypoint: PathBuf::from("unused"),
+                home: PathBuf::from("unused-startup-home"),
+                startup_timeout: Duration::from_millis(1),
+                shutdown_timeout: Duration::ZERO,
+            }
+        }
+
+        fn assert_cleanup_retried(&self) {
+            assert_eq!(self.kill_attempts.load(Ordering::Acquire), 2);
+            assert_eq!(self.wait_attempts.load(Ordering::Acquire), 1);
+        }
+    }
+
+    impl RuntimePlatform for StartupTestPlatform {
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+
+        fn sleep(&self, duration: Duration) {
+            thread::sleep(duration);
+        }
+
+        fn create_dir_all(&self, _path: &Path) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            #[cfg(target_os = "linux")]
+            if self.fail_identity && path.starts_with("/proc") {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected Host identity failure",
+                ));
+            }
+            std::fs::read(path)
+        }
+
+        fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+            SystemPlatform.read_dir(path)
+        }
+
+        fn write(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+            SystemPlatform.write(path, contents)
+        }
+
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            SystemPlatform.remove_file(path)
+        }
+
+        fn spawn(
+            &self,
+            _command: Command,
+            containment: ProcessContainment,
+        ) -> io::Result<Box<dyn ChildWrapper>> {
+            let mut command = Command::new("node");
+            command
+                .args([
+                    "-e",
+                    "process.stdin.on('end', () => {}); process.stdin.resume(); setInterval(() => {}, 1000);",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = SystemPlatform.spawn(command, containment)?;
+            if self.missing_stdout {
+                child.stdout().take();
+            }
+            Ok(Box::new(StartupTestChild {
+                inner: child,
+                fail_kill: Arc::clone(&self.fail_kill),
+                kill_attempts: Arc::clone(&self.kill_attempts),
+                wait_attempts: Arc::clone(&self.wait_attempts),
+            }))
+        }
+    }
+
+    #[test]
+    fn output_capture_and_cleanup_failures_retain_the_startup_guard() {
+        let platform = Arc::new(StartupTestPlatform::new(true));
+        let failure = DshSupervisor::new(platform.clone())
+            .start_detailed(&StartupTestPlatform::config())
+            .err()
+            .expect("missing stdout fails startup");
+        assert!(matches!(&failure.error, Error::RuntimeOutputCapture));
+        assert!(failure.cleanup_failed());
+        drop(failure);
+        platform.assert_cleanup_retried();
+    }
+
+    #[test]
+    fn reader_and_cleanup_failures_retain_the_startup_guard() {
+        for failed_reader in 0..=1 {
+            let platform = Arc::new(StartupTestPlatform::new(false));
+            let failure = DshSupervisor::new(platform.clone())
+                .start_detailed_with_reader_hook(&StartupTestPlatform::config(), |reader| {
+                    if reader == failed_reader {
+                        Err(io::Error::other("injected reader creation failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .err()
+                .expect("reader creation failure fails startup");
+            assert!(matches!(&failure.error, Error::RuntimeOutputCapture));
+            assert!(failure.cleanup_failed());
+            drop(failure);
+            platform.assert_cleanup_retried();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identity_and_cleanup_failures_retain_the_startup_guard() {
+        let mut platform = StartupTestPlatform::new(false);
+        platform.fail_identity = true;
+        let platform = Arc::new(platform);
+        let failure = DshSupervisor::new(platform.clone())
+            .start_detailed(&StartupTestPlatform::config())
+            .err()
+            .expect("Host identity failure fails startup");
+        assert!(matches!(&failure.error, Error::RuntimeScopeCleanup(_)));
+        assert!(failure.cleanup_failed());
+        drop(failure);
+        platform.assert_cleanup_retried();
+    }
+
+    #[test]
+    fn cleanup_subscription_check_and_register_cannot_straddle_notify() {
+        use std::sync::Barrier;
+
+        let cleanup = Arc::new(Mutex::new(CleanupState::default()));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let notify_started = Arc::new(Barrier::new(2));
+        let (delivered, receiver) = mpsc::channel();
+        let subscriber = {
+            let cleanup = Arc::clone(&cleanup);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            thread::spawn(move || {
+                subscribe_cleanup_state(
+                    &cleanup,
+                    move || delivered.send(()).expect("deliver cleanup callback"),
+                    move || {
+                        entered.wait();
+                        release.wait();
+                    },
+                );
+            })
+        };
+        entered.wait();
+        let notifier = {
+            let cleanup = Arc::clone(&cleanup);
+            let notify_started = Arc::clone(&notify_started);
+            thread::spawn(move || {
+                notify_started.wait();
+                notify_cleanup_state(&cleanup);
+            })
+        };
+        notify_started.wait();
+        release.wait();
+        receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("notify after the pre-registration check still delivers");
+        subscriber.join().expect("join subscriber");
+        notifier.join().expect("join notifier");
+    }
+
+    #[test]
+    fn cleanup_callbacks_run_outside_the_state_lock_and_can_reenter() {
+        let cleanup = Arc::new(Mutex::new(CleanupState::default()));
+        let (first, first_received) = mpsc::channel();
+        let (second, second_received) = mpsc::channel();
+        subscribe_cleanup_state(
+            &cleanup,
+            {
+                let cleanup = Arc::clone(&cleanup);
+                move || {
+                    first.send(()).expect("first callback runs");
+                    subscribe_cleanup_state(
+                        &cleanup,
+                        move || second.send(()).expect("reentrant callback runs"),
+                        || {},
+                    );
+                }
+            },
+            || {},
+        );
+        notify_cleanup_state(&cleanup);
+        first_received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first callback completion");
+        second_received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("reentrant callback completion");
+    }
+
     #[cfg(target_os = "linux")]
     const COMMAND_GROUP_FIXTURE_ENV: &str = "METIS_TEST_COMMAND_GROUP_FIXTURE";
 
@@ -2074,7 +2438,7 @@ mod tests {
             platform: Arc::new(SystemPlatform),
             shutdown_timeout: Duration::ZERO,
             monitor: None,
-            cleanup_subscribers: Arc::new(Mutex::new(Vec::new())),
+            cleanup: Arc::new(Mutex::new(CleanupState::default())),
         };
 
         runtime
