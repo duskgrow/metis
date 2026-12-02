@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 
 use super::{
     LocalHostOwnership, LocalProjectClient, LocalSession, LocalSessionConfig, LocalSessionError,
-    PrivateHost, SharedHost, lock_host_state, stop_failed_start,
+    LocalSessionStart, PrivateHost, SharedHost, lock_host_state, stop_failed_start,
 };
 use crate::{
     Error,
@@ -40,6 +40,7 @@ const MAX_CONNECTION_BYTES: u64 = 64 * 1024;
 const DESKTOP_LOCK_FILE_NAME: &str = "desktop.lock";
 const DESKTOP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DESKTOP_IO_TIMEOUT: Duration = Duration::from_millis(100);
+const DESKTOP_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const DESKTOP_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 const DESKTOP_REQUEST_PREFIX: &str = "METIS_OPEN_WINDOW ";
 
@@ -50,9 +51,15 @@ pub struct LocalHostRegistry {
     slots: Arc<Mutex<HashMap<PathBuf, Arc<HostSlot>>>>,
 }
 
-struct HostSlot {
+pub(super) struct HostSlot {
     operation: Mutex<()>,
     shared: Mutex<Weak<SharedHost>>,
+}
+
+impl HostSlot {
+    pub(super) fn operation(&self) -> MutexGuard<'_, ()> {
+        lock(&self.operation)
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -75,31 +82,69 @@ impl LocalHostRegistry {
     }
 }
 
-pub(super) fn start_shared(
-    supervisor: &DshSupervisor,
-    platform: &dyn RuntimePlatform,
+pub(super) fn prepare(
     config: &LocalSessionConfig,
     registry: &LocalHostRegistry,
-) -> Result<LocalSession, LocalSessionError> {
-    let project_path = config
+) -> Result<LocalSessionStart, LocalSessionError> {
+    config
         .project_path
         .to_str()
         .ok_or(LocalSessionError::ProjectPathNotUtf8)?;
     let home = canonical_home(&config.runtime.home)?;
     let slot = registry.slot(&home);
-    // Discovery, including private startup and project preparation, is bounded
-    // by the existing client/runtime deadlines. Same-process windows therefore
-    // cannot acquire separate owners for one desktop Host.
-    let _operation = lock(&slot.operation);
-    if let Some(shared) = lock(&slot.shared).upgrade() {
+    let operation = slot.operation();
+    let reserved = lock(&slot.shared).upgrade();
+    drop(operation);
+    Ok(LocalSessionStart {
+        home,
+        slot,
+        reserved,
+        armed: true,
+    })
+}
+
+pub(super) fn start_prepared(
+    supervisor: &DshSupervisor,
+    platform: &dyn RuntimePlatform,
+    config: &LocalSessionConfig,
+    mut start: LocalSessionStart,
+) -> Result<LocalSession, LocalSessionError> {
+    let project_path = config
+        .project_path
+        .to_str()
+        .ok_or(LocalSessionError::ProjectPathNotUtf8)?;
+    // Pending reservation, discovery, lease installation and last-owner
+    // retirement all participate in this one per-slot lifecycle protocol.
+    let _operation = start.slot.operation();
+    start.armed = false;
+    if let Some(shared) = start.reserved.take() {
         let (project, session_id) = shared.client.open_project(&config.project_path)?;
-        return Ok(LocalSession::from_shared(shared, project, session_id));
+        return Ok(LocalSession::from_shared(
+            shared,
+            start.slot.clone(),
+            project,
+            session_id,
+        ));
+    }
+    if let Some(shared) = lock(&start.slot.shared).upgrade() {
+        let (project, session_id) = shared.client.open_project(&config.project_path)?;
+        return Ok(LocalSession::from_shared(
+            shared,
+            start.slot.clone(),
+            project,
+            session_id,
+        ));
     }
 
     let (shared, project, session_id) =
-        discover(supervisor, platform, config, &home, project_path)?;
-    *lock(&slot.shared) = Arc::downgrade(&shared);
-    Ok(LocalSession::from_shared(shared, project, session_id))
+        discover(supervisor, platform, config, &start.home, project_path)?;
+    *lock(&start.slot.shared) = Arc::downgrade(&shared);
+    Ok(LocalSession::from_shared(
+        shared,
+        start.slot.clone(),
+        project,
+        session_id,
+    ))
 }
 
 fn canonical_home(home: &Path) -> Result<PathBuf, LocalSessionError> {
@@ -461,6 +506,30 @@ pub enum DesktopInstance {
     Forwarded,
 }
 
+/// A forwarded window remains pending until the UI opener explicitly finishes.
+/// Dropping an unfinished request reports cancellation to the caller.
+pub struct DesktopWindowRequest {
+    completion: Option<std::sync::mpsc::Sender<Result<(), String>>>,
+}
+
+impl DesktopWindowRequest {
+    pub fn complete(mut self, outcome: Result<(), String>) {
+        self.finish(outcome);
+    }
+
+    fn finish(&mut self, outcome: Result<(), String>) {
+        if let Some(completion) = self.completion.take() {
+            let _ = completion.send(outcome);
+        }
+    }
+}
+
+impl Drop for DesktopWindowRequest {
+    fn drop(&mut self) {
+        self.finish(Err("the desktop window opener was cancelled".to_owned()));
+    }
+}
+
 /// Errors are limited to paths and protocol state; forwarding tokens are never
 /// included in diagnostics.
 #[derive(Debug, thiserror::Error)]
@@ -480,6 +549,8 @@ pub enum DesktopInstanceError {
         timeout: Duration,
         reason: String,
     },
+    #[error("the existing Metis desktop at `{}` could not open a window: {reason}", .root.display())]
+    WindowOpen { root: PathBuf, reason: String },
 }
 
 impl DesktopInstance {
@@ -519,10 +590,14 @@ impl DesktopInstance {
                 Err(TryLockError::WouldBlock) => {
                     drop(lock);
                     match ForwardingMetadata::read(&path)
-                        .and_then(|metadata| metadata.forward(timeout.min(DESKTOP_IO_TIMEOUT)))
+                        .map_err(ForwardFailure::from)
+                        .and_then(|metadata| metadata.forward(timeout.min(DESKTOP_OPEN_TIMEOUT)))
                     {
                         Ok(()) => return Ok(Self::Forwarded),
-                        Err(reason) => last_reason = reason,
+                        Err(ForwardFailure::Retry(reason)) => last_reason = reason,
+                        Err(ForwardFailure::WindowOpen(reason)) => {
+                            return Err(DesktopInstanceError::WindowOpen { root, reason });
+                        }
                     }
                 }
                 Err(TryLockError::Error(source)) => {
@@ -552,7 +627,7 @@ pub struct DesktopInstanceOwner {
     lock: File,
     stop: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
-    requests: mpsc::Receiver<()>,
+    requests: mpsc::Receiver<DesktopWindowRequest>,
     address: SocketAddr,
     platform: Arc<dyn RuntimePlatform>,
 }
@@ -610,13 +685,22 @@ impl DesktopInstanceOwner {
         })
     }
 
-    pub async fn next_window(&mut self) -> Option<()> {
+    pub async fn next_window(&mut self) -> Option<DesktopWindowRequest> {
         self.requests.recv().await
+    }
+
+    #[cfg(test)]
+    fn next_window_blocking(&mut self) -> Option<DesktopWindowRequest> {
+        self.requests.blocking_recv()
     }
 }
 
 impl Drop for DesktopInstanceOwner {
     fn drop(&mut self) {
+        self.requests.close();
+        while let Ok(request) = self.requests.try_recv() {
+            drop(request);
+        }
         self.stop.store(true, Ordering::Release);
         let _ = TcpStream::connect_timeout(&self.address, DESKTOP_IO_TIMEOUT);
         if let Some(join) = self.join.take() {
@@ -658,7 +742,7 @@ fn spawn_forwarding_listener(
     platform: Arc<dyn RuntimePlatform>,
     stop: Arc<AtomicBool>,
     token: String,
-    sender: mpsc::Sender<()>,
+    sender: mpsc::Sender<DesktopWindowRequest>,
 ) -> io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("metis-desktop-forwarding".into())
@@ -677,7 +761,11 @@ fn spawn_forwarding_listener(
         })
 }
 
-fn forward_one(mut stream: TcpStream, token: &str, sender: &mpsc::Sender<()>) -> io::Result<()> {
+fn forward_one(
+    mut stream: TcpStream,
+    token: &str,
+    sender: &mpsc::Sender<DesktopWindowRequest>,
+) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(DESKTOP_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(DESKTOP_IO_TIMEOUT))?;
@@ -686,10 +774,21 @@ fn forward_one(mut stream: TcpStream, token: &str, sender: &mpsc::Sender<()>) ->
     if request.trim_end() != format!("{DESKTOP_REQUEST_PREFIX}{token}") {
         return Ok(());
     }
-    if sender.try_send(()).is_err() {
-        return Ok(());
+    let (completion, outcome) = std::sync::mpsc::channel();
+    let request = DesktopWindowRequest {
+        completion: Some(completion),
+    };
+    if sender.try_send(request).is_err() {
+        return stream.write_all(b"BUSY\n");
     }
-    stream.write_all(b"OK\n")
+    let opened = outcome
+        .recv_timeout(DESKTOP_OPEN_TIMEOUT)
+        .is_ok_and(|result| result.is_ok());
+    if opened {
+        stream.write_all(b"OK\n")
+    } else {
+        stream.write_all(b"ERR\n")
+    }
 }
 
 fn open_desktop_lock(path: &Path) -> Result<File, DesktopInstanceError> {
@@ -711,6 +810,17 @@ fn open_desktop_lock(path: &Path) -> Result<File, DesktopInstanceError> {
 struct ForwardingMetadata {
     address: SocketAddr,
     token: String,
+}
+
+enum ForwardFailure {
+    Retry(String),
+    WindowOpen(String),
+}
+
+impl From<String> for ForwardFailure {
+    fn from(reason: String) -> Self {
+        Self::Retry(reason)
+    }
 }
 
 impl ForwardingMetadata {
@@ -756,25 +866,32 @@ impl ForwardingMetadata {
         })
     }
 
-    fn forward(&self, timeout: Duration) -> Result<(), String> {
+    fn forward(&self, timeout: Duration) -> Result<(), ForwardFailure> {
         let mut stream = TcpStream::connect_timeout(&self.address, timeout)
             .map_err(|error| format!("cannot connect to the existing desktop: {error}"))?;
         stream
-            .set_read_timeout(Some(timeout))
-            .and_then(|()| stream.set_write_timeout(Some(timeout)))
+            .set_read_timeout(Some(timeout + DESKTOP_IO_TIMEOUT))
+            .and_then(|()| stream.set_write_timeout(Some(DESKTOP_IO_TIMEOUT)))
             .and_then(|()| {
                 stream.write_all(format!("{DESKTOP_REQUEST_PREFIX}{}\n", self.token).as_bytes())
             })
             .map_err(|error| format!("cannot request a desktop window: {error}"))?;
         let mut response = String::new();
-        stream
-            .take(3)
-            .read_to_string(&mut response)
+        io::BufReader::new(stream.take(16))
+            .read_line(&mut response)
             .map_err(|error| format!("existing desktop did not acknowledge the window: {error}"))?;
-        if response != "OK\n" {
-            return Err("existing desktop rejected the window request".to_owned());
+        match response.trim_end() {
+            "OK" => Ok(()),
+            "ERR" => Err(ForwardFailure::WindowOpen(
+                "the UI opener failed, was cancelled, or timed out".to_owned(),
+            )),
+            "BUSY" => Err(ForwardFailure::Retry(
+                "the existing desktop window queue is full".to_owned(),
+            )),
+            _ => Err(ForwardFailure::Retry(
+                "existing desktop rejected the window request".to_owned(),
+            )),
         }
-        Ok(())
     }
 }
 
@@ -899,18 +1016,25 @@ mod tests {
         let DesktopInstance::Owner(mut owner) = first else {
             panic!("first desktop unexpectedly forwarded");
         };
-        let forwarded = DesktopInstance::acquire_with(
-            &first_root,
-            platform.clone(),
-            Duration::from_secs(1),
-            "00000000000000000000000000000002",
-        )
-        .expect("forward second desktop");
-        assert!(matches!(forwarded, DesktopInstance::Forwarded));
-        tokio::time::timeout(Duration::from_secs(1), owner.next_window())
+        let forwarding = {
+            let root = first_root.clone();
+            let platform = platform.clone();
+            thread::spawn(move || {
+                DesktopInstance::acquire_with(
+                    &root,
+                    platform,
+                    Duration::from_secs(1),
+                    "00000000000000000000000000000002",
+                )
+            })
+        };
+        let request = tokio::time::timeout(Duration::from_secs(1), owner.next_window())
             .await
             .expect("forwarded window notification")
             .expect("window request");
+        request.complete(Ok(()));
+        let forwarded = forwarding.join().expect("join forwarded desktop");
+        assert!(matches!(forwarded, Ok(DesktopInstance::Forwarded)));
 
         let other = DesktopInstance::acquire_with(
             &second_root,
@@ -943,13 +1067,19 @@ mod tests {
             let finish = Arc::clone(&finish);
             thread::spawn(move || {
                 start.wait();
-                let outcome = DesktopInstance::acquire_with(
+                let mut outcome = DesktopInstance::acquire_with(
                     &root,
                     Arc::new(SystemPlatform),
                     Duration::from_secs(2),
                     token,
                 )
                 .expect("concurrent desktop negotiation");
+                if let DesktopInstance::Owner(owner) = &mut outcome {
+                    let request = owner
+                        .next_window_blocking()
+                        .expect("concurrent forwarded window request");
+                    request.complete(Ok(()));
+                }
                 finish.wait();
                 outcome
             })
@@ -970,6 +1100,82 @@ mod tests {
                 + usize::from(matches!(&second, DesktopInstance::Forwarded)),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn desktop_forwarding_reports_opener_failure_to_the_caller() {
+        let directory = TestDirectory::new("desktop-opener-failure");
+        let root = directory.0.join("state");
+        let first = DesktopInstance::acquire_with(
+            &root,
+            Arc::new(SystemPlatform),
+            Duration::from_secs(1),
+            "00000000000000000000000000000008",
+        )
+        .expect("acquire desktop owner");
+        let DesktopInstance::Owner(mut owner) = first else {
+            panic!("first desktop unexpectedly forwarded");
+        };
+        let forwarding = thread::spawn(move || {
+            DesktopInstance::acquire_with(
+                &root,
+                Arc::new(SystemPlatform),
+                Duration::from_secs(1),
+                "00000000000000000000000000000009",
+            )
+        });
+        let request = tokio::time::timeout(Duration::from_secs(1), owner.next_window())
+            .await
+            .expect("forward request")
+            .expect("window request");
+        request.complete(Err("injected opener failure".to_owned()));
+        let outcome = forwarding.join().expect("join opener failure caller");
+        assert!(matches!(
+            outcome,
+            Err(DesktopInstanceError::WindowOpen { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn desktop_forwarding_last_window_close_cancels_without_hanging() {
+        let directory = TestDirectory::new("desktop-close-race");
+        let root = directory.0.join("state");
+        let first = DesktopInstance::acquire_with(
+            &root,
+            Arc::new(SystemPlatform),
+            Duration::from_secs(1),
+            "0000000000000000000000000000000a",
+        )
+        .expect("acquire desktop owner");
+        let DesktopInstance::Owner(mut owner) = first else {
+            panic!("first desktop unexpectedly forwarded");
+        };
+        let (outcome_sender, outcome_receiver) = std::sync::mpsc::channel();
+        let forwarding = thread::spawn(move || {
+            let outcome = DesktopInstance::acquire_with(
+                &root,
+                Arc::new(SystemPlatform),
+                Duration::from_secs(1),
+                "0000000000000000000000000000000b",
+            );
+            let _ = outcome_sender.send(outcome);
+        });
+        let request = tokio::time::timeout(Duration::from_secs(1), owner.next_window())
+            .await
+            .expect("forward request before close")
+            .expect("window request");
+        // GPUI drops the in-flight opener before its owner when the last window
+        // closes. Cancellation must reach the caller, never become a false OK.
+        drop(request);
+        drop(owner);
+        let outcome = outcome_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("bounded close-race result");
+        forwarding.join().expect("join close-race caller");
+        assert!(matches!(
+            outcome,
+            Err(DesktopInstanceError::WindowOpen { .. })
+        ));
     }
 
     #[test]

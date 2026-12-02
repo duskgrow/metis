@@ -1487,6 +1487,120 @@ fn host_attach_shared_private_stops_only_with_the_last_window() {
 }
 
 #[test]
+fn host_attach_pending_lease_and_automatic_drop_share_the_live_owner() {
+    let directory = TestDirectory::new("host-attach-pending-private");
+    let home = directory.path.join("state").join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let config = host_attach_config(&directory, home);
+    let registry = LocalHostRegistry::default();
+    let first = LocalSession::start_shared(&DshSupervisor::system(), &config, &registry)
+        .expect("start initial private owner");
+    let watchdog = first.runtime().id();
+    let pending = LocalSession::prepare_shared(&config, &registry)
+        .expect("reserve pending window before automatic drop");
+    drop(first);
+    assert_connection(&connection, "private", Some(90_000));
+    let mut second = LocalSession::start_prepared(&DshSupervisor::system(), &config, pending)
+        .expect("install the pending window lease");
+    assert_eq!(second.ownership(), LocalHostOwnership::DesktopPrivate);
+    assert_eq!(second.runtime().id(), watchdog);
+    second.shutdown().expect("retire the final window");
+    assert!(!connection.exists());
+}
+
+#[test]
+fn host_attach_last_retirement_and_concurrent_discovery_are_serialized() {
+    let directory = TestDirectory::new("host-attach-retirement-barrier");
+    let home = directory.path.join("state").join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let config = host_attach_config(&directory, home);
+    let registry = LocalHostRegistry::default();
+    let mut first = LocalSession::start_shared(&DshSupervisor::system(), &config, &registry)
+        .expect("start private owner before retirement race");
+    let old_watchdog = first.runtime().id();
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    metis::session_transport::set_private_retire_hook_for_tests(Some({
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        Arc::new(move || {
+            entered.wait();
+            release.wait();
+        })
+    }));
+    let retiring = thread::spawn(move || first.shutdown());
+    entered.wait();
+
+    let (started_sender, started_receiver) = std::sync::mpsc::channel();
+    let (result_sender, result_receiver) = std::sync::mpsc::channel();
+    let discovering = {
+        let config = config.clone();
+        let registry = registry.clone();
+        thread::spawn(move || {
+            let _ = started_sender.send(());
+            let result = LocalSession::start_shared(&DshSupervisor::system(), &config, &registry);
+            let _ = result_sender.send(result);
+        })
+    };
+    started_receiver
+        .recv_timeout(Duration::from_secs(1))
+        .expect("concurrent discovery started");
+    assert!(
+        matches!(
+            result_receiver.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ),
+        "discovery returned while the last owner was paused before runtime shutdown"
+    );
+    release.wait();
+    retiring
+        .join()
+        .expect("join retiring window")
+        .expect("retire old private Host");
+    let mut successor = result_receiver
+        .recv_timeout(Duration::from_secs(30))
+        .expect("successor discovery completed")
+        .expect("start successor after complete retirement");
+    discovering.join().expect("join concurrent discovery");
+    metis::session_transport::set_private_retire_hook_for_tests(None);
+    assert_eq!(successor.ownership(), LocalHostOwnership::DesktopPrivate);
+    assert_ne!(successor.runtime().id(), old_watchdog);
+    assert!(!matches!(
+        successor.ownership(),
+        LocalHostOwnership::Attached(metis::headless::HostMode::Private)
+    ));
+    successor.shutdown().expect("stop successor private Host");
+    assert!(!connection.exists());
+}
+
+#[test]
+fn host_attach_pending_attached_lease_cannot_stop_the_service() {
+    let directory = TestDirectory::new("host-attach-pending-service");
+    let home = directory.path.join("state").join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let config = host_attach_config(&directory, home);
+    let service = Headless::start(
+        &DshSupervisor::system(),
+        &HeadlessConfig {
+            runtime: config.runtime.clone(),
+            started_at: UNIX_EPOCH + Duration::from_secs(92),
+            poll_interval: Duration::from_millis(5),
+        },
+    )
+    .expect("start service for pending close race");
+    let registry = LocalHostRegistry::default();
+    let attached = LocalSession::start_shared(&DshSupervisor::system(), &config, &registry)
+        .expect("attach before reserving another window");
+    let pending = LocalSession::prepare_shared(&config, &registry)
+        .expect("reserve attached cold-start pending lease");
+    drop(attached);
+    drop(pending);
+    assert_connection(&connection, "service", Some(92_000));
+    drop(service);
+    assert!(!connection.exists());
+}
+
+#[test]
 fn host_attach_concurrent_windows_use_one_private_owner() {
     let directory = TestDirectory::new("host-attach-concurrent-private");
     let home = directory.path.join("state").join("host");
