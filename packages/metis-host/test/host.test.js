@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { writeItem } from "@metis/work";
+import { projectKey, writeItem } from "@metis/work";
 
 const hostPath = fileURLToPath(new URL("../lib/host.js", import.meta.url));
 let nextRpcId = 0;
@@ -580,7 +580,7 @@ test(
   async (t) => {
     const store = await mkdtemp(join(tmpdir(), "metis-work-store-"));
     const host = await launch(t, {
-      env: { ...process.env, XDG_STATE_HOME: store },
+      env: { ...process.env, METIS_HOME: store },
     });
     const { webUrl, authUrl } = await waitReady(host);
     const connect = await fetch(authUrl, {
@@ -610,8 +610,8 @@ test(
         });
       }
 
-      // The ledger lives outside the project; seed it through the store root
-      // the host process sees via XDG_STATE_HOME.
+      // The ledger lives outside the project; seed it through the same root
+      // the host process resolves from METIS_HOME.
       writeItem(project, {
         schema: 1,
         id: "A-1",
@@ -626,7 +626,7 @@ test(
         writes: [],
         invalidates: [],
         dependsOn: [],
-      }, store);
+      }, join(store, "work", projectKey(project)));
 
       const opened = await postRpc(webUrl, cookie, "project/open", {
         path: project,
