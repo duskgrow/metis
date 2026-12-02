@@ -345,6 +345,59 @@ fn open_workbench_window(
 }
 
 #[cfg(feature = "workbench")]
+struct DesktopQuitProtocol {
+    _window_closed: gpui_kit::Subscription,
+    _app_quit: gpui_kit::Subscription,
+}
+
+#[cfg(feature = "workbench")]
+impl DesktopQuitProtocol {
+    fn new(
+        closing: metis::session_transport::host_discovery::DesktopClosing,
+        cx: &mut gpui_kit::App,
+    ) -> Self {
+        let window_closed = cx.on_window_closed({
+            let closing = closing.clone();
+            move |cx, _| {
+                // Explicit quit keeps the final-window decision in this same UI
+                // turn. A forwarded opener either happened first and left a live
+                // window, or observes `closing` and refuses to create one.
+                if cx.windows().is_empty() {
+                    closing.close();
+                    cx.quit();
+                }
+            }
+        });
+        let app_quit = cx.on_app_quit(move |_| {
+            closing.close();
+            async {}
+        });
+        Self {
+            _window_closed: window_closed,
+            _app_quit: app_quit,
+        }
+    }
+}
+
+#[cfg(feature = "workbench")]
+fn open_forwarded_window(
+    closing: &metis::session_transport::host_discovery::DesktopClosing,
+    cx: &mut gpui_kit::App,
+    opener: impl FnOnce(&mut gpui_kit::App) -> gpui_kit::Result<()>,
+) -> Result<(), String> {
+    const CLOSING: &str = "the desktop is closing";
+    if closing.is_closed() {
+        return Err(CLOSING.to_owned());
+    }
+    let outcome = opener(cx).map_err(|error| error.to_string());
+    if closing.is_closed() {
+        Err(CLOSING.to_owned())
+    } else {
+        outcome
+    }
+}
+
+#[cfg(feature = "workbench")]
 fn run_workbench() -> miette::Result<()> {
     use gpui_kit::{assets, init};
 
@@ -398,21 +451,29 @@ fn run_workbench() -> miette::Result<()> {
     let result = catch_unwind(AssertUnwindSafe(move || {
         application
             .with_assets(assets::Assets)
-            .with_quit_mode(gpui_kit::QuitMode::LastWindowClosed)
+            .with_quit_mode(gpui_kit::QuitMode::Explicit)
             .run(move |cx| {
                 init(cx);
+                let quit_protocol = desktop_owner.as_ref().map(|owner| {
+                    DesktopQuitProtocol::new(owner.closing(), cx)
+                });
                 open_workbench_window(session_config.clone(), registry.clone(), cx)
                     .expect("failed to open Metis workbench window");
                 if let Some(mut owner) = desktop_owner.take() {
+                    let closing = owner.closing();
                     let async_cx = cx.to_async();
                     cx.foreground_executor()
                         .spawn(async move {
+                            // Subscriptions remain alive for the whole forwarding
+                            // task, including the final close/quit notification.
+                            let _quit_protocol = quit_protocol;
                             while let Some(request) = owner.next_window().await {
                                 let config = session_config.clone();
                                 let registry = registry.clone();
                                 let outcome = async_cx.update(|cx| {
-                                    open_workbench_window(config, registry, cx)
-                                        .map_err(|error| error.to_string())
+                                    open_forwarded_window(&closing, cx, |cx| {
+                                        open_workbench_window(config, registry, cx)
+                                    })
                                 });
                                 if let Err(error) = &outcome {
                                     tracing::warn!(%error, "failed to open a forwarded Metis window");
@@ -511,5 +572,98 @@ mod tests {
                 .find_subcommand(metis::runtime::WATCHDOG_COMMAND)
                 .is_some()
         );
+    }
+
+    #[cfg(feature = "workbench")]
+    struct EmptyWorkbenchView;
+
+    #[cfg(feature = "workbench")]
+    impl gpui_kit::Render for EmptyWorkbenchView {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            gpui_kit::div()
+        }
+    }
+
+    #[cfg(feature = "workbench")]
+    #[gpui_kit::test]
+    fn forwarded_window_is_rejected_after_gpui_last_window_close(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::{cell::Cell, rc::Rc, sync::mpsc, thread, time::Duration};
+
+        use gpui_kit::{AppContext as _, VisualTestContext, WindowOptions};
+        use metis::session_transport::host_discovery::{DesktopInstance, DesktopInstanceError};
+
+        let root =
+            std::env::temp_dir().join(format!("metis-desktop-gpui-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create GPUI close test root");
+        let first = DesktopInstance::acquire(&root, Duration::from_secs(1))
+            .expect("acquire GPUI desktop owner");
+        let DesktopInstance::Owner(mut owner) = first else {
+            panic!("first desktop unexpectedly forwarded");
+        };
+        let closing = owner.closing();
+        let (window, _protocol) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let protocol = super::DesktopQuitProtocol::new(closing.clone(), cx);
+            let (window, _) = gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| EmptyWorkbenchView)
+            })
+            .expect("open initial GPUI window");
+            (window, protocol)
+        });
+
+        let (outcome_sender, outcome_receiver) = mpsc::channel();
+        let caller = {
+            let root = root.clone();
+            thread::spawn(move || {
+                let outcome = DesktopInstance::acquire(&root, Duration::from_secs(1));
+                let _ = outcome_sender.send(outcome);
+            })
+        };
+        let request = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create forwarding test runtime")
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(1), owner.next_window())
+                    .await
+                    .expect("forward request before GPUI close")
+                    .expect("window request")
+            });
+
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.update(|window, _| window.remove_window());
+        visual.run_until_parked();
+        assert!(closing.is_closed());
+
+        let opener_called = Rc::new(Cell::new(false));
+        let outcome = visual.cx.update(|cx| {
+            super::open_forwarded_window(&closing, cx, |cx| {
+                opener_called.set(true);
+                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                    cx.new(|_| EmptyWorkbenchView)
+                })
+                .map(|_| ())
+            })
+        });
+        assert!(outcome.is_err());
+        assert!(!opener_called.get());
+        request.complete(outcome);
+        let outcome = outcome_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("bounded GPUI close response");
+        caller.join().expect("join GPUI close caller");
+        assert!(matches!(
+            outcome,
+            Err(DesktopInstanceError::WindowOpen { .. })
+        ));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

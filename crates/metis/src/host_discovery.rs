@@ -620,6 +620,24 @@ impl DesktopInstance {
     }
 }
 
+/// Shared close decision between GPUI and the forwarding listener. Once set,
+/// no later opener may report a newly created window as a successful forward.
+#[derive(Clone)]
+pub struct DesktopClosing {
+    closed: Arc<AtomicBool>,
+}
+
+impl DesktopClosing {
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
 /// The owner lives in the UI forwarding task. Its listener thread is stopped and
 /// joined with a bound before the OS lock is released.
 pub struct DesktopInstanceOwner {
@@ -685,6 +703,13 @@ impl DesktopInstanceOwner {
         })
     }
 
+    #[must_use]
+    pub fn closing(&self) -> DesktopClosing {
+        DesktopClosing {
+            closed: Arc::clone(&self.stop),
+        }
+    }
+
     pub async fn next_window(&mut self) -> Option<DesktopWindowRequest> {
         self.requests.recv().await
     }
@@ -701,7 +726,7 @@ impl Drop for DesktopInstanceOwner {
         while let Ok(request) = self.requests.try_recv() {
             drop(request);
         }
-        self.stop.store(true, Ordering::Release);
+        self.closing().close();
         let _ = TcpStream::connect_timeout(&self.address, DESKTOP_IO_TIMEOUT);
         if let Some(join) = self.join.take() {
             let deadline = self.platform.now() + DESKTOP_JOIN_TIMEOUT;
