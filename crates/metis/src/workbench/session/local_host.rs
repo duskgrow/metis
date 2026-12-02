@@ -6,7 +6,9 @@ use gpui_kit::{Context, FocusHandle, SharedString, Task, Window};
 use metis::{
     client::Project,
     runtime::DshSupervisor,
-    session_transport::{LocalSession, LocalSessionConfig, LocalSessionError, SessionTransport},
+    session_transport::{
+        LocalHostRegistry, LocalSession, LocalSessionConfig, LocalSessionError, SessionTransport,
+    },
 };
 
 use super::{
@@ -175,8 +177,18 @@ fn session_key(project: &Project, session_id: impl Into<String>) -> SessionKey {
 }
 
 impl Workbench {
+    #[cfg(test)]
     pub(crate) fn cold_start(
         config: LocalSessionConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::cold_start_shared(config, LocalHostRegistry::default(), window, cx)
+    }
+
+    pub(crate) fn cold_start_shared(
+        config: LocalSessionConfig,
+        registry: LocalHostRegistry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -199,9 +211,9 @@ impl Workbench {
         cx.spawn_in(window, async move |this, cx| {
             let prepared = cx
                 .background_executor()
-                .spawn(
-                    async move { LocalSession::start_ephemeral(&DshSupervisor::system(), &config) },
-                )
+                .spawn(async move {
+                    LocalSession::start_shared(&DshSupervisor::system(), &config, &registry)
+                })
                 .await;
             #[cfg(test)]
             COLD_START_RESULTS.with(|count| count.set(count.get() + 1));

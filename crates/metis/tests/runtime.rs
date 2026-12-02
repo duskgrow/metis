@@ -37,7 +37,9 @@ use metis::{
     headless::{CONNECTION_FILE_NAME, Headless, HeadlessConfig, HostStateRoot, stop_with_root},
     journal::SessionJournal,
     runtime::{DshRuntimeConfig, DshSupervisor},
-    session_transport::{LocalSession, LocalSessionConfig, LocalSessionError},
+    session_transport::{
+        LocalHostOwnership, LocalHostRegistry, LocalSession, LocalSessionConfig, LocalSessionError,
+    },
 };
 use support::{
     TestDirectory, approval_runtime_config, create_session_at, real_dsh_entrypoint, runtime_config,
@@ -517,11 +519,7 @@ fn host_state_service_and_private_share_lock_and_durable_home() {
     let directory = TestDirectory::new("host-state-ownership");
     let root = directory.path.join("state");
     let home = root.join("host");
-    let script = directory.write(
-        "host-state-service.cjs",
-        &with_web_server("setInterval(() => {}, 1000);"),
-    );
-    let mut service_runtime = runtime_config(&directory, script);
+    let mut service_runtime = runtime_config(&directory, real_dsh_entrypoint());
     service_runtime.home.clone_from(&home);
     let service_config = HeadlessConfig {
         runtime: service_runtime.clone(),
@@ -586,15 +584,17 @@ fn host_state_service_and_private_share_lock_and_durable_home() {
         );
     }
 
-    let Err(error) = LocalSession::start_ephemeral(&DshSupervisor::system(), &private_config)
-    else {
-        panic!("private Host must not replace a service Host");
-    };
-    assert!(matches!(
-        error,
-        LocalSessionError::Runtime(source)
-            if matches!(*source, Error::RuntimeAlreadyRunning { .. })
-    ));
+    let mut attached = LocalSession::start_ephemeral(&DshSupervisor::system(), &private_config)
+        .expect("desktop attaches to the existing service Host");
+    assert_eq!(
+        attached.ownership(),
+        LocalHostOwnership::Attached(metis::headless::HostMode::Service)
+    );
+    assert_connection(&connection_file, "service", Some(2_000));
+    attached
+        .shutdown()
+        .expect("detach without stopping the service Host");
+    assert_connection(&connection_file, "service", Some(2_000));
 
     drop(private);
     assert_connection(&connection_file, "service", Some(2_000));
@@ -737,11 +737,7 @@ fn host_daemon_simultaneous_service_and_private_start_has_one_owner() {
     let directory = TestDirectory::new("host-daemon-simultaneous-start");
     let root = directory.path.join("state");
     let home = root.join("host");
-    let script = directory.write(
-        "host-daemon-concurrent-service.cjs",
-        &with_web_server("setInterval(() => {}, 1000);"),
-    );
-    let mut service_runtime = runtime_config(&directory, script);
+    let mut service_runtime = runtime_config(&directory, real_dsh_entrypoint());
     service_runtime.home.clone_from(&home);
     let service_config = HeadlessConfig {
         runtime: service_runtime.clone(),
@@ -777,24 +773,28 @@ fn host_daemon_simultaneous_service_and_private_start_has_one_owner() {
     let private = private.join().expect("join private start");
     let connection = home.join(CONNECTION_FILE_NAME);
     match (service, private) {
-        (Ok(service), Err(error)) => {
-            assert!(matches!(
-                error,
-                LocalSessionError::Runtime(source)
-                    if matches!(*source, Error::RuntimeAlreadyRunning { .. })
-            ));
+        (Ok(service), Ok(mut attached)) => {
+            assert_eq!(
+                attached.ownership(),
+                LocalHostOwnership::Attached(metis::headless::HostMode::Service)
+            );
             assert_connection(&connection, "service", Some(60_000));
+            attached
+                .shutdown()
+                .expect("detach from the winning service Host");
+            assert!(connection.is_file());
             drop(service);
         }
-        (Err(error), Ok(mut private)) => {
-            assert!(matches!(error, Error::RuntimeAlreadyRunning { .. }));
+        (Err(Error::RuntimeAlreadyRunning { .. }), Ok(mut private)) => {
+            assert_eq!(private.ownership(), LocalHostOwnership::DesktopPrivate);
             assert_connection(&connection, "private", Some(61_000));
             private.shutdown().expect("stop winning private Host");
         }
-        (Ok(_service), Ok(_private)) => panic!("both lifecycle owners acquired the Host lock"),
         (Err(service), Err(private)) => {
             panic!("neither lifecycle owner started: service={service}; private={private}")
         }
+        (Err(service), Ok(_private)) => panic!("service startup failed: {service}"),
+        (Ok(_service), Err(private)) => panic!("desktop did not attach: {private}"),
     }
     assert!(!connection.exists());
 }
@@ -1377,6 +1377,226 @@ async fn host_state_stale_connection_lock_release_and_distinct_roots() {
         .await
         .expect("stop restarted Host");
     assert!(!first_connection.exists());
+}
+
+fn host_attach_config(directory: &TestDirectory, home: PathBuf) -> LocalSessionConfig {
+    let mut runtime = runtime_config(directory, real_dsh_entrypoint());
+    runtime.home = home;
+    LocalSessionConfig {
+        runtime,
+        client: DshClientConfig::default(),
+        project_path: directory.path.clone(),
+        started_at: UNIX_EPOCH + Duration::from_secs(90),
+    }
+}
+
+#[test]
+fn host_attach_service_preserves_catalog_history_git_and_service_lifetime() {
+    let directory = TestDirectory::new("host-attach-service");
+    let project = &directory.path;
+    fs::write(project.join("tracked.txt"), "before\n").expect("write tracked fixture");
+    run_git(project, &["init", "--quiet"]);
+    run_git(project, &["config", "user.name", "Metis Test"]);
+    run_git(project, &["config", "user.email", "metis@example.invalid"]);
+    run_git(project, &["add", "--", "tracked.txt"]);
+    run_git(project, &["commit", "--quiet", "-m", "initial"]);
+    fs::write(project.join("tracked.txt"), "after\n").expect("modify tracked fixture");
+
+    let root = project.join("state");
+    let home = root.join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let service = Headless::start(
+        &DshSupervisor::system(),
+        &HeadlessConfig {
+            runtime: host_attach_config(&directory, home.clone()).runtime,
+            started_at: UNIX_EPOCH + Duration::from_secs(91),
+            poll_interval: Duration::from_millis(5),
+        },
+    )
+    .expect("start service Host");
+    let published = assert_connection(&connection, "service", Some(91_000));
+
+    let config = host_attach_config(&directory, home);
+    let mut first = LocalSession::start(&DshSupervisor::system(), &config)
+        .expect("attach the first desktop client");
+    assert_eq!(
+        first.ownership(),
+        LocalHostOwnership::Attached(metis::headless::HostMode::Service)
+    );
+    let mut second = LocalSession::start(&DshSupervisor::system(), &config)
+        .expect("attach another desktop client");
+    assert_eq!(second.session_id(), first.session_id());
+    assert!(
+        second
+            .project()
+            .recent_session_ids
+            .contains(&first.session_id().to_owned()),
+        "attach must retain Session history"
+    );
+
+    let async_runtime = tokio::runtime::Runtime::new().expect("create attach test runtime");
+    async_runtime.block_on(async {
+        let client = DshClient::connect(
+            published["authUrl"].as_str().expect("service authUrl"),
+            DshClientConfig::default(),
+        )
+        .await
+        .expect("connect to the attached service");
+        let _catalog = client.model_catalog().await.expect("read model catalog");
+        let status = client
+            .git_status(&first.project().project_id)
+            .await
+            .expect("read Git status through the attached Host");
+        assert!(status.contains("tracked.txt"), "status: {status:?}");
+        let patch = client
+            .git_diff(&first.project().project_id)
+            .await
+            .expect("read Git diff through the attached Host");
+        assert!(patch.contains("+after"), "patch: {patch}");
+        client.close().await.expect("close attach observer");
+    });
+
+    first.shutdown().expect("detach first client");
+    second.shutdown().expect("detach second client");
+    assert_connection(&connection, "service", Some(91_000));
+    drop(service);
+    assert!(!connection.exists());
+}
+
+#[test]
+fn host_attach_shared_private_stops_only_with_the_last_window() {
+    let directory = TestDirectory::new("host-attach-shared-private");
+    let home = directory.path.join("state").join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let config = host_attach_config(&directory, home);
+    let registry = LocalHostRegistry::default();
+    let mut first = LocalSession::start_shared(&DshSupervisor::system(), &config, &registry)
+        .expect("start desktop private Host");
+    let watchdog = first.runtime().id();
+    let mut second = LocalSession::start_shared(&DshSupervisor::system(), &config, &registry)
+        .expect("share the desktop private Host");
+    assert_eq!(first.ownership(), LocalHostOwnership::DesktopPrivate);
+    assert_eq!(second.ownership(), LocalHostOwnership::DesktopPrivate);
+    assert_eq!(second.runtime().id(), watchdog);
+    assert_eq!(second.session_id(), first.session_id());
+
+    first.shutdown().expect("close the first window");
+    assert_connection(&connection, "private", Some(90_000));
+    second.shutdown().expect("close the last window");
+    assert!(!connection.exists());
+}
+
+#[test]
+fn host_attach_concurrent_windows_use_one_private_owner() {
+    let directory = TestDirectory::new("host-attach-concurrent-private");
+    let home = directory.path.join("state").join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let config = host_attach_config(&directory, home);
+    let registry = LocalHostRegistry::default();
+    let barrier = Arc::new(Barrier::new(3));
+    let start = |config: LocalSessionConfig, registry: LocalHostRegistry| {
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            barrier.wait();
+            LocalSession::start_shared(&DshSupervisor::system(), &config, &registry)
+        })
+    };
+    let first = start(config.clone(), registry.clone());
+    let second = start(config, registry);
+    barrier.wait();
+    let mut first = first
+        .join()
+        .expect("join first window")
+        .expect("first Host");
+    let mut second = second
+        .join()
+        .expect("join second window")
+        .expect("second Host");
+    assert_eq!(first.runtime().id(), second.runtime().id());
+    assert_eq!(first.ownership(), LocalHostOwnership::DesktopPrivate);
+    assert_eq!(second.ownership(), LocalHostOwnership::DesktopPrivate);
+    first.shutdown().expect("close one concurrent window");
+    assert!(connection.is_file());
+    second.shutdown().expect("close the final window");
+    assert!(!connection.exists());
+}
+
+#[test]
+fn host_attach_existing_private_is_not_owned_by_the_attaching_client() {
+    let directory = TestDirectory::new("host-attach-existing-private");
+    let home = directory.path.join("state").join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let config = host_attach_config(&directory, home);
+    let mut owner = LocalSession::start(&DshSupervisor::system(), &config)
+        .expect("start the original private owner");
+    let mut attached = LocalSession::start(&DshSupervisor::system(), &config)
+        .expect("attach to the original private Host");
+    assert_eq!(
+        attached.ownership(),
+        LocalHostOwnership::Attached(metis::headless::HostMode::Private)
+    );
+    attached.shutdown().expect("detach private client");
+    assert!(connection.is_file());
+    owner.shutdown().expect("stop original private owner");
+    assert!(!connection.exists());
+}
+
+#[test]
+fn host_attach_free_lock_replaces_stale_connection_without_run_directories() {
+    let directory = TestDirectory::new("host-attach-stale");
+    let home = directory.path.join("state").join("host");
+    fs::create_dir_all(&home).expect("create stale Host home");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    fs::write(&connection, "stale credentials").expect("write stale connection");
+    let mut session = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_attach_config(&directory, home.clone()),
+    )
+    .expect("replace stale connection with desktop private Host");
+    assert_eq!(session.ownership(), LocalHostOwnership::DesktopPrivate);
+    assert_connection(&connection, "private", Some(90_000));
+    assert!(
+        fs::read_dir(&home)
+            .expect("read stable Host home")
+            .all(|entry| !entry
+                .expect("Host home entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with("run-"))
+    );
+    session.shutdown().expect("stop private Host");
+}
+
+#[test]
+fn host_attach_live_lock_without_ready_host_times_out_without_starting_another() {
+    let directory = TestDirectory::new("host-attach-live-lock");
+    let root = directory.path.join("state");
+    let home = root.join("host");
+    fs::create_dir_all(&home).expect("create locked Host home");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("host.lock"))
+        .expect("create external Host lock");
+    lock.try_lock().expect("hold external Host lock");
+    let marker = directory.path.join("unexpected-private-start");
+    let script = directory.write(
+        "host-attach-must-not-start.cjs",
+        &format!(
+            "require('node:fs').writeFileSync({}, 'started');",
+            serde_json::to_string(&marker).expect("marker path JSON")
+        ),
+    );
+    let mut config = host_attach_config(&directory, home);
+    config.runtime.host_entrypoint = script;
+    config.runtime.startup_timeout = Duration::from_millis(80);
+    let Err(error) = LocalSession::start(&DshSupervisor::system(), &config) else {
+        panic!("a live lock without a ready Host must not start a competitor");
+    };
+    assert!(matches!(error, LocalSessionError::DiscoveryTimeout { .. }));
+    assert!(!marker.exists());
 }
 
 #[test]

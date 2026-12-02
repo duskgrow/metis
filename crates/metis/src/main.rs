@@ -19,6 +19,9 @@ use std::{
 };
 use tracing_subscriber::EnvFilter;
 
+#[cfg(feature = "workbench")]
+use gpui_kit::AppContext as _;
+
 #[cfg(feature = "design-probe")]
 mod design_probe;
 #[cfg(feature = "workbench")]
@@ -326,8 +329,24 @@ fn run_entrypoint() -> miette::Result<()> {
 }
 
 #[cfg(feature = "workbench")]
+fn open_workbench_window(
+    config: metis::session_transport::LocalSessionConfig,
+    registry: metis::session_transport::LocalHostRegistry,
+    cx: &mut gpui_kit::App,
+) -> gpui_kit::Result<()> {
+    gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, move |window, cx| {
+        let view = cx.new(|cx| {
+            workbench::session::Workbench::cold_start_shared(config, registry, window, cx)
+        });
+        view.update(cx, |this, cx| this.mount(window, cx));
+        view
+    })
+    .map(|_| ())
+}
+
+#[cfg(feature = "workbench")]
 fn run_workbench() -> miette::Result<()> {
-    use gpui_kit::{AppContext as _, assets, init, open_window};
+    use gpui_kit::{assets, init};
 
     #[cfg(target_os = "linux")]
     let application = {
@@ -347,6 +366,23 @@ fn run_workbench() -> miette::Result<()> {
     let application = gpui_kit::application();
 
     let session_config = workbench_session_config()?;
+    let state_root = session_config
+        .runtime
+        .home
+        .parent()
+        .expect("the fixed Host home has a state root")
+        .to_owned();
+    let mut desktop_owner = match metis::session_transport::host_discovery::DesktopInstance::acquire(
+        &state_root,
+        session_config.runtime.startup_timeout,
+    ) {
+        Ok(metis::session_transport::host_discovery::DesktopInstance::Owner(owner)) => Some(owner),
+        Ok(metis::session_transport::host_discovery::DesktopInstance::Forwarded) => {
+            return Ok(());
+        }
+        Err(error) => return Err(miette::miette!(error.to_string())),
+    };
+    let registry = metis::session_transport::LocalHostRegistry::default();
     let launching = Arc::new(AtomicBool::new(true));
     let launch_state = Arc::clone(&launching);
     let launch_thread = thread::current().id();
@@ -365,14 +401,24 @@ fn run_workbench() -> miette::Result<()> {
             .with_quit_mode(gpui_kit::QuitMode::LastWindowClosed)
             .run(move |cx| {
                 init(cx);
-                open_window(gpui_kit::WindowOptions::default(), cx, move |window, cx| {
-                    let view = cx.new(|cx| {
-                        workbench::session::Workbench::cold_start(session_config, window, cx)
-                    });
-                    view.update(cx, |this, cx| this.mount(window, cx));
-                    view
-                })
-                .expect("failed to open Metis workbench window");
+                open_workbench_window(session_config.clone(), registry.clone(), cx)
+                    .expect("failed to open Metis workbench window");
+                if let Some(mut owner) = desktop_owner.take() {
+                    let async_cx = cx.to_async();
+                    cx.foreground_executor()
+                        .spawn(async move {
+                            while owner.next_window().await.is_some() {
+                                let config = session_config.clone();
+                                let registry = registry.clone();
+                                async_cx.update(|cx| {
+                                    if let Err(error) = open_workbench_window(config, registry, cx) {
+                                        tracing::warn!(%error, "failed to open a forwarded Metis window");
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                }
                 launch_state.store(false, Ordering::Release);
             });
     }));
