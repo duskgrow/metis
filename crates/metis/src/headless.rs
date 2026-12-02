@@ -150,13 +150,6 @@ pub(crate) struct HostState {
 
 impl HostState {
     pub(crate) fn acquire(home: &Path) -> Result<Self> {
-        let root_existed = match home.parent().filter(|path| !path.as_os_str().is_empty()) {
-            Some(root) => root.try_exists().map_err(|source| Error::RuntimePrepare {
-                path: root.to_owned(),
-                source,
-            })?,
-            None => true,
-        };
         fs::create_dir_all(home).map_err(|source| Error::RuntimePrepare {
             path: home.to_owned(),
             source,
@@ -175,15 +168,10 @@ impl HostState {
                 source: io::Error::new(io::ErrorKind::InvalidInput, "Host home has no state root"),
             })?
             .to_owned();
-        // `--home` explicitly designates the Host home as Metis-owned, but its
-        // parent may be an arbitrary existing directory such as Documents. Only
-        // tighten the parent ACL when this acquisition actually created it.
-        if !root_existed {
-            secure_private_path(&root).map_err(|source| Error::RuntimePrepare {
-                path: root.clone(),
-                source,
-            })?;
-        }
+        // Never rewrite the state root ACL: an explicit `--home` may place it
+        // inside an arbitrary existing directory, and creation checks would
+        // still leave a symlink-swap race. Only the explicit Host home and
+        // concrete Metis files are ACL targets.
         secure_private_path(&home).map_err(|source| Error::RuntimePrepare {
             path: home.clone(),
             source,
@@ -372,7 +360,19 @@ impl Headless {
         let mut state = HostState::acquire(&config.runtime.home)?;
         let mut runtime_config = config.runtime.clone();
         state.home().clone_into(&mut runtime_config.home);
-        let mut runtime = supervisor.start(&runtime_config)?;
+        let mut runtime = match supervisor.start_detailed(&runtime_config) {
+            Ok(runtime) => runtime,
+            Err(failure) => {
+                let cleanup_failed = failure.cleanup_failed();
+                let error = failure.into_error();
+                if cleanup_failed {
+                    state.retain_failed_cleanup();
+                } else {
+                    let _ = state.retire_and_release();
+                }
+                return Err(error);
+            }
+        };
         if let Err(error) = state.publish(&runtime, HostMode::Service, config.started_at) {
             if runtime.shutdown().is_ok() {
                 let _ = state.retire_and_release();

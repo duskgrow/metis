@@ -48,7 +48,6 @@ fn start_transport(directory: TestDirectory, approval_fixture: bool) -> Transpor
             client: DshClientConfig::default(),
             project_path: directory.path.clone(),
             started_at: UNIX_EPOCH,
-            exit_poll_interval: Duration::from_millis(5),
         },
     )
     .expect("prepare local project Session");
@@ -265,7 +264,6 @@ fn durable_home_survives_success_and_startup_failure() {
         client: DshClientConfig::default(),
         project_path: directory.path.clone(),
         started_at: UNIX_EPOCH,
-        exit_poll_interval: Duration::from_millis(5),
     };
     let connection = home.join(metis::headless::CONNECTION_FILE_NAME);
     let mut local = LocalSession::start_ephemeral(&DshSupervisor::system(), &config)
