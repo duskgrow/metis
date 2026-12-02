@@ -96,6 +96,48 @@ fn timeline_rows(projection: &SessionProjection, items: &[TimelineItem]) -> Vec<
     rows
 }
 
+fn same_item_identity(previous: &TimelineItem, current: &TimelineItem) -> bool {
+    match (previous, current) {
+        (TimelineItem::User { id: previous, .. }, TimelineItem::User { id: current, .. })
+        | (TimelineItem::Model { id: previous, .. }, TimelineItem::Model { id: current, .. }) => {
+            previous == current
+        }
+        (TimelineItem::Tool(previous), TimelineItem::Tool(current)) => {
+            previous.key.call_id == current.key.call_id
+        }
+        _ => false,
+    }
+}
+
+fn same_row_identity(
+    previous: &TimelineRow,
+    previous_items: &[TimelineItem],
+    current: &TimelineRow,
+    items: &[TimelineItem],
+) -> bool {
+    match (previous, current) {
+        (TimelineRow::Item { index: previous }, TimelineRow::Item { index: current }) => {
+            match (previous_items.get(*previous), items.get(*current)) {
+                (Some(previous), Some(current)) => same_item_identity(previous, current),
+                _ => false,
+            }
+        }
+        (
+            TimelineRow::TurnHeader { number: previous },
+            TimelineRow::TurnHeader { number: current },
+        ) => previous == current,
+        (
+            TimelineRow::ActiveTurn {
+                header: previous, ..
+            },
+            TimelineRow::ActiveTurn {
+                header: current, ..
+            },
+        ) => previous.number == current.number,
+        _ => false,
+    }
+}
+
 fn sync_scroller(
     state: &TimelineSession,
     previous_rows: &[TimelineRow],
@@ -104,7 +146,13 @@ fn sync_scroller(
     cx: &mut Context<SessionTimeline>,
 ) {
     let old_count = state.scroller.read(cx).item_count();
-    if old_count == state.rows.len() {
+    let new_count = state.rows.len();
+    let identities_stable = old_count == new_count
+        && previous_rows
+            .iter()
+            .zip(state.rows.iter())
+            .all(|(previous, current)| same_row_identity(previous, previous_items, current, items));
+    if identities_stable {
         let mut changed = previous_rows
             .iter()
             .zip(state.rows.iter())
@@ -131,9 +179,31 @@ fn sync_scroller(
             });
         }
     } else {
-        let new_count = state.rows.len();
+        let (anchor, following_tail) = state.scroller.read_with(cx, |scroller, _| {
+            (scroller.logical_scroll_top(), scroller.is_following_tail())
+        });
+        let relocated_anchor = if following_tail {
+            None
+        } else {
+            previous_rows.get(anchor.item_ix).and_then(|previous| {
+                state
+                    .rows
+                    .iter()
+                    .position(|current| same_row_identity(previous, previous_items, current, items))
+            })
+        };
         state.scroller.update(cx, |scroller, cx| {
-            scroller.splice(0..old_count, new_count, cx);
+            if let Some(new_anchor) = relocated_anchor {
+                // Keep the surviving anchor itself out of both splices so its
+                // stable row identity and intra-row offset survive any rebuild.
+                let old_after = old_count - anchor.item_ix - 1;
+                let new_after = new_count - new_anchor - 1;
+                scroller.splice(0..anchor.item_ix, new_anchor, cx);
+                scroller.splice(new_anchor + 1..new_anchor + 1 + old_after, new_after, cx);
+            } else {
+                scroller.splice(0..old_count, new_count, cx);
+            }
+            scroller.remeasure_items(0..new_count, cx);
         });
     }
 }

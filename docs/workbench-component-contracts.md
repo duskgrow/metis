@@ -152,7 +152,7 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 
 1. **Theme / assets**：已有生产 `ThemeController` 的有损投影、Light/Dark 重载、状态保留和选择性图标来源测试；Light/Dark 的真实帧已按第 9 项复核，高对比与文本缩放仍按第 5 项验收。
 2. **Focus / Disclosure / Tree / Popover**：已有纯焦点模型及菜单、弹层、Disclosure、Session 的 headless 覆盖。`FocusMove` 尚无产品键位绑定，不能声称方向性键盘主流程已完成；仍需验证真实焦点恢复以及 Tree 重建、Overlay 关闭后的行为。
-3. **Streaming / tool identity**：无头测试覆盖流式 Markdown、阅读位置、同一工具卡和本地队列行为。产品冷启动测试通过真实 Host 和本地测试适配器验证模型目录、Effort、中文提示词发送以及队列的空闲派发。外部模型服务、产品断线重连和桌面交互待验收。参见 [冷启动测试](../crates/metis/src/workbench/session/cold_start_tests.rs)。
+3. **Streaming / tool identity**：无头测试覆盖流式 Markdown、阅读位置、同一工具卡和本地队列行为。产品冷启动测试通过真实 Host 和本地测试适配器验证模型目录、Effort、中文提示词发送以及队列的空闲派发；真实 Host 无头测试还覆盖断线后的自动重连、断线期间快照变更与本地状态保留。外部模型服务和桌面交互待验收。参见 [冷启动测试](../crates/metis/src/workbench/session/cold_start_tests.rs)。
 4. **Markdown security**：已有生产 `AgentMarkdown` 的 raw HTML、链接确认与图片拒绝 headless probe；这不扩展为 OS 桌面集成或原生视觉验收。
 5. **200% 中文、长路径、窄布局与 DPI**：未完成。需在 200% 或平台上限验证内容和动作可达、局部滚动及焦点／选区／滚动锚点保留，并覆盖高对比和减少动效。
 6. **真实 IME**：未完成。需在 Composer 的流式更新、弹层和 Session 切换中验证 preedit、候选提交、选区与剪贴板；里程碑 0 的 GPUI Kit IME 结果和无头输入结果均不能替代此项。
