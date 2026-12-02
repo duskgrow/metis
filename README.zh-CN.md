@@ -18,9 +18,13 @@
 
 启动 `metis` 可在工作台中打开当前目录。在侧栏输入另一个项目目录的绝对路径并选择 **Open Project**，即可在同一窗口切换项目。
 
+同一 `METIS_HOME` 的桌面采用单实例、多窗口，所有窗口共享当前 Host。启动时优先接入已有 Host，没有运行中的 Host 时才启动桌面私有 Host。关闭非最后一个窗口不会停止共享 Host；关闭最后一个窗口或退出桌面时，由桌面启动的私有 Host 随之停止，已接入的常驻 Host 会继续运行。
+
+`METIS_HOME` 是唯一状态根，默认为 `~/.metis`。用户配置、Host 凭据与历史以及账本都保存在其中；Host home 固定为 `host/`，当前连接信息位于 `host/connection.json`，独占锁为 `host.lock`。使用不同的 `METIS_HOME` 可以并存隔离的开发和生产实例。
+
 使用 DeepSeek API 时，先在启动环境中设置 `DEEPSEEK_API_KEY`。Composer 从 Host 读取可用模型，并在发送时使用所选模型和 Effort。
 
-`metis --help` 可查看命令帮助。无显示运行包使用 `bin/metis host --home <状态目录>` 启动常驻 Host。
+`metis --help` 可查看命令帮助。无显示运行包使用 `bin/metis host` 启动常驻 Host；常驻服务也可由 systemd、launchd 或 Windows 登录任务管理。
 
 ## 设计文档
 
