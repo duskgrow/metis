@@ -104,6 +104,7 @@ struct CleanupGatePlatform {
     armed: AtomicBool,
     entered: AtomicBool,
     released: AtomicBool,
+    abort_next_accept: AtomicBool,
 }
 
 #[cfg(target_os = "linux")]
@@ -114,6 +115,7 @@ impl CleanupGatePlatform {
             armed: AtomicBool::new(false),
             entered: AtomicBool::new(false),
             released: AtomicBool::new(false),
+            abort_next_accept: AtomicBool::new(false),
         }
     }
 }
@@ -157,8 +159,18 @@ impl RuntimePlatform for CleanupGatePlatform {
         self.system.bind_control()
     }
 
-    fn connect_control(&self, address: SocketAddr) -> io::Result<TcpStream> {
-        self.system.connect_control(address)
+    fn connect_control(&self, address: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+        self.system.connect_control(address, timeout)
+    }
+
+    fn accept_control(&self, listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+        if self.abort_next_accept.swap(false, Ordering::AcqRel) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "injected control accept abort",
+            ));
+        }
+        self.system.accept_control(listener)
     }
 
     fn spawn(
@@ -674,6 +686,50 @@ fn host_daemon_cli_stops_service_then_private_and_releases_lock() {
     assert_connection(&connection, "service", Some(50_000));
     drop(service);
     assert!(!connection.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn host_daemon_aborted_control_accept_keeps_later_stop_working() {
+    let directory = TestDirectory::new("host-daemon-aborted-control-accept");
+    let root = directory.path.join("state");
+    let home = root.join("host");
+    let platform = Arc::new(CleanupGatePlatform::new());
+    platform.abort_next_accept.store(true, Ordering::Release);
+    let mut runtime = runtime_config(&directory, real_dsh_entrypoint());
+    runtime.home.clone_from(&home);
+    let private = LocalSession::start_ephemeral(
+        &DshSupervisor::new(platform.clone()),
+        &LocalSessionConfig {
+            runtime,
+            client: DshClientConfig::default(),
+            project_path: directory.path.clone(),
+            started_at: UNIX_EPOCH + Duration::from_secs(55),
+        },
+    )
+    .expect("start private Host with an injected control accept abort");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let published = assert_connection(&connection, "private", Some(55_000));
+    let (host, watchdog) = connection_process_ids(&published);
+    let _cleanup = TestTreeGuard::containing(watchdog, &[watchdog, host]);
+    wait_until(
+        || !platform.abort_next_accept.load(Ordering::Acquire),
+        "injected control accept abort",
+    );
+
+    stop_with_root(
+        &SystemPlatform,
+        &home,
+        HostStateRoot::DedicatedParent,
+        Duration::from_secs(5),
+    )
+    .expect("a later authenticated stop survives an aborted accept");
+    wait_until(
+        || processes_have_exited(&[watchdog, host]),
+        "private runtime shutdown after control accept abort",
+    );
+    assert!(!connection.exists());
+    drop(private);
 }
 
 #[test]

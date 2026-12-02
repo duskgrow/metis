@@ -10,7 +10,7 @@ use std::{
     io::{self, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::json;
@@ -556,6 +556,38 @@ impl Drop for HostState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StopDeadline {
+    at: Instant,
+    timeout: Duration,
+}
+
+impl StopDeadline {
+    fn new(platform: &dyn RuntimePlatform, timeout: Duration) -> Self {
+        Self {
+            at: platform.now() + timeout,
+            timeout,
+        }
+    }
+
+    fn remaining(self, platform: &dyn RuntimePlatform, stage: &str) -> Result<Duration> {
+        let now = platform.now();
+        if now >= self.at {
+            return Err(Error::RuntimeShutdownRequest(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Host stop exceeded {:?} while {stage}", self.timeout),
+            )));
+        }
+        Ok(self.at - now)
+    }
+
+    fn sleep(self, platform: &dyn RuntimePlatform, stage: &str) -> Result<()> {
+        let remaining = self.remaining(platform, stage)?;
+        platform.sleep(Duration::from_millis(10).min(remaining));
+        Ok(())
+    }
+}
+
 fn stop_failure(message: impl Into<String>) -> Error {
     Error::RuntimeShutdownRequest(io::Error::other(message.into()))
 }
@@ -690,7 +722,49 @@ struct StopOwnership {
     _negotiation: LayoutNegotiationGuard,
 }
 
-fn stop_ownership(home: &Path, root_kind: HostStateRoot) -> Result<StopOwnership> {
+fn stop_negotiation(
+    home: &Path,
+    platform: &dyn RuntimePlatform,
+    deadline: StopDeadline,
+) -> Result<LayoutNegotiationGuard> {
+    let path = home.join(LAYOUT_LOCK_FILE_NAME);
+    // The running owner already created and secured this file. Stop must not
+    // create paths or invoke Windows ACL PowerShell while bounded by a deadline.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|source| {
+            stop_io(
+                &format!("cannot open Host layout lock at `{}`", path.display()),
+                &source,
+            )
+        })?;
+    let stage = format!(
+        "waiting for Host layout negotiation at `{}`",
+        path.display()
+    );
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(LayoutNegotiationGuard { _file: file }),
+            Err(TryLockError::WouldBlock) => deadline.sleep(platform, &stage)?,
+            Err(TryLockError::Error(source)) => {
+                return Err(stop_io(
+                    &format!("cannot inspect Host layout lock at `{}`", path.display()),
+                    &source,
+                ));
+            }
+        }
+    }
+}
+
+fn stop_ownership(
+    home: &Path,
+    root_kind: HostStateRoot,
+    platform: &dyn RuntimePlatform,
+    deadline: StopDeadline,
+) -> Result<StopOwnership> {
+    deadline.remaining(platform, "resolving the Host home")?;
     let home = canonical_display_path(fs::canonicalize(home).map_err(|source| {
         stop_io(
             &format!("cannot resolve Host home `{}`", home.display()),
@@ -700,12 +774,8 @@ fn stop_ownership(home: &Path, root_kind: HostStateRoot) -> Result<StopOwnership
     // Holding negotiation until the old lock is released excludes a successor.
     // A stale request therefore cannot reach a replacement which reused a port,
     // persistent dsh credential, or operating-system process identifier.
-    let negotiation = LayoutNegotiationGuard::acquire(&home).map_err(|error| {
-        stop_failure(format!(
-            "cannot negotiate Host layout at `{}`: {error}",
-            home.display()
-        ))
-    })?;
+    let negotiation = stop_negotiation(&home, platform, deadline)?;
+    deadline.remaining(platform, "verifying the Host state root")?;
     let state_root = resolve_state_root(&home, root_kind).map_err(|error| {
         stop_failure(format!(
             "cannot resolve Host state root at `{}`: {error}",
@@ -764,7 +834,9 @@ pub fn stop_with_root(
     root_kind: HostStateRoot,
     timeout: Duration,
 ) -> Result<()> {
-    let ownership = stop_ownership(home, root_kind)?;
+    let deadline = StopDeadline::new(platform, timeout);
+    let ownership = stop_ownership(home, root_kind, platform, deadline)?;
+    deadline.remaining(platform, "inspecting the Host ownership lock")?;
     match ownership.lock.try_lock() {
         Ok(()) => return Ok(()),
         Err(TryLockError::WouldBlock) => {}
@@ -778,9 +850,10 @@ pub fn stop_with_root(
             ));
         }
     }
+    deadline.remaining(platform, "reading Host connection metadata")?;
     let connection = read_stop_connection(&ownership.home)?;
     ensure_connection_unchanged(&ownership.connection_file, &connection.published, false)?;
-    request_runtime_stop(platform, &connection.target).map_err(|source| {
+    request_runtime_stop(platform, &connection.target, deadline.at).map_err(|source| {
         stop_io(
             &format!(
                 "Host at `{}` did not accept the authenticated stop request; it may be starting, cleaning up, or replaced",
@@ -790,8 +863,12 @@ pub fn stop_with_root(
         )
     })?;
 
-    let deadline = platform.now() + timeout;
+    let stage = format!(
+        "waiting for `{}` to be released after the stop request",
+        ownership.lock_path.display()
+    );
     loop {
+        deadline.remaining(platform, &stage)?;
         ensure_connection_unchanged(&ownership.connection_file, &connection.published, true)?;
         match ownership.lock.try_lock() {
             Ok(()) => return Ok(()),
@@ -806,15 +883,7 @@ pub fn stop_with_root(
                 ));
             }
         }
-        let now = platform.now();
-        if now >= deadline {
-            return Err(stop_failure(format!(
-                "Host at `{}` accepted stop but did not release `{}` within {timeout:?}; inspect its owner and runtime cleanup",
-                ownership.home.display(),
-                ownership.lock_path.display()
-            )));
-        }
-        platform.sleep(Duration::from_millis(10).min(deadline - now));
+        deadline.sleep(platform, &stage)?;
     }
 }
 
@@ -1040,16 +1109,21 @@ fn write_connection_file(
 #[cfg(test)]
 mod tests {
     use std::{
-        fs,
-        path::PathBuf,
+        fs, io,
+        net::{SocketAddr, TcpListener, TcpStream},
+        path::{Path, PathBuf},
+        process::Command,
         sync::{
-            Arc, Barrier,
+            Arc, Barrier, Mutex,
             atomic::{AtomicU64, AtomicUsize, Ordering},
             mpsc,
         },
         thread,
-        time::{Duration, UNIX_EPOCH},
+        time::{Duration, Instant, UNIX_EPOCH},
     };
+
+    use crate::runtime::{ProcessContainment, RuntimePlatform, SystemPlatform};
+    use process_wrap::std::ChildWrapper;
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
@@ -1058,6 +1132,72 @@ mod tests {
     impl Drop for TestDirectory {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct StopTestPlatform {
+        base: Instant,
+        now: Mutex<Instant>,
+    }
+
+    impl StopTestPlatform {
+        fn new() -> Self {
+            let base = Instant::now();
+            Self {
+                base,
+                now: Mutex::new(base),
+            }
+        }
+
+        fn elapsed(&self) -> Duration {
+            *self.now.lock().expect("test clock") - self.base
+        }
+    }
+
+    impl RuntimePlatform for StopTestPlatform {
+        fn now(&self) -> Instant {
+            *self.now.lock().expect("test clock")
+        }
+
+        fn sleep(&self, duration: Duration) {
+            let mut now = self.now.lock().expect("test clock");
+            *now += duration;
+        }
+
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            SystemPlatform.create_dir_all(path)
+        }
+
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            SystemPlatform.read(path)
+        }
+
+        fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+            SystemPlatform.read_dir(path)
+        }
+
+        fn write(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+            SystemPlatform.write(path, contents)
+        }
+
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            SystemPlatform.remove_file(path)
+        }
+
+        fn bind_control(&self) -> io::Result<TcpListener> {
+            SystemPlatform.bind_control()
+        }
+
+        fn connect_control(&self, address: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+            SystemPlatform.connect_control(address, timeout)
+        }
+
+        fn spawn(
+            &self,
+            _command: Command,
+            _containment: ProcessContainment,
+        ) -> io::Result<Box<dyn ChildWrapper>> {
+            Err(io::Error::other("stop deadline test does not spawn"))
         }
     }
 
@@ -1175,6 +1315,36 @@ mod tests {
         let reacquired = super::HostState::acquire(&home).expect("released fixed lock is reusable");
         assert!(durable.exists());
         drop(reacquired);
+    }
+
+    #[test]
+    fn stop_deadline_bounds_external_layout_negotiation() {
+        let directory = temporary_directory();
+        let root = directory.0.join("state");
+        let home = root.join(super::HOST_HOME_NAME);
+        let owner = super::HostState::acquire(&home).expect("acquire Host owner");
+        let holder = super::LayoutNegotiationGuard::acquire(&home)
+            .expect("hold layout negotiation outside stop");
+        let platform = StopTestPlatform::new();
+        let timeout = Duration::from_millis(45);
+
+        let error = super::stop_with_root(
+            &platform,
+            &home,
+            super::HostStateRoot::DedicatedParent,
+            timeout,
+        )
+        .expect_err("an external negotiation holder must hit the stop deadline");
+        match error {
+            crate::Error::RuntimeShutdownRequest(source) => {
+                assert_eq!(source.kind(), io::ErrorKind::TimedOut);
+                assert!(source.to_string().contains("layout negotiation"));
+            }
+            error => panic!("unexpected stop deadline error: {error}"),
+        }
+        assert_eq!(platform.elapsed(), timeout);
+        drop(holder);
+        drop(owner);
     }
 
     #[test]

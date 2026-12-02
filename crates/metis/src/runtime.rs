@@ -40,6 +40,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DSH_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(100);
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_millis(250);
+const CONTROL_ACCEPT_MAX_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_CONTROL_REQUEST_BYTES: usize = 16 * 1024;
 const CONTROL_STOP_ACCEPTED: &[u8] = b"METIS_STOP_ACCEPTED\n";
 const CONTROL_STOP_REJECTED: &[u8] = b"METIS_STOP_REJECTED\n";
@@ -539,30 +540,43 @@ impl DshRuntime {
         let join = thread::Builder::new()
             .name("metis-runtime-cleanup-monitor".into())
             .spawn(move || {
-                let mut listener = Some(listener);
+                let mut accept_backoff = POLL_INTERVAL;
                 loop {
                     if monitor_stop.load(Ordering::Acquire) {
                         return;
                     }
-                    if let Some(active_listener) = &listener {
-                        match active_listener.accept() {
-                            Ok((stream, _)) => {
-                                if handle_control_connection(stream, &identity) {
-                                    stop_requested.store(true, Ordering::Release);
-                                }
-                            }
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                            Err(error) => {
-                                tracing::warn!(%error, "Host stop control listener failed");
-                                listener = None;
+                    let mut delay = POLL_INTERVAL;
+                    let mut control_failed = false;
+                    match platform.accept_control(&listener) {
+                        Ok((stream, _)) => {
+                            accept_backoff = POLL_INTERVAL;
+                            if handle_control_connection(stream, &identity) {
+                                stop_requested.store(true, Ordering::Release);
                             }
                         }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            accept_backoff = POLL_INTERVAL;
+                        }
+                        Err(error) => match control_accept_disposition(&error) {
+                            ControlAcceptDisposition::Retry => {
+                                accept_backoff = POLL_INTERVAL;
+                            }
+                            ControlAcceptDisposition::Backoff => {
+                                delay = accept_backoff;
+                                accept_backoff =
+                                    (accept_backoff * 2).min(CONTROL_ACCEPT_MAX_BACKOFF);
+                            }
+                            ControlAcceptDisposition::Fatal => {
+                                tracing::warn!(%error, "Host stop control listener failed irrecoverably; stopping the runtime");
+                                control_failed = true;
+                            }
+                        },
                     }
                     let cleanup = {
                         let mut process = lock_shared(&process);
                         if process.cleanup_complete {
                             Some(Ok(()))
-                        } else if stop_requested.load(Ordering::Acquire) {
+                        } else if control_failed || stop_requested.load(Ordering::Acquire) {
                             Some(shutdown_process(&mut process))
                         } else {
                             match try_wait_process(&mut process) {
@@ -585,7 +599,7 @@ impl DshRuntime {
                         }
                         return;
                     }
-                    platform.sleep(POLL_INTERVAL);
+                    platform.sleep(delay);
                 }
             })
             .map_err(Error::RuntimeExecutor)?;
@@ -946,7 +960,10 @@ pub trait RuntimePlatform: Send + Sync + 'static {
     fn write(&self, path: &Path, contents: &[u8]) -> io::Result<()>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     fn bind_control(&self) -> io::Result<TcpListener>;
-    fn connect_control(&self, address: SocketAddr) -> io::Result<TcpStream>;
+    fn accept_control(&self, listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+        listener.accept()
+    }
+    fn connect_control(&self, address: SocketAddr, timeout: Duration) -> io::Result<TcpStream>;
 
     fn spawn(
         &self,
@@ -1002,8 +1019,8 @@ impl RuntimePlatform for SystemPlatform {
         TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
     }
 
-    fn connect_control(&self, address: SocketAddr) -> io::Result<TcpStream> {
-        TcpStream::connect_timeout(&address, CONTROL_IO_TIMEOUT)
+    fn connect_control(&self, address: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+        TcpStream::connect_timeout(&address, timeout)
     }
 
     fn spawn(
@@ -1041,6 +1058,45 @@ impl RuntimePlatform for SystemPlatform {
             let child = command.spawn()?;
             Ok(Box::new(child))
         }
+    }
+}
+
+enum ControlAcceptDisposition {
+    Retry,
+    Backoff,
+    Fatal,
+}
+
+#[cfg(unix)]
+fn control_resource_error(error: &io::Error) -> bool {
+    use nix::errno::Errno;
+    matches!(
+        error.raw_os_error().map(Errno::from_raw),
+        Some(Errno::EMFILE | Errno::ENFILE | Errno::ENOBUFS | Errno::ENOMEM)
+    )
+}
+
+#[cfg(windows)]
+fn control_resource_error(error: &io::Error) -> bool {
+    // WSAENOMEM, WSAEMFILE and WSAENOBUFS can clear after other sockets close.
+    matches!(error.raw_os_error(), Some(10008 | 10024 | 10055))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn control_resource_error(_error: &io::Error) -> bool {
+    false
+}
+
+fn control_accept_disposition(error: &io::Error) -> ControlAcceptDisposition {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+    ) {
+        ControlAcceptDisposition::Retry
+    } else if error.kind() == io::ErrorKind::OutOfMemory || control_resource_error(error) {
+        ControlAcceptDisposition::Backoff
+    } else {
+        ControlAcceptDisposition::Fatal
     }
 }
 
@@ -1106,13 +1162,26 @@ fn handle_control_connection(mut stream: TcpStream, identity: &ControlIdentity) 
     accepted
 }
 
+fn control_io_timeout(platform: &dyn RuntimePlatform, deadline: Instant) -> io::Result<Duration> {
+    let now = platform.now();
+    let remaining = deadline.checked_duration_since(now).unwrap_or_default();
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Host stop control request exceeded its end-to-end deadline",
+        ));
+    }
+    Ok(remaining.min(CONTROL_IO_TIMEOUT))
+}
+
 pub(crate) fn request_runtime_stop(
     platform: &dyn RuntimePlatform,
     target: &RuntimeControlTarget,
+    deadline: Instant,
 ) -> io::Result<()> {
-    let mut stream = platform.connect_control(target.address)?;
-    stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT))?;
-    stream.set_read_timeout(Some(CONTROL_IO_TIMEOUT))?;
+    let timeout = control_io_timeout(platform, deadline)?;
+    let mut stream = platform.connect_control(target.address, timeout)?;
+    stream.set_write_timeout(Some(control_io_timeout(platform, deadline)?))?;
     stream.write_all(&control_request(
         &target.home,
         target.host_pid,
@@ -1120,8 +1189,10 @@ pub(crate) fn request_runtime_stop(
         &target.auth_url,
     ))?;
     stream.flush()?;
+    stream.set_read_timeout(Some(control_io_timeout(platform, deadline)?))?;
     let mut response = Vec::new();
     stream.take(64).read_to_end(&mut response)?;
+    control_io_timeout(platform, deadline)?;
     if response == CONTROL_STOP_ACCEPTED {
         return Ok(());
     }
@@ -2172,8 +2243,8 @@ mod tests {
             SystemPlatform.bind_control()
         }
 
-        fn connect_control(&self, address: SocketAddr) -> io::Result<TcpStream> {
-            SystemPlatform.connect_control(address)
+        fn connect_control(&self, address: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+            SystemPlatform.connect_control(address, timeout)
         }
 
         fn spawn(
