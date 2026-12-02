@@ -3822,5 +3822,71 @@ fn composer_shrink_keeps_the_timeline_tail_anchored(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui_kit::test]
+fn assistant_stream_preserves_paused_reading_position(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview(cx, pending_preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let timeline_scroller = scroller(&view, &cx);
+    timeline_scroller.update(&mut cx, |state, cx| state.scroll_to_item(0, cx));
+    settle(&mut cx);
+    let before = timeline_scroller.read_with(&cx, |state, _| state.logical_scroll_top());
+
+    let mut projection = pending_preview();
+    Rc::make_mut(&mut projection.sessions[0].items).push(TimelineItem::Model {
+        id: "stream:session-1:1".to_owned(),
+        markdown: "first".into(),
+    });
+    Rc::make_mut(&mut projection.sessions[0].turns)
+        .last_mut()
+        .expect("active Turn")
+        .len += 1;
+    replace(&mut cx, &view, projection.clone());
+    assert_eq!(
+        timeline_scroller.read_with(&cx, |state, _| state.logical_scroll_top()),
+        before,
+        "the first streamed row must not move a paused reader"
+    );
+    assert_eq!(
+        view.read_with(&cx, |view, cx| view
+            .timeline
+            .as_ref()
+            .expect("Timeline")
+            .read(cx)
+            .markdown_source("stream:session-1:1", cx)),
+        "first"
+    );
+
+    for item in Rc::make_mut(&mut projection.sessions[0].items).iter_mut() {
+        if matches!(item, TimelineItem::Model { id, .. } if id == "stream:session-1:1") {
+            *item = TimelineItem::Model {
+                id: "stream:session-1:1".to_owned(),
+                markdown: "first and a longer second chunk".into(),
+            };
+        }
+    }
+    replace(&mut cx, &view, projection.clone());
+    assert_eq!(
+        timeline_scroller.read_with(&cx, |state, _| state.logical_scroll_top()),
+        before,
+        "a longer streamed update must keep the reading anchor"
+    );
+
+    for item in Rc::make_mut(&mut projection.sessions[0].items).iter_mut() {
+        if matches!(item, TimelineItem::Model { id, .. } if id == "stream:session-1:1") {
+            *item = TimelineItem::Model {
+                id: "assistant-final".to_owned(),
+                markdown: "first and a longer second chunk".into(),
+            };
+        }
+    }
+    replace(&mut cx, &view, projection);
+    assert_eq!(
+        timeline_scroller.read_with(&cx, |state, _| state.logical_scroll_top()),
+        before,
+        "settlement must not move the paused reader"
+    );
+}
+
 #[path = "review_tests.rs"]
 mod review_tests;

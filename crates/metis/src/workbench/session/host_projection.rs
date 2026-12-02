@@ -54,6 +54,14 @@ impl HostSessionReducer {
     /// live events apply incrementally without replaying the visible window.
     pub(super) fn apply(&mut self, frame: &Value) -> ClientResult<()> {
         let mut journal = self.journal.clone();
+        if frame.get("type").and_then(Value::as_str) == Some("assistant-stream") {
+            journal.apply(frame)?;
+            self.journal = journal;
+            let frame = frame.get("frame").ok_or(ClientError::Protocol(
+                "Assistant stream frame omitted its payload",
+            ))?;
+            return self.state.apply_assistant_stream(frame);
+        }
         let update = journal.apply(frame)?;
         match update {
             JournalUpdate::Replace(events) => {
@@ -78,6 +86,7 @@ impl HostSessionReducer {
                     }
                     state.apply(event, &mut live_approvals);
                 }
+                state.restore_assistant_stream(frame)?;
                 self.journal = journal;
                 self.state = state;
                 self.live_approvals = live_approvals;
@@ -188,7 +197,8 @@ impl HostSessionReducer {
             ))
     }
 
-    pub(super) fn projection(&self) -> SessionProjection {
+    pub(super) fn projection(&mut self) -> SessionProjection {
+        self.state.sync_assistant_stream();
         SessionProjection {
             key: self.key.clone(),
             connection: super::ConnectionState::Offline,
@@ -250,6 +260,7 @@ struct ProjectionState {
     message_positions: BTreeMap<String, usize>,
     audits: BTreeMap<String, ApprovalAudit>,
     results: BTreeMap<String, SourcedResult>,
+    assistant_stream: Option<AssistantStream>,
 }
 
 impl ProjectionState {
@@ -267,6 +278,7 @@ impl ProjectionState {
             message_positions: BTreeMap::new(),
             audits: BTreeMap::new(),
             results: BTreeMap::new(),
+            assistant_stream: None,
         }
     }
 
@@ -295,6 +307,10 @@ impl ProjectionState {
                 }
             }
             DomainEvent::Step { turn, step } => self.note_step(turn, step),
+            DomainEvent::AssistantAttempt { seq, turn, step } => {
+                self.note_step(turn, step);
+                self.settle_assistant(seq, turn, step);
+            }
             DomainEvent::Message {
                 seq,
                 turn,
@@ -373,6 +389,216 @@ impl ProjectionState {
         let item_turn = step.turn.or(self.current_turn);
         let replacement = self.replace_surface(surface);
         self.insert_message(replacement, seq, item_turn, item);
+        if matches!(surface, SurfaceOp::Append)
+            && let (Some(turn), Some(step)) = (step.turn, step.step)
+        {
+            self.settle_assistant(seq, turn, step);
+        }
+    }
+
+    fn apply_assistant_stream(&mut self, frame: &Value) -> ClientResult<()> {
+        let kind = frame
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or(ClientError::Protocol(
+                "Assistant stream frame omitted its type",
+            ))?;
+        let attempt_id = required_string(
+            frame,
+            "attemptId",
+            "Assistant stream frame omitted its attemptId",
+        )?;
+        match kind {
+            "start" => self.start_assistant_stream(frame, attempt_id),
+            "chunk" => self.append_assistant_chunk(frame, attempt_id),
+            "end" => self.end_assistant_stream(frame, attempt_id),
+            _ => Err(ClientError::Protocol(
+                "Assistant stream frame type was not recognized",
+            )),
+        }
+    }
+
+    fn start_assistant_stream(&mut self, frame: &Value, attempt_id: &str) -> ClientResult<()> {
+        if self.assistant_stream.is_some() {
+            return Err(ClientError::Protocol(
+                "Assistant stream started before its predecessor settled",
+            ));
+        }
+        self.assistant_stream = Some(assistant_stream_opening(frame, attempt_id, 0)?);
+        Ok(())
+    }
+
+    fn append_assistant_chunk(&mut self, frame: &Value, attempt_id: &str) -> ClientResult<()> {
+        let index = required_u64(frame, "index", "Assistant stream chunk omitted its index")?;
+        let chunk = frame.get("chunk").ok_or(ClientError::Protocol(
+            "Assistant stream chunk omitted its content",
+        ))?;
+        let text = match chunk.get("type").and_then(Value::as_str) {
+            Some("text-delta") => Some((
+                required_u64(
+                    chunk,
+                    "index",
+                    "Assistant text delta omitted its block index",
+                )?,
+                chunk
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or(ClientError::Protocol(
+                        "Assistant text delta omitted its text",
+                    ))?,
+            )),
+            _ => None,
+        };
+        let Some(stream) = self.assistant_stream.as_mut() else {
+            return Ok(());
+        };
+        if stream.attempt_id != attempt_id {
+            return Ok(());
+        }
+        if stream.next_index != index {
+            return Err(ClientError::Protocol(
+                "Assistant stream skipped a chunk index",
+            ));
+        }
+        stream.next_index += 1;
+        if let Some((block_index, text)) = text {
+            stream.blocks.entry(block_index).or_default().push_str(text);
+            stream.dirty = true;
+        }
+        Ok(())
+    }
+
+    fn end_assistant_stream(&mut self, frame: &Value, attempt_id: &str) -> ClientResult<()> {
+        let index = required_u64(frame, "index", "Assistant stream end omitted its index")?;
+        let outcome = frame.get("outcome").ok_or(ClientError::Protocol(
+            "Assistant stream end omitted its outcome",
+        ))?;
+        let outcome_kind =
+            required_string(outcome, "kind", "Assistant stream outcome omitted its kind")?;
+        let Some(stream) = self.assistant_stream.as_ref() else {
+            return Ok(());
+        };
+        if stream.attempt_id != attempt_id {
+            return Ok(());
+        }
+        if stream.next_index != index {
+            return Err(ClientError::Protocol(
+                "Assistant stream ended at a different chunk index",
+            ));
+        }
+        match outcome_kind {
+            "abandoned" => {
+                self.clear_assistant_stream();
+                Ok(())
+            }
+            "committed" => {
+                let event_type = required_string(
+                    outcome,
+                    "eventType",
+                    "Assistant stream settlement omitted its event type",
+                )?;
+                if !matches!(event_type, "assistant/message" | "assistant/attempt") {
+                    return Err(ClientError::Protocol(
+                        "Assistant stream settlement named an unknown event type",
+                    ));
+                }
+                let seq = required_i64(
+                    outcome,
+                    "seq",
+                    "Assistant stream settlement omitted its sequence",
+                )?;
+                self.assistant_stream
+                    .as_mut()
+                    .expect("checked active Assistant stream")
+                    .committed_seq = Some(seq);
+                Ok(())
+            }
+            _ => Err(ClientError::Protocol(
+                "Assistant stream outcome was not recognized",
+            )),
+        }
+    }
+
+    fn restore_assistant_stream(&mut self, snapshot: &Value) -> ClientResult<()> {
+        let Some(opening) = snapshot
+            .pointer("/assistantStream/activeAttempt")
+            .filter(|opening| !opening.is_null())
+        else {
+            return Ok(());
+        };
+        let attempt_id = required_string(
+            opening,
+            "attemptId",
+            "Assistant stream baseline omitted its attemptId",
+        )?;
+        let next_index = required_u64(
+            opening,
+            "nextIndex",
+            "Assistant stream baseline omitted nextIndex",
+        )?;
+        let records =
+            opening
+                .get("stream")
+                .and_then(Value::as_array)
+                .ok_or(ClientError::Protocol(
+                    "Assistant stream baseline omitted its records",
+                ))?;
+        let mut stream = assistant_stream_opening(opening, attempt_id, next_index)?;
+        for record in records {
+            append_assistant_record_text(record, &mut stream.blocks)?;
+            stream.dirty = true;
+        }
+        self.assistant_stream = Some(stream);
+        Ok(())
+    }
+
+    fn sync_assistant_stream(&mut self) {
+        let Some(stream) = self.assistant_stream.as_mut() else {
+            return;
+        };
+        if !stream.dirty {
+            return;
+        }
+        stream.dirty = false;
+        let markdown = assistant_stream_text(&stream.blocks);
+        if markdown.is_empty() {
+            return;
+        }
+        let seq = stream.started_after_seq;
+        let turn = stream.turn;
+        let id = format!("stream:{}", stream.attempt_id);
+        self.insert_message(
+            None,
+            seq,
+            Some(turn),
+            Some(TimelineItem::Model {
+                id,
+                markdown: Rc::from(markdown),
+            }),
+        );
+    }
+
+    fn settle_assistant(&mut self, seq: i64, turn: u32, step: u32) {
+        let settled = self.assistant_stream.as_ref().is_some_and(|stream| {
+            stream.turn == turn
+                && stream.step == step
+                && stream.started_after_seq < seq
+                && stream.committed_seq.is_none_or(|expected| expected == seq)
+        });
+        if settled {
+            self.clear_assistant_stream();
+        }
+    }
+
+    fn clear_assistant_stream(&mut self) {
+        let Some(stream) = self.assistant_stream.take() else {
+            return;
+        };
+        let key = format!("model:stream:{}", stream.attempt_id);
+        if let Some(index) = self.message_positions.get(&key).copied() {
+            self.items.remove(index);
+            self.rebuild_indexes();
+        }
     }
 
     fn apply_tool_call(&mut self, seq: i64, step: StepContext, call: ToolCallProjection) {
@@ -607,6 +833,17 @@ impl ProjectionState {
     }
 }
 
+struct AssistantStream {
+    attempt_id: String,
+    started_after_seq: i64,
+    turn: u32,
+    step: u32,
+    next_index: u64,
+    blocks: BTreeMap<u64, String>,
+    dirty: bool,
+    committed_seq: Option<i64>,
+}
+
 #[derive(Clone)]
 struct SourcedItem {
     seq: i64,
@@ -688,9 +925,15 @@ enum DomainEvent {
         execution: ExecutionState,
         seq: i64,
     },
-    /// A step boundary or an attempt that never produced a visible message;
-    /// counted for the active Turn header but not rendered.
+    /// A step boundary or non-Assistant message; counted for the active Turn
+    /// header but not rendered.
     Step {
+        turn: u32,
+        step: u32,
+    },
+    /// An attempt that settled without a visible Assistant message.
+    AssistantAttempt {
+        seq: i64,
         turn: u32,
         step: u32,
     },
@@ -752,6 +995,106 @@ fn value_u32(value: &Value) -> ClientResult<u32> {
     u32::try_from(number).map_err(|_| ClientError::Protocol("Turn metadata exceeded u32"))
 }
 
+fn required_i64(value: &Value, field: &str, message: &'static str) -> ClientResult<i64> {
+    value
+        .get(field)
+        .and_then(Value::as_i64)
+        .ok_or(ClientError::Protocol(message))
+}
+
+fn required_u64(value: &Value, field: &str, message: &'static str) -> ClientResult<u64> {
+    value
+        .get(field)
+        .and_then(Value::as_u64)
+        .ok_or(ClientError::Protocol(message))
+}
+
+fn assistant_stream_opening(
+    value: &Value,
+    attempt_id: &str,
+    next_index: u64,
+) -> ClientResult<AssistantStream> {
+    let started_after_seq = required_i64(
+        value,
+        "startedAfterSeq",
+        "Assistant stream opening omitted startedAfterSeq",
+    )?;
+    let turn = value_u32(value.get("turn").ok_or(ClientError::Protocol(
+        "Assistant stream opening omitted its turn",
+    ))?)?;
+    let step = value_u32(value.get("step").ok_or(ClientError::Protocol(
+        "Assistant stream opening omitted its step",
+    ))?)?;
+    Ok(AssistantStream {
+        attempt_id: attempt_id.to_owned(),
+        started_after_seq,
+        turn,
+        step,
+        next_index,
+        blocks: BTreeMap::new(),
+        dirty: false,
+        committed_seq: None,
+    })
+}
+
+fn assistant_stream_text(blocks: &BTreeMap<u64, String>) -> String {
+    let mut text = String::new();
+    for block in blocks.values() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(block);
+    }
+    text
+}
+
+fn append_assistant_record_text(
+    record: &Value,
+    blocks: &mut BTreeMap<u64, String>,
+) -> ClientResult<()> {
+    match record.get("type").and_then(Value::as_str) {
+        Some("text-chunks") => {
+            let index = required_u64(
+                record,
+                "index",
+                "Assistant text run omitted its block index",
+            )?;
+            let parts =
+                record
+                    .get("texts")
+                    .and_then(Value::as_array)
+                    .ok_or(ClientError::Protocol(
+                        "Assistant text run omitted its texts",
+                    ))?;
+            let block = blocks.entry(index).or_default();
+            for part in parts {
+                block.push_str(part.as_str().ok_or(ClientError::Protocol(
+                    "Assistant text run contained a non-string part",
+                ))?);
+            }
+        }
+        Some("chunk")
+            if record.pointer("/chunk/type").and_then(Value::as_str) == Some("text-delta") =>
+        {
+            let chunk = record.get("chunk").expect("checked Assistant chunk");
+            let index = required_u64(
+                chunk,
+                "index",
+                "Assistant text delta omitted its block index",
+            )?;
+            let text = chunk
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or(ClientError::Protocol(
+                    "Assistant text delta omitted its text",
+                ))?;
+            blocks.entry(index).or_default().push_str(text);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent> {
     match event.get("type").and_then(Value::as_str) {
         Some("session/title") => Ok(DomainEvent::Title(
@@ -795,10 +1138,18 @@ fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent>
             })
         }
         Some("tool/call") => parse_tool_call(event, session),
-        Some(
-            "step/start" | "step/end" | "assistant/attempt" | "developer/message"
-            | "system/message",
-        ) => {
+        Some("assistant/attempt") => {
+            let (turn, step) = event_turn_step(event)?;
+            Ok(match (turn, step) {
+                (Some(turn), Some(step)) => DomainEvent::AssistantAttempt {
+                    seq: event_seq(event)?,
+                    turn,
+                    step,
+                },
+                _ => DomainEvent::Ignored,
+            })
+        }
+        Some("step/start" | "step/end" | "developer/message" | "system/message") => {
             let (turn, step) = event_turn_step(event)?;
             Ok(match (turn, step) {
                 (Some(turn), Some(step)) => DomainEvent::Step { turn, step },
@@ -1361,6 +1712,65 @@ mod tests {
         frame
     }
 
+    fn assistant_start(attempt_id: &str, revision: u64, started_after_seq: i64) -> Value {
+        json!({
+            "type": "assistant-stream",
+            "frame": {
+                "type": "start",
+                "attemptId": attempt_id,
+                "revision": revision,
+                "startedAfterSeq": started_after_seq,
+                "turn": 1,
+                "step": 1,
+            },
+        })
+    }
+
+    fn assistant_chunk(attempt_id: &str, revision: u64, index: u64, text: &str) -> Value {
+        assistant_chunk_at(attempt_id, revision, index, 0, text)
+    }
+
+    fn assistant_chunk_at(
+        attempt_id: &str,
+        revision: u64,
+        index: u64,
+        block_index: u64,
+        text: &str,
+    ) -> Value {
+        json!({
+            "type": "assistant-stream",
+            "frame": {
+                "type": "chunk",
+                "attemptId": attempt_id,
+                "revision": revision,
+                "index": index,
+                "time": 100 + revision,
+                "chunk": { "type": "text-delta", "index": block_index, "text": text },
+            },
+        })
+    }
+
+    fn assistant_end(attempt_id: &str, revision: u64, index: u64, outcome: &Value) -> Value {
+        json!({
+            "type": "assistant-stream",
+            "frame": {
+                "type": "end",
+                "attemptId": attempt_id,
+                "revision": revision,
+                "index": index,
+                "outcome": outcome,
+            },
+        })
+    }
+
+    fn assistant_attempt(seq: i64, turn: u32, step: u32) -> Value {
+        event(
+            seq,
+            "assistant/attempt",
+            json!({ "turn": turn, "step": step, "stream": [] }),
+        )
+    }
+
     fn live_approval(client_id: &str, event_id: &str, call_id: &str) -> HostEvent {
         HostEvent::Approval(ApprovalRequest {
             client_id: client_id.to_owned(),
@@ -1444,6 +1854,193 @@ mod tests {
         };
         assert!(!Rc::ptr_eq(&changed_before, markdown));
         assert_eq!(markdown.as_ref(), long);
+    }
+
+    #[test]
+    fn assistant_chunks_appear_before_and_collapse_into_the_durable_message() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(&[], -1, None, true, false))
+            .unwrap();
+        reducer.apply(&frame(turn_start(0))).unwrap();
+        reducer
+            .apply(&assistant_start("session-1:1", 1, 0))
+            .unwrap();
+        reducer
+            .apply(&assistant_chunk("session-1:1", 2, 0, "第一部分"))
+            .unwrap();
+        let first = reducer.projection();
+        assert_eq!(ids(&first), ["model:stream:session-1:1"]);
+        let TimelineItem::Model { markdown, .. } = &first.items[0] else {
+            panic!("streaming model fixture");
+        };
+        assert_eq!(markdown.as_ref(), "第一部分");
+        assert_eq!(first.execution, ExecutionState::Running);
+
+        reducer
+            .apply(&assistant_chunk("session-1:1", 3, 1, "，第二部分"))
+            .unwrap();
+        let TimelineItem::Model { markdown, .. } = &reducer.projection().items[0] else {
+            panic!("streaming model remains visible");
+        };
+        assert_eq!(markdown.as_ref(), "第一部分，第二部分");
+
+        reducer
+            .apply(&frame(assistant_at(
+                1,
+                1,
+                1,
+                "assistant-1",
+                "第一部分，第二部分",
+            )))
+            .unwrap();
+        reducer
+            .apply(&assistant_end(
+                "session-1:1",
+                4,
+                2,
+                &json!({ "kind": "committed", "eventType": "assistant/message", "seq": 1 }),
+            ))
+            .unwrap();
+        let settled = reducer.projection();
+        assert_eq!(ids(&settled), ["model:assistant-1"]);
+        let TimelineItem::Model { markdown, .. } = &settled.items[0] else {
+            panic!("durable model replaces its stream");
+        };
+        assert_eq!(markdown.as_ref(), "第一部分，第二部分");
+    }
+
+    #[test]
+    fn assistant_stream_restores_baseline_and_retires_abandoned_attempts() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(&[], -1, None, true, false))
+            .unwrap();
+        reducer.apply(&frame(turn_start(0))).unwrap();
+        reducer
+            .apply(&assistant_start("session-1:1", 1, 0))
+            .unwrap();
+        reducer
+            .apply(&assistant_chunk("session-1:1", 2, 0, "pending"))
+            .unwrap();
+        reducer
+            .apply(&assistant_end(
+                "session-1:1",
+                3,
+                1,
+                &json!({ "kind": "committed", "eventType": "assistant/message", "seq": 1 }),
+            ))
+            .unwrap();
+        reducer
+            .apply(&frame(assistant_at(1, 1, 1, "assistant-1", "done")))
+            .unwrap();
+        assert_eq!(ids(&reducer.projection()), ["model:assistant-1"]);
+
+        reducer
+            .apply(&assistant_start("session-1:2", 4, 1))
+            .unwrap();
+        reducer
+            .apply(&assistant_chunk("session-1:2", 5, 0, "drop"))
+            .unwrap();
+        reducer
+            .apply(&assistant_end(
+                "session-1:2",
+                6,
+                1,
+                &json!({ "kind": "abandoned" }),
+            ))
+            .unwrap();
+        assert_eq!(ids(&reducer.projection()), ["model:assistant-1"]);
+
+        let mut opening = snapshot(
+            &[assistant_at(1, 1, 1, "assistant-1", "done")],
+            1,
+            None,
+            false,
+            false,
+        );
+        opening["assistantStream"] = json!({
+            "revision": 6,
+            "activeAttempt": {
+                "attemptId": "session-1:3",
+                "startedAfterSeq": 1,
+                "turn": 1,
+                "step": 1,
+                "nextIndex": 2,
+                "stream": [
+                    { "type": "text-chunks", "time0": 100, "index": 0, "dt": [10], "texts": ["base", " suffix"] },
+                    { "type": "text-chunks", "time0": 120, "index": 1, "dt": [], "texts": ["other"] },
+                ],
+            },
+        });
+        reducer.apply(&opening).unwrap();
+        let restored = reducer.projection();
+        assert_eq!(
+            ids(&restored),
+            ["model:assistant-1", "model:stream:session-1:3"]
+        );
+        let TimelineItem::Model { markdown, .. } = &restored.items[1] else {
+            panic!("opening baseline restores its stream");
+        };
+        assert_eq!(markdown.as_ref(), "base suffix\nother");
+
+        reducer
+            .apply(&assistant_chunk_at("session-1:3", 7, 2, 2, " live"))
+            .unwrap();
+        let TimelineItem::Model { markdown, .. } = &reducer.projection().items[1] else {
+            panic!("baseline stream accepts its next chunk");
+        };
+        assert_eq!(markdown.as_ref(), "base suffix\nother\n live");
+        assert!(
+            reducer
+                .apply(&assistant_chunk("session-1:3", 8, 4, "gap"))
+                .is_err(),
+            "a skipped chunk index must be rejected"
+        );
+    }
+
+    #[test]
+    fn assistant_attempt_settles_the_stream_in_either_order() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(&[], -1, None, true, false))
+            .unwrap();
+        reducer.apply(&frame(turn_start(0))).unwrap();
+        reducer
+            .apply(&assistant_start("session-1:1", 1, 0))
+            .unwrap();
+        reducer
+            .apply(&assistant_chunk("session-1:1", 2, 0, "failed"))
+            .unwrap();
+        reducer.apply(&frame(assistant_attempt(1, 1, 1))).unwrap();
+        assert!(reducer.projection().items.is_empty());
+        reducer
+            .apply(&assistant_end(
+                "session-1:1",
+                3,
+                1,
+                &json!({ "kind": "committed", "eventType": "assistant/attempt", "seq": 1 }),
+            ))
+            .unwrap();
+        assert!(reducer.projection().items.is_empty());
+
+        reducer
+            .apply(&assistant_start("session-1:2", 4, 1))
+            .unwrap();
+        reducer
+            .apply(&assistant_chunk("session-1:2", 5, 0, "pending"))
+            .unwrap();
+        reducer
+            .apply(&assistant_end(
+                "session-1:2",
+                6,
+                1,
+                &json!({ "kind": "committed", "eventType": "assistant/attempt", "seq": 2 }),
+            ))
+            .unwrap();
+        assert_eq!(ids(&reducer.projection()), ["model:stream:session-1:2"]);
+        reducer.apply(&frame(assistant_attempt(2, 1, 1))).unwrap();
+        assert!(reducer.projection().items.is_empty());
     }
 
     #[test]
