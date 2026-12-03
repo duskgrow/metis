@@ -88,6 +88,15 @@ host-attach-smoke: host-daemon-smoke
     cargo nextest run -p metis --no-default-features --lib session_transport::host_discovery::tests
     cargo nextest run -p metis --no-default-features --test runtime host_attach
 
+# Run the full Host acceptance pipeline, then verify forwarded cwd, shared Host
+# ownership and close cleanup together with the HostAccess state regressions.
+desktop-single-instance-smoke: host-attach-smoke
+    cargo nextest run -p metis --bin metis desktop_forwarded_project_path
+    cargo nextest run -p metis --bin metis forwarded_window_is_rejected_after_gpui_last_window_close
+    cargo nextest run -p metis --bin metis workbench::session::host_access_tests
+    cargo nextest run -p metis --bin metis real_host_access_aggregates_sessions_and_recovers
+    cargo nextest run -p metis --bin metis cold_start_failure_stays_offline_and_retains_the_stable_home
+
 # Exercise a real Editor through isolated Wayland, Fcitx5, cross-process clipboard and native pixels
 native-editor-smoke:
     node scripts/smoke-native-editor.mjs

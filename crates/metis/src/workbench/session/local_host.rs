@@ -12,8 +12,8 @@ use metis::{
 };
 
 use super::{
-    ConnectionState, EffectHandler, EffectResult, SessionIntent, SessionKey, Workbench,
-    WorkbenchProjection, bounded_status, host_bridge::HostSessionBridge,
+    ConnectionState, EffectHandler, EffectResult, HostAccessState, SessionIntent, SessionKey,
+    Workbench, WorkbenchProjection, bounded_status, host_bridge::HostSessionBridge,
 };
 use crate::workbench::identity::{ProjectKey, WorktreeKey};
 
@@ -30,9 +30,20 @@ thread_local! {
 pub(super) struct ActiveSession {
     pub(super) transport: SessionTransport,
     pub(super) bridge: HostSessionBridge,
+    // Authenticated transport access can recover before its fresh Session snapshot.
+    connection: ConnectionState,
     pump: Option<Task<()>>,
     reconnect: Option<Task<()>>,
     reconnect_attempt: u32,
+}
+
+impl ActiveSession {
+    #[cfg(test)]
+    pub(super) fn replace_bridge_for_test(&mut self, bridge: HostSessionBridge) {
+        // Scripted transport events must not race an already scheduled reconnect.
+        self.reconnect = None;
+        self.bridge = bridge;
+    }
 }
 
 impl Drop for ActiveSession {
@@ -49,6 +60,19 @@ pub(super) struct ActiveHost {
 }
 
 impl ActiveHost {
+    fn connection(&self) -> ConnectionState {
+        if self
+            .sessions
+            .borrow()
+            .values()
+            .any(|session| session.connection == ConnectionState::Online)
+        {
+            ConnectionState::Online
+        } else {
+            ConnectionState::Offline
+        }
+    }
+
     fn effect_handler(&self) -> EffectHandler {
         let sessions = Rc::downgrade(&self.sessions);
         Rc::new(RefCell::new(move |intent| {
@@ -124,6 +148,7 @@ impl ActiveHost {
             ActiveSession {
                 transport,
                 bridge,
+                connection: ConnectionState::Offline,
                 pump: Some(pump),
                 reconnect: None,
                 reconnect_attempt,
@@ -194,7 +219,8 @@ impl Workbench {
     ) -> Self {
         let effects: EffectHandler = Rc::new(RefCell::new(|_| EffectResult::Unavailable));
         let mut this = Self::new(WorkbenchProjection::default(), &effects, 1.0, window, cx);
-        this.status_notice = Some("Starting the local Host…".into());
+        this.host_access = Some(HostAccessState::Starting);
+        this.status_notice = Some("Discovering or starting the local Host…".into());
         let view = cx.weak_entity();
         let window_id = window.window_handle().window_id();
         this.close_subscription = Some(cx.on_window_closed(move |cx, closed_id| {
@@ -241,6 +267,7 @@ impl Workbench {
         let local = match prepared {
             Ok(local) => local,
             Err(error) => {
+                self.host_access = Some(HostAccessState::Offline(None));
                 self.status_notice = Some(bounded_status(format!(
                     "Local Host startup failed: {error}"
                 )));
@@ -248,6 +275,7 @@ impl Workbench {
                 return;
             }
         };
+        self.host_access = Some(HostAccessState::connected(local.ownership()));
         let key = session_key(local.project(), local.session_id());
         let host = ActiveHost {
             local,
@@ -459,21 +487,41 @@ impl Workbench {
         }
     }
 
-    fn drain_session(&mut self, key: &SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+    fn note_host_connection(&mut self, connection: ConnectionState, cx: &mut Context<Self>) {
+        let next = self
+            .host_access
+            .map(|access| access.with_connection(connection));
+        if self.host_access != next {
+            self.host_access = next;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn drain_session(
+        &mut self,
+        key: &SessionKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let following_project = matches!(&self.project_open, ProjectOpen::Opening { following: Some(session), .. } if key == session);
         let initial = self.projection.session(key).is_none();
         let Some(host) = &self.host else { return };
-        let (projection, diff, receipt, cancel_failed, reconnect_attempt) = {
+        let (projection, host_connection, diff, receipt, cancel_failed, reconnect_attempt) = {
             let mut sessions = host.sessions.borrow_mut();
             let Some(active) = sessions.get_mut(key) else {
                 return;
             };
             let bridge = &mut active.bridge;
             let projection = bridge.poll();
+            let host_connection = projection.as_ref().map(|session| session.connection);
+            if let Some(connection) = host_connection {
+                active.connection = connection;
+            }
             if (initial || following_project) && bridge.has_terminated() {
                 let reason = bridge.take_notices().join("\n");
                 sessions.remove(key);
                 drop(sessions);
+                self.note_host_connection(host.connection(), cx);
                 let reason = if reason.is_empty() {
                     "The Session connection closed before its first snapshot."
                 } else {
@@ -507,12 +555,16 @@ impl Workbench {
             }
             (
                 projection,
+                host_connection,
                 bridge.take_git_diff_result(),
                 bridge.take_prompt_receipt(),
                 bridge.take_cancel_failed(),
                 reconnect_attempt,
             )
         };
+        if host_connection.is_some() {
+            self.note_host_connection(host.connection(), cx);
+        }
         if cancel_failed {
             self.stopping.remove(key);
         }

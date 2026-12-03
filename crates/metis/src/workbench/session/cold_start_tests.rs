@@ -16,14 +16,16 @@ use gpui_kit::{
 };
 use metis::{
     client::{ApprovalOutcome, ApprovalRequest, DshClient, DshClientConfig},
+    headless::HostMode,
     runtime::DshRuntimeConfig,
-    session_transport::LocalSessionConfig,
+    session_transport::{LocalSessionConfig, TransportCommand, TransportEvent},
 };
 use serde_json::json;
+use tokio::sync::mpsc;
 
 use super::{
-    ConnectionState, ExecutionState, SessionKey, TimelineItem, Workbench,
-    local_host::COLD_START_RESULTS,
+    ConnectionState, ExecutionState, HostAccessState, SessionKey, TimelineItem, Workbench,
+    host_bridge::HostSessionBridge, local_host::COLD_START_RESULTS,
 };
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -188,6 +190,23 @@ fn render(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+fn assert_host_access(
+    view: &Entity<Workbench>,
+    cx: &mut VisualTestContext,
+    access: HostAccessState,
+    expected_copy: &str,
+) {
+    view.read_with(cx, |view, _| assert_eq!(view.host_access, Some(access)));
+    cx.update(|window, _| {
+        assert!(window.find("session-connection").visible());
+        let painted = test_support::texts(window);
+        assert!(
+            painted.iter().any(|text| text.text() == expected_copy),
+            "missing painted Host access {expected_copy:?}: {painted:?}"
+        );
+    });
+}
+
 fn process_running(pid: u32) -> bool {
     let pid = i32::try_from(pid).expect("Host PID fits in i32");
     !matches!(
@@ -204,6 +223,17 @@ fn real_host_cold_start_projects_notices_and_cleans_up_on_window_close(cx: &mut 
     let home = config.runtime.home.clone();
     let (handle, view) = open_cold_start(cx, config);
     let mut cx = visual(handle, cx);
+    // Assert the initial frame before yielding to Host startup.
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+    });
+    assert_host_access(
+        &view,
+        &mut cx,
+        HostAccessState::Starting,
+        "Starting · Discovering or starting the Host",
+    );
     wait_for(&mut cx, "the real Host snapshot", |cx| {
         view.read_with(cx, |view, _| {
             view.current_projection().is_some_and(|session| {
@@ -736,6 +766,179 @@ fn closed_transport_reconnects_automatically_and_preserves_the_draft(cx: &mut Te
     });
 }
 
+fn open_two_online_sessions(
+    cx: &mut TestAppContext,
+    directory: &TestDirectory,
+) -> (VisualTestContext, Entity<Workbench>, SessionKey, SessionKey) {
+    let second_project = directory.path.join("second");
+    fs::create_dir(&second_project).expect("create second project");
+    let (handle, view) = open_cold_start(cx, cold_start_config(directory));
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "the first Session", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.connection == ConnectionState::Online)
+        })
+    });
+    let first = current_key(&view, &cx);
+
+    open_project_path(&mut cx, &view, &second_project);
+    wait_for(&mut cx, "the second online Session", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection().is_some_and(|session| {
+                session.key != first && session.connection == ConnectionState::Online
+            })
+        })
+    });
+    let second = current_key(&view, &cx);
+    (cx, view, first, second)
+}
+
+fn connect_without_snapshot_and_assert_offline_cache(
+    cx: &mut VisualTestContext,
+    view: &Entity<Workbench>,
+    key: &SessionKey,
+) -> (
+    mpsc::Sender<TransportEvent>,
+    mpsc::Receiver<TransportCommand>,
+) {
+    let generation = view.read_with(cx, |view, _| {
+        view.projection
+            .session(key)
+            .expect("cached Session")
+            .generation
+    });
+    let channels = cx.update(|window, cx| {
+        let (command_sender, command_receiver) = mpsc::channel(1);
+        let (event_sender, event_receiver) = mpsc::channel(1);
+        event_sender
+            .try_send(TransportEvent::Connected {
+                client_id: "controlled-reconnect".to_owned(),
+            })
+            .expect("queue controlled transport connection");
+        view.update(cx, |view, cx| {
+            let project_title = view
+                .projection
+                .session(key)
+                .expect("cached Session")
+                .project_title
+                .clone();
+            let bridge = HostSessionBridge::new(
+                key.clone(),
+                project_title,
+                generation,
+                command_sender,
+                event_receiver,
+            );
+            view.host
+                .as_ref()
+                .expect("active Host")
+                .sessions
+                .borrow_mut()
+                .get_mut(key)
+                .expect("active Session")
+                .replace_bridge_for_test(bridge);
+            // No FollowFrame snapshot is sent: this is exactly the authenticated
+            // transport interval in which only the cached Session is available.
+            view.drain_session(key, window, cx);
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        (event_sender, command_receiver)
+    });
+    assert!(view.read_with(cx, |view, _| {
+        view.host_access == Some(HostAccessState::Connected(HostMode::Private))
+            && view
+                .projection
+                .sessions
+                .iter()
+                .all(|session| session.connection == ConnectionState::Offline)
+    }));
+    assert_host_access(
+        view,
+        cx,
+        HostAccessState::Connected(HostMode::Private),
+        "Connected · Host mode: private · Session offline",
+    );
+    channels
+}
+
+#[gpui_kit::test]
+fn real_host_access_aggregates_sessions_and_recovers(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("host-access-aggregation");
+    let (mut cx, view, first, second) = open_two_online_sessions(cx, &directory);
+    render(&mut cx);
+    assert_host_access(
+        &view,
+        &mut cx,
+        HostAccessState::Connected(HostMode::Private),
+        "Connected · Host mode: private",
+    );
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, _| {
+            view.host.as_ref().unwrap().sessions.borrow()[&second]
+                .transport
+                .request_close();
+        });
+    });
+    wait_for(&mut cx, "one offline Session with an online Host", |cx| {
+        view.read_with(cx, |view, _| {
+            view.host_access == Some(HostAccessState::Connected(HostMode::Private))
+                && view
+                    .projection
+                    .session(&first)
+                    .is_some_and(|session| session.connection == ConnectionState::Online)
+                && view.current_projection().is_some_and(|session| {
+                    session.key == second && session.connection == ConnectionState::Offline
+                })
+        })
+    });
+    render(&mut cx);
+    assert_host_access(
+        &view,
+        &mut cx,
+        HostAccessState::Connected(HostMode::Private),
+        "Connected · Host mode: private · Session offline",
+    );
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, _| {
+            view.host.as_ref().unwrap().sessions.borrow()[&first]
+                .transport
+                .request_close();
+        });
+    });
+    wait_for(&mut cx, "all Sessions to become Offline", |cx| {
+        view.read_with(cx, |view, _| {
+            view.host_access == Some(HostAccessState::Offline(Some(HostMode::Private)))
+                && view.projection.sessions.len() == 2
+                && view
+                    .projection
+                    .sessions
+                    .iter()
+                    .all(|session| session.connection == ConnectionState::Offline)
+        })
+    });
+    render(&mut cx);
+    assert_host_access(
+        &view,
+        &mut cx,
+        HostAccessState::Offline(Some(HostMode::Private)),
+        "Offline · Host mode: private · Host actions unavailable",
+    );
+
+    let _controlled_transport =
+        connect_without_snapshot_and_assert_offline_cache(&mut cx, &view, &second);
+    wait_for(&mut cx, "a real fresh online Session snapshot", |cx| {
+        view.read_with(cx, |view, _| {
+            view.projection
+                .session(&first)
+                .is_some_and(|session| session.connection == ConnectionState::Online)
+        })
+    });
+}
+
 #[gpui_kit::test]
 fn failed_project_open_preserves_the_path_and_current_session(cx: &mut TestAppContext) {
     let directory = TestDirectory::new("project-open-failure");
@@ -1040,6 +1243,13 @@ fn cold_start_failure_stays_offline_and_retains_the_stable_home(cx: &mut TestApp
         })
     });
     assert!(view.read_with(&cx, |view, _| view.projection.sessions.is_empty()));
+    render(&mut cx);
+    assert_host_access(
+        &view,
+        &mut cx,
+        HostAccessState::Offline(None),
+        "Offline · Host actions unavailable",
+    );
     assert!(home.is_dir());
     assert!(!home.join(metis::headless::CONNECTION_FILE_NAME).exists());
     assert_eq!(

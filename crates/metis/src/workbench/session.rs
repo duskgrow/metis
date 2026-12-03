@@ -41,7 +41,11 @@ use composer::Composer;
 use diff_review::DiffReview;
 use host_bridge::GitDiffResult;
 use local_host::{ActiveHost, ProjectOpen};
-use metis::client::{CatalogModel, ModelSelection};
+use metis::{
+    client::{CatalogModel, ModelSelection},
+    headless::HostMode,
+    session_transport::LocalHostOwnership,
+};
 use navigation::SessionNavigation;
 use timeline::SessionTimeline;
 
@@ -93,6 +97,54 @@ pub(super) enum ConnectionState {
     Online,
     #[default]
     Offline,
+}
+
+/// This window's access to the Host, not the Host process lifecycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HostAccessState {
+    Starting,
+    Connected(HostMode),
+    Offline(Option<HostMode>),
+}
+
+impl HostAccessState {
+    fn connected(ownership: LocalHostOwnership) -> Self {
+        let mode = match ownership {
+            LocalHostOwnership::Attached(mode) => mode,
+            LocalHostOwnership::DesktopPrivate => HostMode::Private,
+        };
+        Self::Connected(mode)
+    }
+
+    fn with_connection(self, connection: ConnectionState) -> Self {
+        let mode = match self {
+            Self::Connected(mode) | Self::Offline(Some(mode)) => Some(mode),
+            Self::Starting | Self::Offline(None) => None,
+        };
+        match connection {
+            ConnectionState::Online => mode.map_or(self, Self::Connected),
+            ConnectionState::Offline => Self::Offline(mode),
+        }
+    }
+
+    fn description(self) -> String {
+        fn mode_name(mode: HostMode) -> &'static str {
+            match mode {
+                HostMode::Private => "private",
+                HostMode::Service => "service",
+            }
+        }
+
+        match self {
+            Self::Starting => "Starting · Discovering or starting the Host".to_owned(),
+            Self::Connected(mode) => format!("Connected · Host mode: {}", mode_name(mode)),
+            Self::Offline(Some(mode)) => format!(
+                "Offline · Host mode: {} · Host actions unavailable",
+                mode_name(mode)
+            ),
+            Self::Offline(None) => "Offline · Host actions unavailable".to_owned(),
+        }
+    }
 }
 
 /// Values are supplied by Host or deterministic test projections rather than
@@ -630,6 +682,8 @@ pub(crate) struct Workbench {
     header_focus: FocusHandle,
     effects: EffectHandler,
     host: Option<ActiveHost>,
+    /// Deterministic previews have no Host attach and keep Session-only status.
+    host_access: Option<HostAccessState>,
     project_open: ProjectOpen,
     status_notice: Option<SharedString>,
     /// Sessions whose stop request was queued for the shown generation. The
@@ -685,6 +739,7 @@ impl Workbench {
             header_focus: cx.focus_handle(),
             effects: Rc::clone(effects),
             host: None,
+            host_access: None,
             project_open: ProjectOpen::default(),
             status_notice: None,
             stopping: BTreeMap::new(),
@@ -1639,17 +1694,30 @@ impl Render for Workbench {
                 )
             },
         );
-        let connection = match current
-            .as_ref()
-            .map_or(ConnectionState::Offline, |session| session.connection)
-        {
-            ConnectionState::Online => "Online · Host connected",
-            ConnectionState::Offline => "Offline · Host actions unavailable",
-        };
+        let connection = self.host_access.map_or_else(
+            || match current
+                .as_ref()
+                .map_or(ConnectionState::Offline, |session| session.connection)
+            {
+                ConnectionState::Online => "Online · Host connected".to_owned(),
+                ConnectionState::Offline => "Offline · Host actions unavailable".to_owned(),
+            },
+            |access| {
+                let mut description = access.description();
+                if matches!(access, HostAccessState::Connected(_))
+                    && current
+                        .as_ref()
+                        .is_some_and(|session| session.connection == ConnectionState::Offline)
+                {
+                    description.push_str(" · Session offline");
+                }
+                description
+            },
+        );
         let connection_line = div()
             .text_color(tokens.projected.muted_foreground)
             .text_size(tokens.metis.metadata_font_size)
-            .child(connection);
+            .child(Label::new(connection));
         #[cfg(test)]
         let connection_line = connection_line.id("session-connection").test_support();
 
@@ -1971,3 +2039,57 @@ pub(super) fn session_id(session: &SessionKey) -> String {
 mod cold_start_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod host_access_tests {
+    use super::{ConnectionState, HostAccessState};
+    use metis::{headless::HostMode, session_transport::LocalHostOwnership};
+
+    #[test]
+    fn attach_ownership_is_the_only_source_of_host_mode() {
+        let starting = HostAccessState::Starting.description();
+        assert!(!starting.contains("private"));
+        assert!(!starting.contains("service"));
+
+        for (ownership, mode, name) in [
+            (
+                LocalHostOwnership::DesktopPrivate,
+                HostMode::Private,
+                "private",
+            ),
+            (
+                LocalHostOwnership::Attached(HostMode::Private),
+                HostMode::Private,
+                "private",
+            ),
+            (
+                LocalHostOwnership::Attached(HostMode::Service),
+                HostMode::Service,
+                "service",
+            ),
+        ] {
+            let connected = HostAccessState::connected(ownership);
+            assert_eq!(
+                connected.description(),
+                format!("Connected · Host mode: {name}")
+            );
+            assert_eq!(
+                connected.with_connection(ConnectionState::Offline),
+                HostAccessState::Offline(Some(mode))
+            );
+            assert_eq!(
+                connected
+                    .with_connection(ConnectionState::Offline)
+                    .with_connection(ConnectionState::Online),
+                connected
+            );
+        }
+    }
+
+    #[test]
+    fn failed_discovery_is_offline_without_a_mode() {
+        let offline = HostAccessState::Starting.with_connection(ConnectionState::Offline);
+        assert_eq!(offline, HostAccessState::Offline(None));
+        assert_eq!(offline.description(), "Offline · Host actions unavailable");
+    }
+}
