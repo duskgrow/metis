@@ -109,6 +109,12 @@ host-security-smoke: _js-install
     cargo nextest run -p metis --no-default-features --test runtime host_security_
     cargo nextest run -p metis --no-default-features --test cli host_command_serves_git_and_stops_gracefully
 
+# Exercise durable Session history, private/service handoff, restart recovery, desktop re-attach, pagination and METIS_HOME isolation
+host-history-smoke: _js-install
+    pnpm --filter @metis/dsh-host build
+    cargo nextest run -p metis --no-default-features --lib session_transport::tests::host_history_
+    cargo nextest run -p metis --no-default-features --test runtime host_history_
+
 # Run the full Host acceptance pipeline, then verify forwarded cwd, shared Host
 # ownership and close cleanup together with the HostAccess state regressions.
 desktop-single-instance-smoke: host-attach-smoke
