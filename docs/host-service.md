@@ -49,6 +49,15 @@ unit 的启用目标是 `default.target`，因此用户服务管理器会在登�
 
 其他异常退出由 `Restart=on-failure` 处理，systemd 在等待 5 秒后重新启动 Host。启动限速为 60 秒内最多 5 次；达到限制后，systemd 停止继续重启并将 unit 留在失败状态。锁冲突的退出码 `75` 被排除在自动重启之外。
 
+## 安全边界
+
+常驻服务以当前普通用户的 `systemd --user` 身份运行，适用与私有 Host 相同的本地安全边界（仅回环监听、强制认证、敏感状态文件 `0600` 与 fail-closed 权限检查、日志脱敏和项目目录边界），详见 [Metis 架构](architecture.md#本地安全边界)。
+
+服务方式需要额外注意两点：
+
+- unit 只保存可执行路径和规范化 `METIS_HOME`，不包含任何认证 URL 或令牌；journald 日志同样对认证信息、Cookie 和 API Key 脱敏。
+- 常驻服务不构成沙箱：无桌面期间由该服务启动的智能体与工具进程仍以当前 OS 用户权限运行，且桌面不会代为停止服务——停止或重启只能由当前用户通过 `metis service stop` / `restart` 或 `metis host stop` 执行。
+
 ## 状态判读
 
 `metis service status` 分别报告服务管理器和 Host 的观察结果：

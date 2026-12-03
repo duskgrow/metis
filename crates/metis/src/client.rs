@@ -954,9 +954,10 @@ impl Sensitive {
     }
 
     fn redact(&self, text: &str) -> String {
-        self.values.iter().fold(text.to_owned(), |text, secret| {
+        let scrubbed = self.values.iter().fold(text.to_owned(), |text, secret| {
             text.replace(secret, "[redacted]")
-        })
+        });
+        crate::runtime::redact_diagnostics(&scrubbed)
     }
 
     fn redact_value(&self, value: &Value) -> Value {
@@ -968,10 +969,61 @@ impl Sensitive {
             Value::Object(items) => Value::Object(
                 items
                     .iter()
-                    .map(|(key, item)| (self.redact(key), self.redact_value(item)))
+                    .map(|(key, item)| {
+                        let redacted_key = self.redact(key);
+                        let redacted_item = if is_sensitive_json_key(key) {
+                            redact_sensitive_subtree(item)
+                        } else {
+                            self.redact_value(item)
+                        };
+                        (redacted_key, redacted_item)
+                    })
                     .collect(),
             ),
             _ => value.clone(),
+        }
+    }
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "authurl"
+            | "auth_url"
+            | "auth-url"
+            | "api_key"
+            | "apikey"
+            | "api-key"
+            | "x-api-key"
+            | "x_api_key"
+            | "authorization"
+            | "cookie"
+            | "set-cookie"
+            | "set_cookie"
+            | "secret"
+            | "password"
+    ) || lower.ends_with("_api_key")
+        || lower.ends_with("-api-key")
+        || lower.ends_with("_token")
+        || lower.ends_with("-token")
+        || lower.ends_with("_secret")
+        || lower.ends_with("-secret")
+}
+
+fn redact_sensitive_subtree(value: &Value) -> Value {
+    match value {
+        Value::Null => Value::Null,
+        Value::Array(items) => Value::Array(items.iter().map(redact_sensitive_subtree).collect()),
+        Value::Object(items) => Value::Object(
+            items
+                .iter()
+                .map(|(key, item)| (key.clone(), redact_sensitive_subtree(item)))
+                .collect(),
+        ),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            Value::String("[redacted]".to_owned())
         }
     }
 }
@@ -2242,5 +2294,119 @@ mod tests {
     fn cookie_debug_is_redacted() {
         let rendered = format!("{:?}", Cookie("name=secret".into()));
         assert!(!rendered.contains("secret"));
+    }
+
+    #[test]
+    fn host_security_remote_failure_redacts_echoed_tokens_headers_and_api_keys() {
+        let secrets = sensitive();
+        let echoed_key = "sk-metisRemoteEchoSecret987654321";
+        let echoed_bearer = "remoteBearerSecret987654321";
+        let echoed_cookie = "remoteCookieSecret987654321";
+        let echoed_launch = "remoteLaunchToken987654321";
+        let echoed_env = "remoteEnvApiKey987654321";
+        let response = json!({
+            "type": "server-response",
+            "rpcId": "rpc-sec",
+            "result": {
+                "ok": false,
+                "error": {
+                    "code": format!("provider/error/{echoed_key}"),
+                    "message": format!(
+                        "failed with Authorization: Bearer {echoed_bearer}, Cookie: dsh={echoed_cookie}, http://127.0.0.1:9999/connect?token={echoed_launch}"
+                    ),
+                    "details": {
+                        "hint": format!("OPENAI_API_KEY={echoed_env}"),
+                        "key": echoed_key
+                    }
+                }
+            }
+        });
+        let failure = parse_rpc_response(
+            &serde_json::to_vec(&response).expect("serialize remote error"),
+            "rpc-sec",
+            &secrets,
+        )
+        .unwrap_err();
+        let rendered = format!("{failure:?} {failure}");
+        for secret in [
+            echoed_key,
+            echoed_bearer,
+            echoed_cookie,
+            echoed_launch,
+            echoed_env,
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "remote error leaked `{secret}`: {rendered}"
+            );
+        }
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+    }
+
+    #[test]
+    fn host_security_remote_failure_redacts_structured_json_sensitive_keys() {
+        let secrets = sensitive();
+        let opaque_token = "raw-opaque-value";
+        let opaque_api_key = "opaque-key-123";
+        let opaque_cookie = "dsh_session=abc";
+        let opaque_nested_secret = "nested-opaque-secret-456";
+        let opaque_header_key = "header-opaque-key-789";
+        let response = json!({
+            "type": "server-response",
+            "rpcId": "rpc-sec-keys",
+            "result": {
+                "ok": false,
+                "error": {
+                    "code": "provider/error",
+                    "message": "request failed",
+                    "details": {
+                        "token": opaque_token,
+                        "api_key": opaque_api_key,
+                        "cookie": opaque_cookie,
+                        "headers": {
+                            "X-API-Key": opaque_header_key,
+                            "Authorization": "opaque-auth-header"
+                        },
+                        "client_secret": {
+                            "raw": opaque_nested_secret,
+                            "attempt": 42
+                        },
+                        "safeField": "keep-visible"
+                    }
+                }
+            }
+        });
+        let failure = parse_rpc_response(
+            &serde_json::to_vec(&response).expect("serialize remote error"),
+            "rpc-sec-keys",
+            &secrets,
+        )
+        .unwrap_err();
+        let ClientError::Remote { details, .. } = &failure else {
+            panic!("expected remote error: {failure:?}");
+        };
+        assert_eq!(details["token"], json!("[redacted]"));
+        assert_eq!(details["api_key"], json!("[redacted]"));
+        assert_eq!(details["cookie"], json!("[redacted]"));
+        assert_eq!(details["headers"]["X-API-Key"], json!("[redacted]"));
+        assert_eq!(details["headers"]["Authorization"], json!("[redacted]"));
+        assert_eq!(details["client_secret"]["raw"], json!("[redacted]"));
+        assert_eq!(details["client_secret"]["attempt"], json!("[redacted]"));
+        assert_eq!(details["safeField"], json!("keep-visible"));
+
+        let rendered = format!("{failure:?} {failure}");
+        for secret in [
+            opaque_token,
+            opaque_api_key,
+            opaque_cookie,
+            opaque_nested_secret,
+            opaque_header_key,
+            "opaque-auth-header",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "structured remote error leaked `{secret}`: {rendered}"
+            );
+        }
     }
 }

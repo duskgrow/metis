@@ -254,14 +254,18 @@ fn assert_fixed_layout(root: &Path, home: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(
-            fs::metadata(root.join("credentials.yaml"))
-                .expect("credentials metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        for path in [root.join("host.lock"), root.join("credentials.yaml")] {
+            assert_eq!(
+                fs::metadata(&path)
+                    .expect("private state metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "expected 0600 on {}",
+                path.display()
+            );
+        }
     }
 }
 
@@ -2387,11 +2391,14 @@ fn host_attach_live_lock_without_ready_host_times_out_without_starting_another()
     let root = directory.path.join("state");
     let home = root.join("host");
     fs::create_dir_all(&home).expect("create locked Host home");
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let lock = options
         .open(root.join("host.lock"))
         .expect("create external Host lock");
     lock.try_lock().expect("hold external Host lock");
@@ -4721,4 +4728,337 @@ async fn real_model_prompt_retry_streams_persists_and_cancels() {
     runtime
         .shutdown()
         .unwrap_or_else(|_| panic!("real-model Host shutdown failed"));
+}
+
+#[cfg(unix)]
+fn assert_unix_mode_0600(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let metadata = fs::symlink_metadata(path).expect("private file metadata");
+    assert!(
+        metadata.file_type().is_file() && !metadata.file_type().is_symlink(),
+        "expected regular file at {}",
+        path.display()
+    );
+    assert_eq!(
+        metadata.permissions().mode() & 0o777,
+        0o600,
+        "expected 0600 on {}",
+        path.display()
+    );
+}
+
+fn assert_control_stop_rejected(control_address: &str, payload: &str) {
+    let mut stream = TcpStream::connect(control_address).expect("connect control listener");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("set write timeout");
+    stream
+        .write_all(payload.as_bytes())
+        .expect("write control payload");
+    stream.flush().expect("flush control payload");
+    let mut reply = String::new();
+    stream
+        .read_to_string(&mut reply)
+        .expect("read control reply");
+    assert_eq!(
+        reply, "METIS_STOP_REJECTED\n",
+        "bad stop request `{payload}` must be rejected"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn host_security_permissions_auth_control_and_project_boundaries_in_both_modes() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build test tokio runtime");
+    let directory = TestDirectory::new("host-security-both-modes");
+    let root = directory.path.join("metis-home");
+    let home = root.join("host");
+    let project = directory.path.join("project");
+    let outside = directory.path.join("outside.txt");
+    fs::create_dir_all(&project).expect("create project");
+    fs::write(project.join("inside.txt"), "inside\n").expect("write inside file");
+    fs::write(&outside, "outside-secret\n").expect("write outside file");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, project.join("escape-link"))
+        .expect("create symlink escape fixture");
+
+    // 1. Service mode: verify 0600/ACL, unauthenticated HTTP/token rejection,
+    // bad-token METIS_STOP rejection, and project path traversal / symlink escape.
+    let mut service_runtime = runtime_config(&directory, real_dsh_entrypoint());
+    service_runtime.home = home.clone();
+    let service = Headless::start(
+        &DshSupervisor::system(),
+        &HeadlessConfig {
+            runtime: service_runtime,
+            started_at: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            poll_interval: Duration::from_millis(20),
+        },
+    )
+    .expect("start service Host");
+    let connection_file = service.connection_file().to_path_buf();
+    let service_conn = assert_connection(&connection_file, "service", None);
+    let service_web = service_conn["webUrl"].as_str().expect("service webUrl");
+    let service_auth = service_conn["authUrl"].as_str().expect("service authUrl");
+    let service_control = service_conn["controlAddress"]
+        .as_str()
+        .expect("service controlAddress");
+    let (service_pid, service_watchdog) = connection_process_ids(&service_conn);
+
+    #[cfg(unix)]
+    {
+        assert_unix_mode_0600(&root.join("host.lock"));
+        assert_unix_mode_0600(&connection_file);
+        assert_unix_mode_0600(&root.join("credentials.yaml"));
+    }
+    #[cfg(windows)]
+    {
+        assert_current_user_only_acl(&root.join("host.lock"));
+        assert_current_user_only_acl(&connection_file);
+        assert_current_user_only_acl(&root.join("credentials.yaml"));
+    }
+
+    // Unauthenticated RPC, forged cookie, and bad launch token are rejected.
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build HTTP client");
+    let rpc_url = format!("{service_web}api/project/open");
+    let rpc_body = serde_json::json!({
+        "type": "client-request",
+        "rpcId": "sec-unauth",
+        "method": "project/open",
+        "payload": { "args": { "request": { "path": project.to_string_lossy() } } }
+    })
+    .to_string();
+    let unauth = rt
+        .block_on(
+            http.post(&rpc_url)
+                .header("content-type", "application/json")
+                .body(rpc_body.clone())
+                .send(),
+        )
+        .expect("send unauthenticated RPC");
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let forged = rt
+        .block_on(
+            http.post(&rpc_url)
+                .header("content-type", "application/json")
+                .header("cookie", "dsh_session=forged.payload.signature")
+                .body(rpc_body)
+                .send(),
+        )
+        .expect("send forged-cookie RPC");
+    assert_eq!(forged.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let bad_token = rt
+        .block_on(
+            http.get(format!("{service_web}connect?token=forged-launch-token"))
+                .send(),
+        )
+        .expect("send bad-token connect");
+    assert_eq!(bad_token.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Unauthenticated / bad-token METIS_STOP must be rejected and leave Host live.
+    assert_control_stop_rejected(service_control, "METIS_STOP\n");
+    assert_control_stop_rejected(
+        service_control,
+        &format!(
+            "METIS_STOP\tdeadbeef\t{service_pid}\t{service_watchdog}\t{service_web}connect?token=wrong\n"
+        ),
+    );
+
+    // Authenticated client confirms service Host is still live and enforces project boundaries.
+    rt.block_on(async {
+        let client = DshClient::connect(
+            service_auth,
+            DshClientConfig {
+                request_timeout: Duration::from_secs(20),
+                stream_open_timeout: Duration::from_secs(20),
+            },
+        )
+        .await
+        .expect("connect to service Host after rejected stops");
+        let opened = client
+            .open_project(&project.to_string_lossy())
+            .await
+            .expect("open project");
+        let mut escaped = vec![
+            "../outside.txt".to_owned(),
+            outside.to_string_lossy().into_owned(),
+        ];
+        #[cfg(unix)]
+        escaped.push("escape-link".to_owned());
+        for candidate in escaped {
+            let read_err = client
+                .read_project_file(&opened.project_id, &candidate)
+                .await
+                .expect_err("read outside project must fail");
+            assert!(
+                matches!(read_err, ClientError::Remote { ref code, .. } if code == "project/path-outside"),
+                "unexpected read error for {candidate}: {read_err:?}"
+            );
+            let write_err = client
+                .write_project_file(&opened.project_id, &candidate, "tampered\n")
+                .await
+                .expect_err("write outside project must fail");
+            assert!(
+                matches!(write_err, ClientError::Remote { ref code, .. } if code == "project/path-outside"),
+                "unexpected write error for {candidate}: {write_err:?}"
+            );
+        }
+        client.close().await.expect("close service client");
+    });
+    assert_eq!(
+        fs::read_to_string(&outside).expect("read outside file"),
+        "outside-secret\n"
+    );
+    drop(service);
+    assert!(!connection_file.exists());
+
+    // 2. Private mode on the same METIS_HOME: verify 0600/ACL and bad-token METIS_STOP rejection.
+    let mut private_runtime = runtime_config(&directory, real_dsh_entrypoint());
+    private_runtime.home = home.clone();
+    let private_config = LocalSessionConfig {
+        runtime: private_runtime,
+        client: DshClientConfig {
+            request_timeout: Duration::from_secs(20),
+            stream_open_timeout: Duration::from_secs(20),
+        },
+        project_path: project.clone(),
+        started_at: UNIX_EPOCH + Duration::from_secs(1_700_000_001),
+    };
+    let mut private_session =
+        LocalSession::start(&DshSupervisor::system(), &private_config).expect("start private Host");
+    assert_eq!(
+        private_session.ownership(),
+        LocalHostOwnership::DesktopPrivate
+    );
+    let private_conn = assert_connection(&connection_file, "private", None);
+    let private_control = private_conn["controlAddress"]
+        .as_str()
+        .expect("private controlAddress");
+    let private_web = private_conn["webUrl"].as_str().expect("private webUrl");
+    let (private_pid, private_watchdog) = connection_process_ids(&private_conn);
+
+    #[cfg(unix)]
+    {
+        assert_unix_mode_0600(&root.join("host.lock"));
+        assert_unix_mode_0600(&connection_file);
+        assert_unix_mode_0600(&root.join("credentials.yaml"));
+    }
+    #[cfg(windows)]
+    {
+        assert_current_user_only_acl(&root.join("host.lock"));
+        assert_current_user_only_acl(&connection_file);
+        assert_current_user_only_acl(&root.join("credentials.yaml"));
+    }
+
+    assert_control_stop_rejected(private_control, "METIS_STOP\n");
+    assert_control_stop_rejected(
+        private_control,
+        &format!(
+            "METIS_STOP\tdeadbeef\t{private_pid}\t{private_watchdog}\t{private_web}connect?token=wrong\n"
+        ),
+    );
+    private_session.shutdown().expect("stop private Host");
+    assert!(!connection_file.exists());
+}
+
+#[test]
+fn host_security_startup_errors_redact_stderr_and_stdout_secrets() {
+    let directory = TestDirectory::new("host-security-redaction");
+    let home = directory.path.join("metis-home").join("host");
+    let launch_secret = "startupLaunchSecret987654";
+    let bearer_secret = "startupBearerSecret987654";
+    let cookie_secret = "startupCookieSecret987654";
+    let api_key = "sk-metisStartupSecret987654321";
+    let env_secret = "startupEnvSecret987654";
+    let script = directory.write(
+        "leaky-host.cjs",
+        &format!(
+            r#"
+process.stdout.write("stdout authUrl=http://127.0.0.1:4321/connect?token={launch_secret}\n");
+process.stderr.write("stderr Authorization: Bearer {bearer_secret}\n");
+process.stderr.write("stderr Cookie: dsh_session={cookie_secret}\n");
+process.stderr.write("stderr key {api_key} DEEPSEEK_API_KEY={env_secret}\n");
+process.exit(1);
+"#
+        ),
+    );
+    let mut config = runtime_config(&directory, script);
+    config.home = home;
+    config.startup_timeout = Duration::from_secs(10);
+    let error = DshSupervisor::system()
+        .start(&config)
+        .err()
+        .expect("failing Host must report startup error");
+    assert!(
+        matches!(error, Error::RuntimeStartupExit { .. }),
+        "{error:?}"
+    );
+    let rendered = format!("{error}\n{error:?}");
+    assert!(rendered.contains("[redacted]"), "{rendered}");
+    for secret in [
+        launch_secret,
+        bearer_secret,
+        cookie_secret,
+        api_key,
+        env_secret,
+    ] {
+        assert!(
+            !rendered.contains(secret),
+            "startup diagnostic leaked `{secret}`: {rendered}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn host_security_rejects_insecure_permissions_and_symlinks() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    for (label, target, as_symlink) in [
+        ("wide-host-lock", "host.lock", false),
+        ("symlink-host-lock", "host.lock", true),
+        ("wide-credentials", "credentials.yaml", false),
+        ("symlink-credentials", "credentials.yaml", true),
+    ] {
+        let directory = TestDirectory::new(&format!("host-sec-{label}"));
+        let root = directory.path.join("metis-home");
+        let home = root.join("host");
+        fs::create_dir_all(&home).expect("create Host home");
+        let path = root.join(target);
+        if as_symlink {
+            let decoy = directory.path.join("decoy");
+            fs::write(&decoy, "").expect("write decoy");
+            fs::set_permissions(&decoy, fs::Permissions::from_mode(0o600)).expect("secure decoy");
+            symlink(&decoy, &path).expect("create symlink");
+        } else {
+            fs::write(&path, "").expect("write wide file");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("widen file");
+        }
+        let mut config = runtime_config(&directory, real_dsh_entrypoint());
+        config.home = home;
+        let error = Headless::start(
+            &DshSupervisor::system(),
+            &HeadlessConfig {
+                runtime: config,
+                started_at: UNIX_EPOCH,
+                poll_interval: Duration::from_millis(20),
+            },
+        )
+        .err()
+        .expect("insecure private state must fail closed");
+        assert!(
+            matches!(error, Error::RuntimePrepare { .. }),
+            "{label}: unexpected error {error:?}"
+        );
+    }
 }
