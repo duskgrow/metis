@@ -33,7 +33,7 @@ use metis::{
     Error,
     client::{
         ApprovalOutcome, ApprovalRequest, ClientError, DshClient, DshClientConfig, DshStream,
-        HostEvent,
+        HostEvent, ModelRoute, ModelSelection,
     },
     headless::{
         CONNECTION_FILE_NAME, Headless, HeadlessConfig, HostMode, HostStateRoot, stop_with_root,
@@ -42,10 +42,12 @@ use metis::{
     runtime::{DshRuntimeConfig, DshSupervisor},
     session_transport::{
         LocalHostOwnership, LocalHostRegistry, LocalSession, LocalSessionConfig, LocalSessionError,
+        SessionTransport, TransportCommand, TransportEvent,
     },
 };
 use support::{
     TestDirectory, approval_runtime_config, create_session_at, real_dsh_entrypoint, runtime_config,
+    workspace_root,
 };
 
 const CRASH_FIXTURE_ENV: &str = "METIS_TEST_CRASH_FIXTURE";
@@ -5061,4 +5063,1400 @@ fn host_security_rejects_insecure_permissions_and_symlinks() {
             "{label}: unexpected error {error:?}"
         );
     }
+}
+
+fn host_history_runtime_config(
+    directory: &TestDirectory,
+    home: PathBuf,
+    fixtures: &[&str],
+) -> DshRuntimeConfig {
+    let mut config = runtime_config(directory, real_dsh_entrypoint());
+    config.home = home;
+    if !fixtures.is_empty() {
+        use std::fmt::Write as _;
+
+        fs::create_dir_all(&config.home).expect("create fixture Host home");
+        let mut yaml = String::from("- insert:\n");
+        for (index, fixture) in fixtures.iter().enumerate() {
+            let fixture_path = workspace_root()
+                .join("packages/metis-host/test")
+                .join(fixture);
+            let escaped = fixture_path.to_string_lossy().replace('\'', "''");
+            let _ = writeln!(
+                yaml,
+                "    - id: metis-test-fixture-{index}\n      name: '{escaped}'"
+            );
+        }
+        fs::write(config.home.join("cordis.patch.yml"), yaml).expect("write fixture patch");
+    }
+    config
+}
+
+fn host_history_local_config(
+    runtime: DshRuntimeConfig,
+    project_path: PathBuf,
+    started_at_secs: u64,
+) -> LocalSessionConfig {
+    LocalSessionConfig {
+        runtime,
+        client: DshClientConfig::default(),
+        project_path,
+        started_at: UNIX_EPOCH + Duration::from_secs(started_at_secs),
+    }
+}
+
+fn host_history_headless_config(runtime: DshRuntimeConfig, started_at_secs: u64) -> HeadlessConfig {
+    HeadlessConfig {
+        runtime,
+        started_at: UNIX_EPOCH + Duration::from_secs(started_at_secs),
+        poll_interval: Duration::from_millis(5),
+    }
+}
+
+fn model_fixture_selection() -> ModelSelection {
+    ModelSelection {
+        route: ModelRoute {
+            provider: "metis-model-plain".to_owned(),
+            model: "metis-shared".to_owned(),
+        },
+        effort: None,
+    }
+}
+
+async fn next_transport_event(
+    events: &mut tokio::sync::mpsc::Receiver<TransportEvent>,
+    description: &str,
+) -> TransportEvent {
+    tokio::time::timeout(Duration::from_secs(15), events.recv())
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {description}"))
+        .unwrap_or_else(|| panic!("transport event stream closed while waiting for {description}"))
+}
+
+async fn open_transport_snapshot(
+    transport: &mut SessionTransport,
+) -> (
+    String,
+    serde_json::Value,
+    tokio::sync::mpsc::Receiver<TransportEvent>,
+) {
+    let mut events = transport.take_events().expect("take transport events");
+    let client_id = loop {
+        match next_transport_event(&mut events, "transport Connected").await {
+            TransportEvent::Connected { client_id } => break client_id,
+            TransportEvent::Closed { reason } => {
+                panic!("transport closed before Connected: {reason:?}");
+            }
+            _ => {}
+        }
+    };
+    let snapshot = loop {
+        match next_transport_event(&mut events, "opening follow snapshot").await {
+            TransportEvent::FollowFrame(frame) if frame["type"] == "snapshot" => break frame,
+            TransportEvent::Closed { reason } => {
+                panic!("transport closed before snapshot: {reason:?}");
+            }
+            _ => {}
+        }
+    };
+    (client_id, snapshot, events)
+}
+
+async fn collect_session_history_via_transport(
+    session: &LocalSession,
+    session_id: &str,
+) -> Vec<serde_json::Value> {
+    let mut transport = session.project_client().spawn_transport(session_id);
+    let (_client_id, snapshot, _events) = open_transport_snapshot(&mut transport).await;
+    let mut journal = SessionJournal::new(session_id);
+    let events = journal
+        .apply(&snapshot)
+        .expect("apply transport snapshot")
+        .into_events();
+    transport.close_and_join();
+    events
+}
+
+fn collect_paths_under(dir: &Path) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            paths.push(path.to_string_lossy().into_owned());
+            if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    paths
+}
+
+fn assert_preserved_history_prefix(actual: &[serde_json::Value], expected: &[serde_json::Value]) {
+    assert!(
+        actual.len() >= expected.len(),
+        "restored history shorter than pre-restart baseline: {} < {}",
+        actual.len(),
+        expected.len()
+    );
+    assert_eq!(&actual[..expected.len()], expected);
+    for extra in &actual[expected.len()..] {
+        assert_eq!(
+            extra["type"], "session/end-seed",
+            "unexpected non-seed event appended during resume: {extra}"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn host_history_private_restart_and_service_handoff_preserve_sessions_and_history() {
+    let directory = TestDirectory::new("host-history-handoff");
+    let project_dir = directory.path.join("project");
+    fs::create_dir_all(&project_dir).expect("create project directory");
+    let root = directory.path.join("metis-home");
+    let home = root.join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let runtime = host_history_runtime_config(&directory, home.clone(), &["model-fixture.js"]);
+    let async_runtime = tokio::runtime::Runtime::new().expect("create test async runtime");
+
+    let first_private = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_history_local_config(runtime.clone(), project_dir.clone(), 101),
+    )
+    .expect("start first private Host");
+    assert_eq!(
+        first_private.ownership(),
+        LocalHostOwnership::DesktopPrivate
+    );
+    let first_published = assert_connection(&connection, "private", Some(101_000));
+    let first_pids = connection_process_ids(&first_published);
+    assert_fixed_layout(&root, &home);
+
+    let project_id = first_private.project().project_id.clone();
+    let session_a = first_private.session_id().to_owned();
+    let (session_b, expected_recent, history_a, history_b) = async_runtime.block_on(async {
+        let client = DshClient::connect(
+            first_published["authUrl"].as_str().expect("authUrl"),
+            DshClientConfig::default(),
+        )
+        .await
+        .expect("connect to first private Host");
+
+        client
+            .rename_session(&session_a, "alpha-session")
+            .await
+            .expect("rename first session");
+        client
+            .prompt_with_selection(
+                &session_a,
+                "handoff-prompt-a",
+                "first-session-durable-turn",
+                &model_fixture_selection(),
+            )
+            .await
+            .expect("prompt first session");
+        let settled_a = client
+            .wait(&session_a, Duration::from_secs(15))
+            .await
+            .expect("wait for first session turn");
+        assert_eq!(settled_a["state"]["running"], false);
+
+        let session_b = client
+            .create_session(&project_id)
+            .await
+            .expect("create second session");
+        assert_ne!(session_b, session_a);
+        client
+            .rename_session(&session_b, "beta-session")
+            .await
+            .expect("rename second session");
+        client
+            .prompt_with_selection(
+                &session_b,
+                "handoff-prompt-b",
+                "second-session-durable-turn",
+                &model_fixture_selection(),
+            )
+            .await
+            .expect("prompt second session");
+        let settled_b = client
+            .wait(&session_b, Duration::from_secs(15))
+            .await
+            .expect("wait for second session turn");
+        assert_eq!(settled_b["state"]["running"], false);
+
+        let refreshed = client
+            .get_project(&project_id)
+            .await
+            .expect("read project session list");
+        assert_eq!(
+            refreshed.recent_session_ids,
+            vec![session_b.clone(), session_a.clone()]
+        );
+        client.close().await.expect("close first private client");
+
+        let history_a = collect_session_history_via_transport(&first_private, &session_a).await;
+        let history_b = collect_session_history_via_transport(&first_private, &session_b).await;
+        assert!(
+            history_a
+                .iter()
+                .any(|event| event.to_string().contains("first-session-durable-turn")),
+            "session A history missing turn: {history_a:?}"
+        );
+        assert!(
+            history_b
+                .iter()
+                .any(|event| event.to_string().contains("second-session-durable-turn")),
+            "session B history missing turn: {history_b:?}"
+        );
+        (
+            session_b,
+            refreshed.recent_session_ids,
+            history_a,
+            history_b,
+        )
+    });
+
+    drop(first_private);
+    assert!(!connection.exists());
+    wait_until(
+        || processes_have_exited(&[first_pids.0, first_pids.1]),
+        "first private Host process exit",
+    );
+    assert!(!root.join("runs").exists());
+
+    let second_private = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_history_local_config(runtime.clone(), project_dir.clone(), 102),
+    )
+    .expect("start second private Host on the same METIS_HOME");
+    assert_eq!(
+        second_private.ownership(),
+        LocalHostOwnership::DesktopPrivate
+    );
+    let second_published = assert_connection(&connection, "private", Some(102_000));
+    let second_pids = connection_process_ids(&second_published);
+    assert_fixed_layout(&root, &home);
+    assert_eq!(second_private.project().project_id, project_id);
+    assert_eq!(second_private.project().recent_session_ids, expected_recent);
+    assert_eq!(second_private.session_id(), session_b);
+    async_runtime.block_on(async {
+        assert_preserved_history_prefix(
+            &collect_session_history_via_transport(&second_private, &session_a).await,
+            &history_a,
+        );
+        assert_preserved_history_prefix(
+            &collect_session_history_via_transport(&second_private, &session_b).await,
+            &history_b,
+        );
+    });
+
+    drop(second_private);
+    assert!(!connection.exists());
+    wait_until(
+        || processes_have_exited(&[second_pids.0, second_pids.1]),
+        "second private Host process exit",
+    );
+
+    let service = Headless::start(
+        &DshSupervisor::system(),
+        &host_history_headless_config(runtime.clone(), 103),
+    )
+    .expect("start service Host on the same METIS_HOME");
+    assert_connection(&connection, "service", Some(103_000));
+    assert_fixed_layout(&root, &home);
+
+    let mut attached = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_history_local_config(runtime, project_dir, 104),
+    )
+    .expect("attach desktop to service Host");
+    assert_eq!(
+        attached.ownership(),
+        LocalHostOwnership::Attached(HostMode::Service)
+    );
+    assert_eq!(attached.project().project_id, project_id);
+    assert_eq!(attached.project().recent_session_ids, expected_recent);
+    assert_eq!(attached.session_id(), session_b);
+    async_runtime.block_on(async {
+        assert_preserved_history_prefix(
+            &collect_session_history_via_transport(&attached, &session_a).await,
+            &history_a,
+        );
+        assert_preserved_history_prefix(
+            &collect_session_history_via_transport(&attached, &session_b).await,
+            &history_b,
+        );
+    });
+
+    attached.shutdown().expect("detach from service Host");
+    assert_connection(&connection, "service", Some(103_000));
+    drop(service);
+    assert!(!connection.exists());
+    assert!(!root.join("runs").exists());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn host_history_service_restart_recovers_history_and_settles_pending_approval() {
+    let directory = TestDirectory::new("host-history-service-approval");
+    let project_dir = directory.path.join("project");
+    fs::create_dir_all(&project_dir).expect("create project directory");
+    let root = directory.path.join("metis-home");
+    let home = root.join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let runtime = host_history_runtime_config(&directory, home.clone(), &["approval-fixture.js"]);
+    let async_runtime = tokio::runtime::Runtime::new().expect("create test async runtime");
+
+    let service = Headless::start(
+        &DshSupervisor::system(),
+        &host_history_headless_config(runtime.clone(), 201),
+    )
+    .expect("start service Host with approval fixture");
+    let published = assert_connection(&connection, "service", Some(201_000));
+
+    let mut desktop = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_history_local_config(runtime.clone(), project_dir.clone(), 202),
+    )
+    .expect("attach desktop before service restart");
+    assert_eq!(
+        desktop.ownership(),
+        LocalHostOwnership::Attached(HostMode::Service)
+    );
+    assert_fixed_layout(&root, &home);
+    let project_id = desktop.project().project_id.clone();
+    let session_id = desktop.session_id().to_owned();
+    let request_id = "service-restart-approval-request";
+
+    let stale_approval = async_runtime.block_on(async {
+        let mut client = DshClient::connect(
+            published["authUrl"].as_str().expect("authUrl"),
+            DshClientConfig::default(),
+        )
+        .await
+        .expect("connect to service Host");
+        client
+            .rename_session(&session_id, "before-service-restart")
+            .await
+            .expect("rename session before restart");
+        let mut follow = client
+            .follow(&session_id)
+            .await
+            .expect("follow session before restart");
+        let mut journal = SessionJournal::new(&session_id);
+        journal
+            .apply(&next_snapshot(&mut follow).await)
+            .expect("apply baseline snapshot");
+        client
+            .prompt(&session_id, request_id, "METIS_TEST_APPROVAL")
+            .await
+            .expect("trigger pending approval");
+        let approval = next_approval(&mut client).await;
+        apply_through(&mut follow, &mut journal, "approval/asked").await;
+        follow.cancel();
+        client.close().await.expect("close client before restart");
+        approval
+    });
+
+    desktop.shutdown().expect("detach before service restart");
+    drop(service);
+    assert!(!connection.exists());
+
+    let restarted_service = Headless::start(
+        &DshSupervisor::system(),
+        &host_history_headless_config(runtime.clone(), 203),
+    )
+    .expect("restart service Host on the same METIS_HOME");
+    let restarted_published = assert_connection(&connection, "service", Some(203_000));
+    assert_fixed_layout(&root, &home);
+
+    let mut reattached = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_history_local_config(runtime, project_dir, 204),
+    )
+    .expect("re-attach desktop after service restart");
+    assert_eq!(
+        reattached.ownership(),
+        LocalHostOwnership::Attached(HostMode::Service)
+    );
+    assert_eq!(reattached.project().project_id, project_id);
+    assert_eq!(
+        reattached.project().recent_session_ids,
+        vec![session_id.clone()]
+    );
+    assert_eq!(reattached.session_id(), session_id);
+
+    async_runtime.block_on(async {
+        let client = DshClient::connect(
+            restarted_published["authUrl"]
+                .as_str()
+                .expect("restarted authUrl"),
+            DshClientConfig::default(),
+        )
+        .await
+        .expect("connect to restarted service Host");
+        let state = client
+            .state(&session_id)
+            .await
+            .expect("read passive state after service restart");
+        assert_eq!(state["active"], false);
+        assert_eq!(state["running"], false);
+        assert_eq!(state["pendingInput"], serde_json::json!([]));
+
+        let mut transport = reattached.spawn_transport();
+        let (_client_id, snapshot, mut events) = open_transport_snapshot(&mut transport).await;
+        assert_eq!(snapshot["assistantStream"]["revision"], 0);
+        assert!(snapshot["assistantStream"].get("activeAttempt").is_none());
+
+        let mut journal = SessionJournal::new(&session_id);
+        let history = journal
+            .apply(&snapshot)
+            .expect("apply restarted snapshot")
+            .into_events();
+        assert!(
+            history.iter().any(|event| event["type"] == "session/title"
+                && event["data"]["title"] == "before-service-restart"),
+            "missing durable title in restarted history: {history:?}"
+        );
+        assert_eq!(
+            logical_prompt_event_ids(history.iter(), request_id).len(),
+            1,
+            "history: {history:?}"
+        );
+        assert_eq!(
+            history
+                .iter()
+                .filter(|event| event["type"] == "approval/asked")
+                .count(),
+            1
+        );
+        let decided: Vec<_> = history
+            .iter()
+            .filter(|event| event["type"] == "approval/decided")
+            .collect();
+        assert_eq!(decided.len(), 1, "history: {history:?}");
+        assert_eq!(decided[0]["data"]["outcome"], "unavailable");
+
+        // Confirm no stale approval waterfall is fabricated on the restarted Host.
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(250), events.recv()).await
+        {
+            assert!(
+                !matches!(event, TransportEvent::Host(HostEvent::Approval(_))),
+                "restarted Host must not fabricate an unpersisted live approval: {event:?}"
+            );
+        }
+
+        let error = client
+            .answer(&stale_approval, ApprovalOutcome::AllowedOnce)
+            .await
+            .expect_err("stale approval from before restart must be rejected");
+        assert!(matches!(error, ClientError::Protocol(_)));
+
+        transport.close_and_join();
+        client.close().await.expect("close restarted client");
+    });
+
+    reattached.shutdown().expect("detach after restart check");
+    drop(restarted_service);
+    assert!(!connection.exists());
+    assert!(!root.join("runs").exists());
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn host_history_service_restart_recovers_history_and_drops_live_turn_and_job() {
+    let directory = TestDirectory::new("host-history-service-live-job");
+    let project_dir = directory.path.join("project");
+    fs::create_dir_all(&project_dir).expect("create project directory");
+    let root = directory.path.join("metis-home");
+    let home = root.join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let runtime = host_history_runtime_config(&directory, home.clone(), &["restart-fixture.js"]);
+    let async_runtime = tokio::runtime::Runtime::new().expect("create test async runtime");
+
+    let service = Headless::start(
+        &DshSupervisor::system(),
+        &host_history_headless_config(runtime.clone(), 211),
+    )
+    .expect("start service Host with restart fixture");
+    let published = assert_connection(&connection, "service", Some(211_000));
+
+    let mut desktop = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_history_local_config(runtime.clone(), project_dir.clone(), 212),
+    )
+    .expect("attach desktop to live-job service Host");
+    assert_fixed_layout(&root, &home);
+    let project_id = desktop.project().project_id.clone();
+    let session_id = desktop.session_id().to_owned();
+
+    let (bash_pid, registered_job_id) = async_runtime.block_on(async {
+        let client = DshClient::connect(
+            published["authUrl"].as_str().expect("authUrl"),
+            DshClientConfig::default(),
+        )
+        .await
+        .expect("connect to live-job service Host");
+        client
+            .prompt(&session_id, "service-live-work", "METIS_RESTART_LIVE")
+            .await
+            .expect("start live turn and background job");
+        let bash_pid = wait_for_job_pid(&project_dir, String::new);
+
+        let mut transport = desktop.spawn_transport();
+        let (_client_id, mut snapshot, mut events) = open_transport_snapshot(&mut transport).await;
+        // Wait until both the job registration and live assistant stream chunk are active.
+        let mut live_ready = snapshot["assistantStream"]["activeAttempt"]
+            .to_string()
+            .contains("METIS_LIVE_CHUNK");
+        while !live_ready {
+            match next_transport_event(&mut events, "live stream delta").await {
+                TransportEvent::FollowFrame(frame) => {
+                    if frame.to_string().contains("METIS_LIVE_CHUNK") {
+                        live_ready = true;
+                    }
+                }
+                TransportEvent::Closed { reason } => {
+                    panic!("transport closed while waiting for live output: {reason:?}");
+                }
+                _ => {}
+            }
+        }
+        transport.close_and_join();
+
+        let mut live_follow = client
+            .follow(&session_id)
+            .await
+            .expect("read active live-work snapshot");
+        snapshot = next_snapshot(&mut live_follow).await;
+        let mut journal = SessionJournal::new(&session_id);
+        let live_events = journal
+            .apply(&snapshot)
+            .expect("apply live-work snapshot")
+            .into_events();
+        let registered = live_events
+            .iter()
+            .find(|event| event["type"] == "job/registered")
+            .expect("job/registered event present");
+        let registered_job_id = registered["data"]["jobId"]
+            .as_str()
+            .expect("jobId string")
+            .to_owned();
+        assert!(snapshot["assistantStream"]["activeAttempt"].is_object());
+        assert!(
+            snapshot["assistantStream"]["activeAttempt"]
+                .to_string()
+                .contains("METIS_LIVE_CHUNK")
+        );
+        let running = client.state(&session_id).await.expect("read running state");
+        assert_eq!(running["running"], true);
+        live_follow.cancel();
+        client.close().await.expect("close live-work client");
+        (bash_pid, registered_job_id)
+    });
+
+    desktop.shutdown().expect("detach desktop before restart");
+    drop(service);
+    assert!(!connection.exists());
+    wait_until(
+        || processes_have_exited(&[bash_pid]),
+        "background bash job exit on service Host stop",
+    );
+
+    let restarted = Headless::start(
+        &DshSupervisor::system(),
+        &host_history_headless_config(runtime.clone(), 213),
+    )
+    .expect("restart live-job service Host");
+    let restarted_published = assert_connection(&connection, "service", Some(213_000));
+    assert_fixed_layout(&root, &home);
+
+    let mut reattached = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_history_local_config(runtime, project_dir, 214),
+    )
+    .expect("re-attach after live-job service restart");
+    assert_eq!(reattached.project().project_id, project_id);
+    assert_eq!(
+        reattached.project().recent_session_ids,
+        vec![session_id.clone()]
+    );
+
+    async_runtime.block_on(async {
+        let client = DshClient::connect(
+            restarted_published["authUrl"]
+                .as_str()
+                .expect("restarted authUrl"),
+            DshClientConfig::default(),
+        )
+        .await
+        .expect("connect after live-job service restart");
+        let cold_state = client
+            .state(&session_id)
+            .await
+            .expect("read cold state after service restart");
+        assert_eq!(cold_state["active"], false);
+        assert_eq!(cold_state["running"], false);
+
+        let mut transport = reattached.spawn_transport();
+        let (_client_id, snapshot, _events) = open_transport_snapshot(&mut transport).await;
+        assert_eq!(snapshot["assistantStream"]["revision"], 0);
+        assert!(snapshot["assistantStream"].get("activeAttempt").is_none());
+
+        let mut journal = SessionJournal::new(&session_id);
+        let history = journal
+            .apply(&snapshot)
+            .expect("apply settled live-work history")
+            .into_events();
+        let registrations: Vec<_> = history
+            .iter()
+            .filter(|event| event["type"] == "job/registered")
+            .collect();
+        assert_eq!(registrations.len(), 1, "history: {history:?}");
+        assert_eq!(registrations[0]["data"]["jobId"], registered_job_id);
+        assert!(
+            history
+                .iter()
+                .filter(|event| matches!(
+                    event["type"].as_str(),
+                    Some("assistant/message" | "assistant/attempt")
+                ))
+                .any(|event| event.to_string().contains("METIS_LIVE_CHUNK")),
+            "settled history must retain delivered output: {history:?}"
+        );
+        let quiescent_state = client
+            .state(&session_id)
+            .await
+            .expect("read resumed state after service restart");
+        assert_eq!(quiescent_state["running"], false);
+        transport.close_and_join();
+        client
+            .close()
+            .await
+            .expect("close restarted live-job client");
+    });
+
+    reattached
+        .shutdown()
+        .expect("detach after live-job restart");
+    drop(restarted);
+    assert!(!connection.exists());
+    assert!(!root.join("runs").exists());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn host_history_desktop_reattach_restores_live_stream_and_pending_approval() {
+    let directory = TestDirectory::new("host-history-desktop-reattach");
+    let project_dir = directory.path.join("project");
+    fs::create_dir_all(&project_dir).expect("create project directory");
+    let root = directory.path.join("metis-home");
+    let home = root.join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let runtime = host_history_runtime_config(
+        &directory,
+        home.clone(),
+        &["model-fixture.js", "approval-fixture.js"],
+    );
+    let async_runtime = tokio::runtime::Runtime::new().expect("create test async runtime");
+
+    let service = Headless::start(
+        &DshSupervisor::system(),
+        &host_history_headless_config(runtime.clone(), 301),
+    )
+    .expect("start service Host for desktop re-attach");
+    let published = assert_connection(&connection, "service", Some(301_000));
+
+    let mut desktop_1 = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_history_local_config(runtime.clone(), project_dir.clone(), 302),
+    )
+    .expect("attach first desktop client");
+    assert_eq!(
+        desktop_1.ownership(),
+        LocalHostOwnership::Attached(HostMode::Service)
+    );
+    assert_fixed_layout(&root, &home);
+    let project_id = desktop_1.project().project_id.clone();
+    let session_approval = desktop_1.session_id().to_owned();
+
+    let (session_live, expected_recent) = async_runtime.block_on(async {
+        let client = DshClient::connect(
+            published["authUrl"].as_str().expect("authUrl"),
+            DshClientConfig::default(),
+        )
+        .await
+        .expect("connect helper client");
+        let session_live = client
+            .create_session(&project_id)
+            .await
+            .expect("create live-stream session");
+        let refreshed = client
+            .get_project(&project_id)
+            .await
+            .expect("read project session list");
+        client.close().await.expect("close helper client");
+        (session_live, refreshed.recent_session_ids)
+    });
+    assert_eq!(
+        expected_recent,
+        vec![session_live.clone(), session_approval.clone()]
+    );
+
+    // Part 1: Hold an active streaming turn, disconnect Desktop 1, then re-attach Desktop 2.
+    async_runtime.block_on(async {
+        let mut transport_1 = desktop_1.project_client().spawn_transport(&session_live);
+        let (_client_id, _snapshot, mut events_1) = open_transport_snapshot(&mut transport_1).await;
+        transport_1
+            .commands()
+            .send(TransportCommand::Prompt {
+                request_id: "reattach-live-stream-req".to_owned(),
+                text: "METIS_MODEL_HOLD reattach-live-marker".to_owned(),
+                selection: Some(model_fixture_selection()),
+            })
+            .await
+            .expect("send held streaming prompt");
+        loop {
+            match next_transport_event(&mut events_1, "held stream delta on Desktop 1").await {
+                TransportEvent::FollowFrame(frame)
+                    if frame["type"] == "assistant-stream"
+                        && frame.to_string().contains("reattach-live-marker") =>
+                {
+                    break;
+                }
+                TransportEvent::CommandFailed {
+                    operation, error, ..
+                } => panic!("held prompt failed ({operation}): {error}"),
+                TransportEvent::Closed { reason } => {
+                    panic!("Desktop 1 closed before stream delta: {reason:?}");
+                }
+                _ => {}
+            }
+        }
+        transport_1.close_and_join();
+    });
+    desktop_1.shutdown().expect("disconnect Desktop 1");
+    assert_connection(&connection, "service", Some(301_000));
+
+    let mut desktop_2 = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_history_local_config(runtime.clone(), project_dir.clone(), 303),
+    )
+    .expect("re-attach Desktop 2 while turn is live");
+    assert_eq!(
+        desktop_2.ownership(),
+        LocalHostOwnership::Attached(HostMode::Service)
+    );
+    assert_eq!(desktop_2.project().project_id, project_id);
+    assert_eq!(desktop_2.project().recent_session_ids, expected_recent);
+    assert_eq!(desktop_2.session_id(), session_live);
+
+    async_runtime.block_on(async {
+        let mut transport_2 = desktop_2.spawn_transport();
+        let (_client_id, snapshot, mut events_2) = open_transport_snapshot(&mut transport_2).await;
+        let active = &snapshot["assistantStream"]["activeAttempt"];
+        assert!(
+            active.is_object() && active.to_string().contains("reattach-live-marker"),
+            "re-attached Desktop 2 must observe the active live stream: {snapshot}"
+        );
+        let mut journal = SessionJournal::new(&session_live);
+        journal
+            .apply(&snapshot)
+            .expect("apply live re-attach snapshot");
+
+        // Release the held turn and verify live completion arrives on Desktop 2.
+        fs::write(project_dir.join("metis-test-model.release"), "go")
+            .expect("release held model fixture");
+        loop {
+            match next_transport_event(&mut events_2, "live assistant completion on Desktop 2")
+                .await
+            {
+                TransportEvent::FollowFrame(frame) => {
+                    let appended = journal
+                        .apply(&frame)
+                        .expect("apply live completion frame")
+                        .into_events();
+                    if appended.iter().any(|event| {
+                        event["type"] == "assistant/message"
+                            && event.to_string().contains("reattach-live-marker")
+                    }) {
+                        break;
+                    }
+                }
+                TransportEvent::Closed { reason } => {
+                    panic!("Desktop 2 closed before turn completed: {reason:?}");
+                }
+                _ => {}
+            }
+        }
+        transport_2.close_and_join();
+    });
+
+    // Part 2: Leave a pending approval open on Desktop 2, disconnect, then re-attach Desktop 3 and answer it.
+    let (approval_client_before, approval_event_before) = async_runtime.block_on(async {
+        let mut transport_2 = desktop_2
+            .project_client()
+            .spawn_transport(&session_approval);
+        let (client_id, snapshot, mut events_2) = open_transport_snapshot(&mut transport_2).await;
+        let mut journal = SessionJournal::new(&session_approval);
+        journal
+            .apply(&snapshot)
+            .expect("apply approval baseline snapshot");
+        transport_2
+            .commands()
+            .send(TransportCommand::Prompt {
+                request_id: "reattach-pending-approval-req".to_owned(),
+                text: "METIS_TEST_APPROVAL_CANCEL".to_owned(),
+                selection: None,
+            })
+            .await
+            .expect("send pending approval prompt");
+        let mut approval_id = None;
+        let mut saw_asked = false;
+        while approval_id.is_none() || !saw_asked {
+            match next_transport_event(&mut events_2, "pending approval before disconnect").await {
+                TransportEvent::Host(HostEvent::Approval(approval)) => {
+                    assert_eq!(approval.agent_id, session_approval);
+                    approval_id = Some(approval.event_id);
+                }
+                TransportEvent::FollowFrame(frame) => {
+                    let appended = journal
+                        .apply(&frame)
+                        .expect("apply approval frame")
+                        .into_events();
+                    if appended
+                        .iter()
+                        .any(|event| event["type"] == "approval/asked")
+                    {
+                        saw_asked = true;
+                    }
+                }
+                TransportEvent::CommandFailed {
+                    operation, error, ..
+                } => panic!("approval prompt failed ({operation}): {error}"),
+                TransportEvent::Closed { reason } => {
+                    panic!("Desktop 2 closed before approval arrived: {reason:?}");
+                }
+                _ => {}
+            }
+        }
+        transport_2.close_and_join();
+        (client_id, approval_id.expect("approval event id"))
+    });
+
+    desktop_2.shutdown().expect("disconnect Desktop 2");
+    assert_connection(&connection, "service", Some(301_000));
+
+    let mut desktop_3 = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_history_local_config(runtime, project_dir, 304),
+    )
+    .expect("re-attach Desktop 3 while approval is pending");
+    assert_eq!(
+        desktop_3.ownership(),
+        LocalHostOwnership::Attached(HostMode::Service)
+    );
+    assert_eq!(desktop_3.project().project_id, project_id);
+    assert_eq!(desktop_3.project().recent_session_ids, expected_recent);
+
+    async_runtime.block_on(async {
+        let mut transport_3 = desktop_3
+            .project_client()
+            .spawn_transport(&session_approval);
+        let mut events_3 = transport_3.take_events().expect("take Desktop 3 events");
+        let mut client_id_3 = None;
+        let mut snapshot = None;
+        let mut reattached_approval = None;
+        while client_id_3.is_none() || snapshot.is_none() || reattached_approval.is_none() {
+            match next_transport_event(&mut events_3, "re-attached approval state on Desktop 3")
+                .await
+            {
+                TransportEvent::Connected { client_id } => {
+                    assert_ne!(client_id, approval_client_before);
+                    client_id_3 = Some(client_id);
+                }
+                TransportEvent::FollowFrame(frame) if frame["type"] == "snapshot" => {
+                    snapshot = Some(frame);
+                }
+                TransportEvent::Host(HostEvent::Approval(approval)) => {
+                    reattached_approval = Some(approval);
+                }
+                TransportEvent::Closed { reason } => {
+                    panic!("Desktop 3 closed during approval re-attach: {reason:?}");
+                }
+                _ => {}
+            }
+        }
+        let client_id_3 = client_id_3.expect("Desktop 3 client id");
+        let snapshot = snapshot.expect("Desktop 3 snapshot");
+        let approval = reattached_approval.expect("Desktop 3 pending approval");
+        assert_eq!(approval.client_id, client_id_3);
+        assert_eq!(approval.agent_id, session_approval);
+        assert_eq!(approval.event_id, approval_event_before);
+
+        let mut journal = SessionJournal::new(&session_approval);
+        let history = journal
+            .apply(&snapshot)
+            .expect("apply Desktop 3 snapshot")
+            .into_events();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|event| event["type"] == "approval/asked")
+                .count(),
+            1
+        );
+        assert_eq!(
+            history
+                .iter()
+                .filter(|event| event["type"] == "approval/decided")
+                .count(),
+            0
+        );
+
+        transport_3
+            .commands()
+            .send(TransportCommand::Answer {
+                request: approval,
+                outcome: ApprovalOutcome::AllowedOnce,
+            })
+            .await
+            .expect("answer re-attached approval from Desktop 3");
+
+        loop {
+            match next_transport_event(&mut events_3, "approval/decided on Desktop 3").await {
+                TransportEvent::FollowFrame(frame) => {
+                    let appended = journal
+                        .apply(&frame)
+                        .expect("apply approval decision frame")
+                        .into_events();
+                    if let Some(decided) = appended
+                        .iter()
+                        .find(|event| event["type"] == "approval/decided")
+                    {
+                        assert_eq!(decided["data"]["outcome"], "allowed-once");
+                        break;
+                    }
+                }
+                TransportEvent::CommandFailed {
+                    operation, error, ..
+                } => panic!("answering re-attached approval failed ({operation}): {error}"),
+                TransportEvent::Closed { reason } => {
+                    panic!("Desktop 3 closed before approval decided: {reason:?}");
+                }
+                _ => {}
+            }
+        }
+        transport_3.close_and_join();
+    });
+
+    desktop_3.shutdown().expect("detach Desktop 3");
+    assert_connection(&connection, "service", Some(301_000));
+    drop(service);
+    assert!(!connection.exists());
+    assert!(!root.join("runs").exists());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn host_history_pagination_across_host_restart() {
+    let directory = TestDirectory::new("host-history-pagination");
+    let project_dir = directory.path.join("project");
+    fs::create_dir_all(&project_dir).expect("create project directory");
+    let root = directory.path.join("metis-home");
+    let home = root.join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let runtime = host_history_runtime_config(&directory, home.clone(), &["model-fixture.js"]);
+    let async_runtime = tokio::runtime::Runtime::new().expect("create test async runtime");
+
+    let private = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_history_local_config(runtime.clone(), project_dir.clone(), 401),
+    )
+    .expect("start private Host for pagination seed");
+    let published = assert_connection(&connection, "private", Some(401_000));
+    assert_fixed_layout(&root, &home);
+    let project_id = private.project().project_id.clone();
+    let session_id = private.session_id().to_owned();
+
+    let markers = [
+        "PAGINATION_TURN_1",
+        "PAGINATION_TURN_2",
+        "PAGINATION_TURN_3",
+        "PAGINATION_TURN_4",
+    ];
+    let baseline_history = async_runtime.block_on(async {
+        let client = DshClient::connect(
+            published["authUrl"].as_str().expect("authUrl"),
+            DshClientConfig::default(),
+        )
+        .await
+        .expect("connect to seed pagination history");
+        for (index, marker) in markers.iter().enumerate() {
+            client
+                .prompt_with_selection(
+                    &session_id,
+                    &format!("pagination-req-{index}"),
+                    marker,
+                    &model_fixture_selection(),
+                )
+                .await
+                .expect("send pagination turn");
+            let settled = client
+                .wait(&session_id, Duration::from_secs(15))
+                .await
+                .expect("wait for pagination turn");
+            assert_eq!(settled["state"]["running"], false);
+        }
+        client.close().await.expect("close seed client");
+        collect_session_history_via_transport(&private, &session_id).await
+    });
+    let expected_seqs: Vec<i64> = baseline_history
+        .iter()
+        .map(|event| event["seq"].as_i64().expect("baseline seq"))
+        .collect();
+    assert_eq!(
+        expected_seqs,
+        (0..i64::try_from(baseline_history.len()).expect("len fits i64")).collect::<Vec<_>>()
+    );
+
+    drop(private);
+    assert!(!connection.exists());
+
+    let service = Headless::start(
+        &DshSupervisor::system(),
+        &host_history_headless_config(runtime.clone(), 402),
+    )
+    .expect("restart as service Host for pagination check");
+    let service_published = assert_connection(&connection, "service", Some(402_000));
+    assert_fixed_layout(&root, &home);
+
+    let mut attached = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_history_local_config(runtime, project_dir, 403),
+    )
+    .expect("attach to restarted service Host");
+    assert_eq!(attached.project().project_id, project_id);
+    assert_eq!(attached.session_id(), session_id);
+
+    async_runtime.block_on(async {
+        // 1. Paginate through SessionTransport + SessionJournal::prepend_page.
+        let mut transport = attached
+            .project_client()
+            .spawn_transport_with_limit(&session_id, 2);
+        let (_client_id, snapshot, _events) = open_transport_snapshot(&mut transport).await;
+        assert_eq!(snapshot["hasMore"], true);
+        let mut journal = SessionJournal::new(&session_id);
+        let mut transport_history = journal
+            .apply(&snapshot)
+            .expect("apply limited transport snapshot")
+            .into_events();
+        let cursor = journal.cursor().expect("snapshot cursor");
+        let mut page_count = 0;
+        while journal.has_more() {
+            page_count += 1;
+            assert!(page_count < 100, "transport pagination did not terminate");
+            let before = journal.window_start();
+            let page = transport
+                .request_page(cursor, before)
+                .expect("enqueue session/page request")
+                .await
+                .expect("session/page reply received")
+                .expect("session/page succeeded");
+            let older = journal
+                .prepend_page(&page)
+                .expect("prepend contiguous page");
+            assert!(!older.is_empty(), "older page must advance the window");
+            transport_history.splice(0..0, older);
+        }
+        assert!(page_count >= 1);
+        assert_eq!(journal.window_start(), Some(0));
+        assert_eq!(
+            transport_history
+                .iter()
+                .map(|event| event["seq"].as_i64().expect("paginated seq"))
+                .collect::<Vec<_>>(),
+            (0..=cursor).collect::<Vec<_>>()
+        );
+        assert_preserved_history_prefix(&transport_history, &baseline_history);
+        let marker_positions: Vec<usize> = markers
+            .iter()
+            .map(|marker| {
+                transport_history
+                    .iter()
+                    .position(|event| {
+                        event["type"] == "user/message" && event.to_string().contains(marker)
+                    })
+                    .unwrap_or_else(|| panic!("missing marker {marker}"))
+            })
+            .collect();
+        assert!(
+            marker_positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "markers out of chronological order: {marker_positions:?}"
+        );
+        transport.close_and_join();
+
+        // 2. Also verify direct DshClient::follow_with_limit + session_page pagination.
+        let client = DshClient::connect(
+            service_published["authUrl"]
+                .as_str()
+                .expect("service authUrl"),
+            DshClientConfig::default(),
+        )
+        .await
+        .expect("connect direct pagination client");
+        let mut follow = client
+            .follow_with_limit(&session_id, 1)
+            .await
+            .expect("open direct limited follow");
+        let direct_snapshot = next_snapshot(&mut follow).await;
+        assert_eq!(direct_snapshot["hasMore"], true);
+        let mut direct_journal = SessionJournal::new(&session_id);
+        let mut direct_history = direct_journal
+            .apply(&direct_snapshot)
+            .expect("apply direct limited snapshot")
+            .into_events();
+        let direct_cursor = direct_journal.cursor().expect("direct cursor");
+        while direct_journal.has_more() {
+            let before = direct_journal.window_start();
+            let page = client
+                .session_page(&session_id, direct_cursor, before)
+                .await
+                .expect("read direct older page");
+            let older = direct_journal
+                .prepend_page(&page)
+                .expect("prepend direct older page");
+            direct_history.splice(0..0, older);
+        }
+        assert_eq!(
+            direct_history
+                .iter()
+                .map(|event| event["seq"].as_i64().expect("direct seq"))
+                .collect::<Vec<_>>(),
+            (0..=direct_cursor).collect::<Vec<_>>()
+        );
+        assert_preserved_history_prefix(&direct_history, &baseline_history);
+        follow.cancel();
+        client
+            .close()
+            .await
+            .expect("close direct pagination client");
+    });
+
+    attached.shutdown().expect("detach after pagination");
+    drop(service);
+    assert!(!connection.exists());
+    assert!(!root.join("runs").exists());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn host_history_distinct_metis_homes_isolate_same_project() {
+    let directory = TestDirectory::new("host-history-isolation");
+    let shared_project = directory.path.join("shared-project");
+    fs::create_dir_all(&shared_project).expect("create shared project directory");
+
+    let root_a = directory.path.join("metis-home-a");
+    let home_a = root_a.join("host");
+    let conn_a = home_a.join(CONNECTION_FILE_NAME);
+    let runtime_a = host_history_runtime_config(&directory, home_a.clone(), &["model-fixture.js"]);
+
+    let root_b = directory.path.join("metis-home-b");
+    let home_b = root_b.join("host");
+    let conn_b = home_b.join(CONNECTION_FILE_NAME);
+    let runtime_b = host_history_runtime_config(&directory, home_b.clone(), &["model-fixture.js"]);
+
+    let async_runtime = tokio::runtime::Runtime::new().expect("create test async runtime");
+
+    let service_a = Headless::start(
+        &DshSupervisor::system(),
+        &host_history_headless_config(runtime_a.clone(), 501),
+    )
+    .expect("start Host A");
+    let published_a = assert_connection(&conn_a, "service", Some(501_000));
+
+    let mut local_a = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_history_local_config(runtime_a, shared_project.clone(), 502),
+    )
+    .expect("attach to Host A on shared project");
+    let mut local_b = LocalSession::start(
+        &DshSupervisor::system(),
+        &host_history_local_config(runtime_b, shared_project, 503),
+    )
+    .expect("start private Host B on the same project");
+    let published_b = assert_connection(&conn_b, "private", Some(503_000));
+
+    assert_fixed_layout(&root_a, &home_a);
+    assert_fixed_layout(&root_b, &home_b);
+    assert_ne!(
+        local_a.project().project_id,
+        local_b.project().project_id,
+        "distinct METIS_HOME instances must not share project identities"
+    );
+    assert_ne!(local_a.session_id(), local_b.session_id());
+
+    let project_a = local_a.project().project_id.clone();
+    let project_b = local_b.project().project_id.clone();
+    let primary_session_a = local_a.session_id().to_owned();
+    let primary_session_b = local_b.session_id().to_owned();
+
+    let extra_session_a = async_runtime.block_on(async {
+        let client_a = DshClient::connect(
+            published_a["authUrl"].as_str().expect("Host A authUrl"),
+            DshClientConfig::default(),
+        )
+        .await
+        .expect("connect to Host A");
+        let client_b = DshClient::connect(
+            published_b["authUrl"].as_str().expect("Host B authUrl"),
+            DshClientConfig::default(),
+        )
+        .await
+        .expect("connect to Host B");
+
+        client_a
+            .rename_session(&primary_session_a, "only-in-home-a")
+            .await
+            .expect("rename session A1");
+        client_a
+            .prompt_with_selection(
+                &primary_session_a,
+                "iso-a",
+                "ISOLATED_MARKER_HOME_A",
+                &model_fixture_selection(),
+            )
+            .await
+            .expect("prompt Host A");
+        assert_eq!(
+            client_a
+                .wait(&primary_session_a, Duration::from_secs(15))
+                .await
+                .expect("wait Host A")["state"]["running"],
+            false
+        );
+        let extra_session_a = client_a
+            .create_session(&project_a)
+            .await
+            .expect("create second session in Host A");
+
+        client_b
+            .rename_session(&primary_session_b, "only-in-home-b")
+            .await
+            .expect("rename session B1");
+        client_b
+            .prompt_with_selection(
+                &primary_session_b,
+                "iso-b",
+                "ISOLATED_MARKER_HOME_B",
+                &model_fixture_selection(),
+            )
+            .await
+            .expect("prompt Host B");
+        assert_eq!(
+            client_b
+                .wait(&primary_session_b, Duration::from_secs(15))
+                .await
+                .expect("wait Host B")["state"]["running"],
+            false
+        );
+
+        let info_a = client_a
+            .get_project(&project_a)
+            .await
+            .expect("read Host A project");
+        let info_b = client_b
+            .get_project(&project_b)
+            .await
+            .expect("read Host B project");
+        assert_eq!(
+            info_a.recent_session_ids,
+            vec![extra_session_a.clone(), primary_session_a.clone()]
+        );
+        assert_eq!(info_b.recent_session_ids, vec![primary_session_b.clone()]);
+        assert!(!info_a.recent_session_ids.contains(&primary_session_b));
+        assert!(!info_b.recent_session_ids.contains(&primary_session_a));
+        assert!(!info_b.recent_session_ids.contains(&extra_session_a));
+
+        let history_a = collect_session_history_via_transport(&local_a, &primary_session_a).await;
+        let history_b = collect_session_history_via_transport(&local_b, &primary_session_b).await;
+        let text_a = serde_json::to_string(&history_a).expect("serialize Host A history");
+        let text_b = serde_json::to_string(&history_b).expect("serialize Host B history");
+        assert!(text_a.contains("ISOLATED_MARKER_HOME_A"));
+        assert!(text_a.contains("only-in-home-a"));
+        assert!(!text_a.contains("ISOLATED_MARKER_HOME_B"));
+        assert!(!text_a.contains("only-in-home-b"));
+        assert!(text_b.contains("ISOLATED_MARKER_HOME_B"));
+        assert!(text_b.contains("only-in-home-b"));
+        assert!(!text_b.contains("ISOLATED_MARKER_HOME_A"));
+        assert!(!text_b.contains("only-in-home-a"));
+
+        client_a.close().await.expect("close Host A client");
+        client_b.close().await.expect("close Host B client");
+        extra_session_a
+    });
+
+    let sessions_paths_a = collect_paths_under(&root_a.join("sessions"));
+    let sessions_paths_b = collect_paths_under(&root_b.join("sessions"));
+    assert!(
+        sessions_paths_a
+            .iter()
+            .any(|path| path.contains(&primary_session_a)),
+        "root_a/sessions missing {primary_session_a}: {sessions_paths_a:?}"
+    );
+    assert!(
+        sessions_paths_a
+            .iter()
+            .any(|path| path.contains(&extra_session_a)),
+        "root_a/sessions missing {extra_session_a}: {sessions_paths_a:?}"
+    );
+    assert!(
+        !sessions_paths_a
+            .iter()
+            .any(|path| path.contains(&primary_session_b)),
+        "root_a/sessions leaked {primary_session_b}: {sessions_paths_a:?}"
+    );
+    assert!(
+        sessions_paths_b
+            .iter()
+            .any(|path| path.contains(&primary_session_b)),
+        "root_b/sessions missing {primary_session_b}: {sessions_paths_b:?}"
+    );
+    assert!(
+        !sessions_paths_b
+            .iter()
+            .any(|path| path.contains(&primary_session_a)),
+        "root_b/sessions leaked {primary_session_a}: {sessions_paths_b:?}"
+    );
+    assert!(
+        !sessions_paths_b
+            .iter()
+            .any(|path| path.contains(&extra_session_a)),
+        "root_b/sessions leaked {extra_session_a}: {sessions_paths_b:?}"
+    );
+
+    let workspace_a = fs::read_to_string(home_a.join("storages").join("workspace.json"))
+        .expect("read Host A workspace storage");
+    let workspace_b = fs::read_to_string(home_b.join("storages").join("workspace.json"))
+        .expect("read Host B workspace storage");
+    assert!(workspace_a.contains(&project_a));
+    assert!(!workspace_a.contains(&project_b));
+    assert!(workspace_b.contains(&project_b));
+    assert!(!workspace_b.contains(&project_a));
+
+    local_a.shutdown().expect("detach Host A");
+    local_b.shutdown().expect("stop private Host B");
+    assert!(!conn_b.exists());
+    assert!(conn_a.is_file());
+    drop(service_a);
+    assert!(!conn_a.exists());
+    assert!(!root_a.join("runs").exists());
+    assert!(!root_b.join("runs").exists());
 }

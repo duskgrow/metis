@@ -16,7 +16,7 @@ use std::{
 
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[path = "host_discovery.rs"]
 pub mod host_discovery;
@@ -509,6 +509,16 @@ impl LocalProjectClient {
         SessionTransport::spawn(&self.auth_url, session_id, self.config)
     }
 
+    /// Start a dedicated client generation with a caller-selected snapshot budget.
+    #[must_use]
+    pub fn spawn_transport_with_limit(
+        &self,
+        session_id: &str,
+        max_messages: u64,
+    ) -> SessionTransport {
+        SessionTransport::spawn_with_limit(&self.auth_url, session_id, max_messages, self.config)
+    }
+
     /// Open a project and select its most recent Session, creating one if needed.
     /// This is blocking; graphical callers run it on a background executor.
     pub fn open_project(&self, path: &Path) -> Result<(Project, String), LocalSessionError> {
@@ -575,6 +585,13 @@ pub enum TransportCommand {
     Cancel,
     /// Read the patch for a project already opened on this Host.
     GitDiff { request_id: u64, project_id: String },
+    /// Read an older durable Session page ending at inclusive `through_seq`.
+    /// Results are delivered on `reply` instead of the shared event stream.
+    SessionPage {
+        through_seq: i64,
+        before_seq: Option<i64>,
+        reply: oneshot::Sender<ClientResult<Value>>,
+    },
 }
 
 /// Ordered transport notifications. Frames retain the Host JSON unchanged.
@@ -629,6 +646,18 @@ impl SessionTransport {
     /// [`TransportEvent::Closed`] instead of panicking across the thread boundary.
     #[must_use]
     pub fn spawn(auth_url: &str, session_id: &str, config: DshClientConfig) -> Self {
+        Self::spawn_with_limit(auth_url, session_id, FOLLOW_MESSAGE_LIMIT, config)
+    }
+
+    /// Connect and follow `session_id` on a new thread with a caller-selected
+    /// snapshot message budget. Failures surface as [`TransportEvent::Closed`].
+    #[must_use]
+    pub fn spawn_with_limit(
+        auth_url: &str,
+        session_id: &str,
+        max_messages: u64,
+        config: DshClientConfig,
+    ) -> Self {
         let (command_sender, command_receiver) = mpsc::channel(COMMAND_CAPACITY);
         let (event_sender, event_receiver) = mpsc::channel(EVENT_CAPACITY);
         let (wake_sender, wake_receiver) = mpsc::channel(1);
@@ -647,6 +676,7 @@ impl SessionTransport {
                 Ok(runtime) => runtime.block_on(run(
                     &auth_url,
                     &session_id,
+                    max_messages,
                     config,
                     command_receiver,
                     &outbox,
@@ -674,6 +704,29 @@ impl SessionTransport {
     #[must_use]
     pub fn commands(&self) -> mpsc::Sender<TransportCommand> {
         self.commands.clone()
+    }
+
+    /// Request an older durable Session page at inclusive `through_seq` over
+    /// this transport's authenticated Host connection.
+    pub fn request_page(
+        &self,
+        through_seq: i64,
+        before_seq: Option<i64>,
+    ) -> ClientResult<oneshot::Receiver<ClientResult<Value>>> {
+        let (reply, receiver) = oneshot::channel();
+        self.commands
+            .try_send(TransportCommand::SessionPage {
+                through_seq,
+                before_seq,
+                reply,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::Transport {
+                    operation: "session/page",
+                },
+            })?;
+        Ok(receiver)
     }
 
     /// Take the ordered event stream exactly once, for the UI-thread bridge.
@@ -791,6 +844,12 @@ trait SessionCommands: Send + Sync + 'static {
         &self,
         project_id: &str,
     ) -> impl std::future::Future<Output = ClientResult<String>> + Send;
+    fn session_page(
+        &self,
+        session_id: &str,
+        through_seq: i64,
+        before_seq: Option<i64>,
+    ) -> impl std::future::Future<Output = ClientResult<Value>> + Send;
     fn close(self) -> impl std::future::Future<Output = ()> + Send;
 }
 
@@ -835,6 +894,15 @@ impl SessionCommands for DshClient {
         project_id: &str,
     ) -> impl std::future::Future<Output = ClientResult<String>> + Send {
         DshClient::git_diff(self, project_id)
+    }
+
+    fn session_page(
+        &self,
+        session_id: &str,
+        through_seq: i64,
+        before_seq: Option<i64>,
+    ) -> impl std::future::Future<Output = ClientResult<Value>> + Send {
+        DshClient::session_page(self, session_id, through_seq, before_seq)
     }
 
     async fn close(self) {
@@ -886,6 +954,7 @@ struct OpenedSession {
 async fn open_session(
     auth_url: &str,
     session_id: &str,
+    max_messages: u64,
     config: DshClientConfig,
     outbox: &Outbox,
     close: &mut watch::Receiver<bool>,
@@ -902,7 +971,7 @@ async fn open_session(
     };
     let host_events = client.take_events();
     let follow = match tokio::select! {
-        result = client.follow_with_limit(session_id, FOLLOW_MESSAGE_LIMIT) => result,
+        result = client.follow_with_limit(session_id, max_messages) => result,
         () = closed(close) => return None,
     } {
         Ok(follow) => follow,
@@ -941,12 +1010,22 @@ async fn close_with_reason(outbox: &Outbox, close: &mut watch::Receiver<bool>, e
 async fn run(
     auth_url: &str,
     session_id: &str,
+    max_messages: u64,
     config: DshClientConfig,
     commands: mpsc::Receiver<TransportCommand>,
     outbox: &Outbox,
     mut close: watch::Receiver<bool>,
 ) {
-    let Some(opened) = open_session(auth_url, session_id, config, outbox, &mut close).await else {
+    let Some(opened) = open_session(
+        auth_url,
+        session_id,
+        max_messages,
+        config,
+        outbox,
+        &mut close,
+    )
+    .await
+    else {
         return;
     };
     let (rpc_sender, rpc_receiver) = mpsc::channel(COMMAND_CAPACITY);
@@ -1010,6 +1089,10 @@ async fn pump<F: FrameStream, E: EventStream>(
                                 },
                                 TransportCommand::GitDiff { request_id, .. } => {
                                     TransportEvent::GitDiff { request_id, result: Err(error) }
+                                }
+                                TransportCommand::SessionPage { reply, .. } => {
+                                    let _ = reply.send(Err(error));
+                                    continue;
                                 }
                             };
                             if outbox.publish(event, close).await.is_err() {
@@ -1142,6 +1225,18 @@ async fn run_commands<C: SessionCommands>(
                     request_id,
                     result: client.git_diff(&project_id).await,
                 }),
+                TransportCommand::SessionPage {
+                    through_seq,
+                    before_seq,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        client
+                            .session_page(session_id, through_seq, before_seq)
+                            .await,
+                    );
+                    None
+                }
             };
         if let Some(event) = event
             && outbox.publish(event, close).await.is_err()
@@ -1388,6 +1483,26 @@ mod tests {
             async { Ok("diff --git a/a.txt b/a.txt".to_owned()) }
         }
 
+        fn session_page(
+            &self,
+            session_id: &str,
+            through_seq: i64,
+            before_seq: Option<i64>,
+        ) -> impl std::future::Future<Output = ClientResult<Value>> + Send {
+            self.state
+                .lock()
+                .expect("fake state")
+                .calls
+                .push(format!("page:{session_id}:{through_seq}:{before_seq:?}"));
+            async move {
+                Ok(json!({
+                    "cursor": through_seq,
+                    "hasMore": false,
+                    "records": [],
+                }))
+            }
+        }
+
         async fn close(self) {
             self.state.lock().expect("fake state").closed = true;
         }
@@ -1497,6 +1612,120 @@ mod tests {
             state.lock().expect("fake state").calls,
             ["git-diff:project-1"]
         );
+    }
+
+    #[tokio::test]
+    async fn host_history_worker_returns_session_page_with_its_cutoff_and_bounds() {
+        let (commands, state) = FakeCommands::recording();
+        let (command_sender, command_receiver) = mpsc::channel(2);
+        let (outbox, mut events, _wake) = outbox_channels(2);
+        let (_close_sender, close) = watch::channel(false);
+        let worker = tokio::spawn(run_worker(
+            commands,
+            "session-1".to_owned(),
+            command_receiver,
+            outbox,
+            close,
+        ));
+        let (reply, receiver) = oneshot::channel();
+        command_sender
+            .send(TransportCommand::SessionPage {
+                through_seq: 9,
+                before_seq: Some(6),
+                reply,
+            })
+            .await
+            .expect("send session page request");
+        drop(command_sender);
+        worker.await.expect("worker finishes");
+
+        let page = receiver
+            .await
+            .expect("page reply received")
+            .expect("page succeeds");
+        assert_eq!(page["cursor"], json!(9));
+        assert_eq!(page["hasMore"], json!(false));
+        assert!(
+            events.try_recv().is_err(),
+            "session page replies stay off the shared event stream"
+        );
+        assert_eq!(
+            state.lock().expect("fake state").calls,
+            ["page:session-1:9:Some(6)"]
+        );
+    }
+
+    #[tokio::test]
+    async fn host_history_page_request_reports_queue_full_without_blocking() {
+        let (command_sender, command_receiver) = mpsc::channel(32);
+        let (rpc_sender, rpc_receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let shutdown_sender = rpc_sender.clone();
+        let (outbox, mut events, _wake) = outbox_channels(64);
+        let (_close_sender, close) = watch::channel(false);
+        let worker = tokio::spawn(run_worker(
+            FakeCommands::pending(),
+            "session-1".to_owned(),
+            rpc_receiver,
+            outbox.clone(),
+            close.clone(),
+        ));
+        let follow = FakeFrames {
+            frames: VecDeque::from([Ok(Some(json!({ "type": "snapshot" })))]),
+        };
+        let mut pump_close = close.clone();
+        let pump_outbox = outbox.clone();
+        let pump = tokio::spawn(async move {
+            pump(
+                follow,
+                None::<HostEvents>,
+                command_receiver,
+                rpc_sender,
+                &pump_outbox,
+                &mut pump_close,
+            )
+            .await
+        });
+
+        command_sender
+            .send(prompt("blocking"))
+            .await
+            .expect("send blocking prompt");
+        let _ = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("snapshot arrives while worker is blocked");
+        for index in 0..COMMAND_CAPACITY {
+            command_sender
+                .send(prompt(&format!("queued-{index}")))
+                .await
+                .expect("fill worker queue");
+        }
+        let (reply, receiver) = oneshot::channel();
+        command_sender
+            .send(TransportCommand::SessionPage {
+                through_seq: 12,
+                before_seq: Some(8),
+                reply,
+            })
+            .await
+            .expect("send overflow page request");
+        let error = tokio::time::timeout(Duration::from_secs(1), receiver)
+            .await
+            .expect("page overflow resolves immediately")
+            .expect("reply channel stays open")
+            .expect_err("full worker queue rejects page request");
+        assert!(matches!(error, ClientError::CommandQueueFull));
+
+        drop(command_sender);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            shutdown_worker(worker, shutdown_sender),
+        )
+        .await
+        .expect("shutdown aborts stuck worker");
+        tokio::time::timeout(Duration::from_secs(5), pump)
+            .await
+            .expect("pump stops")
+            .expect("pump task joins");
     }
 
     #[tokio::test]
