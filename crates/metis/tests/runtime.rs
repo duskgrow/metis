@@ -238,8 +238,9 @@ fn assert_fixed_layout(root: &Path, home: &Path) {
     assert!(root.join(".metis-state-root").is_file());
     assert!(!home.join(".host.lock").exists());
     assert!(home.join("host-profile").is_dir());
-    assert!(home.join("cache").join("workspace.json").is_file());
-    assert!(!home.join("storages").exists());
+    assert!(home.join("storages").join("workspace.json").is_file());
+    assert!(home.join("cache").is_dir());
+    assert!(!home.join("cache").join("workspace.json").exists());
     assert!(root.join("credentials.yaml").is_file());
     assert!(!home.join(".credentials.yaml").exists());
     assert!(

@@ -192,7 +192,10 @@ test(
     );
     assert.equal(patch[0].config.path, credentials);
     assert.equal(patch[1].config.root, join(host.home, "sessions"));
+    assert.equal(patch[2].config.root, join(host.home, "storages"));
     assert.ok((await stat(join(host.home, "sessions"))).isDirectory());
+    assert.ok((await stat(join(host.home, "storages"))).isDirectory());
+    assert.ok((await stat(join(host.home, "cache"))).isDirectory());
   },
 );
 

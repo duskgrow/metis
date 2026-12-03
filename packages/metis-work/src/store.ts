@@ -2,8 +2,9 @@
  * Store location and configuration.
  *
  * Everything Metis owns on the host lives under a single root, `~/.metis`:
- * `work/<projectKey>/` for a ledger, `runs/` for workbench sessions,
- * `config.toml` for user-level policy. One root, semantic subdirectories.
+ * `config.toml` for user-level policy, `credentials.yaml` and `sessions/` for
+ * Host credentials and session history, `host/` for the unique Host home, and
+ * `work/<projectKey>/` for each project ledger. One root, semantic subdirectories.
  *
  * Runtime paths come from the user level and the environment only: a project
  * must not be able to redirect the lease log into a repository, where two

@@ -20,7 +20,7 @@
 
 同一 `METIS_HOME` 的桌面采用单实例、多窗口，所有窗口共享当前 Host。启动时优先接入已有 Host，没有运行中的 Host 时才启动桌面私有 Host。关闭非最后一个窗口不会停止共享 Host；关闭最后一个窗口或退出桌面时，由桌面启动的私有 Host 随之停止，已接入的常驻 Host 会继续运行。
 
-`METIS_HOME` 是唯一状态根，默认为 `~/.metis`。用户配置、Host 凭据与历史以及账本都保存在其中；Host home 固定为 `host/`，当前连接信息位于 `host/connection.json`，独占锁为 `host.lock`。使用不同的 `METIS_HOME` 可以并存隔离的开发和生产实例。
+`METIS_HOME` 是唯一状态根，默认为 `~/.metis`。根目录保存用户配置 `config.toml`、Host 凭据 `credentials.yaml`、会话历史 `sessions/`、工作账本 `work/<projectKey>/` 以及独占锁 `host.lock`；Host home 固定为 `host/`，其中 `host/connection.json` 记录当前连接信息，`host/storages/` 保存持久 Host 状态，`host/cache/` 为可清理缓存。使用不同的 `METIS_HOME` 可以并存隔离的开发和生产实例。
 
 使用 DeepSeek API 时，先在启动环境中设置 `DEEPSEEK_API_KEY`。Composer 从 Host 读取可用模型，并在发送时使用所选模型和 Effort。
 

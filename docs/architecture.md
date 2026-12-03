@@ -50,16 +50,19 @@ Metis 的唯一状态根是 `METIS_HOME`，默认为 `~/.metis`：
 ```
 ~/.metis/
   config.toml             用户级配置
-  host/                   唯一的 Host home，保存 dsh 配置、凭据、会话与历史
+  credentials.yaml        Host 凭据
+  sessions/               按项目归档的会话历史
+  host/                   唯一的 Host home（含 d-sh 运行时状态）
     connection.json       当前 Host 的连接地址与认证入口
+    storages/             持久 Host 存储（工作区元数据等）
+    cache/                可随时清理的临时缓存
   host.lock               所有 Host 启动方式共用的独占锁
   work/<projectKey>/      工作账本
-  cache/                  可以随时删除的中间产物
 ```
 
 Host 进程在启动 dsh 前获取 `host.lock`，获锁后先删除残留的 `connection.json`，就绪后原子发布新文件。正常停止时，Host 在仍持锁的情况下删除自己的连接文件，再释放锁；异常退出由操作系统释放锁。不同的 `METIS_HOME` 是隔离的开发、测试或生产实例，可以并存；同一状态根下的常驻 Host 与桌面私有 Host 共用 `host/`，不会同时运行。
 
-关闭非最后一个窗口只结束该窗口的客户端传输，不停止共享 Host；关闭最后一个窗口即退出桌面。桌面正常退出或崩溃时，仅由它启动的私有 Host 及其本地智能体随之停止，异常退出由 Rust 监督层回收进程树；再次启动可以复用同一 Host home 中的配置、凭据和历史。桌面接入的常驻 Host 不受客户端断开或桌面退出影响。
+关闭非最后一个窗口只结束该窗口的客户端传输，不停止共享 Host；关闭最后一个窗口即退出桌面。桌面正常退出或崩溃时，仅由它启动的私有 Host 及其本地智能体随之停止，异常退出由 Rust 监督层回收进程树；再次启动可以复用同一状态根中的配置、凭据、历史与 Host 存储。桌面接入的常驻 Host 不受客户端断开或桌面退出影响。
 
 无显示运行包通过 `bin/metis host` 启动常驻 Host。常驻服务以桌面同一 OS 用户运行，由 systemd、launchd、Windows 登录任务或显式 CLI 管理，桌面不安装或启动服务。Host 就绪后，标准输出仅发布 `host/connection.json` 的路径，不输出认证参数；该文件在 Unix 上仅当前用户可读写。SIGINT 与 SIGTERM 均进入同一应用级清理流程。
 

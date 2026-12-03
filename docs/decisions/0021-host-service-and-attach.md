@@ -23,11 +23,14 @@ ADR 0010 让本地工作台的每个界面使用独立的私有 Host，ADR 0020 
 ```
 ~/.metis/                 或 METIS_HOME 指定的目录
   config.toml             用户级配置
-  host/                   唯一的 Host home，保存 dsh 配置、凭据、会话与历史
+  credentials.yaml        Host 凭据
+  sessions/               按项目归档的会话历史
+  host/                   唯一的 Host home（含 dsh 运行时状态）
     connection.json       当前 Host 的连接地址与认证入口
+    storages/             持久 Host 存储（工作区元数据等）
+    cache/                可随时清理的临时缓存
   host.lock               常驻 Host 与桌面私有 Host 共用的独占锁
   work/<projectKey>/      工作账本
-  cache/                  可以随时删除的中间产物
 ```
 
 不再创建 `runs/`，也不再按窗口或按启动分配 Host home。无论 Host 由系统服务、显式 CLI 还是
@@ -64,7 +67,7 @@ Host 进程必须在启动 dsh 前获取 `METIS_HOME/host.lock`，并持有到�
 
 桌面正常退出或崩溃时，由它启动的私有 Host 及其本地智能体必须停止；Rust 监督层负责回收
 异常退出后的进程树。再次启动时，如果锁仍空闲，可以创建新的私有 Host，但继续使用同一个
-Host home 中的配置、凭据和历史。
+状态根中的配置、凭据、历史与 Host 存储。
 
 桌面接入已有 Host 时，退出桌面只断开客户端，不停止该 Host。常驻 Host 的生命周期独立于
 桌面，只能由它的服务管理器或显式 CLI 管理。
@@ -86,8 +89,8 @@ Host home 中的配置、凭据和历史。
 扩展 Harness 作为唯一主机运行时、公开插件边界和两种发布包的决定不变。ADR 0011 的 profile
 装配、认证和 Rust 监督边界也不变。
 
-ADR 0020 的单一 `METIS_HOME`、账本映射和缓存规则继续有效，其中 `runs/` 被移除并替换为
-稳定的 `METIS_HOME/host`。
+ADR 0020 的单一 `METIS_HOME` 与账本映射继续有效，可清理缓存归位于 `METIS_HOME/host/cache/`，
+持久 Host 存储位于 `METIS_HOME/host/storages/`，`runs/` 被移除并替换为稳定的 `METIS_HOME/host`。
 
 ## 影响
 
