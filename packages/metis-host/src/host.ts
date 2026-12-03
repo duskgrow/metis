@@ -110,6 +110,7 @@ async function main(): Promise<void> {
   const profileDir = join(canonicalHome, "host-profile");
   await mkdir(profileDir, { recursive: true });
   await mkdir(join(stateRoot, "sessions"), { recursive: true });
+  await mkdir(join(canonicalHome, "storages"), { recursive: true });
   await mkdir(join(canonicalHome, "cache"), { recursive: true });
   await writeFile(
     join(profileDir, "package.json"),
@@ -144,7 +145,7 @@ async function main(): Promise<void> {
           },
           {
             id: "storage-json",
-            config: { root: join(canonicalHome, "cache") },
+            config: { root: join(canonicalHome, "storages") },
           },
           {
             insert: [
