@@ -79,6 +79,11 @@ host-state-smoke: _js-install
     cargo nextest run -p metis --no-default-features --lib headless::tests
     cargo nextest run -p metis --no-default-features --test runtime host_state
 
+# Exercise Linux user-service behavior and CLI termination without invoking systemctl
+host-service-smoke:
+    cargo nextest run -p metis --no-default-features --bin metis service::tests
+    cargo nextest run -p metis --no-default-features --bin metis host_service_
+
 # Exercise service/private ownership, authenticated stop, concurrent starts and crash recovery
 host-daemon-smoke: host-state-smoke
     cargo nextest run -p metis --no-default-features --test runtime host_daemon

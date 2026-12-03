@@ -20,6 +20,13 @@ fn help_output() {
         &format!("{}.exe", env!("CARGO_PKG_NAME")),
         env!("CARGO_PKG_NAME"),
     );
+    // `service` is Linux-only and widens clap's command column. Canonicalize
+    // other platforms to the Linux output so one snapshot covers every OS.
+    #[cfg(not(target_os = "linux"))]
+    let stdout = stdout.replace(
+        "  host  Run a persistent Host without opening the workbench\n  help  Print this message or the help of the given subcommand(s)",
+        "  host     Run a persistent Host without opening the workbench\n  service  Manage the current user's Metis Host service\n  help     Print this message or the help of the given subcommand(s)",
+    );
     insta::assert_snapshot!(stdout);
 }
 

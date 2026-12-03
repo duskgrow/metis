@@ -6,6 +6,7 @@ use clap::{Args, Parser, Subcommand};
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
+    process::ExitCode,
     time::{Duration, SystemTime},
 };
 #[cfg(feature = "workbench")]
@@ -24,8 +25,15 @@ use gpui_kit::AppContext as _;
 
 #[cfg(feature = "design-probe")]
 mod design_probe;
+#[cfg(target_os = "linux")]
+mod service;
 #[cfg(feature = "workbench")]
 mod workbench;
+
+#[cfg(target_os = "linux")]
+const HOST_LOCK_CONFLICT_EXIT_CODE: u8 = service::HOST_LOCK_CONFLICT_EXIT_CODE;
+#[cfg(not(target_os = "linux"))]
+const HOST_LOCK_CONFLICT_EXIT_CODE: u8 = 75;
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -41,6 +49,12 @@ enum CliCommand {
         about = "Run a persistent Host without opening the workbench"
     )]
     Host(HostArgs),
+    #[cfg(target_os = "linux")]
+    #[command(
+        name = "service",
+        about = "Manage the current user's Metis Host service"
+    )]
+    Service(service::ServiceArgs),
     #[command(name = "__dsh-watchdog", hide = true)]
     DshWatchdog(WatchdogArgs),
     #[cfg(feature = "design-probe")]
@@ -86,10 +100,21 @@ struct WatchdogArgs {
     home: PathBuf,
 }
 
-fn main() -> miette::Result<()> {
+fn main() -> ExitCode {
     init_tracing();
+    let result = run();
+    let exit_code = termination_code(&result);
+    if let Err(error) = result {
+        eprintln!("Error: {error:?}");
+    }
+    ExitCode::from(exit_code)
+}
+
+fn run() -> miette::Result<()> {
     match Cli::parse().command {
         Some(CliCommand::Host(args)) => run_host(args),
+        #[cfg(target_os = "linux")]
+        Some(CliCommand::Service(args)) => run_service(args),
         Some(CliCommand::DshWatchdog(args)) => {
             metis::runtime::run_watchdog(&metis::runtime::WatchdogConfig {
                 node_executable: args.node,
@@ -102,6 +127,59 @@ fn main() -> miette::Result<()> {
         Some(CliCommand::DesignProbe(args)) => design_probe::run(args),
         None => run_entrypoint(),
     }
+}
+
+fn termination_code(result: &miette::Result<()>) -> u8 {
+    match result {
+        Ok(()) => 0,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<metis::Error>(),
+                Some(metis::Error::RuntimeAlreadyRunning { .. })
+            ) =>
+        {
+            HOST_LOCK_CONFLICT_EXIT_CODE
+        }
+        Err(_) => 1,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_service(args: service::ServiceArgs) -> miette::Result<()> {
+    use service::{HostDiscovery, ServiceReport};
+
+    match service::run(args)? {
+        ServiceReport::Installed { unit_path } => {
+            println!("installed unit: {}", unit_path.display());
+        }
+        ServiceReport::Status(status) => {
+            println!("unit.active={}", status.unit.active);
+            println!("unit.enabled={}", status.unit.enabled);
+            let discovery = match status.host.discovery {
+                HostDiscovery::NotFound => "not-found",
+                HostDiscovery::Found => "found",
+                HostDiscovery::Invalid => "invalid",
+            };
+            println!("host.discovery={discovery}");
+            println!("host.ready={}", status.host.ready);
+            let mode = match status.host.mode {
+                Some(metis::headless::HostMode::Service) => "service",
+                Some(metis::headless::HostMode::Private) => "private",
+                None => "none",
+            };
+            println!("host.mode={mode}");
+            if let Some(detail) = status.host.detail {
+                println!("host.detail={detail}");
+            }
+        }
+        ServiceReport::Started => println!("service started"),
+        ServiceReport::Stopped => println!("service stopped"),
+        ServiceReport::Restarted => println!("service restarted"),
+        ServiceReport::Uninstalled { unit_path } => {
+            println!("uninstalled unit: {}", unit_path.display());
+        }
+    }
+    Ok(())
 }
 
 fn run_host(args: HostArgs) -> miette::Result<()> {
@@ -599,6 +677,44 @@ mod tests {
                 .find_subcommand(metis::runtime::WATCHDOG_COMMAND)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn host_service_lock_conflict_uses_exit_code_75() {
+        let result: miette::Result<()> = Err(metis::Error::RuntimeAlreadyRunning {
+            home: PathBuf::from("host-home"),
+        }
+        .into());
+        assert_eq!(super::termination_code(&result), 75);
+    }
+
+    #[test]
+    fn host_service_ordinary_error_keeps_exit_code_1_and_miette_diagnostic() {
+        let result: miette::Result<()> = Err(metis::Error::RuntimeUnavailable.into());
+        assert_eq!(super::termination_code(&result), 1);
+        let diagnostic = format!("{:?}", result.as_ref().expect_err("ordinary error"));
+        assert!(
+            diagnostic.contains("metis::runtime_unavailable"),
+            "diagnostic code missing: {diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("run `metis host --home <PATH>`"),
+            "diagnostic help missing: {diagnostic}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_service_help_is_available_without_running_systemctl() {
+        let Err(error) = super::Cli::try_parse_from(["metis", "service", "--help"]) else {
+            panic!("service help should stop clap parsing");
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = error.to_string();
+        assert!(help.contains("Usage: metis service"), "{help}");
+        for command in ["install", "status", "start", "stop", "restart", "uninstall"] {
+            assert!(help.contains(command), "missing {command} help: {help}");
+        }
     }
 
     #[cfg(all(feature = "workbench", unix))]
