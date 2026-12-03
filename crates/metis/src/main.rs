@@ -495,6 +495,13 @@ fn open_desktop_window_request(
 }
 
 #[cfg(feature = "workbench")]
+fn desktop_diagnostic(
+    error: metis::session_transport::host_discovery::DesktopInstanceError,
+) -> miette::Report {
+    error.into()
+}
+
+#[cfg(feature = "workbench")]
 fn run_workbench() -> miette::Result<()> {
     use gpui_kit::{assets, init};
 
@@ -534,7 +541,7 @@ fn run_workbench() -> miette::Result<()> {
             Ok(metis::session_transport::host_discovery::DesktopInstance::Forwarded) => {
                 return Ok(());
             }
-            Err(error) => return Err(miette::miette!(error.to_string())),
+            Err(error) => return Err(desktop_diagnostic(error)),
         };
     let registry = metis::session_transport::LocalHostRegistry::default();
     let launching = Arc::new(AtomicBool::new(true));
@@ -701,6 +708,60 @@ mod tests {
             diagnostic.contains("run `metis host --home <PATH>`"),
             "diagnostic help missing: {diagnostic}"
         );
+    }
+
+    #[cfg(feature = "workbench")]
+    #[test]
+    fn desktop_release_error_preserves_its_miette_diagnostic() {
+        let result = super::desktop_diagnostic(
+            metis::session_transport::host_discovery::DesktopInstanceError::IncompatibleRelease {
+                root: PathBuf::from("state"),
+                version: "0.0.0".into(),
+                current_version: env!("CARGO_PKG_VERSION"),
+            },
+        );
+        assert!(
+            result
+                .downcast_ref::<metis::session_transport::host_discovery::DesktopInstanceError>()
+                .is_some()
+        );
+        let diagnostic = format!("{result:?}");
+        assert!(
+            diagnostic.contains("metis::desktop_release_incompatible"),
+            "diagnostic code missing: {diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("close the existing Metis desktop"),
+            "diagnostic help missing: {diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains("close the old Metis desktop"),
+            "diagnostic should not label an incompatible desktop as old: {diagnostic}"
+        );
+    }
+
+    #[cfg(feature = "workbench")]
+    #[test]
+    fn desktop_release_error_redacts_unsafe_release_in_miette_diagnostic() {
+        let secret = "desktop-final-diagnostic-secret";
+        let result = super::desktop_diagnostic(
+            metis::session_transport::host_discovery::DesktopInstanceError::IncompatibleRelease {
+                root: PathBuf::from("state"),
+                version: format!(
+                    "0.0.0\r\nauthUrl=http://127.0.0.1/connect?token={secret}\x1b[31m"
+                )
+                .into(),
+                current_version: env!("CARGO_PKG_VERSION"),
+            },
+        );
+        let diagnostic = format!("{result:?}");
+        assert!(diagnostic.contains("redacted"), "{diagnostic}");
+        for leaked in [secret, "authUrl", "token"] {
+            assert!(
+                !diagnostic.contains(leaked),
+                "diagnostic leaked {leaked:?}: {diagnostic}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -7,6 +7,7 @@
 
 use std::{
     collections::{HashMap, hash_map::RandomState},
+    fmt,
     fs::{self, File, OpenOptions, TryLockError},
     hash::{BuildHasher as _, Hasher as _},
     io::{self, BufRead as _, Read, Seek as _, Write as _},
@@ -25,7 +26,8 @@ use tokio::sync::mpsc;
 
 use super::{
     LocalHostOwnership, LocalProjectClient, LocalSession, LocalSessionConfig, LocalSessionError,
-    LocalSessionStart, PrivateHost, SharedHost, lock_host_state, stop_failed_start,
+    LocalSessionStart, PrivateHost, ReleaseVersion, SUPPORTED_HOST_PROTOCOL, SharedHost,
+    lock_host_state, stop_failed_start,
 };
 use crate::{
     Error,
@@ -190,6 +192,14 @@ fn discover(
                 Err(AttachFailure::Retry(reason)) => last_reason = reason,
                 Err(AttachFailure::Session(error)) => return Err(error),
             },
+            (HostLock::Held, Err(ConnectionReadError::Incompatible { error, published })) => {
+                // Do not attribute a stale incompatibility to a successor Host.
+                if published_connection_is_current(home, &published) {
+                    return Err(error);
+                }
+                "connection metadata or lock changed during compatibility check"
+                    .clone_into(&mut last_reason);
+            }
             (HostLock::Free, _) => match start_private(supervisor, config) {
                 Ok(shared) => return Ok(shared),
                 Err(PrivateFailure::Competed) => {
@@ -199,7 +209,7 @@ fn discover(
                 }
                 Err(PrivateFailure::Session(error)) => return Err(error),
             },
-            (HostLock::Held, Err(reason)) => last_reason = reason,
+            (HostLock::Held, Err(ConnectionReadError::Retry(reason))) => last_reason = reason,
         }
 
         let now = platform.now();
@@ -242,32 +252,66 @@ fn host_lock(home: &Path) -> Result<HostLock, LocalSessionError> {
     }
 }
 
+enum ConnectionReadError {
+    Retry(String),
+    Incompatible {
+        error: LocalSessionError,
+        published: Vec<u8>,
+    },
+}
+
+impl fmt::Debug for ConnectionReadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Retry(reason) => formatter.debug_tuple("Retry").field(reason).finish(),
+            Self::Incompatible { error, .. } => formatter
+                .debug_struct("Incompatible")
+                .field("error", error)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl From<String> for ConnectionReadError {
+    fn from(reason: String) -> Self {
+        Self::Retry(reason)
+    }
+}
+
 struct ConnectionSnapshot {
     published: Vec<u8>,
     auth_url: String,
     mode: HostMode,
 }
 
+fn read_published_connection(home: &Path) -> Result<Vec<u8>, String> {
+    let path = home.join(CONNECTION_FILE_NAME);
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|error| format!("cannot read connection metadata: {error}"))?;
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return Err("connection metadata is not a regular file".to_owned());
+    }
+    if metadata.len() > MAX_CONNECTION_BYTES {
+        return Err("connection metadata exceeds the size limit".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err("connection metadata is accessible by other users".to_owned());
+        }
+    }
+    fs::read(&path).map_err(|error| format!("cannot read connection metadata: {error}"))
+}
+
+fn published_connection_is_current(home: &Path, published: &[u8]) -> bool {
+    read_published_connection(home).is_ok_and(|current| current == published)
+        && host_lock(home).is_ok_and(|lock| lock == HostLock::Held)
+}
+
 impl ConnectionSnapshot {
-    fn read(home: &Path) -> Result<Self, String> {
-        let path = home.join(CONNECTION_FILE_NAME);
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|error| format!("cannot read connection metadata: {error}"))?;
-        if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-            return Err("connection metadata is not a regular file".to_owned());
-        }
-        if metadata.len() > MAX_CONNECTION_BYTES {
-            return Err("connection metadata exceeds the size limit".to_owned());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            if metadata.permissions().mode() & 0o077 != 0 {
-                return Err("connection metadata is accessible by other users".to_owned());
-            }
-        }
-        let published =
-            fs::read(&path).map_err(|error| format!("cannot read connection metadata: {error}"))?;
+    fn read(home: &Path) -> Result<Self, ConnectionReadError> {
+        let published = read_published_connection(home)?;
         let value: Value = serde_json::from_slice(&published)
             .map_err(|_| "connection metadata is not complete JSON".to_owned())?;
         let object = value
@@ -283,11 +327,10 @@ impl ConnectionSnapshot {
         let mode = match text("mode")? {
             "service" => HostMode::Service,
             "private" => HostMode::Private,
-            _ => return Err("connection lifecycle mode is unknown".to_owned()),
+            _ => {
+                return Err("connection lifecycle mode is unknown".to_owned().into());
+            }
         };
-        if text("version")? != env!("CARGO_PKG_VERSION") {
-            return Err("connection version does not match this desktop".to_owned());
-        }
         let number = |key: &str| {
             object
                 .get(key)
@@ -299,13 +342,7 @@ impl ConnectionSnapshot {
         number("pid")?;
         number("instance")?;
         if object.get("startedAt").and_then(Value::as_u64).is_none() {
-            return Err("connection field `startedAt` is missing".to_owned());
-        }
-        let control = text("controlAddress")?
-            .parse::<SocketAddr>()
-            .map_err(|_| "connection control address is invalid".to_owned())?;
-        if !control.ip().is_loopback() || control.port() == 0 {
-            return Err("connection control address is not loopback".to_owned());
+            return Err("connection field `startedAt` is missing".to_owned().into());
         }
         validate_loopback_url(text("webUrl")?, false)?;
         let auth_url = text("authUrl")?;
@@ -314,9 +351,45 @@ impl ConnectionSnapshot {
                 .bytes()
                 .any(|byte| matches!(byte, b'\t' | b'\r' | b'\n'))
         {
-            return Err("connection authentication URL is invalid".to_owned());
+            return Err("connection authentication URL is invalid".to_owned().into());
         }
         validate_loopback_url(auth_url, true)?;
+        // Protocol compatibility is exact; release metadata is diagnostic only.
+        match object.get("protocol") {
+            None => {
+                return Err(ConnectionReadError::Incompatible {
+                    error: LocalSessionError::LegacyHost {
+                        home: home.to_owned(),
+                        version: ReleaseVersion::from_metadata(object.get("version")),
+                        mode,
+                    },
+                    published,
+                });
+            }
+            Some(value) if value.as_u64() == Some(u64::from(SUPPORTED_HOST_PROTOCOL)) => {}
+            Some(value) => {
+                let protocol = value
+                    .as_number()
+                    .map_or_else(|| "non-numeric".to_owned(), ToString::to_string);
+                return Err(ConnectionReadError::Incompatible {
+                    error: LocalSessionError::UnsupportedHostProtocol {
+                        home: home.to_owned(),
+                        protocol,
+                        version: ReleaseVersion::from_metadata(object.get("version")),
+                        mode,
+                    },
+                    published,
+                });
+            }
+        }
+        let control = text("controlAddress")?
+            .parse::<SocketAddr>()
+            .map_err(|_| "connection control address is invalid".to_owned())?;
+        if !control.ip().is_loopback() || control.port() == 0 {
+            return Err("connection control address is not loopback"
+                .to_owned()
+                .into());
+        }
         Ok(Self {
             published,
             auth_url: auth_url.to_owned(),
@@ -325,8 +398,7 @@ impl ConnectionSnapshot {
     }
 
     fn is_current(&self, home: &Path) -> bool {
-        Self::read(home).is_ok_and(|current| current.published == self.published)
-            && host_lock(home).is_ok_and(|lock| lock == HostLock::Held)
+        published_connection_is_current(home, &self.published)
     }
 }
 
@@ -539,7 +611,7 @@ impl Drop for DesktopWindowRequest {
 
 /// Errors are limited to paths and protocol state; forwarding tokens are never
 /// included in diagnostics.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, miette::Diagnostic)]
 pub enum DesktopInstanceError {
     #[error("failed to determine the project directory for desktop forwarding: {source}")]
     ProjectDirectory {
@@ -555,6 +627,21 @@ pub enum DesktopInstanceError {
         path: PathBuf,
         #[source]
         source: io::Error,
+    },
+    #[error(
+        "the existing Metis desktop at `{}` runs incompatible release {version}; this desktop runs {current_version}; close the existing Metis desktop before starting this release, or use that running desktop",
+        .root.display()
+    )]
+    #[diagnostic(
+        code(metis::desktop_release_incompatible),
+        help(
+            "close the existing Metis desktop yourself, or use that running desktop; forwarding does not stop or replace its private Host"
+        )
+    )]
+    IncompatibleRelease {
+        root: PathBuf,
+        version: ReleaseVersion,
+        current_version: &'static str,
     },
     #[error(
         "another Metis desktop owns `{}` but window forwarding did not become available within {timeout:?}: {reason}",
@@ -617,14 +704,27 @@ impl DesktopInstance {
                         .map(Self::Owner);
                 }
                 Err(TryLockError::WouldBlock) => {
-                    drop(lock);
-                    match ForwardingMetadata::read(&path)
-                        .map_err(ForwardFailure::from)
-                        .and_then(|metadata| {
-                            metadata.forward(timeout.min(DESKTOP_OPEN_TIMEOUT), project_path)
-                        }) {
+                    match ForwardingMetadata::read(&path).and_then(|metadata| {
+                        metadata.forward(timeout.min(DESKTOP_OPEN_TIMEOUT), project_path)
+                    }) {
                         Ok(()) => return Ok(Self::Forwarded),
                         Err(ForwardFailure::Retry(reason)) => last_reason = reason,
+                        Err(ForwardFailure::IncompatibleRelease { version, published }) => {
+                            match Self::resolve_incompatible_release(
+                                lock,
+                                path.clone(),
+                                root.clone(),
+                                version,
+                                &published,
+                                Arc::clone(&platform),
+                                token,
+                            ) {
+                                IncompatibleDesktopResolution::Done(result) => return result,
+                                IncompatibleDesktopResolution::Retry(reason) => {
+                                    last_reason = reason;
+                                }
+                            }
+                        }
                         Err(ForwardFailure::WindowOpen(reason)) => {
                             return Err(DesktopInstanceError::WindowOpen { root, reason });
                         }
@@ -648,6 +748,62 @@ impl DesktopInstance {
             platform.sleep(DISCOVERY_MIN_DELAY.min(deadline - now));
         }
     }
+
+    // The incompatible owner may have exited or been replaced by a compatible
+    // successor after its metadata was read.
+    fn resolve_incompatible_release(
+        lock: File,
+        path: PathBuf,
+        root: PathBuf,
+        version: ReleaseVersion,
+        published: &[u8],
+        platform: Arc<dyn RuntimePlatform>,
+        token: &str,
+    ) -> IncompatibleDesktopResolution {
+        match lock.try_lock() {
+            Ok(()) => IncompatibleDesktopResolution::Done(
+                DesktopInstanceOwner::start(lock, path, platform, token).map(Self::Owner),
+            ),
+            Err(TryLockError::WouldBlock) => {
+                let Ok(current) = read_forwarding_metadata_bytes(&path) else {
+                    return IncompatibleDesktopResolution::Retry(
+                        "desktop forwarding metadata changed while rechecking release".to_owned(),
+                    );
+                };
+                if current != published {
+                    return IncompatibleDesktopResolution::Retry(
+                        "desktop forwarding metadata changed while rechecking release".to_owned(),
+                    );
+                }
+                match lock.try_lock() {
+                    Ok(()) => IncompatibleDesktopResolution::Done(
+                        DesktopInstanceOwner::start(lock, path, platform, token).map(Self::Owner),
+                    ),
+                    Err(TryLockError::WouldBlock) => IncompatibleDesktopResolution::Done(Err(
+                        DesktopInstanceError::IncompatibleRelease {
+                            root,
+                            version,
+                            current_version: env!("CARGO_PKG_VERSION"),
+                        },
+                    )),
+                    Err(TryLockError::Error(source)) => {
+                        IncompatibleDesktopResolution::Done(Err(DesktopInstanceError::Io {
+                            path,
+                            source,
+                        }))
+                    }
+                }
+            }
+            Err(TryLockError::Error(source)) => {
+                IncompatibleDesktopResolution::Done(Err(DesktopInstanceError::Io { path, source }))
+            }
+        }
+    }
+}
+
+enum IncompatibleDesktopResolution {
+    Done(Result<DesktopInstance, DesktopInstanceError>),
+    Retry(String),
 }
 
 /// Shared close decision between GPUI and the forwarding listener. Once set,
@@ -912,6 +1068,25 @@ fn open_desktop_lock(path: &Path) -> Result<File, DesktopInstanceError> {
         })
 }
 
+fn read_forwarding_metadata_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot inspect desktop forwarding metadata: {error}"))?;
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return Err("desktop forwarding metadata is not a regular file".to_owned());
+    }
+    if metadata.len() > MAX_CONNECTION_BYTES {
+        return Err("desktop forwarding metadata exceeds the size limit".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err("desktop forwarding metadata is accessible by other users".to_owned());
+        }
+    }
+    fs::read(path).map_err(|error| format!("cannot read desktop forwarding metadata: {error}"))
+}
+
 struct ForwardingMetadata {
     address: SocketAddr,
     token: String,
@@ -919,7 +1094,24 @@ struct ForwardingMetadata {
 
 enum ForwardFailure {
     Retry(String),
+    IncompatibleRelease {
+        version: ReleaseVersion,
+        published: Vec<u8>,
+    },
     WindowOpen(String),
+}
+
+impl fmt::Debug for ForwardFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Retry(reason) => formatter.debug_tuple("Retry").field(reason).finish(),
+            Self::IncompatibleRelease { version, .. } => formatter
+                .debug_struct("IncompatibleRelease")
+                .field("version", version)
+                .finish_non_exhaustive(),
+            Self::WindowOpen(reason) => formatter.debug_tuple("WindowOpen").field(reason).finish(),
+        }
+    }
 }
 
 impl From<String> for ForwardFailure {
@@ -929,30 +1121,26 @@ impl From<String> for ForwardFailure {
 }
 
 impl ForwardingMetadata {
-    fn read(path: &Path) -> Result<Self, String> {
-        let metadata = fs::symlink_metadata(path)
-            .map_err(|error| format!("cannot inspect desktop forwarding metadata: {error}"))?;
-        if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-            return Err("desktop forwarding metadata is not a regular file".to_owned());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            if metadata.permissions().mode() & 0o077 != 0 {
-                return Err("desktop forwarding metadata is accessible by other users".to_owned());
-            }
-        }
-        let bytes = fs::read(path)
-            .map_err(|error| format!("cannot read desktop forwarding metadata: {error}"))?;
+    fn read(path: &Path) -> Result<Self, ForwardFailure> {
+        let bytes = read_forwarding_metadata_bytes(path)?;
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| "desktop forwarding metadata is incomplete".to_owned())?;
-        if value.get("version").and_then(Value::as_str) != Some(env!("CARGO_PKG_VERSION"))
-            || !value
-                .get("pid")
-                .and_then(Value::as_u64)
-                .is_some_and(|pid| pid > 0 && u32::try_from(pid).is_ok())
+        match value.get("version").and_then(Value::as_str) {
+            Some(version) if version != env!("CARGO_PKG_VERSION") => {
+                return Err(ForwardFailure::IncompatibleRelease {
+                    version: ReleaseVersion::from(version),
+                    published: bytes,
+                });
+            }
+            Some(_) => {}
+            None => return Err("desktop forwarding release is not ready".to_owned().into()),
+        }
+        if !value
+            .get("pid")
+            .and_then(Value::as_u64)
+            .is_some_and(|pid| pid > 0 && u32::try_from(pid).is_ok())
         {
-            return Err("desktop forwarding identity is incompatible".to_owned());
+            return Err("desktop forwarding identity is not ready".to_owned().into());
         }
         let address = value
             .get("address")
@@ -1062,6 +1250,7 @@ mod tests {
             "webUrl": "http://127.0.0.1:1234/",
             "authUrl": "http://127.0.0.1:1234/connect?token=secret",
             "controlAddress": "127.0.0.1:12345",
+            "protocol": 1,
             "version": env!("CARGO_PKG_VERSION"),
             "pid": 4242,
             "instance": 42,
@@ -1079,6 +1268,49 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))
                 .expect("secure private fixture");
         }
+    }
+
+    fn write_connection(home: &Path, value: &Value) {
+        fs::create_dir_all(home).expect("create Host home");
+        write_private(
+            &home.join(CONNECTION_FILE_NAME),
+            &serde_json::to_vec(value).expect("connection fixture JSON"),
+        );
+    }
+
+    fn hold_host_lock(root: &Path) -> File {
+        let lock = open_desktop_lock(&root.join(HOST_LOCK_FILE_NAME)).expect("create Host lock");
+        lock.try_lock().expect("hold Host lock");
+        lock
+    }
+
+    fn discovery_config(home: &Path, timeout: Duration) -> LocalSessionConfig {
+        LocalSessionConfig {
+            runtime: crate::runtime::DshRuntimeConfig {
+                metis_executable: PathBuf::from("metis"),
+                node_executable: PathBuf::from("node"),
+                host_entrypoint: PathBuf::from("host.js"),
+                home: home.to_owned(),
+                startup_timeout: timeout,
+                shutdown_timeout: Duration::from_millis(1),
+            },
+            client: crate::client::DshClientConfig::default(),
+            project_path: home.to_owned(),
+            started_at: std::time::SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    fn discover_fixture(
+        home: &Path,
+    ) -> Result<(Arc<SharedHost>, Project, String), LocalSessionError> {
+        let config = discovery_config(home, Duration::from_millis(60));
+        discover(
+            &DshSupervisor::system(),
+            &SystemPlatform,
+            &config,
+            home,
+            home.to_str().expect("UTF-8 Host home"),
+        )
     }
 
     #[test]
@@ -1105,15 +1337,416 @@ mod tests {
         assert!(snapshot.is_current(&home));
         drop(lock);
         assert!(!snapshot.is_current(&home));
+    }
 
-        let incompatible = String::from_utf8(valid)
-            .expect("connection UTF-8")
-            .replace(env!("CARGO_PKG_VERSION"), "0.0.0");
-        write_private(&connection, incompatible.as_bytes());
-        let Err(error) = ConnectionSnapshot::read(&home) else {
-            panic!("incompatible connection version was accepted");
+    #[test]
+    fn incompatible_snapshot_recheck_rejects_successor_bytes_and_released_lock() {
+        let directory = TestDirectory::new("incompatible-snapshot-race");
+        let root = directory.0.join("state");
+        let home = root.join("host");
+        let mut value: Value =
+            serde_json::from_slice(&valid_connection()).expect("connection fixture");
+        value["protocol"] = json!(2);
+        let incompatible = value.clone();
+        write_connection(&home, &value);
+        let lock = hold_host_lock(&root);
+        let Err(ConnectionReadError::Incompatible { published, .. }) =
+            ConnectionSnapshot::read(&home)
+        else {
+            panic!("incompatible fixture was accepted or classified as transient");
         };
-        assert!(error.contains("version"));
+        assert!(published_connection_is_current(&home, &published));
+
+        // A successor can own the same lock after the stale document was read.
+        value["protocol"] = json!(1);
+        write_connection(&home, &value);
+        assert!(!published_connection_is_current(&home, &published));
+        ConnectionSnapshot::read(&home).expect("rediscovery accepts the successor document");
+
+        write_connection(&home, &incompatible);
+        assert!(published_connection_is_current(&home, &published));
+        drop(lock);
+        assert!(!published_connection_is_current(&home, &published));
+    }
+
+    #[test]
+    fn connection_protocol_compatibility_ignores_release_and_rechecks_state() {
+        let directory = TestDirectory::new("compatible-release");
+        let root = directory.0.join("state");
+        let home = root.join("host");
+        let mut value: Value =
+            serde_json::from_slice(&valid_connection()).expect("connection fixture");
+        value["version"] = json!("0.0.0");
+        write_connection(&home, &value);
+        let _lock = hold_host_lock(&root);
+
+        let snapshot = ConnectionSnapshot::read(&home)
+            .expect("the same Host protocol remains compatible across releases");
+        assert_eq!(snapshot.mode, HostMode::Service);
+        assert!(snapshot.is_current(&home));
+    }
+
+    #[test]
+    fn protocol_one_ignores_missing_empty_and_non_string_release() {
+        for (name, version) in [
+            ("missing", None),
+            ("empty", Some(json!(""))),
+            ("non-string", Some(json!({"release": 1}))),
+        ] {
+            let directory = TestDirectory::new(name);
+            let root = directory.0.join("state");
+            let home = root.join("host");
+            let mut value: Value =
+                serde_json::from_slice(&valid_connection()).expect("connection fixture");
+            if let Some(version) = version {
+                value["version"] = version;
+            } else {
+                value
+                    .as_object_mut()
+                    .expect("connection object")
+                    .remove("version");
+            }
+            write_connection(&home, &value);
+            let _lock = hold_host_lock(&root);
+
+            let snapshot = ConnectionSnapshot::read(&home)
+                .expect("release metadata must not block a protocol 1 attach");
+            assert!(snapshot.is_current(&home));
+        }
+    }
+
+    #[test]
+    fn incompatible_host_protocols_are_immediate_actionable_and_redacted() {
+        for (name, protocol, mode) in [
+            ("legacy-private", None, "private"),
+            ("older-service", Some(json!(0)), "service"),
+            ("newer-private", Some(json!(2)), "private"),
+            ("newer-service", Some(json!(2)), "service"),
+            ("unknown-private", Some(json!(-1)), "private"),
+            ("unknown-service", Some(json!("bad")), "service"),
+        ] {
+            let directory = TestDirectory::new(name);
+            let root = directory.0.join("state");
+            let home = root.join("host");
+            let mut value: Value =
+                serde_json::from_slice(&valid_connection()).expect("connection fixture");
+            value["version"] = json!("0.0.0");
+            value["mode"] = json!(mode);
+            if let Some(protocol) = &protocol {
+                value["protocol"] = protocol.clone();
+            } else {
+                value
+                    .as_object_mut()
+                    .expect("connection object")
+                    .remove("protocol");
+            }
+            write_connection(&home, &value);
+            let _lock = hold_host_lock(&root);
+
+            let outcome = discover_fixture(&home);
+            let Err(error) = outcome else {
+                panic!("{name}: incompatible Host unexpectedly attached or started");
+            };
+            let expected_mode = if mode == "service" {
+                HostMode::Service
+            } else {
+                HostMode::Private
+            };
+            match (&error, &protocol) {
+                (
+                    LocalSessionError::LegacyHost {
+                        version,
+                        mode: actual_mode,
+                        ..
+                    },
+                    None,
+                ) => {
+                    assert_eq!(version.to_string(), "0.0.0");
+                    assert_eq!(*actual_mode, expected_mode);
+                }
+                (
+                    LocalSessionError::UnsupportedHostProtocol {
+                        protocol: actual,
+                        version,
+                        mode: actual_mode,
+                        ..
+                    },
+                    Some(expected),
+                ) => {
+                    let expected_text = expected
+                        .as_number()
+                        .map_or_else(|| "non-numeric".to_owned(), ToString::to_string);
+                    assert_eq!(actual, &expected_text, "{name}");
+                    assert_eq!(version.to_string(), "0.0.0");
+                    assert_eq!(*actual_mode, expected_mode);
+                }
+                _ => panic!("{name}: incompatibility was retried or misclassified: {error}"),
+            }
+
+            let diagnostic = error.to_string();
+            assert_incompatible_protocol_diagnostic(name, mode, &diagnostic);
+        }
+    }
+
+    fn assert_incompatible_protocol_diagnostic(name: &str, mode: &str, diagnostic: &str) {
+        assert!(diagnostic.contains("0.0.0"), "{name}: {diagnostic}");
+        assert!(diagnostic.contains(mode), "{name}: {diagnostic}");
+        match name {
+            "legacy-private" => {
+                assert!(
+                    diagnostic.contains("close the old Metis desktop"),
+                    "{name}: {diagnostic}"
+                );
+                assert!(!diagnostic.contains("metis service install"));
+            }
+            "older-service" => {
+                let install = diagnostic
+                    .find("metis service install")
+                    .expect("service unit update guidance");
+                let restart = diagnostic
+                    .find("metis service restart")
+                    .expect("service restart guidance");
+                assert!(install < restart);
+            }
+            "newer-private" => {
+                assert!(
+                    diagnostic.contains("use the newer Metis desktop"),
+                    "{name}: {diagnostic}"
+                );
+                assert!(!diagnostic.contains("close the old Metis desktop"));
+                assert!(!diagnostic.contains("metis service install"));
+            }
+            "newer-service" => {
+                assert!(
+                    diagnostic.contains("upgrade this Metis desktop"),
+                    "{name}: {diagnostic}"
+                );
+                assert!(
+                    !diagnostic.contains("metis service install"),
+                    "{name}: {diagnostic}"
+                );
+                assert!(
+                    diagnostic.contains("metis service restart"),
+                    "{name}: {diagnostic}"
+                );
+            }
+            "unknown-private" => {
+                assert!(
+                    diagnostic.contains("close the existing Metis desktop"),
+                    "{name}: {diagnostic}"
+                );
+                assert!(!diagnostic.contains("close the old Metis desktop"));
+                assert!(!diagnostic.contains("metis service install"));
+            }
+            "unknown-service" => {
+                assert!(
+                    diagnostic.contains("inspect the running service"),
+                    "{name}: {diagnostic}"
+                );
+                assert!(diagnostic.contains("metis service install"));
+                assert!(diagnostic.contains("metis service restart"));
+            }
+            _ => unreachable!(),
+        }
+        for secret in ["secret", "authUrl", "token"] {
+            assert!(
+                !diagnostic.contains(secret),
+                "{name}: diagnostic leaked {secret}: {diagnostic}"
+            );
+        }
+    }
+
+    #[test]
+    fn nonnumeric_host_protocol_is_terminal_without_echoing_it() {
+        let directory = TestDirectory::new("nonnumeric-protocol");
+        let home = directory.0.join("state").join("host");
+        let mut value: Value =
+            serde_json::from_slice(&valid_connection()).expect("connection fixture");
+        value["protocol"] = json!("protocol-secret");
+        write_connection(&home, &value);
+
+        let outcome = ConnectionSnapshot::read(&home);
+        let Err(ConnectionReadError::Incompatible { error, .. }) = &outcome else {
+            panic!("a nonnumeric protocol was accepted or classified as transient");
+        };
+        assert!(matches!(
+            error,
+            LocalSessionError::UnsupportedHostProtocol { protocol, .. }
+                if protocol == "non-numeric"
+        ));
+        for diagnostic in [error.to_string(), format!("{error:?}")] {
+            assert!(!diagnostic.contains("protocol-secret"), "{diagnostic}");
+            assert!(!diagnostic.contains("secret"), "{diagnostic}");
+        }
+    }
+
+    #[test]
+    fn host_protocol_type_matrix_is_exact_and_terminal() {
+        for (name, protocol, expected) in [
+            ("float", json!(1.0), "1.0"),
+            ("string", json!("1"), "non-numeric"),
+            ("null", Value::Null, "non-numeric"),
+            ("negative", json!(-1), "-1"),
+            ("above-u32", json!(u64::from(u32::MAX) + 1), "4294967296"),
+        ] {
+            let directory = TestDirectory::new(name);
+            let home = directory.0.join("state").join("host");
+            let mut value: Value =
+                serde_json::from_slice(&valid_connection()).expect("connection fixture");
+            value["protocol"] = protocol;
+            write_connection(&home, &value);
+
+            let Err(ConnectionReadError::Incompatible { error, .. }) =
+                ConnectionSnapshot::read(&home)
+            else {
+                panic!("{name}: protocol was accepted or classified as transient");
+            };
+            let LocalSessionError::UnsupportedHostProtocol { protocol, .. } = error else {
+                panic!("{name}: protocol was misclassified");
+            };
+            assert_eq!(protocol, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn host_release_diagnostics_are_bounded_and_redacted() {
+        let secret = "host-auth-secret";
+        let malicious = format!("0.0.0\r\nauthUrl=http://127.0.0.1/connect?token={secret}\x1b[31m");
+        for (name, version, expected) in [
+            ("control", Some(json!(malicious)), "redacted"),
+            ("overlong", Some(json!("a".repeat(65))), "redacted"),
+            ("empty", Some(json!("")), "redacted"),
+            ("non-string", Some(json!(42)), "unknown"),
+            ("missing", None, "unknown"),
+        ] {
+            let directory = TestDirectory::new(name);
+            let home = directory.0.join("state").join("host");
+            let mut value: Value =
+                serde_json::from_slice(&valid_connection()).expect("connection fixture");
+            value["protocol"] = json!(2);
+            if let Some(version) = version {
+                value["version"] = version;
+            } else {
+                value
+                    .as_object_mut()
+                    .expect("connection object")
+                    .remove("version");
+            }
+            write_connection(&home, &value);
+
+            let Err(ConnectionReadError::Incompatible { error, .. }) =
+                ConnectionSnapshot::read(&home)
+            else {
+                panic!("{name}: incompatible protocol was accepted or retried");
+            };
+            let LocalSessionError::UnsupportedHostProtocol { version, .. } = &error else {
+                panic!("{name}: incompatibility was misclassified");
+            };
+            assert_eq!(version.to_string(), expected, "{name}");
+            for diagnostic in [error.to_string(), format!("{error:?}")] {
+                assert!(diagnostic.contains(expected), "{name}: {diagnostic}");
+                for leaked in [secret, "secret", "authUrl", "token", "\r", "\n", "\u{1b}"] {
+                    assert!(
+                        !diagnostic.contains(leaked),
+                        "{name}: diagnostic leaked {leaked:?}: {diagnostic}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn free_host_lock_with_stale_incompatible_metadata_uses_private_fallback() {
+        let directory = TestDirectory::new("stale-incompatible-private-fallback");
+        let root = directory.0.join("state");
+        let home = root.join("host");
+        let mut value: Value =
+            serde_json::from_slice(&valid_connection()).expect("connection fixture");
+        value["protocol"] = json!(2);
+        write_connection(&home, &value);
+        let mut config = discovery_config(&home, Duration::from_millis(60));
+        config.runtime.metis_executable = directory.0.join("missing-metis");
+        config.runtime.node_executable = directory.0.join("missing-node");
+
+        let outcome = discover(
+            &DshSupervisor::system(),
+            &SystemPlatform,
+            &config,
+            &home,
+            home.to_str().expect("UTF-8 Host home"),
+        );
+        match outcome {
+            Err(LocalSessionError::Runtime(_)) => {}
+            Err(error) => panic!("stale metadata prevented private fallback: {error}"),
+            Ok(_) => panic!("private fallback unexpectedly started a missing runtime"),
+        }
+    }
+
+    #[test]
+    fn incomplete_connection_json_remains_a_bounded_retry() {
+        let directory = TestDirectory::new("incomplete-connection");
+        let root = directory.0.join("state");
+        let home = root.join("host");
+        fs::create_dir_all(&home).expect("create Host home");
+        write_private(&home.join(CONNECTION_FILE_NAME), br#"{"protocol":"#);
+        let _lock = hold_host_lock(&root);
+
+        let outcome = discover_fixture(&home);
+        match outcome {
+            Err(LocalSessionError::DiscoveryTimeout { reason, .. }) => {
+                assert!(reason.contains("not complete JSON"), "{reason}");
+            }
+            Err(error) => panic!("incomplete metadata became terminal: {error}"),
+            Ok(_) => panic!("incomplete metadata unexpectedly attached or started"),
+        }
+    }
+
+    #[test]
+    fn legacy_connection_without_control_address_is_terminal_and_partial_objects_retry() {
+        let legacy_dir = TestDirectory::new("legacy-without-control-address");
+        let legacy_home = legacy_dir.0.join("state").join("host");
+        let mut legacy: Value =
+            serde_json::from_slice(&valid_connection()).expect("connection fixture");
+        let object = legacy.as_object_mut().expect("connection object");
+        object.remove("protocol");
+        object.remove("controlAddress");
+        write_connection(&legacy_home, &legacy);
+
+        let Err(ConnectionReadError::Incompatible {
+            error: LocalSessionError::LegacyHost { mode, .. },
+            ..
+        }) = ConnectionSnapshot::read(&legacy_home)
+        else {
+            panic!(
+                "legacy connection file without controlAddress was not classified as LegacyHost"
+            );
+        };
+        assert_eq!(mode, HostMode::Service);
+
+        let mut v1_missing_control: Value =
+            serde_json::from_slice(&valid_connection()).expect("connection fixture");
+        v1_missing_control
+            .as_object_mut()
+            .expect("connection object")
+            .remove("controlAddress");
+
+        for (name, fixture) in [
+            ("partial-private", json!({"mode": "private"})),
+            (
+                "partial-service-v2",
+                json!({"mode": "service", "protocol": 2}),
+            ),
+            ("v1-missing-control-address", v1_missing_control),
+        ] {
+            let directory = TestDirectory::new(name);
+            let home = directory.0.join("state").join("host");
+            write_connection(&home, &fixture);
+            match ConnectionSnapshot::read(&home) {
+                Err(ConnectionReadError::Retry(_)) => {}
+                Err(error) => panic!("{name}: partial object became terminal: {error:?}"),
+                Ok(_) => panic!("{name}: partial object was accepted"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -1416,6 +2049,212 @@ mod tests {
     }
 
     #[test]
+    fn incompatible_desktop_release_is_immediate_actionable_and_redacted() {
+        for (name, release) in [("lower-release", "0.0.0"), ("higher-release", "99.0.0")] {
+            let directory = TestDirectory::new(name);
+            let root = directory.0.join("state");
+            fs::create_dir_all(&root).expect("create desktop root");
+            let path = root.join(DESKTOP_LOCK_FILE_NAME);
+            let forwarding_token = "ffffffffffffffffffffffffffffffff";
+            write_private(
+                &path,
+                &serde_json::to_vec(&json!({
+                    "version": release,
+                    "pid": 4242,
+                    "address": "127.0.0.1:12345",
+                    "token": forwarding_token,
+                    "authUrl": "http://127.0.0.1:1234/connect?token=desktop-auth-secret",
+                }))
+                .expect("desktop metadata fixture"),
+            );
+            let lock = open_desktop_lock(&path).expect("create desktop lock");
+            lock.try_lock().expect("hold desktop lock");
+
+            let outcome = DesktopInstance::acquire_with(
+                &root,
+                &root,
+                Arc::new(SystemPlatform),
+                Duration::from_millis(60),
+                "00000000000000000000000000000007",
+            );
+            let Err(error) = outcome else {
+                panic!("{name}: incompatible desktop unexpectedly became an owner or forwarded");
+            };
+            match &error {
+                DesktopInstanceError::IncompatibleRelease {
+                    version,
+                    current_version,
+                    ..
+                } => {
+                    assert_eq!(version.to_string(), release);
+                    assert_eq!(*current_version, env!("CARGO_PKG_VERSION"));
+                }
+                _ => {
+                    panic!("{name}: desktop release mismatch was retried or misclassified: {error}")
+                }
+            }
+            let diagnostic = error.to_string();
+            assert!(
+                diagnostic.contains("close the existing Metis desktop"),
+                "{name}: {diagnostic}"
+            );
+            assert!(
+                !diagnostic.contains("old Metis desktop"),
+                "{name}: diagnostic should not call an incompatible desktop old: {diagnostic}"
+            );
+            assert!(diagnostic.contains(release), "{name}: {diagnostic}");
+            for secret in [forwarding_token, "desktop-auth-secret", "authUrl"] {
+                assert!(
+                    !diagnostic.contains(secret),
+                    "{name}: desktop diagnostic leaked {secret}: {diagnostic}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_incompatible_release_recheck_acquires_released_lock() {
+        let directory = TestDirectory::new("desktop-incompatible-lock-race");
+        let root = directory.0.join("state");
+        fs::create_dir_all(&root).expect("create desktop root");
+        let path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let stale = serde_json::to_vec(&json!({
+            "version": "0.0.0",
+            "pid": 4242,
+            "address": "127.0.0.1:12345",
+            "token": "ffffffffffffffffffffffffffffffff",
+        }))
+        .expect("stale desktop metadata fixture");
+        write_private(&path, &stale);
+        let lock = open_desktop_lock(&path).expect("open released desktop lock");
+
+        let outcome = DesktopInstance::resolve_incompatible_release(
+            lock,
+            path.clone(),
+            root,
+            ReleaseVersion::from("0.0.0"),
+            &stale,
+            Arc::new(SystemPlatform),
+            "00000000000000000000000000000007",
+        );
+        let IncompatibleDesktopResolution::Done(Ok(DesktopInstance::Owner(owner))) = outcome else {
+            panic!("a released desktop lock reported the stale release as active");
+        };
+        let published: Value =
+            serde_json::from_slice(&fs::read(&path).expect("read replacement desktop metadata"))
+                .expect("replacement desktop metadata JSON");
+        assert_eq!(published["version"], json!(env!("CARGO_PKG_VERSION")));
+        drop(owner);
+    }
+
+    #[test]
+    fn desktop_incompatible_release_recheck_retries_when_successor_replaces_metadata() {
+        let directory = TestDirectory::new("desktop-incompatible-successor-race");
+        let root = directory.0.join("state");
+        fs::create_dir_all(&root).expect("create desktop root");
+        let path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let stale = serde_json::to_vec(&json!({
+            "version": "0.0.0",
+            "pid": 4242,
+            "address": "127.0.0.1:12345",
+            "token": "ffffffffffffffffffffffffffffffff",
+        }))
+        .expect("stale desktop metadata fixture");
+        let successor = serde_json::to_vec(&json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": 4243,
+            "address": "127.0.0.1:12346",
+            "token": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        }))
+        .expect("successor desktop metadata fixture");
+        write_private(&path, &successor);
+        let holder = open_desktop_lock(&path).expect("open holder desktop lock");
+        holder.try_lock().expect("hold successor desktop lock");
+        let probe = open_desktop_lock(&path).expect("open probe desktop lock");
+
+        let outcome = DesktopInstance::resolve_incompatible_release(
+            probe,
+            path,
+            root,
+            ReleaseVersion::from("0.0.0"),
+            &stale,
+            Arc::new(SystemPlatform),
+            "00000000000000000000000000000007",
+        );
+        assert!(
+            matches!(outcome, IncompatibleDesktopResolution::Retry(_)),
+            "successor metadata replacement should trigger a retry instead of stale IncompatibleRelease"
+        );
+        drop(holder);
+    }
+
+    #[test]
+    fn desktop_release_diagnostics_redact_display_debug_and_miette() {
+        let directory = TestDirectory::new("desktop-release-diagnostic-redaction");
+        let root = directory.0.join("state");
+        fs::create_dir_all(&root).expect("create desktop root");
+        let path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let secret = "desktop-release-secret";
+        let malicious = format!("0.0.0\r\nauthUrl=http://127.0.0.1/connect?token={secret}\x1b[31m");
+        write_private(
+            &path,
+            &serde_json::to_vec(&json!({
+                "version": malicious,
+                "pid": 4242,
+                "address": "127.0.0.1:12345",
+                "token": "ffffffffffffffffffffffffffffffff",
+            }))
+            .expect("desktop metadata fixture"),
+        );
+        let lock = open_desktop_lock(&path).expect("create desktop lock");
+        lock.try_lock().expect("hold desktop lock");
+
+        let Err(error) = DesktopInstance::acquire_with(
+            &root,
+            &root,
+            Arc::new(SystemPlatform),
+            Duration::from_millis(60),
+            "00000000000000000000000000000007",
+        ) else {
+            panic!("malformed incompatible release was accepted or retried");
+        };
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        let report: miette::Report = error.into();
+        let rendered = format!("{report:?}");
+        for diagnostic in [&display, &debug, &rendered] {
+            assert!(diagnostic.contains("redacted"), "{diagnostic}");
+            for leaked in [secret, "authUrl", "token"] {
+                assert!(
+                    !diagnostic.contains(leaked),
+                    "diagnostic leaked {leaked}: {diagnostic}"
+                );
+            }
+        }
+        for diagnostic in [display, debug] {
+            for control in ["\r", "\n", "\u{1b}"] {
+                assert!(!diagnostic.contains(control), "{diagnostic}");
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_forwarding_metadata_has_a_size_limit() {
+        let directory = TestDirectory::new("desktop-metadata-size");
+        let root = directory.0.join("state");
+        fs::create_dir_all(&root).expect("create desktop root");
+        let path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let oversized =
+            usize::try_from(MAX_CONNECTION_BYTES + 1).expect("max connection size fits usize");
+        write_private(&path, &vec![b' '; oversized]);
+
+        let Err(ForwardFailure::Retry(reason)) = ForwardingMetadata::read(&path) else {
+            panic!("oversized desktop metadata was not a bounded retry");
+        };
+        assert!(reason.contains("size limit"), "{reason}");
+    }
+
+    #[test]
     fn live_desktop_lock_without_a_listener_has_a_bounded_error() {
         let directory = TestDirectory::new("desktop-live-lock");
         let root = directory.0.join("state");
@@ -1430,9 +2269,12 @@ mod tests {
             Duration::from_millis(60),
             "00000000000000000000000000000007",
         );
-        assert!(matches!(
-            outcome,
-            Err(DesktopInstanceError::ForwardingTimeout { .. })
-        ));
+        match outcome {
+            Err(DesktopInstanceError::ForwardingTimeout { reason, .. }) => {
+                assert!(reason.contains("incomplete"), "{reason}");
+            }
+            Err(error) => panic!("transient desktop metadata became terminal: {error}"),
+            Ok(_) => panic!("a desktop without a listener unexpectedly accepted forwarding"),
+        }
     }
 }

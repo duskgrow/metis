@@ -36,6 +36,7 @@ use process_wrap::std::{ChildWrapper, CommandWrap};
 use crate::{Error, Result};
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+pub(crate) const SUPPORTED_HOST_PROTOCOL: u32 = 1;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DSH_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(100);
@@ -304,6 +305,7 @@ impl DshSupervisor {
             id,
             web_url: None,
             auth_url: None,
+            protocol: None,
             output: Arc::clone(&output),
             process: Arc::new(Mutex::new(RuntimeProcess {
                 watchdog_identity,
@@ -370,6 +372,7 @@ pub struct DshRuntime {
     id: u32,
     web_url: Option<String>,
     auth_url: Option<String>,
+    protocol: Option<u32>,
     output: Arc<Mutex<String>>,
     process: Arc<Mutex<RuntimeProcess>>,
     platform: Arc<dyn RuntimePlatform>,
@@ -431,6 +434,11 @@ impl DshRuntime {
     #[must_use]
     pub fn auth_url(&self) -> &str {
         self.auth_url.as_deref().expect("runtime is ready")
+    }
+
+    #[must_use]
+    pub(crate) fn protocol(&self) -> u32 {
+        self.protocol.expect("runtime is ready")
     }
 
     /// Return the watchdog exit status when it has exited, or `None` while the
@@ -790,9 +798,14 @@ impl DshRuntime {
                     Ok(Ok(HostControl::CleanupDone)) => {
                         process.watchdog_cleanup_done = true;
                     }
-                    Ok(Ok(HostControl::Ready(HostReady { web_url, auth_url }))) => {
+                    Ok(Ok(HostControl::Ready(HostReady {
+                        web_url,
+                        auth_url,
+                        protocol,
+                    }))) => {
                         self.web_url = Some(web_url);
                         self.auth_url = Some(auth_url);
+                        self.protocol = Some(protocol);
                         return Ok(());
                     }
 
@@ -929,6 +942,7 @@ enum HostControl {
 struct HostReady {
     web_url: String,
     auth_url: String,
+    protocol: u32,
 }
 
 struct ControlIdentity {
@@ -2045,9 +2059,11 @@ fn parse_host_control_line(line: &[u8]) -> Option<std::result::Result<HostContro
     let mut fields = line["METIS_READY\t".len()..].split('\t');
     let web_url = fields.next().expect("ready URL field");
     let auth_url = fields.next().unwrap_or_default();
+    let protocol = fields.next().and_then(|value| value.parse::<u32>().ok());
     let auth_prefix = format!("{web_url}connect?token=");
     let token = auth_url.strip_prefix(&auth_prefix).unwrap_or_default();
     let valid = fields.next().is_none()
+        && protocol == Some(SUPPORTED_HOST_PROTOCOL)
         && valid_host_web_url(web_url)
         && !token.is_empty()
         && token
@@ -2059,6 +2075,7 @@ fn parse_host_control_line(line: &[u8]) -> Option<std::result::Result<HostContro
     Some(Ok(HostControl::Ready(HostReady {
         web_url: web_url.to_owned(),
         auth_url: auth_url.to_owned(),
+        protocol: protocol.expect("protocol was validated above"),
     })))
 }
 
@@ -2487,7 +2504,7 @@ mod tests {
         let web_url = "http://127.0.0.1:1234/";
         let auth_url = format!("{web_url}connect?token={token}");
         let event =
-            parse_host_control_line(format!("METIS_READY\t{web_url}\t{auth_url}\n").as_bytes())
+            parse_host_control_line(format!("METIS_READY\t{web_url}\t{auth_url}\t1\n").as_bytes())
                 .expect("control line")
                 .expect("valid ready event");
         let HostControl::Ready(event) = event else {
@@ -2495,6 +2512,7 @@ mod tests {
         };
         assert_eq!(event.web_url, web_url);
         assert_eq!(event.auth_url, auth_url);
+        assert_eq!(event.protocol, 1);
 
         for (web_url, auth_url) in [
             (
@@ -2512,10 +2530,38 @@ mod tests {
             (web_url, format!("{auth_url}&unexpected=true")),
         ] {
             assert!(
-                parse_host_control_line(format!("METIS_READY\t{web_url}\t{auth_url}\n").as_bytes())
+                parse_host_control_line(
+                    format!("METIS_READY\t{web_url}\t{auth_url}\t1\n").as_bytes()
+                )
+                .expect("control line")
+                .is_err(),
+                "accepted invalid pair: {web_url} {auth_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_ready_requires_an_explicit_supported_protocol() {
+        let web_url = "http://127.0.0.1:1234/";
+        let auth_url = format!("{web_url}connect?token=test-token");
+        let prefix = format!("METIS_READY\t{web_url}\t{auth_url}");
+        for protocol in [
+            None,
+            Some(""),
+            Some("one"),
+            Some("1.5"),
+            Some("0"),
+            Some("2"),
+        ] {
+            let line = match protocol {
+                Some(protocol) => format!("{prefix}\t{protocol}"),
+                None => prefix.clone(),
+            };
+            assert!(
+                parse_host_control_line(line.as_bytes())
                     .expect("control line")
                     .is_err(),
-                "accepted invalid pair: {web_url} {auth_url}"
+                "accepted invalid protocol: {protocol:?}"
             );
         }
     }
@@ -2524,7 +2570,7 @@ mod tests {
     fn host_reader_preserves_identity_ready_and_cleanup_events() {
         let web_url = "http://127.0.0.1:1234/";
         let input = format!(
-            "METIS_HOST_PID\t123\t456\nMETIS_READY\t{web_url}\t{web_url}connect?token=test-token\nMETIS_CLEANUP_DONE\n"
+            "METIS_HOST_PID\t123\t456\nMETIS_READY\t{web_url}\t{web_url}connect?token=test-token\t1\nMETIS_CLEANUP_DONE\n"
         );
         let (_, events) = read_host_output(input.into_bytes());
         assert_eq!(events.len(), 3);
@@ -2551,7 +2597,7 @@ mod tests {
         let token = "A".repeat(43);
         let web_url = "http://127.0.0.1:1234/";
         let input =
-            format!("unfinished logMETIS_READY\t{web_url}\t{web_url}connect?token={token}\n");
+            format!("unfinished logMETIS_READY\t{web_url}\t{web_url}connect?token={token}\t1\n");
         let (output, events) = read_host_output(input.into_bytes());
         assert!(!output.contains(&token));
         assert!(events.first().is_some_and(std::result::Result::is_err));
@@ -2672,6 +2718,7 @@ mod tests {
             id: 0,
             web_url: None,
             auth_url: None,
+            protocol: None,
             output: Arc::new(Mutex::new(String::new())),
             process: Arc::new(Mutex::new(RuntimeProcess {
                 watchdog_identity: identity,

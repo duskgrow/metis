@@ -6,10 +6,15 @@ mod support;
 
 use std::{
     env, fs,
-    net::TcpStream,
+    io::{self, Read, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Barrier},
+    sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -20,11 +25,7 @@ use metis::runtime::{ProcessContainment, RuntimePlatform};
 #[cfg(target_os = "linux")]
 use process_wrap::std::ChildWrapper;
 #[cfg(target_os = "linux")]
-use std::{
-    io,
-    net::{SocketAddr, TcpListener},
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::net::SocketAddr;
 #[cfg(unix)]
 use support::fixture_runtime_config;
 
@@ -34,7 +35,9 @@ use metis::{
         ApprovalOutcome, ApprovalRequest, ClientError, DshClient, DshClientConfig, DshStream,
         HostEvent,
     },
-    headless::{CONNECTION_FILE_NAME, Headless, HeadlessConfig, HostStateRoot, stop_with_root},
+    headless::{
+        CONNECTION_FILE_NAME, Headless, HeadlessConfig, HostMode, HostStateRoot, stop_with_root,
+    },
     journal::SessionJournal,
     runtime::{DshRuntimeConfig, DshSupervisor},
     session_transport::{
@@ -77,7 +80,7 @@ const FAKE_WEB_SERVER: &str = r#"
 const webServer = require("node:net").createServer();
 webServer.listen(0, "127.0.0.1", () => {
   const url = `http://127.0.0.1:${webServer.address().port}/`;
-  process.stdout.write(`METIS_READY\t${url}\t${url}connect?token=test-token\n`);
+  process.stdout.write(`METIS_READY\t${url}\t${url}connect?token=test-token\t1\n`);
 });
 "#;
 
@@ -195,6 +198,7 @@ fn assert_connection(path: &Path, mode: &str, started_at: Option<u64>) -> serde_
             .is_some_and(|address| address.starts_with("127.0.0.1:"))
     );
     assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["protocol"], 1);
     assert!(value["pid"].as_u64().is_some_and(|pid| pid > 0));
     assert!(
         value["instance"]
@@ -1388,6 +1392,701 @@ fn host_attach_config(directory: &TestDirectory, home: PathBuf) -> LocalSessionC
         project_path: directory.path.clone(),
         started_at: UNIX_EPOCH + Duration::from_secs(90),
     }
+}
+
+fn write_host_version_connection(path: &Path, value: &serde_json::Value) -> Vec<u8> {
+    let contents = serde_json::to_vec(value).expect("serialize Host connection fixture");
+    fs::write(path, &contents).expect("rewrite Host connection fixture");
+    contents
+}
+
+struct HostVersionReplayStream {
+    header: io::Cursor<Vec<u8>>,
+    stream: TcpStream,
+}
+
+impl Read for HostVersionReplayStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.header.position() < self.header.get_ref().len() as u64 {
+            self.header.read(buffer)
+        } else {
+            self.stream.read(buffer)
+        }
+    }
+}
+
+impl Write for HostVersionReplayStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn read_host_version_http_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        if stream.read(&mut byte)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "fake dsh request ended before its HTTP headers",
+            ));
+        }
+        header.push(byte[0]);
+        if header.len() > 16 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fake dsh HTTP headers exceeded the fixture limit",
+            ));
+        }
+    }
+    Ok(header)
+}
+
+fn serve_host_version_attach_gate(
+    mut stream: TcpStream,
+    authenticated: &mpsc::SyncSender<()>,
+    release: &Arc<Mutex<mpsc::Receiver<()>>>,
+    project_opened: &Arc<AtomicBool>,
+) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let header = read_host_version_http_head(&mut stream)?;
+    let request_line = std::str::from_utf8(&header)
+        .ok()
+        .and_then(|header| header.lines().next())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid fake dsh request"))?;
+    if request_line.starts_with("GET /connect?") {
+        stream.write_all(
+            b"HTTP/1.1 302 Found\r\nSet-Cookie: dsh-auth=host-version-test; Path=/; HttpOnly\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )?;
+        return stream.flush();
+    }
+    if request_line.starts_with("POST /api/project/open ") {
+        project_opened.store(true, Ordering::Release);
+        stream.write_all(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )?;
+        return stream.flush();
+    }
+    if !request_line.starts_with("GET /api/remote.mux ") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected fake dsh request: {request_line}"),
+        ));
+    }
+
+    let stream = HostVersionReplayStream {
+        header: io::Cursor::new(header),
+        stream,
+    };
+    let mut socket = tokio_tungstenite::tungstenite::accept(stream).map_err(io::Error::other)?;
+    let opening = socket.read().map_err(io::Error::other)?;
+    let opening: serde_json::Value = serde_json::from_str(
+        opening
+            .to_text()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+    )
+    .map_err(io::Error::other)?;
+    if opening["type"] != "open" || opening["endpoint"] != "$events" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected fake dsh stream opening: {opening}"),
+        ));
+    }
+    let stream_id = opening["streamId"].as_str().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "fake dsh stream id is missing")
+    })?;
+    authenticated
+        .send(())
+        .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
+    release
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(io::Error::other)?;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "type": "item",
+                "streamId": stream_id,
+                "value": { "type": "ready", "clientId": "host-version-attach-gate" },
+            })
+            .to_string()
+            .into(),
+        ))
+        .map_err(io::Error::other)?;
+    // Keep the authenticated transport alive until attach either rechecks the
+    // snapshot and closes, or incorrectly proceeds to project/open.
+    let _ = socket.read();
+    Ok(())
+}
+
+struct HostVersionAttachGate {
+    web_url: String,
+    auth_url: String,
+    stop: Arc<AtomicBool>,
+    project_opened: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl HostVersionAttachGate {
+    fn new(authenticated: mpsc::SyncSender<()>, release: Arc<Mutex<mpsc::Receiver<()>>>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake dsh listener");
+        let address = listener.local_addr().expect("fake dsh address");
+        listener
+            .set_nonblocking(true)
+            .expect("make fake dsh listener nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let project_opened = Arc::new(AtomicBool::new(false));
+        let thread = thread::spawn({
+            let stop = Arc::clone(&stop);
+            let project_opened = Arc::clone(&project_opened);
+            move || {
+                let mut workers = Vec::new();
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let authenticated = authenticated.clone();
+                            let release = Arc::clone(&release);
+                            let project_opened = Arc::clone(&project_opened);
+                            workers.push(thread::spawn(move || {
+                                serve_host_version_attach_gate(
+                                    stream,
+                                    &authenticated,
+                                    &release,
+                                    &project_opened,
+                                )
+                                .expect("serve fake dsh connection");
+                            }));
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("fake dsh accept failed: {error}"),
+                    }
+                }
+                for worker in workers {
+                    worker.join().expect("join fake dsh connection");
+                }
+            }
+        });
+        Self {
+            web_url: format!("http://{address}/"),
+            auth_url: format!("http://{address}/connect?token=host-version-test"),
+            stop,
+            project_opened,
+            thread: Some(thread),
+        }
+    }
+
+    fn finish(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("join fake dsh listener");
+        }
+    }
+}
+
+impl Drop for HostVersionAttachGate {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.stop.store(true, Ordering::Release);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+fn assert_host_version_error(
+    config: &LocalSessionConfig,
+    connection: &Path,
+    original: &serde_json::Value,
+    protocol: Option<&serde_json::Value>,
+    mode: HostMode,
+) {
+    let mut incompatible = original.clone();
+    incompatible["version"] = serde_json::json!("0.0.0-host-version-test");
+    if let Some(value) = protocol {
+        incompatible["protocol"] = value.clone();
+    } else {
+        incompatible
+            .as_object_mut()
+            .expect("connection object")
+            .remove("protocol");
+    }
+    let published = write_host_version_connection(connection, &incompatible);
+
+    let started = Instant::now();
+    let Err(error) = LocalSession::start(&DshSupervisor::system(), config) else {
+        panic!("incompatible protocol {protocol:?} unexpectedly attached or started")
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "incompatible protocol {protocol:?} was not rejected immediately"
+    );
+    match (&error, protocol) {
+        (
+            LocalSessionError::LegacyHost {
+                mode: actual_mode, ..
+            },
+            None,
+        ) => assert_eq!(*actual_mode, mode),
+        (
+            LocalSessionError::UnsupportedHostProtocol {
+                protocol: actual,
+                mode: actual_mode,
+                ..
+            },
+            Some(expected),
+        ) => {
+            let expected = expected
+                .as_number()
+                .map_or_else(|| "non-numeric".to_owned(), ToString::to_string);
+            assert_eq!(actual, &expected);
+            assert_eq!(*actual_mode, mode);
+        }
+        _ => panic!("protocol {protocol:?} was retried or misclassified: {error}"),
+    }
+
+    let diagnostic = error.to_string();
+    assert_host_version_guidance(mode, protocol, &diagnostic);
+    let auth_url = original["authUrl"].as_str().expect("original authUrl");
+    let token = auth_url
+        .split("token=")
+        .nth(1)
+        .expect("original launch token");
+    for diagnostic in [diagnostic, format!("{error:?}")] {
+        for secret in ["authUrl", "token", auth_url, token, "protocol-secret"] {
+            assert!(
+                !diagnostic.contains(secret),
+                "diagnostic leaked {secret}: {diagnostic}"
+            );
+        }
+    }
+    assert_eq!(
+        fs::read(connection).expect("read incompatible connection"),
+        published,
+        "a failed desktop must not replace or retire the old Host metadata"
+    );
+}
+
+fn assert_host_version_guidance(
+    mode: HostMode,
+    protocol: Option<&serde_json::Value>,
+    diagnostic: &str,
+) {
+    let expected_guidance = match (mode, protocol) {
+        (HostMode::Private, None) => {
+            "close the old Metis desktop that owns this private Host, then restart Metis"
+        }
+        (HostMode::Service, None) => {
+            "the service owner must run `metis service install` to update the unit, then `metis service restart`"
+        }
+        (HostMode::Private, Some(value)) if value.as_u64() == Some(0) => {
+            "close the old Metis desktop that owns this private Host, then restart Metis"
+        }
+        (HostMode::Service, Some(value)) if value.as_u64() == Some(0) => {
+            "the service owner must run `metis service install` to update the unit, then `metis service restart`"
+        }
+        (HostMode::Private, Some(value)) if value.as_u64().is_some_and(|n| n > 1) => {
+            "use the newer Metis desktop that owns this private Host, or close it before starting this older Metis desktop"
+        }
+        (HostMode::Service, Some(value)) if value.as_u64().is_some_and(|n| n > 1) => {
+            "upgrade this Metis desktop to match the running service, or have the service owner switch the service release and run `metis service restart`"
+        }
+        (HostMode::Private, Some(_)) => {
+            "close the existing Metis desktop that owns this private Host, then restart Metis"
+        }
+        (HostMode::Service, Some(_)) => {
+            "the service owner must inspect the running service and align it with `metis service install` and `metis service restart`"
+        }
+    };
+    assert!(
+        diagnostic.ends_with(expected_guidance),
+        "mode={mode:?} protocol={protocol:?} diagnostic: {diagnostic}"
+    );
+    match mode {
+        HostMode::Private => {
+            if protocol.is_some_and(|value| value.as_u64() != Some(0)) {
+                assert!(
+                    !diagnostic.contains("close the old Metis desktop"),
+                    "non-older private Host should not say close the old Metis desktop: {diagnostic}"
+                );
+            }
+            assert!(!diagnostic.contains("metis service install"));
+            assert!(!diagnostic.contains("metis service restart"));
+        }
+        HostMode::Service => {
+            if protocol.is_some_and(|value| value.as_u64().is_some_and(|n| n > 1)) {
+                assert!(
+                    !diagnostic.contains("metis service install"),
+                    "newer service Host should not tell an older binary to run metis service install: {diagnostic}"
+                );
+                assert!(diagnostic.contains("`metis service restart`"));
+            } else {
+                let install = diagnostic
+                    .find("`metis service install`")
+                    .expect("service unit update guidance");
+                let restart = diagnostic
+                    .find("`metis service restart`")
+                    .expect("service restart guidance");
+                assert!(install < restart, "service guidance: {diagnostic}");
+            }
+        }
+    }
+}
+
+#[test]
+fn host_version_protocol_one_ignores_release_metadata_for_authenticated_attach() {
+    let directory = TestDirectory::new("host-version-compatible-release");
+    let home = directory.path.join("state").join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let config = host_attach_config(&directory, home.clone());
+    let service = Headless::start(
+        &DshSupervisor::system(),
+        &HeadlessConfig {
+            runtime: config.runtime.clone(),
+            started_at: UNIX_EPOCH + Duration::from_secs(91),
+            poll_interval: Duration::from_millis(5),
+        },
+    )
+    .expect("start protocol 1 service Host");
+    let original = assert_connection(&connection, "service", Some(91_000));
+
+    for version in [
+        Some(serde_json::json!("0.0.0-same-protocol")),
+        None,
+        Some(serde_json::json!("")),
+        Some(serde_json::json!({ "release": 7 })),
+    ] {
+        let mut metadata = original.clone();
+        if let Some(value) = version {
+            metadata["version"] = value;
+        } else {
+            metadata
+                .as_object_mut()
+                .expect("connection object")
+                .remove("version");
+        }
+        let published = write_host_version_connection(&connection, &metadata);
+
+        let mut attached = LocalSession::start(&DshSupervisor::system(), &config)
+            .expect("protocol 1 attaches regardless of release metadata");
+        assert_eq!(
+            attached.ownership(),
+            LocalHostOwnership::Attached(HostMode::Service)
+        );
+        let (project, session_id) = attached
+            .project_client()
+            .open_project(&directory.path)
+            .expect("reuse the project and Session through another authenticated client");
+        assert_eq!(project.project_id, attached.project().project_id);
+        assert_eq!(session_id, attached.session_id());
+        assert_eq!(
+            fs::read(&connection).expect("read release-mismatched connection"),
+            published
+        );
+
+        attached.shutdown().expect("detach compatible client");
+        assert!(connection.is_file(), "detach must not stop the service");
+    }
+    drop(service);
+}
+
+#[test]
+fn host_version_attach_rechecks_snapshot_after_authentication() {
+    let directory = TestDirectory::new("host-version-authenticated-snapshot-recheck");
+    let home = directory.path.join("state").join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let mut config = host_attach_config(&directory, home);
+    config.client = DshClientConfig {
+        request_timeout: Duration::from_secs(5),
+        stream_open_timeout: Duration::from_secs(5),
+    };
+    config.runtime.startup_timeout = Duration::from_secs(5);
+    let mut owner = LocalSession::start(&DshSupervisor::system(), &config)
+        .expect("start private Host for authenticated snapshot race");
+    let original = assert_connection(&connection, "private", Some(90_000));
+
+    // The authenticated signal and zero-capacity release form a bounded barrier.
+    let (authenticated_sender, authenticated_receiver) = mpsc::sync_channel(1);
+    let (release_sender, release_receiver) = mpsc::sync_channel(0);
+    let server =
+        HostVersionAttachGate::new(authenticated_sender, Arc::new(Mutex::new(release_receiver)));
+    let mut snapshot = original;
+    snapshot["webUrl"] = serde_json::json!(server.web_url);
+    snapshot["authUrl"] = serde_json::json!(server.auth_url);
+    write_host_version_connection(&connection, &snapshot);
+
+    let (result_sender, result_receiver) = std::sync::mpsc::channel();
+    let discovering = thread::spawn(move || {
+        let result = LocalSession::start(&DshSupervisor::system(), &config);
+        let _ = result_sender.send(result);
+    });
+    authenticated_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reach authenticated snapshot barrier");
+    let mut legacy = snapshot;
+    legacy
+        .as_object_mut()
+        .expect("connection object")
+        .remove("protocol");
+    write_host_version_connection(&connection, &legacy);
+    release_sender
+        .send(())
+        .expect("release authenticated snapshot barrier");
+
+    let result = result_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("finish authenticated snapshot race");
+    discovering.join().expect("join authenticated attach");
+    assert!(
+        !server.project_opened.load(Ordering::Acquire),
+        "attach issued project/open before rechecking the authenticated snapshot"
+    );
+    let error = match result {
+        Ok(mut attached) => {
+            attached
+                .shutdown()
+                .expect("detach unexpectedly attached stale Host");
+            panic!("stale snapshot survived authenticated attach")
+        }
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            error,
+            LocalSessionError::LegacyHost {
+                mode: HostMode::Private,
+                ..
+            }
+        ),
+        "stale snapshot was not re-read as a legacy Host: {error}"
+    );
+    owner.shutdown().expect("stop original private Host");
+    server.finish();
+}
+
+#[test]
+fn host_version_incompatible_private_protocols_preserve_old_host() {
+    let directory = TestDirectory::new("host-version-incompatible-private");
+    let home = directory.path.join("state").join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let config = host_attach_config(&directory, home);
+    let mut owner =
+        LocalSession::start(&DshSupervisor::system(), &config).expect("start the old private Host");
+    let watchdog = owner.runtime().id();
+    let original = assert_connection(&connection, "private", Some(90_000));
+
+    for protocol in [
+        None,
+        Some(serde_json::json!(0)),
+        Some(serde_json::json!(2)),
+        Some(serde_json::json!(-1)),
+        Some(serde_json::json!(1.0)),
+        Some(serde_json::json!("token=protocol-secret")),
+    ] {
+        assert_host_version_error(
+            &config,
+            &connection,
+            &original,
+            protocol.as_ref(),
+            HostMode::Private,
+        );
+    }
+
+    write_host_version_connection(&connection, &original);
+    let mut attached = LocalSession::start(&DshSupervisor::system(), &config)
+        .expect("the rejected desktops must leave the old private Host attachable");
+    assert_eq!(
+        attached.ownership(),
+        LocalHostOwnership::Attached(HostMode::Private)
+    );
+    assert_eq!(attached.session_id(), owner.session_id());
+    attached.shutdown().expect("detach from old private Host");
+    assert!(
+        !processes_have_exited(&[watchdog]),
+        "a new desktop killed the old private Host"
+    );
+    owner.shutdown().expect("stop old private Host");
+}
+
+#[test]
+fn host_version_incompatible_service_protocols_are_actionable() {
+    let directory = TestDirectory::new("host-version-incompatible-service");
+    let home = directory.path.join("state").join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let config = host_attach_config(&directory, home.clone());
+    let service = Headless::start(
+        &DshSupervisor::system(),
+        &HeadlessConfig {
+            runtime: config.runtime.clone(),
+            started_at: UNIX_EPOCH + Duration::from_secs(91),
+            poll_interval: Duration::from_millis(5),
+        },
+    )
+    .expect("start old service Host");
+    let original = assert_connection(&connection, "service", Some(91_000));
+
+    for protocol in [
+        None,
+        Some(serde_json::json!(0)),
+        Some(serde_json::json!(2)),
+        Some(serde_json::json!(-1)),
+        Some(serde_json::json!(1.0)),
+        Some(serde_json::json!("token=protocol-secret")),
+    ] {
+        assert_host_version_error(
+            &config,
+            &connection,
+            &original,
+            protocol.as_ref(),
+            HostMode::Service,
+        );
+    }
+
+    write_host_version_connection(&connection, &original);
+    let mut attached = LocalSession::start(&DshSupervisor::system(), &config)
+        .expect("the rejected desktops must leave the service attachable");
+    assert_eq!(
+        attached.ownership(),
+        LocalHostOwnership::Attached(HostMode::Service)
+    );
+    attached.shutdown().expect("detach from old service");
+    drop(service);
+}
+
+#[test]
+fn host_version_free_stale_incompatible_connections_start_private_without_leaks() {
+    const STALE_SECRET: &str = "stale-host-version-secret";
+
+    let directory = TestDirectory::new("host-version-free-stale-incompatible");
+    let home = directory.path.join("state").join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let config = host_attach_config(&directory, home.clone());
+    fs::create_dir_all(&home).expect("create stale Host home");
+
+    for protocol in [None, Some(serde_json::json!(2))] {
+        let mut stale = serde_json::json!({
+            "webUrl": "http://127.0.0.1:9/",
+            "authUrl": format!("http://127.0.0.1:9/connect?token={STALE_SECRET}"),
+            "controlAddress": "127.0.0.1:9",
+            "version": STALE_SECRET,
+            "pid": 1,
+            "instance": 1,
+            "mode": "private",
+            "startedAt": 1,
+        });
+        if let Some(value) = protocol {
+            stale["protocol"] = value;
+        }
+        write_host_version_connection(&connection, &stale);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&connection, fs::Permissions::from_mode(0o600))
+                .expect("secure stale connection fixture");
+        }
+
+        let started = LocalSession::start(&DshSupervisor::system(), &config);
+        if let Err(error) = &started {
+            for diagnostic in [error.to_string(), format!("{error:?}")] {
+                assert!(
+                    !diagnostic.contains(STALE_SECRET),
+                    "stale connection secret leaked: {diagnostic}"
+                );
+            }
+        }
+        let mut private = started.expect("free lock must ignore stale incompatible metadata");
+        assert_eq!(private.ownership(), LocalHostOwnership::DesktopPrivate);
+        let replacement = assert_connection(&connection, "private", Some(90_000));
+        assert_eq!(replacement["protocol"], 1);
+        assert!(
+            !fs::read_to_string(&connection)
+                .expect("read replacement connection")
+                .contains(STALE_SECRET),
+            "replacement connection retained stale credentials"
+        );
+        private.shutdown().expect("stop replacement private Host");
+    }
+}
+
+#[test]
+fn host_version_truncated_connection_recovers_and_stays_bounded() {
+    let directory = TestDirectory::new("host-version-truncated-connection");
+    let home = directory.path.join("state").join("host");
+    let connection = home.join(CONNECTION_FILE_NAME);
+    let mut config = host_attach_config(&directory, home.clone());
+    let service = Headless::start(
+        &DshSupervisor::system(),
+        &HeadlessConfig {
+            runtime: config.runtime.clone(),
+            started_at: UNIX_EPOCH + Duration::from_secs(91),
+            poll_interval: Duration::from_millis(5),
+        },
+    )
+    .expect("start service for metadata recovery");
+    assert_connection(&connection, "service", Some(91_000));
+    let original = fs::read(&connection).expect("read complete connection");
+    let truncated = &original[..original.len() / 2];
+
+    fs::write(&connection, truncated).expect("truncate connection before discovery");
+    config.runtime.startup_timeout = Duration::from_secs(3);
+    let (result_sender, result_receiver) = std::sync::mpsc::channel();
+    let recovering = {
+        let config = config.clone();
+        thread::spawn(move || {
+            let started = Instant::now();
+            let result = LocalSession::start(&DshSupervisor::system(), &config);
+            let _ = result_sender.send((result, started.elapsed()));
+        })
+    };
+    assert!(
+        matches!(
+            result_receiver.recv_timeout(Duration::from_millis(150)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ),
+        "discovery did not remain pending while metadata was truncated"
+    );
+    fs::write(&connection, &original).expect("restore complete connection");
+    let (recovered, elapsed) = result_receiver
+        .recv_timeout(Duration::from_secs(4))
+        .expect("finish discovery after metadata restoration");
+    let mut attached = recovered.expect("attach after transient truncation");
+    recovering.join().expect("join recovering discovery");
+    assert!(elapsed < Duration::from_secs(3), "recovery was not bounded");
+    attached.shutdown().expect("detach recovered client");
+
+    fs::write(&connection, truncated).expect("leave connection truncated");
+    config.runtime.startup_timeout = Duration::from_millis(150);
+    let started = Instant::now();
+    let Err(error) = LocalSession::start(&DshSupervisor::system(), &config) else {
+        panic!("persistently truncated metadata unexpectedly attached")
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "truncated metadata discovery exceeded its bound"
+    );
+    match error {
+        LocalSessionError::DiscoveryTimeout {
+            timeout, reason, ..
+        } => {
+            assert_eq!(timeout, Duration::from_millis(150));
+            assert!(reason.contains("not complete JSON"), "{reason}");
+        }
+        other => panic!("truncated metadata became terminal: {other}"),
+    }
+    fs::write(&connection, &original).expect("restore connection before service stop");
+    drop(service);
 }
 
 #[test]

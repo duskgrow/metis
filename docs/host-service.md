@@ -68,7 +68,18 @@ host.mode=service
 
 这些字段不是原子快照。启动、停止、重启和 service/private 交接期间，状态可能在查询之间或输出之后变化；例如 unit 已 active 但 Host 尚未 ready，或 unit 不活跃而 private Host 已 ready。遇到瞬时状态时应重新查询，并结合 `systemctl --user status` 与 journald 证据判断。
 
-当前服务管理不提供自动版本升级。更新同一个 `ExecStart` 路径下的运行包后，`metis service restart` 是切换到新进程的显式原语；如果可执行文件路径发生变化，先重新执行 `install` 更新 unit，再执行 `restart`。
+## 人工升级
+
+当前服务管理不提供自动版本升级。旧 service Host 由其 owner 在桌面之外按顺序执行：
+
+```sh
+metis service install
+metis service restart
+```
+
+`install` 将 unit 的 `ExecStart` 更新为当前 `metis` 可执行文件的绝对路径，`restart` 随后重启 service Host。桌面不会代替 owner 调用服务管理器，也不会自动升级或停止活动 agent；升级流程不做 drain，owner 应在重启前自行安排活动工作。
+
+Host attach 的 protocol 与 release 规则以及 private Host 的处理方式见 [Metis 架构](architecture.md)。本节只是人工升级指引，不表示已完成真实 N/N-1 验收；当前服务管理不提供自动回滚。
 
 ## Ubuntu 24.04 人工验收
 

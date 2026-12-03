@@ -281,7 +281,7 @@ setTimeout(() => {
   const server = require("node:net").createServer();
   server.listen(0, "127.0.0.1", () => {
     const url = `http://127.0.0.1:${server.address().port}/`;
-    process.stdout.write(`METIS_READY\t${url}\t${url}connect?token=test-token\n`);
+    process.stdout.write(`METIS_READY\t${url}\t${url}connect?token=test-token\t1\n`);
   });
 }, 500);
 "#,

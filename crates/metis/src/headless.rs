@@ -483,6 +483,7 @@ impl HostState {
             runtime.web_url(),
             runtime.auth_url(),
             &control_address,
+            runtime.protocol(),
             host_pid,
             runtime.id(),
             mode,
@@ -1050,6 +1051,7 @@ fn write_connection_file(
     web_url: &str,
     auth_url: &str,
     control_address: &str,
+    protocol: u32,
     pid: u32,
     instance: u32,
     mode: HostMode,
@@ -1073,6 +1075,7 @@ fn write_connection_file(
                 "webUrl": web_url,
                 "authUrl": auth_url,
                 "controlAddress": control_address,
+                "protocol": protocol,
                 "version": env!("CARGO_PKG_VERSION"),
                 "pid": pid,
                 "instance": instance,
@@ -1224,6 +1227,7 @@ mod tests {
             "http://127.0.0.1:1234/",
             "http://127.0.0.1:1234/connect?credential=example",
             "127.0.0.1:12345",
+            1,
             4242,
             42,
             super::HostMode::Service,
@@ -1241,6 +1245,7 @@ mod tests {
             "http://127.0.0.1:1234/connect?credential=example"
         );
         assert_eq!(value["controlAddress"], "127.0.0.1:12345");
+        assert_eq!(value["protocol"], 1);
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(value["pid"], 4_242);
         assert_eq!(value["instance"], 42);
@@ -1280,6 +1285,7 @@ mod tests {
             "http://localhost/",
             "http://localhost/connect",
             "127.0.0.1:12345",
+            1,
             70,
             7,
             super::HostMode::Private,
@@ -1408,6 +1414,7 @@ mod tests {
             "http://127.0.0.1:1234/",
             "http://127.0.0.1:1234/connect?credential=test",
             "127.0.0.1:12345",
+            1,
             4_242,
             instance,
             mode,
