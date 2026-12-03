@@ -17,14 +17,15 @@ Metis 的需求散落在 ADR 的「下一步」、`product-scope.md` 的勾选�
 | ------ | ------------------------------------------------------------ | ----------------------------- | ----------------------------- |
 | 判断   | `decision`、`exit`、`check`、`writes`、`depends_on`、`owner` | `items/<id>.toml`             | 负责人；agent 只能提 proposed |
 | 证据   | 回执：commit、check 摘要、退出码、`via`、attempt             | `receipts/<id>.json`          | runner / owner                |
-| 运行态 | claim、heartbeat、checkpoint、submit                         | `events.jsonl`（append-only） | 宿主                          |
+| 运行态 | claim、heartbeat、checkpoint、submit、close                  | `events.jsonl`（append-only） | 宿主                          |
 
 三条铁律：
 
 1. **只有 `accepted` 进入计划。** `proposed` 是待分诊，`deferred`/`dropped` 明确不排期。
-2. **agent 不得修改 `decision`。** 它可以新增 proposed、补证据、改判据；「做不做」是人决定的。
-3. **完成必须有当前回执。** 代码写完、路径存在、自测通过，都不等于 done；runner 通过并且
-   落到集成分支才是。
+2. **agent 不得修改 `decision`，也不得结单或删除条目。** 它可以新增 proposed、补证据、改判据；「做不做」和「结单」由负责人决定。
+3. **完成必须先验收再结单。** 代码写完、路径存在、自测通过，都不等于 done；runner 通过进入
+   `verified`，合入后由负责人 `close` 才成为永久 `done`。任务是一次性的，结单后永不回退，
+   可随时删除；长期防回归由仓库里的测试与 CI 承担。
 
 ## store 在哪
 
@@ -40,20 +41,23 @@ worktree 共用同一份判断与租约。仓库移动会换 key，可由 remote
 
 ## 阶段
 
-全部派生，不写回文件：`proposed` / `deferred` / `dropped` / `ready` / `blocked` /
-`claimed` / `checkpointed` / `submitted` / `rejected` / `verified` / `done` /
-`needs-recheck`。定义见 [CONTRACT §5](CONTRACT.md#5-阶段)。
+全部派生，不写回条目文件：`proposed` / `deferred` / `dropped` / `ready` / `blocked` /
+`claimed` / `checkpointed` / `submitted` / `rejected` / `verified` / `done`。定义见
+[CONTRACT §5](CONTRACT.md#5-阶段)。
 
-其中 `verified` 是「runner 已通过、还没落到集成分支」，`done` 是「回执在集成分支上仍然
-当前」。squash-only 合并不保留分支 commit，所以这两个状态必须分开。
+其中 `verified` 是「runner 已通过、等待合入并结单」，`done` 是「负责人已 `close` 结单」
+的永久终态。这样既兼容 squash-only 合并，也不会因后续正常开发重新打开历史任务；历史
+`done` / `dropped` 条目可直接 `delete` 清理。设计依据见
+[ADR 0022](../decisions/0022-one-shot-work-items.md)。
 
 ## 交付
 
 `submit` 是唯一能进入验收的动作。它要求：持有 claim、至少一个 checkpoint、工作树干净、
 改动都在 `writes` 内、没有超预算。满足才交给 runner；runner 在独立的 detached worktree
-上执行 `check`，通过为 `verified`，失败为 `rejected` 并附输出。
+上执行 `check`，通过为 `verified`，失败为 `rejected` 并附输出。合入后由负责人执行
+`close` 记为 `done`。
 
-agent 没有 `verify`：它能看到 check 的结果，但不能产生证明。
+agent 没有 `verify`、`close` 或 `delete`：它能看到 check 的结果，但不能产生证明或自行结单。
 
 ## 日常
 
@@ -81,5 +85,5 @@ agent 没有 `verify`：它能看到 check 的结果，但不能产生证明。
 
 ## 已知限制
 
-不跨机器；不做代码扫描、锚点或引用；`evidence` 只是提示；`invalidates` 是路径级判定，
-重命名可能漏判。完整列表见 [CONTRACT §11](CONTRACT.md#11-已知限制)。
+不跨机器；不做代码扫描、锚点或引用；`evidence` 只是提示；`verified` 到 `done` 需要
+负责人（或合并钩子）显式 `close`。完整列表见 [CONTRACT §11](CONTRACT.md#11-已知限制)。

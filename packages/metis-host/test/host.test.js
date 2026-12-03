@@ -651,7 +651,6 @@ test(
         check: { kind: "file", path: "proof.txt" },
         evidence: ["README.md"],
         writes: [],
-        invalidates: [],
         dependsOn: [],
       }, join(store, "work", projectKey(project)));
 
@@ -684,6 +683,62 @@ test(
       });
       assert.equal(claim.result.ok, false);
       assert.equal(claim.result.error.code, "work/not-accepted");
+
+      const decided = await postRpc(webUrl, cookie, "work/decide", {
+        projectId,
+        itemId: "A-1",
+        decision: "accepted",
+      });
+      assert.equal(decided.result.ok, true, JSON.stringify(decided.result));
+
+      const claimed = await postRpc(webUrl, cookie, "work/claim", {
+        projectId,
+        itemId: "A-1",
+        agent: "test",
+      });
+      assert.equal(claimed.result.ok, true, JSON.stringify(claimed.result));
+
+      const checkpointed = await postRpc(webUrl, cookie, "work/checkpoint", {
+        projectId,
+        itemId: "A-1",
+      });
+      assert.equal(checkpointed.result.ok, true, JSON.stringify(checkpointed.result));
+
+      const submitted = await postRpc(webUrl, cookie, "work/submit", {
+        projectId,
+        itemId: "A-1",
+        agent: "test",
+      });
+      assert.equal(submitted.result.ok, true, JSON.stringify(submitted.result));
+      assert.equal(submitted.result.value.phase, "verified");
+
+      const closed = await postRpc(webUrl, cookie, "work/close", {
+        projectId,
+        itemId: "A-1",
+        ref: "PR #1",
+      });
+      assert.equal(closed.result.ok, true, JSON.stringify(closed.result));
+      assert.equal(closed.result.value.ref, "PR #1");
+
+      const afterClose = await postRpc(webUrl, cookie, "work/card", {
+        projectId,
+        itemId: "A-1",
+      });
+      assert.equal(afterClose.result.ok, true, JSON.stringify(afterClose.result));
+      assert.equal(afterClose.result.value.phase, "done");
+
+      const deleted = await postRpc(webUrl, cookie, "work/delete", {
+        projectId,
+        itemId: "A-1",
+      });
+      assert.equal(deleted.result.ok, true, JSON.stringify(deleted.result));
+      assert.equal(deleted.result.value.deleted, true);
+
+      const afterDelete = await postRpc(webUrl, cookie, "work/state", {
+        projectId,
+      });
+      assert.equal(afterDelete.result.ok, true, JSON.stringify(afterDelete.result));
+      assert.equal(afterDelete.result.value.items.length, 0);
     } finally {
       await rm(project, { recursive: true, force: true });
     }

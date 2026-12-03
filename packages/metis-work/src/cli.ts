@@ -10,7 +10,9 @@ import {
   checkpointWork,
   type CheckSpec,
   claimWork,
+  closeWork,
   decideWork,
+  deleteWork,
   ensureStore,
   evaluate,
   type Inbox,
@@ -124,9 +126,13 @@ function nextAction(view: Inbox): string {
     const blocked = view.blocking[0];
     return `解决阻塞：${blocked?.item.id} 依赖 ${blocked?.blockedBy.join(", ")}。`;
   }
-  const waiting = view.active.find((entry) => entry.phase === "submitted" || entry.phase === "verified");
-  if (waiting !== undefined) {
-    return `等待 ${waiting.item.id} 落地（${waiting.phase}）。`;
+  const verified = view.active.find((entry) => entry.phase === "verified");
+  if (verified !== undefined) {
+    return `${verified.item.id} 已验收通过；合入后执行 close 结单。`;
+  }
+  const submitted = view.active.find((entry) => entry.phase === "submitted");
+  if (submitted !== undefined) {
+    return `等待 ${submitted.item.id} runner 返回结果（submitted）。`;
   }
   const rejected = view.active.find((entry) => entry.phase === "rejected");
   if (rejected !== undefined) {
@@ -154,9 +160,7 @@ function formatStatus(state: WorkState, view: Inbox): string {
     `Items: ${state.summary.total} · proposed ${state.summary.byDecision.proposed} · accepted ${state.summary.byDecision.accepted} · deferred ${state.summary.byDecision.deferred} · dropped ${state.summary.byDecision.dropped}`,
   );
   lines.push(
-    `Phases: ready ${state.summary.byPhase.ready} · claimed ${state.summary.byPhase.claimed} · submitted ${state.summary.byPhase.submitted} · rejected ${state.summary.byPhase.rejected} · verified ${state.summary.byPhase.verified} · done ${state.summary.byPhase.done} · needs-recheck ${
-      state.summary.byPhase["needs-recheck"]
-    }`,
+    `Phases: ready ${state.summary.byPhase.ready} · claimed ${state.summary.byPhase.claimed} · submitted ${state.summary.byPhase.submitted} · rejected ${state.summary.byPhase.rejected} · verified ${state.summary.byPhase.verified} · done ${state.summary.byPhase.done}`,
   );
   lines.push("");
   lines.push(`Next: ${nextAction(view)}`);
@@ -213,7 +217,6 @@ function formatCard(entry: ItemView): string {
         : ""
     }`,
     `Writes: ${card.writes.join(", ") || "（不限）"}`,
-    `Invalidates: ${card.invalidates.join(", ") || "（无）"}`,
     `Review: ${card.reviewFiles ?? "—"} files / ${card.reviewLines ?? "—"} lines (${
       card.gate.over ? `OVER ${card.gate.reason}` : card.gate.reason
     })`,
@@ -232,6 +235,11 @@ function formatCard(entry: ItemView): string {
       card.receipt === null
         ? "（无）"
         : `${card.receipt.commit.slice(0, 12)} via ${card.receipt.via}`
+    }`,
+    `Closed: ${
+      card.closure === null
+        ? "（未结单）"
+        : `${card.closure.at}${card.closure.ref === null ? "" : ` (${card.closure.ref})`}`
     }`,
     "",
     `Status: ${card.instruction}`,
@@ -363,6 +371,32 @@ function run(args: Arguments, root: string): void {
       console.log(released ? `${id} released` : `${id} had no live claim`);
       return;
     }
+    case "close": {
+      if (!has(args, "--owner") && process.env["METIS_WORK_OWNER"] !== "1") {
+        throw new Error("owner action: pass --owner");
+      }
+      const id = itemId(args);
+      const ref = flag(args, "--ref");
+      const note = flag(args, "--note");
+      const closure = closeWork(root, id, {
+        ...options,
+        ...(ref === undefined ? {} : { ref }),
+        ...(note === undefined ? {} : { note }),
+      });
+      console.log(
+        `${id} closed${closure.ref === null ? "" : ` (${closure.ref})`}`,
+      );
+      return;
+    }
+    case "delete": {
+      if (!has(args, "--owner") && process.env["METIS_WORK_OWNER"] !== "1") {
+        throw new Error("owner action: pass --owner");
+      }
+      const id = itemId(args);
+      const removed = deleteWork(root, id, options);
+      console.log(removed ? `${id} deleted` : `${id} not found`);
+      return;
+    }
     case "decide": {
       if (!has(args, "--owner") && process.env["METIS_WORK_OWNER"] !== "1") {
         throw new Error("owner action: pass --owner");
@@ -450,6 +484,8 @@ function helpText(): string {
       "  claim <id> [--actor a] [--session s] [--worktree p] [--ttl-hours n]",
       "  checkpoint <id> [--demo s] [--note s]",
       "  submit <id> [--artifact p]",
+      "  close <id> [--ref r] [--note s] --owner",
+      "  delete <id> --owner",
       "  release <id> [--reason s]",
       "  decide <id> <accept|defer|drop> [reason] --owner",
       "  propose --title t --area a [--severity S] [--exit e] [--check-run c] [--writes a,b] [--evidence p]",

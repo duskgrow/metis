@@ -32,7 +32,6 @@ function item(overrides = {}) {
     check: { kind: "file", path: "proof.txt" },
     evidence: ["README.md"],
     writes: ["src"],
-    invalidates: ["src"],
     dependsOn: [],
     ...overrides,
   };
@@ -45,12 +44,11 @@ test("item files round-trip through the strict TOML subset", () => {
   assert.equal(parsed.decision, "proposed");
   assert.deepEqual(parsed.evidence, ["README.md"]);
   assert.deepEqual(parsed.writes, ["src"]);
-  assert.deepEqual(parsed.invalidates, ["src"]);
   assert.deepEqual(parsed.dependsOn, []);
   assert.equal(parsed.check.kind, "file");
 });
 
-test("invalidates defaults to writes and an empty write set is allowed", () => {
+test("an empty write set is allowed and legacy invalidates key is rejected", () => {
   const text = `schema = 1
 id = "B-1"
 title = "docs"
@@ -64,7 +62,10 @@ depends_on = []
 `;
   const parsed = parseItemText(text, "B-1.toml");
   assert.deepEqual(parsed.writes, []);
-  assert.deepEqual(parsed.invalidates, []);
+  assert.throws(
+    () => parseItemText(`${text}invalidates = ["src"]\n`, "B-1.toml"),
+    /unknown key: invalidates/,
+  );
 });
 
 test("wrapped arrays, comments and trailing commas parse", () => {
@@ -85,7 +86,7 @@ depends_on = []
 `;
   const parsed = parseItemText(text, "B-1.toml");
   assert.deepEqual(parsed.evidence, ["a.rs", "b.rs"]);
-  assert.deepEqual(parsed.invalidates, ["src"]);
+  assert.deepEqual(parsed.writes, ["src"]);
 });
 
 test("unknown keys and invalid decisions fail closed", () => {

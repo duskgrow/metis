@@ -238,6 +238,12 @@ work-init: _work-build
 work-submit id artifact="": _work-build
     node packages/metis-work/lib/cli.js submit {{ quote(id) }}{{ if artifact == "" { "" } else { " --artifact " + quote(artifact) } }}
 
+work-close id ref="" note="": _work-build
+    node packages/metis-work/lib/cli.js close {{ quote(id) }}{{ if ref == "" { "" } else { " --ref " + quote(ref) } }}{{ if note == "" { "" } else { " --note " + quote(note) } }} --owner
+
+work-delete id: _work-build
+    node packages/metis-work/lib/cli.js delete {{ quote(id) }} --owner
+
 work-propose title area: _work-build
     node packages/metis-work/lib/cli.js propose --title {{ quote(title) }} --area {{ quote(area) }}
 

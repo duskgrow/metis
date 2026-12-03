@@ -1,10 +1,10 @@
 /**
- * Git access: identity, the integration line, and the measurements the ledger
- * derives from it.
+ * Git access: identity, branch metadata, and workspace measurements derived from
+ * the repository.
  *
- * Completions are judged against the integration branch, not HEAD, so every
- * worktree sees the same answer; checkpoint sizes stay a property of the local
- * workspace.
+ * Work items are one-shot tasks; git is used to key the host store across
+ * worktrees and to measure delivery diffs and write-set boundaries, not to
+ * retroactively invalidate closed work.
  */
 
 import { spawnSync } from "node:child_process";
@@ -91,59 +91,37 @@ export function gitHead(root: string): string | null {
   return value === "" ? null : value;
 }
 
-export function gitIsAncestor(
-  root: string,
-  commit: string,
-  head: string,
-): boolean {
-  if (commit === "" || head === "") return false;
-  const result = runGit(root, ["merge-base", "--is-ancestor", commit, head]);
-  if (result.status === 0) return true;
-  if (result.status === 1) return false;
-  throw new WorkError(
-    "work/git-failed",
-    `git merge-base failed: ${result.stderr.trim()}`,
-    { commit, head },
-  );
-}
-
 /** The configured branch when it exists, otherwise the remote default, then main. */
 export function gitIntegrationBranch(
   root: string,
   configured?: string,
 ): string | null {
-  const exists = (branch: string): boolean =>
-    gitText(root, ["rev-parse", "--verify", "--quiet", branch]) !== null
-    || gitText(root, ["rev-parse", "--verify", "--quiet", `origin/${branch}`])
-      !== null;
+  try {
+    const exists = (branch: string): boolean =>
+      gitText(root, ["rev-parse", "--verify", "--quiet", branch]) !== null
+      || gitText(root, ["rev-parse", "--verify", "--quiet", `origin/${branch}`])
+        !== null;
 
-  if (configured !== undefined && configured.trim() !== "") {
-    return exists(configured) ? configured : null;
+    if (configured !== undefined && configured.trim() !== "") {
+      return exists(configured) ? configured : null;
+    }
+    const remote = gitText(root, [
+      "symbolic-ref",
+      "--quiet",
+      "--short",
+      "refs/remotes/origin/HEAD",
+    ]);
+    if (remote !== null && remote.trim() !== "") {
+      const branch = remote.trim().replace(/^origin\//u, "");
+      if (exists(branch)) return branch;
+    }
+    for (const branch of ["main", "master"]) {
+      if (exists(branch)) return branch;
+    }
+    return null;
+  } catch {
+    return null;
   }
-  const remote = gitText(root, [
-    "symbolic-ref",
-    "--quiet",
-    "--short",
-    "refs/remotes/origin/HEAD",
-  ]);
-  if (remote !== null && remote.trim() !== "") {
-    const branch = remote.trim().replace(/^origin\//u, "");
-    if (exists(branch)) return branch;
-  }
-  for (const branch of ["main", "master"]) {
-    if (exists(branch)) return branch;
-  }
-  return null;
-}
-
-export function gitIntegrationHead(
-  root: string,
-  branch: string,
-): string | null {
-  const local = gitText(root, ["rev-parse", `${branch}`]);
-  if (local !== null && local.trim() !== "") return local.trim();
-  const remote = gitText(root, ["rev-parse", `origin/${branch}`]);
-  return remote === null || remote.trim() === "" ? null : remote.trim();
 }
 
 export function gitChangedFiles(

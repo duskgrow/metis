@@ -15,7 +15,7 @@ import { WorkError } from "./errors.js";
 import { gitDiffStat, gitHead } from "./git.js";
 import { readItem } from "./item.js";
 import { storePaths } from "./store.js";
-import type { Checkpoint, Claim, RuntimeEvent, RuntimeOptions, RuntimeView, Submission } from "./types.js";
+import type { Checkpoint, Claim, Closure, RuntimeEvent, RuntimeOptions, RuntimeView, Submission } from "./types.js";
 
 const DEFAULT_TTL_HOURS = 8;
 
@@ -27,6 +27,15 @@ export function eventsPath(root: string, override?: string): string {
   return storePaths(root, override).events;
 }
 
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value !== "";
+}
+
+function nullableString(value: unknown): string | null | undefined {
+  if (value === undefined || value === null) return null;
+  return typeof value === "string" ? value : undefined;
+}
+
 function parseEvent(line: string): RuntimeEvent | null {
   let value: unknown;
   try {
@@ -35,7 +44,24 @@ function parseEvent(line: string): RuntimeEvent | null {
     return null;
   }
   if (typeof value !== "object" || value === null) return null;
-  const type = (value as { type?: unknown }).type;
+  const record = value as Record<string, unknown>;
+  const type = record["type"];
+  if (type === "close") {
+    const id = record["id"];
+    const at = record["at"];
+    const ref = nullableString(record["ref"]);
+    const note = nullableString(record["note"]);
+    if (!nonEmptyString(id) || !nonEmptyString(at) || ref === undefined || note === undefined) {
+      return null;
+    }
+    return { type: "close", id, at, ref, note };
+  }
+  if (type === "delete") {
+    const id = record["id"];
+    const at = record["at"];
+    if (!nonEmptyString(id) || !nonEmptyString(at)) return null;
+    return { type: "delete", id, at };
+  }
   if (
     type !== "claim"
     && type !== "heartbeat"
@@ -54,10 +80,11 @@ export function foldEvents(
   events: readonly RuntimeEvent[],
   now: Date,
 ): RuntimeView {
-  const claims: Record<string, Claim> = {};
-  const checkpoints: Record<string, Checkpoint[]> = {};
-  const submissions: Record<string, Submission> = {};
-  const pending: Record<string, { commit: string; attempt: number }> = {};
+  const claims: Record<string, Claim> = Object.create(null);
+  const checkpoints: Record<string, Checkpoint[]> = Object.create(null);
+  const submissions: Record<string, Submission> = Object.create(null);
+  const attempts: Record<string, number> = Object.create(null);
+  const closures: Record<string, Closure> = Object.create(null);
   const stamp = now.getTime();
 
   for (const event of events) {
@@ -73,6 +100,11 @@ export function foldEvents(
           leaseUntil: event.leaseUntil,
           expired: event.leaseUntil <= stamp,
         };
+        // A fresh claim starts a new attempt against the current work; a prior
+        // rejected submission belongs to the previous owner's try.
+        if (submissions[event.id]?.rejected === true) {
+          delete submissions[event.id];
+        }
         break;
       case "heartbeat": {
         const claim = claims[event.id];
@@ -89,10 +121,7 @@ export function foldEvents(
         (checkpoints[event.checkpoint.id] ??= []).push(event.checkpoint);
         break;
       case "submit":
-        pending[event.id] = {
-          commit: event.commit,
-          attempt: event.attempt,
-        };
+        attempts[event.id] = Math.max(attempts[event.id] ?? 0, event.attempt);
         submissions[event.id] = {
           at: event.at,
           commit: event.commit,
@@ -115,6 +144,18 @@ export function foldEvents(
       case "expire":
         delete claims[event.id];
         break;
+      case "close":
+        delete claims[event.id];
+        closures[event.id] = {
+          id: event.id,
+          at: event.at,
+          ref: event.ref,
+          note: event.note,
+        };
+        break;
+      case "delete":
+        delete claims[event.id];
+        break;
     }
   }
 
@@ -122,6 +163,8 @@ export function foldEvents(
     claims,
     checkpoints,
     submissions,
+    attempts,
+    closures,
     events,
     invalidLines: 0,
   };
