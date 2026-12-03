@@ -13,14 +13,16 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::json;
+use serde_json::{Value, json};
 
+pub use crate::runtime::SUPPORTED_HOST_PROTOCOL;
 use crate::{
     Error, Result,
     runtime::{
         DshRuntime, DshRuntimeConfig, DshSupervisor, RuntimeControlTarget, RuntimePlatform,
         request_runtime_stop,
     },
+    session_transport::ReleaseVersion,
 };
 
 /// Name of the fixed Host home below `METIS_HOME`.
@@ -29,11 +31,12 @@ pub const HOST_HOME_NAME: &str = "host";
 pub const HOST_LOCK_FILE_NAME: &str = "host.lock";
 /// Name of the per-home file containing the current Host launch credentials.
 pub const CONNECTION_FILE_NAME: &str = "connection.json";
+/// Maximum accepted size of a published `connection.json` document.
+pub const MAX_CONNECTION_BYTES: u64 = 64 * 1024;
 /// Name of the marker created in each secured Host state root.
 pub const STATE_ROOT_MARKER_NAME: &str = ".metis-state-root";
 /// Short-lived layout negotiation lock, keyed only by canonical Host home.
 const LAYOUT_LOCK_FILE_NAME: &str = ".metis-layout.lock";
-#[cfg(windows)]
 const CREDENTIALS_FILE_NAME: &str = "credentials.yaml";
 
 #[cfg(any(windows, test))]
@@ -121,12 +124,12 @@ if ($actual.IsInherited -or
 
 #[cfg(not(windows))]
 #[allow(clippy::unnecessary_wraps)] // Same fallible contract as the Windows implementation.
-fn secure_private_path(_path: &Path) -> io::Result<()> {
+pub(crate) fn secure_private_path(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
 #[cfg(windows)]
-fn secure_private_path(path: &Path) -> io::Result<()> {
+pub(crate) fn secure_private_path(path: &Path) -> io::Result<()> {
     let output = std::process::Command::new("powershell.exe")
         .args([
             "-NoLogo",
@@ -147,27 +150,208 @@ fn secure_private_path(path: &Path) -> io::Result<()> {
     )))
 }
 
+#[cfg(unix)]
+fn check_private_regular_metadata(metadata: &fs::Metadata, label: &str) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} is not a regular file"),
+        ));
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{label} is accessible by other users"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_private_regular_metadata(metadata: &fs::Metadata, label: &str) -> io::Result<()> {
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} is not a regular file"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_existing_private_file(path: &Path, label: &str) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            check_private_regular_metadata(&metadata, label)?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn unix_nofollow_flag() -> i32 {
+    // Reject symlinks atomically in open(2) rather than relying solely on lstat.
+    // Explicit per-target O_NOFOLLOW constants avoid adding a direct `libc`
+    // dependency to this crate while keeping exact kernel ABI values.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0o100_000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        0o200_000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        0o400_000
+    }
+}
+
+#[cfg(unix)]
+fn is_nofollow_symlink_error(error: &io::Error) -> bool {
+    let Some(raw) = error.raw_os_error() else {
+        return false;
+    };
+    let errno = nix::errno::Errno::from_raw(raw);
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    {
+        matches!(errno, nix::errno::Errno::ELOOP | nix::errno::Errno::EMLINK)
+    }
+    #[cfg(not(any(target_os = "freebsd", target_os = "dragonfly")))]
+    {
+        errno == nix::errno::Errno::ELOOP
+    }
+}
+
+#[cfg(not(unix))]
+fn is_nofollow_symlink_error(_error: &io::Error) -> bool {
+    false
+}
+
+/// Open or create a private lock file without rewriting Windows ACLs on every
+/// contended retry; returns `(file, created)` so callers only invoke
+/// `secure_private_path` on creation or once they win ownership of the lock.
+pub(crate) fn open_private_lock_file(path: &Path, label: &str) -> io::Result<(File, bool)> {
+    let mut create_options = OpenOptions::new();
+    create_options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        create_options
+            .mode(0o600)
+            .custom_flags(unix_nofollow_flag());
+    }
+    match create_options.open(path) {
+        Ok(lock) => {
+            check_private_regular_metadata(&lock.metadata()?, label)?;
+            return Ok((lock, true));
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+
+    let lock = open_existing_private_lock_file(path, label)?;
+    Ok((lock, false))
+}
+
+/// Open an existing private file for read-only inspection after enforcing
+/// regular-file, no-symlink, and Unix `0o077 == 0` permission checks.
+pub(crate) fn open_existing_private_readonly_file(path: &Path, label: &str) -> io::Result<File> {
+    open_existing_private_file_with_write(path, label, false)
+}
+
+/// Open an existing private lock file for read-write locking after enforcing
+/// regular-file, no-symlink, and Unix `0o077 == 0` permission checks.
+pub fn open_existing_private_lock_file(path: &Path, label: &str) -> io::Result<File> {
+    open_existing_private_file_with_write(path, label, true)
+}
+
+fn open_existing_private_file_with_write(
+    path: &Path,
+    label: &str,
+    write: bool,
+) -> io::Result<File> {
+    if !check_existing_private_file(path, label)? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{label} is missing"),
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_nofollow_flag());
+    }
+    let file = options.open(path).map_err(|error| {
+        if is_nofollow_symlink_error(&error) {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label} is not a regular file"),
+            )
+        } else {
+            error
+        }
+    })?;
+    // Re-verify the opened descriptor with fstat so a pre-existing file or
+    // racing replacement cannot bypass regular-file or 0600 checks.
+    check_private_regular_metadata(&file.metadata()?, label)?;
+    Ok(file)
+}
+
 fn state_root_marker(root: &Path) -> PathBuf {
     root.join(STATE_ROOT_MARKER_NAME)
 }
 
-fn open_private_lock(path: &Path) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let lock = options.open(path).map_err(|source| Error::RuntimePrepare {
+fn open_private_lock(path: &Path) -> Result<(File, bool)> {
+    open_private_lock_file(path, "the Host lock file").map_err(|source| Error::RuntimePrepare {
         path: path.to_owned(),
         source,
-    })?;
-    secure_private_path(path).map_err(|source| Error::RuntimePrepare {
-        path: path.to_owned(),
-        source,
-    })?;
-    Ok(lock)
+    })
 }
 
 struct LayoutNegotiationGuard {
@@ -177,9 +361,20 @@ struct LayoutNegotiationGuard {
 impl LayoutNegotiationGuard {
     fn acquire(home: &Path) -> Result<Self> {
         let path = home.join(LAYOUT_LOCK_FILE_NAME);
-        let file = open_private_lock(&path)?;
-        file.lock()
-            .map_err(|source| Error::RuntimePrepare { path, source })?;
+        let (file, created) = open_private_lock(&path)?;
+        if created {
+            secure_private_path(&path).map_err(|source| Error::RuntimePrepare {
+                path: path.clone(),
+                source,
+            })?;
+        }
+        file.lock().map_err(|source| Error::RuntimePrepare {
+            path: path.clone(),
+            source,
+        })?;
+        if !created {
+            secure_private_path(&path).map_err(|source| Error::RuntimePrepare { path, source })?;
+        }
         Ok(Self { _file: file })
     }
 }
@@ -226,12 +421,7 @@ fn ensure_state_root_marker(root: &Path) -> Result<StateRootMarker> {
             Ok(_) => true,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 let metadata = fs::symlink_metadata(&marker)?;
-                if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "the Metis state-root marker is not a regular file",
-                    ));
-                }
+                check_private_regular_metadata(&metadata, "the Metis state-root marker")?;
                 false
             }
             Err(error) => return Err(error),
@@ -313,35 +503,20 @@ fn prepare_state_root(home: &Path, state_root: &Path) -> Result<StateRootMarker>
     }
     let marker = ensure_state_root_marker(state_root)?;
 
-    #[cfg(windows)]
-    {
-        // A credential document from an earlier version may predate the
-        // private root. Restrict it before dsh reads or replaces it.
-        let credentials = state_root.join(CREDENTIALS_FILE_NAME);
-        match fs::symlink_metadata(&credentials) {
-            Ok(metadata) if metadata.file_type().is_file() => {
-                secure_private_path(&credentials).map_err(|source| Error::RuntimePrepare {
-                    path: credentials,
-                    source,
-                })?;
-            }
-            Ok(_) => {
-                return Err(Error::RuntimePrepare {
-                    path: credentials,
-                    source: io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "the credentials path is not a regular file",
-                    ),
-                });
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(Error::RuntimePrepare {
-                    path: credentials,
-                    source,
-                });
-            }
+    // Verify any existing credentials document before d-sh starts. On Unix
+    // this fails closed on symlinks and group/world permissions; on Windows it
+    // restricts a file that predates the private state root.
+    let credentials = state_root.join(CREDENTIALS_FILE_NAME);
+    if check_existing_private_file(&credentials, "the credentials path").map_err(|source| {
+        Error::RuntimePrepare {
+            path: credentials.clone(),
+            source,
         }
+    })? {
+        secure_private_path(&credentials).map_err(|source| Error::RuntimePrepare {
+            path: credentials,
+            source,
+        })?;
     }
     Ok(marker)
 }
@@ -367,7 +542,6 @@ impl HostMode {
 #[derive(Debug)]
 pub(crate) struct HostState {
     home: PathBuf,
-    #[cfg(windows)]
     state_root: PathBuf,
     connection_file: PathBuf,
     published: bool,
@@ -410,9 +584,22 @@ impl HostState {
         let marker = prepare_state_root(&home, &state_root)?;
 
         let lock_path = state_root.join(HOST_LOCK_FILE_NAME);
-        let lock = open_private_lock(&lock_path)?;
+        let (lock, created) = open_private_lock(&lock_path)?;
+        if created {
+            secure_private_path(&lock_path).map_err(|source| Error::RuntimePrepare {
+                path: lock_path.clone(),
+                source,
+            })?;
+        }
         match lock.try_lock() {
-            Ok(()) => {}
+            Ok(()) => {
+                if !created {
+                    secure_private_path(&lock_path).map_err(|source| Error::RuntimePrepare {
+                        path: lock_path.clone(),
+                        source,
+                    })?;
+                }
+            }
             Err(TryLockError::WouldBlock) => {
                 return Err(Error::RuntimeAlreadyRunning { home });
             }
@@ -441,7 +628,6 @@ impl HostState {
         drop(negotiation);
         Ok(Self {
             home,
-            #[cfg(windows)]
             state_root,
             connection_file,
             published: false,
@@ -460,19 +646,20 @@ impl HostState {
         mode: HostMode,
         started_at: SystemTime,
     ) -> Result<()> {
-        #[cfg(windows)]
-        {
-            // The private state root already restricts every dsh temporary file.
-            // Apply an explicit ACE to the credential document after dsh creates it.
-            let credentials = self.state_root.join(CREDENTIALS_FILE_NAME);
-            // Fake process fixtures do not boot dsh and therefore have no
-            // credential document. Real Hosts fail explicitly if ACL setup fails.
-            if credentials.is_file() {
-                secure_private_path(&credentials).map_err(|source| Error::RuntimePrepare {
-                    path: credentials,
-                    source,
-                })?;
+        // Fake process fixtures do not boot d-sh and therefore have no
+        // credential document. When present, enforce owner-only permissions
+        // (and explicit Windows ACE) before publishing connection metadata.
+        let credentials = self.state_root.join(CREDENTIALS_FILE_NAME);
+        if check_existing_private_file(&credentials, "the credentials path").map_err(|source| {
+            Error::RuntimePrepare {
+                path: credentials.clone(),
+                source,
             }
+        })? {
+            secure_private_path(&credentials).map_err(|source| Error::RuntimePrepare {
+                path: credentials,
+                source,
+            })?;
         }
         let host_pid = runtime
             .host_process_id()
@@ -600,6 +787,298 @@ fn stop_io(context: &str, source: &io::Error) -> Error {
     ))
 }
 
+/// Validated `connection.json` document published by a compatible Host.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ConnectionDocument {
+    pub published: Vec<u8>,
+    pub web_url: String,
+    pub auth_url: String,
+    pub control_address: SocketAddr,
+    pub protocol: u32,
+    pub version: ReleaseVersion,
+    pub pid: u32,
+    pub instance: u32,
+    pub mode: HostMode,
+    pub started_at: u64,
+}
+
+impl std::fmt::Debug for ConnectionDocument {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ConnectionDocument")
+            .field("web_url", &self.web_url)
+            .field("control_address", &self.control_address)
+            .field("protocol", &self.protocol)
+            .field("version", &self.version)
+            .field("pid", &self.pid)
+            .field("instance", &self.instance)
+            .field("mode", &self.mode)
+            .field("started_at", &self.started_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Failure modes while reading or validating a published `connection.json` file.
+#[derive(Debug)]
+pub enum ConnectionReadError {
+    NotFound,
+    Io(io::Error),
+    NotRegularFile,
+    TooLarge,
+    InsecurePermissions,
+    Invalid(String),
+    MissingProtocol {
+        version: ReleaseVersion,
+        mode: HostMode,
+        published: Vec<u8>,
+    },
+    UnsupportedProtocol {
+        protocol: String,
+        version: ReleaseVersion,
+        mode: HostMode,
+        published: Vec<u8>,
+    },
+}
+
+impl ConnectionReadError {
+    /// Human-readable reason without echoing launch credentials or raw file contents.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match self {
+            Self::NotFound => "connection metadata is missing".to_owned(),
+            Self::Io(error) => format!("cannot read connection metadata: {error}"),
+            Self::NotRegularFile => "connection metadata is not a regular file".to_owned(),
+            Self::TooLarge => "connection metadata exceeds the size limit".to_owned(),
+            Self::InsecurePermissions => {
+                "connection metadata is accessible by other users".to_owned()
+            }
+            Self::Invalid(reason) => reason.clone(),
+            Self::MissingProtocol { version, .. } => format!(
+                "legacy Host (release {version}) has no numeric protocol; this executable requires protocol {SUPPORTED_HOST_PROTOCOL}"
+            ),
+            Self::UnsupportedProtocol {
+                protocol, version, ..
+            } => format!(
+                "incompatible Host uses protocol {protocol} (release {version}); this executable supports protocol {SUPPORTED_HOST_PROTOCOL}"
+            ),
+        }
+    }
+}
+
+/// Read the raw bytes of a published `connection.json` after enforcing file-type,
+/// size, and Unix ownership/permission boundaries.
+pub fn read_connection_bytes(home: &Path) -> std::result::Result<Vec<u8>, ConnectionReadError> {
+    use std::io::Read as _;
+
+    let path = home.join(CONNECTION_FILE_NAME);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(ConnectionReadError::NotFound);
+        }
+        Err(error) => return Err(ConnectionReadError::Io(error)),
+    };
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return Err(ConnectionReadError::NotRegularFile);
+    }
+    if metadata.len() > MAX_CONNECTION_BYTES {
+        return Err(ConnectionReadError::TooLarge);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(ConnectionReadError::InsecurePermissions);
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_nofollow_flag());
+    }
+    let file = options.open(&path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            ConnectionReadError::NotFound
+        } else if is_nofollow_symlink_error(&error) {
+            ConnectionReadError::NotRegularFile
+        } else {
+            ConnectionReadError::Io(error)
+        }
+    })?;
+    let opened = file.metadata().map_err(ConnectionReadError::Io)?;
+    if !opened.file_type().is_file() {
+        return Err(ConnectionReadError::NotRegularFile);
+    }
+    if opened.len() > MAX_CONNECTION_BYTES {
+        return Err(ConnectionReadError::TooLarge);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if opened.permissions().mode() & 0o077 != 0 {
+            return Err(ConnectionReadError::InsecurePermissions);
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONNECTION_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(ConnectionReadError::Io)?;
+    if bytes.len() as u64 > MAX_CONNECTION_BYTES {
+        return Err(ConnectionReadError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// Read and validate `connection.json` below a canonical Host home directory.
+///
+/// Protocol compatibility is exact (`protocol == SUPPORTED_HOST_PROTOCOL`);
+/// `version` is sanitized diagnostic-only metadata and never gates compatibility.
+pub fn read_connection_document(
+    home: &Path,
+) -> std::result::Result<ConnectionDocument, ConnectionReadError> {
+    let published = read_connection_bytes(home)?;
+    let value: Value = serde_json::from_slice(&published).map_err(|_| {
+        ConnectionReadError::Invalid("connection metadata is not complete JSON".to_owned())
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        ConnectionReadError::Invalid("connection metadata is not an object".to_owned())
+    })?;
+    let text = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                ConnectionReadError::Invalid(format!("connection field `{key}` is missing"))
+            })
+    };
+    let mode = match text("mode")? {
+        "service" => HostMode::Service,
+        "private" => HostMode::Private,
+        _ => {
+            return Err(ConnectionReadError::Invalid(
+                "connection lifecycle mode is unknown".to_owned(),
+            ));
+        }
+    };
+    let number = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or_else(|| {
+                ConnectionReadError::Invalid(format!(
+                    "connection field `{key}` is not a process identity"
+                ))
+            })
+    };
+    let pid = number("pid")?;
+    let instance = number("instance")?;
+    let started_at = object
+        .get("startedAt")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            ConnectionReadError::Invalid("connection field `startedAt` is missing".to_owned())
+        })?;
+    let web_url = text("webUrl")?;
+    validate_loopback_url(web_url, false)?;
+    let auth_url = text("authUrl")?;
+    if auth_url.len() > 8 * 1024
+        || auth_url
+            .bytes()
+            .any(|byte| matches!(byte, b'\t' | b'\r' | b'\n'))
+    {
+        return Err(ConnectionReadError::Invalid(
+            "connection authentication URL is invalid".to_owned(),
+        ));
+    }
+    validate_loopback_url(auth_url, true)?;
+    let version = sanitize_release_version(object.get("version"));
+    // Check protocol before `controlAddress` so legacy pre-protocol Hosts that
+    // also lack newer fields classify as missing-protocol rather than partial JSON.
+    match object.get("protocol") {
+        None => {
+            return Err(ConnectionReadError::MissingProtocol {
+                version,
+                mode,
+                published,
+            });
+        }
+        Some(value) if value.as_u64() == Some(u64::from(SUPPORTED_HOST_PROTOCOL)) => {}
+        Some(value) => {
+            let protocol = value
+                .as_number()
+                .map_or_else(|| "non-numeric".to_owned(), ToString::to_string);
+            return Err(ConnectionReadError::UnsupportedProtocol {
+                protocol,
+                version,
+                mode,
+                published,
+            });
+        }
+    }
+    let control_address = text("controlAddress")?.parse::<SocketAddr>().map_err(|_| {
+        ConnectionReadError::Invalid("connection control address is invalid".to_owned())
+    })?;
+    if !control_address.ip().is_loopback() || control_address.port() == 0 {
+        return Err(ConnectionReadError::Invalid(
+            "connection control address is not loopback".to_owned(),
+        ));
+    }
+    Ok(ConnectionDocument {
+        published,
+        web_url: web_url.to_owned(),
+        auth_url: auth_url.to_owned(),
+        control_address,
+        protocol: SUPPORTED_HOST_PROTOCOL,
+        version,
+        pid,
+        instance,
+        mode,
+        started_at,
+    })
+}
+
+fn sanitize_release_version(value: Option<&Value>) -> ReleaseVersion {
+    value
+        .and_then(Value::as_str)
+        .map_or_else(|| ReleaseVersion::from("unknown"), ReleaseVersion::from)
+}
+
+fn validate_loopback_url(
+    value: &str,
+    authentication: bool,
+) -> std::result::Result<(), ConnectionReadError> {
+    let url = reqwest::Url::parse(value)
+        .map_err(|_| ConnectionReadError::Invalid("connection URL is invalid".to_owned()))?;
+    let loopback = url.host_str().is_some_and(|host| {
+        host == "127.0.0.1"
+            || host == "::1"
+            || host == "[::1]"
+            || host.eq_ignore_ascii_case("localhost")
+    });
+    if url.scheme() != "http" || !loopback || !url.username().is_empty() || url.password().is_some()
+    {
+        return Err(ConnectionReadError::Invalid(
+            "connection URL is not a loopback HTTP endpoint".to_owned(),
+        ));
+    }
+    if authentication
+        && (url.path() != "/connect"
+            || !url
+                .query_pairs()
+                .any(|(name, value)| name == "token" && !value.is_empty()))
+    {
+        return Err(ConnectionReadError::Invalid(
+            "connection authentication URL has no launch token".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 struct StopConnection {
     published: Vec<u8>,
     target: RuntimeControlTarget,
@@ -613,86 +1092,40 @@ fn read_stop_connection(home: &Path) -> Result<StopConnection> {
             path.display()
         )
     };
-    let metadata = fs::symlink_metadata(&path).map_err(|source| stop_io(&context(), &source))?;
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return Err(stop_failure(format!(
+    let document = read_connection_document(home).map_err(|error| match error {
+        ConnectionReadError::NotFound => stop_io(
+            &context(),
+            &io::Error::new(io::ErrorKind::NotFound, "connection file is missing"),
+        ),
+        ConnectionReadError::Io(source) => stop_io(&context(), &source),
+        ConnectionReadError::NotRegularFile => stop_failure(format!(
             "Host connection metadata at `{}` is not a regular file",
             path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(stop_failure(format!(
-                "Host connection metadata at `{}` is accessible by other users",
-                path.display()
-            )));
-        }
-    }
-    let published = fs::read(&path).map_err(|source| stop_io(&context(), &source))?;
-    let invalid = |reason: &str| {
-        stop_failure(format!(
-            "invalid Host connection metadata at `{}`: {reason}",
+        )),
+        ConnectionReadError::TooLarge => stop_failure(format!(
+            "Host connection metadata at `{}` exceeds the size limit",
             path.display()
-        ))
-    };
-    let value: serde_json::Value = serde_json::from_slice(&published)
-        .map_err(|_| invalid("the document is not complete JSON"))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| invalid("the document is not an object"))?;
-    let text = |key: &str| {
-        object
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| invalid("a required string field is missing"))
-    };
-    if !matches!(text("mode")?, "service" | "private") {
-        return Err(invalid("the lifecycle mode is unknown"));
-    }
-    text("version")?;
-    text("webUrl")?;
-    if object
-        .get("startedAt")
-        .and_then(serde_json::Value::as_u64)
-        .is_none()
-    {
-        return Err(invalid("startedAt is missing"));
-    }
-    let auth_url = text("authUrl")?;
-    if auth_url.len() > 8 * 1024
-        || auth_url
-            .bytes()
-            .any(|byte| matches!(byte, b'\t' | b'\r' | b'\n'))
-    {
-        return Err(invalid("authUrl cannot be used by the control protocol"));
-    }
-    let number = |key: &str| {
-        object
-            .get(key)
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok())
-            .filter(|value| *value > 0)
-            .ok_or_else(|| invalid("a required process identity is missing"))
-    };
-    let host_pid = number("pid")?;
-    let watchdog_pid = number("instance")?;
-    let address = text("controlAddress")?
-        .parse::<SocketAddr>()
-        .map_err(|_| invalid("controlAddress is not a socket address"))?;
-    if !address.ip().is_loopback() || address.port() == 0 {
-        return Err(invalid("controlAddress is not a loopback listener"));
-    }
+        )),
+        ConnectionReadError::InsecurePermissions => stop_failure(format!(
+            "Host connection metadata at `{}` is accessible by other users",
+            path.display()
+        )),
+        ConnectionReadError::Invalid(_)
+        | ConnectionReadError::MissingProtocol { .. }
+        | ConnectionReadError::UnsupportedProtocol { .. } => stop_failure(format!(
+            "invalid Host connection metadata at `{}`: {}",
+            path.display(),
+            error.reason()
+        )),
+    })?;
     Ok(StopConnection {
-        published,
+        published: document.published,
         target: RuntimeControlTarget {
-            address,
+            address: document.control_address,
             home: home.to_owned(),
-            host_pid,
-            watchdog_pid,
-            auth_url: auth_url.to_owned(),
+            host_pid: document.pid,
+            watchdog_pid: document.instance,
+            auth_url: document.auth_url,
         },
     })
 }
@@ -731,11 +1164,8 @@ fn stop_negotiation(
     let path = home.join(LAYOUT_LOCK_FILE_NAME);
     // The running owner already created and secured this file. Stop must not
     // create paths or invoke Windows ACL PowerShell while bounded by a deadline.
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .map_err(|source| {
+    let file =
+        open_existing_private_lock_file(&path, "the Host layout lock").map_err(|source| {
             stop_io(
                 &format!("cannot open Host layout lock at `{}`", path.display()),
                 &source,
@@ -785,12 +1215,15 @@ fn stop_ownership(
     })?;
     let marker = state_root_marker(&state_root);
     match fs::symlink_metadata(&marker) {
-        Ok(metadata) if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => {}
-        Ok(_) => {
-            return Err(stop_failure(format!(
-                "Host state-root marker at `{}` is not a regular file",
-                marker.display()
-            )));
+        Ok(metadata) => {
+            check_private_regular_metadata(&metadata, "the Host state-root marker").map_err(
+                |source| {
+                    stop_failure(format!(
+                        "Host state-root marker at `{}` is invalid: {source}",
+                        marker.display()
+                    ))
+                },
+            )?;
         }
         Err(source) => {
             return Err(stop_io(
@@ -803,11 +1236,8 @@ fn stop_ownership(
         }
     }
     let lock_path = state_root.join(HOST_LOCK_FILE_NAME);
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|source| {
+    let lock = open_existing_private_lock_file(&lock_path, "the Host ownership lock").map_err(
+        |source| {
             stop_io(
                 &format!(
                     "cannot open Host ownership lock at `{}`",
@@ -815,7 +1245,8 @@ fn stop_ownership(
                 ),
                 &source,
             )
-        })?;
+        },
+    )?;
     let connection_file = home.join(CONNECTION_FILE_NAME);
     Ok(StopOwnership {
         home,
@@ -1525,7 +1956,7 @@ mod tests {
         let root = directory.0.join("state");
         let home = root.join(super::HOST_HOME_NAME);
         fs::create_dir_all(&home).expect("create Host home");
-        let lock = super::open_private_lock(&root.join(super::HOST_LOCK_FILE_NAME))
+        let (lock, _) = super::open_private_lock(&root.join(super::HOST_LOCK_FILE_NAME))
             .expect("create external root owner");
         lock.lock().expect("hold external root ownership");
 
@@ -1602,6 +2033,58 @@ mod tests {
     }
 
     #[test]
+    fn stop_connection_validates_protocol_across_release_versions() {
+        let write_fixture = |home: &Path, value: &serde_json::Value| {
+            let path = home.join(super::CONNECTION_FILE_NAME);
+            fs::write(&path, serde_json::to_vec(value).expect("serialize fixture"))
+                .expect("write fixture");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                    .expect("secure fixture");
+            }
+        };
+        let base = serde_json::json!({
+            "webUrl": "http://127.0.0.1:1234/",
+            "authUrl": "http://127.0.0.1:1234/connect?token=stop-secret",
+            "controlAddress": "127.0.0.1:12345",
+            "protocol": super::SUPPORTED_HOST_PROTOCOL,
+            "version": "9.9.9",
+            "pid": 4242,
+            "instance": 42,
+            "mode": "service",
+            "startedAt": 1234,
+        });
+
+        let directory = temporary_directory();
+        write_fixture(&directory.0, &base);
+        let connection = super::read_stop_connection(&directory.0)
+            .expect("stop accepts compatible protocol with different release");
+        assert_eq!(connection.target.host_pid, 4242);
+        assert_eq!(connection.target.watchdog_pid, 42);
+
+        let mut omitted_version = base.clone();
+        omitted_version
+            .as_object_mut()
+            .expect("fixture object")
+            .remove("version");
+        write_fixture(&directory.0, &omitted_version);
+        super::read_stop_connection(&directory.0)
+            .expect("stop accepts compatible protocol with omitted release");
+
+        let mut wrong_protocol = base;
+        wrong_protocol["protocol"] = serde_json::json!(super::SUPPORTED_HOST_PROTOCOL + 1);
+        write_fixture(&directory.0, &wrong_protocol);
+        let error = super::read_stop_connection(&directory.0)
+            .err()
+            .expect("stop rejects incompatible protocol");
+        let message = error.to_string();
+        assert!(message.contains("uses protocol 2"), "{message}");
+        assert!(!message.contains("stop-secret"), "{message}");
+    }
+
+    #[test]
     fn windows_acl_script_replaces_inherited_access_with_current_user_only() {
         assert!(super::WINDOWS_ACL_SCRIPT.contains("SetAccessRuleProtection($true, $false)"));
         assert!(super::WINDOWS_ACL_SCRIPT.contains("RemoveAccessRuleAll"));
@@ -1613,5 +2096,143 @@ mod tests {
         assert!(super::WINDOWS_ACL_SCRIPT.contains("$verified = Get-Acl"));
         assert!(super::WINDOWS_ACL_SCRIPT.contains("$actual.IsInherited"));
         assert!(super::WINDOWS_ACL_SCRIPT.contains("$actual.InheritanceFlags -ne $inheritance"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_security_unix_private_files_enforce_0600_and_reject_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let directory = temporary_directory();
+        let root = directory.0.join("state");
+        let home = root.join(super::HOST_HOME_NAME);
+        let state = super::HostState::acquire(&home).expect("acquire Host state");
+        for path in [
+            root.join(super::HOST_LOCK_FILE_NAME),
+            root.join(super::STATE_ROOT_MARKER_NAME),
+            home.join(super::LAYOUT_LOCK_FILE_NAME),
+        ] {
+            assert_eq!(
+                fs::symlink_metadata(&path)
+                    .expect("private file metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "expected 0600 on {}",
+                path.display()
+            );
+        }
+        drop(state);
+
+        // Wide (0644) and symlinked files must fail closed across lock, marker,
+        // and credentials paths.
+        for (label, in_home, name, as_symlink) in [
+            ("wide-host-lock", false, super::HOST_LOCK_FILE_NAME, false),
+            ("symlink-host-lock", false, super::HOST_LOCK_FILE_NAME, true),
+            (
+                "wide-layout-lock",
+                true,
+                super::LAYOUT_LOCK_FILE_NAME,
+                false,
+            ),
+            (
+                "symlink-layout-lock",
+                true,
+                super::LAYOUT_LOCK_FILE_NAME,
+                true,
+            ),
+            (
+                "wide-state-marker",
+                false,
+                super::STATE_ROOT_MARKER_NAME,
+                false,
+            ),
+            (
+                "symlink-state-marker",
+                false,
+                super::STATE_ROOT_MARKER_NAME,
+                true,
+            ),
+            (
+                "wide-credentials",
+                false,
+                super::CREDENTIALS_FILE_NAME,
+                false,
+            ),
+            (
+                "symlink-credentials",
+                false,
+                super::CREDENTIALS_FILE_NAME,
+                true,
+            ),
+        ] {
+            let case_dir = temporary_directory();
+            let case_root = case_dir.0.join("state");
+            let case_home = case_root.join(super::HOST_HOME_NAME);
+            fs::create_dir_all(&case_home).expect("create case home");
+            let target = if in_home {
+                case_home.join(name)
+            } else {
+                case_root.join(name)
+            };
+            if as_symlink {
+                let decoy = case_dir.0.join("decoy");
+                fs::write(&decoy, "").expect("write decoy");
+                fs::set_permissions(&decoy, fs::Permissions::from_mode(0o600))
+                    .expect("secure decoy");
+                symlink(&decoy, &target).expect("create hostile symlink");
+            } else {
+                fs::write(&target, "").expect("write wide file");
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o644))
+                    .expect("widen permissions");
+            }
+            let error = super::HostState::acquire(&case_home)
+                .expect_err(&format!("{label} must fail closed"));
+            assert!(
+                matches!(error, crate::Error::RuntimePrepare { .. }),
+                "{label}: unexpected error {error:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_security_connection_file_rejects_wide_mode_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let conn_dir = temporary_directory();
+        let conn_path = conn_dir.0.join(super::CONNECTION_FILE_NAME);
+        fs::write(&conn_path, "{}").expect("write wide connection");
+        fs::set_permissions(&conn_path, fs::Permissions::from_mode(0o644))
+            .expect("widen connection");
+        assert!(matches!(
+            super::read_connection_bytes(&conn_dir.0),
+            Err(super::ConnectionReadError::InsecurePermissions)
+        ));
+        fs::remove_file(&conn_path).expect("remove wide connection");
+        let decoy = conn_dir.0.join("conn-decoy");
+        fs::write(&decoy, "{}").expect("write decoy connection");
+        fs::set_permissions(&decoy, fs::Permissions::from_mode(0o600))
+            .expect("secure decoy connection");
+        symlink(&decoy, &conn_path).expect("symlink connection");
+        assert!(matches!(
+            super::read_connection_bytes(&conn_dir.0),
+            Err(super::ConnectionReadError::NotRegularFile)
+        ));
+
+        // Valid owner-read-only (0400) private files must remain readable.
+        fs::remove_file(&conn_path).expect("remove symlink connection");
+        fs::write(&conn_path, "{}").expect("write readonly connection");
+        fs::set_permissions(&conn_path, fs::Permissions::from_mode(0o400))
+            .expect("set 0400 connection");
+        assert_eq!(
+            super::read_connection_bytes(&conn_dir.0).expect("read 0400 connection"),
+            b"{}"
+        );
+        assert!(super::open_existing_private_readonly_file(&conn_path, "test file").is_ok());
+        assert!(super::is_nofollow_symlink_error(
+            &io::Error::from_raw_os_error(nix::errno::Errno::ELOOP as i32)
+        ));
     }
 }

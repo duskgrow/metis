@@ -36,7 +36,8 @@ use process_wrap::std::{ChildWrapper, CommandWrap};
 use crate::{Error, Result};
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
-pub(crate) const SUPPORTED_HOST_PROTOCOL: u32 = 1;
+/// Exact Host connection and readiness protocol supported by this Metis build.
+pub const SUPPORTED_HOST_PROTOCOL: u32 = 1;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DSH_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(100);
@@ -1973,8 +1974,256 @@ fn read_parent_pipe() -> io::Result<()> {
     io::copy(&mut io::stdin().lock(), &mut io::sink()).map(|_| ())
 }
 
+fn is_secret_value_char(byte: u8) -> bool {
+    byte.is_ascii_graphic()
+        && !matches!(
+            byte,
+            b'"' | b'\'' | b'`' | b'&' | b';' | b',' | b')' | b']' | b'}' | b'>' | b'<'
+        )
+}
+
+fn is_url_value_char(byte: u8) -> bool {
+    byte.is_ascii_graphic()
+        && !matches!(byte, b'"' | b'\'' | b'`' | b')' | b']' | b'}' | b'>' | b'<')
+}
+
+fn is_token_boundary_before(bytes: &[u8], index: usize) -> bool {
+    index == 0
+        || !bytes[index - 1].is_ascii_alphanumeric() && !matches!(bytes[index - 1], b'_' | b'-')
+}
+
+fn match_ascii_ci(bytes: &[u8], index: usize, literal: &[u8]) -> bool {
+    bytes
+        .get(index..index + literal.len())
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(literal))
+}
+
+fn match_connect_url_secret(bytes: &[u8], index: usize) -> Option<(usize, usize)> {
+    if !(match_ascii_ci(bytes, index, b"http://") || match_ascii_ci(bytes, index, b"https://"))
+        || !is_token_boundary_before(bytes, index)
+    {
+        return None;
+    }
+    let mut end = index;
+    while end < bytes.len() && is_url_value_char(bytes[end]) {
+        end += 1;
+    }
+    let url = &bytes[index..end];
+    let has_connect_token = url
+        .windows(b"/connect?".len())
+        .any(|window| window.eq_ignore_ascii_case(b"/connect?"))
+        && url
+            .windows(b"token=".len())
+            .any(|window| window.eq_ignore_ascii_case(b"token="));
+    has_connect_token.then_some((index, end))
+}
+
+fn match_header_or_bearer_secret(bytes: &[u8], index: usize) -> Option<(usize, usize)> {
+    for prefix in [
+        b"authorization:".as_slice(),
+        b"set-cookie:".as_slice(),
+        b"cookie:".as_slice(),
+        b"x-api-key:".as_slice(),
+        b"api-key:".as_slice(),
+    ] {
+        if match_ascii_ci(bytes, index, prefix) && is_token_boundary_before(bytes, index) {
+            let mut value_start = index + prefix.len();
+            while value_start < bytes.len() && matches!(bytes[value_start], b' ' | b'\t') {
+                value_start += 1;
+            }
+            if prefix.eq_ignore_ascii_case(b"authorization:")
+                && let Some(span) = match_bearer_token(bytes, value_start)
+            {
+                return Some(span);
+            }
+            if matches!(prefix, b"x-api-key:" | b"api-key:") {
+                if bytes
+                    .get(value_start)
+                    .is_some_and(|byte| matches!(byte, b'"' | b'\''))
+                {
+                    value_start += 1;
+                }
+                let mut end = value_start;
+                while end < bytes.len() && is_secret_value_char(bytes[end]) {
+                    end += 1;
+                }
+                if end > value_start {
+                    return Some((value_start, end));
+                }
+            }
+            let mut end = value_start;
+            while end < bytes.len() && !matches!(bytes[end], b'\r' | b'\n') {
+                end += 1;
+            }
+            if end > value_start {
+                return Some((value_start, end));
+            }
+        }
+    }
+
+    if is_token_boundary_before(bytes, index)
+        && let Some(span) = match_bearer_token(bytes, index)
+    {
+        return Some(span);
+    }
+    None
+}
+
+fn match_bearer_token(bytes: &[u8], index: usize) -> Option<(usize, usize)> {
+    if !match_ascii_ci(bytes, index, b"bearer") {
+        return None;
+    }
+    let after_bearer = index + b"bearer".len();
+    if !bytes
+        .get(after_bearer)
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        return None;
+    }
+    let mut token_start = after_bearer;
+    while token_start < bytes.len() && matches!(bytes[token_start], b' ' | b'\t') {
+        token_start += 1;
+    }
+    let mut end = token_start;
+    while end < bytes.len() && is_secret_value_char(bytes[end]) {
+        end += 1;
+    }
+    (end > token_start).then_some((token_start, end))
+}
+
+fn match_kv_value_after_key(
+    bytes: &[u8],
+    key_end: usize,
+    url_value: bool,
+) -> Option<(usize, usize)> {
+    let mut cursor = key_end;
+    if cursor < bytes.len() && matches!(bytes[cursor], b'"' | b'\'') {
+        cursor += 1;
+    }
+    while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+        cursor += 1;
+    }
+    if cursor >= bytes.len() || !matches!(bytes[cursor], b'=' | b':') {
+        return None;
+    }
+    cursor += 1;
+    while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+        cursor += 1;
+    }
+    if cursor < bytes.len() && matches!(bytes[cursor], b'"' | b'\'') {
+        cursor += 1;
+    }
+    let value_start = cursor;
+    let mut end = value_start;
+    while end < bytes.len()
+        && (if url_value {
+            is_url_value_char(bytes[end])
+        } else {
+            is_secret_value_char(bytes[end])
+        })
+    {
+        end += 1;
+    }
+    (end > value_start).then_some((value_start, end))
+}
+
+fn match_kv_or_env_secret(bytes: &[u8], index: usize) -> Option<(usize, usize)> {
+    for key in [
+        b"authurl".as_slice(),
+        b"auth_url".as_slice(),
+        b"auth-url".as_slice(),
+        b"token".as_slice(),
+        b"api_key".as_slice(),
+        b"apikey".as_slice(),
+        b"api-key".as_slice(),
+        b"x-api-key".as_slice(),
+        b"x_api_key".as_slice(),
+        b"secret".as_slice(),
+        b"password".as_slice(),
+    ] {
+        if match_ascii_ci(bytes, index, key)
+            && is_token_boundary_before(bytes, index)
+            && let Some(span) =
+                match_kv_value_after_key(bytes, index + key.len(), key.starts_with(b"auth"))
+        {
+            return Some(span);
+        }
+    }
+
+    if bytes[index].is_ascii_alphabetic() && is_token_boundary_before(bytes, index) {
+        let mut name_end = index;
+        while name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphanumeric() || matches!(bytes[name_end], b'_' | b'-'))
+        {
+            name_end += 1;
+        }
+        let name = &bytes[index..name_end];
+        let secret_key = [
+            b"_api_key".as_slice(),
+            b"-api-key".as_slice(),
+            b"_token".as_slice(),
+            b"-token".as_slice(),
+            b"_secret".as_slice(),
+            b"-secret".as_slice(),
+        ]
+        .iter()
+        .any(|suffix| {
+            name.len() > suffix.len()
+                && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        });
+        if secret_key && let Some(span) = match_kv_value_after_key(bytes, name_end, false) {
+            return Some(span);
+        }
+    }
+    None
+}
+
+fn match_api_key_prefix(bytes: &[u8], index: usize) -> Option<(usize, usize)> {
+    if !match_ascii_ci(bytes, index, b"sk-") || !is_token_boundary_before(bytes, index) {
+        return None;
+    }
+    let mut end = index + 3;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
+    {
+        end += 1;
+    }
+    (end - index >= 12).then_some((index, end))
+}
+
+fn match_secret_span(text: &str, index: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    match_connect_url_secret(bytes, index)
+        .or_else(|| match_header_or_bearer_secret(bytes, index))
+        .or_else(|| match_kv_or_env_secret(bytes, index))
+        .or_else(|| match_api_key_prefix(bytes, index))
+}
+
+/// Scrub launch URLs, session tokens, cookies, bearer headers, and API keys
+/// from captured Host stdout/stderr and remote error diagnostics.
+pub(crate) fn redact_diagnostics(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+    let mut scan = 0;
+    while scan < input.len() {
+        if let Some((secret_start, secret_end)) = match_secret_span(input, scan) {
+            output.push_str(&input[cursor..secret_start]);
+            output.push_str("[redacted]");
+            cursor = secret_end;
+            scan = secret_end;
+            continue;
+        }
+        let ch = input[scan..].chars().next().expect("valid UTF-8 char");
+        scan += ch.len_utf8();
+    }
+    output.push_str(&input[cursor..]);
+    output
+}
+
 fn push_output(output: &mut String, chunk: &[u8]) {
-    output.push_str(&String::from_utf8_lossy(chunk));
+    let text = String::from_utf8_lossy(chunk);
+    let redacted = redact_diagnostics(&text);
+    output.push_str(&redacted);
     if output.len() > MAX_OUTPUT_BYTES {
         let mut remove = output.len() - MAX_OUTPUT_BYTES;
         while !output.is_char_boundary(remove) {
@@ -1985,7 +2234,7 @@ fn push_output(output: &mut String, chunk: &[u8]) {
 }
 
 fn spawn_output_reader<T>(
-    mut reader: T,
+    reader: T,
     output: Arc<Mutex<String>>,
     name: &'static str,
 ) -> io::Result<JoinHandle<()>>
@@ -1993,12 +2242,23 @@ where
     T: Read + Send + 'static,
 {
     thread::Builder::new().name(name.to_owned()).spawn(move || {
-        let mut buffer = [0_u8; 8192];
+        let mut reader = BufReader::new(reader);
         loop {
-            match reader.read(&mut buffer) {
+            let mut line = Vec::new();
+            let read = reader
+                .by_ref()
+                .take((MAX_OUTPUT_BYTES + 1) as u64)
+                .read_until(b'\n', &mut line);
+            match read {
                 Ok(0) => return,
-                Ok(read) => {
-                    push_output(&mut lock_output(&output), &buffer[..read]);
+                Ok(_) if line.len() > MAX_OUTPUT_BYTES && !line.ends_with(b"\n") => {
+                    push_output(&mut lock_output(&output), &line);
+                    if drain_host_line(&mut reader).is_err() {
+                        return;
+                    }
+                }
+                Ok(_) => {
+                    push_output(&mut lock_output(&output), &line);
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => return,
@@ -2015,6 +2275,7 @@ fn lock_output(output: &Mutex<String>) -> MutexGuard<'_, String> {
 
 fn valid_host_web_url(url: &str) -> bool {
     url.strip_prefix("http://127.0.0.1:")
+        .or_else(|| url.strip_prefix("http://[::1]:"))
         .and_then(|rest| rest.strip_suffix('/'))
         .is_some_and(|port| {
             !port.is_empty()
@@ -2527,6 +2788,14 @@ mod tests {
                 "http://127.0.0.1:not-a-port/",
                 format!("{web_url}connect?token={token}"),
             ),
+            (
+                "http://example.com:1234/",
+                format!("http://example.com:1234/connect?token={token}"),
+            ),
+            (
+                "http://[::2]:1234/",
+                format!("http://[::2]:1234/connect?token={token}"),
+            ),
             (web_url, format!("{auth_url}&unexpected=true")),
         ] {
             assert!(
@@ -2538,6 +2807,20 @@ mod tests {
                 "accepted invalid pair: {web_url} {auth_url}"
             );
         }
+
+        // IPv6 loopback [::1] must also be accepted as a paired loopback URL.
+        let ipv6_web_url = "http://[::1]:1234/";
+        let ipv6_auth_url = format!("{ipv6_web_url}connect?token={token}");
+        let ipv6_event = parse_host_control_line(
+            format!("METIS_READY\t{ipv6_web_url}\t{ipv6_auth_url}\t1\n").as_bytes(),
+        )
+        .expect("ipv6 control line")
+        .expect("valid ipv6 ready event");
+        let HostControl::Ready(ipv6_event) = ipv6_event else {
+            panic!("expected IPv6 Host ready event")
+        };
+        assert_eq!(ipv6_event.web_url, ipv6_web_url);
+        assert_eq!(ipv6_event.auth_url, ipv6_auth_url);
     }
 
     #[test]
@@ -2797,5 +3080,169 @@ mod tests {
             "timeout must not wait for the fixture's own 30-second sleep"
         );
         std::fs::remove_file(path).expect("remove hanging systemctl fixture");
+    }
+
+    #[test]
+    fn host_security_output_readers_redact_secrets_in_stdout_and_stderr() {
+        let launch_secret = "launchSecretToken123456";
+        let kv_secret = "kvSecretToken123456";
+        let bearer_secret = "bearerSecretToken123456";
+        let cookie_secret = "cookieSecretValue123456";
+        let set_cookie_secret = "setCookieSecretValue123456";
+        let api_key = "sk-metisTestSecretKey1234567890";
+        let env_secret = "envApiKeySecret123456";
+        let payload = format!(
+            "diagnostic start\n\
+             authUrl=http://127.0.0.1:4321/connect?token={launch_secret}\n\
+             query token={kv_secret}&ok=1\n\
+             Authorization: Bearer {bearer_secret}\n\
+             Cookie: dsh_session={cookie_secret}\n\
+             Set-Cookie: dsh_session={set_cookie_secret}; HttpOnly\n\
+             provider key {api_key} DEEPSEEK_API_KEY={env_secret}\n\
+             diagnostic end\n"
+        );
+
+        // Captured stderr via spawn_output_reader.
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_reader = spawn_output_reader(
+            io::Cursor::new(payload.as_bytes().to_vec()),
+            Arc::clone(&stderr_buf),
+            "test-host-stderr",
+        )
+        .expect("spawn stderr reader");
+        stderr_reader.join().expect("join stderr reader");
+        let stderr_text = lock_output(&stderr_buf).clone();
+
+        // Captured non-METIS_READY stdout via spawn_host_reader.
+        let (stdout_text, events) = read_host_output(payload.into_bytes());
+        assert!(events.is_empty());
+
+        for captured in [&stderr_text, &stdout_text] {
+            assert!(captured.contains("diagnostic start"), "{captured}");
+            assert!(captured.contains("diagnostic end"), "{captured}");
+            assert!(captured.contains("[redacted]"), "{captured}");
+            for secret in [
+                launch_secret,
+                kv_secret,
+                bearer_secret,
+                cookie_secret,
+                set_cookie_secret,
+                api_key,
+                env_secret,
+            ] {
+                assert!(
+                    !captured.contains(secret),
+                    "secret `{secret}` leaked into captured output: {captured}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_security_redact_diagnostics_covers_headers_tab_bearer_and_serialized_keys() {
+        let x_api_key = "opaqueHeaderXApiKey123";
+        let api_key_header = "opaqueHeaderApiKey456";
+        let tab_bearer = "opaqueTabBearerToken789";
+        let auth_tab_bearer = "opaqueAuthTabBearer012";
+        let json_access_token = "opaqueJsonAccessToken345";
+        let json_env_key = "opaqueJsonDeepseekKey678";
+        let json_client_secret = "opaqueJsonClientSecret901";
+        let yaml_api_key = "opaqueYamlApiKey234";
+        let input = format!(
+            "x-api-key: {x_api_key}\n\
+             api-key: {api_key_header}\n\
+             Bearer\t{tab_bearer}\n\
+             Authorization: Bearer\t{auth_tab_bearer}\n\
+             {{\"access_token\": \"{json_access_token}\", \"DEEPSEEK_API_KEY\": \"{json_env_key}\", \"client_secret\": \"{json_client_secret}\"}}\n\
+             api_key: {yaml_api_key}\n\
+             benign_field: keep-visible\n"
+        );
+        let redacted = redact_diagnostics(&input);
+        assert!(
+            redacted.contains("benign_field: keep-visible"),
+            "{redacted}"
+        );
+        for secret in [
+            x_api_key,
+            api_key_header,
+            tab_bearer,
+            auth_tab_bearer,
+            json_access_token,
+            json_env_key,
+            json_client_secret,
+            yaml_api_key,
+        ] {
+            assert!(
+                !redacted.contains(secret),
+                "secret `{secret}` leaked into redacted diagnostics: {redacted}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_security_control_channel_rejects_unauthenticated_and_wrong_identity_stops() {
+        let identity = ControlIdentity {
+            home: PathBuf::from("/tmp/metis-control-test/host"),
+            host_pid: 4242,
+            watchdog_pid: 7777,
+            auth_url: "http://127.0.0.1:4321/connect?token=expected-stop-token".to_owned(),
+        };
+        let send = |payload: Vec<u8>| -> (bool, Vec<u8>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind control listener");
+            let address = listener.local_addr().expect("control listener address");
+            let client = thread::spawn(move || {
+                let mut stream = TcpStream::connect(address).expect("connect control listener");
+                stream.write_all(&payload).expect("send control payload");
+                stream.flush().expect("flush control payload");
+                let mut reply = Vec::new();
+                stream.read_to_end(&mut reply).expect("read control reply");
+                reply
+            });
+            let (server, _) = listener.accept().expect("accept control connection");
+            let accepted = handle_control_connection(server, &identity);
+            let reply = client.join().expect("join control client");
+            (accepted, reply)
+        };
+
+        for bad_request in [
+            b"METIS_STOP\n".to_vec(),
+            control_request(
+                &PathBuf::from("/tmp/other/host"),
+                identity.host_pid,
+                identity.watchdog_pid,
+                &identity.auth_url,
+            ),
+            control_request(
+                &identity.home,
+                identity.host_pid + 1,
+                identity.watchdog_pid,
+                &identity.auth_url,
+            ),
+            control_request(
+                &identity.home,
+                identity.host_pid,
+                identity.watchdog_pid + 1,
+                &identity.auth_url,
+            ),
+            control_request(
+                &identity.home,
+                identity.host_pid,
+                identity.watchdog_pid,
+                "http://127.0.0.1:4321/connect?token=forged-stop-token",
+            ),
+        ] {
+            let (accepted, reply) = send(bad_request);
+            assert!(!accepted);
+            assert_eq!(reply, CONTROL_STOP_REJECTED);
+        }
+
+        let (accepted, reply) = send(control_request(
+            &identity.home,
+            identity.host_pid,
+            identity.watchdog_pid,
+            &identity.auth_url,
+        ));
+        assert!(accepted);
+        assert_eq!(reply, CONTROL_STOP_ACCEPTED);
     }
 }
