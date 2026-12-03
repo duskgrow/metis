@@ -19,6 +19,8 @@ Project、Worktree 和父 Session 的 subagent 分别拥有独立的展开状态
 
 在侧栏输入本机目录的绝对路径，按回车或选择 **Open Project**。工作台优先回到 Host 列出的最近 Session，没有时才创建。快照到达前保留当前视图；如果焦点已移到别处，或用户在等待期间切换了视图，新 Session 仅加入侧栏。失败时保留路径以便重试。每个窗口最多接入 16 个 Session；达到上限后仍可从侧栏切换已有 Session。
 
+同一 `METIS_HOME` 下再次启动 desktop 时，第二实例把自身 `cwd` 对应的项目路径转发给已运行的 desktop，由后者打开新窗口；所有窗口共享 Host。不同 `METIS_HOME` 的 desktop、Host 与数据保持隔离。Host 发现和互斥细节见 [Metis 架构](architecture.md)。
+
 ### 方向性区域导航
 
 工作台按语义区域树组织导航与主区内容，方向移动在可见区域间进行，区域内部仍遵循控件自身的导航规则。`FocusMove` 只表达方向意图，与具体键位解耦；键位由动作层绑定，不属于区域语义本身。
@@ -87,6 +89,10 @@ Subagent 是父 Session 的投影，不计入领域 Session 集合，也不进�
 断连、重连或离开页面不能改变已保存状态，也不能把未加载的历史显示成不存在。会话、任务、审批与设备本地状态的所有权见 [Metis 架构](architecture.md)；历史展示不得另建一份可漂移的正本。
 
 连接状态与 Host、事件代际共同决定审批是否仍可提交。Offline/Cached 可以保留历史、结果与草稿，但需要连接的动作不可用；Stale 表示旧代际或旧审批已失效，重连、普通导航和视图往返不能复活旧操作。Host 未明确确认执行结果时必须显示 Unknown，不得推断成功或失败；Not replayed 只描述本客户端没有重放，不是 Host 的执行事实。
+
+Workbench 的 Starting、Connected、Offline 只描述客户端的 Host discovery、认证 attach 和传输状态，不表示 Host 进程或 systemd 服务状态。private/service mode 只能来自已验证的 Host ownership；Starting 时 ownership 尚未知，不显示 mode。单个 Session 断连不等于整个 Host 离线。
+
+关闭非最后窗口只释放该窗口的本地状态，不停止共享 Host；关闭最后窗口使 desktop 退出时，desktop-private Host 随之停止，service Host 不受影响。Workbench 不提供全局 **Stop Host** 控件。
 
 ## 设计系统边界
 

@@ -333,7 +333,7 @@ fn open_workbench_window(
     config: metis::session_transport::LocalSessionConfig,
     registry: metis::session_transport::LocalHostRegistry,
     cx: &mut gpui_kit::App,
-) -> gpui_kit::Result<()> {
+) -> gpui_kit::Result<gpui_kit::WindowHandle<gpui_kit::base::Root>> {
     gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, move |window, cx| {
         let view = cx.new(|cx| {
             workbench::session::Workbench::cold_start_shared(config, &registry, window, cx)
@@ -341,7 +341,11 @@ fn open_workbench_window(
         view.update(cx, |this, cx| this.mount(window, cx));
         view
     })
-    .map(|_| ())
+    .map(|(window, _)| {
+        window
+            .downcast::<gpui_kit::base::Root>()
+            .expect("Base Root")
+    })
 }
 
 #[cfg(feature = "workbench")]
@@ -380,11 +384,11 @@ impl DesktopQuitProtocol {
 }
 
 #[cfg(feature = "workbench")]
-fn open_forwarded_window(
+fn open_forwarded_window<T>(
     closing: &metis::session_transport::host_discovery::DesktopClosing,
     cx: &mut gpui_kit::App,
-    opener: impl FnOnce(&mut gpui_kit::App) -> gpui_kit::Result<()>,
-) -> Result<(), String> {
+    opener: impl FnOnce(&mut gpui_kit::App) -> gpui_kit::Result<T>,
+) -> Result<T, String> {
     const CLOSING: &str = "the desktop is closing";
     if closing.is_closed() {
         return Err(CLOSING.to_owned());
@@ -395,6 +399,21 @@ fn open_forwarded_window(
     } else {
         outcome
     }
+}
+
+#[cfg(feature = "workbench")]
+fn open_desktop_window_request(
+    template: &metis::session_transport::LocalSessionConfig,
+    request: &metis::session_transport::host_discovery::DesktopWindowRequest,
+    registry: metis::session_transport::LocalHostRegistry,
+    closing: &metis::session_transport::host_discovery::DesktopClosing,
+    cx: &mut gpui_kit::App,
+) -> Result<gpui_kit::WindowHandle<gpui_kit::base::Root>, String> {
+    let mut config = template.clone();
+    request.project_path().clone_into(&mut config.project_path);
+    open_forwarded_window(closing, cx, |cx| {
+        open_workbench_window(config, registry, cx)
+    })
 }
 
 #[cfg(feature = "workbench")]
@@ -425,16 +444,20 @@ fn run_workbench() -> miette::Result<()> {
         .parent()
         .expect("the fixed Host home has a state root")
         .to_owned();
-    let mut desktop_owner = match metis::session_transport::host_discovery::DesktopInstance::acquire(
-        &state_root,
-        session_config.runtime.startup_timeout,
-    ) {
-        Ok(metis::session_transport::host_discovery::DesktopInstance::Owner(owner)) => Some(owner),
-        Ok(metis::session_transport::host_discovery::DesktopInstance::Forwarded) => {
-            return Ok(());
-        }
-        Err(error) => return Err(miette::miette!(error.to_string())),
-    };
+    let mut desktop_owner =
+        match metis::session_transport::host_discovery::DesktopInstance::acquire_project(
+            &state_root,
+            &session_config.project_path,
+            session_config.runtime.startup_timeout,
+        ) {
+            Ok(metis::session_transport::host_discovery::DesktopInstance::Owner(owner)) => {
+                Some(owner)
+            }
+            Ok(metis::session_transport::host_discovery::DesktopInstance::Forwarded) => {
+                return Ok(());
+            }
+            Err(error) => return Err(miette::miette!(error.to_string())),
+        };
     let registry = metis::session_transport::LocalHostRegistry::default();
     let launching = Arc::new(AtomicBool::new(true));
     let launch_state = Arc::clone(&launching);
@@ -458,6 +481,7 @@ fn run_workbench() -> miette::Result<()> {
                     DesktopQuitProtocol::new(owner.closing(), cx)
                 });
                 open_workbench_window(session_config.clone(), registry.clone(), cx)
+                    .map(|_| ())
                     .expect("failed to open Metis workbench window");
                 if let Some(mut owner) = desktop_owner.take() {
                     let closing = owner.closing();
@@ -468,17 +492,20 @@ fn run_workbench() -> miette::Result<()> {
                             // task, including the final close/quit notification.
                             let _quit_protocol = quit_protocol;
                             while let Some(request) = owner.next_window().await {
-                                let config = session_config.clone();
                                 let registry = registry.clone();
                                 let outcome = async_cx.update(|cx| {
-                                    open_forwarded_window(&closing, cx, |cx| {
-                                        open_workbench_window(config, registry, cx)
-                                    })
+                                    open_desktop_window_request(
+                                        &session_config,
+                                        &request,
+                                        registry,
+                                        &closing,
+                                        cx,
+                                    )
                                 });
                                 if let Err(error) = &outcome {
                                     tracing::warn!(%error, "failed to open a forwarded Metis window");
                                 }
-                                request.complete(outcome);
+                                request.complete(outcome.map(|_| ()));
                             }
                         })
                         .detach();
@@ -572,6 +599,263 @@ mod tests {
                 .find_subcommand(metis::runtime::WATCHDOG_COMMAND)
                 .is_some()
         );
+    }
+
+    #[cfg(all(feature = "workbench", unix))]
+    fn real_workbench_config(
+        root: &Path,
+        project_path: PathBuf,
+    ) -> metis::session_transport::LocalSessionConfig {
+        let test_binary = std::env::current_exe().expect("locate forwarding test binary");
+        let mut executable = None;
+        for ancestor in test_binary.ancestors().take(10) {
+            let candidate = ancestor.join("metis");
+            if candidate != test_binary && candidate.is_file() {
+                executable = Some(candidate);
+                break;
+            }
+        }
+        let layout = super::HostLayout::locate_from(
+            executable.expect("normal Metis binary beside the forwarding test"),
+        )
+        .expect("locate source Host layout");
+        metis::session_transport::LocalSessionConfig {
+            runtime: metis::runtime::DshRuntimeConfig {
+                metis_executable: layout.executable,
+                node_executable: layout.node_executable,
+                host_entrypoint: layout.host_entrypoint,
+                home: root.join("state").join("host"),
+                startup_timeout: std::time::Duration::from_secs(30),
+                shutdown_timeout: std::time::Duration::from_secs(15),
+            },
+            client: metis::client::DshClientConfig::default(),
+            project_path,
+            started_at: std::time::UNIX_EPOCH,
+        }
+    }
+
+    #[cfg(all(feature = "workbench", unix))]
+    fn observe_host_project(
+        home: &Path,
+        project_path: &Path,
+    ) -> (metis::client::Project, serde_json::Value) {
+        let metadata: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.join(metis::headless::CONNECTION_FILE_NAME))
+                .expect("read real Host connection metadata"),
+        )
+        .expect("parse real Host connection metadata");
+        let auth_url = metadata["authUrl"]
+            .as_str()
+            .expect("real Host authentication URL")
+            .to_owned();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create Host observer runtime");
+        let project = runtime.block_on(async {
+            let client = metis::client::DshClient::connect(
+                &auth_url,
+                metis::client::DshClientConfig::default(),
+            )
+            .await
+            .expect("connect to the real window Host");
+            let project = client
+                .open_project(project_path.to_str().expect("project path is UTF-8"))
+                .await
+                .expect("observe the real window project");
+            client.close().await.expect("close Host observer");
+            project
+        });
+        (project, metadata)
+    }
+
+    #[cfg(all(feature = "workbench", unix))]
+    fn wait_for_host_project(
+        visual: &mut gpui_kit::VisualTestContext,
+        home: &Path,
+        project_path: &Path,
+    ) -> (metis::client::Project, serde_json::Value) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            visual
+                .executor()
+                .advance_clock(std::time::Duration::from_millis(10));
+            visual.run_until_parked();
+            if home.join(metis::headless::CONNECTION_FILE_NAME).is_file() {
+                let observed = observe_host_project(home, project_path);
+                if !observed.0.recent_session_ids.is_empty() {
+                    return observed;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the real Workbench project {}",
+                project_path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    #[cfg(all(feature = "workbench", unix))]
+    fn process_running(pid: u32) -> bool {
+        let pid = i32::try_from(pid).expect("Host PID fits in i32");
+        !matches!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        )
+    }
+
+    #[cfg(all(feature = "workbench", unix))]
+    fn assert_shared_host_lifecycle(
+        mut first_visual: gpui_kit::VisualTestContext,
+        mut second_visual: gpui_kit::VisualTestContext,
+        owner: metis::session_transport::host_discovery::DesktopInstanceOwner,
+        home: &Path,
+        second_project: &Path,
+        opened_second: &metis::client::Project,
+        metadata: &serde_json::Value,
+    ) {
+        assert_eq!(
+            std::fs::canonicalize(&opened_second.path).expect("canonical observed project"),
+            std::fs::canonicalize(second_project).expect("canonical second project")
+        );
+        let host_pid = u32::try_from(metadata["pid"].as_u64().expect("Host PID"))
+            .expect("Host PID fits in u32");
+        let watchdog_pid = u32::try_from(metadata["instance"].as_u64().expect("watchdog PID"))
+            .expect("watchdog PID fits in u32");
+
+        // A distinct registry would leave the first window as the sole private
+        // owner, so closing it would stop the Host beneath the second window.
+        first_visual.update(|window, _| window.remove_window());
+        first_visual.run_until_parked();
+        second_visual.run_until_parked();
+        let (shared_second, after_first_close) = observe_host_project(home, second_project);
+        assert_eq!(shared_second.project_id, opened_second.project_id);
+        assert_eq!(
+            shared_second.recent_session_ids,
+            opened_second.recent_session_ids
+        );
+        assert_eq!(after_first_close["pid"], metadata["pid"]);
+        assert_eq!(after_first_close["instance"], metadata["instance"]);
+        assert!(process_running(host_pid));
+        assert!(process_running(watchdog_pid));
+
+        second_visual.update(|window, cx| {
+            window.remove_window();
+            cx.shutdown();
+        });
+        drop(second_visual);
+        drop(owner);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while home.join(metis::headless::CONNECTION_FILE_NAME).exists()
+            || process_running(host_pid)
+            || process_running(watchdog_pid)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out closing the shared real Host"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        drop(first_visual);
+    }
+
+    #[cfg(all(feature = "workbench", unix))]
+    #[gpui_kit::test]
+    fn desktop_forwarded_project_path_uses_second_cwd_and_shared_host(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        use gpui_kit::VisualTestContext;
+        use metis::session_transport::host_discovery::DesktopInstance;
+
+        let root = std::env::temp_dir().join(format!(
+            "metis-desktop-gpui-project-path-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let first_project = root.join("first project");
+        let second_project = root.join("second project 路径");
+        std::fs::create_dir_all(&first_project).expect("create first project");
+        std::fs::create_dir_all(&second_project).expect("create second project");
+        let session_config = real_workbench_config(&root, first_project.clone());
+        let home = session_config.runtime.home.clone();
+        let state_root = home.parent().expect("desktop state root").to_owned();
+        let DesktopInstance::Owner(mut owner) =
+            DesktopInstance::acquire_project(&state_root, &first_project, Duration::from_secs(1))
+                .expect("acquire desktop owner")
+        else {
+            panic!("first desktop unexpectedly forwarded");
+        };
+        let registry = metis::session_transport::LocalHostRegistry::default();
+        let closing = owner.closing();
+        let (first_window, _protocol) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let protocol = super::DesktopQuitProtocol::new(closing.clone(), cx);
+            let window = super::open_workbench_window(session_config.clone(), registry.clone(), cx)
+                .expect("open first real Workbench window");
+            (window, protocol)
+        });
+        let mut first_visual = VisualTestContext::from_window(first_window.into(), cx);
+        wait_for_host_project(&mut first_visual, &home, &first_project);
+
+        let (outcome_sender, outcome_receiver) = mpsc::channel();
+        let caller = {
+            let state_root = state_root.clone();
+            let second_project = second_project.clone();
+            thread::spawn(move || {
+                let outcome = DesktopInstance::acquire_project(
+                    &state_root,
+                    &second_project,
+                    Duration::from_secs(1),
+                );
+                let _ = outcome_sender.send(outcome);
+            })
+        };
+        let request = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create forwarding test runtime")
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(1), owner.next_window())
+                    .await
+                    .expect("forward request")
+                    .expect("window request")
+            });
+        assert_eq!(request.project_path(), second_project.as_path());
+        let second_window = first_visual
+            .cx
+            .update(|cx| {
+                super::open_desktop_window_request(
+                    &session_config,
+                    &request,
+                    registry.clone(),
+                    &closing,
+                    cx,
+                )
+            })
+            .expect("open the forwarded real Workbench window");
+        request.complete(Ok(()));
+        let forwarded = outcome_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("forwarded desktop exits after opener acknowledgement");
+        caller.join().expect("join forwarded desktop");
+        assert!(matches!(forwarded, Ok(DesktopInstance::Forwarded)));
+
+        let mut second_visual = VisualTestContext::from_window(second_window.into(), cx);
+        let (opened_second, metadata) =
+            wait_for_host_project(&mut second_visual, &home, &second_project);
+        assert_shared_host_lifecycle(
+            first_visual,
+            second_visual,
+            owner,
+            &home,
+            &second_project,
+            &opened_second,
+            &metadata,
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(feature = "workbench")]

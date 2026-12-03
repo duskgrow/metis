@@ -9,7 +9,7 @@
 - 纯行为与本地状态：[`identity.rs`](../crates/metis/src/workbench/identity.rs)、[`stats.rs`](../crates/metis/src/workbench/stats.rs)、[`history.rs`](../crates/metis/src/workbench/history.rs)、[`focus.rs`](../crates/metis/src/workbench/focus.rs)。
 - 主题与基础适配：[`theme.rs`](../crates/metis/src/workbench/theme.rs)、[`markdown.rs`](../crates/metis/src/workbench/markdown.rs)、[`disclosure.rs`](../crates/metis/src/workbench/disclosure.rs)。
 - 原生 Session 纵切：[`session.rs`](../crates/metis/src/workbench/session.rs)及其 `session/` 子模块；Host 快照与有序事件的纯适配位于 [`host_projection.rs`](../crates/metis/src/workbench/session/host_projection.rs)，交互覆盖从 [Session 测试](../crates/metis/src/workbench/session/tests.rs)和 [review 测试](../crates/metis/src/workbench/session/review_tests.rs)进入。
-- Host 接入：[`local_host.rs`](../crates/metis/src/workbench/session/local_host.rs)管理窗口的私有 Host 和各 Session 的传输，接入侧栏的项目操作；[`host_bridge.rs`](../crates/metis/src/workbench/session/host_bridge.rs)生成单个 Session 的投影并转发动作。提示词与审批闭环见 [Session 传输集成测试](../crates/metis/tests/session_transport.rs)，产品冷启动流程见 [Workbench 冷启动测试](../crates/metis/src/workbench/session/cold_start_tests.rs)。
+- Host 接入：[`local_host.rs`](../crates/metis/src/workbench/session/local_host.rs)管理 desktop 共享的 Host 接入和各 Session 的传输，接入侧栏的项目操作；[`host_bridge.rs`](../crates/metis/src/workbench/session/host_bridge.rs)生成单个 Session 的投影并转发动作。提示词与审批闭环见 [Session 传输集成测试](../crates/metis/tests/session_transport.rs)，产品冷启动流程见 [Workbench 冷启动测试](../crates/metis/src/workbench/session/cold_start_tests.rs)。
 
 Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型与 Effort。Workbench 通过来源 Session 的连接读取其所属 Worktree 的 `git/diff` 补丁，只显示当前审查请求的结果；补丁呈现在 Session 右侧的 review rail，文件状态与计数从同一 `DiffState` 派生。Subagent 暂为返回占位。`FocusTopology` 的方向移动待绑定产品键位。
 
@@ -43,6 +43,10 @@ Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型
 路由恢复、深链或 Back/Forward 必须先校验目标存在性及父子、Session、Worktree 归属。非法或跨归属目标不得定位隐藏内容，应清理导航意图并回退到合法 Session 视图。
 
 Back/Forward 只恢复视图和本地导航上下文，不回滚 Host 连接、Session 历史、审批决定、执行结果、验证或审查事实。领域事实来自 Host 快照和有序事件；本地视图历史不是另一份可漂移正本。
+
+### 2.4 Host 接入与窗口生命周期
+
+组件入口为 [`local_host.rs`](../crates/metis/src/workbench/session/local_host.rs) 的 `ActiveHost` 与 `ActiveSession`。第二实例和关闭窗口的体验语义分别见体验正本的[领域归属与导航](workbench-experience.md#领域归属与导航)与[状态语义](workbench-experience.md#状态语义)，Host 发现、互斥与生命周期见 [Metis 架构](architecture.md#主机运行时)。
 
 ## 3. 最小语义令牌与主题写路径
 
@@ -82,7 +86,7 @@ Worktree Diff 已从 Session Header 接入右侧 review rail：打开/关闭、`
 
 实现不得把相互独立的事实压成一个庞大 enum，至少需要分别表达：
 
-- 连接与快照事实：在线、离线、重连、缓存、Host/Event 代际及最后已知状态。
+- 连接与快照事实：在线、离线、重连、缓存、Host/Event 代际及最后已知状态。窗口接入状态由 [`HostAccessState`](../crates/metis/src/workbench/session.rs) 表达，Host ownership 与 mode 分别由 [`LocalHostOwnership`](../crates/metis/src/session_transport.rs) 和 [`HostMode`](../crates/metis/src/headless.rs) 提供；显示语义见[体验正本](workbench-experience.md#状态语义)。
 - 执行事实：未执行、运行、成功、失败、停止、未知。
 - 审批请求、提交和决定：请求与待决定/提交中状态、AllowOnce 或 Reject，以及失效、被取代或其他客户端已处理。
 - 验证、代码变更和审查：各自独立的 pending、结果或未知，不从一个总状态推导。

@@ -43,6 +43,7 @@ const DESKTOP_IO_TIMEOUT: Duration = Duration::from_millis(100);
 const DESKTOP_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const DESKTOP_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 const DESKTOP_REQUEST_PREFIX: &str = "METIS_OPEN_WINDOW ";
+const MAX_DESKTOP_REQUEST_BYTES: usize = 64 * 1024;
 
 /// Sharing scopes are injected by the desktop entry point. The map retains no
 /// strong Host owner, so the last window still controls private Host shutdown.
@@ -509,10 +510,16 @@ pub enum DesktopInstance {
 /// A forwarded window remains pending until the UI opener explicitly finishes.
 /// Dropping an unfinished request reports cancellation to the caller.
 pub struct DesktopWindowRequest {
+    project_path: PathBuf,
     completion: Option<std::sync::mpsc::Sender<Result<(), String>>>,
 }
 
 impl DesktopWindowRequest {
+    #[must_use]
+    pub fn project_path(&self) -> &Path {
+        &self.project_path
+    }
+
     pub fn complete(mut self, outcome: Result<(), String>) {
         self.finish(outcome);
     }
@@ -534,6 +541,15 @@ impl Drop for DesktopWindowRequest {
 /// included in diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum DesktopInstanceError {
+    #[error("failed to determine the project directory for desktop forwarding: {source}")]
+    ProjectDirectory {
+        #[source]
+        source: io::Error,
+    },
+    #[error("the project path for desktop forwarding is not valid UTF-8")]
+    ProjectPathNotUtf8,
+    #[error("the project path for desktop forwarding is invalid: {reason}")]
+    InvalidProjectPath { reason: String },
     #[error("failed to prepare desktop instance state at `{}`: {source}", .path.display())]
     Io {
         path: PathBuf,
@@ -555,8 +571,19 @@ pub enum DesktopInstanceError {
 
 impl DesktopInstance {
     pub fn acquire(state_root: &Path, timeout: Duration) -> Result<Self, DesktopInstanceError> {
+        let project_path = std::env::current_dir()
+            .map_err(|source| DesktopInstanceError::ProjectDirectory { source })?;
+        Self::acquire_project(state_root, &project_path, timeout)
+    }
+
+    pub fn acquire_project(
+        state_root: &Path,
+        project_path: &Path,
+        timeout: Duration,
+    ) -> Result<Self, DesktopInstanceError> {
         Self::acquire_with(
             state_root,
+            project_path,
             Arc::new(SystemPlatform),
             timeout,
             &forwarding_token(),
@@ -565,6 +592,7 @@ impl DesktopInstance {
 
     fn acquire_with(
         state_root: &Path,
+        project_path: &Path,
         platform: Arc<dyn RuntimePlatform>,
         timeout: Duration,
         token: &str,
@@ -577,6 +605,7 @@ impl DesktopInstance {
             path: state_root.to_owned(),
             source,
         })?;
+        validate_project_path(project_path)?;
         let path = root.join(DESKTOP_LOCK_FILE_NAME);
         let deadline = platform.now() + timeout;
         let mut last_reason: String;
@@ -591,8 +620,9 @@ impl DesktopInstance {
                     drop(lock);
                     match ForwardingMetadata::read(&path)
                         .map_err(ForwardFailure::from)
-                        .and_then(|metadata| metadata.forward(timeout.min(DESKTOP_OPEN_TIMEOUT)))
-                    {
+                        .and_then(|metadata| {
+                            metadata.forward(timeout.min(DESKTOP_OPEN_TIMEOUT), project_path)
+                        }) {
                         Ok(()) => return Ok(Self::Forwarded),
                         Err(ForwardFailure::Retry(reason)) => last_reason = reason,
                         Err(ForwardFailure::WindowOpen(reason)) => {
@@ -794,13 +824,43 @@ fn forward_one(
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(DESKTOP_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(DESKTOP_IO_TIMEOUT))?;
-    let mut request = String::new();
-    io::BufReader::new(Read::by_ref(&mut stream).take(256)).read_line(&mut request)?;
-    if request.trim_end() != format!("{DESKTOP_REQUEST_PREFIX}{token}") {
+    let mut request = Vec::new();
+    io::BufReader::new(Read::by_ref(&mut stream).take(MAX_DESKTOP_REQUEST_BYTES as u64))
+        .read_until(b'\n', &mut request)?;
+    if !request.ends_with(b"\n") {
+        return stream.write_all(b"ERR\n");
+    }
+    request.pop();
+    if request.ends_with(b"\r") {
+        request.pop();
+    }
+    let Some(payload) = request
+        .as_slice()
+        .strip_prefix(DESKTOP_REQUEST_PREFIX.as_bytes())
+    else {
+        return Ok(());
+    };
+    let token_end = payload
+        .iter()
+        .position(|byte| *byte == b' ')
+        .unwrap_or(payload.len());
+    // Authenticate before touching the path so malformed payloads cannot probe it.
+    if payload.get(..token_end) != Some(token.as_bytes()) {
         return Ok(());
     }
+    let Some(encoded_path) = payload.get(token_end + 1..) else {
+        return stream.write_all(b"ERR\n");
+    };
+    let project_path = serde_json::from_slice::<String>(encoded_path)
+        .ok()
+        .map(PathBuf::from)
+        .filter(|path| validate_project_path(path).is_ok());
+    let Some(project_path) = project_path else {
+        return stream.write_all(b"ERR\n");
+    };
     let (completion, outcome) = std::sync::mpsc::channel();
     let request = DesktopWindowRequest {
+        project_path,
         completion: Some(completion),
     };
     if sender.try_send(request).is_err() {
@@ -814,6 +874,26 @@ fn forward_one(
     } else {
         stream.write_all(b"ERR\n")
     }
+}
+
+fn validate_project_path(path: &Path) -> Result<(), DesktopInstanceError> {
+    path.to_str()
+        .ok_or(DesktopInstanceError::ProjectPathNotUtf8)?;
+    if !path.is_absolute() {
+        return Err(DesktopInstanceError::InvalidProjectPath {
+            reason: "the path is not absolute".to_owned(),
+        });
+    }
+    let metadata =
+        fs::metadata(path).map_err(|error| DesktopInstanceError::InvalidProjectPath {
+            reason: format!("cannot access the directory: {error}"),
+        })?;
+    if !metadata.is_dir() {
+        return Err(DesktopInstanceError::InvalidProjectPath {
+            reason: "the path is not a directory".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn open_desktop_lock(path: &Path) -> Result<File, DesktopInstanceError> {
@@ -891,15 +971,25 @@ impl ForwardingMetadata {
         })
     }
 
-    fn forward(&self, timeout: Duration) -> Result<(), ForwardFailure> {
+    fn forward(&self, timeout: Duration, project_path: &Path) -> Result<(), ForwardFailure> {
+        let project_path = serde_json::to_string(
+            project_path
+                .to_str()
+                .expect("the project path was validated as UTF-8"),
+        )
+        .expect("serializing a UTF-8 string cannot fail");
+        let request = format!("{DESKTOP_REQUEST_PREFIX}{} {project_path}\n", self.token);
+        if request.len() > MAX_DESKTOP_REQUEST_BYTES {
+            return Err(ForwardFailure::WindowOpen(
+                "the project path exceeds the desktop forwarding limit".to_owned(),
+            ));
+        }
         let mut stream = TcpStream::connect_timeout(&self.address, timeout)
             .map_err(|error| format!("cannot connect to the existing desktop: {error}"))?;
         stream
             .set_read_timeout(Some(timeout + DESKTOP_IO_TIMEOUT))
             .and_then(|()| stream.set_write_timeout(Some(DESKTOP_IO_TIMEOUT)))
-            .and_then(|()| {
-                stream.write_all(format!("{DESKTOP_REQUEST_PREFIX}{}\n", self.token).as_bytes())
-            })
+            .and_then(|()| stream.write_all(request.as_bytes()))
             .map_err(|error| format!("cannot request a desktop window: {error}"))?;
         let mut response = String::new();
         io::BufReader::new(stream.take(16))
@@ -908,7 +998,8 @@ impl ForwardingMetadata {
         match response.trim_end() {
             "OK" => Ok(()),
             "ERR" => Err(ForwardFailure::WindowOpen(
-                "the UI opener failed, was cancelled, or timed out".to_owned(),
+                "the request was invalid, or the UI opener failed, was cancelled, or timed out"
+                    .to_owned(),
             )),
             "BUSY" => Err(ForwardFailure::Retry(
                 "the existing desktop window queue is full".to_owned(),
@@ -1030,8 +1121,11 @@ mod tests {
         let directory = TestDirectory::new("desktop-forwarding");
         let first_root = directory.0.join("first");
         let second_root = directory.0.join("second");
+        let project_path = directory.0.join("forwarded project 路径");
+        fs::create_dir_all(&project_path).expect("create forwarded project");
         let platform = Arc::new(SystemPlatform);
         let first = DesktopInstance::acquire_with(
+            &first_root,
             &first_root,
             platform.clone(),
             Duration::from_secs(1),
@@ -1043,10 +1137,12 @@ mod tests {
         };
         let forwarding = {
             let root = first_root.clone();
+            let project_path = project_path.clone();
             let platform = platform.clone();
             thread::spawn(move || {
                 DesktopInstance::acquire_with(
                     &root,
+                    &project_path,
                     platform,
                     Duration::from_secs(1),
                     "00000000000000000000000000000002",
@@ -1057,11 +1153,13 @@ mod tests {
             .await
             .expect("forwarded window notification")
             .expect("window request");
+        assert_eq!(request.project_path(), project_path.as_path());
         request.complete(Ok(()));
         let forwarded = forwarding.join().expect("join forwarded desktop");
         assert!(matches!(forwarded, Ok(DesktopInstance::Forwarded)));
 
         let other = DesktopInstance::acquire_with(
+            &second_root,
             &second_root,
             platform.clone(),
             Duration::from_secs(1),
@@ -1071,6 +1169,7 @@ mod tests {
         assert!(matches!(other, DesktopInstance::Owner(_)));
         drop(owner);
         let restarted = DesktopInstance::acquire_with(
+            &first_root,
             &first_root,
             platform,
             Duration::from_secs(1),
@@ -1093,6 +1192,7 @@ mod tests {
             thread::spawn(move || {
                 start.wait();
                 let mut outcome = DesktopInstance::acquire_with(
+                    &root,
                     &root,
                     Arc::new(SystemPlatform),
                     Duration::from_secs(2),
@@ -1133,6 +1233,7 @@ mod tests {
         let root = directory.0.join("state");
         let first = DesktopInstance::acquire_with(
             &root,
+            &root,
             Arc::new(SystemPlatform),
             Duration::from_secs(1),
             "00000000000000000000000000000008",
@@ -1143,6 +1244,7 @@ mod tests {
         };
         let forwarding = thread::spawn(move || {
             DesktopInstance::acquire_with(
+                &root,
                 &root,
                 Arc::new(SystemPlatform),
                 Duration::from_secs(1),
@@ -1167,6 +1269,7 @@ mod tests {
         let root = directory.0.join("state");
         let first = DesktopInstance::acquire_with(
             &root,
+            &root,
             Arc::new(SystemPlatform),
             Duration::from_secs(1),
             "0000000000000000000000000000000a",
@@ -1178,6 +1281,7 @@ mod tests {
         let (outcome_sender, outcome_receiver) = std::sync::mpsc::channel();
         let forwarding = thread::spawn(move || {
             let outcome = DesktopInstance::acquire_with(
+                &root,
                 &root,
                 Arc::new(SystemPlatform),
                 Duration::from_secs(1),
@@ -1204,6 +1308,114 @@ mod tests {
     }
 
     #[test]
+    fn desktop_forwarding_rejects_invalid_project_paths() {
+        let directory = TestDirectory::new("desktop-invalid-project");
+        let root = directory.0.join("state");
+        let relative = DesktopInstance::acquire_project(
+            &root,
+            Path::new("relative-project"),
+            Duration::from_millis(10),
+        );
+        assert!(matches!(
+            relative,
+            Err(DesktopInstanceError::InvalidProjectPath { .. })
+        ));
+
+        let missing = DesktopInstance::acquire_project(
+            &root,
+            &directory.0.join("missing"),
+            Duration::from_millis(10),
+        );
+        assert!(matches!(
+            missing,
+            Err(DesktopInstanceError::InvalidProjectPath { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let project_path = PathBuf::from(OsString::from_vec(vec![b'/', b'\xff']));
+            let non_utf8 =
+                DesktopInstance::acquire_project(&root, &project_path, Duration::from_millis(10));
+            assert!(matches!(
+                non_utf8,
+                Err(DesktopInstanceError::ProjectPathNotUtf8)
+            ));
+        }
+    }
+
+    fn raw_desktop_request_is_rejected(frame: &[u8], token: &str) {
+        use std::{
+            io::{BufRead as _, Write as _},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw forwarding listener");
+        let mut client = TcpStream::connect(listener.local_addr().expect("listener address"))
+            .expect("connect raw forwarding client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("set raw response timeout");
+        let (server, _) = listener.accept().expect("accept raw forwarding client");
+        let (sender, mut requests) = mpsc::channel(1);
+        let expected_token = token.to_owned();
+        let receiver = thread::spawn(move || {
+            forward_one(server, &expected_token, &sender).expect("process raw forwarding request");
+        });
+        client.write_all(frame).expect("write raw forwarding frame");
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("finish raw forwarding frame");
+        let mut response = String::new();
+        io::BufReader::new(client)
+            .read_line(&mut response)
+            .expect("read raw forwarding response");
+        receiver.join().expect("join raw forwarding receiver");
+
+        assert_eq!(response, "ERR\n");
+        assert!(!response.contains(token), "the forwarding token leaked");
+        assert!(
+            requests.try_recv().is_err(),
+            "an invalid raw frame produced a window request"
+        );
+    }
+
+    #[test]
+    fn desktop_receiver_rejects_invalid_raw_project_frames() {
+        let directory = TestDirectory::new("desktop-invalid-raw-project");
+        let token = "0000000000000000000000000000000c";
+        let frame = |path: &str| {
+            format!(
+                "{DESKTOP_REQUEST_PREFIX}{token} {}\n",
+                serde_json::to_string(path).expect("encode raw project path")
+            )
+            .into_bytes()
+        };
+        raw_desktop_request_is_rejected(&frame("relative-project"), token);
+        raw_desktop_request_is_rejected(
+            &frame(
+                directory
+                    .0
+                    .join("missing")
+                    .to_str()
+                    .expect("missing test path is UTF-8"),
+            ),
+            token,
+        );
+
+        let fixed_bytes = format!("{DESKTOP_REQUEST_PREFIX}{token} \n").len();
+        for frame_bytes in [MAX_DESKTOP_REQUEST_BYTES, MAX_DESKTOP_REQUEST_BYTES + 1] {
+            // The two JSON quotes and absolute-path slash complete the encoded path.
+            let path = format!("/{}", "a".repeat(frame_bytes - fixed_bytes - 3));
+            let frame = frame(&path);
+            assert_eq!(frame.len(), frame_bytes);
+            raw_desktop_request_is_rejected(&frame, token);
+        }
+    }
+
+    #[test]
     fn live_desktop_lock_without_a_listener_has_a_bounded_error() {
         let directory = TestDirectory::new("desktop-live-lock");
         let root = directory.0.join("state");
@@ -1212,6 +1424,7 @@ mod tests {
             open_desktop_lock(&root.join(DESKTOP_LOCK_FILE_NAME)).expect("create desktop lock");
         lock.try_lock().expect("hold desktop lock");
         let outcome = DesktopInstance::acquire_with(
+            &root,
             &root,
             Arc::new(SystemPlatform),
             Duration::from_millis(60),
