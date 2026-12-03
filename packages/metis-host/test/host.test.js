@@ -71,8 +71,8 @@ async function launch(
       const line = input.slice(0, newline).replace(/\r$/u, "");
       input = input.slice(newline + 1);
       if (line.startsWith("METIS_READY\t")) {
-        const [, webUrl, authUrl] = line.split("\t");
-        readyResolve({ webUrl, authUrl });
+        const [, webUrl, authUrl, protocol] = line.split("\t");
+        readyResolve({ webUrl, authUrl, protocol });
       } else {
         logs += `${line}\n`;
       }
@@ -203,7 +203,8 @@ test(
   },
   async (t) => {
     const host = await launch(t);
-    const { webUrl, authUrl } = await waitReady(host);
+    const { webUrl, authUrl, protocol } = await waitReady(host);
+    assert.equal(protocol, "1");
     const url = new URL(webUrl);
     assert.equal(url.protocol, "http:");
     assert.equal(url.hostname, "127.0.0.1");

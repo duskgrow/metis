@@ -37,7 +37,13 @@ flowchart TD
 
 同一个 `METIS_HOME` 同时只有一个 Host。同一 OS 用户在规范化后的同一状态根上只运行一个桌面实例；再次启动只在现有桌面新增窗口，不同状态根使用独立的桌面进程。所有窗口共享当前 Host，每个已接入的 Session 独立订阅事件并保有自己的连接状态。
 
-桌面启动时先读取 `METIS_HOME/host/connection.json` 并检查 `METIS_HOME/host.lock`，只有认证接入成功才算 attach。连接文件变化、接入失败或锁状态变化会触发重新发现。锁已被持有但连接信息尚未就绪时，桌面进行有界等待；锁空闲时才启动一个桌面私有 Host。如果私有 Host 未赢得锁，桌面重新发现并接入持锁者，不启动第二个 Host。
+desktop forwarding 的 release 兼容性独立于 Host attach。现有桌面与新桌面的 release 不同，forwarding 会立即报告独立的不兼容错误；即使 Host 的 protocol 相同，也不能绕过这个错误。
+
+Node.js Host 通过私有 ready 控制通道报告 `protocol=1`；supervisor 校验该值，Metis 再将已校验的协议随连接信息发布到 `connection.json`。文件中的 `version` 仅作为 release 诊断信息，不参与 Host attach 的兼容性判断。桌面要求 Host 的 `protocol` 与自身支持值精确相等，因此 protocol 相同而 release 不同的 Host 仍可接入。
+
+桌面启动时先读取 `METIS_HOME/host/connection.json` 并检查 `METIS_HOME/host.lock`。锁已被持有但连接信息尚未就绪等瞬时未 ready 状态，只在启动超时内有界重试；锁空闲时才启动一个桌面私有 Host。如果私有 Host 未赢得锁，桌面重新发现并接入持锁者，不启动第二个 Host。已持锁 Host 的旧版连接文件缺少 `protocol`，或 `protocol` 值不受支持时，桌面立即报告包含处理方法的可操作错误，不作为瞬时状态重试。认证成功后仍复查连接快照与 `host.lock`，只有快照保持一致且锁仍被持有才算 attach；连接文件变化、接入失败或锁状态变化会触发重新发现。
+
+旧 desktop 及其 private Host 由 owner 关闭旧 desktop 来退出，然后才能重新启动新 desktop；新 desktop 不会终止旧 desktop 或其 private Host。旧 service 则由 owner 在桌面外依次执行 `metis service install` 和 `metis service restart`：前者让 unit 指向当前可执行文件，后者重启 service Host。桌面不调用服务管理器，不自动升级或停止活动 agent，也不做 drain。Linux 人工升级步骤见 [Linux 用户服务](host-service.md#人工升级)。
 
 Metis 的唯一状态根是 `METIS_HOME`，默认为 `~/.metis`：
 

@@ -9,6 +9,7 @@ import type {} from "@deepseek-ai/dsh-host-webserver";
 import { runProfile } from "@deepseek-ai/dsh/profile-boot";
 
 const READY = "METIS_READY";
+const HOST_PROTOCOL = 1;
 const SHUTDOWN = "METIS_SHUTDOWN";
 const MAX_INPUT_BYTES = 1024;
 const STATE_ROOT_MARKER = ".metis-state-root";
@@ -203,7 +204,7 @@ async function main(): Promise<void> {
   const webUrl = new URL("/", running.ctx.webServer.getOrigin()).href;
   const connectUrl = new URL("/connect", webUrl);
   const authUrl = running.ctx.connection.authenticatedUrl(connectUrl.href);
-  await writeControl(`${READY}\t${webUrl}\t${authUrl}`);
+  await writeControl(`${READY}\t${webUrl}\t${authUrl}\t${HOST_PROTOCOL}`);
 }
 
 await main().catch(reportFailure);

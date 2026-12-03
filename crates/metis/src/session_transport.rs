@@ -7,7 +7,7 @@
 //! accident: streams and the independent close signal always keep progress.
 
 use std::{
-    io,
+    fmt, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     thread,
@@ -29,7 +29,7 @@ use crate::{
         DshStream, HostEvent, HostEvents, ModelCatalog, ModelSelection, Project,
     },
     headless::{HostMode, HostState},
-    runtime::{DshRuntime, DshRuntimeConfig, DshSupervisor},
+    runtime::{DshRuntime, DshRuntimeConfig, DshSupervisor, SUPPORTED_HOST_PROTOCOL},
 };
 
 /// Ordered events are never dropped; a full queue slows the Host stream.
@@ -38,6 +38,56 @@ const EVENT_CAPACITY: usize = 16;
 const COMMAND_CAPACITY: usize = 16;
 /// Snapshot budget for the visible Session window.
 const FOLLOW_MESSAGE_LIMIT: u64 = 200;
+
+const MAX_RELEASE_DIAGNOSTIC_BYTES: usize = 64;
+
+/// Release metadata is untrusted and appears in user-facing diagnostics.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ReleaseVersion(String);
+
+impl ReleaseVersion {
+    fn from_metadata(value: Option<&Value>) -> Self {
+        value
+            .and_then(Value::as_str)
+            .map_or_else(|| Self("unknown".to_owned()), Self::from)
+    }
+}
+
+impl From<&str> for ReleaseVersion {
+    fn from(version: &str) -> Self {
+        let valid = !version.is_empty()
+            && version.len() <= MAX_RELEASE_DIAGNOSTIC_BYTES
+            && version.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+' | b'_')
+            });
+        Self(if valid {
+            version.to_owned()
+        } else {
+            "redacted".to_owned()
+        })
+    }
+}
+
+impl From<String> for ReleaseVersion {
+    fn from(version: String) -> Self {
+        Self::from(version.as_str())
+    }
+}
+
+impl fmt::Display for ReleaseVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for ReleaseVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("ReleaseVersion")
+            .field(&self.0)
+            .finish()
+    }
+}
 
 /// Everything needed to attach to or start the local Workbench Host and prepare
 /// the first project-attached Session. Construction is blocking; graphical
@@ -87,6 +137,59 @@ pub enum LocalHostOwnership {
     DesktopPrivate,
 }
 
+fn host_mode_label(mode: HostMode) -> &'static str {
+    match mode {
+        HostMode::Service => "service",
+        HostMode::Private => "private",
+    }
+}
+
+enum HostProtocolRelation {
+    Older,
+    Newer,
+    Unknown,
+}
+
+fn incompatible_host_action(mode: HostMode, protocol: Option<&str>) -> &'static str {
+    let relation = match protocol {
+        None => HostProtocolRelation::Older,
+        Some(raw) => match raw
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| raw.parse::<u64>().ok())
+            .flatten()
+        {
+            Some(found) if found < u64::from(SUPPORTED_HOST_PROTOCOL) => {
+                HostProtocolRelation::Older
+            }
+            Some(found) if found > u64::from(SUPPORTED_HOST_PROTOCOL) => {
+                HostProtocolRelation::Newer
+            }
+            _ => HostProtocolRelation::Unknown,
+        },
+    };
+    match (relation, mode) {
+        (HostProtocolRelation::Older, HostMode::Private) => {
+            "close the old Metis desktop that owns this private Host, then restart Metis"
+        }
+        (HostProtocolRelation::Older, HostMode::Service) => {
+            "the service owner must run `metis service install` to update the unit, then `metis service restart`"
+        }
+        (HostProtocolRelation::Newer, HostMode::Private) => {
+            "use the newer Metis desktop that owns this private Host, or close it before starting this older Metis desktop"
+        }
+        (HostProtocolRelation::Newer, HostMode::Service) => {
+            "upgrade this Metis desktop to match the running service, or have the service owner switch the service release and run `metis service restart`"
+        }
+        (HostProtocolRelation::Unknown, HostMode::Private) => {
+            "close the existing Metis desktop that owns this private Host, then restart Metis"
+        }
+        (HostProtocolRelation::Unknown, HostMode::Service) => {
+            "the service owner must inspect the running service and align it with `metis service install` and `metis service restart`"
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum LocalSessionError {
     #[error("failed to start the local Host: {0}")]
@@ -100,6 +203,34 @@ pub enum LocalSessionError {
         operation: &'static str,
         #[source]
         source: Box<ClientError>,
+    },
+    #[error(
+        "legacy {} Host at `{}` (release {}) has no numeric protocol; this desktop requires protocol {}; {}",
+        host_mode_label(*.mode),
+        .home.display(),
+        .version,
+        SUPPORTED_HOST_PROTOCOL,
+        incompatible_host_action(*.mode, None)
+    )]
+    LegacyHost {
+        home: PathBuf,
+        version: ReleaseVersion,
+        mode: HostMode,
+    },
+    #[error(
+        "incompatible {} Host at `{}` uses protocol {} (release {}); this desktop supports protocol {}; {}",
+        host_mode_label(*.mode),
+        .home.display(),
+        .protocol,
+        .version,
+        SUPPORTED_HOST_PROTOCOL,
+        incompatible_host_action(*.mode, Some(.protocol.as_str()))
+    )]
+    UnsupportedHostProtocol {
+        home: PathBuf,
+        protocol: String,
+        version: ReleaseVersion,
+        mode: HostMode,
     },
     #[error("Host discovery at `{}` failed: {reason}", .home.display())]
     Discovery { home: PathBuf, reason: String },

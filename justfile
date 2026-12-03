@@ -93,6 +93,15 @@ host-attach-smoke: host-daemon-smoke
     cargo nextest run -p metis --no-default-features --lib session_transport::host_discovery::tests
     cargo nextest run -p metis --no-default-features --test runtime host_attach
 
+# Exercise Host protocol compatibility, actionable errors and metadata recovery
+host-version-smoke: _js-install
+    pnpm --filter @metis/dsh-host test
+    cargo nextest run -p metis --no-default-features --lib runtime::tests::host_ready
+    cargo nextest run -p metis --no-default-features --lib runtime::tests::host_reader
+    cargo nextest run -p metis --no-default-features --lib headless::tests::connection_file
+    cargo nextest run -p metis --no-default-features --lib session_transport::host_discovery::tests
+    cargo nextest run -p metis --no-default-features --test runtime host_version_
+
 # Run the full Host acceptance pipeline, then verify forwarded cwd, shared Host
 # ownership and close cleanup together with the HostAccess state regressions.
 desktop-single-instance-smoke: host-attach-smoke
