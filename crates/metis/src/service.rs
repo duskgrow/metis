@@ -18,13 +18,15 @@ use std::{
 use clap::{Args, Subcommand};
 use metis::{
     client::{DshClient, DshClientConfig},
-    headless::{CONNECTION_FILE_NAME, HOST_HOME_NAME, HOST_LOCK_FILE_NAME, HostMode},
+    headless::{
+        ConnectionReadError, HOST_HOME_NAME, HOST_LOCK_FILE_NAME, HostMode,
+        open_existing_private_lock_file, read_connection_document,
+    },
 };
 use miette::Diagnostic;
 use thiserror::Error;
 
 const UNIT_NAME: &str = "metis.service";
-const MAX_CONNECTION_BYTES: u64 = 64 * 1024;
 const MAX_SYSTEMCTL_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_QUERY_ERROR_CHARS: usize = 240;
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -829,7 +831,7 @@ enum HostLock {
 /// Probe without retaining a lock: both outcomes release this file immediately.
 fn host_lock(metis_home: &Path) -> Result<HostLock, String> {
     let path = metis_home.join(HOST_LOCK_FILE_NAME);
-    let file = match OpenOptions::new().read(true).write(true).open(&path) {
+    let file = match open_existing_private_lock_file(&path, "the Host ownership lock") {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HostLock::Free),
         Err(error) => {
@@ -935,65 +937,19 @@ struct ConnectionMetadata {
 
 impl ConnectionMetadata {
     fn read(home: &Path) -> Result<Option<Self>, String> {
-        let path = home.join(HOST_HOME_NAME).join(CONNECTION_FILE_NAME);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("cannot inspect connection metadata: {error}")),
+        let host_home = home.join(HOST_HOME_NAME);
+        let document = match read_connection_document(&host_home) {
+            Ok(document) => document,
+            Err(ConnectionReadError::NotFound) => return Ok(None),
+            Err(error) => return Err(error.reason()),
         };
-        if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-            return Err("connection metadata is not a regular file".to_owned());
-        }
-        if metadata.len() > MAX_CONNECTION_BYTES {
-            return Err("connection metadata exceeds the size limit".to_owned());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            if metadata.permissions().mode() & 0o077 != 0 {
-                return Err("connection metadata is accessible by other users".to_owned());
-            }
-        }
-        let published =
-            fs::read(&path).map_err(|error| format!("cannot read connection metadata: {error}"))?;
-        let value: serde_json::Value = serde_json::from_slice(&published)
-            .map_err(|_| "connection metadata is not complete JSON".to_owned())?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| "connection metadata is not an object".to_owned())?;
-        let text = |key: &str| {
-            object
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| format!("connection field `{key}` is missing"))
-        };
-        let mode = match text("mode")? {
-            "service" => HostMode::Service,
-            "private" => HostMode::Private,
-            _ => return Err("connection lifecycle mode is unknown".to_owned()),
-        };
-        if text("version")? != env!("CARGO_PKG_VERSION") {
-            return Err("connection version does not match this executable".to_owned());
-        }
-        let number = |key: &str| {
-            object
-                .get(key)
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok())
-                .filter(|value| *value > 0)
-                .ok_or_else(|| format!("connection field `{key}` is not a process identity"))
-        };
-        let pid = number("pid")?;
-        let instance = number("instance")?;
-        let auth_url = text("authUrl")?.to_owned();
         Ok(Some(Self {
             home: home.to_owned(),
-            published,
-            auth_url,
-            mode,
-            pid,
-            instance,
+            published: document.published,
+            auth_url: document.auth_url,
+            mode: document.mode,
+            pid: document.pid,
+            instance: document.instance,
         }))
     }
 
@@ -1017,6 +973,8 @@ mod tests {
         rc::Rc,
         sync::atomic::{AtomicU64, Ordering},
     };
+
+    use metis::headless::{CONNECTION_FILE_NAME, SUPPORTED_HOST_PROTOCOL};
 
     use super::*;
 
@@ -1533,21 +1491,11 @@ mod tests {
         TestDirectory(path)
     }
 
-    fn write_connection(home: &Path, pid: u32, instance: u32) -> PathBuf {
+    fn write_connection_value(home: &Path, value: &serde_json::Value) -> PathBuf {
         let host = home.join(HOST_HOME_NAME);
         fs::create_dir_all(&host).expect("create Host home");
         let path = host.join(CONNECTION_FILE_NAME);
-        let mut published = serde_json::to_vec(&serde_json::json!({
-            "webUrl": "http://127.0.0.1:12345/",
-            "authUrl": "http://127.0.0.1:12345/connect?token=test",
-            "controlAddress": "127.0.0.1:12346",
-            "version": env!("CARGO_PKG_VERSION"),
-            "pid": pid,
-            "instance": instance,
-            "mode": "service",
-            "startedAt": 1,
-        }))
-        .expect("serialize connection");
+        let mut published = serde_json::to_vec(value).expect("serialize connection");
         published.push(b'\n');
         fs::write(&path, published).expect("write connection");
         #[cfg(unix)]
@@ -1562,14 +1510,37 @@ mod tests {
         path
     }
 
+    fn connection_fixture(pid: u32, instance: u32) -> serde_json::Value {
+        serde_json::json!({
+            "webUrl": "http://127.0.0.1:12345/",
+            "authUrl": "http://127.0.0.1:12345/connect?token=test",
+            "controlAddress": "127.0.0.1:12346",
+            "protocol": SUPPORTED_HOST_PROTOCOL,
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": pid,
+            "instance": instance,
+            "mode": "service",
+            "startedAt": 1,
+        })
+    }
+
+    fn write_connection(home: &Path, pid: u32, instance: u32) -> PathBuf {
+        write_connection_value(home, &connection_fixture(pid, instance))
+    }
+
     fn hold_host_lock(home: &Path) -> fs::File {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        let path = home.join(HOST_LOCK_FILE_NAME);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(home.join(HOST_LOCK_FILE_NAME))
+            .mode(0o600)
+            .open(&path)
             .expect("open Host lock");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure Host lock");
         file.try_lock().expect("acquire Host lock");
         file
     }
@@ -1617,6 +1588,96 @@ mod tests {
         assert_eq!(status.discovery, HostDiscovery::Found);
         assert_eq!(status.mode, Some(HostMode::Service));
         assert_eq!(status.detail, None);
+    }
+
+    #[test]
+    fn authenticated_host_probe_accepts_compatible_protocol_across_release_versions() {
+        for (name, version) in [
+            ("different-release", Some(serde_json::json!("9.9.9"))),
+            ("omitted-release", None),
+        ] {
+            let directory = temporary_directory();
+            let mut value = connection_fixture(101, 7);
+            if let Some(version) = version {
+                value["version"] = version;
+            } else {
+                value
+                    .as_object_mut()
+                    .expect("connection object")
+                    .remove("version");
+            }
+            write_connection_value(&directory.0, &value);
+            let _lock = hold_host_lock(&directory.0);
+            let probe = AuthenticatedHostProbe {
+                timeout: Duration::from_millis(25),
+            };
+            let mut calls = 0;
+
+            let status = probe.probe_with(&directory.0, |_, _| {
+                calls += 1;
+                Ok(())
+            });
+
+            assert_eq!(calls, 1, "{name}");
+            assert!(status.ready, "{name}");
+            assert_eq!(status.discovery, HostDiscovery::Found, "{name}");
+            assert_eq!(status.mode, Some(HostMode::Service), "{name}");
+            assert_eq!(status.detail, None, "{name}");
+        }
+    }
+
+    #[test]
+    fn authenticated_host_probe_rejects_missing_wrong_and_nonnumeric_protocols() {
+        for (name, protocol, expected_fragment) in [
+            ("missing", None, "has no numeric protocol"),
+            (
+                "wrong-numeric",
+                Some(serde_json::json!(SUPPORTED_HOST_PROTOCOL + 1)),
+                "uses protocol 2",
+            ),
+            (
+                "nonnumeric",
+                Some(serde_json::json!("1")),
+                "uses protocol non-numeric",
+            ),
+        ] {
+            let directory = temporary_directory();
+            let mut value = connection_fixture(101, 7);
+            if let Some(protocol) = protocol {
+                value["protocol"] = protocol;
+            } else {
+                value
+                    .as_object_mut()
+                    .expect("connection object")
+                    .remove("protocol");
+            }
+            write_connection_value(&directory.0, &value);
+            let _lock = hold_host_lock(&directory.0);
+            let probe = AuthenticatedHostProbe {
+                timeout: Duration::from_millis(25),
+            };
+
+            let status = probe.probe_with(&directory.0, |_, _| {
+                panic!("{name}: incompatible Host must not be authenticated")
+            });
+
+            assert_eq!(status.discovery, HostDiscovery::Invalid, "{name}");
+            assert!(!status.ready, "{name}");
+            assert_eq!(status.mode, None, "{name}");
+            let detail = status.detail.as_deref().expect("protocol diagnostic");
+            assert!(
+                detail.contains(expected_fragment),
+                "{name}: expected `{expected_fragment}` in `{detail}`"
+            );
+            assert!(
+                detail.contains(&format!("protocol {SUPPORTED_HOST_PROTOCOL}")),
+                "{name}: expected supported protocol in `{detail}`"
+            );
+            assert!(
+                !detail.contains("token=test"),
+                "{name}: diagnostic leaked auth token: {detail}"
+            );
+        }
     }
 
     #[test]
@@ -1697,6 +1758,54 @@ mod tests {
         );
         // The post-authentication free-lock probe must also release immediately.
         drop(hold_host_lock(&directory.0));
+    }
+
+    #[test]
+    fn authenticated_host_probe_rejects_wide_mode_and_symlinked_host_lock() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let directory = temporary_directory();
+        write_connection(&directory.0, 101, 7);
+        let lock_path = directory.0.join(HOST_LOCK_FILE_NAME);
+        let probe = AuthenticatedHostProbe {
+            timeout: Duration::from_millis(25),
+        };
+
+        // Wide 0644 host.lock must fail closed before authentication.
+        fs::write(&lock_path, "").expect("write wide host.lock");
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644))
+            .expect("widen host.lock");
+        let wide_status = probe.probe_with(&directory.0, |_, _| {
+            panic!("wide-mode host.lock must not start authentication")
+        });
+        assert_eq!(wide_status.discovery, HostDiscovery::Found);
+        assert!(!wide_status.ready);
+        assert!(
+            wide_status
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("cannot inspect the Host ownership lock")),
+            "{wide_status:?}"
+        );
+
+        // Symlinked host.lock must also fail closed before authentication.
+        fs::remove_file(&lock_path).expect("remove wide host.lock");
+        let decoy = directory.0.join("lock-decoy");
+        fs::write(&decoy, "").expect("write lock decoy");
+        fs::set_permissions(&decoy, fs::Permissions::from_mode(0o600)).expect("secure decoy");
+        symlink(&decoy, &lock_path).expect("symlink host.lock");
+        let symlink_status = probe.probe_with(&directory.0, |_, _| {
+            panic!("symlinked host.lock must not start authentication")
+        });
+        assert_eq!(symlink_status.discovery, HostDiscovery::Found);
+        assert!(!symlink_status.ready);
+        assert!(
+            symlink_status
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("cannot inspect the Host ownership lock")),
+            "{symlink_status:?}"
+        );
     }
 
     #[test]

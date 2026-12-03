@@ -8,7 +8,7 @@
 use std::{
     collections::{HashMap, hash_map::RandomState},
     fmt,
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, TryLockError},
     hash::{BuildHasher as _, Hasher as _},
     io::{self, BufRead as _, Read, Seek as _, Write as _},
     net::{SocketAddr, TcpStream},
@@ -26,19 +26,22 @@ use tokio::sync::mpsc;
 
 use super::{
     LocalHostOwnership, LocalProjectClient, LocalSession, LocalSessionConfig, LocalSessionError,
-    LocalSessionStart, PrivateHost, ReleaseVersion, SUPPORTED_HOST_PROTOCOL, SharedHost,
-    lock_host_state, stop_failed_start,
+    LocalSessionStart, PrivateHost, ReleaseVersion, SharedHost, lock_host_state, stop_failed_start,
 };
 use crate::{
     Error,
     client::{ClientError, DshClient, Project},
-    headless::{CONNECTION_FILE_NAME, HOST_LOCK_FILE_NAME, HostMode, HostState},
+    headless::{
+        ConnectionReadError as PublishedConnectionError, HOST_LOCK_FILE_NAME, HostMode, HostState,
+        MAX_CONNECTION_BYTES, open_existing_private_lock_file, open_existing_private_readonly_file,
+        open_private_lock_file, read_connection_bytes, read_connection_document,
+        secure_private_path,
+    },
     runtime::{DshSupervisor, RuntimePlatform, SystemPlatform},
 };
 
 const DISCOVERY_MIN_DELAY: Duration = Duration::from_millis(25);
 const DISCOVERY_MAX_DELAY: Duration = Duration::from_millis(250);
-const MAX_CONNECTION_BYTES: u64 = 64 * 1024;
 const DESKTOP_LOCK_FILE_NAME: &str = "desktop.lock";
 const DESKTOP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DESKTOP_IO_TIMEOUT: Duration = Duration::from_millis(100);
@@ -232,7 +235,7 @@ fn host_lock(home: &Path) -> Result<HostLock, LocalSessionError> {
         .parent()
         .expect("the fixed Host home has a state root")
         .join(HOST_LOCK_FILE_NAME);
-    let file = match OpenOptions::new().read(true).write(true).open(&path) {
+    let file = match open_existing_private_lock_file(&path, "the Host ownership lock") {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HostLock::Free),
         Err(error) => {
@@ -284,145 +287,52 @@ struct ConnectionSnapshot {
     mode: HostMode,
 }
 
-fn read_published_connection(home: &Path) -> Result<Vec<u8>, String> {
-    let path = home.join(CONNECTION_FILE_NAME);
-    let metadata = fs::symlink_metadata(&path)
-        .map_err(|error| format!("cannot read connection metadata: {error}"))?;
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return Err("connection metadata is not a regular file".to_owned());
-    }
-    if metadata.len() > MAX_CONNECTION_BYTES {
-        return Err("connection metadata exceeds the size limit".to_owned());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err("connection metadata is accessible by other users".to_owned());
-        }
-    }
-    fs::read(&path).map_err(|error| format!("cannot read connection metadata: {error}"))
-}
-
 fn published_connection_is_current(home: &Path, published: &[u8]) -> bool {
-    read_published_connection(home).is_ok_and(|current| current == published)
+    read_connection_bytes(home).is_ok_and(|current| current == published)
         && host_lock(home).is_ok_and(|lock| lock == HostLock::Held)
 }
 
 impl ConnectionSnapshot {
     fn read(home: &Path) -> Result<Self, ConnectionReadError> {
-        let published = read_published_connection(home)?;
-        let value: Value = serde_json::from_slice(&published)
-            .map_err(|_| "connection metadata is not complete JSON".to_owned())?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| "connection metadata is not an object".to_owned())?;
-        let text = |key: &str| {
-            object
-                .get(key)
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| format!("connection field `{key}` is missing"))
-        };
-        let mode = match text("mode")? {
-            "service" => HostMode::Service,
-            "private" => HostMode::Private,
-            _ => {
-                return Err("connection lifecycle mode is unknown".to_owned().into());
-            }
-        };
-        let number = |key: &str| {
-            object
-                .get(key)
-                .and_then(Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok())
-                .filter(|value| *value > 0)
-                .ok_or_else(|| format!("connection field `{key}` is not a process identity"))
-        };
-        number("pid")?;
-        number("instance")?;
-        if object.get("startedAt").and_then(Value::as_u64).is_none() {
-            return Err("connection field `startedAt` is missing".to_owned().into());
-        }
-        validate_loopback_url(text("webUrl")?, false)?;
-        let auth_url = text("authUrl")?;
-        if auth_url.len() > 8 * 1024
-            || auth_url
-                .bytes()
-                .any(|byte| matches!(byte, b'\t' | b'\r' | b'\n'))
-        {
-            return Err("connection authentication URL is invalid".to_owned().into());
-        }
-        validate_loopback_url(auth_url, true)?;
-        // Protocol compatibility is exact; release metadata is diagnostic only.
-        match object.get("protocol") {
-            None => {
-                return Err(ConnectionReadError::Incompatible {
-                    error: LocalSessionError::LegacyHost {
-                        home: home.to_owned(),
-                        version: ReleaseVersion::from_metadata(object.get("version")),
-                        mode,
-                    },
-                    published,
-                });
-            }
-            Some(value) if value.as_u64() == Some(u64::from(SUPPORTED_HOST_PROTOCOL)) => {}
-            Some(value) => {
-                let protocol = value
-                    .as_number()
-                    .map_or_else(|| "non-numeric".to_owned(), ToString::to_string);
-                return Err(ConnectionReadError::Incompatible {
-                    error: LocalSessionError::UnsupportedHostProtocol {
-                        home: home.to_owned(),
-                        protocol,
-                        version: ReleaseVersion::from_metadata(object.get("version")),
-                        mode,
-                    },
-                    published,
-                });
-            }
-        }
-        let control = text("controlAddress")?
-            .parse::<SocketAddr>()
-            .map_err(|_| "connection control address is invalid".to_owned())?;
-        if !control.ip().is_loopback() || control.port() == 0 {
-            return Err("connection control address is not loopback"
-                .to_owned()
-                .into());
-        }
+        let document = read_connection_document(home).map_err(|error| match error {
+            PublishedConnectionError::MissingProtocol {
+                version,
+                mode,
+                published,
+            } => ConnectionReadError::Incompatible {
+                error: LocalSessionError::LegacyHost {
+                    home: home.to_owned(),
+                    version,
+                    mode,
+                },
+                published,
+            },
+            PublishedConnectionError::UnsupportedProtocol {
+                protocol,
+                version,
+                mode,
+                published,
+            } => ConnectionReadError::Incompatible {
+                error: LocalSessionError::UnsupportedHostProtocol {
+                    home: home.to_owned(),
+                    protocol,
+                    version,
+                    mode,
+                },
+                published,
+            },
+            other => ConnectionReadError::Retry(other.reason()),
+        })?;
         Ok(Self {
-            published,
-            auth_url: auth_url.to_owned(),
-            mode,
+            published: document.published,
+            auth_url: document.auth_url,
+            mode: document.mode,
         })
     }
 
     fn is_current(&self, home: &Path) -> bool {
         published_connection_is_current(home, &self.published)
     }
-}
-
-fn validate_loopback_url(value: &str, authentication: bool) -> Result<(), String> {
-    let url = reqwest::Url::parse(value).map_err(|_| "connection URL is invalid".to_owned())?;
-    let loopback = url.host_str().is_some_and(|host| {
-        host == "127.0.0.1"
-            || host == "::1"
-            || host == "[::1]"
-            || host.eq_ignore_ascii_case("localhost")
-    });
-    if url.scheme() != "http" || !loopback || !url.username().is_empty() || url.password().is_some()
-    {
-        return Err("connection URL is not a loopback HTTP endpoint".to_owned());
-    }
-    if authentication
-        && (url.path() != "/connect"
-            || !url
-                .query_pairs()
-                .any(|(name, value)| name == "token" && !value.is_empty()))
-    {
-        return Err("connection authentication URL has no launch token".to_owned());
-    }
-    Ok(())
 }
 
 enum AttachFailure {
@@ -697,9 +607,21 @@ impl DesktopInstance {
         let deadline = platform.now() + timeout;
         let mut last_reason: String;
         loop {
-            let lock = open_desktop_lock(&path)?;
+            let (lock, created) = open_desktop_lock(&path)?;
+            if created {
+                secure_private_path(&path).map_err(|source| DesktopInstanceError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            }
             match lock.try_lock() {
                 Ok(()) => {
+                    if !created {
+                        secure_private_path(&path).map_err(|source| DesktopInstanceError::Io {
+                            path: path.clone(),
+                            source,
+                        })?;
+                    }
                     return DesktopInstanceOwner::start(lock, path, platform, token)
                         .map(Self::Owner);
                 }
@@ -761,9 +683,17 @@ impl DesktopInstance {
         token: &str,
     ) -> IncompatibleDesktopResolution {
         match lock.try_lock() {
-            Ok(()) => IncompatibleDesktopResolution::Done(
-                DesktopInstanceOwner::start(lock, path, platform, token).map(Self::Owner),
-            ),
+            Ok(()) => {
+                if let Err(source) = secure_private_path(&path) {
+                    return IncompatibleDesktopResolution::Done(Err(DesktopInstanceError::Io {
+                        path,
+                        source,
+                    }));
+                }
+                IncompatibleDesktopResolution::Done(
+                    DesktopInstanceOwner::start(lock, path, platform, token).map(Self::Owner),
+                )
+            }
             Err(TryLockError::WouldBlock) => {
                 let Ok(current) = read_forwarding_metadata_bytes(&path) else {
                     return IncompatibleDesktopResolution::Retry(
@@ -776,9 +706,17 @@ impl DesktopInstance {
                     );
                 }
                 match lock.try_lock() {
-                    Ok(()) => IncompatibleDesktopResolution::Done(
-                        DesktopInstanceOwner::start(lock, path, platform, token).map(Self::Owner),
-                    ),
+                    Ok(()) => {
+                        if let Err(source) = secure_private_path(&path) {
+                            return IncompatibleDesktopResolution::Done(Err(
+                                DesktopInstanceError::Io { path, source },
+                            ));
+                        }
+                        IncompatibleDesktopResolution::Done(
+                            DesktopInstanceOwner::start(lock, path, platform, token)
+                                .map(Self::Owner),
+                        )
+                    }
                     Err(TryLockError::WouldBlock) => IncompatibleDesktopResolution::Done(Err(
                         DesktopInstanceError::IncompatibleRelease {
                             root,
@@ -1052,39 +990,32 @@ fn validate_project_path(path: &Path) -> Result<(), DesktopInstanceError> {
     Ok(())
 }
 
-fn open_desktop_lock(path: &Path) -> Result<File, DesktopInstanceError> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options
-        .open(path)
-        .map_err(|source| DesktopInstanceError::Io {
+fn open_desktop_lock(path: &Path) -> Result<(File, bool), DesktopInstanceError> {
+    open_private_lock_file(path, "desktop forwarding metadata").map_err(|source| {
+        DesktopInstanceError::Io {
             path: path.to_owned(),
             source,
-        })
+        }
+    })
 }
 
 fn read_forwarding_metadata_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    let metadata = fs::symlink_metadata(path)
+    let file = open_existing_private_readonly_file(path, "desktop forwarding metadata")
         .map_err(|error| format!("cannot inspect desktop forwarding metadata: {error}"))?;
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return Err("desktop forwarding metadata is not a regular file".to_owned());
-    }
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect desktop forwarding metadata: {error}"))?;
     if metadata.len() > MAX_CONNECTION_BYTES {
         return Err("desktop forwarding metadata exceeds the size limit".to_owned());
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err("desktop forwarding metadata is accessible by other users".to_owned());
-        }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONNECTION_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read desktop forwarding metadata: {error}"))?;
+    if bytes.len() as u64 > MAX_CONNECTION_BYTES {
+        return Err("desktop forwarding metadata exceeds the size limit".to_owned());
     }
-    fs::read(path).map_err(|error| format!("cannot read desktop forwarding metadata: {error}"))
+    Ok(bytes)
 }
 
 struct ForwardingMetadata {
@@ -1128,7 +1059,7 @@ impl ForwardingMetadata {
         match value.get("version").and_then(Value::as_str) {
             Some(version) if version != env!("CARGO_PKG_VERSION") => {
                 return Err(ForwardFailure::IncompatibleRelease {
-                    version: ReleaseVersion::from(version),
+                    version: ReleaseVersion::from_metadata(value.get("version")),
                     published: bytes,
                 });
             }
@@ -1221,6 +1152,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::headless::CONNECTION_FILE_NAME;
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
@@ -1279,7 +1211,8 @@ mod tests {
     }
 
     fn hold_host_lock(root: &Path) -> File {
-        let lock = open_desktop_lock(&root.join(HOST_LOCK_FILE_NAME)).expect("create Host lock");
+        let (lock, _) =
+            open_desktop_lock(&root.join(HOST_LOCK_FILE_NAME)).expect("create Host lock");
         lock.try_lock().expect("hold Host lock");
         lock
     }
@@ -1322,7 +1255,7 @@ mod tests {
         let connection = home.join(CONNECTION_FILE_NAME);
         let valid = valid_connection();
         write_private(&connection, &valid);
-        let lock =
+        let (lock, _) =
             open_desktop_lock(&root.join(HOST_LOCK_FILE_NAME)).expect("create Host lock fixture");
         lock.try_lock().expect("hold Host lock");
         let snapshot = ConnectionSnapshot::read(&home).expect("valid connection");
@@ -2067,7 +2000,7 @@ mod tests {
                 }))
                 .expect("desktop metadata fixture"),
             );
-            let lock = open_desktop_lock(&path).expect("create desktop lock");
+            let (lock, _) = open_desktop_lock(&path).expect("create desktop lock");
             lock.try_lock().expect("hold desktop lock");
 
             let outcome = DesktopInstance::acquire_with(
@@ -2126,7 +2059,7 @@ mod tests {
         }))
         .expect("stale desktop metadata fixture");
         write_private(&path, &stale);
-        let lock = open_desktop_lock(&path).expect("open released desktop lock");
+        let (lock, _) = open_desktop_lock(&path).expect("open released desktop lock");
 
         let outcome = DesktopInstance::resolve_incompatible_release(
             lock,
@@ -2168,9 +2101,9 @@ mod tests {
         }))
         .expect("successor desktop metadata fixture");
         write_private(&path, &successor);
-        let holder = open_desktop_lock(&path).expect("open holder desktop lock");
+        let (holder, _) = open_desktop_lock(&path).expect("open holder desktop lock");
         holder.try_lock().expect("hold successor desktop lock");
-        let probe = open_desktop_lock(&path).expect("open probe desktop lock");
+        let (probe, _) = open_desktop_lock(&path).expect("open probe desktop lock");
 
         let outcome = DesktopInstance::resolve_incompatible_release(
             probe,
@@ -2206,7 +2139,7 @@ mod tests {
             }))
             .expect("desktop metadata fixture"),
         );
-        let lock = open_desktop_lock(&path).expect("create desktop lock");
+        let (lock, _) = open_desktop_lock(&path).expect("create desktop lock");
         lock.try_lock().expect("hold desktop lock");
 
         let Err(error) = DesktopInstance::acquire_with(
@@ -2259,7 +2192,7 @@ mod tests {
         let directory = TestDirectory::new("desktop-live-lock");
         let root = directory.0.join("state");
         fs::create_dir_all(&root).expect("create desktop root");
-        let lock =
+        let (lock, _) =
             open_desktop_lock(&root.join(DESKTOP_LOCK_FILE_NAME)).expect("create desktop lock");
         lock.try_lock().expect("hold desktop lock");
         let outcome = DesktopInstance::acquire_with(
@@ -2276,5 +2209,95 @@ mod tests {
             Err(error) => panic!("transient desktop metadata became terminal: {error}"),
             Ok(_) => panic!("a desktop without a listener unexpectedly accepted forwarding"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_security_desktop_and_host_locks_fail_closed_on_wide_mode_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let directory = TestDirectory::new("desktop-lock-mode");
+        let root = directory.0.join("state");
+        fs::create_dir_all(&root).expect("create desktop root");
+        let lock_path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let owner = DesktopInstance::acquire_with(
+            &root,
+            &root,
+            Arc::new(SystemPlatform),
+            Duration::from_millis(60),
+            "00000000000000000000000000000008",
+        )
+        .expect("acquire desktop lock");
+        assert_eq!(
+            fs::symlink_metadata(&lock_path)
+                .expect("desktop.lock metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        drop(owner);
+
+        // Wide 0644 desktop.lock must be rejected on acquire and read.
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644))
+            .expect("widen desktop.lock");
+        assert!(matches!(
+            DesktopInstance::acquire_with(
+                &root,
+                &root,
+                Arc::new(SystemPlatform),
+                Duration::from_millis(60),
+                "00000000000000000000000000000009",
+            ),
+            Err(DesktopInstanceError::Io { .. })
+        ));
+        assert!(ForwardingMetadata::read(&lock_path).is_err());
+
+        // Symlinked desktop.lock must be rejected on acquire and read.
+        fs::remove_file(&lock_path).expect("remove desktop.lock");
+        let decoy = directory.0.join("decoy");
+        write_private(&decoy, b"{}");
+        symlink(&decoy, &lock_path).expect("symlink desktop.lock");
+        assert!(matches!(
+            DesktopInstance::acquire_with(
+                &root,
+                &root,
+                Arc::new(SystemPlatform),
+                Duration::from_millis(60),
+                "0000000000000000000000000000000a",
+            ),
+            Err(DesktopInstanceError::Io { .. })
+        ));
+        assert!(ForwardingMetadata::read(&lock_path).is_err());
+
+        // Owner-read-only (0400) forwarding metadata remains readable.
+        fs::remove_file(&lock_path).expect("remove symlink desktop.lock");
+        fs::write(&lock_path, b"{\"ok\":true}").expect("write readonly desktop.lock");
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o400))
+            .expect("set 0400 desktop.lock");
+        assert_eq!(
+            read_forwarding_metadata_bytes(&lock_path).expect("read 0400 forwarding metadata"),
+            b"{\"ok\":true}"
+        );
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))
+            .expect("restore 0600 desktop.lock");
+
+        // Wide 0644 and symlinked host.lock must fail closed in host_lock probe.
+        let host_home = root.join("host");
+        fs::create_dir_all(&host_home).expect("create host home");
+        let host_lock_path = root.join(HOST_LOCK_FILE_NAME);
+        fs::write(&host_lock_path, "").expect("write wide host.lock");
+        fs::set_permissions(&host_lock_path, fs::Permissions::from_mode(0o644))
+            .expect("widen host.lock");
+        assert!(matches!(
+            host_lock(&host_home),
+            Err(LocalSessionError::Discovery { .. })
+        ));
+        fs::remove_file(&host_lock_path).expect("remove wide host.lock");
+        symlink(&decoy, &host_lock_path).expect("symlink host.lock");
+        assert!(matches!(
+            host_lock(&host_home),
+            Err(LocalSessionError::Discovery { .. })
+        ));
     }
 }
