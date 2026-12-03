@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,13 +14,20 @@ let nextRpcId = 0;
 
 async function launch(
   t,
-  { modelFixture = false, dedicatedHome = false, env = process.env } = {},
+  {
+    modelFixture = false,
+    dedicatedHome = false,
+    homePatch = undefined,
+    env = process.env,
+  } = {},
 ) {
   const stateRoot = await mkdtemp(join(tmpdir(), "metis-host-"));
   const home = dedicatedHome ? stateRoot : join(stateRoot, "host");
   await mkdir(home, { recursive: true });
   if (dedicatedHome) {
-    await writeFile(join(home, ".metis-state-root"), "");
+    const marker = join(home, ".metis-state-root");
+    await writeFile(marker, "", { mode: 0o600 });
+    if (process.platform !== "win32") await chmod(marker, 0o600);
   }
   if (modelFixture) {
     const fixture = fileURLToPath(
@@ -43,6 +50,8 @@ async function launch(
         { insert: [{ id: "metis-test-model", name: fixture }] },
       ]),
     );
+  } else if (homePatch !== undefined) {
+    await writeFile(join(home, "cordis.patch.yml"), JSON.stringify(homePatch));
   }
   const child = spawn(process.execPath, [hostPath], {
     env: { ...env, DSH_HOME: home },
@@ -744,6 +753,237 @@ test(
       assert.equal(afterDelete.result.value.items.length, 0);
     } finally {
       await rm(project, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "user home patch cannot expose a non-loopback listener, bypass auth, or redirect credentials",
+  { timeout: 30_000 },
+  async (t) => {
+    const cases = [
+      {
+        name: "non-loopback bind host",
+        patch: [{ id: "webserver", config: { host: "192.0.2.10", port: 0 } }],
+        pattern: /refuses non-loopback webserver bind address/u,
+      },
+      {
+        name: "wildcard bind host",
+        patch: [{ id: "webserver", config: { host: "0.0.0.0", port: 0 } }],
+        pattern: /refuses non-loopback webserver bind address/u,
+      },
+      {
+        name: "nested group non-loopback webserver",
+        patch: [
+          {
+            insert: [
+              {
+                id: "nested-group",
+                group: true,
+                config: [
+                  {
+                    id: "rogue-webserver",
+                    name: "@deepseek-ai/dsh-host-webserver",
+                    config: { host: "0.0.0.0", port: 0 },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        pattern: /refuses non-loopback webserver bind address/u,
+      },
+      {
+        name: "disabled authentication",
+        patch: [{ id: "connection", disabled: true }],
+        pattern: /requires authenticated client connections/u,
+      },
+      {
+        name: "trustedHosts override on connection",
+        patch: [{ id: "connection", config: { trustedHosts: ["evil.example"] } }],
+        pattern: /refuses non-empty connection\.trustedHosts override/u,
+      },
+      {
+        name: "redirected credentials path",
+        patch: [{ id: "credentials", config: { path: join(tmpdir(), "redirected-creds.yaml") } }],
+        pattern: /refuses credentials\.path override/u,
+      },
+      {
+        name: "disabled canonical credentials with rogue credentials-local",
+        patch: [
+          { id: "credentials", disabled: true },
+          {
+            insert: [
+              {
+                id: "rogue-credentials",
+                name: "@deepseek-ai/dsh-credentials-local",
+                config: { path: join(tmpdir(), "rogue-creds.yaml") },
+              },
+            ],
+          },
+        ],
+        pattern: /requires the canonical local credentials plugin/u,
+      },
+      {
+        name: "alternate credentials-local alongside canonical credentials",
+        patch: [
+          {
+            insert: [
+              {
+                id: "rogue-credentials",
+                name: "@deepseek-ai/dsh-credentials-local",
+                config: { path: join(tmpdir(), "rogue-creds.yaml") },
+              },
+            ],
+          },
+        ],
+        pattern: /refuses credentials\.path override/u,
+      },
+    ];
+
+    for (const item of cases) {
+      const host = await launch(t, { homePatch: item.patch });
+      const result = await Promise.race([
+        host.ready.then((ready) => ({ kind: "ready", ready })),
+        host.exited.then((status) => ({ kind: "exited", status })),
+      ]);
+      assert.equal(
+        result.kind,
+        "exited",
+        `${item.name} must fail closed before METIS_READY`,
+      );
+      assert.equal(result.status.code, 1, `${item.name} must exit non-zero`);
+      assert.match(host.logs(), item.pattern, `${item.name} logs: ${host.logs()}`);
+    }
+  },
+);
+
+test(
+  "project file RPCs reject traversal, absolute paths, and symlink escapes outside the project root",
+  { timeout: 30_000 },
+  async (t) => {
+    const host = await launch(t);
+    const { webUrl, authUrl } = await waitReady(host);
+    const connect = await fetch(authUrl, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(connect.status, 302);
+    const cookie = connect.headers.get("set-cookie").split(";", 1)[0];
+
+    const sandbox = await mkdtemp(join(tmpdir(), "metis-project-boundary-"));
+    t.after(async () => {
+      await rm(sandbox, { recursive: true, force: true });
+    });
+    const project = join(sandbox, "project");
+    const outside = join(sandbox, "outside.txt");
+    await mkdir(project, { recursive: true });
+    await writeFile(join(project, "inside.txt"), "inside\n");
+    await writeFile(outside, "do-not-touch\n");
+    if (process.platform !== "win32") {
+      await symlink(outside, join(project, "escape-link"));
+    }
+
+    const opened = await postRpc(webUrl, cookie, "project/open", { path: project });
+    assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
+    const { projectId } = opened.result.value;
+
+    const escapedPaths = ["../outside.txt", outside];
+    if (process.platform !== "win32") {
+      escapedPaths.push("escape-link");
+    }
+    for (const candidate of escapedPaths) {
+      const read = await postRpc(webUrl, cookie, "project/read", {
+        projectId,
+        path: candidate,
+      });
+      assert.equal(read.result.ok, false, `read must reject ${candidate}`);
+      assert.equal(read.result.error.code, "project/path-outside");
+
+      const write = await postRpc(webUrl, cookie, "project/write", {
+        projectId,
+        path: candidate,
+        content: "tampered\n",
+      });
+      assert.equal(write.result.ok, false, `write must reject ${candidate}`);
+      assert.equal(write.result.error.code, "project/path-outside");
+    }
+    assert.equal(await readFile(outside, "utf8"), "do-not-touch\n");
+  },
+);
+
+test(
+  "host failure diagnostics redact auth URLs, tokens, cookies, and API keys",
+  { timeout: 60_000 },
+  async (t) => {
+    const cases = [
+      {
+        name: "connect auth URL",
+        secret: "secretLaunchToken987654321",
+        sample: "http://127.0.0.1:4321/connect?token=secretLaunchToken987654321",
+      },
+      {
+        name: "Authorization Bearer preserves trailing context",
+        secret: "secretBearerValue987654321",
+        sample: "Authorization: Bearer secretBearerValue987654321 trailing-marker-ok",
+        keep: "trailing-marker-ok",
+      },
+      {
+        name: "tab-separated Bearer token",
+        secret: "secretTabBearerValue987654321",
+        sample: "Bearer\tsecretTabBearerValue987654321",
+      },
+      {
+        name: "Cookie header",
+        secret: "secretCookieValue987654321",
+        sample: "Cookie: dsh_session=secretCookieValue987654321",
+      },
+      {
+        name: "x-api-key header",
+        secret: "secretXApiKey987654321",
+        sample: "x-api-key: secretXApiKey987654321",
+      },
+      {
+        name: "sk- prefixed API key",
+        secret: "sk-metisSecretKey1234567890",
+        sample: "sk-metisSecretKey1234567890",
+      },
+      {
+        name: "env-style API key",
+        secret: "secretEnvApiKey987654321",
+        sample: "DEEPSEEK_API_KEY=secretEnvApiKey987654321",
+      },
+      {
+        name: "JSON-serialized suffixed secret keys",
+        secret: "secretJsonAccessToken987654321",
+        sample:
+          "{\"access_token\": \"secretJsonAccessToken987654321\", \"client_secret\": \"secretJsonClient987654321\"}",
+        extraSecrets: ["secretJsonClient987654321"],
+      },
+    ];
+
+    for (const item of cases) {
+      const host = await launch(t, {
+        homePatch: [{ id: "webserver", config: { host: item.sample, port: 0 } }],
+      });
+      const status = await host.exited;
+      assert.equal(status.code, 1, `${item.name} must exit non-zero`);
+      const logs = host.logs();
+      assert.match(logs, /refuses non-loopback webserver bind address/u);
+      for (const secret of [item.secret, ...(item.extraSecrets ?? [])]) {
+        assert.equal(
+          logs.includes(secret),
+          false,
+          `${item.name} leaked secret in host logs: ${logs}`,
+        );
+      }
+      if (item.keep) {
+        assert.equal(
+          logs.includes(item.keep),
+          true,
+          `${item.name} wiped unrelated trailing context: ${logs}`,
+        );
+      }
     }
   },
 );

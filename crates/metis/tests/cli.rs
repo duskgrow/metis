@@ -79,6 +79,7 @@ mod headless {
         env, fs,
         io::{BufRead, BufReader, Read},
         net::TcpStream,
+        os::unix::fs::PermissionsExt as _,
         path::{Path, PathBuf},
         process::{Child, Command, Stdio},
         sync::mpsc,
@@ -200,17 +201,31 @@ mod headless {
         )
         .expect("CLI connection file is valid JSON");
         let auth_url = connection["authUrl"].as_str().expect("connection authUrl");
+        let auth_token = auth_url
+            .split_once("token=")
+            .map(|(_, token)| token)
+            .expect("connection authUrl token");
         let web_url = connection["webUrl"].as_str().expect("connection webUrl");
         assert!(!ready.contains(auth_url));
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(
-            fs::metadata(&connection_file)
-                .expect("connection file metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        assert!(!ready.contains(auth_token));
+        for private_file in [
+            connection_file.clone(),
+            home.join("host.lock"),
+            home.join("credentials.yaml"),
+        ] {
+            let metadata = fs::symlink_metadata(&private_file).expect("private file metadata");
+            assert!(
+                metadata.file_type().is_file() && !metadata.file_type().is_symlink(),
+                "expected regular file at {}",
+                private_file.display()
+            );
+            assert_eq!(
+                metadata.permissions().mode() & 0o777,
+                0o600,
+                "expected 0600 on {}",
+                private_file.display()
+            );
+        }
 
         let client = DshClient::connect(
             auth_url,
@@ -254,6 +269,14 @@ mod headless {
         let stderr = stderr_reader.join().expect("join CLI stderr reader");
         assert!(status.success(), "CLI failed: {status}\n{stdout}{stderr}");
         assert_eq!(stdout, format!("{}\n", connection_file.display()));
+        assert!(
+            !stderr.contains(auth_url),
+            "stderr leaked authUrl: {stderr}"
+        );
+        assert!(
+            !stderr.contains(auth_token),
+            "stderr leaked launch token: {stderr}"
+        );
         assert!(!connection_file.exists());
         let address = web_url
             .strip_prefix("http://")

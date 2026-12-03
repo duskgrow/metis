@@ -52,7 +52,7 @@ Metis 的唯一状态根是 `METIS_HOME`，默认为 `~/.metis`：
   config.toml             用户级配置
   credentials.yaml        Host 凭据
   sessions/               按项目归档的会话历史
-  host/                   唯一的 Host home（含 d-sh 运行时状态）
+  host/                   唯一的 Host home（含 dsh 运行时状态）
     connection.json       当前 Host 的连接地址与认证入口
     storages/             持久 Host 存储（工作区元数据等）
     cache/                可随时清理的临时缓存
@@ -69,6 +69,17 @@ Host 进程在启动 dsh 前获取 `host.lock`，获锁后先删除残留的 `co
 Host 接入与私有回退、系统服务安装和远程接入的交付顺序见[产品范围与里程碑](product-scope.md)，设计依据见 [ADR 0021](decisions/0021-host-service-and-attach.md)。
 
 Harness 重启后的历史恢复与运行状态恢复范围，见[集成调研](research/deepseek-harness.md)。发行依赖裁剪和 Linux 可移植性依据见[架构决策记录 0012](decisions/0012-package-portable-headless-host.md)。
+
+## 本地安全边界
+
+无论由桌面启动的私有 Host 还是常驻服务 Host，本地安全边界一致：
+
+- **仅回环监听与强制认证**：Host 只监听本地回环地址（`127.0.0.1` / `::1`），并拒绝通过 `$DSH_HOME/cordis.patch.yml` 改成非回环地址、关闭客户端认证或重定向凭据路径。所有 HTTP RPC 与 WebSocket 连接都要求通过 `/connect?token=...` 交换有效会话 Cookie，未认证请求、伪造 Cookie、无效令牌以及未认证或身份不匹配的 `METIS_STOP` 控制请求都会被拒绝。
+- **仅当前用户可访问的本地状态**：`METIS_HOME/host.lock`、`METIS_HOME/host/connection.json`、`METIS_HOME/credentials.yaml` 与 `desktop.lock` 在 Unix 上限定为 `0600` 常规文件（对符号链接或放宽权限 fail-closed），在 Windows 上限定为仅当前用户可访问的 ACL。同一机器上的其他本地 OS 用户不能读取连接凭据或接入该 Host。
+- **项目目录边界**：Metis 的项目文件读写与 Git 读取限定在已打开的项目根目录内，拒绝路径穿越、绝对路径和逃逸项目根的符号链接。读取 Git 状态与补丁时不继承启动环境的 Git 覆盖项，并禁用文件监视器、外部 Diff 与内容过滤器。
+- **日志与诊断脱敏**：启动输出、标准错误、控制通道和客户端远程错误都会对认证 URL、启动令牌、Cookie、Bearer 头和 API Key 脱敏；`metis host` 标准输出只打印 `connection.json` 的路径。
+- **非沙箱声明**：上述边界隔离的是本地接入与 Metis 扩展接口，不是进程沙箱。Host 与智能体调用的本地工具进程仍以当前 OS 用户身份运行，拥有该用户的系统权限；只应打开并授权信任的目录与操作。
+- **生命周期停止边界**：私有 Host 仅随其所属桌面退出而停止；常驻服务 Host 不随桌面关闭而停止，只由系统服务管理器或同一用户显式执行 `metis host stop` 停止。
 
 ## 网络功能
 
