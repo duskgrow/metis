@@ -1,22 +1,23 @@
 /**
  * Structural validation of the store.
  *
- * It answers "is this ledger internally consistent": every item parses, the
- * dependency graph is acyclic, accepted items carry an exit criterion and a
- * check, receipts match their check, and the cycle is closed. It never reads
- * the project's working tree and never runs a check; the runner produces proof.
+ * It answers "is this ledger internally consistent": every item parses, active
+ * dependency edges are acyclic, accepted items carry an exit criterion and a
+ * check, receipts record passing verifications, and the cycle is closed. It
+ * never reads the project's working tree and never runs a check; the runner
+ * produces proof.
  */
 
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 
 import { readCycle } from "./cycle.js";
-import { evaluateItems, integrationBranchOf } from "./evaluate.js";
+import { evaluateItems } from "./evaluate.js";
 import { itemsDirectory, parseItemText } from "./item.js";
-import { readReceipt, receiptIds, receiptKindMatches } from "./receipts.js";
+import { readReceipt, receiptIds } from "./receipts.js";
 import { readRuntime } from "./runtime.js";
 import { readConfig } from "./store.js";
-import type { Cycle, EvaluateOptions, Phase, Receipt, WorkItem } from "./types.js";
+import type { Closure, Cycle, EvaluateOptions, Phase, Receipt, WorkItem } from "./types.js";
 
 export interface Problem {
   readonly level: "error" | "warning";
@@ -92,18 +93,10 @@ function loadItems(
   return items;
 }
 
-function exists(root: string, path: string): boolean {
-  try {
-    statSync(resolve(root, path));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function checkDependencies(
   items: readonly WorkItem[],
   phases: ReadonlyMap<string, Phase>,
+  closures: Readonly<Record<string, Closure>>,
   problems: Problem[],
 ): void {
   const byId = new Map(items.map((item) => [item.id, item]));
@@ -118,6 +111,9 @@ function checkDependencies(
       }
       const target = byId.get(dependency);
       if (target === undefined) {
+        // A deleted task that was closed is satisfied history; only genuinely
+        // unknown ids are structural errors.
+        if (Object.hasOwn(closures, dependency)) continue;
         problems.push(
           error(`${item.id}: unknown dependency ${dependency}`, item.id),
         );
@@ -167,6 +163,7 @@ function checkCycle(
   options: EvaluateOptions,
   items: readonly WorkItem[],
   phases: ReadonlyMap<string, Phase>,
+  closures: Readonly<Record<string, Closure>>,
   problems: Problem[],
 ): void {
   let cycle: Cycle | null;
@@ -202,6 +199,7 @@ function checkCycle(
   for (const id of cycle.ids) {
     const item = byId.get(id);
     if (item === undefined) {
+      if (Object.hasOwn(closures, id)) continue;
       problems.push(error(`cycle references unknown item ${id}`));
       continue;
     }
@@ -211,7 +209,11 @@ function checkCycle(
       );
     }
     for (const dependency of item.dependsOn) {
-      if (!selected.has(dependency) && phases.get(dependency) !== "done") {
+      if (
+        !selected.has(dependency)
+        && phases.get(dependency) !== "done"
+        && !Object.hasOwn(closures, dependency)
+      ) {
         problems.push(
           error(
             `cycle item ${id} needs ${dependency}, which is not in the cycle or done`,
@@ -247,20 +249,8 @@ function checkReceipts(
         error(`${item.id}: receipt exists but the item is ${item.decision}`, item.id),
       );
     }
-    if (!receiptKindMatches(receipt, item.check)) {
-      problems.push(
-        error(`${item.id}: receipt does not match the current check`, item.id),
-      );
-    }
     if (receipt.exitCode !== 0) {
       problems.push(error(`${item.id}: receipt records a failed check`, item.id));
-    }
-    if (receipt.kind === "demo") {
-      if (receipt.artifact === undefined || !exists(root, receipt.artifact)) {
-        problems.push(
-          error(`${item.id}: demo receipt artifact is missing`, item.id),
-        );
-      }
     }
   }
 
@@ -282,17 +272,10 @@ export function validate(
   const items = loadItems(root, options, problems);
   const receipts = checkReceipts(root, options, items, problems);
   const runtime = readRuntime(root, options);
-  const integration = integrationBranchOf(root, options);
 
   let phases = new Map<string, Phase>();
   try {
-    const views = evaluateItems(
-      root,
-      items,
-      runtime,
-      receipts,
-      integration,
-    );
+    const views = evaluateItems(items, runtime, receipts);
     phases = new Map(views.map((view) => [view.item.id, view.phase]));
   } catch (caught: unknown) {
     problems.push(
@@ -333,17 +316,10 @@ export function validate(
     }
   }
 
-  checkDependencies(items, phases, problems);
-  checkCycle(root, options, items, phases, problems);
+  checkDependencies(items, phases, runtime.closures, problems);
+  checkCycle(root, options, items, phases, runtime.closures, problems);
 
   for (const item of items) {
-    if (
-      item.decision === "accepted" && phases.get(item.id) === "needs-recheck"
-    ) {
-      problems.push(
-        warning(`${item.id}: receipt is stale; submit it again`, item.id),
-      );
-    }
     if (
       item.decision === "accepted" && phases.get(item.id) === "rejected"
     ) {

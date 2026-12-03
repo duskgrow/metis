@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import { WorkError } from "./errors.js";
@@ -26,7 +26,6 @@ const ITEM_KEYS = new Set([
   "check_script",
   "evidence",
   "writes",
-  "invalidates",
   "depends_on",
   "review_files",
   "review_lines",
@@ -231,9 +230,6 @@ export function parseItemText(
   const exit = optionalString(record, "exit", file);
   const reason = optionalString(record, "reason", file);
   const writes = stringArray(record, "writes", file);
-  const invalidates = record["invalidates"] === undefined
-    ? writes
-    : stringArray(record, "invalidates", file);
 
   return {
     schema: 1,
@@ -250,7 +246,6 @@ export function parseItemText(
     ...(check === undefined ? {} : { check }),
     evidence: stringArray(record, "evidence", file),
     writes,
-    invalidates,
     dependsOn: stringArray(record, "depends_on", file),
     ...(reviewFiles === undefined ? {} : { reviewFiles }),
     ...(reviewLines === undefined ? {} : { reviewLines }),
@@ -300,9 +295,6 @@ export function formatItem(item: WorkItem): string {
   }
   lines.push(`evidence = ${formatTomlValue([...item.evidence])}`);
   lines.push(`writes = ${formatTomlValue([...item.writes])}`);
-  if (item.invalidates.join("\0") !== item.writes.join("\0")) {
-    lines.push(`invalidates = ${formatTomlValue([...item.invalidates])}`);
-  }
   lines.push(`depends_on = ${formatTomlValue([...item.dependsOn])}`);
   if (item.reviewFiles !== undefined) {
     lines.push(`review_files = ${item.reviewFiles}`);
@@ -409,6 +401,22 @@ export function writeItem(
   atomicWrite(itemPath(root, item.id, storeRoot), formatItem(item));
 }
 
+export function deleteItem(
+  root: string,
+  id: string,
+  storeRoot?: string,
+): boolean {
+  try {
+    rmSync(itemPath(root, id, storeRoot));
+    return true;
+  } catch (error: unknown) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+}
+
 export function writeItemDecision(
   root: string,
   id: string,
@@ -434,16 +442,26 @@ export function writeItemDecision(
   return parseItemText(next, `${id}.toml`, vocabulary);
 }
 
-/** Allocate the next free id for a prefix (`W-3` after `W-2`). */
+/**
+ * Allocate the next free id for a prefix (`W-3` after `W-2`).
+ *
+ * `reserved` includes ids already seen in the event log so deleting a closed
+ * task never causes a new proposal to reuse its id and inherit its closure.
+ */
 export function nextId(
   root: string,
   prefix: string,
   storeRoot?: string,
+  reserved: Iterable<string> = [],
 ): string {
   const pattern = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}-(\\d+)$`, "u");
   let highest = 0;
   for (const item of readItems(root, storeRoot)) {
     const match = pattern.exec(item.id);
+    if (match?.[1] !== undefined) highest = Math.max(highest, Number(match[1]));
+  }
+  for (const id of reserved) {
+    const match = pattern.exec(id);
     if (match?.[1] !== undefined) highest = Math.max(highest, Number(match[1]));
   }
   return `${prefix}-${highest + 1}`;

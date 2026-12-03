@@ -17,8 +17,11 @@ import {
   checkpointWork,
   type Claim,
   claimWork,
+  closeWork,
+  type Closure,
   type CycleView,
   decideWork,
+  deleteWork,
   evaluate,
   inbox,
   type ItemView,
@@ -99,6 +102,11 @@ export interface WorkCheckpointRequest extends WorkItemRequest {
 export interface WorkSubmitRequest extends WorkItemRequest {
   readonly agent: string;
   readonly artifact?: string;
+}
+
+export interface WorkCloseRequest extends WorkItemRequest {
+  readonly ref?: string;
+  readonly note?: string;
 }
 
 export interface WorkReleaseRequest extends WorkItemRequest {
@@ -341,6 +349,55 @@ export class WorkService extends TypertRemoteService {
           ? {}
           : { artifact: request.artifact }),
       });
+    } catch (error: unknown) {
+      fail(error);
+    }
+  }
+
+  @Remote
+  async close(request: WorkCloseRequest): Promise<Closure> {
+    if (this.ctx.invocation?.peer.principal.kind !== "owner") {
+      throw new RemoteError(
+        "work/owner-required",
+        "Only the Host owner may close a work item.",
+        {},
+      );
+    }
+    if (!validItem(request)) {
+      invalid("work/close requires projectId and itemId");
+    }
+    if (request.ref !== undefined && typeof request.ref !== "string") {
+      invalid("work/close ref must be a string");
+    }
+    if (request.note !== undefined && typeof request.note !== "string") {
+      invalid("work/close note must be a string");
+    }
+    const root = await projectRoot(this.ctx, request.projectId);
+    try {
+      return closeWork(root, request.itemId, {
+        ...(request.ref === undefined ? {} : { ref: request.ref }),
+        ...(request.note === undefined ? {} : { note: request.note }),
+      });
+    } catch (error: unknown) {
+      fail(error);
+    }
+  }
+
+  @Remote
+  async delete(request: WorkItemRequest): Promise<{ readonly deleted: boolean }> {
+    if (this.ctx.invocation?.peer.principal.kind !== "owner") {
+      throw new RemoteError(
+        "work/owner-required",
+        "Only the Host owner may delete a work item.",
+        {},
+      );
+    }
+    if (!validItem(request)) {
+      invalid("work/delete requires projectId and itemId");
+    }
+    const root = await projectRoot(this.ctx, request.projectId);
+    try {
+      return { deleted: deleteWork(root, request.itemId) };
     } catch (error: unknown) {
       fail(error);
     }

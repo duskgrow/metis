@@ -13,7 +13,8 @@ Two rules carry everything:
 
 - **Only `accepted` items are work.** A `proposed` item is a suggestion: do not start it,
   and do not report it as committed scope.
-- **Done is a current receipt, not code written.** You cannot produce a receipt.
+- **Done is a verified delivery closed by the owner, not code written.** You cannot
+  produce a receipt or close an item. Once closed, a task is permanently done.
 
 ## The loop
 
@@ -31,10 +32,11 @@ Two rules carry everything:
 
 ## Prohibitions
 
-- Never accept your own work: no `decide`, no editing `decision`.
+- Never accept, close, or delete items: no `decide`, no `close`, no `delete`, no editing
+  `decision`.
 - Never produce proof. You may run project commands to see whether they pass; `submit` is
   the only path into acceptance.
-- Never write the store directly, and never delete an item.
+- Never write the store directly.
 - Never add ledger files, `work:<id>` markers or a second task list to the project.
 
 ## Proposing

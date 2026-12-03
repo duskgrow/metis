@@ -1,11 +1,12 @@
 import { readCycle } from "./cycle.js";
 import { gitIntegrationBranch, pathWithin, projectKey } from "./git.js";
 import { readItems, type Vocabulary } from "./item.js";
-import { readReceipts, receiptCurrent, receiptStanding } from "./receipts.js";
+import { readReceipts, receiptPassed } from "./receipts.js";
 import { readRuntime, runtimeDirectory } from "./runtime.js";
 import { readConfig, readProject } from "./store.js";
 import type {
   Checkpoint,
+  Closure,
   Cycle,
   CycleView,
   Decision,
@@ -41,7 +42,6 @@ const PHASES: readonly Phase[] = [
   "rejected",
   "verified",
   "done",
-  "needs-recheck",
 ];
 
 function zeroCounts<T extends string>(keys: readonly T[]): Record<T, number> {
@@ -49,14 +49,12 @@ function zeroCounts<T extends string>(keys: readonly T[]): Record<T, number> {
 }
 
 function checkState(
-  root: string,
   item: WorkItem,
   receipt: Receipt | null,
-  integration: string | null,
+  submission: Submission | null,
 ): ItemView["checkState"] {
-  if (receipt !== null && receiptCurrent(root, item, receipt, integration)) {
-    return "pass";
-  }
+  if (receiptPassed(receipt)) return "pass";
+  if (submission?.rejected === true) return "fail";
   const check = item.check;
   if (check === undefined) return "none";
   return check.kind === "demo" ? "demo" : "unrun";
@@ -84,11 +82,9 @@ function gateOf(runtime: RuntimeView, id: string, claim: ItemView["claim"]): Gat
 }
 
 export function evaluateItems(
-  root: string,
   items: readonly WorkItem[],
   runtime: RuntimeView,
   receipts: ReadonlyMap<string, Receipt>,
-  integration: string | null,
 ): ItemView[] {
   const byId = new Map(items.map((item) => [item.id, item]));
   const memo = new Map<
@@ -111,8 +107,10 @@ export function evaluateItems(
       return value;
     }
 
-    const receipt = receipts.get(item.id) ?? null;
-    if (receipt !== null && receiptCurrent(root, item, receipt, integration)) {
+    // `done` is a terminal state: once closed after passing verification, later
+    // repository edits never reopen the task.
+    const closure = runtime.closures[item.id] ?? null;
+    if (closure !== null) {
       const value = {
         phase: "done" as const,
         blockedBy: [] as readonly string[],
@@ -121,6 +119,19 @@ export function evaluateItems(
       return value;
     }
 
+    const receipt = receipts.get(item.id) ?? null;
+    if (receiptPassed(receipt)) {
+      const value = {
+        phase: "verified" as const,
+        blockedBy: [] as readonly string[],
+      };
+      memo.set(item.id, value);
+      return value;
+    }
+
+    // Dependencies only gate ordering between active items: a deleted upstream
+    // item that was closed is satisfied history, while an unknown or deleted
+    // non-closed dependency still blocks.
     const blockedBy: string[] = [];
     for (const dependency of item.dependsOn) {
       if (stack.includes(dependency)) {
@@ -129,6 +140,7 @@ export function evaluateItems(
       }
       const target = byId.get(dependency);
       if (target === undefined) {
+        if (Object.hasOwn(runtime.closures, dependency)) continue;
         blockedBy.push(dependency);
         continue;
       }
@@ -143,19 +155,6 @@ export function evaluateItems(
 
     const claim = runtime.claims[item.id];
     const submission = runtime.submissions[item.id] ?? null;
-
-    // A receipt that no longer matches the current check cannot stand for a
-    // pass, even if the runner once said yes.
-    if (receipt !== null) {
-      const value = {
-        phase: receiptStanding(root, item, receipt, integration) === "verified"
-          ? ("verified" as const)
-          : ("needs-recheck" as const),
-        blockedBy: [] as readonly string[],
-      };
-      memo.set(item.id, value);
-      return value;
-    }
 
     if (submission !== null) {
       const value = {
@@ -193,19 +192,17 @@ export function evaluateItems(
   return items.map((item) => {
     const resolved = resolvePhase(item, []);
     const claim = runtime.claims[item.id] ?? null;
+    const receipt = receipts.get(item.id) ?? null;
+    const submission = runtime.submissions[item.id] ?? null;
     return {
       item,
       phase: resolved.phase,
       blockedBy: resolved.blockedBy,
-      receipt: receipts.get(item.id) ?? null,
-      checkState: checkState(
-        root,
-        item,
-        receipts.get(item.id) ?? null,
-        integration,
-      ),
+      receipt,
+      closure: runtime.closures[item.id] ?? null,
+      checkState: checkState(item, receipt, submission),
       claim,
-      submission: runtime.submissions[item.id] ?? null,
+      submission,
       gate: gateOf(runtime, item.id, claim),
     };
   });
@@ -214,6 +211,7 @@ export function evaluateItems(
 function cycleViewOf(
   cycle: Cycle | null,
   views: readonly ItemView[],
+  closures: Readonly<Record<string, Closure>>,
 ): CycleView {
   if (cycle === null) {
     return { cycle: null, done: [], blocked: [], remaining: [] };
@@ -224,10 +222,16 @@ function cycleViewOf(
   const remaining: string[] = [];
   for (const id of cycle.ids) {
     const view = byId.get(id);
-    if (view === undefined) blocked.push(id);
-    else if (view.phase === "done") done.push(id);
-    else if (view.phase === "blocked") blocked.push(id);
-    else remaining.push(id);
+    if (view === undefined) {
+      if (Object.hasOwn(closures, id)) done.push(id);
+      else blocked.push(id);
+    } else if (view.phase === "done") {
+      done.push(id);
+    } else if (view.phase === "blocked") {
+      blocked.push(id);
+    } else {
+      remaining.push(id);
+    }
   }
   return { cycle, done, blocked, remaining };
 }
@@ -274,8 +278,8 @@ export function evaluate(
     options.storeRoot,
   );
   const integration = integrationBranchOf(root, options);
-  const views = evaluateItems(root, items, runtime, receipts, integration);
-  const cycleView = cycleViewOf(cycle, views);
+  const views = evaluateItems(items, runtime, receipts);
+  const cycleView = cycleViewOf(cycle, views, runtime.closures);
   return {
     root,
     store: runtimeDirectory(root, options.storeRoot),
@@ -343,8 +347,7 @@ export function inbox(state: WorkState, options: { now?: Date } = {}): Inbox {
         || view.phase === "checkpointed"
         || view.phase === "submitted"
         || view.phase === "rejected"
-        || view.phase === "verified"
-        || view.phase === "needs-recheck"),
+        || view.phase === "verified"),
   );
   const done = views.filter((view) => view.phase === "done");
   const blocking = views.filter((view) => view.phase === "blocked");
@@ -376,10 +379,12 @@ export function instruction(view: ItemView): string {
       return "未接受。不要开始实现；需要负责人先把它改成 accepted。";
     case "blocked":
       return `被 ${view.blockedBy.join(", ")} 阻塞；先完成依赖，不要开始。`;
-    case "done":
-      return `已完成（回执 commit ${view.receipt?.commit.slice(0, 12) ?? "?"}）；不要重复实现。`;
-    case "needs-recheck":
-      return "回执已过期（invalidates 变更或 check 改动）；重新 submit。";
+    case "done": {
+      const ref = view.closure?.ref ?? view.receipt?.commit.slice(0, 12) ?? null;
+      return ref === null
+        ? "已结单；任务已结束，无需再处理。"
+        : `已结单（${ref}）；任务已结束，无需再处理。`;
+    }
     case "claimed":
       return view.claim === null
         ? "先 claim，再一次一个 checkpoint。"
@@ -393,7 +398,7 @@ export function instruction(view: ItemView): string {
         view.submission?.detail?.split("\n")[0] ?? "见输出"
       }；修复后重新 submit。`;
     case "verified":
-      return "runner 已通过；等待合并到集成分支后转为 done。";
+      return "runner 已通过；合入后由负责人 close 结单。";
     case "ready":
       return "先 claim，再一次一个 checkpoint；做完 submit 并交 packet。";
     case "accepted":
@@ -413,12 +418,12 @@ export function cardView(view: ItemView): {
   readonly check: WorkItem["check"] | null;
   readonly evidence: readonly string[];
   readonly writes: readonly string[];
-  readonly invalidates: readonly string[];
   readonly dependsOn: readonly string[];
   readonly blockedBy: readonly string[];
   readonly reviewFiles: number | null;
   readonly reviewLines: number | null;
   readonly receipt: Receipt | null;
+  readonly closure: Closure | null;
   readonly submission: Submission | null;
   readonly gate: Gate;
   readonly instruction: string;
@@ -435,12 +440,12 @@ export function cardView(view: ItemView): {
     check: view.item.check ?? null,
     evidence: view.item.evidence,
     writes: view.item.writes,
-    invalidates: view.item.invalidates,
     dependsOn: view.item.dependsOn,
     blockedBy: view.blockedBy,
     reviewFiles: view.item.reviewFiles ?? null,
     reviewLines: view.item.reviewLines ?? null,
     receipt: view.receipt,
+    closure: view.closure,
     submission: view.submission,
     gate: view.gate,
     instruction: instruction(view),

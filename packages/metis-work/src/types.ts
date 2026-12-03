@@ -21,8 +21,7 @@ export type Phase =
   | "submitted"
   | "rejected"
   | "verified"
-  | "done"
-  | "needs-recheck";
+  | "done";
 
 export type Verdict = "runner" | "ci" | "owner";
 export type Principal = "host" | "ci" | "owner";
@@ -52,8 +51,6 @@ export interface WorkItem {
   readonly evidence: readonly string[];
   /** Paths the delivery may touch. Empty means "unrestricted". */
   readonly writes: readonly string[];
-  /** Paths whose change invalidates a receipt. Defaults to `writes`. */
-  readonly invalidates: readonly string[];
   readonly dependsOn: readonly string[];
   readonly reviewFiles?: number;
   readonly reviewLines?: number;
@@ -109,6 +106,13 @@ export interface Submission {
   readonly detail: string | null;
 }
 
+export interface Closure {
+  readonly id: string;
+  readonly at: string;
+  readonly ref: string | null;
+  readonly note: string | null;
+}
+
 export interface Gate {
   readonly over: boolean;
   readonly reason: "within-budget" | "files" | "lines" | "no-checkpoint";
@@ -120,6 +124,7 @@ export interface ItemView {
   readonly phase: Phase;
   readonly blockedBy: readonly string[];
   readonly receipt: Receipt | null;
+  readonly closure: Closure | null;
   readonly checkState: "pass" | "fail" | "unrun" | "demo" | "none";
   readonly claim: Claim | null;
   readonly submission: Submission | null;
@@ -172,6 +177,8 @@ export interface RuntimeView {
   readonly claims: Readonly<Record<string, Claim>>;
   readonly checkpoints: Readonly<Record<string, readonly Checkpoint[]>>;
   readonly submissions: Readonly<Record<string, Submission>>;
+  readonly attempts: Readonly<Record<string, number>>;
+  readonly closures: Readonly<Record<string, Closure>>;
   readonly events: readonly RuntimeEvent[];
   readonly invalidLines: number;
 }
@@ -269,4 +276,12 @@ export type RuntimeEvent =
     readonly id: string;
     readonly reason: string | null;
   }
-  | { readonly type: "expire"; readonly at: string; readonly id: string };
+  | { readonly type: "expire"; readonly at: string; readonly id: string }
+  | {
+    readonly type: "close";
+    readonly at: string;
+    readonly id: string;
+    readonly ref: string | null;
+    readonly note: string | null;
+  }
+  | { readonly type: "delete"; readonly at: string; readonly id: string };

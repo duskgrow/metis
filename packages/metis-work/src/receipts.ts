@@ -1,20 +1,19 @@
 /**
- * Receipts: proof that a check passed on a commit.
+ * Receipts: proof that a delivery check passed at submission time.
  *
- * A path that exists is not proof; a receipt names the commit, the check that
- * ran, its exit code, who ran it and the digest of its output. `done` is derived
- * from that proof and goes stale when the item's invalidated paths change after
- * the commit, or when the commit leaves the integration line.
+ * A receipt records the commit, the check that ran, its exit code, who ran it
+ * and the digest of its output. Tasks are one-shot: a passing receipt moves an
+ * item to `verified`, and closing it makes `done` permanent. Ongoing regression
+ * protection belongs to repository tests and CI, not to re-opening past tasks.
  */
 
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 import { WorkError } from "./errors.js";
-import { gitChangedFiles, gitIntegrationHead, gitIsAncestor } from "./git.js";
 import { storePaths } from "./store.js";
-import type { CheckSpec, Receipt, Runner, WorkItem } from "./types.js";
+import type { CheckSpec, Receipt, Runner } from "./types.js";
 
 export function receiptPath(
   root: string,
@@ -98,37 +97,24 @@ export function writeReceipt(
   renameSync(temporary, path);
 }
 
-export function receiptCurrent(
+export function deleteReceipt(
   root: string,
-  item: WorkItem,
-  receipt: Receipt,
-  integration: string | null,
+  id: string,
+  storeRoot?: string,
 ): boolean {
-  const check = item.check;
-  if (check === undefined) return false;
-  if (receipt.kind !== check.kind) return false;
-  if (receipt.checkHash !== checkHash(check)) return false;
-  if (receipt.exitCode !== 0) return false;
-
-  if (check.kind === "demo") {
-    if (receipt.artifact === undefined || receipt.artifact.trim() === "") {
+  try {
+    rmSync(receiptPath(root, id, storeRoot));
+    return true;
+  } catch (error: unknown) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
       return false;
     }
-    try {
-      statSync(resolve(root, receipt.artifact));
-    } catch {
-      return false;
-    }
+    throw error;
   }
+}
 
-  const head = integration === null
-    ? null
-    : gitIntegrationHead(root, integration);
-  if (head === null) return receipt.commit === "";
-  if (receipt.commit === "") return false;
-  if (!gitIsAncestor(root, receipt.commit, head)) return false;
-  return gitChangedFiles(root, receipt.commit, head, item.invalidates)
-    .length === 0;
+export function receiptPassed(receipt: Receipt | null): boolean {
+  return receipt !== null && receipt.exitCode === 0;
 }
 
 export function readReceipts(
@@ -142,37 +128,6 @@ export function readReceipts(
     if (receipt !== null) receipts.set(id, receipt);
   }
   return receipts;
-}
-
-/**
- * Where a receipt stands without re-running anything: `current` is done, `verified`
- * passed but has not landed on the integration line, `stale` no longer proves the
- * current check.
- */
-export function receiptStanding(
-  root: string,
-  item: WorkItem,
-  receipt: Receipt,
-  integration: string | null,
-): "current" | "verified" | "stale" {
-  if (receiptCurrent(root, item, receipt, integration)) return "current";
-  if (!receiptKindMatches(receipt, item.check) || receipt.exitCode !== 0) {
-    return "stale";
-  }
-  const head = integration === null
-    ? null
-    : gitIntegrationHead(root, integration);
-  if (head === null || receipt.commit === "") return "verified";
-  return gitIsAncestor(root, receipt.commit, head) ? "stale" : "verified";
-}
-
-export function receiptKindMatches(
-  receipt: Receipt,
-  check: CheckSpec | undefined,
-): boolean {
-  return check !== undefined
-    && receipt.kind === check.kind
-    && receipt.checkHash === checkHash(check);
 }
 
 export function receiptIds(root: string, storeRoot?: string): string[] {

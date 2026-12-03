@@ -2,16 +2,18 @@ import { statSync } from "node:fs";
 import { userInfo } from "node:os";
 import { resolve } from "node:path";
 
+import { readCycle } from "./cycle.js";
 import { WorkError } from "./errors.js";
 import { evaluate, withinWrites } from "./evaluate.js";
 import { gitChangedFiles, gitDirtyPaths, gitHead } from "./git.js";
-import { nextId, readItem, writeItem, writeItemDecision } from "./item.js";
-import { checkHash, runCheck, writeReceipt } from "./receipts.js";
+import { deleteItem, nextId, readItem, readItems, writeItem, writeItemDecision } from "./item.js";
+import { checkHash, deleteReceipt, readReceipt, receiptPassed, runCheck, writeReceipt } from "./receipts.js";
 import {
   appendEvent,
   type CheckpointOptions,
   claimItem,
   type ClaimOptions,
+  readRuntime,
   recordCheckpoint,
   releaseItem,
   type ReleaseOptions,
@@ -21,6 +23,7 @@ import type {
   Checkpoint,
   CheckSpec,
   Claim,
+  Closure,
   Decision,
   ItemView,
   Principal,
@@ -71,6 +74,22 @@ export function decideWork(
       itemId: id,
     });
   }
+  const runtime = readRuntime(root, options);
+  if (Object.hasOwn(runtime.closures, id)) {
+    throw new WorkError(
+      "work/already-done",
+      `work item "${id}" is already closed and cannot change decision`,
+      { itemId: id },
+    );
+  }
+  const receipt = readReceipt(root, id, options.storeRoot);
+  if (receiptPassed(receipt) && decision !== "accepted") {
+    throw new WorkError(
+      "work/not-ready",
+      `work item "${id}" is already verified; close it instead of changing its decision`,
+      { itemId: id },
+    );
+  }
   if (decision === "accepted") {
     if (item.exit === undefined || item.exit.trim() === "") {
       throw new WorkError(
@@ -89,7 +108,12 @@ export function decideWork(
     const blockedBy: string[] = [];
     for (const dependency of item.dependsOn) {
       const target = readItem(root, dependency, options.storeRoot);
-      if (target === null || target.decision !== "accepted") {
+      if (target === null) {
+        if (Object.hasOwn(runtime.closures, dependency)) continue;
+        blockedBy.push(dependency);
+        continue;
+      }
+      if (target.decision !== "accepted") {
         blockedBy.push(dependency);
       }
     }
@@ -154,23 +178,22 @@ function claimBlocker(view: ItemView): never {
     case "done":
       throw new WorkError(
         "work/already-done",
-        `work item "${view.item.id}" already has a current receipt`,
-        { itemId: view.item.id },
-      );
-    case "needs-recheck":
-      throw new WorkError(
-        "work/not-ready",
-        `work item "${view.item.id}" has a stale receipt; claim it to fix it`,
+        `work item "${view.item.id}" is already closed`,
         { itemId: view.item.id },
       );
     case "claimed":
     case "checkpointed":
     case "submitted":
-    case "verified":
       throw new WorkError(
         "work/already-claimed",
         `work item "${view.item.id}" is already claimed by ${view.claim?.actor ?? "another actor"}`,
         { itemId: view.item.id, agent: view.claim?.actor ?? "unknown" },
+      );
+    case "verified":
+      throw new WorkError(
+        "work/not-ready",
+        `work item "${view.item.id}" is already verified; close it when merged`,
+        { itemId: view.item.id },
       );
     case "rejected":
     case "ready":
@@ -193,12 +216,8 @@ export function claimWork(
   options: ClaimOptions,
 ): Claim {
   const view = viewFor(root, id, options);
-  // A rejected or stale card is still claimable: that is how it gets fixed.
-  if (
-    view.phase !== "ready"
-    && view.phase !== "rejected"
-    && view.phase !== "needs-recheck"
-  ) {
+  // A rejected card is still claimable: that is how it gets fixed.
+  if (view.phase !== "ready" && view.phase !== "rejected") {
     claimBlocker(view);
   }
   return claimItem(root, id, options);
@@ -292,7 +311,14 @@ export function submitWork(
   if (view.phase === "done") {
     throw new WorkError(
       "work/already-done",
-      `work item "${id}" already has a current receipt`,
+      `work item "${id}" is already closed`,
+      { itemId: id },
+    );
+  }
+  if (view.phase === "verified") {
+    throw new WorkError(
+      "work/not-ready",
+      `work item "${id}" is already verified; close it when merged`,
       { itemId: id },
     );
   }
@@ -378,7 +404,8 @@ export function submitWork(
     }
   }
 
-  const attempt = (view.submission?.attempt ?? 0) + 1;
+  const runtime = readRuntime(root, options);
+  const attempt = (runtime.attempts[id] ?? view.submission?.attempt ?? 0) + 1;
   appendEvent(
     root,
     { type: "submit", at: now.toISOString(), id, commit: head, attempt },
@@ -529,6 +556,112 @@ export interface ProposeInput {
   readonly prefix?: string;
 }
 
+export interface CloseOptions extends StoreActionOptions {
+  readonly ref?: string;
+  readonly note?: string;
+}
+
+/**
+ * Mark a verified item permanently `done`.
+ *
+ * Closing is an owner action separate from `submit` so squash-only merges never
+ * break verification receipts, and closed tasks never reopen on later edits.
+ */
+export function closeWork(
+  root: string,
+  id: string,
+  options: CloseOptions = {},
+): Closure {
+  const now = options.now ?? new Date();
+  const view = viewFor(root, id, options);
+  if (view.phase === "done") {
+    throw new WorkError(
+      "work/already-done",
+      `work item "${id}" is already closed`,
+      { itemId: id },
+    );
+  }
+  if (view.phase !== "verified") {
+    throw new WorkError(
+      "work/not-ready",
+      `work item "${id}" is ${view.phase}; only verified items can be closed`,
+      { itemId: id },
+    );
+  }
+  const ref = options.ref?.trim() ? options.ref.trim() : (view.receipt?.commit || null);
+  const note = options.note?.trim() ? options.note.trim() : null;
+  const closure: Closure = {
+    id,
+    at: now.toISOString(),
+    ref,
+    note,
+  };
+  appendEvent(
+    root,
+    {
+      type: "close",
+      at: closure.at,
+      id,
+      ref: closure.ref,
+      note: closure.note,
+    },
+    options.storeRoot,
+  );
+  return closure;
+}
+
+/**
+ * Delete a completed or discarded item from the store, along with its receipt.
+ *
+ * Only terminal items (`done` or `dropped`) can be deleted, so deleting history
+ * never leaves orphan receipts or silently breaks in-flight dependencies.
+ */
+export function deleteWork(
+  root: string,
+  id: string,
+  options: StoreActionOptions = {},
+): boolean {
+  const now = options.now ?? new Date();
+  const view = viewFor(root, id, options);
+  if (view.phase !== "done" && view.phase !== "dropped") {
+    throw new WorkError(
+      "work/not-ready",
+      `work item "${id}" is ${view.phase}; only done or dropped items can be deleted`,
+      { itemId: id },
+    );
+  }
+  if (view.phase === "dropped") {
+    const dependents = readItems(root, options.storeRoot)
+      .filter((entry) => entry.id !== id && entry.dependsOn.includes(id))
+      .map((entry) => entry.id);
+    if (dependents.length > 0) {
+      throw new WorkError(
+        "work/not-ready",
+        `dropped work item "${id}" is still referenced by ${dependents.join(", ")}`,
+        { itemId: id, blockedBy: dependents },
+      );
+    }
+    const cycle = readCycle(root, options.storeRoot);
+    if (cycle !== null && cycle.ids.includes(id)) {
+      throw new WorkError(
+        "work/not-ready",
+        `dropped work item "${id}" is still listed in cycle ${cycle.id}`,
+        { itemId: id },
+      );
+    }
+  }
+  deleteReceipt(root, id, options.storeRoot);
+  const removed = deleteItem(root, id, options.storeRoot);
+  if (removed) {
+    appendEvent(
+      root,
+      { type: "delete", at: now.toISOString(), id },
+      options.storeRoot,
+    );
+  }
+  return removed;
+}
+
 /** Agents and the UI propose; only the owner accepts. */
 export function proposeWork(
   root: string,
@@ -542,7 +675,12 @@ export function proposeWork(
     throw new WorkError("work/invalid-item", "area is required", {});
   }
   const now = options.now ?? new Date();
-  const id = nextId(root, input.prefix ?? "W", options.storeRoot);
+  const runtime = readRuntime(root, options);
+  const reserved = new Set<string>();
+  for (const event of runtime.events) {
+    reserved.add(event.type === "checkpoint" ? event.checkpoint.id : event.id);
+  }
+  const id = nextId(root, input.prefix ?? "W", options.storeRoot, reserved);
   const item: WorkItem = {
     schema: 1,
     id,
@@ -556,7 +694,6 @@ export function proposeWork(
     ...(input.check === undefined ? {} : { check: input.check }),
     evidence: [...(input.evidence ?? [])],
     writes: [...(input.writes ?? [])],
-    invalidates: [...(input.writes ?? [])],
     dependsOn: [...(input.dependsOn ?? [])],
   };
   writeItem(root, item, options.storeRoot);
