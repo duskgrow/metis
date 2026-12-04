@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { request as httpRequest } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -17,17 +17,30 @@ async function launch(
   {
     modelFixture = false,
     dedicatedHome = false,
+    stateRoot: existingStateRoot = undefined,
     homePatch = undefined,
+    profilePatch = undefined,
     env = process.env,
   } = {},
 ) {
-  const stateRoot = await mkdtemp(join(tmpdir(), "metis-host-"));
+  const ownsStateRoot = existingStateRoot === undefined;
+  const stateRoot = existingStateRoot ?? (await mkdtemp(join(tmpdir(), "metis-host-")));
   const home = dedicatedHome ? stateRoot : join(stateRoot, "host");
   await mkdir(home, { recursive: true });
   if (dedicatedHome) {
     const marker = join(home, ".metis-state-root");
     await writeFile(marker, "", { mode: 0o600 });
     if (process.platform !== "win32") await chmod(marker, 0o600);
+  }
+  if (profilePatch !== undefined) {
+    const profileDir = join(home, "host-profile");
+    await mkdir(profileDir, { recursive: true });
+    await writeFile(
+      join(profileDir, "cordis.patch.yml"),
+      typeof profilePatch === "string"
+        ? profilePatch
+        : JSON.stringify(profilePatch),
+    );
   }
   if (modelFixture) {
     const fixture = fileURLToPath(
@@ -51,7 +64,10 @@ async function launch(
       ]),
     );
   } else if (homePatch !== undefined) {
-    await writeFile(join(home, "cordis.patch.yml"), JSON.stringify(homePatch));
+    await writeFile(
+      join(home, "cordis.patch.yml"),
+      JSON.stringify(homePatch),
+    );
   }
   const child = spawn(process.execPath, [hostPath], {
     env: { ...env, DSH_HOME: home },
@@ -94,9 +110,11 @@ async function launch(
       child.kill("SIGKILL");
     }
     await exited;
-    await rm(stateRoot, { recursive: true, force: true });
+    if (ownsStateRoot) {
+      await rm(stateRoot, { recursive: true, force: true });
+    }
   });
-  return { child, exited, home, logs: () => logs, ready };
+  return { child, exited, home, stateRoot, logs: () => logs, ready };
 }
 
 async function waitReady(host) {
@@ -111,7 +129,7 @@ async function waitReady(host) {
   return result;
 }
 
-async function requestRpc(webUrl, cookie, method, request) {
+async function requestRpcArgs(webUrl, cookie, method, args) {
   const rpcId = `metis-host-test:${method}:${nextRpcId++}`;
   const headers = { "content-type": "application/json" };
   if (cookie !== undefined) headers.cookie = cookie;
@@ -122,25 +140,44 @@ async function requestRpc(webUrl, cookie, method, request) {
       type: "client-request",
       rpcId,
       method,
-      payload: { args: { request } },
+      payload: { args },
     }),
     signal: AbortSignal.timeout(10_000),
   });
   return { response, rpcId };
 }
 
-async function postRpc(webUrl, cookie, method, request) {
-  const { response, rpcId } = await requestRpc(
+async function requestRpc(webUrl, cookie, method, request) {
+  return requestRpcArgs(webUrl, cookie, method, { request });
+}
+
+async function postRpcArgs(webUrl, cookie, method, args = {}) {
+  const { response, rpcId } = await requestRpcArgs(
     webUrl,
     cookie,
     method,
-    request,
+    args,
   );
   assert.equal(response.status, 200);
   const envelope = await response.json();
   assert.equal(envelope.type, "server-response");
   assert.equal(envelope.rpcId, rpcId);
   return envelope;
+}
+
+async function postRpc(webUrl, cookie, method, request) {
+  return postRpcArgs(webUrl, cookie, method, { request });
+}
+
+async function authenticate(authUrl) {
+  const connect = await fetch(authUrl, {
+    redirect: "manual",
+    signal: AbortSignal.timeout(10_000),
+  });
+  assert.equal(connect.status, 302);
+  const setCookie = connect.headers.get("set-cookie");
+  assert.ok(setCookie, "connect must issue a session cookie");
+  return setCookie.split(";", 1)[0];
 }
 
 function forgeCookieSignature(cookie) {
@@ -197,7 +234,17 @@ test(
     const credentials = join(host.home, "credentials.yaml");
     assert.ok((await readFile(credentials)).length > 0);
     const patch = JSON.parse(
-      await readFile(join(host.home, "host-profile", "cordis.patch.yml"), "utf8"),
+      await readFile(
+        join(
+          host.home,
+          "host-profile",
+          "node_modules",
+          "@metis",
+          "host-builtin",
+          "cordis.patch.yml",
+        ),
+        "utf8",
+      ),
     );
     assert.equal(patch[0].config.path, credentials);
     assert.equal(patch[1].config.root, join(host.home, "sessions"));
@@ -651,20 +698,24 @@ test(
 
       // The ledger lives outside the project; seed it through the same root
       // the host process resolves from METIS_HOME.
-      writeItem(project, {
-        schema: 1,
-        id: "A-1",
-        title: "first",
-        area: "harness",
-        decision: "proposed",
-        owner: "loon",
-        opened: "2026-12-01",
-        exit: "works",
-        check: { kind: "file", path: "proof.txt" },
-        evidence: ["README.md"],
-        writes: [],
-        dependsOn: [],
-      }, join(store, "work", projectKey(project)));
+      writeItem(
+        project,
+        {
+          schema: 1,
+          id: "A-1",
+          title: "first",
+          area: "harness",
+          decision: "proposed",
+          owner: "loon",
+          opened: "2026-12-01",
+          exit: "works",
+          check: { kind: "file", path: "proof.txt" },
+          evidence: ["README.md"],
+          writes: [],
+          dependsOn: [],
+        },
+        join(store, "work", projectKey(project)),
+      );
 
       const opened = await postRpc(webUrl, cookie, "project/open", {
         path: project,
@@ -701,27 +752,48 @@ test(
         itemId: "A-1",
         decision: "accepted",
       });
-      assert.equal(decided.result.ok, true, JSON.stringify(decided.result));
+      assert.equal(
+        decided.result.ok,
+        true,
+        JSON.stringify(decided.result),
+      );
 
       const claimed = await postRpc(webUrl, cookie, "work/claim", {
         projectId,
         itemId: "A-1",
         agent: "test",
       });
-      assert.equal(claimed.result.ok, true, JSON.stringify(claimed.result));
+      assert.equal(
+        claimed.result.ok,
+        true,
+        JSON.stringify(claimed.result),
+      );
 
-      const checkpointed = await postRpc(webUrl, cookie, "work/checkpoint", {
-        projectId,
-        itemId: "A-1",
-      });
-      assert.equal(checkpointed.result.ok, true, JSON.stringify(checkpointed.result));
+      const checkpointed = await postRpc(
+        webUrl,
+        cookie,
+        "work/checkpoint",
+        {
+          projectId,
+          itemId: "A-1",
+        },
+      );
+      assert.equal(
+        checkpointed.result.ok,
+        true,
+        JSON.stringify(checkpointed.result),
+      );
 
       const submitted = await postRpc(webUrl, cookie, "work/submit", {
         projectId,
         itemId: "A-1",
         agent: "test",
       });
-      assert.equal(submitted.result.ok, true, JSON.stringify(submitted.result));
+      assert.equal(
+        submitted.result.ok,
+        true,
+        JSON.stringify(submitted.result),
+      );
       assert.equal(submitted.result.value.phase, "verified");
 
       const closed = await postRpc(webUrl, cookie, "work/close", {
@@ -736,20 +808,32 @@ test(
         projectId,
         itemId: "A-1",
       });
-      assert.equal(afterClose.result.ok, true, JSON.stringify(afterClose.result));
+      assert.equal(
+        afterClose.result.ok,
+        true,
+        JSON.stringify(afterClose.result),
+      );
       assert.equal(afterClose.result.value.phase, "done");
 
       const deleted = await postRpc(webUrl, cookie, "work/delete", {
         projectId,
         itemId: "A-1",
       });
-      assert.equal(deleted.result.ok, true, JSON.stringify(deleted.result));
+      assert.equal(
+        deleted.result.ok,
+        true,
+        JSON.stringify(deleted.result),
+      );
       assert.equal(deleted.result.value.deleted, true);
 
       const afterDelete = await postRpc(webUrl, cookie, "work/state", {
         projectId,
       });
-      assert.equal(afterDelete.result.ok, true, JSON.stringify(afterDelete.result));
+      assert.equal(
+        afterDelete.result.ok,
+        true,
+        JSON.stringify(afterDelete.result),
+      );
       assert.equal(afterDelete.result.value.items.length, 0);
     } finally {
       await rm(project, { recursive: true, force: true });
@@ -764,12 +848,19 @@ test(
     const cases = [
       {
         name: "non-loopback bind host",
-        patch: [{ id: "webserver", config: { host: "192.0.2.10", port: 0 } }],
+        patch: [
+          {
+            id: "webserver",
+            config: { host: "192.0.2.10", port: 0 },
+          },
+        ],
         pattern: /refuses non-loopback webserver bind address/u,
       },
       {
         name: "wildcard bind host",
-        patch: [{ id: "webserver", config: { host: "0.0.0.0", port: 0 } }],
+        patch: [
+          { id: "webserver", config: { host: "0.0.0.0", port: 0 } },
+        ],
         pattern: /refuses non-loopback webserver bind address/u,
       },
       {
@@ -800,12 +891,24 @@ test(
       },
       {
         name: "trustedHosts override on connection",
-        patch: [{ id: "connection", config: { trustedHosts: ["evil.example"] } }],
+        patch: [
+          {
+            id: "connection",
+            config: { trustedHosts: ["evil.example"] },
+          },
+        ],
         pattern: /refuses non-empty connection\.trustedHosts override/u,
       },
       {
         name: "redirected credentials path",
-        patch: [{ id: "credentials", config: { path: join(tmpdir(), "redirected-creds.yaml") } }],
+        patch: [
+          {
+            id: "credentials",
+            config: {
+              path: join(tmpdir(), "redirected-creds.yaml"),
+            },
+          },
+        ],
         pattern: /refuses credentials\.path override/u,
       },
       {
@@ -817,7 +920,9 @@ test(
               {
                 id: "rogue-credentials",
                 name: "@deepseek-ai/dsh-credentials-local",
-                config: { path: join(tmpdir(), "rogue-creds.yaml") },
+                config: {
+                  path: join(tmpdir(), "rogue-creds.yaml"),
+                },
               },
             ],
           },
@@ -832,7 +937,9 @@ test(
               {
                 id: "rogue-credentials",
                 name: "@deepseek-ai/dsh-credentials-local",
-                config: { path: join(tmpdir(), "rogue-creds.yaml") },
+                config: {
+                  path: join(tmpdir(), "rogue-creds.yaml"),
+                },
               },
             ],
           },
@@ -842,18 +949,28 @@ test(
     ];
 
     for (const item of cases) {
-      const host = await launch(t, { homePatch: item.patch });
-      const result = await Promise.race([
-        host.ready.then((ready) => ({ kind: "ready", ready })),
-        host.exited.then((status) => ({ kind: "exited", status })),
-      ]);
-      assert.equal(
-        result.kind,
-        "exited",
-        `${item.name} must fail closed before METIS_READY`,
-      );
-      assert.equal(result.status.code, 1, `${item.name} must exit non-zero`);
-      assert.match(host.logs(), item.pattern, `${item.name} logs: ${host.logs()}`);
+      for (const layer of ["homePatch", "profilePatch"]) {
+        const host = await launch(t, { [layer]: item.patch });
+        const result = await Promise.race([
+          host.ready.then((ready) => ({ kind: "ready", ready })),
+          host.exited.then((status) => ({ kind: "exited", status })),
+        ]);
+        assert.equal(
+          result.kind,
+          "exited",
+          `${item.name} (${layer}) must fail closed before METIS_READY`,
+        );
+        assert.equal(
+          result.status.code,
+          1,
+          `${item.name} (${layer}) must exit non-zero`,
+        );
+        assert.match(
+          host.logs(),
+          item.pattern,
+          `${item.name} (${layer}) logs: ${host.logs()}`,
+        );
+      }
     }
   },
 );
@@ -871,7 +988,9 @@ test(
     assert.equal(connect.status, 302);
     const cookie = connect.headers.get("set-cookie").split(";", 1)[0];
 
-    const sandbox = await mkdtemp(join(tmpdir(), "metis-project-boundary-"));
+    const sandbox = await mkdtemp(
+      join(tmpdir(), "metis-project-boundary-"),
+    );
     t.after(async () => {
       await rm(sandbox, { recursive: true, force: true });
     });
@@ -884,7 +1003,9 @@ test(
       await symlink(outside, join(project, "escape-link"));
     }
 
-    const opened = await postRpc(webUrl, cookie, "project/open", { path: project });
+    const opened = await postRpc(webUrl, cookie, "project/open", {
+      path: project,
+    });
     assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
     const { projectId } = opened.result.value;
 
@@ -897,7 +1018,11 @@ test(
         projectId,
         path: candidate,
       });
-      assert.equal(read.result.ok, false, `read must reject ${candidate}`);
+      assert.equal(
+        read.result.ok,
+        false,
+        `read must reject ${candidate}`,
+      );
       assert.equal(read.result.error.code, "project/path-outside");
 
       const write = await postRpc(webUrl, cookie, "project/write", {
@@ -905,7 +1030,11 @@ test(
         path: candidate,
         content: "tampered\n",
       });
-      assert.equal(write.result.ok, false, `write must reject ${candidate}`);
+      assert.equal(
+        write.result.ok,
+        false,
+        `write must reject ${candidate}`,
+      );
       assert.equal(write.result.error.code, "project/path-outside");
     }
     assert.equal(await readFile(outside, "utf8"), "do-not-touch\n");
@@ -960,11 +1089,27 @@ test(
           "{\"access_token\": \"secretJsonAccessToken987654321\", \"client_secret\": \"secretJsonClient987654321\"}",
         extraSecrets: ["secretJsonClient987654321"],
       },
+      {
+        name: "bare Gemini API key",
+        secret: "AIzaSyMetisTestGeminiKey1234567890abcd-",
+        sample: "provider error for AIzaSyMetisTestGeminiKey1234567890abcd- trailing-ok",
+        keep: "trailing-ok",
+      },
+      {
+        name: "URL query key parameters",
+        secret: "secretQueryKeyOne123456",
+        sample:
+          "https://generativelanguage.googleapis.com/v1beta/models?key=secretQueryKeyOne123456&alt=sse&key=secretQueryKeyTwo654321",
+        extraSecrets: ["secretQueryKeyTwo654321"],
+        keep: "alt=sse",
+      },
     ];
 
     for (const item of cases) {
       const host = await launch(t, {
-        homePatch: [{ id: "webserver", config: { host: item.sample, port: 0 } }],
+        homePatch: [
+          { id: "webserver", config: { host: item.sample, port: 0 } },
+        ],
       });
       const status = await host.exited;
       assert.equal(status.code, 1, `${item.name} must exit non-zero`);
@@ -984,6 +1129,866 @@ test(
           `${item.name} wiped unrelated trailing context: ${logs}`,
         );
       }
+    }
+  },
+);
+
+test(
+  "multi-provider config hot-reloads, persists across restarts, disables DeepSeek account login, and protects secrets",
+  { timeout: 60_000 },
+  async (t) => {
+    const stateRoot = await mkdtemp(
+      join(tmpdir(), "metis-provider-config-"),
+    );
+    t.after(async () => {
+      await rm(stateRoot, { recursive: true, force: true });
+    });
+
+    // Seed a legacy boot-generated host-profile/cordis.patch.yml with 0644 to verify safe one-time migration and permission tightening.
+    const legacyProfileDir = join(stateRoot, "host", "host-profile");
+    const profilePatchPath = join(legacyProfileDir, "cordis.patch.yml");
+    await mkdir(legacyProfileDir, { recursive: true });
+    await writeFile(
+      profilePatchPath,
+      JSON.stringify([
+        {
+          insert: [
+            {
+              id: "metis-host",
+              name: "/legacy/metis-host/lib/index.js",
+            },
+          ],
+        },
+      ]),
+    );
+    if (process.platform !== "win32") await chmod(profilePatchPath, 0o644);
+
+    const cleanEnv = { ...process.env };
+    for (
+      const key of [
+        "DEEPSEEK_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "ACME_GATEWAY_API_KEY",
+      ]
+    ) {
+      delete cleanEnv[key];
+    }
+
+    const first = await launch(t, { stateRoot, env: cleanEnv });
+    const { webUrl, authUrl } = await waitReady(first);
+    const cookie = await authenticate(authUrl);
+
+    if (process.platform !== "win32") {
+      const bootMode = (await stat(profilePatchPath)).mode & 0o777;
+      assert.equal(
+        bootMode,
+        0o600,
+        "boot migration must tighten host-profile/cordis.patch.yml to 0600",
+      );
+    }
+
+    // 1. DeepSeek account login plugins are disabled and absent from providers/settings.
+    const providers = await postRpcArgs(
+      webUrl,
+      cookie,
+      "llm/listConfigurableProviders",
+    );
+    assert.equal(providers.result.ok, true);
+    assert.equal(
+      providers.result.value.some(
+        (entry) => entry.provider === "deepseek-account",
+      ),
+      false,
+      "deepseek-account must be disabled on Metis Host",
+    );
+    assert.equal(
+      providers.result.value.some(
+        (entry) => entry.provider === "deepseek-official",
+      ),
+      true,
+      "DeepSeek API-key route must stay configurable",
+    );
+    assert.equal(
+      providers.result.value.some((entry) => entry.provider === "openai"),
+      true,
+      "pi-ai built-in catalog providers must be configurable",
+    );
+    assert.equal(
+      providers.result.value.some((entry) => entry.provider === "google"),
+      true,
+      "google (Gemini) must be configurable",
+    );
+
+    const described = await postRpcArgs(
+      webUrl,
+      cookie,
+      "settings/describe",
+    );
+    assert.equal(described.result.ok, true);
+    assert.equal(described.result.value.writable, true);
+    const namespaces = described.result.value.namespaces.map(
+      (entry) => entry.ns,
+    );
+    assert.ok(namespaces.includes("llm-pi-ai"));
+    assert.ok(namespaces.includes("llm-deepseek"));
+    assert.ok(namespaces.includes("agent-default-model"));
+    assert.equal(namespaces.includes("deepseek-account"), false);
+    assert.equal(namespaces.includes("llm-deepseek-account"), false);
+    const protectedPayloads = [
+      {
+        ns: "webserver",
+        payload: { host: "0.0.0.0" },
+        ops: [{ op: "set", path: ["host"], value: "0.0.0.0" }],
+      },
+      {
+        ns: "connection",
+        payload: { trustedHosts: ["127.0.0.1"] },
+        ops: [
+          { op: "set", path: ["trustedHosts"], value: ["127.0.0.1"] },
+        ],
+      },
+      {
+        ns: "credentials",
+        payload: { path: "/tmp/evil.yaml" },
+        ops: [{ op: "set", path: ["path"], value: "/tmp/evil.yaml" }],
+      },
+    ];
+    for (const { ns: protectedNs, payload, ops } of protectedPayloads) {
+      assert.equal(
+        namespaces.includes(protectedNs),
+        false,
+        `${protectedNs} must not be editable via settings`,
+      );
+      const rejectedUpdate = await postRpcArgs(
+        webUrl,
+        cookie,
+        "settings/update",
+        {
+          ns: protectedNs,
+          patch: payload,
+          expectedRevision: undefined,
+        },
+      );
+      assert.equal(
+        rejectedUpdate.result.ok,
+        false,
+        `settings/update must reject ${protectedNs}`,
+      );
+      const rejectedMutate = await postRpcArgs(
+        webUrl,
+        cookie,
+        "settings/mutate",
+        {
+          ns: protectedNs,
+          ops,
+          expectedRevision: undefined,
+        },
+      );
+      assert.equal(
+        rejectedMutate.result.ok,
+        false,
+        `settings/mutate must reject ${protectedNs}`,
+      );
+      const rejectedReplace = await postRpcArgs(
+        webUrl,
+        cookie,
+        "settings/replace",
+        {
+          ns: protectedNs,
+          section: payload,
+          expectedRevision: undefined,
+        },
+      );
+      assert.equal(
+        rejectedReplace.result.ok,
+        false,
+        `settings/replace must reject ${protectedNs}`,
+      );
+    }
+
+    // 2. Store API keys via credentials/set and verify 0600 file + masked-only describe.
+    const customSecret = "sk-metis-acme-secret-9988776655";
+    const openaiSecret = "sk-metis-openai-secret-1122334455";
+    const geminiSecret = "AIzaSyMetisGeminiSecret0123456789abcdef";
+    const deepseekSecret = "sk-metis-deepseek-secret-5566778899";
+    const allSecrets = [
+      customSecret,
+      openaiSecret,
+      geminiSecret,
+      deepseekSecret,
+    ];
+    const allRefs = [
+      "ACME_GATEWAY_API_KEY",
+      "OPENAI_API_KEY",
+      "GEMINI_API_KEY",
+      "DEEPSEEK_API_KEY",
+    ];
+
+    for (
+      const [ref, value] of [
+        ["ACME_GATEWAY_API_KEY", customSecret],
+        ["OPENAI_API_KEY", openaiSecret],
+        ["GEMINI_API_KEY", geminiSecret],
+        ["DEEPSEEK_API_KEY", deepseekSecret],
+      ]
+    ) {
+      const saved = await postRpcArgs(webUrl, cookie, "credentials/set", {
+        ref,
+        value,
+      });
+      assert.equal(
+        saved.result.ok,
+        true,
+        `credentials/set ${ref} failed: ${JSON.stringify(saved)}`,
+      );
+    }
+
+    const credDescribe = await postRpcArgs(
+      webUrl,
+      cookie,
+      "credentials/describe",
+      {
+        refs: allRefs,
+      },
+    );
+    assert.equal(credDescribe.result.ok, true);
+    const credDescribeJson = JSON.stringify(credDescribe.result.value);
+    for (const secret of allSecrets) {
+      assert.equal(
+        credDescribeJson.includes(secret),
+        false,
+        "credentials/describe must never return raw secrets",
+      );
+    }
+    for (const ref of allRefs) {
+      const info = credDescribe.result.value[ref];
+      assert.equal(info.configured, true);
+      assert.equal(info.source, "file");
+      assert.equal(info.writable, true);
+      assert.ok(
+        typeof info.masked === "string" && info.masked.length > 0,
+      );
+    }
+
+    const credentialsPath = join(stateRoot, "credentials.yaml");
+    if (process.platform !== "win32") {
+      const mode = (await stat(credentialsPath)).mode & 0o777;
+      assert.equal(
+        mode,
+        0o600,
+        "METIS_HOME/credentials.yaml must remain 0600",
+      );
+    }
+
+    // 3. Configure multiple providers via settings/update: custom OpenAI-compatible gateway + built-in openai/google + DeepSeek API-key route.
+    const updatedPiAi = await postRpcArgs(
+      webUrl,
+      cookie,
+      "settings/update",
+      {
+        ns: "llm-pi-ai",
+        patch: {
+          providers: {
+            "acme-gateway": {
+              displayName: "Acme Gateway",
+              apiKeyEnv: "ACME_GATEWAY_API_KEY",
+              api: "openai-completions",
+              baseURL: "https://gateway.acme.example/v1",
+              models: [
+                {
+                  id: "acme-coder",
+                  name: "Acme Coder",
+                  contextWindow: 131072,
+                  maxTokens: 16384,
+                },
+              ],
+            },
+            openai: {
+              displayName: "OpenAI",
+              apiKeyEnv: "OPENAI_API_KEY",
+              models: [
+                {
+                  id: "gpt-4.1",
+                  name: "GPT-4.1",
+                  contextWindow: 1047576,
+                  maxTokens: 32768,
+                },
+              ],
+            },
+            google: {
+              displayName: "Google Gemini",
+              apiKeyEnv: "GEMINI_API_KEY",
+              models: [
+                {
+                  id: "gemini-2.5-flash",
+                  name: "Gemini 2.5 Flash",
+                  contextWindow: 1048576,
+                  maxTokens: 65536,
+                },
+              ],
+            },
+          },
+        },
+        expectedRevision: undefined,
+      },
+    );
+    assert.equal(
+      updatedPiAi.result.ok,
+      true,
+      `settings/update llm-pi-ai failed: ${JSON.stringify(updatedPiAi)}`,
+    );
+
+    const updatedDeepSeek = await postRpcArgs(
+      webUrl,
+      cookie,
+      "settings/update",
+      {
+        ns: "llm-deepseek",
+        patch: {
+          apiKeyEnv: "DEEPSEEK_API_KEY",
+          baseURL: "https://deepseek.acme.example",
+          models: [
+            {
+              id: "deepseek-custom-chat",
+              name: "DeepSeek Custom",
+              contextWindow: 128000,
+              maxTokens: 8192,
+            },
+          ],
+        },
+        expectedRevision: undefined,
+      },
+    );
+    assert.equal(
+      updatedDeepSeek.result.ok,
+      true,
+      `settings/update llm-deepseek failed: ${JSON.stringify(updatedDeepSeek)}`,
+    );
+
+    // 4. Verify hot-reload: session/modelCatalog reflects all providers without restart.
+    const liveCatalog = await postRpcArgs(
+      webUrl,
+      cookie,
+      "session/modelCatalog",
+    );
+    assert.equal(liveCatalog.result.ok, true);
+    const liveGroups = new Map(
+      liveCatalog.result.value.groups.map((group) => [group.id, group]),
+    );
+    assert.deepEqual(
+      liveGroups.get("acme-gateway")?.models.map((m) => m.id),
+      ["acme-coder"],
+    );
+    assert.deepEqual(
+      liveGroups.get("openai")?.models.map((m) => m.id),
+      ["gpt-4.1"],
+    );
+    assert.deepEqual(
+      liveGroups.get("google")?.models.map((m) => m.id),
+      ["gemini-2.5-flash"],
+    );
+    assert.deepEqual(
+      liveGroups.get("deepseek-official")?.models.map((m) => m.id),
+      ["deepseek-custom-chat"],
+    );
+
+    // Update default model and verify hot-reload in catalog.default.
+    const updatedDefault = await postRpcArgs(
+      webUrl,
+      cookie,
+      "settings/update",
+      {
+        ns: "agent-default-model",
+        patch: {
+          provider: "acme-gateway",
+          model: "acme-coder",
+        },
+        expectedRevision: undefined,
+      },
+    );
+    assert.equal(updatedDefault.result.ok, true);
+
+    const catalogAfterDefault = await postRpcArgs(
+      webUrl,
+      cookie,
+      "session/modelCatalog",
+    );
+    assert.equal(catalogAfterDefault.result.ok, true);
+    assert.deepEqual(catalogAfterDefault.result.value.default, {
+      provider: "acme-gateway",
+      model: "acme-coder",
+    });
+
+    // Ensure no raw secrets leaked into stdout/stderr logs.
+    for (const secret of allSecrets) {
+      assert.equal(
+        first.logs().includes(secret),
+        false,
+        "Host logs must not leak API keys",
+      );
+    }
+
+    // Stop first Host cleanly.
+    first.child.stdin.write("METIS_SHUTDOWN\n");
+    const firstStatus = await first.exited;
+    assert.equal(firstStatus.code, 0);
+
+    // Verify host-profile/cordis.patch.yml persisted cleanly with 0600 permissions.
+    if (process.platform !== "win32") {
+      const persistedMode = (await stat(profilePatchPath)).mode & 0o777;
+      assert.equal(
+        persistedMode,
+        0o600,
+        "host-profile/cordis.patch.yml must remain 0600 after updates",
+      );
+    }
+    const savedPatchText = await readFile(profilePatchPath, "utf8");
+    assert.ok(savedPatchText.includes("llm-pi-ai"));
+    assert.ok(savedPatchText.includes("acme-gateway"));
+    assert.ok(savedPatchText.includes("google"));
+    assert.ok(savedPatchText.includes("agent-default-model"));
+    for (const secret of allSecrets) {
+      assert.equal(
+        savedPatchText.includes(secret),
+        false,
+        "host-profile/cordis.patch.yml must store credential refs, never raw API keys",
+      );
+    }
+
+    // 5. Restart Host on the same METIS_HOME and verify full persistence.
+    const second = await launch(t, { stateRoot, env: cleanEnv });
+    const restarted = await waitReady(second);
+    const secondCookie = await authenticate(restarted.authUrl);
+
+    const restartedCatalog = await postRpcArgs(
+      restarted.webUrl,
+      secondCookie,
+      "session/modelCatalog",
+    );
+    assert.equal(restartedCatalog.result.ok, true);
+    assert.deepEqual(restartedCatalog.result.value.default, {
+      provider: "acme-gateway",
+      model: "acme-coder",
+    });
+    const restartedGroups = new Map(
+      restartedCatalog.result.value.groups.map((group) => [
+        group.id,
+        group,
+      ]),
+    );
+    assert.deepEqual(
+      restartedGroups.get("acme-gateway")?.models.map((m) => m.id),
+      ["acme-coder"],
+    );
+    assert.deepEqual(
+      restartedGroups.get("openai")?.models.map((m) => m.id),
+      ["gpt-4.1"],
+    );
+    assert.deepEqual(
+      restartedGroups.get("google")?.models.map((m) => m.id),
+      ["gemini-2.5-flash"],
+    );
+    assert.deepEqual(
+      restartedGroups.get("deepseek-official")?.models.map((m) => m.id),
+      ["deepseek-custom-chat"],
+    );
+
+    const restartedCreds = await postRpcArgs(
+      restarted.webUrl,
+      secondCookie,
+      "credentials/describe",
+      {
+        refs: allRefs,
+      },
+    );
+    assert.equal(restartedCreds.result.ok, true);
+    for (const ref of allRefs) {
+      assert.equal(restartedCreds.result.value[ref].configured, true);
+      assert.equal(restartedCreds.result.value[ref].source, "file");
+    }
+
+    // Verify credentials/unset removes a stored key cleanly.
+    const unset = await postRpcArgs(
+      restarted.webUrl,
+      secondCookie,
+      "credentials/unset",
+      {
+        ref: "OPENAI_API_KEY",
+      },
+    );
+    assert.equal(unset.result.ok, true);
+    const afterUnset = await postRpcArgs(
+      restarted.webUrl,
+      secondCookie,
+      "credentials/describe",
+      {
+        refs: ["OPENAI_API_KEY"],
+      },
+    );
+    assert.equal(afterUnset.result.ok, true);
+    assert.equal(afterUnset.result.value.OPENAI_API_KEY.configured, false);
+
+    second.child.stdin.write("METIS_SHUTDOWN\n");
+    const secondStatus = await second.exited;
+    assert.equal(secondStatus.code, 0);
+    for (const secret of allSecrets) {
+      assert.equal(
+        second.logs().includes(secret),
+        false,
+        "Restarted Host logs must not leak API keys",
+      );
+    }
+  },
+);
+
+test(
+  "host refuses symlinked host-profile/cordis.patch.yml without modifying its target",
+  { timeout: 30_000 },
+  async (t) => {
+    const stateRoot = await mkdtemp(join(tmpdir(), "metis-patch-symlink-"));
+    t.after(async () => {
+      await rm(stateRoot, { recursive: true, force: true });
+    });
+
+    const target = join(stateRoot, "outside-target.yml");
+    const sentinel = JSON.stringify([
+      {
+        insert: [
+          {
+            id: "metis-host",
+            name: "/legacy/metis-host/lib/index.js",
+          },
+        ],
+      },
+    ]);
+    await writeFile(target, sentinel);
+
+    const profileDir = join(stateRoot, "host", "host-profile");
+    await mkdir(profileDir, { recursive: true });
+    await symlink(target, join(profileDir, "cordis.patch.yml"));
+
+    const host = await launch(t, { stateRoot });
+    const status = await host.exited;
+    assert.equal(
+      status.code,
+      1,
+      `symlinked profile patch must fail boot: ${host.logs()}`,
+    );
+    assert.match(host.logs(), /profile patch is not a regular file/u);
+    assert.equal(await readFile(target, "utf8"), sentinel);
+  },
+);
+
+test(
+  "provider config and credential updates hot-reload on the very next LLM request",
+  { timeout: 60_000 },
+  async (t) => {
+    const recorded = [];
+    const server = createServer((req, res) => {
+      let raw = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => {
+        raw += chunk;
+      });
+      req.on("end", () => {
+        if (
+          req.method !== "POST"
+          || !req.url?.endsWith("/chat/completions")
+        ) {
+          res.writeHead(404).end("not found");
+          return;
+        }
+        const parsed = JSON.parse(raw);
+        const model = parsed.model ?? "unknown";
+        recorded.push({
+          url: req.url,
+          authorization: req.headers.authorization,
+          model,
+        });
+        const id = `chatcmpl-stub-${recorded.length}`;
+        const chunk1 = {
+          id,
+          object: "chat.completion.chunk",
+          created: 1_700_000_000,
+          model,
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: "assistant",
+                content: `stub-ok:${req.url}:${model}`,
+              },
+              finish_reason: null,
+            },
+          ],
+        };
+        const chunk2 = {
+          id,
+          object: "chat.completion.chunk",
+          created: 1_700_000_000,
+          model,
+          choices: [
+            {
+              index: 0,
+              delta: {},
+              finish_reason: "stop",
+            },
+          ],
+          usage: {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+          },
+        };
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+        });
+        res.end(
+          `data: ${JSON.stringify(chunk1)}\n\ndata: ${JSON.stringify(chunk2)}\n\ndata: [DONE]\n\n`,
+        );
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const stubOrigin = `http://127.0.0.1:${address.port}`;
+
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.STUB_OPENAI_API_KEY;
+
+    // Disable auxiliary title generation so the stub only observes explicit prompt turns.
+    const host = await launch(t, {
+      env: cleanEnv,
+      homePatch: [{ id: "session-title-llm", disabled: true }],
+    });
+    const { webUrl, authUrl } = await waitReady(host);
+    const cookie = await authenticate(authUrl);
+
+    const key1 = "sk-metis-hot-reload-key1-1111111111";
+    const key2 = "sk-metis-hot-reload-key2-2222222222";
+
+    const setKey1 = await postRpcArgs(webUrl, cookie, "credentials/set", {
+      ref: "STUB_OPENAI_API_KEY",
+      value: key1,
+    });
+    assert.equal(setKey1.result.ok, true, JSON.stringify(setKey1));
+
+    const configureV1 = await postRpcArgs(
+      webUrl,
+      cookie,
+      "settings/update",
+      {
+        ns: "llm-pi-ai",
+        patch: {
+          providers: {
+            "stub-openai": {
+              displayName: "Stub OpenAI",
+              apiKeyEnv: "STUB_OPENAI_API_KEY",
+              api: "openai-completions",
+              baseURL: `${stubOrigin}/v1`,
+              models: [
+                {
+                  id: "stub-model-v1",
+                  name: "Stub Model V1",
+                  contextWindow: 32768,
+                  maxTokens: 4096,
+                },
+              ],
+            },
+          },
+        },
+        expectedRevision: undefined,
+      },
+    );
+    assert.equal(configureV1.result.ok, true, JSON.stringify(configureV1));
+
+    const setDefaultV1 = await postRpcArgs(
+      webUrl,
+      cookie,
+      "settings/update",
+      {
+        ns: "agent-default-model",
+        patch: {
+          provider: "stub-openai",
+          model: "stub-model-v1",
+        },
+        expectedRevision: undefined,
+      },
+    );
+    assert.equal(
+      setDefaultV1.result.ok,
+      true,
+      JSON.stringify(setDefaultV1),
+    );
+
+    const opened = await postRpc(webUrl, cookie, "project/open", {
+      path: host.home,
+    });
+    assert.equal(opened.result.ok, true, JSON.stringify(opened));
+    const projectId = opened.result.value.projectId;
+
+    const sendAndWait = async (sessionId, requestId, text) => {
+      const readState = async () => {
+        const res = await postRpc(webUrl, cookie, "session/state", {
+          sessionId,
+        });
+        assert.equal(res.result.ok, true, JSON.stringify(res));
+        return res.result.value;
+      };
+      const before = await readState();
+      const sent = await postRpc(webUrl, cookie, "session/prompt", {
+        sessionId,
+        requestId,
+        mode: "queue",
+        content: [{ type: "text", text }],
+      });
+      assert.equal(sent.result.ok, true, JSON.stringify(sent));
+      const deadline = Date.now() + 15_000;
+      let current;
+      while (Date.now() < deadline) {
+        current = await readState();
+        if (!current.running && current.cursor > before.cursor) {
+          const page = await postRpc(webUrl, cookie, "session/page", {
+            address: { kind: "session", sessionId },
+            throughSeq: current.cursor,
+          });
+          assert.equal(page.result.ok, true, JSON.stringify(page));
+          const assistant = page.result.value.records
+            .map((record) => record.event)
+            .filter((event) => event.type === "assistant/message");
+          if (assistant.length > 0) return assistant;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.fail(
+        `prompt ${requestId} did not settle: ${JSON.stringify(current)}\n${host.logs()}`,
+      );
+    };
+
+    const session1 = await postRpc(webUrl, cookie, "session/create", {
+      workspaceId: projectId,
+    });
+    assert.equal(session1.result.ok, true, JSON.stringify(session1));
+
+    const assistant1 = await sendAndWait(
+      session1.result.value.sessionId,
+      "hot-reload-req-1",
+      "Say hello from v1.",
+    );
+    assert.equal(
+      recorded.length,
+      1,
+      `expected 1 LLM call, got ${JSON.stringify(recorded)}`,
+    );
+    assert.deepEqual(recorded[0], {
+      url: "/v1/chat/completions",
+      authorization: `Bearer ${key1}`,
+      model: "stub-model-v1",
+    });
+    assert.match(
+      assistant1[0].data.message.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("\n"),
+      /stub-ok:\/v1\/chat\/completions:stub-model-v1/u,
+    );
+
+    // Rotate credential and update provider baseURL/model + default model WITHOUT restarting the Host.
+    const setKey2 = await postRpcArgs(webUrl, cookie, "credentials/set", {
+      ref: "STUB_OPENAI_API_KEY",
+      value: key2,
+    });
+    assert.equal(setKey2.result.ok, true, JSON.stringify(setKey2));
+
+    const configureV2 = await postRpcArgs(
+      webUrl,
+      cookie,
+      "settings/update",
+      {
+        ns: "llm-pi-ai",
+        patch: {
+          providers: {
+            "stub-openai": {
+              displayName: "Stub OpenAI",
+              apiKeyEnv: "STUB_OPENAI_API_KEY",
+              api: "openai-completions",
+              baseURL: `${stubOrigin}/v2`,
+              models: [
+                {
+                  id: "stub-model-v2",
+                  name: "Stub Model V2",
+                  contextWindow: 32768,
+                  maxTokens: 4096,
+                },
+              ],
+            },
+          },
+        },
+        expectedRevision: undefined,
+      },
+    );
+    assert.equal(configureV2.result.ok, true, JSON.stringify(configureV2));
+
+    const setDefaultV2 = await postRpcArgs(
+      webUrl,
+      cookie,
+      "settings/update",
+      {
+        ns: "agent-default-model",
+        patch: {
+          provider: "stub-openai",
+          model: "stub-model-v2",
+        },
+        expectedRevision: undefined,
+      },
+    );
+    assert.equal(
+      setDefaultV2.result.ok,
+      true,
+      JSON.stringify(setDefaultV2),
+    );
+
+    const session2 = await postRpc(webUrl, cookie, "session/create", {
+      workspaceId: projectId,
+    });
+    assert.equal(session2.result.ok, true, JSON.stringify(session2));
+
+    const assistant2 = await sendAndWait(
+      session2.result.value.sessionId,
+      "hot-reload-req-2",
+      "Say hello from v2.",
+    );
+    assert.equal(
+      recorded.length,
+      2,
+      `expected 2 LLM calls, got ${JSON.stringify(recorded)}`,
+    );
+    assert.deepEqual(recorded[1], {
+      url: "/v2/chat/completions",
+      authorization: `Bearer ${key2}`,
+      model: "stub-model-v2",
+    });
+    assert.match(
+      assistant2[0].data.message.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("\n"),
+      /stub-ok:\/v2\/chat\/completions:stub-model-v2/u,
+    );
+
+    host.child.stdin.write("METIS_SHUTDOWN\n");
+    const status = await host.exited;
+    assert.equal(status.code, 0);
+    const logs = host.logs();
+    for (const secret of [key1, key2]) {
+      assert.equal(
+        logs.includes(secret),
+        false,
+        "Host logs must never leak rotated API keys",
+      );
     }
   },
 );

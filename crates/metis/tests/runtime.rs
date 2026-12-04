@@ -33,7 +33,7 @@ use metis::{
     Error,
     client::{
         ApprovalOutcome, ApprovalRequest, ClientError, DshClient, DshClientConfig, DshStream,
-        HostEvent, ModelRoute, ModelSelection,
+        HostEvent, ModelDiscoveryRequest, ModelRoute, ModelSelection, SettingsPathOp,
     },
     headless::{
         CONNECTION_FILE_NAME, Headless, HeadlessConfig, HostMode, HostStateRoot, stop_with_root,
@@ -6459,4 +6459,469 @@ fn host_history_distinct_metis_homes_isolate_same_project() {
     assert!(!conn_a.exists());
     assert!(!root_a.join("runs").exists());
     assert!(!root_b.join("runs").exists());
+}
+
+fn read_connection_auth_url(connection_file: &Path) -> String {
+    serde_json::from_str::<serde_json::Value>(
+        &fs::read_to_string(connection_file).expect("read connection.json"),
+    )
+    .expect("parse connection.json")["authUrl"]
+        .as_str()
+        .expect("connection.json authUrl")
+        .to_owned()
+}
+
+async fn assert_expected_provider_catalog(client: &DshClient, expected_default: &ModelSelection) {
+    let catalog = client.model_catalog().await.expect("read model catalog");
+    assert_eq!(&catalog.default, expected_default);
+    let routes: Vec<(&str, &str)> = catalog
+        .models
+        .iter()
+        .map(|m| (m.route.provider.as_str(), m.route.model.as_str()))
+        .collect();
+    assert!(
+        routes.contains(&("acme-gateway", "acme-coder")),
+        "{routes:?}"
+    );
+    assert!(
+        routes.contains(&("anthropic", "claude-sonnet-4-5")),
+        "{routes:?}"
+    );
+    assert!(
+        routes.contains(&("deepseek-official", "deepseek-custom-reasoner")),
+        "{routes:?}"
+    );
+}
+
+async fn store_and_verify_provider_credentials(client: &DshClient) {
+    let secrets = [
+        ("ACME_GATEWAY_API_KEY", "sk-metis-rust-acme-1122334455"),
+        ("ANTHROPIC_API_KEY", "sk-metis-rust-anthropic-6677889900"),
+        ("DEEPSEEK_API_KEY", "sk-metis-rust-deepseek-4455667788"),
+    ];
+    for (reference, secret) in secrets {
+        client
+            .set_credential(reference, secret)
+            .await
+            .expect("store provider API key");
+    }
+
+    let described_creds = client
+        .describe_credentials(&[
+            "ACME_GATEWAY_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "DEEPSEEK_API_KEY",
+        ])
+        .await
+        .expect("describe stored credentials");
+    let rendered_creds = format!("{described_creds:?}");
+    for (reference, secret) in secrets {
+        assert!(
+            !rendered_creds.contains(secret),
+            "credentials/describe leaked raw secret"
+        );
+        let info = described_creds.get(reference).expect("credential info");
+        assert!(info.configured);
+        assert_eq!(info.source.as_deref(), Some("file"));
+        assert!(info.writable);
+        assert!(info.masked.as_deref().is_some_and(|m| !m.is_empty()));
+    }
+    let temp_ref = "TEMP_DISPOSABLE_API_KEY";
+    let temp_secret = "AIzaSyMetisTempDisposableSecret012345";
+    client
+        .set_credential(temp_ref, temp_secret)
+        .await
+        .expect("store temporary API key");
+    let before_unset = client
+        .describe_credentials(&[temp_ref])
+        .await
+        .expect("describe temporary credential before unset");
+    assert!(before_unset[temp_ref].configured);
+    client
+        .unset_credential(temp_ref)
+        .await
+        .expect("unset temporary API key");
+    let after_unset = client
+        .describe_credentials(&[temp_ref])
+        .await
+        .expect("describe temporary credential after unset");
+    assert!(!after_unset[temp_ref].configured);
+}
+
+fn spawn_model_discovery_stub() -> (
+    std::net::SocketAddr,
+    Arc<Mutex<Vec<String>>>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind model discovery stub");
+    let addr = listener.local_addr().expect("stub local addr");
+    let observed_auth = Arc::new(Mutex::new(Vec::new()));
+    let observed_auth_bg = Arc::clone(&observed_auth);
+    let handle = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept discovery request");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut request_bytes = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        request_bytes.extend_from_slice(&chunk[..n]);
+                        if request_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(err) => panic!("read discovery stub request: {err}"),
+                }
+            }
+            let request = String::from_utf8_lossy(&request_bytes);
+            let request_line = request.lines().next().unwrap_or_default();
+            for line in request.lines().skip(1) {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("authorization")
+                {
+                    observed_auth_bg
+                        .lock()
+                        .expect("lock observed auth")
+                        .push(value.trim().to_owned());
+                }
+            }
+            let (status, body) = if request_line.starts_with("GET /v1/models ") {
+                (
+                    "200 OK",
+                    r#"{"data":[{"id":"stub-discovered-model","name":"Stub Discovered Model"}]}"#,
+                )
+            } else {
+                ("401 Unauthorized", r#"{"error":"unauthorized"}"#)
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write discovery stub response");
+        }
+    });
+    (addr, observed_auth, handle)
+}
+
+async fn verify_discover_models(client: &DshClient) {
+    let (stub_addr, observed_auth, stub_handle) = spawn_model_discovery_stub();
+    let discovery_secret = "AIzaSyMetisDiscoveryStubKey987654321";
+
+    let discovered = client
+        .discover_models(
+            "llm-pi-ai",
+            &ModelDiscoveryRequest {
+                provider: None,
+                base_url: Some(format!("http://{stub_addr}/v1")),
+                api: Some("openai-completions".to_owned()),
+                api_key: Some(discovery_secret.to_owned()),
+            },
+        )
+        .await
+        .expect("discover models from loopback stub");
+    assert_eq!(discovered.len(), 1, "{discovered:?}");
+    assert_eq!(discovered[0].id, "stub-discovered-model");
+    assert_eq!(discovered[0].name.as_deref(), Some("Stub Discovered Model"));
+
+    let failure = client
+        .discover_models(
+            "llm-pi-ai",
+            &ModelDiscoveryRequest {
+                provider: None,
+                base_url: Some(format!("http://{stub_addr}/fail/{discovery_secret}")),
+                api: Some("openai-completions".to_owned()),
+                api_key: Some(discovery_secret.to_owned()),
+            },
+        )
+        .await
+        .unwrap_err();
+    let rendered = format!("{failure:?} {failure}");
+    assert!(
+        !rendered.contains(discovery_secret),
+        "discover_models error leaked non-sk secret: {rendered}"
+    );
+    assert!(rendered.contains("[redacted]"), "{rendered}");
+
+    stub_handle.join().expect("join model discovery stub");
+    let auth_headers = observed_auth.lock().expect("lock observed auth");
+    assert_eq!(
+        auth_headers.as_slice(),
+        &[
+            format!("Bearer {discovery_secret}"),
+            format!("Bearer {discovery_secret}"),
+        ]
+    );
+}
+
+async fn verify_configurable_providers_and_settings(client: &DshClient) {
+    let configurable = client
+        .list_configurable_providers()
+        .await
+        .expect("list configurable providers");
+    assert!(
+        !configurable
+            .iter()
+            .any(|entry| entry.provider == "deepseek-account"),
+        "deepseek-account must be disabled"
+    );
+    assert!(
+        configurable
+            .iter()
+            .any(|entry| entry.provider == "deepseek-official")
+    );
+    assert!(
+        configurable
+            .iter()
+            .any(|entry| entry.provider == "anthropic")
+    );
+    assert!(configurable.iter().any(|entry| entry.provider == "google"));
+
+    let settings = client
+        .describe_settings()
+        .await
+        .expect("describe Host settings");
+    assert!(settings.writable);
+    let namespace_names: Vec<&str> = settings
+        .namespaces
+        .iter()
+        .map(|entry| entry.ns.as_str())
+        .collect();
+    assert!(
+        namespace_names.contains(&"llm-pi-ai"),
+        "{namespace_names:?}"
+    );
+    assert!(
+        namespace_names.contains(&"agent-default-model"),
+        "{namespace_names:?}"
+    );
+    for protected in ["webserver", "connection", "credentials"] {
+        assert!(
+            !namespace_names.contains(&protected),
+            "{protected} must not be exposed via settings/describe"
+        );
+    }
+}
+
+async fn verify_settings_mutate_unset_with_revision(client: &DshClient, initial_revision: u64) {
+    let with_temp = client
+        .mutate_settings(
+            "llm-pi-ai",
+            &[SettingsPathOp::Set {
+                path: vec!["providers".to_owned(), "temp-probe".to_owned()],
+                value: serde_json::json!({
+                    "displayName": "Temp Probe",
+                    "api": "openai-completions",
+                    "baseURL": "https://temp.acme.example/v1",
+                    "models": [{ "id": "temp-model" }]
+                }),
+            }],
+            Some(initial_revision),
+        )
+        .await
+        .expect("set temporary provider with expected_revision");
+    assert!(with_temp.revision > initial_revision);
+    assert!(with_temp.value["providers"].get("temp-probe").is_some());
+
+    let without_temp = client
+        .mutate_settings(
+            "llm-pi-ai",
+            &[SettingsPathOp::Unset {
+                path: vec!["providers".to_owned(), "temp-probe".to_owned()],
+            }],
+            Some(with_temp.revision),
+        )
+        .await
+        .expect("unset temporary provider with expected_revision");
+    assert!(without_temp.revision > with_temp.revision);
+    assert!(without_temp.value["providers"].get("temp-probe").is_none());
+}
+
+async fn configure_multi_provider_routes(client: &DshClient, expected_default: &ModelSelection) {
+    verify_configurable_providers_and_settings(client).await;
+    store_and_verify_provider_credentials(client).await;
+    verify_discover_models(client).await;
+
+    let pi_ai_view = client
+        .update_settings(
+            "llm-pi-ai",
+            serde_json::json!({
+                "providers": {
+                    "acme-gateway": {
+                        "displayName": "Acme Gateway",
+                        "apiKeyEnv": "ACME_GATEWAY_API_KEY",
+                        "api": "openai-completions",
+                        "baseURL": "https://gateway.acme.example/v1",
+                        "models": [{
+                            "id": "acme-coder",
+                            "name": "Acme Coder",
+                            "contextWindow": 131_072,
+                            "maxTokens": 16_384
+                        }]
+                    },
+                    "anthropic": {
+                        "displayName": "Anthropic",
+                        "apiKeyEnv": "ANTHROPIC_API_KEY",
+                        "models": [{
+                            "id": "claude-sonnet-4-5",
+                            "name": "Claude Sonnet 4.5",
+                            "contextWindow": 200_000,
+                            "maxTokens": 16_384
+                        }]
+                    }
+                }
+            }),
+            None,
+        )
+        .await
+        .expect("update llm-pi-ai providers");
+    verify_settings_mutate_unset_with_revision(client, pi_ai_view.revision).await;
+
+    client
+        .update_settings(
+            "llm-deepseek",
+            serde_json::json!({
+                "apiKeyEnv": "DEEPSEEK_API_KEY",
+                "baseURL": "https://deepseek.acme.example",
+                "models": [{
+                    "id": "deepseek-custom-reasoner",
+                    "name": "DeepSeek Custom Reasoner",
+                    "contextWindow": 128_000,
+                    "maxTokens": 8_192
+                }]
+            }),
+            None,
+        )
+        .await
+        .expect("update llm-deepseek route");
+
+    client
+        .mutate_settings(
+            "agent-default-model",
+            &[
+                SettingsPathOp::Set {
+                    path: vec!["provider".to_owned()],
+                    value: serde_json::json!("acme-gateway"),
+                },
+                SettingsPathOp::Set {
+                    path: vec!["model".to_owned()],
+                    value: serde_json::json!("acme-coder"),
+                },
+            ],
+            None,
+        )
+        .await
+        .expect("mutate agent-default-model");
+
+    assert_expected_provider_catalog(client, expected_default).await;
+}
+
+async fn verify_persisted_provider_state(auth_url: &str, expected_default: &ModelSelection) {
+    let client = DshClient::connect(auth_url, DshClientConfig::default())
+        .await
+        .expect("connect to restarted Host");
+    assert_expected_provider_catalog(&client, expected_default).await;
+    let creds = client
+        .describe_credentials(&[
+            "ACME_GATEWAY_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "DEEPSEEK_API_KEY",
+        ])
+        .await
+        .expect("describe persisted credentials");
+    for reference in [
+        "ACME_GATEWAY_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "DEEPSEEK_API_KEY",
+    ] {
+        let info = creds.get(reference).expect("persisted credential entry");
+        assert!(info.configured);
+        assert_eq!(info.source.as_deref(), Some("file"));
+    }
+    client.close().await.expect("close verification client");
+}
+
+#[test]
+fn provider_config_hot_reloads_and_persists_across_private_and_service_hosts() {
+    let directory = TestDirectory::new("provider-config-roundtrip");
+    let root = directory.path.join("state");
+    let home = root.join("host");
+    let project = directory.path.join("project");
+    fs::create_dir_all(&project).expect("create project directory");
+    fs::write(project.join("README.md"), "# project\n").expect("seed project file");
+    let project_snapshot_before = collect_paths_under(&project);
+
+    let mut base_runtime = runtime_config(&directory, real_dsh_entrypoint());
+    base_runtime.home.clone_from(&home);
+    let private_config = LocalSessionConfig {
+        runtime: base_runtime.clone(),
+        client: DshClientConfig::default(),
+        project_path: project.clone(),
+        started_at: UNIX_EPOCH + Duration::from_secs(10),
+    };
+    let service_config = HeadlessConfig {
+        runtime: base_runtime,
+        started_at: UNIX_EPOCH + Duration::from_secs(20),
+        poll_interval: Duration::from_millis(5),
+    };
+    let expected_default = ModelSelection {
+        route: ModelRoute {
+            provider: "acme-gateway".to_owned(),
+            model: "acme-coder".to_owned(),
+        },
+        effort: None,
+    };
+    let connection_file = home.join(CONNECTION_FILE_NAME);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build async runtime");
+
+    let mut first_private =
+        LocalSession::start_ephemeral(&DshSupervisor::system(), &private_config)
+            .expect("start first private Host");
+    assert_connection(&connection_file, "private", Some(10_000));
+    let first_auth = read_connection_auth_url(&connection_file);
+    runtime.block_on(async {
+        let client = DshClient::connect(&first_auth, DshClientConfig::default())
+            .await
+            .expect("connect to first private Host");
+        configure_multi_provider_routes(&client, &expected_default).await;
+        client.close().await.expect("close first client");
+    });
+    first_private.shutdown().expect("stop first private Host");
+    assert!(!connection_file.exists());
+    assert_unix_mode_0600(&root.join("credentials.yaml"));
+    assert!(home.join("host-profile").join("cordis.patch.yml").is_file());
+    assert!(!root.join("runs").exists());
+    assert_eq!(collect_paths_under(&project), project_snapshot_before);
+
+    let mut second_private =
+        LocalSession::start_ephemeral(&DshSupervisor::system(), &private_config)
+            .expect("start second private Host");
+    let second_auth = read_connection_auth_url(&connection_file);
+    runtime.block_on(verify_persisted_provider_state(
+        &second_auth,
+        &expected_default,
+    ));
+    second_private.shutdown().expect("stop second private Host");
+    assert!(!connection_file.exists());
+
+    let service = Headless::start(&DshSupervisor::system(), &service_config)
+        .expect("start service Host on same METIS_HOME");
+    assert_connection(&connection_file, "service", Some(20_000));
+    let service_auth = read_connection_auth_url(&connection_file);
+    runtime.block_on(verify_persisted_provider_state(
+        &service_auth,
+        &expected_default,
+    ));
+    drop(service);
+
+    assert!(!connection_file.exists());
+    assert_unix_mode_0600(&root.join("credentials.yaml"));
+    assert!(!root.join("runs").exists());
+    assert_eq!(collect_paths_under(&project), project_snapshot_before);
 }
