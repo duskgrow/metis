@@ -78,6 +78,7 @@ Harness 重启后的历史恢复与运行状态恢复范围，见[集成调研](
 无论由桌面启动的私有 Host 还是常驻服务 Host，本地安全边界一致：
 
 - **仅回环监听与强制认证**：Host 只监听本地回环地址（`127.0.0.1` / `::1`），并拒绝通过 `host-profile/cordis.patch.yml` 或 `$DSH_HOME/cordis.patch.yml` 改成非回环地址、关闭客户端认证或重定向凭据路径；`webserver`、`connection` 与 `credentials` 亦不可通过 `settings/*` 在线修改。所有 HTTP RPC 与 WebSocket 连接都要求通过 `/connect?token=...` 交换有效会话 Cookie，未认证请求、伪造 Cookie、无效令牌以及未认证或身份不匹配的 `METIS_STOP` 控制请求都会被拒绝。
+- **禁用运行时插件管理**：Host 内置配置（`@metis/host-builtin`）显式禁用 `plugin-manager` 与 `tool-plugin-manager`，启动时校验用户与全局 patch 不得重新启用二者或挂载 `@deepseek-ai/dsh-plugin-manager`，并禁止暴露 `pluginManager/*` 读写 RPC，防止客户端或智能体在线修改 profile 装配以绕过本地安全边界。
 - **仅当前用户可访问的本地状态**：`METIS_HOME/host.lock`、`METIS_HOME/host/connection.json`、`METIS_HOME/credentials.yaml` 与 `desktop.lock` 在 Unix 上限定为 `0600` 常规文件（对符号链接或放宽权限 fail-closed），在 Windows 上限定为仅当前用户可访问的 ACL。同一机器上的其他本地 OS 用户不能读取连接凭据或接入该 Host。
 - **项目目录边界**：Metis 的项目文件读写与 Git 读取限定在已打开的项目根目录内，拒绝路径穿越、绝对路径和逃逸项目根的符号链接。读取 Git 状态与补丁时不继承启动环境的 Git 覆盖项，并禁用文件监视器、外部 Diff 与内容过滤器。
 - **日志与诊断脱敏**：启动输出、标准错误、控制通道和客户端远程错误都会对认证 URL、启动令牌、Cookie、Bearer 头和 API Key 脱敏；`metis host` 标准输出只打印 `connection.json` 的路径。

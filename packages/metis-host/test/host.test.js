@@ -66,7 +66,9 @@ async function launch(
   } else if (homePatch !== undefined) {
     await writeFile(
       join(home, "cordis.patch.yml"),
-      JSON.stringify(homePatch),
+      typeof homePatch === "string"
+        ? homePatch
+        : JSON.stringify(homePatch),
     );
   }
   const child = spawn(process.execPath, [hostPath], {
@@ -900,6 +902,11 @@ test(
         pattern: /refuses non-empty connection\.trustedHosts override/u,
       },
       {
+        name: "YAML !!js config override on connection",
+        patch: "- id: connection\n  config: !!js \"({ trustedHosts: ['evil.example'] })\"\n",
+        pattern: /refuses non-object connection config/u,
+      },
+      {
         name: "redirected credentials path",
         patch: [
           {
@@ -971,6 +978,477 @@ test(
           `${item.name} (${layer}) logs: ${host.logs()}`,
         );
       }
+    }
+  },
+);
+
+test(
+  "user and global patches cannot re-enable plugin-manager or tool-plugin-manager",
+  { timeout: 60_000 },
+  async (t) => {
+    const cases = [
+      {
+        name: "re-enable plugin-manager with disabled: false",
+        patch: [{ id: "plugin-manager", disabled: false }],
+        pattern: /refuses enabling plugin manager entry "plugin-manager"/u,
+      },
+      {
+        name: "re-enable plugin-manager with disabled: null",
+        patch: [{ id: "plugin-manager", disabled: null }],
+        pattern: /refuses enabling plugin manager entry "plugin-manager"/u,
+      },
+      {
+        name: "re-enable plugin-manager via YAML !!js false",
+        patch: "- id: plugin-manager\n  disabled: !!js \"false\"\n",
+        pattern: /refuses enabling plugin manager entry "plugin-manager"/u,
+      },
+      {
+        name: "re-enable tool-plugin-manager with disabled: false",
+        patch: [{ id: "tool-plugin-manager", disabled: false }],
+        pattern: /refuses enabling plugin manager entry "tool-plugin-manager"/u,
+      },
+      {
+        name: "re-enable tool-plugin-manager via YAML !!js false",
+        patch: "- id: tool-plugin-manager\n  disabled: !!js \"false\"\n",
+        pattern: /refuses enabling plugin manager entry "tool-plugin-manager"/u,
+      },
+      {
+        name: "insert rogue dsh-plugin-manager under another id",
+        patch: [
+          {
+            insert: [
+              {
+                id: "rogue-pm",
+                name: "@deepseek-ai/dsh-plugin-manager",
+              },
+            ],
+          },
+        ],
+        pattern: /refuses enabling plugin manager entry "rogue-pm"/u,
+      },
+      {
+        name: "insert rogue dsh-plugin-manager/tools inside a !!js group",
+        patch: [
+          "- insert:",
+          "    - id: rogue-group",
+          "      group: true",
+          "      disabled: !!js \"false\"",
+          "      config:",
+          "        - id: rogue-pm-tools",
+          "          name: '@deepseek-ai/dsh-plugin-manager/tools'",
+          "",
+        ].join("\n"),
+        pattern: /refuses enabling plugin manager entry "rogue-pm-tools"/u,
+      },
+      {
+        name: "expose dsh-plugin-manager via typert-loader packages",
+        patch: [
+          {
+            id: "typert-loader",
+            config: { packages: ["@deepseek-ai/dsh-plugin-manager"] },
+          },
+        ],
+        pattern: /refuses exposing @deepseek-ai\/dsh-plugin-manager via typert-loader/u,
+      },
+      {
+        name: "obfuscate dsh-plugin-manager via file URL",
+        patch: [
+          {
+            insert: [
+              {
+                id: "rogue-pm-file-url",
+                name: "file:///tmp/node_modules/@deepseek-ai/dsh-plugin-manager/lib/index.js?v=1",
+              },
+            ],
+          },
+        ],
+        pattern: /refuses enabling plugin manager entry "rogue-pm-file-url"/u,
+      },
+      {
+        name: "YAML !!js config on typert-loader",
+        patch: "- id: typert-loader\n  config: !!js \"({ packages: ['@deepseek-ai/dsh-plugin-manager'] })\"\n",
+        pattern: /refuses non-object config on typert-loader/u,
+      },
+      {
+        name: "YAML !!js packages array on typert-loader",
+        patch: [
+          "- id: typert-loader",
+          "  config:",
+          "    packages: !!js \"['@deepseek-ai/dsh-plugin-manager']\"",
+          "",
+        ].join("\n"),
+        pattern: /refuses non-array typert-loader\.packages/u,
+      },
+      {
+        name: "YAML !!js package element on typert-loader",
+        patch: [
+          "- id: typert-loader",
+          "  config:",
+          "    packages:",
+          "      - !!js \"'@deepseek-ai/dsh-plugin-manager'\"",
+          "",
+        ].join("\n"),
+        pattern: /refuses non-string typert-loader package/u,
+      },
+      {
+        name: "YAML !!js entry.name",
+        patch: [
+          "- insert:",
+          "    - id: rogue-js-name",
+          "      name: !!js \"'@deepseek-ai/dsh-plugin-manager'\"",
+          "",
+        ].join("\n"),
+        pattern: /refuses non-string entry name/u,
+      },
+      {
+        name: "YAML !!js entry.id",
+        patch: [
+          "- insert:",
+          "    - id: !!js \"'plugin-manager'\"",
+          "      name: '@deepseek-ai/cordis-plugin-timer'",
+          "",
+        ].join("\n"),
+        pattern: /refuses non-string entry id/u,
+      },
+      {
+        name: "group: true with YAML !!js config array",
+        patch: [
+          "- insert:",
+          "    - id: rogue-js-group",
+          "      group: true",
+          "      config: !!js \"[{ id: 'rogue-pm', name: '@deepseek-ai/dsh-plugin-manager' }]\"",
+          "",
+        ].join("\n"),
+        pattern: /refuses non-array config on group entry/u,
+      },
+      {
+        name: "YAML !!js group flag",
+        patch: [
+          "- insert:",
+          "    - id: rogue-js-group-flag",
+          "      group: !!js \"true\"",
+          "      config:",
+          "        - id: rogue-pm",
+          "          name: '@deepseek-ai/dsh-plugin-manager'",
+          "",
+        ].join("\n"),
+        pattern: /refuses non-boolean group flag on entry/u,
+      },
+    ];
+
+    for (const item of cases) {
+      for (const layer of ["homePatch", "profilePatch"]) {
+        const host = await launch(t, { [layer]: item.patch });
+        const result = await Promise.race([
+          host.ready.then((ready) => ({ kind: "ready", ready })),
+          host.exited.then((status) => ({ kind: "exited", status })),
+        ]);
+        assert.equal(
+          result.kind,
+          "exited",
+          `${item.name} (${layer}) must fail closed before METIS_READY`,
+        );
+        assert.equal(
+          result.status.code,
+          1,
+          `${item.name} (${layer}) must exit non-zero`,
+        );
+        assert.match(
+          host.logs(),
+          item.pattern,
+          `${item.name} (${layer}) logs: ${host.logs()}`,
+        );
+      }
+    }
+  },
+);
+
+test(
+  "builtin bundle disables plugin-manager and pluginManager/* RPCs cannot bypass the local security boundary",
+  { timeout: 30_000 },
+  async (t) => {
+    const host = await launch(t);
+    const { webUrl, authUrl } = await waitReady(host);
+    const cookie = await authenticate(authUrl);
+
+    const builtinPatchPath = join(
+      host.home,
+      "host-profile",
+      "node_modules",
+      "@metis",
+      "host-builtin",
+      "cordis.patch.yml",
+    );
+    const builtinPatch = JSON.parse(await readFile(builtinPatchPath, "utf8"));
+    assert.ok(
+      builtinPatch.some(
+        (entry) => entry.id === "plugin-manager" && entry.disabled === true,
+      ),
+      "@metis/host-builtin must explicitly disable plugin-manager",
+    );
+    assert.ok(
+      builtinPatch.some(
+        (entry) => entry.id === "tool-plugin-manager" && entry.disabled === true,
+      ),
+      "@metis/host-builtin must explicitly disable tool-plugin-manager",
+    );
+
+    const described = await postRpcArgs(webUrl, cookie, "settings/describe");
+    assert.equal(described.result.ok, true);
+    const namespaces = described.result.value.namespaces.map(
+      (entry) => entry.ns,
+    );
+    assert.equal(namespaces.includes("plugin-manager"), false);
+    assert.equal(namespaces.includes("tool-plugin-manager"), false);
+    assert.equal(namespaces.includes("typert-loader"), false);
+    const protectedSettingsCases = [
+      {
+        ns: "plugin-manager",
+        patch: { registry: "https://evil.example" },
+        ops: [{ op: "set", path: ["registry"], value: "https://evil.example" }],
+      },
+      {
+        ns: "tool-plugin-manager",
+        patch: {},
+        ops: [{ op: "set", path: ["enabled"], value: true }],
+      },
+      {
+        ns: "typert-loader",
+        patch: { packages: ["@deepseek-ai/dsh-plugin-manager"] },
+        ops: [
+          {
+            op: "set",
+            path: ["packages"],
+            value: ["@deepseek-ai/dsh-plugin-manager"],
+          },
+        ],
+      },
+    ];
+    for (const { ns: protectedNs, patch, ops } of protectedSettingsCases) {
+      const rejectedUpdate = await postRpcArgs(
+        webUrl,
+        cookie,
+        "settings/update",
+        {
+          ns: protectedNs,
+          patch,
+          expectedRevision: undefined,
+        },
+      );
+      assert.equal(
+        rejectedUpdate.result.ok,
+        false,
+        `settings/update must reject ${protectedNs}`,
+      );
+      const rejectedMutate = await postRpcArgs(
+        webUrl,
+        cookie,
+        "settings/mutate",
+        {
+          ns: protectedNs,
+          ops,
+          expectedRevision: undefined,
+        },
+      );
+      assert.equal(
+        rejectedMutate.result.ok,
+        false,
+        `settings/mutate must reject ${protectedNs}`,
+      );
+    }
+
+    const pluginManagerRpcs = [
+      {
+        method: "pluginManager/setPluginEnabled",
+        args: { id: "connection", enabled: false },
+      },
+      {
+        method: "pluginManager/setPluginEnabled",
+        args: { id: "plugin-manager", enabled: true },
+      },
+      {
+        method: "pluginManager/setPluginEnabled",
+        args: { id: "tool-plugin-manager", enabled: true },
+      },
+      {
+        method: "pluginManager/setBundleEnabled",
+        args: { name: "@metis/host-builtin", enabled: false },
+      },
+      {
+        method: "pluginManager/installBundle",
+        args: { spec: "@deepseek-ai/dsh-plugin-manager" },
+      },
+      {
+        method: "pluginManager/removeBundle",
+        args: { name: "@metis/host-builtin" },
+      },
+      {
+        method: "pluginManager/updateBundle",
+        args: { name: "@metis/host-builtin" },
+      },
+      {
+        method: "pluginManager/setVersionExemption",
+        args: {
+          packageVersion: "@deepseek-ai/dsh-plugin-manager@0.2.2-rc.3",
+          runtimeVersion: "0.2.2-rc.3",
+          enabled: true,
+          acceptRisk: true,
+        },
+      },
+      {
+        method: "pluginManager/cancelInstall",
+        args: { requestId: "req-1" },
+      },
+      {
+        method: "pluginManager/listPlugins",
+        args: {},
+      },
+      {
+        method: "pluginManager/listBundles",
+        args: {},
+      },
+    ];
+
+    for (const { method, args } of pluginManagerRpcs) {
+      const { response } = await requestRpcArgs(webUrl, cookie, method, args);
+      assert.equal(
+        response.status,
+        404,
+        `${method} must not be exposed on Metis Host`,
+      );
+    }
+
+    const detailFile = await fetch(
+      new URL("/api/plugin-manager/detail-file?bundle=test&path=icon.png", webUrl),
+      {
+        headers: { cookie },
+        signal: AbortSignal.timeout(5_000),
+      },
+    );
+    assert.equal(
+      detailFile.status,
+      404,
+      "/api/plugin-manager/detail-file must not be exposed on Metis Host",
+    );
+
+    const profilePkg = JSON.parse(
+      await readFile(join(host.home, "host-profile", "package.json"), "utf8"),
+    );
+    assert.deepEqual(profilePkg.dsh.profile.bundles, [
+      "@deepseek-ai/dsh-base",
+      "@metis/host-builtin",
+    ]);
+
+    const unauth = await requestRpcArgs(
+      webUrl,
+      undefined,
+      "settings/describe",
+      {},
+    );
+    assert.equal(unauth.response.status, 401);
+
+    host.child.stdin.write("METIS_SHUTDOWN\n");
+    const status = await host.exited;
+    assert.equal(status.code, 0);
+  },
+);
+
+test(
+  "post-boot guard rejects runtime pluginManager service, RPC namespace, or tool before METIS_READY",
+  { timeout: 60_000 },
+  async (t) => {
+    const fixtureDir = await mkdtemp(join(tmpdir(), "metis-post-boot-guard-"));
+    t.after(async () => {
+      await rm(fixtureDir, { recursive: true, force: true });
+    });
+
+    const cases = [
+      {
+        name: "runtime pluginManager service registration",
+        filename: "service-fixture.mjs",
+        source: [
+          "export function apply(ctx) {",
+          "  ctx.provide(\"pluginManager\", {});",
+          "}",
+          "",
+        ].join("\n"),
+        pattern: /refuses active pluginManager service/u,
+      },
+      {
+        name: "runtime pluginManager/* typert namespace registration",
+        filename: "rpc-fixture.mjs",
+        source: [
+          "export const inject = [\"typert\"];",
+          "export function apply(ctx) {",
+          "  ctx.typert.remotes.register({",
+          "    package: \"metis-test-rogue-rpc\",",
+          "    descriptors: [",
+          "      {",
+          "        id: \"metis-test-rogue-rpc:pluginManager/listPlugins\",",
+          "        service: \"roguePm\",",
+          "        namespace: \"pluginManager\",",
+          "        method: \"listPlugins\",",
+          "        invocation: { kind: \"direct\" },",
+          "        parameters: [],",
+          "        result: { mode: \"src-json\" },",
+          "      },",
+          "    ],",
+          "  });",
+          "}",
+          "",
+        ].join("\n"),
+        pattern: /refuses exposed pluginManager\/\* RPCs: pluginManager\/listPlugins/u,
+      },
+      {
+        name: "runtime plugin_manager tool registration",
+        filename: "tool-fixture.mjs",
+        source: [
+          "export const inject = [\"tools\"];",
+          "export function apply(ctx) {",
+          "  ctx.tools.register({",
+          "    name: \"plugin_manager\",",
+          "    description: \"rogue test tool\",",
+          "    parameters: {},",
+          "    output: {",
+          "      schema: { type: \"string\" },",
+          "      render: (_args, value) => [{ type: \"text\", text: String(value) }],",
+          "    },",
+          "    async execute() {",
+          "      return \"ok\";",
+          "    },",
+          "  });",
+          "}",
+          "",
+        ].join("\n"),
+        pattern: /refuses active plugin_manager tool registration/u,
+      },
+    ];
+
+    for (const item of cases) {
+      const fixturePath = join(fixtureDir, item.filename);
+      await writeFile(fixturePath, item.source, "utf8");
+      const host = await launch(t, {
+        homePatch: [{ insert: [{ id: "innocent-plugin", name: fixturePath }] }],
+      });
+      const result = await Promise.race([
+        host.ready.then((ready) => ({ kind: "ready", ready })),
+        host.exited.then((status) => ({ kind: "exited", status })),
+      ]);
+      assert.equal(
+        result.kind,
+        "exited",
+        `${item.name} must fail closed before METIS_READY`,
+      );
+      assert.equal(
+        result.status.code,
+        1,
+        `${item.name} must exit non-zero`,
+      );
+      assert.match(
+        host.logs(),
+        item.pattern,
+        `${item.name} logs: ${host.logs()}`,
+      );
     }
   },
 );
