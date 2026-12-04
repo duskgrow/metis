@@ -13,6 +13,7 @@ import {
 } from "@deepseek-ai/dsh-app-boot";
 import type {} from "@deepseek-ai/dsh-client-connection";
 import { isLoopbackHost } from "@deepseek-ai/dsh-host-webserver";
+import type {} from "@deepseek-ai/dsh-typert-protocol";
 import { runProfile } from "@deepseek-ai/dsh/profile-boot";
 
 const READY = "METIS_READY";
@@ -25,7 +26,15 @@ const SECURITY_PROTECTED_NAMESPACES = new Set([
   "webserver",
   "connection",
   "credentials",
+  "plugin-manager",
+  "tool-plugin-manager",
+  "typert-loader",
 ]);
+const FORBIDDEN_PLUGIN_MANAGER_IDS = new Set([
+  "plugin-manager",
+  "tool-plugin-manager",
+]);
+const FORBIDDEN_PLUGIN_MANAGER_PACKAGE = "@deepseek-ai/dsh-plugin-manager";
 
 type RunningProfile = Awaited<ReturnType<typeof runProfile>>;
 
@@ -153,49 +162,184 @@ async function hasDedicatedStateRoot(home: string): Promise<boolean> {
 }
 
 interface ComposedEntry {
-  readonly id?: string;
-  readonly name?: string;
-  readonly group?: boolean;
-  readonly disabled?: boolean;
+  readonly id?: unknown;
+  readonly name?: unknown;
+  readonly group?: unknown;
+  readonly disabled?: unknown;
   readonly config?: unknown;
 }
 
-function collectEnabledEntries(
-  entries: readonly ComposedEntry[],
+interface RuntimeToolsService {
+  get(name: string): unknown;
+}
+
+function isJsExprNode(value: unknown): boolean {
+  return typeof value === "object" && value !== null && "__jsExpr" in value;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  if (isJsExprNode(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isRuntimeToolsService(value: unknown): value is RuntimeToolsService {
+  return (
+    typeof value === "object"
+    && value !== null
+    && typeof (value as { readonly get?: unknown }).get === "function"
+  );
+}
+
+// `disabled: !!js "..."` parses into a truthy `{ __jsExpr }` node that Cordis
+// evaluates at runtime. `"enabled"` keeps only entries guaranteed not to be
+// disabled, while `"potentially-enabled"` keeps every entry without literal
+// `disabled === true` so forbidden or constrained entries fail closed.
+function collectEntries(
+  entries: readonly unknown[],
+  mode: "enabled" | "potentially-enabled",
   out: ComposedEntry[] = [],
 ): ComposedEntry[] {
-  for (const entry of entries) {
-    if (entry.disabled) continue;
-    out.push(entry);
-    if (entry.group && Array.isArray(entry.config)) {
-      collectEnabledEntries(
-        entry.config as readonly ComposedEntry[],
-        out,
+  for (const raw of entries) {
+    if (!isPlainObject(raw)) {
+      throw new Error(
+        `Metis Host refuses non-object composed entry ${JSON.stringify(raw)}`,
       );
+    }
+    const entry: ComposedEntry = raw;
+    if (entry.group !== undefined && typeof entry.group !== "boolean") {
+      throw new Error(
+        `Metis Host refuses non-boolean group flag on entry ${JSON.stringify(entry.id ?? entry.name)}`,
+      );
+    }
+    if (
+      entry.group === true
+      && entry.config !== undefined
+      && !Array.isArray(entry.config)
+    ) {
+      throw new Error(
+        `Metis Host refuses non-array config on group entry ${JSON.stringify(entry.id ?? entry.name)}`,
+      );
+    }
+    const isDisabled = mode === "enabled"
+      ? Boolean(entry.disabled)
+      : entry.disabled === true;
+    if (isDisabled) continue;
+
+    out.push(entry);
+    if (entry.group === true && Array.isArray(entry.config)) {
+      collectEntries(entry.config, mode, out);
     }
   }
   return out;
 }
 
+function isForbiddenPluginManagerModule(name: unknown): boolean {
+  if (typeof name !== "string") return false;
+  let normalized = name.trim();
+  if (/^file:/iu.test(normalized)) {
+    try {
+      const url = new URL(normalized);
+      url.search = "";
+      url.hash = "";
+      normalized = fileURLToPath(url);
+    } catch {
+      // Fall back to string normalization for malformed file URLs.
+    }
+  }
+  try {
+    normalized = decodeURIComponent(normalized);
+  } catch {
+    // Keep raw string when percent-encoding is malformed.
+  }
+  const posix = normalized.replaceAll("\\", "/").replace(/[?#].*$/u, "");
+  if (
+    posix === FORBIDDEN_PLUGIN_MANAGER_PACKAGE
+    || posix.startsWith(`${FORBIDDEN_PLUGIN_MANAGER_PACKAGE}/`)
+  ) {
+    return true;
+  }
+  return (
+    posix.includes(`/${FORBIDDEN_PLUGIN_MANAGER_PACKAGE}/`)
+    || posix.endsWith(`/${FORBIDDEN_PLUGIN_MANAGER_PACKAGE}`)
+    || posix.includes("/@deepseek-ai+dsh-plugin-manager@")
+  );
+}
+
 function assertLocalSecurityBoundary(
-  entries: readonly ComposedEntry[],
+  entries: readonly unknown[],
   expectedCredentialsPath: string,
 ): void {
-  const enabled = collectEnabledEntries(entries);
+  const potentiallyEnabled = collectEntries(entries, "potentially-enabled");
+  const enabled = collectEntries(entries, "enabled");
+
+  for (const entry of potentiallyEnabled) {
+    if (entry.id !== undefined && typeof entry.id !== "string") {
+      throw new Error(
+        `Metis Host refuses non-string entry id ${JSON.stringify(entry.id)}`,
+      );
+    }
+    if (entry.name !== undefined && typeof entry.name !== "string") {
+      throw new Error(
+        `Metis Host refuses non-string entry name on ${JSON.stringify(entry.id ?? entry.name)}`,
+      );
+    }
+    if (
+      (entry.id !== undefined && FORBIDDEN_PLUGIN_MANAGER_IDS.has(entry.id))
+      || isForbiddenPluginManagerModule(entry.name)
+    ) {
+      throw new Error(
+        `Metis Host refuses enabling plugin manager entry ${JSON.stringify(entry.id ?? entry.name)}`,
+      );
+    }
+    if (
+      entry.id === "typert-loader"
+      || entry.name === "@deepseek-ai/dsh-typert-loader"
+    ) {
+      if (entry.config !== undefined) {
+        if (!isPlainObject(entry.config)) {
+          throw new Error(
+            `Metis Host refuses non-object config on typert-loader entry ${JSON.stringify(entry.id ?? entry.name)}`,
+          );
+        }
+        const packages = entry.config.packages;
+        if (packages !== undefined) {
+          if (!Array.isArray(packages)) {
+            throw new Error(
+              `Metis Host refuses non-array typert-loader.packages on entry ${JSON.stringify(entry.id ?? entry.name)}`,
+            );
+          }
+          for (const pkg of packages) {
+            if (typeof pkg !== "string") {
+              throw new Error(
+                `Metis Host refuses non-string typert-loader package ${JSON.stringify(pkg)}`,
+              );
+            }
+            if (isForbiddenPluginManagerModule(pkg)) {
+              throw new Error(
+                `Metis Host refuses exposing ${FORBIDDEN_PLUGIN_MANAGER_PACKAGE} via typert-loader`,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
 
   const webserver = enabled.find((entry) => entry.id === "webserver");
   if (!webserver || webserver.name !== "@deepseek-ai/dsh-host-webserver") {
     throw new Error("Metis Host requires an enabled loopback webserver");
   }
-  const webservers = enabled.filter(
+  const webservers = potentiallyEnabled.filter(
     (entry) =>
       entry.id === "webserver"
       || entry.name === "@deepseek-ai/dsh-host-webserver",
   );
   for (const server of webservers) {
-    const host = server.config !== null && typeof server.config === "object"
-      ? (server.config as { readonly host?: unknown }).host
-      : undefined;
+    const host = isPlainObject(server.config) ? server.config.host : undefined;
     if (typeof host !== "string" || !isLoopbackHost(host)) {
       throw new Error(
         `Metis Host refuses non-loopback webserver bind address ${JSON.stringify(host)}`,
@@ -210,15 +354,19 @@ function assertLocalSecurityBoundary(
   ) {
     throw new Error("Metis Host requires authenticated client connections");
   }
-  const connections = enabled.filter(
+  const connections = potentiallyEnabled.filter(
     (entry) =>
       entry.id === "connection"
       || entry.name === "@deepseek-ai/dsh-client-connection",
   );
   for (const conn of connections) {
-    const trustedHosts = conn.config !== null && typeof conn.config === "object"
-      ? (conn.config as { readonly trustedHosts?: unknown })
-        .trustedHosts
+    if (conn.config !== undefined && !isPlainObject(conn.config)) {
+      throw new Error(
+        `Metis Host refuses non-object connection config on entry ${JSON.stringify(conn.id ?? conn.name)}`,
+      );
+    }
+    const trustedHosts = isPlainObject(conn.config)
+      ? conn.config.trustedHosts
       : undefined;
     if (
       trustedHosts !== undefined
@@ -241,16 +389,15 @@ function assertLocalSecurityBoundary(
       "Metis Host requires the canonical local credentials plugin",
     );
   }
-  const credentialsEntries = enabled.filter(
+  const credentialsEntries = potentiallyEnabled.filter(
     (entry) =>
       entry.id === "credentials"
       || entry.name === "@deepseek-ai/dsh-credentials-local",
   );
   const expectedPath = resolve(expectedCredentialsPath);
   for (const credentials of credentialsEntries) {
-    const path = credentials.config !== null
-        && typeof credentials.config === "object"
-      ? (credentials.config as { readonly path?: unknown }).path
+    const path = isPlainObject(credentials.config)
+      ? credentials.config.path
       : undefined;
     if (typeof path !== "string" || resolve(path) !== expectedPath) {
       throw new Error(
@@ -356,6 +503,10 @@ async function writeBuiltinBundle(
           // Metis authenticates providers with API keys only; disable DeepSeek account login.
           { id: "deepseek-account", disabled: true },
           { id: "llm-deepseek-account", disabled: true },
+          // Disable runtime plugin/bundle management so neither RPC clients nor
+          // agents can mutate the profile or bypass Metis's local security boundary.
+          { id: "plugin-manager", disabled: true },
+          { id: "tool-plugin-manager", disabled: true },
           {
             insert: [
               {
@@ -480,7 +631,7 @@ async function main(): Promise<void> {
   // location before boot so neither host-profile/cordis.patch.yml nor
   // $DSH_HOME/cordis.patch.yml can weaken them.
   assertLocalSecurityBoundary(
-    composeEntries([effectivePatches]) as readonly ComposedEntry[],
+    composeEntries([effectivePatches]),
     expectedCredentialsPath,
   );
 
@@ -497,34 +648,76 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (!isLoopbackHost(running.ctx.webServer.host)) {
-    const host = running.ctx.webServer.host;
-    await running.shutdown.shutdown(1);
-    throw new Error(
-      `Metis Host bound a non-loopback address ${JSON.stringify(host)}`,
-    );
-  }
+  try {
+    if (!isLoopbackHost(running.ctx.webServer.host)) {
+      throw new Error(
+        `Metis Host bound a non-loopback address ${JSON.stringify(running.ctx.webServer.host)}`,
+      );
+    }
 
-  // Verify settings/* does not expose security-critical transport or credentials
-  // entries for live mutation through config-editor.
-  const exposedProtected = running.ctx.settingsController
-    .describe()
-    .namespaces.filter((descriptor) => SECURITY_PROTECTED_NAMESPACES.has(descriptor.ns));
-  if (exposedProtected.length > 0) {
-    await running.shutdown.shutdown(1);
-    throw new Error(
-      `Metis Host refuses live settings exposure for security-critical entries: ${
-        exposedProtected
-          .map((entry) => entry.ns)
-          .join(", ")
-      }`,
-    );
-  }
+    // Verify settings/* does not expose security-critical transport, credentials,
+    // or plugin-loading entries for live mutation through config-editor.
+    const exposedProtected = running.ctx.settingsController
+      .describe()
+      .namespaces.filter((descriptor) => SECURITY_PROTECTED_NAMESPACES.has(descriptor.ns));
+    if (exposedProtected.length > 0) {
+      throw new Error(
+        `Metis Host refuses live settings exposure for security-critical entries: ${
+          exposedProtected
+            .map((entry) => entry.ns)
+            .join(", ")
+        }`,
+      );
+    }
 
-  const webUrl = new URL("/", running.ctx.webServer.getOrigin()).href;
-  const connectUrl = new URL("/connect", webUrl);
-  const authUrl = running.ctx.connection.authenticatedUrl(connectUrl.href);
-  await writeControl(`${READY}\t${webUrl}\t${authUrl}\t${HOST_PROTOCOL}`);
+    // Verify runtime plugin management and pluginManager/* RPCs remain unavailable
+    // so clients and agents cannot mutate profile wiring or bypass local boundaries.
+    const exposedPluginManagerRpcs = [
+      ...running.ctx.typert.local.list(),
+      ...running.ctx.typert.remotes.list(),
+    ]
+      .filter((descriptor) => descriptor.namespace === "pluginManager")
+      .map((descriptor) => `${descriptor.namespace}/${descriptor.method}`);
+    if (exposedPluginManagerRpcs.length > 0) {
+      throw new Error(
+        `Metis Host refuses exposed pluginManager/* RPCs: ${exposedPluginManagerRpcs.join(", ")}`,
+      );
+    }
+
+    const pluginManagerService: unknown = running.ctx.get(
+      "pluginManager",
+      false,
+    );
+    if (pluginManagerService !== undefined) {
+      throw new Error("Metis Host refuses active pluginManager service");
+    }
+
+    const toolsService: unknown = running.ctx.get("tools");
+    if (toolsService !== undefined) {
+      if (!isRuntimeToolsService(toolsService)) {
+        throw new Error(
+          "Metis Host cannot verify tools registry: unexpected tools service shape",
+        );
+      }
+      if (toolsService.get("plugin_manager") !== undefined) {
+        throw new Error(
+          "Metis Host refuses active plugin_manager tool registration",
+        );
+      }
+    }
+
+    const webUrl = new URL("/", running.ctx.webServer.getOrigin()).href;
+    const connectUrl = new URL("/connect", webUrl);
+    const authUrl = running.ctx.connection.authenticatedUrl(connectUrl.href);
+    await writeControl(`${READY}\t${webUrl}\t${authUrl}\t${HOST_PROTOCOL}`);
+  } catch (error) {
+    try {
+      await running.shutdown.shutdown(1);
+    } catch (shutdownError) {
+      console.error(formatRedactedError(shutdownError));
+    }
+    throw error;
+  }
 }
 
 await main().catch(reportFailure);
