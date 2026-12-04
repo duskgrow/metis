@@ -181,6 +181,87 @@ pub struct ModelCatalog {
     pub failed_providers: usize,
 }
 
+/// Redacted status of one Host credential reference (`credentials/describe`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CredentialInfo {
+    pub configured: bool,
+    pub source: Option<String>,
+    pub writable: bool,
+    pub masked: Option<String>,
+}
+
+/// One redacted namespace returned by `settings/describe`, `settings/update`, or `settings/mutate`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsNamespaceView {
+    pub ns: String,
+    pub auto_generate: bool,
+    pub schema: Value,
+    pub value: Value,
+    pub base: Option<Value>,
+    pub user: Option<Value>,
+    pub revision: u64,
+}
+
+/// Complete redacted settings view returned by `settings/describe`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsDescription {
+    pub writable: bool,
+    pub has_document: bool,
+    pub namespaces: Vec<SettingsNamespaceView>,
+}
+
+/// One path-addressed edit for `settings/mutate`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingsPathOp {
+    Set { path: Vec<String>, value: Value },
+    Unset { path: Vec<String> },
+}
+
+/// One configurable provider entry returned by `llm/listConfigurableProviders`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigurableProvider {
+    pub provider: String,
+    pub display_name: String,
+    pub settings_ns: String,
+    pub settings_path: Vec<String>,
+    pub declared: Option<bool>,
+    pub default_base_url: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Draft provider request for `llm/discoverModels`.
+///
+/// The optional `api_key` is redacted in [`fmt::Debug`] so callers cannot log
+/// secrets accidentally.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct ModelDiscoveryRequest {
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+    pub api: Option<String>,
+    pub api_key: Option<String>,
+}
+
+impl fmt::Debug for ModelDiscoveryRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ModelDiscoveryRequest")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("api", &self.api)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
+}
+
+/// One candidate model returned by `llm/discoverModels`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscoveredModel {
+    pub id: String,
+    pub name: Option<String>,
+    pub context_window: Option<u64>,
+    pub max_tokens: Option<u64>,
+}
+
 /// One approval delivered by the answering `$events` generation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApprovalRequest {
@@ -505,6 +586,109 @@ impl DshClient {
         parse_model_catalog(&self.rpc("session/modelCatalog", json!({})).await?)
     }
 
+    /// Describe one batch of Host credential references (masked metadata only).
+    pub async fn describe_credentials(
+        &self,
+        refs: &[&str],
+    ) -> ClientResult<HashMap<String, CredentialInfo>> {
+        let value = self
+            .rpc("credentials/describe", json!({ "refs": refs }))
+            .await?;
+        parse_credentials_describe(&value)
+    }
+
+    /// Store one API key under `reference` in the Host's `credentials.yaml`.
+    pub async fn set_credential(&self, reference: &str, value: &str) -> ClientResult<()> {
+        self.rpc_with_extra_secrets(
+            "credentials/set",
+            json!({ "ref": reference, "value": value }),
+            self.config.request_timeout,
+            &[value],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Remove one stored API key reference from the Host's `credentials.yaml`.
+    pub async fn unset_credential(&self, reference: &str) -> ClientResult<()> {
+        self.rpc("credentials/unset", json!({ "ref": reference }))
+            .await?;
+        Ok(())
+    }
+
+    /// Describe every configurable settings namespace with secrets redacted.
+    pub async fn describe_settings(&self) -> ClientResult<SettingsDescription> {
+        let value = self.rpc("settings/describe", json!({})).await?;
+        parse_settings_description(&value)
+    }
+
+    /// Merge `patch` into one settings namespace and hot-reload the Host entry.
+    pub async fn update_settings(
+        &self,
+        ns: &str,
+        patch: Value,
+        expected_revision: Option<u64>,
+    ) -> ClientResult<SettingsNamespaceView> {
+        let mut args = json!({ "ns": ns, "patch": patch });
+        if let Some(revision) = expected_revision {
+            args["expectedRevision"] = json!(revision);
+        }
+        let value = self.rpc("settings/update", args).await?;
+        parse_settings_namespace(&value)
+    }
+
+    /// Apply path-addressed edits to one settings namespace and hot-reload it.
+    pub async fn mutate_settings(
+        &self,
+        ns: &str,
+        ops: &[SettingsPathOp],
+        expected_revision: Option<u64>,
+    ) -> ClientResult<SettingsNamespaceView> {
+        let args = encode_settings_mutate_args(ns, ops, expected_revision);
+        let value = self.rpc("settings/mutate", args).await?;
+        parse_settings_namespace(&value)
+    }
+
+    /// List every declared configurable LLM provider, registered or dormant.
+    pub async fn list_configurable_providers(&self) -> ClientResult<Vec<ConfigurableProvider>> {
+        let value = self.rpc("llm/listConfigurableProviders", json!({})).await?;
+        parse_configurable_providers(&value)
+    }
+
+    /// Interrogate a draft provider endpoint for advertised models.
+    pub async fn discover_models(
+        &self,
+        settings_ns: &str,
+        request: &ModelDiscoveryRequest,
+    ) -> ClientResult<Vec<DiscoveredModel>> {
+        let mut payload = serde_json::Map::new();
+        if let Some(provider) = &request.provider {
+            payload.insert("provider".to_owned(), json!(provider));
+        }
+        if let Some(base_url) = &request.base_url {
+            payload.insert("baseURL".to_owned(), json!(base_url));
+        }
+        if let Some(api) = &request.api {
+            payload.insert("api".to_owned(), json!(api));
+        }
+        if let Some(api_key) = &request.api_key {
+            payload.insert("apiKey".to_owned(), json!(api_key));
+        }
+        let extra = request
+            .api_key
+            .as_deref()
+            .map_or_default(|secret| vec![secret]);
+        let value = self
+            .rpc_with_extra_secrets(
+                "llm/discoverModels",
+                json!({ "settingsNs": settings_ns, "request": Value::Object(payload) }),
+                self.config.request_timeout,
+                &extra,
+            )
+            .await?;
+        parse_discovered_models(&value)
+    }
+
     /// Admit text on the selected model. The Host binds the selection at inbox claim.
     /// Returns the journal cut for a new admission, or `None` when the request
     /// is already settled. The same `request_id` can safely retry the admission.
@@ -778,6 +962,17 @@ impl DshClient {
         args: Value,
         deadline: Duration,
     ) -> ClientResult<Value> {
+        self.rpc_with_extra_secrets(method, args, deadline, &[])
+            .await
+    }
+
+    async fn rpc_with_extra_secrets(
+        &self,
+        method: &str,
+        args: Value,
+        deadline: Duration,
+        extra_secrets: &[&str],
+    ) -> ClientResult<Value> {
         let rpc_id = next_wire_id(&self.next_id, "rpc");
         let url = self
             .base_url
@@ -794,6 +989,7 @@ impl DshClient {
             .header(COOKIE, self.cookie.0.clone())
             .header(CONTENT_TYPE, "application/json")
             .body(body);
+        let sensitive = self.sensitive.with_extra(extra_secrets);
         timeout(deadline, async {
             let response = request.send().await.map_err(|_| ClientError::Transport {
                 operation: "RPC request",
@@ -804,7 +1000,7 @@ impl DshClient {
                 });
             }
             let body = read_rpc_body(response).await?;
-            parse_rpc_response(&body, &rpc_id, &self.sensitive)
+            parse_rpc_response(&body, &rpc_id, &sensitive)
         })
         .await
         .map_err(|_| ClientError::Timeout {
@@ -951,6 +1147,17 @@ impl Sensitive {
                 .map(|value| (*value).to_owned())
                 .collect(),
         }
+    }
+
+    fn with_extra(&self, extra: &[&str]) -> Self {
+        let mut values = self.values.clone();
+        values.extend(
+            extra
+                .iter()
+                .filter(|value| !value.is_empty())
+                .map(|value| (*value).to_owned()),
+        );
+        Self { values }
     }
 
     fn redact(&self, text: &str) -> String {
@@ -1186,6 +1393,281 @@ fn optional_model_effort(value: &Value, field: &str) -> ClientResult<Option<Stri
         .get(field)
         .map(|_| required_string(value, field))
         .transpose()
+}
+
+fn parse_credentials_describe(value: &Value) -> ClientResult<HashMap<String, CredentialInfo>> {
+    let entries = value.as_object().ok_or(ClientError::Protocol(
+        "credentials/describe must return an object",
+    ))?;
+    let mut parsed = HashMap::with_capacity(entries.len());
+    for (reference, item) in entries {
+        let info = item.as_object().ok_or(ClientError::Protocol(
+            "credentials/describe entry must be an object",
+        ))?;
+        let configured =
+            info.get("configured")
+                .and_then(Value::as_bool)
+                .ok_or(ClientError::Protocol(
+                    "credentials/describe entry omitted configured",
+                ))?;
+        let writable =
+            info.get("writable")
+                .and_then(Value::as_bool)
+                .ok_or(ClientError::Protocol(
+                    "credentials/describe entry omitted writable",
+                ))?;
+        let source = info
+            .get("source")
+            .map(|field| {
+                field
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or(ClientError::Protocol(
+                        "credentials/describe entry had non-string source",
+                    ))
+            })
+            .transpose()?;
+        let masked = info
+            .get("masked")
+            .map(|field| {
+                field
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or(ClientError::Protocol(
+                        "credentials/describe entry had non-string masked value",
+                    ))
+            })
+            .transpose()?;
+        parsed.insert(
+            reference.clone(),
+            CredentialInfo {
+                configured,
+                source,
+                writable,
+                masked,
+            },
+        );
+    }
+    Ok(parsed)
+}
+
+fn encode_settings_mutate_args(
+    ns: &str,
+    ops: &[SettingsPathOp],
+    expected_revision: Option<u64>,
+) -> Value {
+    let encoded_ops: Vec<Value> = ops
+        .iter()
+        .map(|op| match op {
+            SettingsPathOp::Set { path, value } => {
+                json!({ "op": "set", "path": path, "value": value })
+            }
+            SettingsPathOp::Unset { path } => json!({ "op": "unset", "path": path }),
+        })
+        .collect();
+    let mut args = json!({ "ns": ns, "ops": encoded_ops });
+    if let Some(revision) = expected_revision {
+        args["expectedRevision"] = json!(revision);
+    }
+    args
+}
+
+fn parse_settings_description(value: &Value) -> ClientResult<SettingsDescription> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "settings/describe must return an object",
+    ))?;
+    let writable = object
+        .get("writable")
+        .and_then(Value::as_bool)
+        .ok_or(ClientError::Protocol("settings/describe omitted writable"))?;
+    let has_document =
+        object
+            .get("hasDocument")
+            .and_then(Value::as_bool)
+            .ok_or(ClientError::Protocol(
+                "settings/describe omitted hasDocument",
+            ))?;
+    let namespaces = object
+        .get("namespaces")
+        .and_then(Value::as_array)
+        .ok_or(ClientError::Protocol(
+            "settings/describe omitted namespaces",
+        ))?
+        .iter()
+        .map(parse_settings_namespace)
+        .collect::<ClientResult<Vec<_>>>()?;
+    Ok(SettingsDescription {
+        writable,
+        has_document,
+        namespaces,
+    })
+}
+
+fn parse_settings_namespace(value: &Value) -> ClientResult<SettingsNamespaceView> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "settings namespace view must be an object",
+    ))?;
+    let ns = required_string_with_message(value, "ns", "settings namespace view omitted ns")?;
+    let auto_generate =
+        object
+            .get("autoGenerate")
+            .and_then(Value::as_bool)
+            .ok_or(ClientError::Protocol(
+                "settings namespace view omitted autoGenerate",
+            ))?;
+    let schema = object.get("schema").cloned().ok_or(ClientError::Protocol(
+        "settings namespace view omitted schema",
+    ))?;
+    let resolved_value = object.get("value").cloned().ok_or(ClientError::Protocol(
+        "settings namespace view omitted value",
+    ))?;
+    let revision = object
+        .get("revision")
+        .and_then(Value::as_u64)
+        .ok_or(ClientError::Protocol(
+            "settings namespace view omitted revision",
+        ))?;
+    Ok(SettingsNamespaceView {
+        ns,
+        auto_generate,
+        schema,
+        value: resolved_value,
+        base: object.get("base").cloned(),
+        user: object.get("user").cloned(),
+        revision,
+    })
+}
+
+fn parse_configurable_providers(value: &Value) -> ClientResult<Vec<ConfigurableProvider>> {
+    let items = value.as_array().ok_or(ClientError::Protocol(
+        "llm/listConfigurableProviders must return an array",
+    ))?;
+    items
+        .iter()
+        .map(|entry| {
+            let object = entry.as_object().ok_or(ClientError::Protocol(
+                "configurable provider entry must be an object",
+            ))?;
+            let provider = required_string_with_message(
+                entry,
+                "provider",
+                "configurable provider omitted provider",
+            )?;
+            let display_name = required_string_with_message(
+                entry,
+                "displayName",
+                "configurable provider omitted displayName",
+            )?;
+            let settings_ns = required_string_with_message(
+                entry,
+                "settingsNs",
+                "configurable provider omitted settingsNs",
+            )?;
+            let settings_path = object
+                .get("settingsPath")
+                .and_then(Value::as_array)
+                .ok_or(ClientError::Protocol(
+                    "configurable provider omitted settingsPath",
+                ))?
+                .iter()
+                .map(|segment| {
+                    segment
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or(ClientError::Protocol(
+                            "configurable provider settingsPath contained non-string",
+                        ))
+                })
+                .collect::<ClientResult<Vec<_>>>()?;
+            let declared = object
+                .get("declared")
+                .map(|field| {
+                    field.as_bool().ok_or(ClientError::Protocol(
+                        "configurable provider declared was not boolean",
+                    ))
+                })
+                .transpose()?;
+            let default_base_url = object
+                .get("defaultBaseURL")
+                .map(|field| {
+                    field
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or(ClientError::Protocol(
+                            "configurable provider defaultBaseURL was not string",
+                        ))
+                })
+                .transpose()?;
+            let error = object
+                .get("error")
+                .map(|field| {
+                    field
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or(ClientError::Protocol(
+                            "configurable provider error was not string",
+                        ))
+                })
+                .transpose()?;
+            Ok(ConfigurableProvider {
+                provider,
+                display_name,
+                settings_ns,
+                settings_path,
+                declared,
+                default_base_url,
+                error,
+            })
+        })
+        .collect()
+}
+
+fn parse_discovered_models(value: &Value) -> ClientResult<Vec<DiscoveredModel>> {
+    let items = value.as_array().ok_or(ClientError::Protocol(
+        "llm/discoverModels must return an array",
+    ))?;
+    items
+        .iter()
+        .map(|entry| {
+            let object = entry.as_object().ok_or(ClientError::Protocol(
+                "discovered model entry must be an object",
+            ))?;
+            let id = required_string_with_message(entry, "id", "discovered model omitted id")?;
+            let name = object
+                .get("name")
+                .map(|field| {
+                    field
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or(ClientError::Protocol(
+                            "discovered model name was not string",
+                        ))
+                })
+                .transpose()?;
+            let context_window = object
+                .get("contextWindow")
+                .map(|field| {
+                    field.as_u64().ok_or(ClientError::Protocol(
+                        "discovered model contextWindow was not unsigned integer",
+                    ))
+                })
+                .transpose()?;
+            let max_tokens = object
+                .get("maxTokens")
+                .map(|field| {
+                    field.as_u64().ok_or(ClientError::Protocol(
+                        "discovered model maxTokens was not unsigned integer",
+                    ))
+                })
+                .transpose()?;
+            Ok(DiscoveredModel {
+                id,
+                name,
+                context_window,
+                max_tokens,
+            })
+        })
+        .collect()
 }
 
 fn prompt_args(session_id: &str, request_id: &str, text: &str) -> Value {
@@ -2408,5 +2890,251 @@ mod tests {
                 "structured remote error leaked `{secret}`: {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn provider_config_model_discovery_request_debug_redacts_api_key() {
+        let secret = "opaque-discovery-key-987654321";
+        let request = ModelDiscoveryRequest {
+            provider: Some("acme-gateway".to_owned()),
+            base_url: Some("https://gateway.acme.example/v1".to_owned()),
+            api: Some("0p3n41-completions".to_owned()),
+            api_key: Some(secret.to_owned()),
+        };
+        let rendered = format!("{request:?}");
+        assert!(
+            !rendered.contains(secret),
+            "Debug leaked api_key: {rendered}"
+        );
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+    }
+
+    #[test]
+    fn provider_config_parse_settings_description_and_namespace() {
+        let payload = json!({
+            "writable": true,
+            "hasDocument": true,
+            "namespaces": [
+                {
+                    "ns": "llm-pi-ai",
+                    "autoGenerate": false,
+                    "schema": { "type": "object" },
+                    "value": { "providers": {} },
+                    "base": { "providers": {} },
+                    "user": { "providers": { "acme": {} } },
+                    "revision": 3
+                },
+                {
+                    "ns": "agent-default-model",
+                    "autoGenerate": true,
+                    "schema": { "type": "object" },
+                    "value": null,
+                    "revision": 1
+                }
+            ]
+        });
+
+        let parsed = parse_settings_description(&payload).expect("valid settings description");
+        assert!(parsed.writable);
+        assert!(parsed.has_document);
+        assert_eq!(parsed.namespaces.len(), 2);
+        assert_eq!(parsed.namespaces[0].ns, "llm-pi-ai");
+        assert!(!parsed.namespaces[0].auto_generate);
+        assert_eq!(parsed.namespaces[0].schema, json!({ "type": "object" }));
+        assert_eq!(parsed.namespaces[0].value, json!({ "providers": {} }));
+        assert_eq!(parsed.namespaces[0].base, Some(json!({ "providers": {} })));
+        assert_eq!(
+            parsed.namespaces[0].user,
+            Some(json!({ "providers": { "acme": {} } }))
+        );
+        assert_eq!(parsed.namespaces[0].revision, 3);
+
+        assert_eq!(parsed.namespaces[1].ns, "agent-default-model");
+        assert!(parsed.namespaces[1].auto_generate);
+        assert_eq!(parsed.namespaces[1].value, Value::Null);
+        assert_eq!(parsed.namespaces[1].base, None);
+        assert_eq!(parsed.namespaces[1].user, None);
+        assert_eq!(parsed.namespaces[1].revision, 1);
+
+        for missing_desc_case in [
+            json!("not-an-object"),
+            json!({ "hasDocument": true, "namespaces": [] }),
+            json!({ "writable": true, "namespaces": [] }),
+            json!({ "writable": true, "hasDocument": true }),
+        ] {
+            let err = parse_settings_description(&missing_desc_case).unwrap_err();
+            assert!(
+                matches!(err, ClientError::Protocol(_)),
+                "expected protocol error for {missing_desc_case}, got {err:?}"
+            );
+        }
+
+        for missing_ns_case in [
+            json!("not-an-object"),
+            json!({ "autoGenerate": false, "schema": {}, "value": null, "revision": 1 }),
+            json!({ "ns": "llm-pi-ai", "schema": {}, "value": null, "revision": 1 }),
+            json!({ "ns": "llm-pi-ai", "autoGenerate": false, "value": null, "revision": 1 }),
+            json!({ "ns": "llm-pi-ai", "autoGenerate": false, "schema": {}, "revision": 1 }),
+            json!({ "ns": "llm-pi-ai", "autoGenerate": false, "schema": {}, "value": null }),
+        ] {
+            let err = parse_settings_namespace(&missing_ns_case).unwrap_err();
+            assert!(
+                matches!(err, ClientError::Protocol(_)),
+                "expected protocol error for {missing_ns_case}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_config_parse_discovered_models() {
+        let payload = json!([
+            {
+                "id": "stub-discovered-model",
+                "name": "Stub Discovered Model",
+                "contextWindow": 131_072,
+                "maxTokens": 16_384
+            },
+            {
+                "id": "minimal-model"
+            }
+        ]);
+        let parsed = parse_discovered_models(&payload).expect("valid discovered models");
+        assert_eq!(
+            parsed,
+            vec![
+                DiscoveredModel {
+                    id: "stub-discovered-model".to_owned(),
+                    name: Some("Stub Discovered Model".to_owned()),
+                    context_window: Some(131_072),
+                    max_tokens: Some(16_384),
+                },
+                DiscoveredModel {
+                    id: "minimal-model".to_owned(),
+                    name: None,
+                    context_window: None,
+                    max_tokens: None,
+                },
+            ]
+        );
+
+        for malformed in [
+            json!({ "data": [] }),
+            json!(["not-an-object"]),
+            json!([{}]),
+            json!([{ "id": "ok", "name": 42 }]),
+            json!([{ "id": "ok", "contextWindow": "128k" }]),
+            json!([{ "id": "ok", "maxTokens": -1 }]),
+        ] {
+            let err = parse_discovered_models(&malformed).unwrap_err();
+            assert!(
+                matches!(err, ClientError::Protocol(_)),
+                "expected protocol error for {malformed}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_config_extra_secrets_redact_non_sk_keys_in_remote_errors() {
+        let gemini_key = "AIzaSyMetisUnitTestSecret0123456789";
+        let opaque_key = "custom-provider-secret-value-xyz";
+        let secrets = sensitive().with_extra(&[gemini_key, opaque_key, ""]);
+        let response = json!({
+            "type": "server-response",
+            "rpcId": "rpc-extra-sec",
+            "result": {
+                "ok": false,
+                "error": {
+                    "code": format!("llm/discovery-failed/{opaque_key}"),
+                    "message": format!("upstream rejected {gemini_key} and {opaque_key}"),
+                    "details": {
+                        "endpoint": format!("https://generativelanguage.googleapis.com/v1beta/models?x={gemini_key}"),
+                        "diagnostic": format!("echoed {opaque_key}"),
+                        "keep": "visible-context"
+                    }
+                }
+            }
+        });
+
+        let failure = parse_rpc_response(
+            &serde_json::to_vec(&response).expect("serialize remote error"),
+            "rpc-extra-sec",
+            &secrets,
+        )
+        .unwrap_err();
+        let ClientError::Remote {
+            code,
+            message,
+            details,
+        } = &failure
+        else {
+            panic!("expected remote error: {failure:?}");
+        };
+        assert_eq!(code, "llm/discovery-failed/[redacted]");
+        assert_eq!(message, "upstream rejected [redacted] and [redacted]");
+        assert_eq!(details["diagnostic"], json!("echoed [redacted]"));
+        assert_eq!(details["keep"], json!("visible-context"));
+
+        let rendered = format!("{failure:?} {failure}");
+        for secret in [gemini_key, opaque_key] {
+            assert!(
+                !rendered.contains(secret),
+                "remote error leaked `{secret}`: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_config_settings_path_op_unset_serialization() {
+        let args = encode_settings_mutate_args(
+            "llm-pi-ai",
+            &[
+                SettingsPathOp::Set {
+                    path: vec!["providers".to_owned(), "acme".to_owned()],
+                    value: json!({ "displayName": "Acme" }),
+                },
+                SettingsPathOp::Unset {
+                    path: vec!["providers".to_owned(), "temp-probe".to_owned()],
+                },
+            ],
+            Some(7),
+        );
+        assert_eq!(
+            args,
+            json!({
+                "ns": "llm-pi-ai",
+                "ops": [
+                    {
+                        "op": "set",
+                        "path": ["providers", "acme"],
+                        "value": { "displayName": "Acme" }
+                    },
+                    {
+                        "op": "unset",
+                        "path": ["providers", "temp-probe"]
+                    }
+                ],
+                "expectedRevision": 7
+            })
+        );
+
+        let without_revision = encode_settings_mutate_args(
+            "agent-default-model",
+            &[SettingsPathOp::Unset {
+                path: vec!["model".to_owned()],
+            }],
+            None,
+        );
+        assert_eq!(
+            without_revision,
+            json!({
+                "ns": "agent-default-model",
+                "ops": [
+                    {
+                        "op": "unset",
+                        "path": ["model"]
+                    }
+                ]
+            })
+        );
     }
 }

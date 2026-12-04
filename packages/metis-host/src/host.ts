@@ -1,8 +1,9 @@
-import { lstat, mkdir, realpath, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 
+import type {} from "@deepseek-ai/dsh-api-settings-controller";
 import {
   composeEntries,
   loadLayeredEnv,
@@ -19,6 +20,12 @@ const HOST_PROTOCOL = 1;
 const SHUTDOWN = "METIS_SHUTDOWN";
 const MAX_INPUT_BYTES = 1024;
 const STATE_ROOT_MARKER = ".metis-state-root";
+const BUILTIN_BUNDLE_NAME = "@metis/host-builtin";
+const SECURITY_PROTECTED_NAMESPACES = new Set([
+  "webserver",
+  "connection",
+  "credentials",
+]);
 
 type RunningProfile = Awaited<ReturnType<typeof runProfile>>;
 
@@ -44,7 +51,10 @@ function redactSecrets(text: string): string {
       /(\b(?:x-api-key|api-key)(?:\\?["'])?[ \t]*[:=][ \t]*(?:\\?["'])?)[^\s"'\\`&,;)}\]<>]+/giu,
       "$1[redacted]",
     )
-    .replace(/(\bbearer(?:[ \t]+|\\t))[^\s"'\\`&,;)}\]<>]+/giu, "$1[redacted]")
+    .replace(
+      /(\bbearer(?:[ \t]+|\\t))[^\s"'\\`&,;)}\]<>]+/giu,
+      "$1[redacted]",
+    )
     .replace(
       /(\b(?:authUrl|auth_url)(?:\\?["'])?[ \t]*[:=][ \t]*(?:\\?["'])?)[^\s"'\\`)}\]>]+/giu,
       "$1[redacted]",
@@ -57,6 +67,8 @@ function redactSecrets(text: string): string {
       /(\b[A-Za-z][A-Za-z0-9_]*_(?:api_key|token|secret)(?:\\?["'])?[ \t]*[:=][ \t]*(?:\\?["'])?)[^\s"'\\`&,;)}\]<>]+/giu,
       "$1[redacted]",
     )
+    .replace(/([?&]key=)[^&\s"'\\`)}\]>]+/giu, "$1[redacted]")
+    .replace(/AIza[0-9A-Za-z_-]{35}/gu, "[redacted]")
     .replace(/\bsk-[A-Za-z0-9_-]{9,}\b/gu, "[redacted]");
 }
 
@@ -129,7 +141,9 @@ async function hasDedicatedStateRoot(home: string): Promise<boolean> {
       throw new Error("Metis state-root marker is not a regular file");
     }
     if (process.platform !== "win32" && (marker.mode & 0o077) !== 0) {
-      throw new Error("Metis state-root marker is accessible by other users");
+      throw new Error(
+        "Metis state-root marker is accessible by other users",
+      );
     }
     return true;
   } catch (error) {
@@ -154,7 +168,10 @@ function collectEnabledEntries(
     if (entry.disabled) continue;
     out.push(entry);
     if (entry.group && Array.isArray(entry.config)) {
-      collectEnabledEntries(entry.config as readonly ComposedEntry[], out);
+      collectEnabledEntries(
+        entry.config as readonly ComposedEntry[],
+        out,
+      );
     }
   }
   return out;
@@ -171,7 +188,9 @@ function assertLocalSecurityBoundary(
     throw new Error("Metis Host requires an enabled loopback webserver");
   }
   const webservers = enabled.filter(
-    (entry) => entry.id === "webserver" || entry.name === "@deepseek-ai/dsh-host-webserver",
+    (entry) =>
+      entry.id === "webserver"
+      || entry.name === "@deepseek-ai/dsh-host-webserver",
   );
   for (const server of webservers) {
     const host = server.config !== null && typeof server.config === "object"
@@ -185,15 +204,21 @@ function assertLocalSecurityBoundary(
   }
 
   const connection = enabled.find((entry) => entry.id === "connection");
-  if (!connection || connection.name !== "@deepseek-ai/dsh-client-connection") {
+  if (
+    !connection
+    || connection.name !== "@deepseek-ai/dsh-client-connection"
+  ) {
     throw new Error("Metis Host requires authenticated client connections");
   }
   const connections = enabled.filter(
-    (entry) => entry.id === "connection" || entry.name === "@deepseek-ai/dsh-client-connection",
+    (entry) =>
+      entry.id === "connection"
+      || entry.name === "@deepseek-ai/dsh-client-connection",
   );
   for (const conn of connections) {
     const trustedHosts = conn.config !== null && typeof conn.config === "object"
-      ? (conn.config as { readonly trustedHosts?: unknown }).trustedHosts
+      ? (conn.config as { readonly trustedHosts?: unknown })
+        .trustedHosts
       : undefined;
     if (
       trustedHosts !== undefined
@@ -205,19 +230,26 @@ function assertLocalSecurityBoundary(
     }
   }
 
-  const canonicalCredentials = enabled.find((entry) => entry.id === "credentials");
+  const canonicalCredentials = enabled.find(
+    (entry) => entry.id === "credentials",
+  );
   if (
     !canonicalCredentials
     || canonicalCredentials.name !== "@deepseek-ai/dsh-credentials-local"
   ) {
-    throw new Error("Metis Host requires the canonical local credentials plugin");
+    throw new Error(
+      "Metis Host requires the canonical local credentials plugin",
+    );
   }
   const credentialsEntries = enabled.filter(
-    (entry) => entry.id === "credentials" || entry.name === "@deepseek-ai/dsh-credentials-local",
+    (entry) =>
+      entry.id === "credentials"
+      || entry.name === "@deepseek-ai/dsh-credentials-local",
   );
   const expectedPath = resolve(expectedCredentialsPath);
   for (const credentials of credentialsEntries) {
-    const path = credentials.config !== null && typeof credentials.config === "object"
+    const path = credentials.config !== null
+        && typeof credentials.config === "object"
       ? (credentials.config as { readonly path?: unknown }).path
       : undefined;
     if (typeof path !== "string" || resolve(path) !== expectedPath) {
@@ -226,6 +258,146 @@ function assertLocalSecurityBoundary(
       );
     }
   }
+}
+
+function isLegacyGeneratedProfilePatch(raw: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(parsed)) return false;
+  return parsed.some((patch) => {
+    if (patch === null || typeof patch !== "object") return false;
+    const insert = (patch as { readonly insert?: unknown }).insert;
+    return (
+      Array.isArray(insert)
+      && insert.some(
+        (entry) =>
+          entry !== null
+          && typeof entry === "object"
+          && (entry as { readonly id?: unknown }).id === "metis-host",
+      )
+    );
+  });
+}
+
+async function ensureUserProfilePatch(patchPath: string): Promise<void> {
+  let st: Awaited<ReturnType<typeof lstat>>;
+  try {
+    st = await lstat(patchPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (!st.isFile()) {
+    throw new Error("Metis Host profile patch is not a regular file");
+  }
+  const existing = await readFile(patchPath, "utf8");
+  // Keep host-profile/cordis.patch.yml owned by dsh config-editor and user patches.
+  // Reset any generated patch that inserts metis-host so built-in bundle wiring is
+  // never duplicated while preserving user-authored patches.
+  if (isLegacyGeneratedProfilePatch(existing)) {
+    await writeFile(patchPath, "[]\n", { mode: 0o600 });
+    if (process.platform !== "win32") await chmod(patchPath, 0o600);
+    return;
+  }
+  if (process.platform !== "win32" && (st.mode & 0o777) !== 0o600) {
+    await chmod(patchPath, 0o600);
+  }
+}
+
+async function writeBuiltinBundle(
+  profileDir: string,
+  stateRoot: string,
+  canonicalHome: string,
+  plugin: string,
+): Promise<void> {
+  const bundleDir = join(
+    profileDir,
+    "node_modules",
+    "@metis",
+    "host-builtin",
+  );
+  await mkdir(bundleDir, { recursive: true });
+  await writeFile(
+    join(bundleDir, "package.json"),
+    `${
+      JSON.stringify(
+        {
+          name: BUILTIN_BUNDLE_NAME,
+          version: "0.0.0",
+          private: true,
+          dsh: { bundle: { patch: "./cordis.patch.yml" } },
+        },
+        null,
+        2,
+      )
+    }\n`,
+  );
+  await writeFile(
+    join(bundleDir, "cordis.patch.yml"),
+    `${
+      JSON.stringify(
+        [
+          {
+            id: "credentials",
+            config: { path: join(stateRoot, "credentials.yaml") },
+          },
+          {
+            id: "session-persistence-jsonl",
+            config: { root: join(stateRoot, "sessions") },
+          },
+          {
+            id: "storage-json",
+            config: { root: join(canonicalHome, "storages") },
+          },
+          // Metis authenticates providers with API keys only; disable DeepSeek account login.
+          { id: "deepseek-account", disabled: true },
+          { id: "llm-deepseek-account", disabled: true },
+          {
+            insert: [
+              {
+                id: "webserver",
+                name: "@deepseek-ai/dsh-host-webserver",
+                config: { host: "127.0.0.1", port: 0 },
+              },
+              {
+                id: "connection",
+                name: "@deepseek-ai/dsh-client-connection",
+                inject: ["webServer"],
+              },
+              { id: "workspace", name: "@deepseek-ai/dsh-workspace" },
+              {
+                id: "file-references",
+                name: "@deepseek-ai/dsh-file-reference-local",
+              },
+              {
+                id: "file-uploads",
+                name: "@deepseek-ai/dsh-client-file-upload",
+              },
+              {
+                id: "session-controller",
+                name: "@deepseek-ai/dsh-api-session-controller",
+              },
+              {
+                id: "settings-controller",
+                name: "@deepseek-ai/dsh-api-settings-controller",
+              },
+              {
+                id: "api-remotes",
+                name: "@deepseek-ai/dsh-api-remotes",
+              },
+              { id: "metis-host", name: plugin },
+            ],
+          },
+        ],
+        null,
+        2,
+      )
+    }\n`,
+  );
 }
 
 async function main(): Promise<void> {
@@ -256,7 +428,11 @@ async function main(): Promise<void> {
         {
           name: "metis-private-host",
           private: true,
-          dsh: { profile: { bundles: ["@deepseek-ai/dsh-base"] } },
+          dsh: {
+            profile: {
+              bundles: ["@deepseek-ai/dsh-base", BUILTIN_BUNDLE_NAME],
+            },
+          },
         },
         null,
         2,
@@ -265,67 +441,25 @@ async function main(): Promise<void> {
   );
 
   const plugin = fileURLToPath(new URL("./index.js", import.meta.url));
-  // Built-in wiring is source-owned and regenerated on every boot. User
-  // overrides belong in $DSH_HOME/cordis.patch.yml, which dsh applies later.
-  await writeFile(
-    join(profileDir, "cordis.patch.yml"),
-    `${
-      JSON.stringify(
-        [
-          {
-            id: "credentials",
-            config: { path: join(stateRoot, "credentials.yaml") },
-          },
-          {
-            id: "session-persistence-jsonl",
-            config: { root: join(stateRoot, "sessions") },
-          },
-          {
-            id: "storage-json",
-            config: { root: join(canonicalHome, "storages") },
-          },
-          {
-            insert: [
-              {
-                id: "webserver",
-                name: "@deepseek-ai/dsh-host-webserver",
-                config: { host: "127.0.0.1", port: 0 },
-              },
-              {
-                id: "connection",
-                name: "@deepseek-ai/dsh-client-connection",
-                inject: ["webServer"],
-              },
-              { id: "workspace", name: "@deepseek-ai/dsh-workspace" },
-              {
-                id: "file-references",
-                name: "@deepseek-ai/dsh-file-reference-local",
-              },
-              {
-                id: "file-uploads",
-                name: "@deepseek-ai/dsh-client-file-upload",
-              },
-              {
-                id: "session-controller",
-                name: "@deepseek-ai/dsh-api-session-controller",
-              },
-              {
-                id: "api-remotes",
-                name: "@deepseek-ai/dsh-api-remotes",
-              },
-              { id: "metis-host", name: plugin },
-            ],
-          },
-        ],
-        null,
-        2,
-      )
-    }\n`,
-  );
+  // Built-in wiring lives in its own bundle layer so host-profile/cordis.patch.yml
+  // belongs to dsh config-editor and persists across restarts.
+  await writeBuiltinBundle(profileDir, stateRoot, canonicalHome, plugin);
+  await ensureUserProfilePatch(join(profileDir, "cordis.patch.yml"));
 
-  const installAnchor = fileURLToPath(new URL("../package.json", import.meta.url));
+  const installAnchor = fileURLToPath(
+    new URL("../package.json", import.meta.url),
+  );
   const profile = loadProfileDirectory("dsh", profileDir, installAnchor);
   reportSkippedBundles("dsh", profile);
+  if (profile.skippedBundles.length > 0) {
+    throw new Error(
+      `Metis Host failed to load required profile bundles: ${
+        profile.skippedBundles
+          .map((bundle) => `${bundle.packageName} (${bundle.reason})`)
+          .join(", ")
+      }`,
+    );
+  }
   const expectedCredentialsPath = join(stateRoot, "credentials.yaml");
   const effectivePatches = readProfilePatches(
     "dsh",
@@ -343,7 +477,8 @@ async function main(): Promise<void> {
     profile,
   );
   // Enforce loopback-only binding, authentication, and canonical credentials
-  // location before boot so $DSH_HOME/cordis.patch.yml cannot weaken them.
+  // location before boot so neither host-profile/cordis.patch.yml nor
+  // $DSH_HOME/cordis.patch.yml can weaken them.
   assertLocalSecurityBoundary(
     composeEntries([effectivePatches]) as readonly ComposedEntry[],
     expectedCredentialsPath,
@@ -365,7 +500,25 @@ async function main(): Promise<void> {
   if (!isLoopbackHost(running.ctx.webServer.host)) {
     const host = running.ctx.webServer.host;
     await running.shutdown.shutdown(1);
-    throw new Error(`Metis Host bound a non-loopback address ${JSON.stringify(host)}`);
+    throw new Error(
+      `Metis Host bound a non-loopback address ${JSON.stringify(host)}`,
+    );
+  }
+
+  // Verify settings/* does not expose security-critical transport or credentials
+  // entries for live mutation through config-editor.
+  const exposedProtected = running.ctx.settingsController
+    .describe()
+    .namespaces.filter((descriptor) => SECURITY_PROTECTED_NAMESPACES.has(descriptor.ns));
+  if (exposedProtected.length > 0) {
+    await running.shutdown.shutdown(1);
+    throw new Error(
+      `Metis Host refuses live settings exposure for security-critical entries: ${
+        exposedProtected
+          .map((entry) => entry.ns)
+          .join(", ")
+      }`,
+    );
   }
 
   const webUrl = new URL("/", running.ctx.webServer.getOrigin()).href;

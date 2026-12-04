@@ -115,6 +115,12 @@ host-history-smoke: _js-install
     cargo nextest run -p metis --no-default-features --lib session_transport::tests::host_history_
     cargo nextest run -p metis --no-default-features --test runtime host_history_
 
+# Exercise multi-provider model configuration, hot-reload, persistence across private/service Hosts, and secret protection
+provider-config-smoke: _js-install
+    pnpm --filter @metis/dsh-host test
+    cargo nextest run -p metis --no-default-features --lib client::tests::provider_config_
+    cargo nextest run -p metis --no-default-features --test runtime provider_config_
+
 # Run the full Host acceptance pipeline, then verify forwarded cwd, shared Host
 # ownership and close cleanup together with the HostAccess state regressions.
 desktop-single-instance-smoke: host-attach-smoke
