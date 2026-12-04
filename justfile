@@ -121,6 +121,13 @@ provider-config-smoke: _js-install
     cargo nextest run -p metis --no-default-features --lib client::tests::provider_config_
     cargo nextest run -p metis --no-default-features --test runtime provider_config_
 
+# Exercise Host-level settings/credentials/provider RPCs, conflict/offline/readonly passthrough, and multi-bridge ModelCatalog hot refresh
+provider-bridge-smoke: _js-install
+    pnpm --filter @metis/dsh-host build
+    cargo build -p metis --bin metis
+    cargo nextest run -p metis --no-default-features --lib session_transport::tests::provider_bridge_
+    cargo nextest run -p metis --bin metis provider_bridge_
+
 # Exercise a live provider end-to-end (opt-in; skips with usage instructions when unconfigured)
 real-model-smoke: _js-install
     pnpm --filter @metis/dsh-host build

@@ -1,15 +1,26 @@
 //! Private Host lifetime and per-Session transport ownership for the Workbench.
 
-use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    rc::Rc,
+    time::Duration,
+};
 
 use gpui_kit::{Context, FocusHandle, SharedString, Task, Window};
 use metis::{
-    client::Project,
+    client::{
+        ConfigurableProvider, CredentialInfo, DiscoveredModel, ModelDiscoveryRequest, Project,
+        SettingsDescription, SettingsNamespaceView, SettingsPathOp,
+    },
     runtime::DshSupervisor,
     session_transport::{
-        LocalHostRegistry, LocalSession, LocalSessionConfig, LocalSessionError, SessionTransport,
+        HostConfigError, LocalHostRegistry, LocalProjectClient, LocalSession, LocalSessionConfig,
+        LocalSessionError, SessionTransport,
     },
 };
+use serde_json::Value;
 
 use super::{
     ConnectionState, EffectHandler, EffectResult, HostAccessState, SessionIntent, SessionKey,
@@ -60,7 +71,7 @@ pub(super) struct ActiveHost {
 }
 
 impl ActiveHost {
-    fn connection(&self) -> ConnectionState {
+    pub(super) fn connection(&self) -> ConnectionState {
         if self
             .sessions
             .borrow()
@@ -71,6 +82,144 @@ impl ActiveHost {
         } else {
             ConnectionState::Offline
         }
+    }
+
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn client(&self) -> LocalProjectClient {
+        self.local.project_client()
+    }
+
+    /// Ask every live Session bridge owned by this window to re-read the Host
+    /// model catalog without reconnecting. Returns the number of local bridges notified.
+    #[allow(dead_code)] // Invoked after Host-scoped saves and by broadcast_model_catalog_refresh.
+    pub(super) fn broadcast_local_model_catalog_refresh(&self) -> usize {
+        let mut notified = 0;
+        for active in self.sessions.borrow_mut().values_mut() {
+            if active.bridge.request_model_catalog_refresh() {
+                notified += 1;
+            }
+        }
+        notified
+    }
+
+    /// Ask every live Session bridge on this Host — both in this window and in
+    /// any other window sharing the same `SharedHost` — to re-read the Host model
+    /// catalog without reconnecting. Returns the number of local bridges notified.
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn broadcast_model_catalog_refresh(&self) -> usize {
+        self.local.project_client().notify_model_catalog_refresh();
+        self.broadcast_local_model_catalog_refresh()
+    }
+
+    /// Describe Host settings namespaces (`settings/describe`).
+    ///
+    /// Blocks the calling thread; GPUI UI callers (such as Models settings)
+    /// must use the non-blocking `Workbench::describe_host_settings` `Task` API instead.
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn describe_settings(&self) -> Result<SettingsDescription, HostConfigError> {
+        self.client().describe_settings()
+    }
+
+    /// Merge `patch` into one Host settings namespace (`settings/update`) and
+    /// refresh model catalogs across this window and any sibling windows sharing the Host.
+    ///
+    /// Blocks the calling thread; GPUI UI callers (such as Models settings)
+    /// must use the non-blocking `Workbench::update_host_settings` `Task` API instead.
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn update_settings(
+        &self,
+        ns: &str,
+        patch: Value,
+        expected_revision: Option<u64>,
+    ) -> Result<SettingsNamespaceView, HostConfigError> {
+        let updated = self
+            .client()
+            .update_settings(ns, patch, expected_revision)?;
+        // `LocalProjectClient::update_settings` already notified sibling windows via the
+        // Host-scoped watch channel; notify this window's local bridges directly too.
+        self.broadcast_local_model_catalog_refresh();
+        Ok(updated)
+    }
+
+    /// Apply path-addressed edits to one Host settings namespace (`settings/mutate`) and
+    /// refresh model catalogs across this window and any sibling windows sharing the Host.
+    ///
+    /// Blocks the calling thread; GPUI UI callers (such as Models settings)
+    /// must use the non-blocking `Workbench::mutate_host_settings` `Task` API instead.
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn mutate_settings(
+        &self,
+        ns: &str,
+        ops: &[SettingsPathOp],
+        expected_revision: Option<u64>,
+    ) -> Result<SettingsNamespaceView, HostConfigError> {
+        let updated = self.client().mutate_settings(ns, ops, expected_revision)?;
+        self.broadcast_local_model_catalog_refresh();
+        Ok(updated)
+    }
+
+    /// Describe masked metadata for Host credential references (`credentials/describe`).
+    ///
+    /// Blocks the calling thread; GPUI UI callers (such as Models settings)
+    /// must use the non-blocking `Workbench::describe_host_credentials` `Task` API instead.
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn describe_credentials(
+        &self,
+        refs: &[&str],
+    ) -> Result<HashMap<String, CredentialInfo>, HostConfigError> {
+        self.client().describe_credentials(refs)
+    }
+
+    /// Store one API key reference in the Host credential store (`credentials/set`) and
+    /// refresh model catalogs across this window and any sibling windows sharing the Host.
+    ///
+    /// Blocks the calling thread; GPUI UI callers (such as Models settings)
+    /// must use the non-blocking `Workbench::set_host_credential` `Task` API instead.
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn set_credential(
+        &self,
+        reference: &str,
+        value: &str,
+    ) -> Result<(), HostConfigError> {
+        self.client().set_credential(reference, value)?;
+        self.broadcast_local_model_catalog_refresh();
+        Ok(())
+    }
+
+    /// Remove one stored API key reference from the Host credential store (`credentials/unset`)
+    /// and refresh model catalogs across this window and any sibling windows sharing the Host.
+    ///
+    /// Blocks the calling thread; GPUI UI callers (such as Models settings)
+    /// must use the non-blocking `Workbench::unset_host_credential` `Task` API instead.
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn unset_credential(&self, reference: &str) -> Result<(), HostConfigError> {
+        self.client().unset_credential(reference)?;
+        self.broadcast_local_model_catalog_refresh();
+        Ok(())
+    }
+
+    /// List declared configurable LLM providers on the Host (`llm/listConfigurableProviders`).
+    ///
+    /// Blocks the calling thread; GPUI UI callers (such as Models settings)
+    /// must use the non-blocking `Workbench::list_configurable_providers` `Task` API instead.
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn list_configurable_providers(
+        &self,
+    ) -> Result<Vec<ConfigurableProvider>, HostConfigError> {
+        self.client().list_configurable_providers()
+    }
+
+    /// Discover candidate models from a draft provider endpoint (`llm/discoverModels`).
+    ///
+    /// Blocks the calling thread; GPUI UI callers (such as Models settings)
+    /// must use the non-blocking `Workbench::discover_host_models` `Task` API instead.
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn discover_models(
+        &self,
+        settings_ns: &str,
+        request: &ModelDiscoveryRequest,
+    ) -> Result<Vec<DiscoveredModel>, HostConfigError> {
+        self.client().discover_models(settings_ns, request)
     }
 
     fn effect_handler(&self) -> EffectHandler {
@@ -621,5 +770,188 @@ impl Workbench {
         if let Some(notices) = notices.filter(|notices| !notices.is_empty()) {
             composer.update(cx, |composer, cx| composer.show_notices(&notices, cx));
         }
+    }
+
+    /// Broadcast `TransportCommand::RefreshModelCatalog` to every active
+    /// Session bridge attached to the current Host without reconnecting.
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn broadcast_model_catalog_refresh(&self) -> usize {
+        self.host
+            .as_ref()
+            .map_or(0, ActiveHost::broadcast_model_catalog_refresh)
+    }
+
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    fn host_config_client(
+        &self,
+        operation: &'static str,
+    ) -> Result<LocalProjectClient, HostConfigError> {
+        if let Some(host) = self.host.as_ref() {
+            return Ok(host.client());
+        }
+        let reason = match self.host_access {
+            Some(HostAccessState::Starting) => "local Host is still starting",
+            Some(HostAccessState::Offline(_)) | None => "local Host is offline",
+            Some(HostAccessState::Connected(_)) => "local Host handle is unavailable",
+        };
+        Err(HostConfigError::Offline {
+            operation,
+            reason: reason.to_owned(),
+        })
+    }
+
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    fn run_host_config<T, F>(
+        &self,
+        operation: &'static str,
+        refresh_on_success: bool,
+        call: F,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<T, HostConfigError>>
+    where
+        T: Send + 'static,
+        F: FnOnce(LocalProjectClient) -> Result<T, HostConfigError> + Send + 'static,
+    {
+        let client = match self.host_config_client(operation) {
+            Ok(client) => client,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { call(client) })
+                .await;
+            if refresh_on_success && result.is_ok() {
+                let _ = this.update(cx, |this, cx| {
+                    // `LocalProjectClient` already signalled the Host-scoped watch
+                    // channel for sibling windows; notify local bridges directly and
+                    // surface any queue-full notice immediately.
+                    if let Some(host) = this.host.as_ref() {
+                        host.broadcast_local_model_catalog_refresh();
+                    }
+                    this.show_current_host_notices(cx);
+                });
+            }
+            result
+        })
+    }
+
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn describe_host_settings(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<SettingsDescription, HostConfigError>> {
+        self.run_host_config(
+            "settings/describe",
+            false,
+            |client| client.describe_settings(),
+            cx,
+        )
+    }
+
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn update_host_settings(
+        &self,
+        ns: String,
+        patch: Value,
+        expected_revision: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<SettingsNamespaceView, HostConfigError>> {
+        self.run_host_config(
+            "settings/update",
+            true,
+            move |client| client.update_settings(&ns, patch, expected_revision),
+            cx,
+        )
+    }
+
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn mutate_host_settings(
+        &self,
+        ns: String,
+        ops: Vec<SettingsPathOp>,
+        expected_revision: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<SettingsNamespaceView, HostConfigError>> {
+        self.run_host_config(
+            "settings/mutate",
+            true,
+            move |client| client.mutate_settings(&ns, &ops, expected_revision),
+            cx,
+        )
+    }
+
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn describe_host_credentials(
+        &self,
+        refs: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<HashMap<String, CredentialInfo>, HostConfigError>> {
+        self.run_host_config(
+            "credentials/describe",
+            false,
+            move |client| {
+                let borrowed: Vec<&str> = refs.iter().map(String::as_str).collect();
+                client.describe_credentials(&borrowed)
+            },
+            cx,
+        )
+    }
+
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn set_host_credential(
+        &self,
+        reference: String,
+        value: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), HostConfigError>> {
+        self.run_host_config(
+            "credentials/set",
+            true,
+            move |client| client.set_credential(&reference, &value),
+            cx,
+        )
+    }
+
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn unset_host_credential(
+        &self,
+        reference: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), HostConfigError>> {
+        self.run_host_config(
+            "credentials/unset",
+            true,
+            move |client| client.unset_credential(&reference),
+            cx,
+        )
+    }
+
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn list_configurable_providers(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<ConfigurableProvider>, HostConfigError>> {
+        self.run_host_config(
+            "llm/listConfigurableProviders",
+            false,
+            |client| client.list_configurable_providers(),
+            cx,
+        )
+    }
+
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) fn discover_host_models(
+        &self,
+        settings_ns: String,
+        request: ModelDiscoveryRequest,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<DiscoveredModel>, HostConfigError>> {
+        self.run_host_config(
+            "llm/discoverModels",
+            false,
+            move |client| client.discover_models(&settings_ns, &request),
+            cx,
+        )
     }
 }

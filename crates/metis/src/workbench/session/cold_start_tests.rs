@@ -15,10 +15,15 @@ use gpui_kit::{
     test::TestWindowExt as _,
 };
 use metis::{
-    client::{ApprovalOutcome, ApprovalRequest, DshClient, DshClientConfig},
+    client::{
+        ApprovalOutcome, ApprovalRequest, DshClient, DshClientConfig, ModelDiscoveryRequest,
+        ModelRoute, ModelSelection, SettingsPathOp,
+    },
     headless::HostMode,
     runtime::DshRuntimeConfig,
-    session_transport::{LocalSessionConfig, TransportCommand, TransportEvent},
+    session_transport::{
+        HostConfigError, LocalHostRegistry, LocalSessionConfig, TransportCommand, TransportEvent,
+    },
 };
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -172,6 +177,34 @@ fn open_cold_start(
             cx,
             |window, cx| {
                 let view = cx.new(|cx| Workbench::cold_start(config, window, cx));
+                view.update(cx, |this, cx| this.mount(window, cx));
+                view
+            },
+        )
+        .expect("open cold-start Workbench");
+        (window.downcast::<Root>().expect("Base Root"), view)
+    })
+}
+
+fn open_cold_start_shared(
+    cx: &mut TestAppContext,
+    config: LocalSessionConfig,
+    registry: &LocalHostRegistry,
+) -> (WindowHandle<Root>, Entity<Workbench>) {
+    let registry = registry.clone();
+    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        let (window, view) = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(1100.), px(720.)),
+                })),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                let view = cx.new(|cx| Workbench::cold_start_shared(config, &registry, window, cx));
                 view.update(cx, |this, cx| this.mount(window, cx));
                 view
             },
@@ -1424,4 +1457,887 @@ fn closing_before_startup_finishes_still_cleans_up_the_late_result(cx: &mut Test
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(home.is_dir());
+}
+
+fn await_workbench_task<T: 'static>(
+    cx: &mut VisualTestContext,
+    what: &str,
+    task: gpui_kit::Task<T>,
+) -> T {
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let output = std::rc::Rc::clone(&slot);
+    cx.spawn(async move |_| {
+        let value = task.await;
+        *output.borrow_mut() = Some(value);
+    })
+    .detach();
+    wait_for(cx, what, |_| slot.borrow().is_some());
+    slot.borrow_mut().take().expect("task completed")
+}
+
+fn spawn_discovery_stub() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind discovery stub");
+    let addr = listener.local_addr().expect("discovery stub addr");
+    let handle = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept discovery stub connection");
+            let mut request_bytes = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        request_bytes.extend_from_slice(&chunk[..n]);
+                        if request_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(err) => panic!("read discovery stub request: {err}"),
+                }
+            }
+            let request = String::from_utf8_lossy(&request_bytes);
+            let request_line = request.lines().next().unwrap_or_default();
+            let (status, body) = if request_line.starts_with("GET /v1/models ") {
+                (
+                    "200 OK",
+                    r#"{"data":[{"id":"bridge-discovered-model","name":"Bridge Discovered Model"}]}"#,
+                )
+            } else {
+                ("401 Unauthorized", r#"{"error":"unauthorized"}"#)
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write discovery stub response");
+        }
+    });
+    (addr, handle)
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // Keep the real-Host settings/credentials/discovery assertions together.
+fn provider_bridge_real_host_settings_credentials_discovery_and_conflict(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("provider-bridge-config");
+    let (handle, view) = open_cold_start(cx, cold_start_config(&directory));
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "online Workbench session", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.connection == ConnectionState::Online)
+        })
+    });
+
+    assert!(
+        view.read_with(&cx, |view, _| {
+            view.host_access()
+                .is_some_and(HostAccessState::is_connected)
+        }),
+        "HostAccessState must report connected"
+    );
+
+    let providers_task = view.update(&mut cx, |view, cx| view.list_configurable_providers(cx));
+    let providers = await_workbench_task(&mut cx, "configurable providers", providers_task)
+        .expect("list_configurable_providers succeeds");
+    assert!(
+        providers.iter().any(|p| p.provider == "deepseek-official"),
+        "{providers:?}"
+    );
+    assert!(
+        !providers.iter().any(|p| p.provider == "deepseek-account"),
+        "deepseek-account must stay disabled"
+    );
+
+    let describe_task = view.update(&mut cx, |view, cx| view.describe_host_settings(cx));
+    let settings = await_workbench_task(&mut cx, "describe settings", describe_task)
+        .expect("describe_host_settings succeeds");
+    assert!(settings.writable);
+    let pi_ai = settings
+        .namespaces
+        .iter()
+        .find(|ns| ns.ns == "llm-pi-ai")
+        .expect("llm-pi-ai namespace present");
+    let initial_revision = pi_ai.revision;
+
+    let cred_ref = "ACME_BRIDGE_CRED_TEST_KEY";
+    let cred_secret = "opaque-bridge-secret-value-44556677";
+    let set_task = view.update(&mut cx, |view, cx| {
+        view.set_host_credential(cred_ref.to_owned(), cred_secret.to_owned(), cx)
+    });
+    await_workbench_task(&mut cx, "set credential", set_task)
+        .expect("set_host_credential succeeds");
+
+    let cred_desc_task = view.update(&mut cx, |view, cx| {
+        view.describe_host_credentials(vec![cred_ref.to_owned()], cx)
+    });
+    let creds = await_workbench_task(&mut cx, "describe credentials", cred_desc_task)
+        .expect("describe_host_credentials succeeds");
+    let info = creds.get(cred_ref).expect("stored credential info");
+    assert!(info.configured);
+    assert_eq!(info.source.as_deref(), Some("file"));
+    assert!(info.writable);
+    assert!(info.masked.as_deref().is_some_and(|m| !m.is_empty()));
+    assert!(
+        !format!("{info:?}").contains(cred_secret),
+        "CredentialInfo must never contain the raw secret"
+    );
+
+    // Invalid credential reference failure must still redact the raw secret.
+    let invalid_set_task = view.update(&mut cx, |view, cx| {
+        view.set_host_credential("bad-ref!".to_owned(), cred_secret.to_owned(), cx)
+    });
+    let invalid_err =
+        await_workbench_task(&mut cx, "rejected invalid credential", invalid_set_task)
+            .expect_err("invalid credential ref must fail");
+    let rendered = format!("{invalid_err:?} {invalid_err}");
+    assert!(
+        !rendered.contains(cred_secret),
+        "credential error leaked secret: {rendered}"
+    );
+
+    // Discover models against a loopback stub and verify error redaction on an
+    // opaque secret that does not match built-in key regexes.
+    let (stub_addr, stub_handle) = spawn_discovery_stub();
+    let discovery_secret = "opaque-bridge-discovery-secret-99887766";
+    let discover_task = view.update(&mut cx, |view, cx| {
+        view.discover_host_models(
+            "llm-pi-ai".to_owned(),
+            ModelDiscoveryRequest {
+                provider: None,
+                base_url: Some(format!("http://{stub_addr}/v1")),
+                api: Some("openai-completions".to_owned()),
+                api_key: Some(discovery_secret.to_owned()),
+            },
+            cx,
+        )
+    });
+    let discovered = await_workbench_task(&mut cx, "discover models", discover_task)
+        .expect("discover_host_models succeeds");
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].id, "bridge-discovered-model");
+
+    let fail_discover_task = view.update(&mut cx, |view, cx| {
+        view.discover_host_models(
+            "llm-pi-ai".to_owned(),
+            ModelDiscoveryRequest {
+                provider: None,
+                base_url: Some(format!("http://{stub_addr}/fail/{discovery_secret}")),
+                api: Some("openai-completions".to_owned()),
+                api_key: Some(discovery_secret.to_owned()),
+            },
+            cx,
+        )
+    });
+    let discover_err = await_workbench_task(&mut cx, "failing discover models", fail_discover_task)
+        .expect_err("failing discovery endpoint must error");
+    let rendered_discover = format!("{discover_err:?} {discover_err}");
+    assert!(
+        !rendered_discover.contains(discovery_secret),
+        "discover_host_models error leaked secret: {rendered_discover}"
+    );
+    stub_handle.join().expect("join discovery stub");
+
+    // Advance llm-pi-ai revision with valid expectedRevision, then trigger a stale conflict.
+    let update_task = view.update(&mut cx, |view, cx| {
+        view.update_host_settings(
+            "llm-pi-ai".to_owned(),
+            json!({
+                "providers": {
+                    "acme-conflict-probe": {
+                        "displayName": "Acme Probe",
+                        "api": "openai-completions",
+                        "baseURL": "https://probe.acme.example/v1",
+                        "models": [{ "id": "probe-model" }]
+                    }
+                }
+            }),
+            Some(initial_revision),
+            cx,
+        )
+    });
+    let updated = await_workbench_task(&mut cx, "update llm-pi-ai", update_task)
+        .expect("update_host_settings with matching expected_revision succeeds");
+    assert!(updated.revision > initial_revision);
+
+    let stale_update_task = view.update(&mut cx, |view, cx| {
+        view.update_host_settings(
+            "llm-pi-ai".to_owned(),
+            json!({ "providers": {} }),
+            Some(initial_revision),
+            cx,
+        )
+    });
+    let stale_err = await_workbench_task(&mut cx, "stale update conflict", stale_update_task)
+        .expect_err("stale expected_revision must fail");
+    let conflict = stale_err
+        .revision_conflict()
+        .expect("stale update must surface RevisionConflict");
+    assert_eq!(conflict.ns, "llm-pi-ai");
+    assert_eq!(conflict.expected, Some(initial_revision));
+    assert_eq!(conflict.actual, Some(updated.revision));
+
+    let stale_mutate_task = view.update(&mut cx, |view, cx| {
+        view.mutate_host_settings(
+            "llm-pi-ai".to_owned(),
+            vec![SettingsPathOp::Unset {
+                path: vec!["providers".to_owned(), "acme-conflict-probe".to_owned()],
+            }],
+            Some(initial_revision),
+            cx,
+        )
+    });
+    let stale_mutate_err =
+        await_workbench_task(&mut cx, "stale mutate conflict", stale_mutate_task)
+            .expect_err("stale mutate must fail");
+    assert_eq!(
+        stale_mutate_err
+            .revision_conflict()
+            .expect("stale mutate conflict")
+            .actual,
+        Some(updated.revision)
+    );
+
+    // Mutate with the current revision succeeds.
+    let mutate_task = view.update(&mut cx, |view, cx| {
+        view.mutate_host_settings(
+            "llm-pi-ai".to_owned(),
+            vec![SettingsPathOp::Unset {
+                path: vec!["providers".to_owned(), "acme-conflict-probe".to_owned()],
+            }],
+            Some(updated.revision),
+            cx,
+        )
+    });
+    let mutated = await_workbench_task(&mut cx, "mutate unset probe", mutate_task)
+        .expect("mutate with current revision succeeds");
+    assert!(mutated.revision > updated.revision);
+
+    // Unset credential returns it to unconfigured.
+    let unset_task = view.update(&mut cx, |view, cx| {
+        view.unset_host_credential(cred_ref.to_owned(), cx)
+    });
+    await_workbench_task(&mut cx, "unset credential", unset_task)
+        .expect("unset_host_credential succeeds");
+    let after_unset_task = view.update(&mut cx, |view, cx| {
+        view.describe_host_credentials(vec![cred_ref.to_owned()], cx)
+    });
+    let after_unset = await_workbench_task(&mut cx, "describe after unset", after_unset_task)
+        .expect("describe_host_credentials after unset");
+    assert!(!after_unset[cred_ref].configured);
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // Verifies multi-bridge catalog broadcast without reconnect end-to-end.
+fn provider_bridge_real_host_broadcasts_catalog_refresh_to_all_active_bridges_without_reconnect(
+    cx: &mut TestAppContext,
+) {
+    let directory = TestDirectory::new("provider-bridge-broadcast");
+    let (mut cx, view, first, second) = open_two_online_sessions(cx, &directory);
+    wait_for(&mut cx, "both sessions initial catalogs ready", |cx| {
+        view.read_with(cx, |view, _| {
+            let host = view.host.as_ref().expect("active Host");
+            let sessions = host.sessions.borrow();
+            sessions.len() == 2
+                && sessions
+                    .values()
+                    .all(|active| active.bridge.catalog_ready())
+        })
+    });
+
+    let (first_gen_before, second_gen_before) = view.read_with(&cx, |view, _| {
+        (
+            view.projection
+                .session(&first)
+                .expect("first projection")
+                .generation,
+            view.projection
+                .session(&second)
+                .expect("second projection")
+                .generation,
+        )
+    });
+    let composer = view.read_with(&cx, |view, _| view.composer.clone().expect("Composer"));
+    let input = composer.read_with(&cx, super::composer::Composer::input_state);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_value("keep draft across catalog refresh", window, cx);
+        });
+    });
+
+    let route_v1 = ModelRoute {
+        provider: "acme-bridge-gateway".to_owned(),
+        model: "acme-bridge-coder".to_owned(),
+    };
+    let cred_ref = "ACME_BRIDGE_GATEWAY_API_KEY";
+    let cred_task = view.update(&mut cx, |view, cx| {
+        view.set_host_credential(
+            cred_ref.to_owned(),
+            "sk-acme-bridge-gateway-secret-123456".to_owned(),
+            cx,
+        )
+    });
+    await_workbench_task(&mut cx, "save bridge gateway credential", cred_task)
+        .expect("set_host_credential succeeds");
+
+    let update_task = view.update(&mut cx, |view, cx| {
+        view.update_host_settings(
+            "llm-pi-ai".to_owned(),
+            json!({
+                "providers": {
+                    "acme-bridge-gateway": {
+                        "displayName": "Acme Bridge Gateway",
+                        "apiKeyEnv": cred_ref,
+                        "api": "openai-completions",
+                        "baseURL": "https://bridge.acme.example/v1",
+                        "models": [{
+                            "id": "acme-bridge-coder",
+                            "name": "Acme Bridge Coder",
+                            "contextWindow": 131_072,
+                            "maxTokens": 16_384
+                        }]
+                    }
+                }
+            }),
+            None,
+            cx,
+        )
+    });
+    await_workbench_task(&mut cx, "save bridge gateway settings", update_task)
+        .expect("update_host_settings succeeds");
+
+    let default_task = view.update(&mut cx, |view, cx| {
+        view.mutate_host_settings(
+            "agent-default-model".to_owned(),
+            vec![
+                SettingsPathOp::Set {
+                    path: vec!["provider".to_owned()],
+                    value: json!("acme-bridge-gateway"),
+                },
+                SettingsPathOp::Set {
+                    path: vec!["model".to_owned()],
+                    value: json!("acme-bridge-coder"),
+                },
+            ],
+            None,
+            cx,
+        )
+    });
+    await_workbench_task(&mut cx, "save bridge default model", default_task)
+        .expect("mutate_host_settings succeeds");
+
+    let expected_selection = ModelSelection {
+        route: route_v1.clone(),
+        effort: None,
+    };
+    // Both the background Session (`first`) and foreground Session (`second`)
+    // must receive the refreshed catalog automatically without reconnecting.
+    wait_for(
+        &mut cx,
+        "both active bridges receive refreshed ModelCatalog",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                [&first, &second].into_iter().all(|key| {
+                    view.projection.session(key).is_some_and(|session| {
+                        session.models.iter().any(|model| model.route == route_v1)
+                            && session.initial_selection.as_ref() == Some(&expected_selection)
+                    })
+                })
+            })
+        },
+    );
+
+    view.read_with(&cx, |view, _| {
+        assert_eq!(
+            view.projection.session(&first).expect("first").generation,
+            first_gen_before,
+            "background bridge must not reconnect on catalog refresh"
+        );
+        assert_eq!(
+            view.projection.session(&second).expect("second").generation,
+            second_gen_before,
+            "foreground bridge must not reconnect on catalog refresh"
+        );
+    });
+    render(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.find("model-effort").label(),
+            Some("Acme Bridge Coder")
+        );
+        assert_eq!(
+            input.read(cx).value().as_str(),
+            "keep draft across catalog refresh"
+        );
+    });
+
+    // Also verify ActiveHost direct methods return the updated state and
+    // broadcast_model_catalog_refresh reaches both live bridges.
+    view.read_with(&cx, |view, _| {
+        let host = view.host.as_ref().expect("active Host");
+        assert_eq!(host.connection(), ConnectionState::Online);
+        assert_eq!(host.broadcast_model_catalog_refresh(), 2);
+        let creds = host
+            .describe_credentials(&[cred_ref])
+            .expect("ActiveHost describe_credentials");
+        assert!(creds[cred_ref].configured);
+    });
+
+    // Unsetting the credential broadcasts another refresh removing the provider's model.
+    let unset_task = view.update(&mut cx, |view, cx| {
+        view.unset_host_credential(cred_ref.to_owned(), cx)
+    });
+    await_workbench_task(&mut cx, "unset bridge gateway credential", unset_task)
+        .expect("unset_host_credential succeeds");
+
+    wait_for(
+        &mut cx,
+        "both active bridges drop unauthenticated provider model after credential unset",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                [&first, &second].into_iter().all(|key| {
+                    view.projection.session(key).is_some_and(|session| {
+                        !session.models.iter().any(|model| model.route == route_v1)
+                    })
+                })
+            })
+        },
+    );
+    view.read_with(&cx, |view, _| {
+        assert_eq!(
+            view.projection.session(&first).expect("first").generation,
+            first_gen_before
+        );
+        assert_eq!(
+            view.projection.session(&second).expect("second").generation,
+            second_gen_before
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn provider_bridge_offline_workbench_reports_offline_for_host_config_calls(
+    cx: &mut TestAppContext,
+) {
+    let directory = TestDirectory::new("provider-bridge-offline");
+    let mut config = cold_start_config(&directory);
+    config.runtime.metis_executable = directory.path.join("missing-metis");
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "startup failure offline state", |cx| {
+        view.read_with(cx, |view, _| {
+            view.host_access() == Some(HostAccessState::Offline(None))
+        })
+    });
+
+    let tasks = view.update(&mut cx, |view, cx| {
+        assert_eq!(view.broadcast_model_catalog_refresh(), 0);
+        (
+            view.describe_host_settings(cx),
+            view.update_host_settings("llm-pi-ai".to_owned(), json!({}), None, cx),
+            view.mutate_host_settings("llm-pi-ai".to_owned(), Vec::new(), None, cx),
+            view.describe_host_credentials(vec!["OPENAI_API_KEY".to_owned()], cx),
+            view.set_host_credential("OPENAI_API_KEY".to_owned(), "secret".to_owned(), cx),
+            view.unset_host_credential("OPENAI_API_KEY".to_owned(), cx),
+            view.list_configurable_providers(cx),
+            view.discover_host_models("llm-pi-ai".to_owned(), ModelDiscoveryRequest::default(), cx),
+        )
+    });
+    assert!(
+        await_workbench_task(&mut cx, "offline describe_settings", tasks.0)
+            .expect_err("offline")
+            .is_offline()
+    );
+    assert!(
+        await_workbench_task(&mut cx, "offline update_settings", tasks.1)
+            .expect_err("offline")
+            .is_offline()
+    );
+    assert!(
+        await_workbench_task(&mut cx, "offline mutate_settings", tasks.2)
+            .expect_err("offline")
+            .is_offline()
+    );
+    assert!(
+        await_workbench_task(&mut cx, "offline describe_credentials", tasks.3)
+            .expect_err("offline")
+            .is_offline()
+    );
+    assert!(
+        await_workbench_task(&mut cx, "offline set_credential", tasks.4)
+            .expect_err("offline")
+            .is_offline()
+    );
+    assert!(
+        await_workbench_task(&mut cx, "offline unset_credential", tasks.5)
+            .expect_err("offline")
+            .is_offline()
+    );
+    assert!(
+        await_workbench_task(&mut cx, "offline list_configurable_providers", tasks.6)
+            .expect_err("offline")
+            .is_offline()
+    );
+    assert!(
+        await_workbench_task(&mut cx, "offline discover_models", tasks.7)
+            .expect_err("offline")
+            .is_offline()
+    );
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // End-to-end two-window shared-Host hot-refresh assertions.
+fn provider_bridge_real_host_cross_window_broadcast_refreshes_catalog_without_reconnect(
+    cx: &mut TestAppContext,
+) {
+    let directory = TestDirectory::new("provider-bridge-cross-window");
+    let second_project = directory.path.join("window-b-project");
+    fs::create_dir(&second_project).expect("create second window project");
+    let registry = LocalHostRegistry::default();
+    let config_a = cold_start_config(&directory);
+    let mut config_b = cold_start_config(&directory);
+    config_b.project_path = second_project;
+
+    let (handle_a, view_a) = open_cold_start_shared(cx, config_a, &registry);
+    let mut cx_a = visual(handle_a, cx);
+    wait_for(&mut cx_a, "window A online with initial catalog", |cx| {
+        view_a.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.connection == ConnectionState::Online)
+                && view.host.as_ref().is_some_and(|host| {
+                    let sessions = host.sessions.borrow();
+                    !sessions.is_empty()
+                        && sessions
+                            .values()
+                            .all(|active| active.bridge.catalog_ready())
+                })
+        })
+    });
+
+    let (handle_b, view_b) = open_cold_start_shared(cx, config_b, &registry);
+    let mut cx_b = visual(handle_b, cx);
+    wait_for(&mut cx_b, "window B online with initial catalog", |cx| {
+        view_b.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.connection == ConnectionState::Online)
+                && view.host.as_ref().is_some_and(|host| {
+                    let sessions = host.sessions.borrow();
+                    !sessions.is_empty()
+                        && sessions
+                            .values()
+                            .all(|active| active.bridge.catalog_ready())
+                })
+        })
+    });
+
+    let pid_a = view_a.read_with(&cx_a, |view, _| {
+        view.host
+            .as_ref()
+            .expect("window A host")
+            .local
+            .runtime()
+            .id()
+    });
+    let pid_b = view_b.read_with(&cx_b, |view, _| {
+        view.host
+            .as_ref()
+            .expect("window B host")
+            .local
+            .runtime()
+            .id()
+    });
+    assert_eq!(pid_a, pid_b, "both windows must share one private Host");
+
+    let first_gen_before = view_a.read_with(&cx_a, |view, _| {
+        view.current_projection()
+            .expect("window A projection")
+            .generation
+    });
+    let second_gen_before = view_b.read_with(&cx_b, |view, _| {
+        view.current_projection()
+            .expect("window B projection")
+            .generation
+    });
+
+    let route = ModelRoute {
+        provider: "acme-cross-window".to_owned(),
+        model: "acme-cross-coder".to_owned(),
+    };
+    let cred_ref = "ACME_CROSS_WINDOW_API_KEY";
+    let cred_task = view_a.update(&mut cx_a, |view, cx| {
+        view.set_host_credential(
+            cred_ref.to_owned(),
+            "opaque-cross-window-secret-11223344".to_owned(),
+            cx,
+        )
+    });
+    await_workbench_task(&mut cx_a, "window A save credential", cred_task)
+        .expect("set_host_credential succeeds");
+
+    let update_task = view_a.update(&mut cx_a, |view, cx| {
+        view.update_host_settings(
+            "llm-pi-ai".to_owned(),
+            json!({
+                "providers": {
+                    "acme-cross-window": {
+                        "displayName": "Acme Cross Window",
+                        "apiKeyEnv": cred_ref,
+                        "api": "openai-completions",
+                        "baseURL": "https://cross.acme.example/v1",
+                        "models": [{
+                            "id": "acme-cross-coder",
+                            "name": "Acme Cross Coder",
+                            "contextWindow": 131_072,
+                            "maxTokens": 16_384
+                        }]
+                    }
+                }
+            }),
+            None,
+            cx,
+        )
+    });
+    await_workbench_task(&mut cx_a, "window A save provider settings", update_task)
+        .expect("update_host_settings succeeds");
+
+    wait_for(&mut cx_a, "window A receives refreshed catalog", |cx| {
+        view_a.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.models.iter().any(|model| model.route == route))
+        })
+    });
+    wait_for(
+        &mut cx_b,
+        "window B receives cross-window refreshed catalog",
+        |cx| {
+            view_b.read_with(cx, |view, _| {
+                view.current_projection()
+                    .is_some_and(|session| session.models.iter().any(|model| model.route == route))
+            })
+        },
+    );
+
+    assert_eq!(
+        view_a.read_with(&cx_a, |view, _| view
+            .current_projection()
+            .unwrap()
+            .generation),
+        first_gen_before,
+        "window A must not reconnect on catalog refresh"
+    );
+    assert_eq!(
+        view_b.read_with(&cx_b, |view, _| view
+            .current_projection()
+            .unwrap()
+            .generation),
+        second_gen_before,
+        "window B must not reconnect on cross-window catalog refresh"
+    );
+
+    let unset_task = view_a.update(&mut cx_a, |view, cx| {
+        view.unset_host_credential(cred_ref.to_owned(), cx)
+    });
+    await_workbench_task(&mut cx_a, "window A unset credential", unset_task)
+        .expect("unset_host_credential succeeds");
+
+    wait_for(
+        &mut cx_a,
+        "window A drops model after credential unset",
+        |cx| {
+            view_a.read_with(cx, |view, _| {
+                view.current_projection()
+                    .is_some_and(|session| !session.models.iter().any(|model| model.route == route))
+            })
+        },
+    );
+    wait_for(
+        &mut cx_b,
+        "window B drops model after cross-window credential unset",
+        |cx| {
+            view_b.read_with(cx, |view, _| {
+                view.current_projection()
+                    .is_some_and(|session| !session.models.iter().any(|model| model.route == route))
+            })
+        },
+    );
+
+    assert_eq!(
+        view_a.read_with(&cx_a, |view, _| view
+            .current_projection()
+            .unwrap()
+            .generation),
+        first_gen_before
+    );
+    assert_eq!(
+        view_b.read_with(&cx_b, |view, _| view
+            .current_projection()
+            .unwrap()
+            .generation),
+        second_gen_before
+    );
+}
+
+struct ReadOnlyDirGuard {
+    path: PathBuf,
+    original_mode: u32,
+}
+
+impl ReadOnlyDirGuard {
+    fn lock(path: PathBuf) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let original_mode = fs::metadata(&path)
+            .expect("read directory metadata")
+            .permissions()
+            .mode();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500))
+            .expect("mark directory read-only");
+        Self {
+            path,
+            original_mode,
+        }
+    }
+}
+
+impl Drop for ReadOnlyDirGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.original_mode));
+    }
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // Keep real-Host read-only settings and credential assertions together.
+fn provider_bridge_real_host_readonly_storage_maps_to_readonly_error(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("provider-bridge-readonly");
+    let config = cold_start_config(&directory);
+    let profile_dir = config.runtime.home.join("host-profile");
+    let state_dir = directory.path.join("state");
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "online Workbench session", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.connection == ConnectionState::Online)
+        })
+    });
+
+    {
+        let _profile_ro = ReadOnlyDirGuard::lock(profile_dir);
+        let update_task = view.update(&mut cx, |view, cx| {
+            view.update_host_settings(
+                "llm-pi-ai".to_owned(),
+                json!({
+                    "providers": {
+                        "acme-readonly-probe": {
+                            "displayName": "Acme Readonly",
+                            "api": "openai-completions",
+                            "baseURL": "https://readonly.acme.example/v1",
+                            "models": [{ "id": "ro-model" }]
+                        }
+                    }
+                }),
+                None,
+                cx,
+            )
+        });
+        let update_err =
+            await_workbench_task(&mut cx, "readonly update_host_settings", update_task)
+                .expect_err("read-only host-profile must reject settings/update");
+        assert!(
+            matches!(
+                update_err,
+                HostConfigError::ReadOnly {
+                    operation: "settings/update",
+                    ..
+                }
+            ),
+            "expected ReadOnly for settings/update on read-only host-profile, got {update_err:?}"
+        );
+
+        let mutate_task = view.update(&mut cx, |view, cx| {
+            view.mutate_host_settings(
+                "llm-pi-ai".to_owned(),
+                vec![SettingsPathOp::Set {
+                    path: vec![
+                        "providers".to_owned(),
+                        "acme-readonly-probe".to_owned(),
+                        "displayName".to_owned(),
+                    ],
+                    value: json!("Acme Readonly"),
+                }],
+                None,
+                cx,
+            )
+        });
+        let mutate_err =
+            await_workbench_task(&mut cx, "readonly mutate_host_settings", mutate_task)
+                .expect_err("read-only host-profile must reject settings/mutate");
+        assert!(
+            matches!(
+                mutate_err,
+                HostConfigError::ReadOnly {
+                    operation: "settings/mutate",
+                    ..
+                }
+            ),
+            "expected ReadOnly for settings/mutate on read-only host-profile, got {mutate_err:?}"
+        );
+
+        // Protected-namespace rejections must remain Client errors, not ReadOnly.
+        let protected_task = view.update(&mut cx, |view, cx| {
+            view.update_host_settings(
+                "webserver".to_owned(),
+                json!({ "host": "0.0.0.0" }),
+                None,
+                cx,
+            )
+        });
+        let protected_err =
+            await_workbench_task(&mut cx, "protected namespace rejection", protected_task)
+                .expect_err("protected webserver namespace must be rejected");
+        assert!(
+            matches!(
+                protected_err,
+                HostConfigError::Client {
+                    operation: "settings/update",
+                    ..
+                }
+            ),
+            "protected namespace must not be misclassified as ReadOnly, got {protected_err:?}"
+        );
+    }
+
+    {
+        let _state_ro = ReadOnlyDirGuard::lock(state_dir);
+        let ro_secret = "opaque-readonly-credential-secret-66554433";
+        let cred_task = view.update(&mut cx, |view, cx| {
+            view.set_host_credential(
+                "ACME_READONLY_CRED_TEST_KEY".to_owned(),
+                ro_secret.to_owned(),
+                cx,
+            )
+        });
+        let cred_err = await_workbench_task(&mut cx, "readonly set_host_credential", cred_task)
+            .expect_err("read-only state directory must reject credentials/set");
+        assert!(
+            matches!(
+                cred_err,
+                HostConfigError::ReadOnly {
+                    operation: "credentials/set",
+                    ..
+                }
+            ),
+            "expected ReadOnly for credentials/set on read-only state dir, got {cred_err:?}"
+        );
+        let rendered = format!("{cred_err:?} {cred_err}");
+        assert!(
+            !rendered.contains(ro_secret),
+            "read-only credential error leaked raw secret: {rendered}"
+        );
+    }
 }
