@@ -10,7 +10,10 @@ use gpui_kit::{
 
 use super::*;
 use crate::workbench::preview::*;
-use metis::session_transport::LocalSessionError;
+use metis::{
+    client::{CatalogModel, CatalogProviderFailure, ModelEffort, ModelRoute, ModelSelection},
+    session_transport::LocalSessionError,
+};
 
 fn visual(handle: WindowHandle<Root>, cx: &TestAppContext) -> VisualTestContext {
     VisualTestContext::from_window(handle.into(), cx)
@@ -3262,8 +3265,9 @@ fn session_menu_keyboard_maps_checked_submenus_and_model_default_effort(cx: &mut
         menu.press("left", cx);
         window.render_frame(cx);
         let submenu = window.within("submenu");
-        assert_eq!(submenu.find(0usize).checked(), Some(true));
-        assert_eq!(submenu.find(1usize).checked(), Some(false));
+        assert_eq!(submenu.find(0usize).label(), Some("Provider"));
+        assert_eq!(submenu.find(1usize).checked(), Some(true));
+        assert_eq!(submenu.find(2usize).checked(), Some(false));
         window.press("down", cx);
         window.press("enter", cx);
     });
@@ -3960,6 +3964,388 @@ fn assistant_stream_preserves_paused_reading_position(cx: &mut TestAppContext) {
         before,
         "settlement must not move the paused reader"
     );
+}
+
+fn multi_provider_models() -> (ModelRoute, ModelRoute, Rc<Vec<CatalogModel>>) {
+    let alpha_route = ModelRoute {
+        provider: "provider-alpha".to_owned(),
+        model: "shared-id".to_owned(),
+    };
+    let beta_route = ModelRoute {
+        provider: "provider-beta".to_owned(),
+        model: "shared-id".to_owned(),
+    };
+    let fallback_route = ModelRoute {
+        provider: "raw-provider".to_owned(),
+        model: "unique-id".to_owned(),
+    };
+    let models = Rc::new(vec![
+        CatalogModel {
+            route: alpha_route.clone(),
+            name: "Shared Model".to_owned(),
+            provider_name: "Provider Alpha".to_owned(),
+            efforts: vec![
+                ModelEffort {
+                    id: "low".to_owned(),
+                    name: "Low".to_owned(),
+                },
+                ModelEffort {
+                    id: "high".to_owned(),
+                    name: "High".to_owned(),
+                },
+            ],
+            default_effort: Some("low".to_owned()),
+        },
+        CatalogModel {
+            route: beta_route.clone(),
+            name: "Shared Model".to_owned(),
+            provider_name: "Provider Beta".to_owned(),
+            efforts: Vec::new(),
+            default_effort: None,
+        },
+        CatalogModel {
+            route: fallback_route,
+            name: "Unique Model".to_owned(),
+            provider_name: String::new(),
+            efforts: Vec::new(),
+            default_effort: None,
+        },
+    ]);
+    (alpha_route, beta_route, models)
+}
+
+#[gpui_kit::test]
+fn model_selector_groups_by_provider_disambiguates_duplicates_and_tracks_effort(
+    cx: &mut TestAppContext,
+) {
+    let mut projection = preview();
+    let (alpha_route, beta_route, models) = multi_provider_models();
+    projection.sessions[0].models = models;
+    projection.sessions[0].initial_selection = Some(ModelSelection {
+        route: alpha_route,
+        effort: Some("low".to_owned()),
+    });
+
+    let (handle, view, intents) = open_preview(cx, projection);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .unwrap();
+    let focus = composer.read_with(&cx, super::composer::Composer::menu_focus);
+
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.find("model-effort").label(),
+            Some("Shared Model · Provider Alpha + Low")
+        );
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let mut menu = window.within("popup-menu");
+        assert_eq!(menu.find(0usize).label(), Some("Model"));
+        assert_eq!(menu.find(1usize).label(), Some("Effort"));
+        menu.press("down", cx);
+        menu.press("enter", cx);
+        window.render_frame(cx);
+        let submenu = window.within("submenu");
+        assert_eq!(submenu.find(0usize).label(), Some("Provider Alpha"));
+        assert_eq!(submenu.find(1usize).label(), Some("Shared Model"));
+        assert_eq!(submenu.find(1usize).checked(), Some(true));
+        // Index 2 is the group separator.
+        assert_eq!(submenu.find(3usize).label(), Some("Provider Beta"));
+        assert_eq!(submenu.find(4usize).label(), Some("Shared Model"));
+        assert_eq!(submenu.find(4usize).checked(), Some(false));
+        // Index 5 is the group separator; empty provider_name falls back to provider id.
+        assert_eq!(submenu.find(6usize).label(), Some("raw-provider"));
+        assert_eq!(submenu.find(7usize).label(), Some("Unique Model"));
+        // Keyboard Down skips the separator and provider header directly to Provider Beta's model.
+        window.press("down", cx);
+        window.press("enter", cx);
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.find("model-effort").label(),
+            Some("Shared Model · Provider Beta")
+        );
+        assert_eq!(window.find("model-effort").focused(), Some(true));
+        // Plain model has no Effort submenu.
+        window.press("enter", cx);
+        let menu = window.within("popup-menu");
+        assert_eq!(menu.find(0usize).label(), Some("Model"));
+        assert!(menu.try_find(1usize).is_none());
+        window.press("escape", cx);
+    });
+    settle(&mut cx);
+
+    set_draft(&mut cx, &view, "beta send", 0..4);
+    cx.update(|window, cx| window.click("composer-submit", cx));
+    settle(&mut cx);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::Send {
+            session: session("one"),
+            generation: 1,
+            text: "beta send".to_owned(),
+            selection: ModelSelection {
+                route: beta_route,
+                effort: None,
+            },
+            retry_id: None,
+        }]
+    );
+}
+
+fn assert_two_provider_failures(window: &mut gpui_kit::Window) {
+    let menu = window.within("popup-menu");
+    assert_eq!(menu.find(3usize).label(), Some("2 providers failed"));
+    assert_eq!(menu.find(4usize).label(), Some("DeepSeek: missing API key"));
+    assert_eq!(
+        menu.find(5usize).label(),
+        Some("custom-gw: connection timed out")
+    );
+}
+
+#[gpui_kit::test]
+fn model_selector_surfaces_provider_failures_and_handles_empty_catalog(cx: &mut TestAppContext) {
+    let (handle, view, intents) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .unwrap();
+    let focus = composer.read_with(&cx, super::composer::Composer::menu_focus);
+
+    let failure = |provider: &str, name: Option<&str>, reason: &str| CatalogProviderFailure {
+        provider: provider.to_owned(),
+        provider_name: name.map(str::to_owned),
+        reason: reason.to_owned(),
+    };
+    composer.update(&mut cx, |composer, cx| {
+        composer.set_catalog_failures(
+            vec![
+                failure("deepseek-official", Some("DeepSeek"), "missing API key"),
+                failure("custom-gw", None, "connection timed out"),
+            ],
+            cx,
+        );
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        // Index 2 is the separator before failure status rows.
+        assert_two_provider_failures(window);
+        let mut menu = window.within("popup-menu");
+        assert_eq!(menu.find(0usize).label(), Some("Model"));
+        assert_eq!(menu.find(1usize).label(), Some("Effort"));
+        // Keyboard navigation traverses Model -> Effort and wraps back to Model
+        // without landing on separator or failure status labels.
+        menu.press("down", cx);
+        menu.press("down", cx);
+        menu.press("down", cx);
+        menu.press("left", cx);
+        window.render_frame(cx);
+        let submenu = window.within("submenu");
+        assert_eq!(submenu.find(0usize).label(), Some("Provider"));
+        window.press("down", cx);
+        window.press("enter", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(window.find("model-effort").label(), Some("Model B + High"));
+        assert_eq!(window.find("model-effort").focused(), Some(true));
+        // Pressing Up from an unopened selection wraps to Effort, skipping failure labels.
+        window.press("enter", cx);
+        let mut menu = window.within("popup-menu");
+        menu.press("up", cx);
+        menu.press("left", cx);
+        window.render_frame(cx);
+        assert_eq!(window.within("submenu").find(0usize).label(), Some("Low"));
+        window.press("enter", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert_eq!(window.find("model-effort").label(), Some("Model B + Low"));
+        assert_eq!(window.find("model-effort").focused(), Some(true));
+    });
+
+    // When every provider fails and no models are available, the selector stays
+    // openable to inspect setup guidance and failures while Send stays disabled.
+    let mut empty = preview();
+    empty.sessions[0].models = Rc::default();
+    empty.sessions[0].initial_selection = None;
+    replace(&mut cx, &view, empty);
+    set_draft(&mut cx, &view, "cannot send without models", 0..4);
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.find("model-effort").label(),
+            Some("Model unavailable")
+        );
+        assert_ne!(window.find("model-effort").disabled(), Some(true));
+        assert_eq!(window.find("composer-submit").disabled(), Some(true));
+        window.click("composer-submit", cx);
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        assert_two_provider_failures(window);
+        let mut menu = window.within("popup-menu");
+        assert_eq!(menu.find(0usize).label(), Some("No available models"));
+        assert_eq!(
+            menu.find(1usize).label(),
+            Some("Configure a provider and API key")
+        );
+        // All-label menus absorb keyboard navigation without panicking or closing.
+        menu.press("down", cx);
+        menu.press("up", cx);
+        menu.press("enter", cx);
+        assert!(window.try_find("popup-menu").is_some());
+        window.press("escape", cx);
+    });
+    settle(&mut cx);
+    assert!(intents.borrow().is_empty());
+    cx.update(|window, _| {
+        assert!(window.try_find("popup-menu").is_none());
+        assert_eq!(window.find("model-effort").focused(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+fn model_selector_empty_catalog_without_failures_shows_setup_guidance(cx: &mut TestAppContext) {
+    let mut empty = preview();
+    empty.sessions[0].models = Rc::default();
+    empty.sessions[0].initial_selection = None;
+    let (handle, view, intents) = open_preview(cx, empty.clone());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .unwrap();
+    let focus = composer.read_with(&cx, super::composer::Composer::menu_focus);
+    set_draft(&mut cx, &view, "cannot send without models", 0..4);
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.find("model-effort").label(),
+            Some("Model unavailable")
+        );
+        assert_ne!(window.find("model-effort").disabled(), Some(true));
+        assert_eq!(window.find("composer-submit").disabled(), Some(true));
+        window.click("composer-submit", cx);
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let mut menu = window.within("popup-menu");
+        assert_eq!(menu.find(0usize).label(), Some("No available models"));
+        assert_eq!(
+            menu.find(1usize).label(),
+            Some("Configure a provider and API key")
+        );
+        assert!(menu.try_find(2usize).is_none());
+        menu.press("down", cx);
+        menu.press("up", cx);
+        menu.press("enter", cx);
+        assert!(window.try_find("popup-menu").is_some());
+        window.press("escape", cx);
+    });
+    settle(&mut cx);
+    assert!(intents.borrow().is_empty());
+    cx.update(|window, _| {
+        assert!(window.try_find("popup-menu").is_none());
+        assert_eq!(window.find("model-effort").focused(), Some(true));
+    });
+
+    // Offline or loading sessions without models keep the trigger disabled.
+    let mut offline = empty.clone();
+    offline.sessions[0].connection = ConnectionState::Offline;
+    replace(&mut cx, &view, offline);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert_eq!(window.find("model-effort").disabled(), Some(true));
+    });
+
+    let mut loading = empty;
+    loading.sessions[0].loading_models = true;
+    replace(&mut cx, &view, loading);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert_eq!(window.find("model-effort").label(), Some("Loading models…"));
+        assert_eq!(window.find("model-effort").disabled(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+fn model_selector_disambiguates_duplicate_provider_display_names(cx: &mut TestAppContext) {
+    let mut projection = preview();
+    let route_a = ModelRoute {
+        provider: "gateway-east".to_owned(),
+        model: "shared-id".to_owned(),
+    };
+    let route_b = ModelRoute {
+        provider: "gateway-west".to_owned(),
+        model: "shared-id".to_owned(),
+    };
+    projection.sessions[0].models = Rc::new(vec![
+        CatalogModel {
+            route: route_a.clone(),
+            name: "Shared Model".to_owned(),
+            provider_name: "Acme Gateway".to_owned(),
+            efforts: Vec::new(),
+            default_effort: None,
+        },
+        CatalogModel {
+            route: route_b,
+            name: "Shared Model".to_owned(),
+            provider_name: "Acme Gateway".to_owned(),
+            efforts: Vec::new(),
+            default_effort: None,
+        },
+    ]);
+    projection.sessions[0].initial_selection = Some(ModelSelection {
+        route: route_a,
+        effort: None,
+    });
+
+    let (handle, view, _) = open_preview(cx, projection);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .unwrap();
+    let focus = composer.read_with(&cx, super::composer::Composer::menu_focus);
+
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.find("model-effort").label(),
+            Some("Shared Model · gateway-east/shared-id")
+        );
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let mut menu = window.within("popup-menu");
+        menu.press("down", cx);
+        menu.press("enter", cx);
+        window.render_frame(cx);
+        let submenu = window.within("submenu");
+        assert_eq!(
+            submenu.find(0usize).label(),
+            Some("Acme Gateway (gateway-east)")
+        );
+        assert_eq!(submenu.find(1usize).label(), Some("Shared Model"));
+        assert_eq!(
+            submenu.find(3usize).label(),
+            Some("Acme Gateway (gateway-west)")
+        );
+        assert_eq!(submenu.find(4usize).label(), Some("Shared Model"));
+        window.press("escape", cx);
+    });
 }
 
 #[path = "review_tests.rs"]

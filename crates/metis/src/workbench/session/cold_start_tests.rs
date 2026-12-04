@@ -84,18 +84,39 @@ fn cold_start_config(directory: &TestDirectory) -> LocalSessionConfig {
 }
 
 fn model_fixture_config(directory: &TestDirectory) -> LocalSessionConfig {
+    model_fixture_config_with_default(directory, "metis-model-reasoning", "metis-shared")
+}
+
+fn model_fixture_config_with_default(
+    directory: &TestDirectory,
+    default_provider: &str,
+    default_model: &str,
+) -> LocalSessionConfig {
+    model_fixture_config_with_plugins(directory, default_provider, default_model, &[])
+}
+
+fn model_fixture_config_with_plugins(
+    directory: &TestDirectory,
+    default_provider: &str,
+    default_model: &str,
+    extra_plugins: &[(&str, PathBuf)],
+) -> LocalSessionConfig {
     let mut config = cold_start_config(directory);
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/metis-host/test/model-fixture.js");
+    let mut inserted = vec![json!({ "id": "metis-test-model", "name": fixture })];
+    for (id, path) in extra_plugins {
+        inserted.push(json!({ "id": id, "name": path }));
+    }
     let patch = json!([
         { "id": "llm-deepseek", "disabled": true },
         { "id": "llm-deepseek-account", "disabled": true },
         { "id": "llm-pi-ai", "disabled": true },
         { "id": "session-title-llm", "disabled": true },
         { "id": "agent-default-model", "config": {
-            "provider": "metis-model-reasoning", "model": "metis-shared"
+            "provider": default_provider, "model": default_model
         } },
-        { "insert": [{ "id": "metis-test-model", "name": fixture }] }
+        { "insert": inserted }
     ]);
     // Install the fixture in the stable home before importing the normal Host entry point.
     let wrapper = directory.path.join("start-model-host.mjs");
@@ -1006,7 +1027,7 @@ fn real_host_composer_sends_and_dispatches_locally_queued_text(cx: &mut TestAppC
     cx.update(|window, cx| {
         assert_eq!(
             window.find("model-effort").label(),
-            Some("Metis Shared · metis-model-reasoning/metis-shared + Low")
+            Some("Metis Shared · Metis Reasoning + Low")
         );
         window.focus(&model_focus, cx);
         window.render_frame(cx);
@@ -1014,7 +1035,7 @@ fn real_host_composer_sends_and_dispatches_locally_queued_text(cx: &mut TestAppC
         let mut menu = window.within("popup-menu");
         menu.press("down", cx);
         menu.press("down", cx);
-        menu.press("left", cx);
+        menu.press("enter", cx);
         window.render_frame(cx);
         let mut submenu = window.within("submenu");
         assert_eq!(submenu.find(0usize).checked(), Some(true));
@@ -1024,7 +1045,7 @@ fn real_host_composer_sends_and_dispatches_locally_queued_text(cx: &mut TestAppC
     cx.update(|window, cx| {
         assert_eq!(
             window.find("model-effort").label(),
-            Some("Metis Shared · metis-model-reasoning/metis-shared + High")
+            Some("Metis Shared · Metis Reasoning + High")
         );
         input.update(cx, |input, cx| {
             input.set_value("METIS_MODEL_HOLD 第一条", window, cx);
@@ -1048,17 +1069,20 @@ fn real_host_composer_sends_and_dispatches_locally_queued_text(cx: &mut TestAppC
         window.press("enter", cx);
         let mut menu = window.within("popup-menu");
         menu.press("down", cx);
-        menu.press("left", cx);
+        menu.press("enter", cx);
         window.render_frame(cx);
         let mut submenu = window.within("submenu");
-        assert_eq!(submenu.find(0usize).checked(), Some(true));
-        submenu.click(1usize, cx);
+        assert_eq!(submenu.find(0usize).label(), Some("Metis Reasoning"));
+        assert_eq!(submenu.find(1usize).checked(), Some(true));
+        assert_eq!(submenu.find(3usize).label(), Some("Metis Plain"));
+        assert_eq!(submenu.find(4usize).checked(), Some(false));
+        submenu.click(4usize, cx);
     });
     render(&mut cx);
     cx.update(|window, cx| {
         assert_eq!(
             window.find("model-effort").label(),
-            Some("Metis Shared · metis-model-plain/metis-shared")
+            Some("Metis Shared · Metis Plain")
         );
         input.update(cx, |input, cx| {
             input.set_value("第二条，进入本地队列", window, cx);
@@ -1088,6 +1112,122 @@ fn real_host_composer_sends_and_dispatches_locally_queued_text(cx: &mut TestAppC
         })
     });
     assert_fixture_replies(&view, &cx);
+}
+
+#[gpui_kit::test]
+fn real_host_unavailable_default_falls_back_to_first_available_model(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("model-default-fallback");
+    let config =
+        model_fixture_config_with_default(&directory, "deepseek-official", "deepseek-flash");
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(
+        &mut cx,
+        "fallback model selection from Host catalog",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection()
+                    .is_some_and(|session| session.models.len() == 2)
+            })
+        },
+    );
+    let composer = view.read_with(&cx, |view, _| view.composer.clone().expect("Composer"));
+    let input = composer.read_with(&cx, super::composer::Composer::input_state);
+    render(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.find("model-effort").label(),
+            Some("Metis Shared · Metis Reasoning + Low")
+        );
+        input.update(cx, |input, cx| {
+            input.set_value("fallback send", window, cx);
+        });
+    });
+    render(&mut cx);
+    cx.update(|window, cx| {
+        assert_ne!(window.find("composer-submit").disabled(), Some(true));
+        window.click("composer-submit", cx);
+    });
+    wait_for(&mut cx, "reply from fallback model", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection().is_some_and(|session| {
+                session.execution == ExecutionState::Succeeded
+                    && session.items.iter().any(|item| {
+                        matches!(item, TimelineItem::Model { markdown, .. }
+                            if markdown.as_ref().contains("Route: `metis-model-reasoning/metis-shared`")
+                                && markdown.as_ref().contains("Effort: `low`")
+                                && markdown.as_ref().contains("Prompt: fallback send"))
+                    })
+            })
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn real_host_provider_failure_surfaces_in_model_selector(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("model-provider-failure");
+    let failing_fixture = directory.path.join("failing-provider-fixture.mjs");
+    fs::write(
+        &failing_fixture,
+        r#"class FailingAdapter {
+  providerInfo(id) {
+    return { id, name: "Failing Provider" };
+  }
+  providerRetryPolicy() {
+    return undefined;
+  }
+  imageRequestPricing() {
+    return undefined;
+  }
+  imageRequestTarget(_provider, _model, image) {
+    return { width: image.width, height: image.height, maxBytes: image.bytes };
+  }
+  async listModels() {
+    throw new Error("missing API key");
+  }
+}
+export const inject = ["llm"];
+export function apply(ctx) {
+  ctx.llm.registerAdapter(["metis-failing"], new FailingAdapter());
+}
+"#,
+    )
+    .expect("write failing provider fixture");
+    let config = model_fixture_config_with_plugins(
+        &directory,
+        "metis-model-reasoning",
+        "metis-shared",
+        &[("metis-test-failing-model", failing_fixture)],
+    );
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(
+        &mut cx,
+        "Host catalog with partial provider failure",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection()
+                    .is_some_and(|session| session.models.len() == 2)
+            })
+        },
+    );
+    let composer = view.read_with(&cx, |view, _| view.composer.clone().expect("Composer"));
+    let model_focus = composer.read_with(&cx, super::composer::Composer::menu_focus);
+    render(&mut cx);
+    cx.update(|window, cx| {
+        window.focus(&model_focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let menu = window.within("popup-menu");
+        assert_eq!(menu.find(0usize).label(), Some("Model"));
+        assert_eq!(menu.find(1usize).label(), Some("Effort"));
+        assert_eq!(menu.find(3usize).label(), Some("1 provider failed"));
+        assert_eq!(
+            menu.find(4usize).label(),
+            Some("Failing Provider: missing API key")
+        );
+        window.press("escape", cx);
+    });
 }
 
 #[gpui_kit::test]

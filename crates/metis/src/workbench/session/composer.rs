@@ -11,14 +11,14 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         input::{InputEvent, Textarea, TextareaState},
         label::Label,
-        menu::DropdownMenu as _,
+        menu::{DropdownMenu as _, PopupMenu},
     },
     div,
     prelude::*,
     px,
 };
 
-use metis::client::{CatalogModel, ModelRoute, ModelSelection};
+use metis::client::{CatalogModel, CatalogProviderFailure, ModelRoute, ModelSelection};
 
 use super::{
     ApprovalDecision, ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
@@ -91,6 +91,7 @@ pub(super) struct Composer {
     approval: Option<ToolCallProjection>,
     permission: SessionPermissionPolicy,
     models: Rc<Vec<CatalogModel>>,
+    catalog_failures: Rc<Vec<CatalogProviderFailure>>,
     initial_selection: Option<ModelSelection>,
     loading_models: bool,
     prompt_pending: bool,
@@ -117,6 +118,7 @@ impl Composer {
             approval: projection.decision_surface().cloned(),
             permission: projection.permission,
             models: Rc::clone(&projection.models),
+            catalog_failures: Rc::default(),
             initial_selection: projection.initial_selection.clone(),
             loading_models: projection.loading_models,
             prompt_pending: projection.prompt_pending,
@@ -710,6 +712,16 @@ impl Composer {
     }
 
     #[cfg(test)]
+    pub(super) fn set_catalog_failures(
+        &mut self,
+        failures: Vec<CatalogProviderFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        self.catalog_failures = Rc::new(failures);
+        cx.notify();
+    }
+
+    #[cfg(test)]
     pub(super) fn feedback(&self) -> Option<String> {
         self.feedback.as_ref().map(ToString::to_string)
     }
@@ -840,6 +852,8 @@ impl Composer {
                 "Offline: Send and Queue are unavailable; the draft is preserved.".into()
             } else if text.trim().is_empty() {
                 "Write a message before sending.".into()
+            } else if self.models.is_empty() {
+                "No available models. Configure a model provider and API key before sending.".into()
             } else {
                 "Select an available Model and a valid Effort before sending.".into()
             });
@@ -948,6 +962,25 @@ impl Render for Composer {
         let stats_focus = state.stats_focus.clone();
         let open_stats = state.open_stats.clone();
         let parent = self.parent.upgrade().expect("composer owner is alive");
+        let (host_catalog_ready, catalog_failures) = match parent.read(cx).host.as_ref() {
+            Some(host) => host
+                .sessions
+                .try_borrow()
+                .ok()
+                .and_then(|sessions| {
+                    sessions.get(&self.session).map(|active| {
+                        (
+                            active.bridge.catalog_ready(),
+                            active.bridge.catalog_failures(),
+                        )
+                    })
+                })
+                .unwrap_or_else(|| (false, Rc::clone(&self.catalog_failures))),
+            None => (true, Rc::clone(&self.catalog_failures)),
+        };
+        let catalog_available = self.connection == ConnectionState::Online
+            && !self.loading_models
+            && host_catalog_ready;
         let body_cap = parent.read(cx).composer_body_cap(
             window.viewport_size().height.into(),
             self.approval.is_some(),
@@ -1140,8 +1173,10 @@ impl Render for Composer {
                                             .child(div().flex_1())
                                             .child(ModelEffortControl {
                                                 models: Rc::clone(&self.models),
+                                                failures: catalog_failures,
                                                 preferred,
                                                 loading: self.loading_models,
+                                                catalog_available,
                                                 session: self.session.clone(),
                                                 generation: self.generation,
                                                 focus: menu_focus,
@@ -1188,11 +1223,17 @@ struct SelectEffort {
     selection: ModelSelection,
 }
 
+const MAX_MENU_FAILURE_ROWS: usize = 4;
+const MAX_MENU_FAILURE_PROVIDER_BYTES: usize = 24;
+const MAX_MENU_FAILURE_REASON_BYTES: usize = 56;
+
 #[derive(gpui_kit::IntoElement)]
 struct ModelEffortControl {
     models: Rc<Vec<CatalogModel>>,
+    failures: Rc<Vec<CatalogProviderFailure>>,
     preferred: Option<ModelSelection>,
     loading: bool,
+    catalog_available: bool,
     session: SessionKey,
     generation: u64,
     focus: FocusHandle,
@@ -1217,14 +1258,7 @@ impl ModelEffortControl {
                 }
                 .to_owned()
             },
-            |model| {
-                model_label(
-                    model,
-                    self.models
-                        .iter()
-                        .any(|other| other.route != model.route && other.name == model.name),
-                )
-            },
+            |model| trigger_model_label(model, &self.models),
         );
         let selected_effort = self
             .preferred
@@ -1252,8 +1286,10 @@ impl ModelEffortControl {
 impl RenderOnce for ModelEffortControl {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let label = self.trigger_label();
-        let disabled = self.models.is_empty();
+        let disabled = self.loading
+            || (self.models.is_empty() && self.failures.is_empty() && !self.catalog_available);
         let models = self.models;
+        let failures = self.failures;
         let preferred = self.preferred;
         let session = self.session;
         let generation = self.generation;
@@ -1266,88 +1302,239 @@ impl RenderOnce for ModelEffortControl {
             .disabled(disabled)
             .track_focus(&self.focus)
             .dropdown_menu(move |menu, window, cx| {
-                let model_rows = Rc::clone(&models);
-                let model_session = session.clone();
-                let selected_route = preferred.as_ref().map(|selection| selection.route.clone());
-                let checked_route = selected_route.clone();
-                let menu = menu.action_context(action_context.clone()).submenu(
-                    "Model",
-                    window,
-                    cx,
-                    move |menu, _, _| {
-                        let mut names = HashMap::new();
-                        for model in model_rows.iter() {
-                            *names.entry(model.name.as_str()).or_insert(0usize) += 1;
-                        }
-                        model_rows.iter().fold(menu, |menu, model| {
-                            menu.menu_with_check(
-                                model_label(model, names[model.name.as_str()] > 1),
-                                checked_route.as_ref() == Some(&model.route),
-                                Box::new(SelectModel {
-                                    session: model_session.clone(),
-                                    generation,
-                                    route: model.route.clone(),
-                                }),
-                            )
-                        })
-                    },
-                );
-                let Some(model) = selected_route
-                    .and_then(|route| models.iter().find(|model| model.route == route))
-                    .filter(|model| !model.efforts.is_empty())
-                else {
-                    return menu;
-                };
-                let selected_effort = preferred
-                    .as_ref()
-                    .and_then(|selection| selection.effort.clone())
-                    .or_else(|| model.default_effort.clone());
-                let route = model.route.clone();
-                let efforts = model.efforts.clone();
-                let has_default = model.default_effort.is_some();
-                let effort_session = session.clone();
-                menu.submenu("Effort", window, cx, move |menu, _, _| {
-                    let effort_action = |effort| {
-                        Box::new(SelectEffort {
-                            session: effort_session.clone(),
+                let mut menu = menu.action_context(action_context.clone());
+                if models.is_empty() {
+                    menu = menu
+                        .label("No available models")
+                        .label("Configure a provider and API key");
+                } else {
+                    let model_rows = Rc::clone(&models);
+                    let model_session = session.clone();
+                    let selected_route =
+                        preferred.as_ref().map(|selection| selection.route.clone());
+                    let checked_route = selected_route.clone();
+                    menu = menu.submenu("Model", window, cx, move |menu, _, _| {
+                        build_model_submenu(
+                            menu,
+                            &model_rows,
+                            checked_route.as_ref(),
+                            &model_session,
                             generation,
-                            selection: ModelSelection {
-                                route: route.clone(),
-                                effort,
-                            },
-                        })
-                    };
-                    let menu = if has_default {
-                        menu
-                    } else {
-                        menu.menu_with_check(
-                            "Default",
-                            selected_effort.is_none(),
-                            effort_action(None),
                         )
-                    };
-                    efforts.iter().fold(menu, |menu, effort| {
-                        menu.menu_with_check(
-                            effort.name.clone(),
-                            selected_effort.as_ref() == Some(&effort.id),
-                            effort_action(Some(effort.id.clone())),
-                        )
-                    })
-                })
+                    });
+                    if let Some(model) = selected_route
+                        .and_then(|route| models.iter().find(|model| model.route == route))
+                        .filter(|model| !model.efforts.is_empty())
+                    {
+                        let selected_effort = preferred
+                            .as_ref()
+                            .and_then(|selection| selection.effort.clone())
+                            .or_else(|| model.default_effort.clone());
+                        let route = model.route.clone();
+                        let efforts = model.efforts.clone();
+                        let has_default = model.default_effort.is_some();
+                        let effort_session = session.clone();
+                        menu = menu.submenu("Effort", window, cx, move |menu, _, _| {
+                            build_effort_submenu(
+                                menu,
+                                &route,
+                                &efforts,
+                                has_default,
+                                selected_effort.as_deref(),
+                                &effort_session,
+                                generation,
+                            )
+                        });
+                    }
+                }
+                append_catalog_failures(menu, &failures)
             })
             .on_open_change(move |open, window, cx| on_open_change(open, window, cx))
     }
 }
 
-fn model_label(model: &CatalogModel, duplicate: bool) -> String {
-    if duplicate {
+fn build_model_submenu(
+    mut menu: PopupMenu,
+    models: &[CatalogModel],
+    checked_route: Option<&ModelRoute>,
+    session: &SessionKey,
+    generation: u64,
+) -> PopupMenu {
+    for (group_index, (provider_label, entries)) in
+        group_models_by_provider(models).into_iter().enumerate()
+    {
+        if group_index > 0 {
+            menu = menu.separator();
+        }
+        menu = menu.label(provider_label);
+        let mut names = HashMap::new();
+        for model in &entries {
+            *names.entry(model.name.as_str()).or_insert(0usize) += 1;
+        }
+        for model in entries {
+            menu = menu.menu_with_check(
+                grouped_model_label(model, names[model.name.as_str()] > 1),
+                checked_route == Some(&model.route),
+                Box::new(SelectModel {
+                    session: session.clone(),
+                    generation,
+                    route: model.route.clone(),
+                }),
+            );
+        }
+    }
+    menu
+}
+
+fn build_effort_submenu(
+    menu: PopupMenu,
+    route: &ModelRoute,
+    efforts: &[metis::client::ModelEffort],
+    has_default: bool,
+    selected_effort: Option<&str>,
+    session: &SessionKey,
+    generation: u64,
+) -> PopupMenu {
+    let effort_action = |effort| {
+        Box::new(SelectEffort {
+            session: session.clone(),
+            generation,
+            selection: ModelSelection {
+                route: route.clone(),
+                effort,
+            },
+        })
+    };
+    let menu = if has_default {
+        menu
+    } else {
+        menu.menu_with_check("Default", selected_effort.is_none(), effort_action(None))
+    };
+    efforts.iter().fold(menu, |menu, effort| {
+        menu.menu_with_check(
+            effort.name.clone(),
+            selected_effort == Some(effort.id.as_str()),
+            effort_action(Some(effort.id.clone())),
+        )
+    })
+}
+
+fn append_catalog_failures(mut menu: PopupMenu, failures: &[CatalogProviderFailure]) -> PopupMenu {
+    if failures.is_empty() {
+        return menu;
+    }
+    menu = menu.separator().label(failure_count_label(failures.len()));
+    for failure in failures.iter().take(MAX_MENU_FAILURE_ROWS) {
+        menu = menu.label(format_failure_menu_label(failure));
+    }
+    if failures.len() > MAX_MENU_FAILURE_ROWS {
+        menu = menu.label(format!(
+            "+{} more failed",
+            failures.len() - MAX_MENU_FAILURE_ROWS
+        ));
+    }
+    menu
+}
+
+fn group_models_by_provider(models: &[CatalogModel]) -> Vec<(String, Vec<&CatalogModel>)> {
+    let mut groups: Vec<(String, String, Vec<&CatalogModel>)> = Vec::new();
+    for model in models {
+        if let Some((_, _, entries)) = groups
+            .iter_mut()
+            .find(|(provider_id, _, _)| provider_id == &model.route.provider)
+        {
+            entries.push(model);
+        } else {
+            groups.push((
+                model.route.provider.clone(),
+                model.provider_display_name().to_owned(),
+                vec![model],
+            ));
+        }
+    }
+    let mut display_counts: HashMap<String, usize> = HashMap::new();
+    for (_, display_name, _) in &groups {
+        *display_counts.entry(display_name.clone()).or_insert(0) += 1;
+    }
+    groups
+        .into_iter()
+        .map(|(provider_id, display_name, entries)| {
+            let header = if display_counts[&display_name] > 1 && display_name != provider_id {
+                format!("{display_name} ({provider_id})")
+            } else {
+                display_name
+            };
+            (header, entries)
+        })
+        .collect()
+}
+
+fn grouped_model_label(model: &CatalogModel, duplicate_in_provider: bool) -> String {
+    if duplicate_in_provider {
+        format!("{} · {}", model.name, model.route.model)
+    } else {
+        model.name.clone()
+    }
+}
+
+fn trigger_model_label(model: &CatalogModel, models: &[CatalogModel]) -> String {
+    let duplicate_name = models
+        .iter()
+        .any(|other| other.route != model.route && other.name == model.name);
+    if !duplicate_name {
+        return model.name.clone();
+    }
+    let provider_label = model.provider_display_name();
+    let duplicate_provider_label = models.iter().any(|other| {
+        other.route != model.route
+            && other.name == model.name
+            && other.provider_display_name() == provider_label
+    });
+    if duplicate_provider_label {
         format!(
             "{} · {}/{}",
             model.name, model.route.provider, model.route.model
         )
     } else {
-        model.name.clone()
+        format!("{} · {provider_label}", model.name)
     }
+}
+
+fn failure_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 provider failed".to_owned()
+    } else {
+        format!("{count} providers failed")
+    }
+}
+
+fn format_failure_menu_label(failure: &CatalogProviderFailure) -> String {
+    let provider = truncate_utf8(
+        &collapse_whitespace(failure.display_name()),
+        MAX_MENU_FAILURE_PROVIDER_BYTES,
+    );
+    let reason = truncate_utf8(
+        &collapse_whitespace(&failure.reason),
+        MAX_MENU_FAILURE_REASON_BYTES,
+    );
+    format!("{provider}: {reason}")
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut boundary = max_bytes;
+    while !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    let mut truncated = text[..boundary].trim_end().to_owned();
+    truncated.push('…');
+    truncated
 }
 
 fn render_stats(
