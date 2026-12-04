@@ -121,6 +121,13 @@ provider-config-smoke: _js-install
     cargo nextest run -p metis --no-default-features --lib client::tests::provider_config_
     cargo nextest run -p metis --no-default-features --test runtime provider_config_
 
+# Exercise provider-grouped model selector, unavailable default fallback, failure surfacing, and design lint
+model-selector-smoke:
+    cargo nextest run -p metis --lib client::tests::model_catalog_
+    cargo nextest run -p metis --bin metis workbench::session::host_bridge::tests session_menu_keyboard_maps_checked_submenus_and_model_default_effort model_selector_ unavailable_model_disables_send_instead_of_preserving_a_fake_capability
+    cargo nextest run -p metis --test workbench_popups workbench_popups_model_effort_menu_maps_checked_submenus_keyboard_and_focus
+    cargo run -q -p xtask -- design lint --deny-warnings
+
 # Run the full Host acceptance pipeline, then verify forwarded cwd, shared Host
 # ownership and close cleanup together with the HostAccess state regressions.
 desktop-single-instance-smoke: host-attach-smoke

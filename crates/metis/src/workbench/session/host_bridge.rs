@@ -5,7 +5,10 @@
 use std::{collections::VecDeque, rc::Rc};
 
 use metis::{
-    client::{ApprovalOutcome, CatalogModel, ClientResult, ModelCatalog, ModelSelection},
+    client::{
+        ApprovalOutcome, CatalogModel, CatalogProviderFailure, ClientResult, ModelCatalog,
+        ModelSelection,
+    },
     session_transport::{TransportCommand, TransportEvent},
 };
 use tokio::sync::mpsc;
@@ -45,7 +48,8 @@ enum CatalogState {
     Loading,
     Ready {
         models: Rc<Vec<CatalogModel>>,
-        default_selection: ModelSelection,
+        default_selection: Option<ModelSelection>,
+        failures: Rc<Vec<CatalogProviderFailure>>,
     },
 }
 
@@ -132,11 +136,12 @@ impl HostSessionBridge {
             && let CatalogState::Ready {
                 models,
                 default_selection,
+                ..
             } = &self.catalog
         {
             session.models = Rc::clone(models);
             if session.initial_selection.is_none() {
-                session.initial_selection = Some(default_selection.clone());
+                session.initial_selection.clone_from(default_selection);
             }
         }
         session.connection = if self.link == LinkState::Online {
@@ -152,6 +157,17 @@ impl HostSessionBridge {
 
     pub(super) fn take_notices(&mut self) -> Vec<String> {
         self.notices.drain(..).collect()
+    }
+
+    pub(super) fn catalog_ready(&self) -> bool {
+        matches!(self.catalog, CatalogState::Ready { .. })
+    }
+
+    pub(super) fn catalog_failures(&self) -> Rc<Vec<CatalogProviderFailure>> {
+        match &self.catalog {
+            CatalogState::Ready { failures, .. } => Rc::clone(failures),
+            CatalogState::Unavailable | CatalogState::Loading => Rc::default(),
+        }
     }
 
     pub(super) fn note_reconnect(&mut self) {
@@ -313,17 +329,20 @@ impl HostSessionBridge {
         self.dirty = true;
         match result {
             Ok(catalog) => {
-                if catalog.failed_providers > 0 {
-                    self.push_notice(format!(
-                        "The Host could not load models for {} provider(s).",
-                        catalog.failed_providers
-                    ));
-                } else if catalog.models.is_empty() {
-                    self.push_notice("The Host has no available models. Configure a model provider and reopen the Workbench.".to_owned());
+                if !catalog.failures.is_empty() {
+                    self.push_notice(format_catalog_failures_notice(&catalog.failures));
                 }
+                if catalog.models.is_empty() {
+                    self.push_notice(
+                        "The Host has no available models. Configure a model provider and API key."
+                            .to_owned(),
+                    );
+                }
+                let default_selection = resolve_catalog_default(&catalog);
                 self.catalog = CatalogState::Ready {
                     models: Rc::new(catalog.models),
-                    default_selection: catalog.default,
+                    default_selection,
+                    failures: Rc::new(catalog.failures),
                 };
             }
             Err(error) => {
@@ -501,6 +520,42 @@ impl HostSessionBridge {
     }
 }
 
+fn resolve_catalog_default(catalog: &ModelCatalog) -> Option<ModelSelection> {
+    if catalog
+        .models
+        .iter()
+        .any(|model| model.supports(&catalog.default))
+    {
+        return Some(catalog.default.clone());
+    }
+    catalog
+        .models
+        .iter()
+        .find(|model| model.route == catalog.default.route)
+        .or_else(|| catalog.models.first())
+        .map(CatalogModel::default_selection)
+}
+
+fn format_catalog_failures_notice(failures: &[CatalogProviderFailure]) -> String {
+    const MAX_DETAIL_PROVIDERS: usize = 3;
+    let count = failures.len();
+    let noun = if count == 1 { "provider" } else { "providers" };
+    let details = failures
+        .iter()
+        .take(MAX_DETAIL_PROVIDERS)
+        .map(|failure| format!("{}: {}", failure.display_name(), failure.reason))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if count > MAX_DETAIL_PROVIDERS {
+        format!(
+            "The Host could not load models for {count} {noun}: {details} (+{} more).",
+            count - MAX_DETAIL_PROVIDERS
+        )
+    } else {
+        format!("The Host could not load models for {count} {noun}: {details}.")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -667,7 +722,7 @@ mod tests {
                     }],
                     default_effort: None,
                 }],
-                failed_providers: 0,
+                failures: Vec::new(),
             })),
         );
     }
@@ -1130,5 +1185,285 @@ mod tests {
         assert_eq!(projection.connection, ConnectionState::Online);
         assert_eq!(projection.generation, 2);
         assert_eq!(projection.title, "Host session");
+    }
+
+    #[test]
+    fn unavailable_host_default_falls_back_to_first_available_model_and_allows_send() {
+        let mut fixture = fixture();
+        connect(&fixture);
+        send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
+        let fallback_route = ModelRoute {
+            provider: "0p3n41-official".to_owned(),
+            model: "gpt-4.1".to_owned(),
+        };
+        send(
+            &fixture,
+            TransportEvent::ModelCatalog(Ok(ModelCatalog {
+                default: ModelSelection {
+                    route: ModelRoute {
+                        provider: "deepseek-official".to_owned(),
+                        model: "deepseek-flash".to_owned(),
+                    },
+                    effort: None,
+                },
+                models: vec![CatalogModel {
+                    route: fallback_route.clone(),
+                    name: "GPT 4.1".to_owned(),
+                    provider_name: "0p3n41".to_owned(),
+                    efforts: vec![
+                        ModelEffort {
+                            id: "medium".to_owned(),
+                            name: "Medium".to_owned(),
+                        },
+                        ModelEffort {
+                            id: "high".to_owned(),
+                            name: "High".to_owned(),
+                        },
+                    ],
+                    default_effort: None,
+                }],
+                failures: vec![CatalogProviderFailure {
+                    provider: "deepseek-official".to_owned(),
+                    provider_name: Some("DeepSeek".to_owned()),
+                    reason: "missing API key".to_owned(),
+                }],
+            })),
+        );
+
+        let projection = fixture.bridge.borrow_mut().poll().expect("ready catalog");
+        let expected = ModelSelection {
+            route: fallback_route,
+            effort: Some("medium".to_owned()),
+        };
+        assert_eq!(projection.initial_selection, Some(expected.clone()));
+        assert_eq!(fixture.bridge.borrow().catalog_failures().len(), 1);
+        let notices = fixture.bridge.borrow_mut().take_notices();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("1 provider"));
+        assert!(notices[0].contains("DeepSeek: missing API key"));
+
+        assert_eq!(
+            send_intent(
+                &fixture,
+                SessionIntent::Send {
+                    session: session_key(),
+                    generation: 1,
+                    text: "hello fallback".to_owned(),
+                    selection: expected.clone(),
+                    retry_id: None,
+                }
+            ),
+            EffectResult::PromptSubmitted
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::Prompt { selection: Some(chosen), .. }) if chosen == expected
+        ));
+    }
+
+    #[test]
+    fn explicit_unavailable_session_selection_is_preserved_not_overwritten() {
+        let fixture = fixture();
+        connect(&fixture);
+        let explicit = ModelSelection {
+            route: ModelRoute {
+                provider: "retired-provider".to_owned(),
+                model: "retired-model".to_owned(),
+            },
+            effort: None,
+        };
+        let mut frame = snapshot(&[], -1);
+        frame["projections"]["values"]["modelSelection"] = json!({
+            "lastUsed": null,
+            "next": {
+                "provider": "retired-provider",
+                "model": "retired-model",
+            }
+        });
+        send(&fixture, TransportEvent::FollowFrame(frame));
+        offer_models(&fixture);
+
+        let projection = fixture.bridge.borrow_mut().poll().expect("session ready");
+        assert_eq!(projection.initial_selection, Some(explicit.clone()));
+        assert_eq!(
+            send_intent(
+                &fixture,
+                SessionIntent::Send {
+                    session: session_key(),
+                    generation: 1,
+                    text: "should stay blocked".to_owned(),
+                    selection: explicit,
+                    retry_id: None,
+                }
+            ),
+            EffectResult::Unavailable
+        );
+    }
+
+    #[test]
+    fn empty_catalog_with_provider_failures_surfaces_both_failure_details_and_configure_prompt() {
+        let fixture = fixture();
+        connect(&fixture);
+        send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
+        send(
+            &fixture,
+            TransportEvent::ModelCatalog(Ok(ModelCatalog {
+                default: ModelSelection {
+                    route: ModelRoute {
+                        provider: "deepseek-official".to_owned(),
+                        model: "deepseek-flash".to_owned(),
+                    },
+                    effort: None,
+                },
+                models: Vec::new(),
+                failures: vec![
+                    CatalogProviderFailure {
+                        provider: "deepseek-official".to_owned(),
+                        provider_name: Some("DeepSeek".to_owned()),
+                        reason: "missing API key".to_owned(),
+                    },
+                    CatalogProviderFailure {
+                        provider: "4nthr0p1c-official".to_owned(),
+                        provider_name: Some("4nthr0p1c".to_owned()),
+                        reason: "HTTP 401 unauthorized".to_owned(),
+                    },
+                ],
+            })),
+        );
+
+        let projection = fixture.bridge.borrow_mut().poll().expect("empty catalog");
+        assert!(projection.models.is_empty());
+        assert_eq!(projection.initial_selection, None);
+        assert!(fixture.bridge.borrow().catalog_ready());
+        assert_eq!(fixture.bridge.borrow().catalog_failures().len(), 2);
+
+        let notices = fixture.bridge.borrow_mut().take_notices();
+        assert_eq!(notices.len(), 2);
+        assert!(notices[0].contains("2 providers"));
+        assert!(notices[0].contains("DeepSeek: missing API key"));
+        assert!(notices[0].contains("4nthr0p1c: HTTP 401 unauthorized"));
+        assert!(notices[1].contains("no available models"));
+        assert!(notices[1].contains("Configure a model provider"));
+        assert!(notices[1].contains("API key"));
+        assert!(!notices[1].contains("reopen"));
+    }
+
+    fn shared_name_catalog(alpha_route: &ModelRoute, beta_route: &ModelRoute) -> ModelCatalog {
+        ModelCatalog {
+            default: ModelSelection {
+                route: beta_route.clone(),
+                effort: None,
+            },
+            models: vec![
+                CatalogModel {
+                    route: alpha_route.clone(),
+                    name: "Shared Model".to_owned(),
+                    provider_name: "Provider Alpha".to_owned(),
+                    efforts: vec![ModelEffort {
+                        id: "low".to_owned(),
+                        name: "Low".to_owned(),
+                    }],
+                    default_effort: Some("low".to_owned()),
+                },
+                CatalogModel {
+                    route: beta_route.clone(),
+                    name: "Shared Model".to_owned(),
+                    provider_name: "Provider Beta".to_owned(),
+                    efforts: Vec::new(),
+                    default_effort: None,
+                },
+            ],
+            failures: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn same_name_models_across_providers_disambiguate_by_route_and_empty_catalog_has_api_key_copy()
+    {
+        let mut fixture = fixture();
+        connect(&fixture);
+        assert!(!fixture.bridge.borrow().catalog_ready());
+        send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
+        let route = |provider: &str| ModelRoute {
+            provider: provider.to_owned(),
+            model: "shared-id".to_owned(),
+        };
+        let alpha_route = route("provider-alpha");
+        let beta_route = route("provider-beta");
+        let send_prompt = |text: &str, selection: ModelSelection| {
+            send_intent(
+                &fixture,
+                SessionIntent::Send {
+                    session: session_key(),
+                    generation: 1,
+                    text: text.to_owned(),
+                    selection,
+                    retry_id: None,
+                },
+            )
+        };
+        send(
+            &fixture,
+            TransportEvent::ModelCatalog(Ok(shared_name_catalog(&alpha_route, &beta_route))),
+        );
+
+        let projection = fixture.bridge.borrow_mut().poll().expect("catalog ready");
+        assert!(fixture.bridge.borrow().catalog_ready());
+        assert!(fixture.bridge.borrow().catalog_failures().is_empty());
+        assert_eq!(
+            projection.initial_selection,
+            Some(ModelSelection {
+                route: beta_route.clone(),
+                effort: None,
+            })
+        );
+        // Provider Beta has no efforts, so a route-specific effort check rejects it
+        // even though Provider Alpha advertises the same model name and id.
+        let invalid_beta = ModelSelection {
+            route: beta_route,
+            effort: Some("low".to_owned()),
+        };
+        assert_eq!(
+            send_prompt("invalid beta effort", invalid_beta),
+            EffectResult::Unavailable
+        );
+        let alpha_selection = ModelSelection {
+            route: alpha_route,
+            effort: Some("low".to_owned()),
+        };
+        assert_eq!(
+            send_prompt("alpha route", alpha_selection.clone()),
+            EffectResult::PromptSubmitted
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::Prompt { selection: Some(chosen), .. })
+                if chosen == alpha_selection
+        ));
+
+        send(
+            &fixture,
+            TransportEvent::ModelCatalog(Ok(ModelCatalog {
+                default: selection(None),
+                models: Vec::new(),
+                failures: Vec::new(),
+            })),
+        );
+        let empty = fixture.bridge.borrow_mut().poll().expect("empty catalog");
+        assert!(empty.models.is_empty());
+        assert!(fixture.bridge.borrow().catalog_ready());
+        assert!(fixture.bridge.borrow().catalog_failures().is_empty());
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_notices(),
+            vec!["The Host has no available models. Configure a model provider and API key."]
+        );
+
+        send(
+            &fixture,
+            TransportEvent::ModelCatalog(Err(ClientError::ConnectionClosed)),
+        );
+        fixture.bridge.borrow_mut().poll();
+        assert!(!fixture.bridge.borrow().catalog_ready());
+        assert!(fixture.bridge.borrow().catalog_failures().is_empty());
     }
 }

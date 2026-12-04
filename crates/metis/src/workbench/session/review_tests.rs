@@ -468,3 +468,138 @@ fn action_availability_requires_a_valid_model() {
         None
     );
 }
+
+fn narrow_selector_preview() -> WorkbenchProjection {
+    let mut projection = preview();
+    let alpha_route = ModelRoute {
+        provider: "provider-alpha".to_owned(),
+        model: "shared-id".to_owned(),
+    };
+    let beta_route = ModelRoute {
+        provider: "provider-beta".to_owned(),
+        model: "shared-id".to_owned(),
+    };
+    projection.sessions[0].models = Rc::new(vec![
+        CatalogModel {
+            route: alpha_route.clone(),
+            name: "Shared Model".to_owned(),
+            provider_name: "Provider Alpha".to_owned(),
+            efforts: vec![ModelEffort {
+                id: "high".to_owned(),
+                name: "High".to_owned(),
+            }],
+            default_effort: Some("high".to_owned()),
+        },
+        CatalogModel {
+            route: beta_route,
+            name: "Shared Model".to_owned(),
+            provider_name: "Provider Beta".to_owned(),
+            efforts: Vec::new(),
+            default_effort: None,
+        },
+    ]);
+    projection.sessions[0].initial_selection = Some(ModelSelection {
+        route: alpha_route,
+        effort: Some("high".to_owned()),
+    });
+    projection
+}
+
+#[gpui_kit::test]
+fn model_selector_with_failures_stays_within_narrow_scaled_window(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview_at_scaled(cx, narrow_selector_preview(), 860., 680., 1.25);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .unwrap();
+    let focus = composer.read_with(&cx, super::composer::Composer::menu_focus);
+    let failure = |provider: &str, name: &str, reason: &str| CatalogProviderFailure {
+        provider: provider.to_owned(),
+        provider_name: Some(name.to_owned()),
+        reason: reason.to_owned(),
+    };
+    composer.update(&mut cx, |composer, cx| {
+        composer.set_catalog_failures(
+            vec![failure(
+                "deepseek-official",
+                "DeepSeek",
+                "A very long provider failure explanation that must be truncated cleanly before it can overflow narrow windows",
+            )],
+            cx,
+        );
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        let trigger = window.find("model-effort").bounds();
+        let composer_bounds = window.find("session-composer-region").bounds();
+        assert!(
+            trigger.right() <= composer_bounds.right() + px(1.),
+            "model selector overflows composer: {trigger:?} vs {composer_bounds:?}"
+        );
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let menu = window.within("popup-menu");
+        assert_eq!(menu.find(3usize).label(), Some("1 provider failed"));
+        let failure_item = menu.find(4usize);
+        let failure_label = failure_item.label().expect("bounded failure label");
+        assert!(failure_label.starts_with("DeepSeek: "));
+        assert!(failure_label.ends_with('…'));
+        let menu_bounds = window.find("popup-menu").bounds();
+        assert!(
+            menu_bounds.right() <= px(860.),
+            "popup menu overflows narrow window: {menu_bounds:?}"
+        );
+        window.press("escape", cx);
+    });
+    settle(&mut cx);
+
+    // Collapsing embedded newlines, bounding long provider names, and capping
+    // visible failure rows to four keeps the menu readable in narrow windows.
+    composer.update(&mut cx, |composer, cx| {
+        composer.set_catalog_failures(
+            vec![
+                failure(
+                    "custom-overflow-provider",
+                    "Very Long\nCustom\r\nGateway Provider Name Exceeding Limit",
+                    "First line\r\n  second line with a long explanation that must be truncated cleanly",
+                ),
+                failure("provider-2", "Provider Two", "timeout"),
+                failure("provider-3", "Provider Three", "HTTP 503"),
+                failure("provider-4", "Provider Four", "invalid token"),
+                failure("provider-5", "Provider Five", "rate limited"),
+                failure("provider-6", "Provider Six", "DNS error"),
+            ],
+            cx,
+        );
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let menu = window.within("popup-menu");
+        assert_eq!(menu.find(3usize).label(), Some("6 providers failed"));
+        let first_failure_item = menu.find(4usize);
+        let first_failure = first_failure_item.label().expect("bounded first failure");
+        assert!(!first_failure.contains('\n'));
+        assert!(!first_failure.contains('\r'));
+        let (provider, reason) = first_failure
+            .split_once(": ")
+            .expect("provider: reason failure format");
+        assert!(provider.ends_with('…'));
+        assert!(reason.starts_with("First line second line"));
+        assert!(reason.ends_with('…'));
+        assert_eq!(menu.find(8usize).label(), Some("+2 more failed"));
+        assert!(menu.try_find(9usize).is_none());
+        let menu_bounds = window.find("popup-menu").bounds();
+        assert!(
+            menu_bounds.right() <= px(860.),
+            "popup menu with capped failures overflows narrow window: {menu_bounds:?}"
+        );
+        window.press("escape", cx);
+    });
+}

@@ -170,6 +170,48 @@ impl CatalogModel {
                 .as_ref()
                 .is_none_or(|id| self.efforts.iter().any(|effort| &effort.id == id))
     }
+
+    /// Human-facing provider label, falling back to the route provider id.
+    #[must_use]
+    pub fn provider_display_name(&self) -> &str {
+        if self.provider_name.is_empty() {
+            self.route.provider.as_str()
+        } else {
+            self.provider_name.as_str()
+        }
+    }
+
+    /// Build a valid default selection for this model, preferring its advertised
+    /// default effort and falling back to its first effort.
+    #[must_use]
+    pub fn default_selection(&self) -> ModelSelection {
+        ModelSelection {
+            route: self.route.clone(),
+            effort: self
+                .default_effort
+                .clone()
+                .or_else(|| self.efforts.first().map(|effort| effort.id.clone())),
+        }
+    }
+}
+
+/// One provider whose model catalog lookup failed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogProviderFailure {
+    pub provider: String,
+    pub provider_name: Option<String>,
+    pub reason: String,
+}
+
+impl CatalogProviderFailure {
+    /// Human-facing provider label, falling back to the provider id.
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        self.provider_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(self.provider.as_str())
+    }
 }
 
 /// Host-wide model availability at the time of the read. The configured default
@@ -178,7 +220,15 @@ impl CatalogModel {
 pub struct ModelCatalog {
     pub default: ModelSelection,
     pub models: Vec<CatalogModel>,
-    pub failed_providers: usize,
+    pub failures: Vec<CatalogProviderFailure>,
+}
+
+impl ModelCatalog {
+    /// Number of providers whose model catalog lookup failed.
+    #[must_use]
+    pub fn failed_providers(&self) -> usize {
+        self.failures.len()
+    }
 }
 
 /// Redacted status of one Host credential reference (`credentials/describe`).
@@ -583,7 +633,10 @@ impl DshClient {
 
     /// Read the Host's routable model and reasoning-effort catalog.
     pub async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
-        parse_model_catalog(&self.rpc("session/modelCatalog", json!({})).await?)
+        parse_model_catalog_with_sensitive(
+            &self.rpc("session/modelCatalog", json!({})).await?,
+            &self.sensitive,
+        )
     }
 
     /// Describe one batch of Host credential references (masked metadata only).
@@ -1303,14 +1356,27 @@ fn remote_failure(value: &Value, sensitive: &Sensitive) -> ClientResult<ClientEr
 }
 
 const INVALID_MODEL_CATALOG: ClientError = ClientError::Protocol("invalid Host model catalog");
+const MAX_CATALOG_FAILURE_NAME_BYTES: usize = 128;
+const MAX_CATALOG_FAILURE_REASON_BYTES: usize = 256;
+const DEFAULT_CATALOG_FAILURE_REASON: &str = "Failed to load models";
 
+#[cfg(test)]
 fn parse_model_catalog(value: &Value) -> ClientResult<ModelCatalog> {
+    parse_model_catalog_with_sensitive(value, &Sensitive::new(&[]))
+}
+
+fn parse_model_catalog_with_sensitive(
+    value: &Value,
+    sensitive: &Sensitive,
+) -> ClientResult<ModelCatalog> {
     let default = parse_model_selection(&value["default"])?;
     let groups = value["groups"].as_array().ok_or(INVALID_MODEL_CATALOG)?;
-    let failed_providers = value["failures"]
+    let failures = value["failures"]
         .as_array()
         .ok_or(INVALID_MODEL_CATALOG)?
-        .len();
+        .iter()
+        .map(|entry| parse_catalog_failure(entry, sensitive))
+        .collect::<ClientResult<Vec<_>>>()?;
     let mut routes = HashSet::new();
     let mut models = Vec::new();
     for group in groups {
@@ -1340,8 +1406,122 @@ fn parse_model_catalog(value: &Value) -> ClientResult<ModelCatalog> {
     Ok(ModelCatalog {
         default,
         models,
-        failed_providers,
+        failures,
     })
+}
+
+fn parse_catalog_failure(
+    value: &Value,
+    sensitive: &Sensitive,
+) -> ClientResult<CatalogProviderFailure> {
+    let entry = value.as_object().ok_or(INVALID_MODEL_CATALOG)?;
+    let provider = first_non_empty_str(entry, &["id", "provider"])
+        .map(|id| sanitize_catalog_text(id, sensitive, MAX_CATALOG_FAILURE_NAME_BYTES))
+        .filter(|id| !id.is_empty())
+        .ok_or(INVALID_MODEL_CATALOG)?;
+    let provider_name = first_non_empty_str(entry, &["name", "providerName"])
+        .map(|name| sanitize_catalog_text(name, sensitive, MAX_CATALOG_FAILURE_NAME_BYTES))
+        .filter(|name| !name.is_empty());
+    let reason = first_non_empty_str(entry, &["message", "error", "reason", "code"])
+        .map(|text| sanitize_catalog_text(text, sensitive, MAX_CATALOG_FAILURE_REASON_BYTES))
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| DEFAULT_CATALOG_FAILURE_REASON.to_owned());
+    Ok(CatalogProviderFailure {
+        provider,
+        provider_name,
+        reason,
+    })
+}
+
+fn first_non_empty_str<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        object
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn sanitize_catalog_text(text: &str, sensitive: &Sensitive, max_bytes: usize) -> String {
+    let redacted = redact_catalog_secrets(&sensitive.redact(text));
+    let mut normalized = redacted
+        .split(|ch: char| ch.is_whitespace() || ch.is_control())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.len() > max_bytes {
+        let mut boundary = max_bytes;
+        while !normalized.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        normalized.truncate(boundary);
+        normalized.push('…');
+    }
+    normalized
+}
+
+fn redact_catalog_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+    let mut scan = 0;
+    while scan < input.len() {
+        if let Some((secret_start, secret_end)) =
+            match_query_key_secret(input, scan).or_else(|| match_google_api_key(bytes, scan))
+        {
+            output.push_str(&input[cursor..secret_start]);
+            output.push_str("[REDACTED]");
+            cursor = secret_end;
+            scan = secret_end;
+            continue;
+        }
+        let ch = input[scan..].chars().next().expect("valid UTF-8 char");
+        scan += ch.len_utf8();
+    }
+    output.push_str(&input[cursor..]);
+    output
+}
+
+fn match_query_key_secret(input: &str, index: usize) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    if !matches!(bytes.get(index), Some(b'?' | b'&')) {
+        return None;
+    }
+    if !bytes
+        .get(index + 1..index + 5)
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(b"key="))
+    {
+        return None;
+    }
+    let value_start = index + 5;
+    let mut end = value_start;
+    for (offset, ch) in input[value_start..].char_indices() {
+        if ch.is_whitespace() || ch.is_control() || matches!(ch, '&' | '"' | '\'') {
+            break;
+        }
+        end = value_start + offset + ch.len_utf8();
+    }
+    (end > value_start).then_some((value_start, end))
+}
+
+fn match_google_api_key(bytes: &[u8], index: usize) -> Option<(usize, usize)> {
+    const MIN_SUFFIX_LEN: usize = 20;
+    let boundary_before = index == 0
+        || !(bytes[index - 1].is_ascii_alphanumeric() || matches!(bytes[index - 1], b'_' | b'-'));
+    if !boundary_before || bytes.get(index..index + 4) != Some(b"AIza") {
+        return None;
+    }
+    let mut end = index + 4;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+    {
+        end += 1;
+    }
+    (end - (index + 4) >= MIN_SUFFIX_LEN).then_some((index, end))
 }
 
 fn parse_reasoning(value: &Value) -> ClientResult<(Vec<ModelEffort>, Option<String>)> {
@@ -3136,5 +3316,177 @@ mod tests {
                 ]
             })
         );
+    }
+
+    #[test]
+    fn model_catalog_parses_provider_groups_and_structured_failures() {
+        let catalog = parse_model_catalog(&json!({
+            "default": {
+                "provider": "deepseek-official",
+                "model": "deepseek-chat"
+            },
+            "groups": [
+                {
+                    "id": "provider-a",
+                    "name": "Provider Alpha",
+                    "models": [
+                        {
+                            "id": "shared-id",
+                            "name": "Shared Model",
+                            "reasoning": {
+                                "efforts": [
+                                    { "id": "low", "name": "Low" },
+                                    { "id": "high", "name": "High" }
+                                ],
+                                "defaultEffort": "low"
+                            }
+                        }
+                    ]
+                },
+                {
+                    "id": "provider-b",
+                    "name": "Provider Beta",
+                    "models": [
+                        {
+                            "id": "shared-id",
+                            "name": "Shared Model"
+                        }
+                    ]
+                }
+            ],
+            "failures": [
+                {
+                    "id": "deepseek-official",
+                    "name": "DeepSeek",
+                    "message": "missing API key"
+                },
+                {
+                    "provider": "custom-gw",
+                    "providerName": "Custom Gateway",
+                    "reason": "connection refused"
+                },
+                {
+                    "id": "minimal-provider"
+                }
+            ]
+        }))
+        .expect("valid model catalog");
+
+        assert_eq!(catalog.models.len(), 2);
+        assert_eq!(catalog.models[0].route.provider, "provider-a");
+        assert_eq!(catalog.models[0].provider_display_name(), "Provider Alpha");
+        assert_eq!(
+            catalog.models[0].default_selection(),
+            ModelSelection {
+                route: ModelRoute {
+                    provider: "provider-a".to_owned(),
+                    model: "shared-id".to_owned(),
+                },
+                effort: Some("low".to_owned()),
+            }
+        );
+        assert_eq!(catalog.models[1].route.provider, "provider-b");
+        assert_eq!(catalog.models[1].provider_display_name(), "Provider Beta");
+        assert_eq!(catalog.models[1].default_selection().effort, None);
+
+        assert_eq!(catalog.failed_providers(), 3);
+        assert_eq!(
+            catalog.failures,
+            vec![
+                CatalogProviderFailure {
+                    provider: "deepseek-official".to_owned(),
+                    provider_name: Some("DeepSeek".to_owned()),
+                    reason: "missing API key".to_owned(),
+                },
+                CatalogProviderFailure {
+                    provider: "custom-gw".to_owned(),
+                    provider_name: Some("Custom Gateway".to_owned()),
+                    reason: "connection refused".to_owned(),
+                },
+                CatalogProviderFailure {
+                    provider: "minimal-provider".to_owned(),
+                    provider_name: None,
+                    reason: DEFAULT_CATALOG_FAILURE_REASON.to_owned(),
+                },
+            ]
+        );
+        assert_eq!(catalog.failures[0].display_name(), "DeepSeek");
+        assert_eq!(catalog.failures[2].display_name(), "minimal-provider");
+    }
+
+    #[test]
+    fn model_catalog_redacts_and_bounds_provider_failure_reasons() {
+        let secrets = sensitive();
+        let echoed_key = "sk-catalogFailureSecret987654321";
+        let gemini_key = "AIzaSyD0123456789abcdefghij0123456789AB";
+        let query_secret = "geminiQuerySecret12345";
+        let long_tail = "界".repeat(MAX_CATALOG_FAILURE_REASON_BYTES);
+        let catalog = parse_model_catalog_with_sensitive(
+            &json!({
+                "default": { "provider": "deepseek-official", "model": "deepseek-chat" },
+                "groups": [],
+                "failures": [
+                    {
+                        "id": "gateway-a",
+                        "name": "Gateway\n  Alpha",
+                        "message": format!("auth failed\r\n\tfor token secret-token with {echoed_key}\x07")
+                    },
+                    {
+                        "id": "gateway-b",
+                        "name": "Gateway Beta",
+                        "message": long_tail
+                    },
+                    {
+                        "id": "   ",
+                        "provider": format!("gemini\r\n{gemini_key}\x00?key={query_secret}&alt=json"),
+                        "message": "   ",
+                        "reason": format!(
+                            "HTTP 401\n\tfrom https://generativelanguage.googleapis.com/v1beta/models?key={query_secret}&alt=json and https://example.test/models?v=1&key={query_secret} ({gemini_key})"
+                        )
+                    },
+                    {
+                        "id": "fallback-provider",
+                        "message": "  ",
+                        "reason": "HTTP 401\r\n  upstream\tdenied"
+                    }
+                ]
+            }),
+            &secrets,
+        )
+        .expect("valid catalog with failures");
+
+        assert_eq!(catalog.failures.len(), 4);
+        let first = &catalog.failures[0];
+        assert_eq!(first.provider_name.as_deref(), Some("Gateway Alpha"));
+        assert!(!first.reason.contains("secret-token"), "{}", first.reason);
+        assert!(!first.reason.contains(echoed_key), "{}", first.reason);
+        assert!(!first.reason.contains('\n'), "{}", first.reason);
+        assert!(!first.reason.contains('\r'), "{}", first.reason);
+        assert!(!first.reason.contains('\x07'), "{}", first.reason);
+        assert!(first.reason.contains("[redacted]"), "{}", first.reason);
+
+        let second = &catalog.failures[1];
+        assert!(second.reason.len() <= MAX_CATALOG_FAILURE_REASON_BYTES + '…'.len_utf8());
+        assert!(second.reason.ends_with('…'));
+
+        let third = &catalog.failures[2];
+        assert_eq!(third.provider, "gemini [REDACTED] ?key=[REDACTED]&alt=json");
+        assert_eq!(third.display_name(), third.provider.as_str());
+        assert!(!third.provider.contains(gemini_key), "{}", third.provider);
+        assert!(!third.provider.contains(query_secret), "{}", third.provider);
+        assert!(!third.provider.contains('\n'), "{}", third.provider);
+        assert!(!third.provider.contains('\r'), "{}", third.provider);
+        assert!(!third.provider.contains('\x00'), "{}", third.provider);
+        assert_eq!(
+            third.reason,
+            "HTTP 401 from https://generativelanguage.googleapis.com/v1beta/models?key=[REDACTED]&alt=json and https://example.test/models?v=1&key=[REDACTED] ([REDACTED])"
+        );
+        assert!(!third.reason.contains(gemini_key), "{}", third.reason);
+        assert!(!third.reason.contains(query_secret), "{}", third.reason);
+        assert!(!third.reason.contains('\n'), "{}", third.reason);
+
+        let fourth = &catalog.failures[3];
+        assert_eq!(fourth.provider, "fallback-provider");
+        assert_eq!(fourth.reason, "HTTP 401 upstream denied");
     }
 }
