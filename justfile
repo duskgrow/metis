@@ -121,6 +121,11 @@ provider-config-smoke: _js-install
     cargo nextest run -p metis --no-default-features --lib client::tests::provider_config_
     cargo nextest run -p metis --no-default-features --test runtime provider_config_
 
+# Exercise a live provider end-to-end (opt-in; skips with usage instructions when unconfigured)
+real-model-smoke: _js-install
+    pnpm --filter @metis/dsh-host build
+    cargo nextest run -p metis --no-default-features --test runtime --run-ignored ignored-only --no-capture real_model_
+
 # Exercise provider-grouped model selector, unavailable default fallback, failure surfacing, and design lint
 model-selector-smoke:
     cargo nextest run -p metis --lib client::tests::model_catalog_
