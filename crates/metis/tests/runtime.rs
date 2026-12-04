@@ -4423,19 +4423,615 @@ async fn approval_fixture_round_trip_without_model() {
     runtime.shutdown().expect("stop approval fixture Host");
 }
 
+const REAL_MODEL_PROVIDER_ENV: &str = "METIS_REAL_MODEL_PROVIDER";
+const REAL_MODEL_ID_ENV: &str = "METIS_REAL_MODEL_ID";
+const REAL_MODEL_API_KEY_ENV: &str = "METIS_REAL_MODEL_API_KEY";
+const REAL_MODEL_API_KEY_ENV_VAR: &str = "METIS_REAL_MODEL_API_KEY_ENV";
+const REAL_MODEL_BASE_URL_ENV: &str = "METIS_REAL_MODEL_BASE_URL";
+const REAL_MODEL_API_ENV: &str = "METIS_REAL_MODEL_API";
+
+fn builtin_provider_api_key_env(provider: &str) -> Option<&'static str> {
+    match provider {
+        "openai" => Some("OPENAI_API_KEY"),
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "google" => Some("GEMINI_API_KEY"),
+        "deepseek-official" => Some("DEEPSEEK_API_KEY"),
+        _ => None,
+    }
+}
+
+fn is_builtin_real_model_provider(provider: &str) -> bool {
+    builtin_provider_api_key_env(provider).is_some()
+}
+
+fn is_valid_credential_ref_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn non_empty_lookup(lookup: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    lookup(name)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn real_model_usage_guide() -> String {
+    [
+        "Usage: configure a real provider and run `just real-model-smoke`:",
+        "  OpenAI:",
+        "    METIS_REAL_MODEL_PROVIDER=openai METIS_REAL_MODEL_ID=gpt-4o-mini OPENAI_API_KEY=... just real-model-smoke",
+        "  Anthropic:",
+        "    METIS_REAL_MODEL_PROVIDER=anthropic METIS_REAL_MODEL_ID=claude-3-5-haiku-latest ANTHROPIC_API_KEY=... just real-model-smoke",
+        "  Google Gemini:",
+        "    METIS_REAL_MODEL_PROVIDER=google METIS_REAL_MODEL_ID=gemini-2.5-flash GEMINI_API_KEY=... just real-model-smoke",
+        "  OpenAI-compatible gateway:",
+        "    METIS_REAL_MODEL_PROVIDER=my-gateway METIS_REAL_MODEL_ID=my-model METIS_REAL_MODEL_BASE_URL=https://gateway.example.com/v1 METIS_REAL_MODEL_API_KEY=... just real-model-smoke",
+        "    (optional: METIS_REAL_MODEL_API=openai-completions, METIS_REAL_MODEL_API_KEY_ENV=MY_GATEWAY_API_KEY)",
+        "  DeepSeek API key:",
+        "    METIS_REAL_MODEL_PROVIDER=deepseek-official METIS_REAL_MODEL_ID=deepseek-chat DEEPSEEK_API_KEY=... just real-model-smoke",
+    ]
+    .join("\n")
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RealModelTestConfig {
+    provider: String,
+    model: String,
+    api_key_env: String,
+    api_key: String,
+    base_url: Option<String>,
+    api: Option<String>,
+}
+
+impl std::fmt::Debug for RealModelTestConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealModelTestConfig")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("api_key_env", &self.api_key_env)
+            .field("api_key", &"[REDACTED]")
+            .field("base_url", &self.base_url)
+            .field("api", &self.api)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RealModelSkip {
+    missing: Vec<String>,
+    usage: String,
+}
+
+impl std::fmt::Display for RealModelSkip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "real-model-smoke: skipped (incomplete configuration)")?;
+        for item in &self.missing {
+            writeln!(f, "  - {item}")?;
+        }
+        write!(f, "{}", self.usage)
+    }
+}
+
+impl RealModelTestConfig {
+    fn from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, RealModelSkip> {
+        let provider = non_empty_lookup(&lookup, REAL_MODEL_PROVIDER_ENV);
+        let model = non_empty_lookup(&lookup, REAL_MODEL_ID_ENV);
+        let explicit_api_key = non_empty_lookup(&lookup, REAL_MODEL_API_KEY_ENV);
+        let custom_api_key_env = non_empty_lookup(&lookup, REAL_MODEL_API_KEY_ENV_VAR);
+        let base_url = non_empty_lookup(&lookup, REAL_MODEL_BASE_URL_ENV);
+        let explicit_api = non_empty_lookup(&lookup, REAL_MODEL_API_ENV);
+
+        let mut missing = Vec::new();
+        if provider.is_none() {
+            missing.push(
+                "METIS_REAL_MODEL_PROVIDER is required (e.g. openai, anthropic, google, deepseek-official, or a custom provider id; no provider is assumed by default)".to_owned(),
+            );
+        }
+        if model.is_none() {
+            missing.push(
+                "METIS_REAL_MODEL_ID is required (e.g. gpt-4o-mini, claude-3-5-haiku-latest, gemini-2.5-flash, deepseek-chat)".to_owned(),
+            );
+        }
+        let valid_custom_key_env = match &custom_api_key_env {
+            Some(env_name) if is_valid_credential_ref_name(env_name) => Some(env_name.clone()),
+            Some(env_name) => {
+                missing.push(format!(
+                    "METIS_REAL_MODEL_API_KEY_ENV must be a valid env var name (got {env_name:?})"
+                ));
+                None
+            }
+            None => None,
+        };
+        let resolved_key_env = valid_custom_key_env.or_else(|| {
+            provider
+                .as_deref()
+                .and_then(builtin_provider_api_key_env)
+                .map(str::to_owned)
+        });
+        let api_key = explicit_api_key.or_else(|| {
+            resolved_key_env
+                .as_deref()
+                .and_then(|env_name| non_empty_lookup(&lookup, env_name))
+        });
+        if api_key.is_none() {
+            match (&provider, &resolved_key_env) {
+                (_, Some(env_name)) => missing.push(format!(
+                    "API key is required: set {REAL_MODEL_API_KEY_ENV} or {env_name}"
+                )),
+                (Some(_), None) => missing.push(format!(
+                    "API key is required: set {REAL_MODEL_API_KEY_ENV} (or set {REAL_MODEL_API_KEY_ENV_VAR} and export that variable)"
+                )),
+                (None, None) => missing.push(format!(
+                    "API key is required: set {REAL_MODEL_API_KEY_ENV} or the provider's standard API key env var"
+                )),
+            }
+        }
+        if let Some(provider_id) = &provider
+            && !is_builtin_real_model_provider(provider_id)
+            && base_url.is_none()
+        {
+            missing.push(format!(
+                "{REAL_MODEL_BASE_URL_ENV} is required for custom OpenAI-compatible provider {provider_id:?}"
+            ));
+        }
+        if !missing.is_empty() {
+            return Err(RealModelSkip {
+                missing,
+                usage: real_model_usage_guide(),
+            });
+        }
+
+        let provider = provider.expect("validated provider");
+        let model = model.expect("validated model");
+        let api_key = api_key.expect("validated api key");
+        let api_key_env = resolved_key_env.unwrap_or_else(|| REAL_MODEL_API_KEY_ENV.to_owned());
+        let api = if provider == "deepseek-official" {
+            None
+        } else if is_builtin_real_model_provider(&provider) {
+            explicit_api
+        } else {
+            Some(explicit_api.unwrap_or_else(|| "openai-completions".to_owned()))
+        };
+
+        Ok(Self {
+            provider,
+            model,
+            api_key_env,
+            api_key,
+            base_url,
+            api,
+        })
+    }
+
+    fn settings_namespace(&self) -> &'static str {
+        if self.provider == "deepseek-official" {
+            "llm-deepseek"
+        } else {
+            "llm-pi-ai"
+        }
+    }
+
+    fn provider_settings_patch(&self) -> serde_json::Value {
+        if self.provider == "deepseek-official" {
+            let mut patch = serde_json::Map::new();
+            patch.insert(
+                "apiKeyEnv".to_owned(),
+                serde_json::Value::String(self.api_key_env.clone()),
+            );
+            if let Some(base_url) = &self.base_url {
+                patch.insert(
+                    "baseURL".to_owned(),
+                    serde_json::Value::String(base_url.clone()),
+                );
+            }
+            patch.insert(
+                "models".to_owned(),
+                serde_json::json!([{ "id": self.model }]),
+            );
+            return serde_json::Value::Object(patch);
+        }
+
+        let mut provider_cfg = serde_json::Map::new();
+        provider_cfg.insert(
+            "apiKeyEnv".to_owned(),
+            serde_json::Value::String(self.api_key_env.clone()),
+        );
+        if let Some(api) = &self.api {
+            provider_cfg.insert("api".to_owned(), serde_json::Value::String(api.clone()));
+        }
+        if let Some(base_url) = &self.base_url {
+            provider_cfg.insert(
+                "baseURL".to_owned(),
+                serde_json::Value::String(base_url.clone()),
+            );
+        }
+        provider_cfg.insert(
+            "models".to_owned(),
+            serde_json::json!([{ "id": self.model }]),
+        );
+
+        let mut providers = serde_json::Map::new();
+        providers.insert(
+            self.provider.clone(),
+            serde_json::Value::Object(provider_cfg),
+        );
+        serde_json::json!({ "providers": providers })
+    }
+
+    fn default_model_patch(&self) -> serde_json::Value {
+        serde_json::json!({
+            "provider": self.provider,
+            "model": self.model,
+        })
+    }
+
+    fn summary_line(&self) -> String {
+        format!(
+            "real-model-smoke: provider={} model={}",
+            self.provider, self.model
+        )
+    }
+}
+
+async fn apply_real_model_config(client: &DshClient, config: &RealModelTestConfig) {
+    client
+        .set_credential(&config.api_key_env, &config.api_key)
+        .await
+        .unwrap_or_else(|_| panic!("failed to store credential ref {}", config.api_key_env));
+    client
+        .update_settings(
+            config.settings_namespace(),
+            config.provider_settings_patch(),
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| {
+            panic!(
+                "failed to update {} settings for provider {}: {err}",
+                config.settings_namespace(),
+                config.provider
+            )
+        });
+    client
+        .update_settings("agent-default-model", config.default_model_patch(), None)
+        .await
+        .unwrap_or_else(|err| panic!("failed to update agent-default-model: {err}"));
+
+    let catalog = client
+        .model_catalog()
+        .await
+        .unwrap_or_else(|err| panic!("failed to read model_catalog: {err}"));
+    assert_eq!(
+        catalog.default.route.provider, config.provider,
+        "configured default provider did not take effect"
+    );
+    assert_eq!(
+        catalog.default.route.model, config.model,
+        "configured default model did not take effect"
+    );
+    assert!(
+        catalog.models.iter().any(|entry| {
+            entry.route.provider == config.provider && entry.route.model == config.model
+        }),
+        "configured route ({}, {}) absent from model_catalog",
+        config.provider,
+        config.model
+    );
+    eprintln!("{}", config.summary_line());
+}
+
+#[test]
+fn real_model_config_parses_builtin_and_custom_providers() {
+    let from_map = |entries: &[(&str, &str)]| {
+        RealModelTestConfig::from_env(|name| {
+            entries
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+    };
+
+    let openai = from_map(&[
+        (REAL_MODEL_PROVIDER_ENV, "openai"),
+        (REAL_MODEL_ID_ENV, "gpt-4o-mini"),
+        ("OPENAI_API_KEY", "sk-openai-test-key"),
+    ])
+    .expect("parse openai config");
+    assert_eq!(openai.provider, "openai");
+    assert_eq!(openai.model, "gpt-4o-mini");
+    assert_eq!(openai.api_key_env, "OPENAI_API_KEY");
+    assert_eq!(openai.api_key, "sk-openai-test-key");
+    assert_eq!(openai.base_url, None);
+    assert_eq!(openai.api, None);
+    assert_eq!(openai.settings_namespace(), "llm-pi-ai");
+
+    let anthropic = from_map(&[
+        (REAL_MODEL_PROVIDER_ENV, "anthropic"),
+        (REAL_MODEL_ID_ENV, "claude-3-5-haiku-latest"),
+        ("ANTHROPIC_API_KEY", "sk-ant-ambient"),
+        (REAL_MODEL_API_KEY_ENV, "sk-ant-explicit"),
+    ])
+    .expect("parse anthropic config with explicit key override");
+    assert_eq!(anthropic.api_key_env, "ANTHROPIC_API_KEY");
+    assert_eq!(anthropic.api_key, "sk-ant-explicit");
+    assert_eq!(anthropic.settings_namespace(), "llm-pi-ai");
+
+    let google = from_map(&[
+        (REAL_MODEL_PROVIDER_ENV, "google"),
+        (REAL_MODEL_ID_ENV, "gemini-2.5-flash"),
+        ("GEMINI_API_KEY", "AIza-test-gemini-key"),
+    ])
+    .expect("parse google config");
+    assert_eq!(google.api_key_env, "GEMINI_API_KEY");
+    assert_eq!(google.api_key, "AIza-test-gemini-key");
+    assert_eq!(google.settings_namespace(), "llm-pi-ai");
+
+    let deepseek = from_map(&[
+        (REAL_MODEL_PROVIDER_ENV, "deepseek-official"),
+        (REAL_MODEL_ID_ENV, "deepseek-chat"),
+        ("DEEPSEEK_API_KEY", "sk-deepseek-test-key"),
+        (REAL_MODEL_BASE_URL_ENV, "https://deepseek.example.com"),
+    ])
+    .expect("parse deepseek-official config");
+    assert_eq!(deepseek.api_key_env, "DEEPSEEK_API_KEY");
+    assert_eq!(deepseek.api_key, "sk-deepseek-test-key");
+    assert_eq!(
+        deepseek.base_url.as_deref(),
+        Some("https://deepseek.example.com")
+    );
+    assert_eq!(deepseek.api, None);
+    assert_eq!(deepseek.settings_namespace(), "llm-deepseek");
+
+    let custom_default = from_map(&[
+        (REAL_MODEL_PROVIDER_ENV, "my-gateway"),
+        (REAL_MODEL_ID_ENV, "my-model"),
+        (REAL_MODEL_BASE_URL_ENV, "https://gateway.example.com/v1"),
+        (REAL_MODEL_API_KEY_ENV, "sk-gateway-test-key"),
+    ])
+    .expect("parse custom OpenAI-compatible config");
+    assert_eq!(custom_default.api_key_env, REAL_MODEL_API_KEY_ENV);
+    assert_eq!(custom_default.api_key, "sk-gateway-test-key");
+    assert_eq!(custom_default.api.as_deref(), Some("openai-completions"));
+    assert_eq!(custom_default.settings_namespace(), "llm-pi-ai");
+
+    let custom_env_ref = from_map(&[
+        (REAL_MODEL_PROVIDER_ENV, "acme-gateway"),
+        (REAL_MODEL_ID_ENV, "acme-coder"),
+        (REAL_MODEL_BASE_URL_ENV, "https://acme.example.com/v1"),
+        (REAL_MODEL_API_KEY_ENV_VAR, "ACME_GATEWAY_API_KEY"),
+        ("ACME_GATEWAY_API_KEY", "sk-acme-env-key"),
+        (REAL_MODEL_API_ENV, "openai-responses"),
+    ])
+    .expect("parse custom provider with custom apiKeyEnv and wire api");
+    assert_eq!(custom_env_ref.api_key_env, "ACME_GATEWAY_API_KEY");
+    assert_eq!(custom_env_ref.api_key, "sk-acme-env-key");
+    assert_eq!(custom_env_ref.api.as_deref(), Some("openai-responses"));
+}
+
+#[test]
+fn real_model_config_skips_with_usage_when_incomplete_and_never_defaults_to_deepseek() {
+    let from_map = |entries: &[(&str, &str)]| {
+        RealModelTestConfig::from_env(|name| {
+            entries
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+    };
+
+    let empty = from_map(&[]).expect_err("empty env must skip");
+    let rendered_empty = empty.to_string();
+    assert!(rendered_empty.contains(REAL_MODEL_PROVIDER_ENV));
+    assert!(rendered_empty.contains(REAL_MODEL_ID_ENV));
+    assert!(rendered_empty.contains("just real-model-smoke"));
+    assert!(rendered_empty.contains("METIS_REAL_MODEL_PROVIDER=openai"));
+    assert!(rendered_empty.contains("METIS_REAL_MODEL_PROVIDER=anthropic"));
+    assert!(rendered_empty.contains("METIS_REAL_MODEL_PROVIDER=google"));
+    assert!(rendered_empty.contains("METIS_REAL_MODEL_PROVIDER=my-gateway"));
+    assert!(rendered_empty.contains("METIS_REAL_MODEL_PROVIDER=deepseek-official"));
+
+    let deepseek_key_only = from_map(&[("DEEPSEEK_API_KEY", "sk-ambient-deepseek")])
+        .expect_err("ambient DEEPSEEK_API_KEY must never select DeepSeek by default");
+    assert!(
+        deepseek_key_only
+            .missing
+            .iter()
+            .any(|item| item.contains(REAL_MODEL_PROVIDER_ENV))
+    );
+
+    let missing_model = from_map(&[
+        (REAL_MODEL_PROVIDER_ENV, "openai"),
+        ("OPENAI_API_KEY", "sk-openai-key"),
+    ])
+    .expect_err("missing model id must skip");
+    assert!(
+        missing_model
+            .missing
+            .iter()
+            .any(|item| item.contains(REAL_MODEL_ID_ENV))
+    );
+
+    let missing_key = from_map(&[
+        (REAL_MODEL_PROVIDER_ENV, "openai"),
+        (REAL_MODEL_ID_ENV, "gpt-4o-mini"),
+    ])
+    .expect_err("missing api key must skip");
+    assert!(
+        missing_key
+            .missing
+            .iter()
+            .any(|item| item.contains(REAL_MODEL_API_KEY_ENV) && item.contains("OPENAI_API_KEY"))
+    );
+
+    let custom_missing_url = from_map(&[
+        (REAL_MODEL_PROVIDER_ENV, "my-gateway"),
+        (REAL_MODEL_ID_ENV, "my-model"),
+        (REAL_MODEL_API_KEY_ENV, "sk-gateway-key"),
+    ])
+    .expect_err("custom provider without base URL must skip");
+    assert!(
+        custom_missing_url
+            .missing
+            .iter()
+            .any(|item| item.contains(REAL_MODEL_BASE_URL_ENV))
+    );
+
+    let invalid_key_env = from_map(&[
+        (REAL_MODEL_PROVIDER_ENV, "my-gateway"),
+        (REAL_MODEL_ID_ENV, "my-model"),
+        (REAL_MODEL_BASE_URL_ENV, "https://gateway.example.com/v1"),
+        (REAL_MODEL_API_KEY_ENV_VAR, "invalid-env-name"),
+        (REAL_MODEL_API_KEY_ENV, "sk-gateway-key"),
+    ])
+    .expect_err("invalid credential ref env name must skip");
+    assert!(
+        invalid_key_env
+            .missing
+            .iter()
+            .any(|item| item.contains(REAL_MODEL_API_KEY_ENV_VAR))
+    );
+}
+
+#[test]
+fn real_model_config_debug_and_summary_redact_api_key() {
+    let secret = "sk-metis-real-model-secret-99887766";
+    let config = RealModelTestConfig::from_env(|name| match name {
+        REAL_MODEL_PROVIDER_ENV => Some("openai".to_owned()),
+        REAL_MODEL_ID_ENV => Some("gpt-4o-mini".to_owned()),
+        REAL_MODEL_API_KEY_ENV => Some(secret.to_owned()),
+        _ => None,
+    })
+    .expect("parse config");
+
+    let debug = format!("{config:?}");
+    assert!(!debug.contains(secret), "Debug output leaked API key");
+    assert!(debug.contains("[REDACTED]"), "Debug output missing marker");
+    assert_eq!(
+        config.summary_line(),
+        "real-model-smoke: provider=openai model=gpt-4o-mini"
+    );
+    assert!(!config.summary_line().contains(secret));
+}
+
+#[test]
+fn real_model_config_builds_settings_patches() {
+    let secret = "sk-metis-patch-secret-123456";
+    let from_map = |entries: &[(&str, &str)]| {
+        RealModelTestConfig::from_env(|name| {
+            entries
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+        .expect("parse config")
+    };
+
+    let openai = from_map(&[
+        (REAL_MODEL_PROVIDER_ENV, "openai"),
+        (REAL_MODEL_ID_ENV, "gpt-4o-mini"),
+        ("OPENAI_API_KEY", secret),
+    ]);
+    assert_eq!(openai.settings_namespace(), "llm-pi-ai");
+    assert_eq!(
+        openai.provider_settings_patch(),
+        serde_json::json!({
+            "providers": {
+                "openai": {
+                    "apiKeyEnv": "OPENAI_API_KEY",
+                    "models": [{ "id": "gpt-4o-mini" }]
+                }
+            }
+        })
+    );
+    assert_eq!(
+        openai.default_model_patch(),
+        serde_json::json!({
+            "provider": "openai",
+            "model": "gpt-4o-mini"
+        })
+    );
+    assert!(
+        !openai
+            .provider_settings_patch()
+            .to_string()
+            .contains(secret)
+    );
+
+    let custom = from_map(&[
+        (REAL_MODEL_PROVIDER_ENV, "my-gateway"),
+        (REAL_MODEL_ID_ENV, "my-model"),
+        (REAL_MODEL_BASE_URL_ENV, "https://gateway.example.com/v1"),
+        (REAL_MODEL_API_KEY_ENV_VAR, "MY_GATEWAY_API_KEY"),
+        ("MY_GATEWAY_API_KEY", secret),
+    ]);
+    assert_eq!(custom.settings_namespace(), "llm-pi-ai");
+    assert_eq!(
+        custom.provider_settings_patch(),
+        serde_json::json!({
+            "providers": {
+                "my-gateway": {
+                    "apiKeyEnv": "MY_GATEWAY_API_KEY",
+                    "api": "openai-completions",
+                    "baseURL": "https://gateway.example.com/v1",
+                    "models": [{ "id": "my-model" }]
+                }
+            }
+        })
+    );
+    assert!(
+        !custom
+            .provider_settings_patch()
+            .to_string()
+            .contains(secret)
+    );
+
+    let deepseek = from_map(&[
+        (REAL_MODEL_PROVIDER_ENV, "deepseek-official"),
+        (REAL_MODEL_ID_ENV, "deepseek-chat"),
+        ("DEEPSEEK_API_KEY", secret),
+    ]);
+    assert_eq!(deepseek.settings_namespace(), "llm-deepseek");
+    assert_eq!(
+        deepseek.provider_settings_patch(),
+        serde_json::json!({
+            "apiKeyEnv": "DEEPSEEK_API_KEY",
+            "models": [{ "id": "deepseek-chat" }]
+        })
+    );
+    assert_eq!(
+        deepseek.default_model_patch(),
+        serde_json::json!({
+            "provider": "deepseek-official",
+            "model": "deepseek-chat"
+        })
+    );
+    assert!(
+        !deepseek
+            .provider_settings_patch()
+            .to_string()
+            .contains(secret)
+    );
+}
+
 #[tokio::test]
-#[ignore = "requires METIS_TEST_REAL_MODEL=1 and configured dsh model credentials"]
+#[ignore = "requires METIS_REAL_MODEL_PROVIDER, METIS_REAL_MODEL_ID, and provider API key (run via `just real-model-smoke`)"]
 #[allow(clippy::too_many_lines)]
 async fn real_model_prompt_retry_streams_persists_and_cancels() {
     const REQUEST_ID: &str = "metis-rust-real-model-request-v1";
     const SECOND_REQUEST_ID: &str = "metis-rust-real-model-bash-sleep-v1";
     const MARKER: &str = "METIS_RUST_OK";
 
-    assert_eq!(
-        env::var("METIS_TEST_REAL_MODEL").ok().as_deref(),
-        Some("1"),
-        "explicitly set METIS_TEST_REAL_MODEL=1; model credentials come from the dsh environment"
-    );
+    let real_model = match RealModelTestConfig::from_env(|key| env::var(key).ok()) {
+        Ok(config) => config,
+        Err(skip) => {
+            eprintln!("{skip}");
+            return;
+        }
+    };
     let directory = TestDirectory::new("real-model-web-client");
     let config = approval_runtime_config(&directory);
     let mut runtime = DshSupervisor::system()
@@ -4449,6 +5045,7 @@ async fn real_model_prompt_retry_streams_persists_and_cancels() {
         .await
         .unwrap_or_else(|_| panic!("real-model client connection failed"));
     eprintln!("real-model: client connected");
+    apply_real_model_config(&client, &real_model).await;
     let session_id = create_session_at(&client, &directory.path).await;
     eprintln!("real-model: session created");
     let mut follow = client
@@ -4730,6 +5327,17 @@ async fn real_model_prompt_retry_streams_persists_and_cancels() {
     runtime
         .shutdown()
         .unwrap_or_else(|_| panic!("real-model Host shutdown failed"));
+    assert!(
+        !runtime.output_snapshot().contains(&real_model.api_key),
+        "real-model Host output leaked the configured API key"
+    );
+    let patch_path = config.home.join("host-profile").join("cordis.patch.yml");
+    let patch_text = fs::read_to_string(&patch_path)
+        .expect("real-model smoke should persist host-profile/cordis.patch.yml");
+    assert!(
+        !patch_text.contains(&real_model.api_key),
+        "host-profile/cordis.patch.yml leaked the configured API key"
+    );
 }
 
 #[cfg(unix)]
