@@ -127,6 +127,11 @@ impl HostAccessState {
         }
     }
 
+    #[allow(dead_code)] // Queried by Host configuration callers to check connectivity.
+    pub(super) const fn is_connected(self) -> bool {
+        matches!(self, Self::Connected(_))
+    }
+
     fn description(self) -> String {
         fn mode_name(mode: HostMode) -> &'static str {
             match mode {
@@ -1032,6 +1037,11 @@ impl Workbench {
             .as_ref()
             .and_then(MainViewController::current_session)
             .and_then(|key| self.projection.session(key))
+    }
+
+    #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
+    pub(super) const fn host_access(&self) -> Option<HostAccessState> {
+        self.host_access
     }
 
     pub(super) fn set_theme(

@@ -170,6 +170,29 @@ impl HostSessionBridge {
         }
     }
 
+    /// Ask this Session's transport to re-read the Host model catalog on its
+    /// existing connection without reconnecting.
+    #[allow(dead_code)] // Invoked via ActiveHost broadcast after settings/credential saves.
+    pub(super) fn request_model_catalog_refresh(&mut self) -> bool {
+        if self.link == LinkState::Terminated {
+            return false;
+        }
+        match self
+            .commands
+            .try_send(TransportCommand::RefreshModelCatalog)
+        {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.push_notice(
+                    "Could not refresh the Host model catalog because the session command queue is full."
+                        .to_owned(),
+                );
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
     pub(super) fn note_reconnect(&mut self) {
         self.push_notice(
             "Reconnecting automatically. Drafts, queued messages, and reading position are preserved."
@@ -1465,5 +1488,142 @@ mod tests {
         fixture.bridge.borrow_mut().poll();
         assert!(!fixture.bridge.borrow().catalog_ready());
         assert!(fixture.bridge.borrow().catalog_failures().is_empty());
+    }
+
+    #[test]
+    fn provider_bridge_refresh_model_catalog_updates_models_without_reconnecting_or_bumping_generation()
+     {
+        let mut fixture = fixture();
+        connect(&fixture);
+        send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
+        send(
+            &fixture,
+            TransportEvent::ModelCatalog(Ok(ModelCatalog {
+                default: ModelSelection {
+                    route: ModelRoute {
+                        provider: "acme-gateway".to_owned(),
+                        model: "acme-coder".to_owned(),
+                    },
+                    effort: None,
+                },
+                models: Vec::new(),
+                failures: vec![CatalogProviderFailure {
+                    provider: "acme-gateway".to_owned(),
+                    provider_name: Some("Acme Gateway".to_owned()),
+                    reason: "missing API key".to_owned(),
+                }],
+            })),
+        );
+
+        let before = fixture.bridge.borrow_mut().poll().expect("initial catalog");
+        assert_eq!(before.generation, 1);
+        assert_eq!(before.connection, ConnectionState::Online);
+        assert!(before.models.is_empty());
+        assert_eq!(before.initial_selection, None);
+        assert_eq!(fixture.bridge.borrow().catalog_failures().len(), 1);
+        let _ = fixture.bridge.borrow_mut().take_notices();
+
+        assert!(
+            fixture.bridge.borrow_mut().request_model_catalog_refresh(),
+            "online bridge should queue RefreshModelCatalog"
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::RefreshModelCatalog)
+        ));
+
+        let refreshed_route = ModelRoute {
+            provider: "acme-gateway".to_owned(),
+            model: "acme-coder".to_owned(),
+        };
+        let refreshed_selection = ModelSelection {
+            route: refreshed_route.clone(),
+            effort: None,
+        };
+        send(
+            &fixture,
+            TransportEvent::ModelCatalog(Ok(ModelCatalog {
+                default: refreshed_selection.clone(),
+                models: vec![CatalogModel {
+                    route: refreshed_route,
+                    name: "Acme Coder".to_owned(),
+                    provider_name: "Acme Gateway".to_owned(),
+                    efforts: Vec::new(),
+                    default_effort: None,
+                }],
+                failures: Vec::new(),
+            })),
+        );
+
+        let after = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("refreshed catalog projection");
+        assert_eq!(
+            after.generation, 1,
+            "hot refresh must not reconnect or bump generation"
+        );
+        assert_eq!(after.connection, ConnectionState::Online);
+        assert_eq!(after.models.len(), 1);
+        assert_eq!(after.models[0].route, refreshed_selection.route);
+        assert_eq!(after.initial_selection, Some(refreshed_selection.clone()));
+        assert_eq!(fixture.bridge.borrow().catalog_failures().len(), 0);
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_notices(),
+            Vec::<String>::new()
+        );
+
+        assert_eq!(
+            send_intent(
+                &fixture,
+                SessionIntent::Send {
+                    session: session_key(),
+                    generation: 1,
+                    text: "hello refreshed model".to_owned(),
+                    selection: refreshed_selection.clone(),
+                    retry_id: None,
+                },
+            ),
+            EffectResult::PromptSubmitted
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::Prompt {
+                selection: Some(chosen),
+                ..
+            }) if chosen == refreshed_selection
+        ));
+    }
+
+    #[test]
+    fn provider_bridge_refresh_model_catalog_ignores_terminated_and_notices_full_queue() {
+        let (commands, _command_rx) = mpsc::channel(1);
+        let (event_tx, events) = mpsc::channel(4);
+        let mut bridge =
+            HostSessionBridge::new(session_key(), "Project".to_owned(), 0, commands, events);
+        event_tx
+            .try_send(TransportEvent::Connected {
+                client_id: "client-1".to_owned(),
+            })
+            .expect("queue connected");
+        let _ = bridge.poll();
+
+        assert!(bridge.request_model_catalog_refresh());
+        assert!(
+            !bridge.request_model_catalog_refresh(),
+            "full command queue should report false instead of blocking"
+        );
+        let notices = bridge.take_notices();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("command queue is full"));
+
+        event_tx
+            .try_send(TransportEvent::Closed { reason: None })
+            .expect("queue closed");
+        let _ = bridge.poll();
+        assert!(bridge.has_terminated());
+        assert!(!bridge.request_model_catalog_refresh());
+        assert_eq!(bridge.take_notices(), Vec::<String>::new());
     }
 }

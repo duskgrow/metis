@@ -7,6 +7,7 @@
 //! accident: streams and the independent close signal always keep progress.
 
 use std::{
+    collections::HashMap,
     fmt, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -25,8 +26,10 @@ pub use host_discovery::LocalHostRegistry;
 
 use crate::{
     client::{
-        ApprovalOutcome, ApprovalRequest, ClientError, ClientResult, DshClient, DshClientConfig,
-        DshStream, HostEvent, HostEvents, ModelCatalog, ModelSelection, Project,
+        ApprovalOutcome, ApprovalRequest, ClientError, ClientResult, ConfigurableProvider,
+        CredentialInfo, DiscoveredModel, DshClient, DshClientConfig, DshStream, HostEvent,
+        HostEvents, ModelCatalog, ModelDiscoveryRequest, ModelSelection, Project,
+        SettingsDescription, SettingsNamespaceView, SettingsPathOp,
     },
     headless::{HostMode, HostState},
     runtime::{DshRuntime, DshRuntimeConfig, DshSupervisor, SUPPORTED_HOST_PROTOCOL},
@@ -491,22 +494,216 @@ impl PrivateHost {
     }
 }
 
+/// Optimistic-concurrency conflict returned by `settings/update` or `settings/mutate`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettingsRevisionConflict {
+    pub ns: String,
+    pub expected: Option<u64>,
+    pub actual: Option<u64>,
+    pub message: String,
+}
+
+impl fmt::Display for SettingsRevisionConflict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.expected, self.actual) {
+            (Some(expected), Some(actual)) => write!(
+                formatter,
+                "settings namespace `{}` changed (expected revision {expected}, actual {actual}): {}",
+                self.ns, self.message
+            ),
+            _ => write!(
+                formatter,
+                "settings namespace `{}` changed: {}",
+                self.ns, self.message
+            ),
+        }
+    }
+}
+
+/// Branchable failures for Host-level settings, credential, and provider RPCs.
+/// Secret values are redacted before entering this error type.
+#[derive(Debug, Error)]
+pub enum HostConfigError {
+    /// No reachable online Host, or the connection/RPC timed out or dropped.
+    #[error("Host is offline during {operation}: {reason}")]
+    Offline {
+        operation: &'static str,
+        reason: String,
+    },
+    /// The Host rejected a mutation because the settings or credential store is read-only.
+    #[error("Host {operation} is read-only: {message}")]
+    ReadOnly {
+        operation: &'static str,
+        message: String,
+    },
+    /// `settings/update` or `settings/mutate` failed optimistic concurrency (`expectedRevision`).
+    #[error("{0}")]
+    RevisionConflict(SettingsRevisionConflict),
+    /// Failed to create the local single-threaded executor for a blocking Host RPC.
+    #[error("failed to create the local Host executor: {0}")]
+    Executor(#[source] io::Error),
+    /// Another Host RPC failure (for example invalid payload, rejected value, or remote error).
+    #[error("Host {operation} failed: {source}")]
+    Client {
+        operation: &'static str,
+        #[source]
+        source: Box<ClientError>,
+    },
+}
+
+impl HostConfigError {
+    /// Returns the revision conflict details when `expectedRevision` was stale.
+    #[must_use]
+    pub const fn revision_conflict(&self) -> Option<&SettingsRevisionConflict> {
+        match self {
+            Self::RevisionConflict(conflict) => Some(conflict),
+            _ => None,
+        }
+    }
+
+    /// Whether the failure indicates the Host is unreachable or offline.
+    #[must_use]
+    pub const fn is_offline(&self) -> bool {
+        matches!(self, Self::Offline { .. })
+    }
+
+    /// Whether the Host refused a mutation because the target is read-only.
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        matches!(self, Self::ReadOnly { .. })
+    }
+}
+
+fn is_read_only_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("read-only")
+        || lower.contains("readonly")
+        || lower.contains("read only")
+        || lower.contains("not writable")
+        || lower.contains("erofs")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
+        || lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+}
+
+// `dsh-api-settings-controller` maps every non-conflict settings/credential
+// write refusal to `settings/rejected` or `credential/rejected` while keeping
+// the underlying provider/filesystem error message (e.g. Node `EACCES`/`EROFS`/
+// `EPERM`). Inspecting the message on those rejection codes catches read-only
+// storage without misclassifying schema or protected-namespace rejections.
+fn is_read_only_remote_error(code: &str, message: &str) -> bool {
+    matches!(
+        code,
+        "settings/readonly"
+            | "settings/read-only"
+            | "credential/readonly"
+            | "credential/read-only"
+            | "credentials/readonly"
+            | "credentials/read-only"
+    ) || (matches!(
+        code,
+        "settings/rejected" | "credential/rejected" | "gateway/forbidden"
+    ) && is_read_only_message(message))
+}
+
+fn classify_host_config_error(
+    operation: &'static str,
+    context_ns: Option<&str>,
+    expected_revision: Option<u64>,
+    error: ClientError,
+) -> HostConfigError {
+    match error {
+        ClientError::Transport { .. }
+        | ClientError::Timeout { .. }
+        | ClientError::ConnectionClosed => HostConfigError::Offline {
+            operation,
+            reason: error.to_string(),
+        },
+        ClientError::Remote {
+            code,
+            message,
+            details,
+        } => {
+            if code == "settings/conflict" {
+                let ns = details
+                    .get("ns")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| context_ns.map(str::to_owned))
+                    .unwrap_or_default();
+                let expected = details
+                    .get("expected")
+                    .and_then(Value::as_u64)
+                    .or(expected_revision);
+                let actual = details.get("actual").and_then(Value::as_u64);
+                return HostConfigError::RevisionConflict(SettingsRevisionConflict {
+                    ns,
+                    expected,
+                    actual,
+                    message,
+                });
+            }
+            if is_read_only_remote_error(&code, &message) {
+                return HostConfigError::ReadOnly { operation, message };
+            }
+            HostConfigError::Client {
+                operation,
+                source: Box::new(ClientError::Remote {
+                    code,
+                    message,
+                    details,
+                }),
+            }
+        }
+        other => HostConfigError::Client {
+            operation,
+            source: Box::new(other),
+        },
+    }
+}
+
 /// Operations on an already-running Workbench Host without exposing its credentials.
 #[derive(Clone)]
 pub struct LocalProjectClient {
     auth_url: String,
     config: DshClientConfig,
+    /// Host-scoped catalog refresh counter shared across every transport and
+    /// window attached to the same `SharedHost`.
+    catalog_refresh: Arc<watch::Sender<u64>>,
+}
+
+impl fmt::Debug for LocalProjectClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LocalProjectClient")
+            .field("auth_url", &"[redacted]")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LocalProjectClient {
     fn new(auth_url: String, config: DshClientConfig) -> Self {
-        Self { auth_url, config }
+        let (catalog_refresh, _) = watch::channel(0u64);
+        Self {
+            auth_url,
+            config,
+            catalog_refresh: Arc::new(catalog_refresh),
+        }
+    }
+
+    /// Notify every live [`SessionTransport`] spawned for this Host to re-read
+    /// the Host model catalog on its existing connection without reconnecting.
+    pub fn notify_model_catalog_refresh(&self) {
+        self.catalog_refresh
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     /// Start a dedicated client generation bound to a Session on this Host.
     #[must_use]
     pub fn spawn_transport(&self, session_id: &str) -> SessionTransport {
-        SessionTransport::spawn(&self.auth_url, session_id, self.config)
+        self.spawn_transport_with_limit(session_id, FOLLOW_MESSAGE_LIMIT)
     }
 
     /// Start a dedicated client generation with a caller-selected snapshot budget.
@@ -516,7 +713,13 @@ impl LocalProjectClient {
         session_id: &str,
         max_messages: u64,
     ) -> SessionTransport {
-        SessionTransport::spawn_with_limit(&self.auth_url, session_id, max_messages, self.config)
+        SessionTransport::spawn_with_limit_and_host_refresh(
+            &self.auth_url,
+            session_id,
+            max_messages,
+            self.config,
+            Some(self.catalog_refresh.subscribe()),
+        )
     }
 
     /// Open a project and select its most recent Session, creating one if needed.
@@ -539,6 +742,153 @@ impl LocalProjectClient {
             // not invalidate the Host's project and Session response.
             let _ = client.close().await;
             Ok(opened)
+        })
+    }
+
+    /// Describe every configurable settings namespace with secrets redacted (`settings/describe`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn describe_settings(&self) -> Result<SettingsDescription, HostConfigError> {
+        self.run_config_rpc("settings/describe", None, None, async |client| {
+            client.describe_settings().await
+        })
+    }
+
+    /// Merge `patch` into one settings namespace (`settings/update`).
+    /// On success, notifies every live transport sharing this Host to refresh
+    /// its model catalog without reconnecting.
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn update_settings(
+        &self,
+        ns: &str,
+        patch: Value,
+        expected_revision: Option<u64>,
+    ) -> Result<SettingsNamespaceView, HostConfigError> {
+        let updated = self.run_config_rpc(
+            "settings/update",
+            Some(ns),
+            expected_revision,
+            async move |client| client.update_settings(ns, patch, expected_revision).await,
+        )?;
+        self.notify_model_catalog_refresh();
+        Ok(updated)
+    }
+
+    /// Apply path-addressed edits to one settings namespace (`settings/mutate`).
+    /// On success, notifies every live transport sharing this Host to refresh
+    /// its model catalog without reconnecting.
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn mutate_settings(
+        &self,
+        ns: &str,
+        ops: &[SettingsPathOp],
+        expected_revision: Option<u64>,
+    ) -> Result<SettingsNamespaceView, HostConfigError> {
+        let updated = self.run_config_rpc(
+            "settings/mutate",
+            Some(ns),
+            expected_revision,
+            async move |client| client.mutate_settings(ns, ops, expected_revision).await,
+        )?;
+        self.notify_model_catalog_refresh();
+        Ok(updated)
+    }
+
+    /// Describe one batch of Host credential references with masked metadata (`credentials/describe`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn describe_credentials(
+        &self,
+        refs: &[&str],
+    ) -> Result<HashMap<String, CredentialInfo>, HostConfigError> {
+        self.run_config_rpc("credentials/describe", None, None, async move |client| {
+            client.describe_credentials(refs).await
+        })
+    }
+
+    /// Store one API key under `reference` in the Host credential store (`credentials/set`).
+    /// Secret values are never logged and are redacted from any error response.
+    /// On success, notifies every live transport sharing this Host to refresh
+    /// its model catalog without reconnecting.
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn set_credential(&self, reference: &str, value: &str) -> Result<(), HostConfigError> {
+        self.run_config_rpc("credentials/set", None, None, async move |client| {
+            client.set_credential(reference, value).await
+        })?;
+        self.notify_model_catalog_refresh();
+        Ok(())
+    }
+
+    /// Remove one stored API key reference from the Host credential store (`credentials/unset`).
+    /// On success, notifies every live transport sharing this Host to refresh
+    /// its model catalog without reconnecting.
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn unset_credential(&self, reference: &str) -> Result<(), HostConfigError> {
+        self.run_config_rpc("credentials/unset", None, None, async move |client| {
+            client.unset_credential(reference).await
+        })?;
+        self.notify_model_catalog_refresh();
+        Ok(())
+    }
+
+    /// List every declared configurable LLM provider (`llm/listConfigurableProviders`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn list_configurable_providers(
+        &self,
+    ) -> Result<Vec<ConfigurableProvider>, HostConfigError> {
+        self.run_config_rpc(
+            "llm/listConfigurableProviders",
+            None,
+            None,
+            async |client| client.list_configurable_providers().await,
+        )
+    }
+
+    /// Discover candidate models from a draft provider endpoint (`llm/discoverModels`).
+    /// Any draft `api_key` is redacted from debug output and error responses.
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn discover_models(
+        &self,
+        settings_ns: &str,
+        request: &ModelDiscoveryRequest,
+    ) -> Result<Vec<DiscoveredModel>, HostConfigError> {
+        self.run_config_rpc(
+            "llm/discoverModels",
+            Some(settings_ns),
+            None,
+            async move |client| client.discover_models(settings_ns, request).await,
+        )
+    }
+
+    /// Read the Host's current routable model catalog (`session/modelCatalog`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn model_catalog(&self) -> Result<ModelCatalog, HostConfigError> {
+        self.run_config_rpc("session/modelCatalog", None, None, async |client| {
+            client.model_catalog().await
+        })
+    }
+
+    fn run_config_rpc<T, F>(
+        &self,
+        operation: &'static str,
+        context_ns: Option<&str>,
+        expected_revision: Option<u64>,
+        call: F,
+    ) -> Result<T, HostConfigError>
+    where
+        F: AsyncFnOnce(&DshClient) -> ClientResult<T>,
+    {
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(HostConfigError::Executor)?;
+        executor.block_on(async {
+            let client = DshClient::connect(&self.auth_url, self.config)
+                .await
+                .map_err(|error| classify_host_config_error(operation, None, None, error))?;
+            let result = call(&client).await;
+            let _ = client.close().await;
+            result.map_err(|error| {
+                classify_host_config_error(operation, context_ns, expected_revision, error)
+            })
         })
     }
 
@@ -592,6 +942,9 @@ pub enum TransportCommand {
         before_seq: Option<i64>,
         reply: oneshot::Sender<ClientResult<Value>>,
     },
+    /// Re-fetch the Host's model catalog on this connection without reconnecting
+    /// and emit a fresh [`TransportEvent::ModelCatalog`].
+    RefreshModelCatalog,
 }
 
 /// Ordered transport notifications. Frames retain the Host JSON unchanged.
@@ -603,7 +956,8 @@ pub enum TransportEvent {
     },
     FollowFrame(Value),
     Host(HostEvent),
-    /// The model catalog is read once per connection, independently of follow.
+    /// The model catalog is read on connect and again on
+    /// [`TransportCommand::RefreshModelCatalog`], independently of follow.
     ModelCatalog(ClientResult<ModelCatalog>),
     /// Host acknowledgment. A new selected prompt also carries its admission cut.
     PromptAccepted {
@@ -658,6 +1012,16 @@ impl SessionTransport {
         max_messages: u64,
         config: DshClientConfig,
     ) -> Self {
+        Self::spawn_with_limit_and_host_refresh(auth_url, session_id, max_messages, config, None)
+    }
+
+    fn spawn_with_limit_and_host_refresh(
+        auth_url: &str,
+        session_id: &str,
+        max_messages: u64,
+        config: DshClientConfig,
+        host_refresh: Option<watch::Receiver<u64>>,
+    ) -> Self {
         let (command_sender, command_receiver) = mpsc::channel(COMMAND_CAPACITY);
         let (event_sender, event_receiver) = mpsc::channel(EVENT_CAPACITY);
         let (wake_sender, wake_receiver) = mpsc::channel(1);
@@ -679,6 +1043,7 @@ impl SessionTransport {
                     max_messages,
                     config,
                     command_receiver,
+                    host_refresh,
                     &outbox,
                     close_receiver,
                 )),
@@ -727,6 +1092,17 @@ impl SessionTransport {
                 },
             })?;
         Ok(receiver)
+    }
+
+    /// Ask the worker to re-read the Host model catalog on the existing
+    /// connection without reconnecting.
+    pub fn refresh_model_catalog(&self) -> ClientResult<()> {
+        self.commands
+            .try_send(TransportCommand::RefreshModelCatalog)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
+            })
     }
 
     /// Take the ordered event stream exactly once, for the UI-thread bridge.
@@ -1007,12 +1383,14 @@ async fn close_with_reason(outbox: &Outbox, close: &mut watch::Receiver<bool>, e
         .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     auth_url: &str,
     session_id: &str,
     max_messages: u64,
     config: DshClientConfig,
     commands: mpsc::Receiver<TransportCommand>,
+    host_refresh: Option<watch::Receiver<u64>>,
     outbox: &Outbox,
     mut close: watch::Receiver<bool>,
 ) {
@@ -1029,10 +1407,13 @@ async fn run(
         return;
     };
     let (rpc_sender, rpc_receiver) = mpsc::channel(COMMAND_CAPACITY);
+    let (refresh_tx, refresh_rx) = watch::channel(0u64);
     let worker = tokio::spawn(run_worker(
         opened.client,
         session_id.to_owned(),
         rpc_receiver,
+        refresh_rx,
+        host_refresh,
         outbox.clone(),
         close.clone(),
     ));
@@ -1041,6 +1422,7 @@ async fn run(
         opened.host_events,
         commands,
         rpc_sender.clone(),
+        refresh_tx,
         outbox,
         &mut close,
     )
@@ -1058,6 +1440,7 @@ async fn pump<F: FrameStream, E: EventStream>(
     mut host_events: Option<E>,
     mut commands: mpsc::Receiver<TransportCommand>,
     rpc_sender: mpsc::Sender<TransportCommand>,
+    refresh_catalog: watch::Sender<u64>,
     outbox: &Outbox,
     close: &mut watch::Receiver<bool>,
 ) -> Option<ClientError> {
@@ -1066,6 +1449,11 @@ async fn pump<F: FrameStream, E: EventStream>(
             command = commands.recv() => {
                 match command {
                     None => break None,
+                    // Coalesce catalog refreshes directly into the watch channel so
+                    // they never wait behind slow RPCs or fail with CommandQueueFull.
+                    Some(TransportCommand::RefreshModelCatalog) => {
+                        refresh_catalog.send_modify(|version| *version = version.wrapping_add(1));
+                    }
                     Some(command) => {
                         if let Err(full) = rpc_sender.try_send(command) {
                             let error = ClientError::CommandQueueFull;
@@ -1093,6 +1481,9 @@ async fn pump<F: FrameStream, E: EventStream>(
                                 TransportCommand::SessionPage { reply, .. } => {
                                     let _ = reply.send(Err(error));
                                     continue;
+                                }
+                                TransportCommand::RefreshModelCatalog => {
+                                    unreachable!("RefreshModelCatalog is handled via refresh_catalog")
                                 }
                             };
                             if outbox.publish(event, close).await.is_err() {
@@ -1154,27 +1545,102 @@ async fn run_worker<C: SessionCommands>(
     client: C,
     session_id: String,
     commands: mpsc::Receiver<TransportCommand>,
+    local_refresh: watch::Receiver<u64>,
+    host_refresh: Option<watch::Receiver<u64>>,
     outbox: Outbox,
     mut close: watch::Receiver<bool>,
 ) {
     let mut catalog_close = close.clone();
-    let catalog = async {
-        let result = client.model_catalog().await;
-        let _ = outbox
-            .publish(TransportEvent::ModelCatalog(result), &mut catalog_close)
-            .await;
-    };
     {
         let work = run_commands(&client, &session_id, commands, &outbox, &mut close);
-        tokio::pin!(work);
+        let catalog = run_catalog_loop(
+            &client,
+            local_refresh,
+            host_refresh,
+            &outbox,
+            &mut catalog_close,
+        );
         tokio::select! {
-            () = catalog => work.await,
-            () = &mut work => {},
+            () = work => {},
+            () = catalog => {},
         }
     }
     tokio::select! {
         () = client.close() => {}
         () = closed(&mut close) => {}
+    }
+}
+
+/// Resolves when either the per-transport or Host-shared refresh counter
+/// advances. A dropped sender disables only that channel so dropping all
+/// `LocalProjectClient` handles never cancels an in-flight fetch or aborts the
+/// worker prematurely.
+async fn next_catalog_refresh(
+    local_refresh: &mut Option<watch::Receiver<u64>>,
+    host_refresh: &mut Option<watch::Receiver<u64>>,
+) {
+    async fn changed_or_pending(receiver: &mut Option<watch::Receiver<u64>>) {
+        let Some(rx) = receiver.as_mut() else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        if rx.changed().await.is_err() {
+            *receiver = None;
+            std::future::pending::<()>().await;
+        }
+    }
+
+    tokio::select! {
+        () = changed_or_pending(local_refresh) => {}
+        () = changed_or_pending(host_refresh) => {}
+    }
+}
+
+/// Runs the initial model catalog read and any subsequent refreshes serialized
+/// against each other, superseding an in-flight read when a newer refresh arrives
+/// so stale catalog data cannot overwrite post-save state.
+async fn run_catalog_loop<C: SessionCommands>(
+    client: &C,
+    local_refresh: watch::Receiver<u64>,
+    mut host_refresh: Option<watch::Receiver<u64>>,
+    outbox: &Outbox,
+    close: &mut watch::Receiver<bool>,
+) {
+    let mut local_refresh = Some(local_refresh);
+    loop {
+        let local_version = local_refresh.as_mut().map(|rx| *rx.borrow_and_update());
+        let host_version = host_refresh.as_mut().map(|rx| *rx.borrow_and_update());
+        let fetch = client.model_catalog();
+        tokio::pin!(fetch);
+        let result = tokio::select! {
+            biased;
+            () = closed(close) => return,
+            () = next_catalog_refresh(&mut local_refresh, &mut host_refresh) => None,
+            result = &mut fetch => Some(result),
+        };
+        let Some(result) = result else {
+            continue;
+        };
+        let superseded = local_refresh
+            .as_ref()
+            .is_some_and(|rx| Some(*rx.borrow()) != local_version)
+            || host_refresh
+                .as_ref()
+                .is_some_and(|rx| Some(*rx.borrow()) != host_version);
+        if superseded {
+            continue;
+        }
+        if outbox
+            .publish(TransportEvent::ModelCatalog(result), close)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        tokio::select! {
+            () = closed(close) => return,
+            () = next_catalog_refresh(&mut local_refresh, &mut host_refresh) => {}
+        }
     }
 }
 
@@ -1237,6 +1703,7 @@ async fn run_commands<C: SessionCommands>(
                     );
                     None
                 }
+                TransportCommand::RefreshModelCatalog => None,
             };
         if let Some(event) = event
             && outbox.publish(event, close).await.is_err()
@@ -1534,12 +2001,15 @@ mod tests {
         commands.prompt_error = true;
         commands.answer_error = true;
         let (command_sender, command_receiver) = mpsc::channel(8);
+        let (_refresh_tx, refresh_rx) = watch::channel(0u64);
         let (outbox, mut events, _wake) = outbox_channels(8);
         let (_close_sender, close) = watch::channel(false);
         let worker = tokio::spawn(run_worker(
             commands,
             "session-1".to_owned(),
             command_receiver,
+            refresh_rx,
+            None,
             outbox,
             close,
         ));
@@ -1584,12 +2054,15 @@ mod tests {
     async fn worker_returns_git_diff_with_its_request_identity() {
         let (commands, state) = FakeCommands::recording();
         let (command_sender, command_receiver) = mpsc::channel(2);
+        let (_refresh_tx, refresh_rx) = watch::channel(0u64);
         let (outbox, mut events, _wake) = outbox_channels(2);
         let (_close_sender, close) = watch::channel(false);
         let worker = tokio::spawn(run_worker(
             commands,
             "session-1".to_owned(),
             command_receiver,
+            refresh_rx,
+            None,
             outbox,
             close,
         ));
@@ -1618,12 +2091,15 @@ mod tests {
     async fn host_history_worker_returns_session_page_with_its_cutoff_and_bounds() {
         let (commands, state) = FakeCommands::recording();
         let (command_sender, command_receiver) = mpsc::channel(2);
+        let (_refresh_tx, refresh_rx) = watch::channel(0u64);
         let (outbox, mut events, _wake) = outbox_channels(2);
         let (_close_sender, close) = watch::channel(false);
         let worker = tokio::spawn(run_worker(
             commands,
             "session-1".to_owned(),
             command_receiver,
+            refresh_rx,
+            None,
             outbox,
             close,
         ));
@@ -1659,6 +2135,7 @@ mod tests {
     async fn host_history_page_request_reports_queue_full_without_blocking() {
         let (command_sender, command_receiver) = mpsc::channel(32);
         let (rpc_sender, rpc_receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let (refresh_tx, refresh_rx) = watch::channel(0u64);
         let shutdown_sender = rpc_sender.clone();
         let (outbox, mut events, _wake) = outbox_channels(64);
         let (_close_sender, close) = watch::channel(false);
@@ -1666,6 +2143,8 @@ mod tests {
             FakeCommands::pending(),
             "session-1".to_owned(),
             rpc_receiver,
+            refresh_rx,
+            None,
             outbox.clone(),
             close.clone(),
         ));
@@ -1680,6 +2159,7 @@ mod tests {
                 None::<HostEvents>,
                 command_receiver,
                 rpc_sender,
+                refresh_tx,
                 &pump_outbox,
                 &mut pump_close,
             )
@@ -1732,12 +2212,15 @@ mod tests {
     async fn worker_forwards_cancel_without_inventing_execution_state() {
         let (commands, state) = FakeCommands::recording();
         let (command_sender, command_receiver) = mpsc::channel(2);
+        let (_refresh_tx, refresh_rx) = watch::channel(0u64);
         let (outbox, mut events, _wake) = outbox_channels(2);
         let (_close_sender, close) = watch::channel(false);
         let worker = tokio::spawn(run_worker(
             commands,
             "session-1".to_owned(),
             command_receiver,
+            refresh_rx,
+            None,
             outbox,
             close,
         ));
@@ -1759,6 +2242,7 @@ mod tests {
     async fn slow_worker_neither_blocks_frames_nor_overflows_silently() {
         let (command_sender, command_receiver) = mpsc::channel(32);
         let (rpc_sender, rpc_receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let (refresh_tx, refresh_rx) = watch::channel(0u64);
         let shutdown_sender = rpc_sender.clone();
         let (outbox, mut events, _wake) = outbox_channels(64);
         let (_close_sender, close) = watch::channel(false);
@@ -1766,6 +2250,8 @@ mod tests {
             FakeCommands::pending(),
             "session-1".to_owned(),
             rpc_receiver,
+            refresh_rx,
+            None,
             outbox.clone(),
             close.clone(),
         ));
@@ -1780,6 +2266,7 @@ mod tests {
                 None::<HostEvents>,
                 command_receiver,
                 rpc_sender,
+                refresh_tx,
                 &pump_outbox,
                 &mut pump_close,
             )
@@ -1842,6 +2329,783 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), pump)
             .await
             .expect("pump stops after the command sender drops")
+            .expect("pump task joins");
+    }
+
+    #[test]
+    fn provider_bridge_local_project_client_debug_redacts_auth_url() {
+        let secret_token = "connect-secret-token-99887766";
+        let client = LocalProjectClient::new(
+            format!("http://127.0.0.1:4321/connect?token={secret_token}"),
+            DshClientConfig::default(),
+        );
+        let debug = format!("{client:?}");
+        assert!(
+            !debug.contains(secret_token),
+            "LocalProjectClient Debug must not expose auth_url: {debug}"
+        );
+        assert!(debug.contains("[redacted]"), "{debug}");
+    }
+
+    #[test]
+    fn provider_bridge_classify_host_config_error_maps_conflict_readonly_and_offline() {
+        for offline_error in [
+            ClientError::Transport {
+                operation: "RPC request",
+            },
+            ClientError::Timeout {
+                operation: "RPC request",
+                timeout: Duration::from_secs(1),
+            },
+            ClientError::ConnectionClosed,
+        ] {
+            let classified =
+                classify_host_config_error("settings/describe", None, None, offline_error);
+            assert!(classified.is_offline(), "{classified:?}");
+            assert!(!classified.is_read_only());
+            assert!(classified.revision_conflict().is_none());
+        }
+
+        let conflict = classify_host_config_error(
+            "settings/update",
+            Some("llm-pi-ai"),
+            Some(2),
+            ClientError::Remote {
+                code: "settings/conflict".to_owned(),
+                message: "settings namespace \"llm-pi-ai\" changed".to_owned(),
+                details: json!({
+                    "ns": "llm-pi-ai",
+                    "expected": 2,
+                    "actual": 5,
+                }),
+            },
+        );
+        let details = conflict
+            .revision_conflict()
+            .expect("settings/conflict maps to RevisionConflict");
+        assert_eq!(details.ns, "llm-pi-ai");
+        assert_eq!(details.expected, Some(2));
+        assert_eq!(details.actual, Some(5));
+        assert!(!conflict.is_offline());
+        assert!(!conflict.is_read_only());
+
+        for (code, message) in [
+            ("settings/readonly", "settings store is locked"),
+            ("settings/read-only", "settings store is locked"),
+            ("credential/readonly", "credentials store is locked"),
+            ("credential/read-only", "credentials store is locked"),
+            ("settings/rejected", "Host profile is read-only (EROFS)"),
+            (
+                "settings/rejected",
+                "EACCES: permission denied, open '/tmp/host-profile/package.json.lock'",
+            ),
+            (
+                "credential/rejected",
+                "EPERM: operation not permitted, open '/tmp/credentials.yaml.lock'",
+            ),
+            (
+                "credential/rejected",
+                "credentials store is not writable: EACCES permission denied",
+            ),
+        ] {
+            let readonly = classify_host_config_error(
+                "settings/update",
+                Some("llm-pi-ai"),
+                None,
+                ClientError::Remote {
+                    code: code.to_owned(),
+                    message: message.to_owned(),
+                    details: json!({}),
+                },
+            );
+            assert!(
+                readonly.is_read_only(),
+                "expected ReadOnly for {code}/{message}, got {readonly:?}"
+            );
+        }
+
+        let ordinary_rejection = classify_host_config_error(
+            "settings/update",
+            Some("webserver"),
+            None,
+            ClientError::Remote {
+                code: "settings/rejected".to_owned(),
+                message: "No configurable plugin entry \"webserver\"".to_owned(),
+                details: json!({ "ns": "webserver" }),
+            },
+        );
+        assert!(
+            matches!(
+                ordinary_rejection,
+                HostConfigError::Client {
+                    operation: "settings/update",
+                    ..
+                }
+            ),
+            "ordinary rejection must not be misclassified as ReadOnly: {ordinary_rejection:?}"
+        );
+    }
+
+    async fn handle_stub_ws(stream: tokio::net::TcpStream, head: &str) {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio::io::AsyncWriteExt as _;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let mut stream = stream;
+        let ws_key = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_owned())
+            })
+            .unwrap_or_default();
+        let accept =
+            tokio_tungstenite::tungstenite::handshake::derive_accept_key(ws_key.as_bytes());
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        if stream.write_all(response.as_bytes()).await.is_err() {
+            return;
+        }
+        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            stream,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if frame.get("type").and_then(Value::as_str) == Some("open")
+                && let Some(stream_id) = frame.get("streamId").and_then(Value::as_str)
+            {
+                let ready = json!({
+                    "type": "item",
+                    "streamId": stream_id,
+                    "value": { "type": "ready", "clientId": "stub-client-1" }
+                });
+                let _ = ws.send(Message::Text(ready.to_string().into())).await;
+            }
+        }
+    }
+
+    fn stub_rpc_result(path: &str, cred_secret: &str, discovery_secret: &str) -> Value {
+        match path {
+            "/api/settings/describe" => json!({
+                "ok": true,
+                "value": {
+                    "writable": false,
+                    "hasDocument": true,
+                    "namespaces": [{
+                        "ns": "llm-pi-ai",
+                        "autoGenerate": false,
+                        "schema": {},
+                        "value": { "providers": {} },
+                        "revision": 3
+                    }]
+                }
+            }),
+            "/api/credentials/describe" => json!({
+                "ok": true,
+                "value": {
+                    "OPENAI_API_KEY": {
+                        "configured": true,
+                        "source": "env",
+                        "writable": false
+                    }
+                }
+            }),
+            "/api/llm/listConfigurableProviders" => json!({
+                "ok": true,
+                "value": [{
+                    "provider": "openai",
+                    "displayName": "OpenAI",
+                    "settingsNs": "llm-pi-ai",
+                    "settingsPath": ["providers", "openai"],
+                    "declared": true,
+                    "defaultBaseURL": "https://api.openai.com/v1"
+                }]
+            }),
+            "/api/settings/update" => json!({
+                "ok": false,
+                "error": {
+                    "code": "settings/conflict",
+                    "message": "settings namespace \"llm-pi-ai\" changed since it was read (expected revision 1, now 3)",
+                    "details": { "ns": "llm-pi-ai", "expected": 1, "actual": 3 }
+                }
+            }),
+            "/api/settings/mutate" => json!({
+                "ok": false,
+                "error": {
+                    "code": "settings/rejected",
+                    "message": "profile patch is read-only",
+                    "details": { "ns": "llm-pi-ai" }
+                }
+            }),
+            "/api/credentials/set" => json!({
+                "ok": false,
+                "error": {
+                    "code": "credential/rejected",
+                    "message": format!("rejected credential value {cred_secret}"),
+                    "details": { "ref": "OPENAI_API_KEY", "echo": cred_secret }
+                }
+            }),
+            "/api/credentials/unset" => json!({ "ok": true, "value": null }),
+            "/api/llm/discoverModels" => json!({
+                "ok": false,
+                "error": {
+                    "code": "llm/discovery-failed",
+                    "message": format!("upstream rejected key {discovery_secret}"),
+                    "details": { "echo": discovery_secret }
+                }
+            }),
+            _ => json!({
+                "ok": false,
+                "error": { "code": "gateway/not-found", "message": format!("unknown path {path}"), "details": {} }
+            }),
+        }
+    }
+
+    async fn handle_stub_connection(
+        mut stream: tokio::net::TcpStream,
+        cred_secret: String,
+        discovery_secret: String,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                }
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let request_line = head.lines().next().unwrap_or_default().to_owned();
+        if request_line.starts_with("GET /connect") {
+            let response = "HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: dsh_session=stub-cookie-val; Path=/; HttpOnly\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(response.as_bytes()).await;
+            return;
+        }
+        if request_line.starts_with("GET /api/remote.mux ") {
+            handle_stub_ws(stream, &head).await;
+            return;
+        }
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let Ok(envelope) =
+            serde_json::from_slice::<Value>(&buf[header_end..header_end + content_length])
+        else {
+            return;
+        };
+        let rpc_id = envelope["rpcId"].as_str().unwrap_or_default();
+        let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+        let body = json!({
+            "type": "server-response",
+            "rpcId": rpc_id,
+            "result": stub_rpc_result(path, &cred_secret, &discovery_secret),
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+    }
+
+    async fn spawn_stub_config_host(
+        cred_secret: String,
+        discovery_secret: String,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub config host");
+        let addr = listener.local_addr().expect("stub host addr");
+        let auth_url = format!("http://{addr}/connect?token=stub-connect-token");
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_stub_connection(
+                    stream,
+                    cred_secret.clone(),
+                    discovery_secret.clone(),
+                ));
+            }
+        });
+        (auth_url, handle)
+    }
+
+    #[test]
+    fn provider_bridge_local_project_client_propagates_readonly_conflict_offline_and_redacts_secrets()
+     {
+        let cred_secret = "opaque-non-sk-credential-secret-987654";
+        let discovery_secret = "opaque-non-sk-discovery-secret-123456";
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build stub host runtime");
+        let (auth_url, server_handle) = server_rt.block_on(spawn_stub_config_host(
+            cred_secret.to_owned(),
+            discovery_secret.to_owned(),
+        ));
+        let client = LocalProjectClient::new(auth_url, DshClientConfig::default());
+
+        let settings = client
+            .describe_settings()
+            .expect("describe_settings succeeds");
+        assert!(!settings.writable);
+        assert_eq!(settings.namespaces[0].ns, "llm-pi-ai");
+        assert_eq!(settings.namespaces[0].revision, 3);
+
+        let creds = client
+            .describe_credentials(&["OPENAI_API_KEY"])
+            .expect("describe_credentials succeeds");
+        let openai = creds.get("OPENAI_API_KEY").expect("OPENAI_API_KEY entry");
+        assert!(openai.configured && !openai.writable);
+        assert_eq!(openai.source.as_deref(), Some("env"));
+
+        let providers = client
+            .list_configurable_providers()
+            .expect("list_configurable_providers succeeds");
+        assert_eq!(providers[0].provider, "openai");
+
+        let conflict_err = client
+            .update_settings("llm-pi-ai", json!({ "providers": {} }), Some(1))
+            .expect_err("stale revision must surface RevisionConflict");
+        let conflict = conflict_err
+            .revision_conflict()
+            .expect("expected RevisionConflict");
+        assert_eq!(
+            (conflict.ns.as_str(), conflict.expected, conflict.actual),
+            ("llm-pi-ai", Some(1), Some(3))
+        );
+
+        let readonly_err = client
+            .mutate_settings(
+                "llm-pi-ai",
+                &[SettingsPathOp::Unset {
+                    path: vec!["providers".to_owned(), "openai".to_owned()],
+                }],
+                Some(3),
+            )
+            .expect_err("read-only mutate must surface ReadOnly");
+        assert!(readonly_err.is_read_only(), "{readonly_err:?}");
+
+        let cred_err = client
+            .set_credential("OPENAI_API_KEY", cred_secret)
+            .expect_err("stub set_credential fails");
+        let rendered_cred = format!("{cred_err:?} {cred_err}");
+        assert!(!rendered_cred.contains(cred_secret) && rendered_cred.contains("[redacted]"));
+
+        let discovery_request = ModelDiscoveryRequest {
+            provider: Some("openai".to_owned()),
+            base_url: Some("https://api.openai.com/v1".to_owned()),
+            api: Some("openai-completions".to_owned()),
+            api_key: Some(discovery_secret.to_owned()),
+        };
+        assert!(!format!("{discovery_request:?}").contains(discovery_secret));
+        let discovery_err = client
+            .discover_models("llm-pi-ai", &discovery_request)
+            .expect_err("stub discover_models fails");
+        let rendered_discovery = format!("{discovery_err:?} {discovery_err}");
+        assert!(
+            !rendered_discovery.contains(discovery_secret)
+                && rendered_discovery.contains("[redacted]")
+        );
+
+        client
+            .unset_credential("OPENAI_API_KEY")
+            .expect("unset_credential succeeds");
+
+        server_handle.abort();
+        drop(server_rt);
+
+        let closed_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("allocate unused port");
+        let closed_addr = closed_listener.local_addr().expect("unused port addr");
+        drop(closed_listener);
+        let offline_client = LocalProjectClient::new(
+            format!("http://{closed_addr}/connect?token=unused"),
+            DshClientConfig::default(),
+        );
+        let offline_err = offline_client
+            .describe_settings()
+            .expect_err("closed Host must report Offline");
+        assert!(
+            matches!(
+                offline_err,
+                HostConfigError::Offline {
+                    operation: "settings/describe",
+                    ..
+                }
+            ),
+            "expected Offline with operation settings/describe, got {offline_err:?}"
+        );
+    }
+
+    struct RefreshingCommands {
+        catalog_calls: Arc<Mutex<usize>>,
+        first_gate: Option<Arc<tokio::sync::Notify>>,
+        first_started: Arc<tokio::sync::Notify>,
+        prompt_started: Option<Arc<tokio::sync::Notify>>,
+        block_prompt: bool,
+        state: Arc<Mutex<FakeState>>,
+    }
+
+    impl RefreshingCommands {
+        fn blocking_prompts(prompt_started: Arc<tokio::sync::Notify>) -> Self {
+            Self {
+                catalog_calls: Arc::new(Mutex::new(0)),
+                first_gate: None,
+                first_started: Arc::new(tokio::sync::Notify::new()),
+                prompt_started: Some(prompt_started),
+                block_prompt: true,
+                state: Arc::new(Mutex::new(FakeState::default())),
+            }
+        }
+
+        fn catalog_for(model_id: &str) -> ModelCatalog {
+            let route = crate::client::ModelRoute {
+                provider: "acme-gateway".to_owned(),
+                model: model_id.to_owned(),
+            };
+            ModelCatalog {
+                default: ModelSelection {
+                    route: route.clone(),
+                    effort: None,
+                },
+                models: vec![crate::client::CatalogModel {
+                    route,
+                    name: model_id.to_owned(),
+                    provider_name: "Acme Gateway".to_owned(),
+                    efforts: Vec::new(),
+                    default_effort: None,
+                }],
+                failures: Vec::new(),
+            }
+        }
+    }
+
+    impl SessionCommands for RefreshingCommands {
+        async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
+            let call_index = {
+                let mut count = self.catalog_calls.lock().expect("catalog calls lock");
+                *count += 1;
+                *count
+            };
+            if call_index == 1 {
+                self.first_started.notify_one();
+                if let Some(gate) = &self.first_gate {
+                    gate.notified().await;
+                    return Ok(Self::catalog_for("stale-initial-model"));
+                }
+                return Ok(Self::catalog_for("initial-model-1"));
+            }
+            Ok(Self::catalog_for(&format!("refreshed-model-{call_index}")))
+        }
+
+        fn prompt(
+            &self,
+            _session_id: &str,
+            _request_id: &str,
+            _text: &str,
+            _selection: Option<&ModelSelection>,
+        ) -> impl std::future::Future<Output = ClientResult<Option<i64>>> + Send {
+            if let Some(started) = &self.prompt_started {
+                started.notify_one();
+            }
+            let block_prompt = self.block_prompt;
+            async move {
+                if block_prompt {
+                    std::future::pending::<()>().await;
+                }
+                Ok(None)
+            }
+        }
+
+        fn answer(
+            &self,
+            _request: &ApprovalRequest,
+            _outcome: ApprovalOutcome,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn cancel(
+            &self,
+            _session_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn git_diff(
+            &self,
+            project_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<String>> + Send {
+            self.state
+                .lock()
+                .expect("fake state")
+                .calls
+                .push(format!("git-diff:{project_id}"));
+            std::future::ready(Ok("diff --git a/x b/x".to_owned()))
+        }
+
+        fn session_page(
+            &self,
+            _session_id: &str,
+            _through_seq: i64,
+            _before_seq: Option<i64>,
+        ) -> impl std::future::Future<Output = ClientResult<Value>> + Send {
+            std::future::ready(Ok(json!({ "cursor": 0, "hasMore": false, "records": [] })))
+        }
+
+        async fn close(self) {
+            self.state.lock().expect("fake state").closed = true;
+        }
+    }
+
+    async fn expect_catalog_model(
+        events: &mut mpsc::Receiver<TransportEvent>,
+        expected_model: &str,
+    ) {
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("catalog refresh completes")
+            .expect("catalog event");
+        match event {
+            TransportEvent::ModelCatalog(Ok(catalog)) => {
+                assert_eq!(catalog.models.len(), 1);
+                assert_eq!(catalog.models[0].route.model, expected_model);
+            }
+            other => panic!("expected refreshed ModelCatalog({expected_model}), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_bridge_worker_refreshes_model_catalog_without_blocking_commands_or_reconnecting()
+     {
+        let first_gate = Arc::new(tokio::sync::Notify::new());
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let commands = RefreshingCommands {
+            catalog_calls: Arc::new(Mutex::new(0)),
+            first_gate: Some(Arc::clone(&first_gate)),
+            first_started: Arc::clone(&first_started),
+            prompt_started: None,
+            block_prompt: false,
+            state: Arc::clone(&state),
+        };
+        let (command_sender, command_receiver) = mpsc::channel(8);
+        let (rpc_sender, rpc_receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let shutdown_sender = rpc_sender.clone();
+        let (refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (host_refresh_tx, host_refresh_rx) = watch::channel(0u64);
+        let (outbox, mut events, _wake) = outbox_channels(8);
+        let (_close_sender, close) = watch::channel(false);
+        let worker = tokio::spawn(run_worker(
+            commands,
+            "session-1".to_owned(),
+            rpc_receiver,
+            refresh_rx,
+            Some(host_refresh_rx),
+            outbox.clone(),
+            close.clone(),
+        ));
+        let mut pump_close = close.clone();
+        let pump_outbox = outbox.clone();
+        let pump_task = tokio::spawn(async move {
+            pump(
+                FakeFrames {
+                    frames: VecDeque::new(),
+                },
+                None::<HostEvents>,
+                command_receiver,
+                rpc_sender,
+                refresh_tx,
+                &pump_outbox,
+                &mut pump_close,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), first_started.notified())
+            .await
+            .expect("initial catalog fetch starts");
+
+        // While the initial catalog fetch is blocked, normal commands still execute.
+        command_sender
+            .send(TransportCommand::GitDiff {
+                request_id: 11,
+                project_id: "proj-1".to_owned(),
+            })
+            .await
+            .expect("send git diff");
+        let diff_event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("git diff is not blocked by pending catalog")
+            .expect("git diff event");
+        assert!(matches!(
+            diff_event,
+            TransportEvent::GitDiff {
+                request_id: 11,
+                result: Ok(_)
+            }
+        ));
+
+        // Sending RefreshModelCatalog supersedes the slow initial fetch.
+        command_sender
+            .send(TransportCommand::RefreshModelCatalog)
+            .await
+            .expect("send first refresh");
+        expect_catalog_model(&mut events, "refreshed-model-2").await;
+
+        // A Host-shared refresh signal (from another window saving settings)
+        // updates again on the same worker without reconnecting.
+        host_refresh_tx.send_modify(|version| *version = version.wrapping_add(1));
+        expect_catalog_model(&mut events, "refreshed-model-3").await;
+
+        // Dropping the Host-shared sender must leave explicit refreshes working.
+        drop(host_refresh_tx);
+        command_sender
+            .send(TransportCommand::RefreshModelCatalog)
+            .await
+            .expect("send third refresh after host sender drop");
+        expect_catalog_model(&mut events, "refreshed-model-4").await;
+
+        drop(command_sender);
+        tokio::time::timeout(Duration::from_secs(2), pump_task)
+            .await
+            .expect("pump stops")
+            .expect("pump task joins");
+        drop(shutdown_sender);
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .expect("worker finishes after sender drop")
+            .expect("worker exits cleanly");
+        assert!(state.lock().expect("state").closed);
+    }
+
+    #[tokio::test]
+    async fn provider_bridge_refresh_model_catalog_bypasses_saturated_rpc_queue_without_wiping_catalog()
+     {
+        let prompt_started = Arc::new(tokio::sync::Notify::new());
+        let commands = RefreshingCommands::blocking_prompts(Arc::clone(&prompt_started));
+        let (command_sender, command_receiver) = mpsc::channel(32);
+        let (rpc_sender, rpc_receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let (refresh_tx, refresh_rx) = watch::channel(0u64);
+        let shutdown_sender = rpc_sender.clone();
+        let (outbox, mut events, _wake) = outbox_channels(64);
+        let (_close_sender, close) = watch::channel(false);
+        let worker = tokio::spawn(run_worker(
+            commands,
+            "session-1".to_owned(),
+            rpc_receiver,
+            refresh_rx,
+            None,
+            outbox.clone(),
+            close.clone(),
+        ));
+        let follow = FakeFrames {
+            frames: VecDeque::from([Ok(Some(json!({ "type": "snapshot" })))]),
+        };
+        let mut pump_close = close.clone();
+        let pump_outbox = outbox.clone();
+        let pump_task = tokio::spawn(async move {
+            pump(
+                follow,
+                None::<HostEvents>,
+                command_receiver,
+                rpc_sender,
+                refresh_tx,
+                &pump_outbox,
+                &mut pump_close,
+            )
+            .await
+        });
+
+        let (mut saw_snapshot, mut saw_initial) = (false, false);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(saw_snapshot && saw_initial) {
+                match events.recv().await.expect("initial transport event") {
+                    TransportEvent::FollowFrame(_) => saw_snapshot = true,
+                    TransportEvent::ModelCatalog(Ok(catalog)) => {
+                        assert_eq!(catalog.models[0].route.model, "initial-model-1");
+                        saw_initial = true;
+                    }
+                    other => panic!("unexpected initial event: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("initial snapshot and catalog arrive");
+
+        // Block run_commands in a slow Prompt and saturate rpc_sender completely.
+        command_sender.send(prompt("blocking")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), prompt_started.notified())
+            .await
+            .expect("blocking prompt enters run_commands");
+        for index in 0..COMMAND_CAPACITY {
+            command_sender
+                .send(prompt(&format!("queued-{index}")))
+                .await
+                .unwrap();
+        }
+        command_sender.send(prompt("overflow")).await.unwrap();
+        command_sender
+            .send(TransportCommand::RefreshModelCatalog)
+            .await
+            .unwrap();
+
+        let (mut saw_queue_full, mut saw_refreshed) = (false, false);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(saw_queue_full && saw_refreshed) {
+                match events.recv().await.expect("saturated queue event") {
+                    TransportEvent::CommandFailed {
+                        operation: "prompt submission",
+                        error: ClientError::CommandQueueFull,
+                        request_id,
+                    } if request_id.as_deref() == Some("overflow") => saw_queue_full = true,
+                    TransportEvent::ModelCatalog(Ok(catalog)) => {
+                        assert_eq!(catalog.models[0].route.model, "refreshed-model-2");
+                        saw_refreshed = true;
+                    }
+                    other => panic!("unexpected event under saturated rpc queue: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("RefreshModelCatalog refreshes promptly without head-of-line blocking");
+
+        drop(command_sender);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            shutdown_worker(worker, shutdown_sender),
+        )
+        .await
+        .expect("shutdown aborts stuck worker");
+        tokio::time::timeout(Duration::from_secs(5), pump_task)
+            .await
+            .expect("pump stops")
             .expect("pump task joins");
     }
 }
