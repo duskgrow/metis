@@ -609,7 +609,7 @@ fn model_selector_with_failures_stays_within_narrow_scaled_window(cx: &mut TestA
 fn models_settings_narrow_window_and_scaled_text_render_without_overflow(cx: &mut TestAppContext) {
     for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
         let backend = super::models_settings_test_support::MockModelsBackend::new(
-            super::models_settings_test_support::sample_models_snapshot(true),
+            super::models_settings_test_support::sample_models_snapshot_with_catalog(true),
         );
         let (handle, view, _) = open_preview_at_scaled(cx, preview(), 1120., 760., text_scale);
         let mut cx = visual(handle, cx);
@@ -627,6 +627,7 @@ fn models_settings_narrow_window_and_scaled_text_render_without_overflow(cx: &mu
             ("models-nav-default-model", true),
             ("models-nav-issues", false),
             ("models-nav-provider-alpha", true),
+            ("models-nav-provider-deepseek-official", true),
             ("models-nav-add-provider", true),
         ] {
             cx.update(|window, cx| {
@@ -662,6 +663,27 @@ fn models_settings_narrow_window_and_scaled_text_render_without_overflow(cx: &mu
                         "models-settings-footer overflows 1120x760 at scale {text_scale} on {nav_id}: {footer_bounds:?}"
                     );
                 }
+            });
+            settle(&mut cx);
+        }
+
+        // Also verify Add Provider in both Built-in catalog (with selected preset) and Custom modes.
+        for click_id in ["models-catalog-preset-bedrock", "models-add-mode-custom"] {
+            cx.update(|window, cx| {
+                if window.try_find(click_id).is_some() {
+                    window.click(click_id, cx);
+                    window.render_frame(cx);
+                }
+                let panel_bounds = window.find("models-settings-panel").bounds();
+                let footer_bounds = window.find("models-settings-footer").bounds();
+                assert!(
+                    panel_bounds.right() <= px(1120.5) && panel_bounds.bottom() <= px(760.5),
+                    "sheet overflows 1120x760 at scale {text_scale} on {click_id}: {panel_bounds:?}"
+                );
+                assert!(
+                    footer_bounds.bottom() <= px(760.5),
+                    "models-settings-footer overflows 1120x760 at scale {text_scale} on {click_id}: {footer_bounds:?}"
+                );
             });
             settle(&mut cx);
         }
