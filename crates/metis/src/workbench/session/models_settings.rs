@@ -1,0 +1,5518 @@
+//! Container-decoupled Models & Providers settings panel and generic Schemastery engine.
+//!
+//! Renders Variant A (1-level split pane: left navigation rail + right detail pane with
+//! sticky footer) inside a host-provided `Sheet` or `Dialog`. Every provider form is
+//! derived generically from the Host's Schemastery JSON schema (`settings/describe`),
+//! `llm/listConfigurableProviders`, `credentials/describe`, and `session/modelCatalog`.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt,
+    rc::Rc,
+};
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, BoxShadow, Context, Entity, FocusHandle, Point, Render,
+    Subscription, Task, Window,
+    base::{
+        Button as BaseButton, Disableable as _, Selectable as _, StyledExt, TestSupportExt as _,
+    },
+    component::{
+        Sizable as _,
+        button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
+        input::{
+            Escape as InputEscape, Input, InputContentType, InputEvent, InputState, Redo, Undo,
+        },
+        label::Label,
+        switch::Switch,
+    },
+    div,
+    prelude::*,
+    px,
+};
+use metis::{
+    client::{
+        CatalogModel, ConfigurableProvider, CredentialInfo, DiscoveredModel, ModelCatalog,
+        ModelDiscoveryRequest, ModelRoute, SettingsDescription, SettingsNamespaceView,
+        SettingsPathOp,
+    },
+    session_transport::HostConfigError,
+};
+use serde_json::{Map, Value, json};
+
+use crate::workbench::{disclosure::Disclosure, theme::ResolvedTokens};
+
+pub(super) const SHEET_MAX_WIDTH: f32 = 820.;
+pub(super) const SHEET_VIEWPORT_MARGIN: f32 = 48.;
+pub(super) const SHEET_MIN_WIDTH: f32 = 320.;
+const NAV_RAIL_WIDTH: f32 = 224.;
+const NAV_ITEM_MIN_HEIGHT: f32 = 32.;
+const HIT_TARGET_MIN_HEIGHT: f32 = 24.;
+const FOCUS_RING_BLUR: f32 = 0.;
+const FOCUS_RING_SPREAD: f32 = 2.;
+const SCHEMA_MAX_DEPTH: usize = 32;
+const DEFAULT_MODEL_NS: &str = "agent-default-model";
+
+/// Compute the clamped Variant A Sheet width for the current viewport.
+#[must_use]
+pub(super) fn sheet_width_for_viewport(viewport_width: f32) -> f32 {
+    (viewport_width - SHEET_VIEWPORT_MARGIN).clamp(SHEET_MIN_WIDTH, SHEET_MAX_WIDTH)
+}
+
+/// Host connection banner state shown in the Models Settings header and banners.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum HostBannerState {
+    Connected,
+    Starting,
+    Offline(String),
+}
+
+impl HostBannerState {
+    #[must_use]
+    pub(super) const fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected)
+    }
+
+    #[must_use]
+    pub(super) fn badge_label(&self) -> &'static str {
+        match self {
+            Self::Connected => "Connected",
+            Self::Starting => "Starting…",
+            Self::Offline(_) => "Offline",
+        }
+    }
+}
+
+/// Unified snapshot fetched from the Host for the Models Settings surface.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ModelsSettingsSnapshot {
+    pub(super) settings: SettingsDescription,
+    pub(super) providers: Vec<ConfigurableProvider>,
+    pub(super) credentials: HashMap<String, CredentialInfo>,
+    pub(super) catalog: ModelCatalog,
+}
+
+/// Transport-decoupled Host backend for `ModelsSettingsPanel`.
+///
+/// Production wires this to `Workbench`'s `HostConfigError` RPC bridge;
+/// tests and design previews can provide a deterministic mock backend.
+pub(super) trait ModelsSettingsBackend: 'static {
+    fn host_state(&self, cx: &App) -> HostBannerState;
+
+    fn load_snapshot(&self, cx: &mut App) -> Task<Result<ModelsSettingsSnapshot, HostConfigError>>;
+
+    fn update_settings(
+        &self,
+        ns: String,
+        patch: Value,
+        expected_revision: Option<u64>,
+        cx: &mut App,
+    ) -> Task<Result<SettingsNamespaceView, HostConfigError>>;
+
+    fn mutate_settings(
+        &self,
+        ns: String,
+        ops: Vec<SettingsPathOp>,
+        expected_revision: Option<u64>,
+        cx: &mut App,
+    ) -> Task<Result<SettingsNamespaceView, HostConfigError>>;
+
+    fn set_credential(
+        &self,
+        reference: String,
+        value: String,
+        cx: &mut App,
+    ) -> Task<Result<(), HostConfigError>>;
+
+    fn unset_credential(
+        &self,
+        reference: String,
+        cx: &mut App,
+    ) -> Task<Result<(), HostConfigError>>;
+
+    fn discover_models(
+        &self,
+        settings_ns: String,
+        request: ModelDiscoveryRequest,
+        cx: &mut App,
+    ) -> Task<Result<Vec<DiscoveredModel>, HostConfigError>>;
+}
+
+// ---------------------------------------------------------------------------
+// Generic Schemastery JSON Schema Engine
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct SchemaMeta {
+    pub(super) role: Option<String>,
+    pub(super) default: Option<Value>,
+    pub(super) required: bool,
+    pub(super) min: Option<f64>,
+    pub(super) max: Option<f64>,
+    pub(super) step: Option<f64>,
+    pub(super) description: Option<String>,
+    pub(super) label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SchemaObjectField {
+    pub(super) key: String,
+    pub(super) schema: SchemaNode,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum SchemaKind {
+    Object {
+        fields: Vec<SchemaObjectField>,
+    },
+    Dict {
+        inner: Box<SchemaNode>,
+        key: Option<Box<SchemaNode>>,
+    },
+    Array {
+        inner: Box<SchemaNode>,
+    },
+    Union {
+        options: Vec<SchemaNode>,
+    },
+    Const {
+        value: Value,
+    },
+    String,
+    Number,
+    Natural,
+    Boolean,
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SchemaNode {
+    pub(super) kind: SchemaKind,
+    pub(super) meta: SchemaMeta,
+}
+
+impl SchemaNode {
+    /// Parse either a Schemastery wire graph (`{ uid, refs }`) or an inline schema node (`{ type, ... }`).
+    pub(super) fn parse(raw: &Value) -> Result<Self, String> {
+        let Some(object) = raw.as_object() else {
+            return Err("schema root must be a JSON object".to_owned());
+        };
+        if let (Some(uid_val), Some(refs_val)) = (object.get("uid"), object.get("refs")) {
+            let refs = refs_val
+                .as_object()
+                .ok_or_else(|| "schema refs must be a JSON object".to_owned())?;
+            let uid = ref_id_string(uid_val)
+                .ok_or_else(|| "schema uid must be a string or integer".to_owned())?;
+            let mut visited = BTreeSet::new();
+            return parse_ref(&uid, refs, &mut visited, 0);
+        }
+        parse_inline(raw, None, &mut BTreeSet::new(), 0)
+    }
+
+    /// Walk `settings_path` through `Object` and `Dict` nodes to resolve a provider's sub-schema.
+    #[must_use]
+    pub(super) fn resolve_path(&self, path: &[String]) -> Option<&Self> {
+        let Some((head, tail)) = path.split_first() else {
+            return Some(self);
+        };
+        match &self.kind {
+            SchemaKind::Object { fields } => fields
+                .iter()
+                .find(|field| field.key == *head)
+                .and_then(|field| field.schema.resolve_path(tail)),
+            SchemaKind::Dict { inner, .. } => inner.resolve_path(tail),
+            SchemaKind::Union { options } => {
+                options.iter().find_map(|option| option.resolve_path(path))
+            }
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub(super) fn is_credential_ref(&self) -> bool {
+        self.meta.role.as_deref() == Some("credential-ref")
+    }
+
+    #[must_use]
+    pub(super) fn object_fields(&self) -> Option<&[SchemaObjectField]> {
+        match &self.kind {
+            SchemaKind::Object { fields } => Some(fields.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Identify root `dict` fields whose inner schema is an `object` (addable/deletable containers).
+    #[must_use]
+    pub(super) fn dict_containers(&self) -> Vec<(String, &Self)> {
+        let Some(fields) = self.object_fields() else {
+            return Vec::new();
+        };
+        fields
+            .iter()
+            .filter_map(|field| match &field.schema.kind {
+                SchemaKind::Dict { inner, .. } if inner.object_fields().is_some() => {
+                    Some((field.key.clone(), inner.as_ref()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Identify credential fields strictly by `meta.role == "credential-ref"`.
+    #[must_use]
+    pub(super) fn credential_fields(&self) -> Vec<&SchemaObjectField> {
+        let Some(fields) = self.object_fields() else {
+            return Vec::new();
+        };
+        fields
+            .iter()
+            .filter(|field| field.schema.is_credential_ref())
+            .collect()
+    }
+
+    /// True when the resolved provider object schema defines a `models` array of objects.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    #[must_use]
+    pub(super) fn has_models_array(&self) -> bool {
+        self.models_item_schema().is_some()
+    }
+
+    /// Return the item object schema of a `models` array field if present.
+    #[must_use]
+    pub(super) fn models_item_schema(&self) -> Option<&Self> {
+        let fields = self.object_fields()?;
+        let field = fields.iter().find(|field| field.key == "models")?;
+        match &field.schema.kind {
+            SchemaKind::Array { inner } if inner.object_fields().is_some() => Some(inner.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Extract string literal choices from a `union(const...)` (ignoring optional `null` consts).
+    #[must_use]
+    pub(super) fn const_string_options(&self) -> Option<Vec<String>> {
+        match &self.kind {
+            SchemaKind::Union { options } => {
+                let mut values = Vec::new();
+                for option in options {
+                    match &option.kind {
+                        SchemaKind::Const {
+                            value: Value::String(text),
+                        } => values.push(text.clone()),
+                        SchemaKind::Const { value: Value::Null } => {}
+                        _ => return None,
+                    }
+                }
+                (!values.is_empty()).then_some(values)
+            }
+            SchemaKind::Const {
+                value: Value::String(text),
+            } => Some(vec![text.clone()]),
+            _ => None,
+        }
+    }
+
+    /// Extract string literal choices when this node is `array(union(const...))`.
+    #[must_use]
+    pub(super) fn array_const_string_options(&self) -> Option<Vec<String>> {
+        match &self.kind {
+            SchemaKind::Array { inner } => inner.const_string_options(),
+            _ => None,
+        }
+    }
+
+    /// True when this numeric field requires integer values (`natural` or `step == 1`).
+    #[must_use]
+    pub(super) fn is_integer_number(&self) -> bool {
+        match self.kind {
+            SchemaKind::Natural => true,
+            SchemaKind::Number => self
+                .meta
+                .step
+                .is_some_and(|step| (step - 1.0).abs() < f64::EPSILON),
+            _ => false,
+        }
+    }
+}
+
+fn ref_id_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Number(num) => num
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| num.as_i64().map(|n| n.to_string())),
+        _ => None,
+    }
+}
+
+fn parse_ref(
+    id: &str,
+    refs: &Map<String, Value>,
+    visited: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<SchemaNode, String> {
+    if depth > SCHEMA_MAX_DEPTH {
+        return Ok(SchemaNode {
+            kind: SchemaKind::Unknown("max-depth".to_owned()),
+            meta: SchemaMeta::default(),
+        });
+    }
+    if !visited.insert(id.to_owned()) {
+        return Ok(SchemaNode {
+            kind: SchemaKind::Unknown("cycle".to_owned()),
+            meta: SchemaMeta::default(),
+        });
+    }
+    let raw = refs
+        .get(id)
+        .ok_or_else(|| format!("missing schema ref {id:?}"))?;
+    let parsed = parse_inline(raw, Some(refs), visited, depth + 1);
+    visited.remove(id);
+    parsed
+}
+
+fn parse_child(
+    raw: &Value,
+    refs: Option<&Map<String, Value>>,
+    visited: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<SchemaNode, String> {
+    if let Some(refs_map) = refs
+        && let Some(id) = ref_id_string(raw)
+    {
+        return parse_ref(&id, refs_map, visited, depth);
+    }
+    parse_inline(raw, refs, visited, depth + 1)
+}
+
+fn parse_inline(
+    raw: &Value,
+    refs: Option<&Map<String, Value>>,
+    visited: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<SchemaNode, String> {
+    if depth > SCHEMA_MAX_DEPTH {
+        return Ok(SchemaNode {
+            kind: SchemaKind::Unknown("max-depth".to_owned()),
+            meta: SchemaMeta::default(),
+        });
+    }
+    let Some(object) = raw.as_object() else {
+        return Err("schema node must be an object".to_owned());
+    };
+    let meta = parse_meta(object.get("meta"));
+    let kind_name = object
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+
+    let kind = match kind_name {
+        "object" => {
+            let mut fields = Vec::new();
+            if let Some(dict) = object.get("dict").and_then(Value::as_object) {
+                for (key, child_raw) in dict {
+                    let schema = parse_child(child_raw, refs, visited, depth)?;
+                    fields.push(SchemaObjectField {
+                        key: key.clone(),
+                        schema,
+                    });
+                }
+            }
+            SchemaKind::Object { fields }
+        }
+        "dict" => {
+            let inner = match object.get("inner") {
+                Some(child) => parse_child(child, refs, visited, depth)?,
+                None => SchemaNode {
+                    kind: SchemaKind::Unknown("any".to_owned()),
+                    meta: SchemaMeta::default(),
+                },
+            };
+            let key = match object.get("sKey") {
+                Some(child) => Some(Box::new(parse_child(child, refs, visited, depth)?)),
+                None => None,
+            };
+            SchemaKind::Dict {
+                inner: Box::new(inner),
+                key,
+            }
+        }
+        "array" => {
+            let inner = match object.get("inner") {
+                Some(child) => parse_child(child, refs, visited, depth)?,
+                None => SchemaNode {
+                    kind: SchemaKind::Unknown("any".to_owned()),
+                    meta: SchemaMeta::default(),
+                },
+            };
+            SchemaKind::Array {
+                inner: Box::new(inner),
+            }
+        }
+        "union" => {
+            let mut options = Vec::new();
+            if let Some(list) = object.get("list").and_then(Value::as_array) {
+                for child in list {
+                    options.push(parse_child(child, refs, visited, depth)?);
+                }
+            }
+            SchemaKind::Union { options }
+        }
+        "const" => SchemaKind::Const {
+            value: object.get("value").cloned().unwrap_or(Value::Null),
+        },
+        "string" => SchemaKind::String,
+        "number" => SchemaKind::Number,
+        "natural" => SchemaKind::Natural,
+        "boolean" => SchemaKind::Boolean,
+        other => SchemaKind::Unknown(other.to_owned()),
+    };
+
+    Ok(SchemaNode { kind, meta })
+}
+
+fn parse_meta(raw: Option<&Value>) -> SchemaMeta {
+    let Some(meta) = raw.and_then(Value::as_object) else {
+        return SchemaMeta::default();
+    };
+    let description = meta.get("description").and_then(|value| match value {
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+        Value::Object(map) => map
+            .get("en")
+            .or_else(|| map.get("en-US"))
+            .or_else(|| map.values().next())
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    });
+    let label = meta
+        .get("label")
+        .or_else(|| meta.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+
+    SchemaMeta {
+        role: meta.get("role").and_then(Value::as_str).map(str::to_owned),
+        default: meta.get("default").cloned(),
+        required: meta
+            .get("required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        min: meta.get("min").and_then(Value::as_f64),
+        max: meta.get("max").and_then(Value::as_f64),
+        step: meta.get("step").and_then(Value::as_f64),
+        description,
+        label,
+    }
+}
+
+/// Derive a fallback credential env var name from a provider route id (e.g. `my-gateway` -> `MY_GATEWAY_API_KEY`).
+#[must_use]
+pub(super) fn derive_credential_ref(provider_id: &str) -> String {
+    let mut upper = String::new();
+    let mut last_underscore = true;
+    for ch in provider_id.chars() {
+        if ch.is_ascii_alphanumeric() {
+            upper.push(ch.to_ascii_uppercase());
+            last_underscore = false;
+        } else if !last_underscore {
+            upper.push('_');
+            last_underscore = true;
+        }
+    }
+    while upper.ends_with('_') {
+        upper.pop();
+    }
+    if upper.is_empty() {
+        "CUSTOM_API_KEY".to_owned()
+    } else if upper.ends_with("_API_KEY") {
+        upper
+    } else {
+        format!("{upper}_API_KEY")
+    }
+}
+
+/// Resolve the JSON value stored at `path` inside a namespace value.
+#[must_use]
+pub(super) fn resolve_value_at_path<'a>(root: &'a Value, path: &[String]) -> Option<&'a Value> {
+    let mut cursor = root;
+    for segment in path {
+        cursor = cursor.as_object()?.get(segment)?;
+    }
+    Some(cursor)
+}
+
+/// True when `path` addresses an entry explicitly defined in the namespace's `user` layer.
+#[must_use]
+pub(super) fn is_user_declared_dict_entry(
+    namespace: &SettingsNamespaceView,
+    path: &[String],
+) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    namespace
+        .user
+        .as_ref()
+        .and_then(|user| resolve_value_at_path(user, path))
+        .is_some_and(|value| !value.is_null())
+}
+
+/// Resolve the effective credential ref name for a credential field on a provider.
+#[must_use]
+pub(super) fn effective_credential_ref(
+    provider_id: &str,
+    field: &SchemaObjectField,
+    current_object: Option<&Value>,
+) -> String {
+    if let Some(existing) = current_object
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get(&field.key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        return existing.to_owned();
+    }
+    if let Some(default_ref) = field
+        .schema
+        .meta
+        .default
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        return default_ref.to_owned();
+    }
+    derive_credential_ref(provider_id)
+}
+
+/// Collect every credential reference referenced across all configurable providers by walking schemas.
+#[must_use]
+pub(super) fn collect_credential_refs(
+    settings: &SettingsDescription,
+    providers: &[ConfigurableProvider],
+) -> Vec<String> {
+    let mut refs = BTreeSet::new();
+    for provider in providers {
+        let Some(ns_view) = settings
+            .namespaces
+            .iter()
+            .find(|ns| ns.ns == provider.settings_ns)
+        else {
+            continue;
+        };
+        let Ok(root_schema) = SchemaNode::parse(&ns_view.schema) else {
+            continue;
+        };
+        let Some(sub_schema) = root_schema.resolve_path(&provider.settings_path) else {
+            continue;
+        };
+        let current_value = resolve_value_at_path(&ns_view.value, &provider.settings_path);
+        for cred_field in sub_schema.credential_fields() {
+            let reference = effective_credential_ref(&provider.provider, cred_field, current_value);
+            if !reference.is_empty() {
+                refs.insert(reference);
+            }
+        }
+    }
+    refs.into_iter().collect()
+}
+
+/// Discover every namespace that exposes a root `dict(object)` container for adding providers.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct AddableDictTarget {
+    pub(super) settings_ns: String,
+    pub(super) dict_field: String,
+    pub(super) item_schema: SchemaNode,
+    pub(super) revision: u64,
+}
+
+#[must_use]
+pub(super) fn discover_addable_dict_targets(
+    settings: &SettingsDescription,
+) -> Vec<AddableDictTarget> {
+    let mut targets = Vec::new();
+    for ns in &settings.namespaces {
+        let Ok(root) = SchemaNode::parse(&ns.schema) else {
+            continue;
+        };
+        for (dict_field, inner) in root.dict_containers() {
+            targets.push(AddableDictTarget {
+                settings_ns: ns.ns.clone(),
+                dict_field,
+                item_schema: inner.clone(),
+                revision: ns.revision,
+            });
+        }
+    }
+    targets
+}
+
+/// Convert camelCase / `snake_case` schema keys into readable English labels.
+#[must_use]
+pub(super) fn humanize_field_key(key: &str) -> String {
+    match key {
+        "baseURL" => return "Base URL".to_owned(),
+        "apiKeyEnv" => return "API key variable".to_owned(),
+        "displayName" => return "Display name".to_owned(),
+        "contextWindow" => return "Context window".to_owned(),
+        "maxTokens" => return "Max output tokens".to_owned(),
+        "reasoningEffort" => return "Reasoning effort".to_owned(),
+        "api" => return "API protocol".to_owned(),
+        _ => {}
+    }
+    let mut out = String::new();
+    let mut prev_lower = false;
+    for (idx, ch) in key.chars().enumerate() {
+        if ch == '_' || ch == '-' {
+            out.push(' ');
+            prev_lower = false;
+        } else if ch.is_ascii_uppercase() && prev_lower {
+            out.push(' ');
+            out.push(ch.to_ascii_lowercase());
+            prev_lower = false;
+        } else if idx == 0 {
+            out.push(ch.to_ascii_uppercase());
+            prev_lower = ch.is_ascii_lowercase();
+        } else {
+            out.push(ch);
+            prev_lower = ch.is_ascii_lowercase();
+        }
+    }
+    out
+}
+
+/// Validate a string representation of a numeric schema field against its schema constraints.
+pub(super) fn parse_and_validate_number(
+    field_label: &str,
+    raw: &str,
+    schema: &SchemaNode,
+) -> Result<Option<Value>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        if schema.meta.required {
+            return Err(format!("{field_label} is required."));
+        }
+        return Ok(None);
+    }
+    if schema.is_integer_number() {
+        let parsed: i64 = trimmed
+            .parse()
+            .map_err(|_| format!("{field_label} must be a whole number."))?;
+        #[allow(clippy::cast_precision_loss)]
+        let as_f64 = parsed as f64;
+        if let Some(min) = schema.meta.min
+            && as_f64 < min
+        {
+            return Err(format!("{field_label} must be at least {min}."));
+        }
+        if let Some(max) = schema.meta.max
+            && as_f64 > max
+        {
+            return Err(format!("{field_label} must be at most {max}."));
+        }
+        Ok(Some(Value::Number(parsed.into())))
+    } else {
+        let parsed: f64 = trimmed
+            .parse()
+            .map_err(|_| format!("{field_label} must be a valid number."))?;
+        if !parsed.is_finite() {
+            return Err(format!("{field_label} must be a finite number."));
+        }
+        if let Some(min) = schema.meta.min
+            && parsed < min
+        {
+            return Err(format!("{field_label} must be at least {min}."));
+        }
+        if let Some(max) = schema.meta.max
+            && parsed > max
+        {
+            return Err(format!("{field_label} must be at most {max}."));
+        }
+        let number = serde_json::Number::from_f64(parsed)
+            .ok_or_else(|| format!("{field_label} must be a finite number."))?;
+        Ok(Some(Value::Number(number)))
+    }
+}
+
+/// Non-color status classification for a provider row in the left navigation rail.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ProviderStatus {
+    Ready,
+    Env,
+    KeyMissing,
+    Error,
+}
+
+impl ProviderStatus {
+    #[must_use]
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "Ready",
+            Self::Env => "Env",
+            Self::KeyMissing => "Key missing",
+            Self::Error => "Error",
+        }
+    }
+}
+
+/// Active first-level navigation destination in Variant A's left rail.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum NavSection {
+    DefaultModel,
+    Issues,
+    Provider(String),
+    AddProvider,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ProviderIssue {
+    pub(super) provider: String,
+    pub(super) display_name: String,
+    pub(super) reason: String,
+    pub(super) configurable: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Draft State Structures
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+struct DefaultModelDraft {
+    provider: String,
+    model: String,
+    reasoning_effort: Option<String>,
+    initial_provider: String,
+    initial_model: String,
+    initial_effort: Option<String>,
+}
+
+impl DefaultModelDraft {
+    fn from_snapshot(snapshot: &ModelsSettingsSnapshot) -> Self {
+        let ns_val = snapshot
+            .settings
+            .namespaces
+            .iter()
+            .find(|ns| ns.ns == DEFAULT_MODEL_NS)
+            .map(|ns| &ns.value);
+
+        let provider = ns_val
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("provider"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || snapshot.catalog.default.route.provider.clone(),
+                str::to_owned,
+            );
+        let model = ns_val
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("model"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || snapshot.catalog.default.route.model.clone(),
+                str::to_owned,
+            );
+        let effort = ns_val
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("reasoningEffort"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| snapshot.catalog.default.effort.clone());
+
+        Self {
+            initial_provider: provider.clone(),
+            initial_model: model.clone(),
+            initial_effort: effort.clone(),
+            provider,
+            model,
+            reasoning_effort: effort,
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.provider != self.initial_provider
+            || self.model != self.initial_model
+            || self.reasoning_effort != self.initial_effort
+    }
+
+    fn discard(&mut self) {
+        self.provider.clone_from(&self.initial_provider);
+        self.model.clone_from(&self.initial_model);
+        self.reasoning_effort.clone_from(&self.initial_effort);
+    }
+}
+
+struct ModelRowDraft {
+    expanded: bool,
+    base_json: Map<String, Value>,
+    text_inputs: BTreeMap<String, Entity<InputState>>,
+    bool_values: BTreeMap<String, bool>,
+    initial_bool_values: BTreeMap<String, bool>,
+    choice_values: BTreeMap<String, Option<String>>,
+    multi_choice_values: BTreeMap<String, BTreeSet<String>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct DiscoveryPanelState {
+    open: bool,
+    loading: bool,
+    error: Option<String>,
+    results: Vec<DiscoveredModel>,
+    selected_ids: BTreeSet<String>,
+    filter_input: Entity<InputState>,
+    _filter_sub: Subscription,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+struct ProviderFormDraft {
+    is_new: bool,
+    settings_ns: String,
+    settings_path: Vec<String>,
+    dict_field: Option<String>,
+    provider_id: String,
+    provider_id_input: Option<Entity<InputState>>,
+    schema: SchemaNode,
+    revision: u64,
+    original_object: Map<String, Value>,
+    credential_field_key: Option<String>,
+    credential_ref_name: Option<String>,
+    replacing_secret: bool,
+    text_inputs: BTreeMap<String, Entity<InputState>>,
+    initial_text_values: BTreeMap<String, String>,
+    bool_values: BTreeMap<String, bool>,
+    initial_bool_values: BTreeMap<String, bool>,
+    choice_values: BTreeMap<String, Option<String>>,
+    initial_choice_values: BTreeMap<String, Option<String>>,
+    multi_choice_values: BTreeMap<String, BTreeSet<String>>,
+    initial_multi_choice_values: BTreeMap<String, BTreeSet<String>>,
+    models: Vec<ModelRowDraft>,
+    models_dirty: bool,
+    advanced_open: bool,
+    advanced_focus: FocusHandle,
+    advanced_keys: BTreeSet<String>,
+    field_errors: BTreeMap<String, String>,
+    discovery: DiscoveryPanelState,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ProviderFormDraft {
+    /// Compute the live effective credential reference from the current form inputs.
+    ///
+    /// Uses an explicitly typed override first, then any schema default, and otherwise
+    /// derives `<PROVIDER>_API_KEY` from the live provider ID (including Add-mode edits).
+    fn live_credential_ref(&self, cx: &App) -> Option<String> {
+        let cred_key = self.credential_field_key.as_ref()?;
+        let typed_ref = self
+            .text_inputs
+            .get(cred_key)
+            .map_or_default(|input| input.read(cx).value().trim().to_owned());
+        if !typed_ref.is_empty() {
+            return Some(typed_ref);
+        }
+        if let Some(default_ref) = self
+            .schema
+            .credential_fields()
+            .into_iter()
+            .find(|field| field.key == *cred_key)
+            .and_then(|field| field.schema.meta.default.as_ref())
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(default_ref.to_owned());
+        }
+        let live_provider_id = if self.is_new {
+            self.provider_id_input
+                .as_ref()
+                .map_or_default(|input| input.read(cx).value().trim().to_owned())
+        } else {
+            self.provider_id.clone()
+        };
+        Some(derive_credential_ref(&live_provider_id))
+    }
+}
+
+impl fmt::Debug for ProviderFormDraft {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProviderFormDraft")
+            .field("is_new", &self.is_new)
+            .field("settings_ns", &self.settings_ns)
+            .field("settings_path", &self.settings_path)
+            .field("provider_id", &self.provider_id)
+            .field("credential_field_key", &self.credential_field_key)
+            .field("credential_ref_name", &self.credential_ref_name)
+            .field("replacing_secret", &self.replacing_secret)
+            .field("models_count", &self.models.len())
+            .field("advanced_open", &self.advanced_open)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ConflictNotice {
+    namespace: String,
+    message: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PanelBanner {
+    Error(String),
+    Success(String),
+}
+
+// ---------------------------------------------------------------------------
+// Container-Decoupled ModelsSettingsPanel View
+// ---------------------------------------------------------------------------
+
+pub(super) type TokensProvider = Rc<dyn Fn(&App) -> ResolvedTokens>;
+pub(super) type CloseRequestCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+#[allow(clippy::struct_excessive_bools)]
+pub(super) struct ModelsSettingsPanel {
+    backend: Rc<dyn ModelsSettingsBackend>,
+    tokens_provider: TokensProvider,
+    on_request_close: CloseRequestCallback,
+    embed_header: bool,
+    loading: bool,
+    saving: bool,
+    snapshot: Option<ModelsSettingsSnapshot>,
+    load_error: Option<String>,
+    selected: NavSection,
+    pending_nav: Option<NavSection>,
+    default_draft: Option<DefaultModelDraft>,
+    provider_draft: Option<ProviderFormDraft>,
+    add_target_index: usize,
+    /// Persistent masked password input shared across provider edits and creation.
+    /// Always wiped (`set_masked(true)` + `set_value("")`) on save, discard, switch, or close.
+    secret_input: Entity<InputState>,
+    _secret_sub: Subscription,
+    banner: Option<PanelBanner>,
+    conflict: Option<ConflictNotice>,
+    nav_focus: FocusHandle,
+    confirm_remove_provider: bool,
+    active_task: Option<Task<()>>,
+    active_task_generation: u64,
+    discovery_task: Option<Task<()>>,
+    discovery_generation: u64,
+}
+
+impl fmt::Debug for ModelsSettingsPanel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ModelsSettingsPanel")
+            .field("loading", &self.loading)
+            .field("saving", &self.saving)
+            .field("selected", &self.selected)
+            .field("pending_nav", &self.pending_nav)
+            .field("provider_draft", &self.provider_draft)
+            .field("secret_input", &"[redacted]")
+            .field("banner", &self.banner)
+            .field("conflict", &self.conflict)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ModelsSettingsPanel {
+    pub(super) fn new(
+        backend: Rc<dyn ModelsSettingsBackend>,
+        tokens_provider: TokensProvider,
+        on_request_close: CloseRequestCallback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let secret_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Paste API key…")
+        });
+        let secret_sub = cx.subscribe(&secret_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                if let Some(draft) = this.provider_draft.as_mut() {
+                    draft.field_errors.remove("__secret__");
+                }
+                cx.notify();
+            }
+        });
+        let this = Self {
+            backend,
+            tokens_provider,
+            on_request_close,
+            embed_header: true,
+            loading: true,
+            saving: false,
+            snapshot: None,
+            load_error: None,
+            selected: NavSection::DefaultModel,
+            pending_nav: None,
+            default_draft: None,
+            provider_draft: None,
+            add_target_index: 0,
+            secret_input,
+            _secret_sub: secret_sub,
+            banner: None,
+            conflict: None,
+            nav_focus: cx.focus_handle(),
+            confirm_remove_provider: false,
+            active_task: None,
+            active_task_generation: 0,
+            discovery_task: None,
+            discovery_generation: 0,
+        };
+        // Defer the initial load so host-backed implementations can read Workbench
+        // after open_models_settings releases its mutable borrow.
+        cx.defer_in(window, |this, window, cx| {
+            this.reload_snapshot(window, cx);
+        });
+        this
+    }
+
+    /// Control whether the panel renders its own top header bar.
+    ///
+    /// Defaults to `true` for standalone / Dialog hosting; set to `false` when an
+    /// outer `Sheet` supplies the single `TitleBar` (`Models` + status badge + `×`).
+    #[must_use]
+    pub(super) fn embed_header(mut self, embed_header: bool) -> Self {
+        self.embed_header = embed_header;
+        self
+    }
+
+    /// Current Host connection / writability badge label for the panel header or Sheet title.
+    #[must_use]
+    pub(super) fn status_badge_label(&self, cx: &App) -> &'static str {
+        let host_state = self.backend.host_state(cx);
+        let read_only = host_state.is_connected()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snap| !snap.settings.writable);
+        if read_only {
+            "Read-only"
+        } else {
+            host_state.badge_label()
+        }
+    }
+
+    fn next_active_generation(&mut self) -> u64 {
+        self.active_task_generation = self.active_task_generation.wrapping_add(1);
+        self.active_task_generation
+    }
+
+    fn cancel_discovery(&mut self) {
+        self.discovery_generation = self.discovery_generation.wrapping_add(1);
+        self.discovery_task = None;
+    }
+
+    /// Explicitly wipe the masked secret input and its undo history.
+    /// Called on Save, Discard, Clear key, navigation switch, and Sheet `on_close`.
+    pub(super) fn clear_secret_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.secret_input.update(cx, |state, cx| {
+            state.set_masked(true, window, cx);
+            state.set_value("", window, cx);
+        });
+        if let Some(draft) = self.provider_draft.as_mut() {
+            draft.replacing_secret = false;
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn secret_input(&self) -> Entity<InputState> {
+        self.secret_input.clone()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn selected_section(&self) -> &NavSection {
+        &self.selected
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn has_pending_nav_guard(&self) -> bool {
+        self.pending_nav.is_some()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn snapshot(&self) -> Option<&ModelsSettingsSnapshot> {
+        self.snapshot.as_ref()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn provider_field_input(&self, key: &str) -> Option<Entity<InputState>> {
+        self.provider_draft
+            .as_ref()
+            .and_then(|draft| draft.text_inputs.get(key).cloned())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn provider_id_input(&self) -> Option<Entity<InputState>> {
+        self.provider_draft
+            .as_ref()
+            .and_then(|draft| draft.provider_id_input.clone())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn discovery_error(&self) -> Option<String> {
+        self.provider_draft
+            .as_ref()
+            .and_then(|draft| draft.discovery.error.clone())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn discovery_loading(&self) -> bool {
+        self.provider_draft
+            .as_ref()
+            .is_some_and(|draft| draft.discovery.loading)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn is_saving(&self) -> bool {
+        self.saving
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn model_row_expanded(&self, index: usize) -> Option<bool> {
+        self.provider_draft
+            .as_ref()
+            .and_then(|draft| draft.models.get(index))
+            .map(|row| row.expanded)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn model_row_field_input(
+        &self,
+        row_index: usize,
+        key: &str,
+    ) -> Option<Entity<InputState>> {
+        self.provider_draft
+            .as_ref()
+            .and_then(|draft| draft.models.get(row_index))
+            .and_then(|row| row.text_inputs.get(key).cloned())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn live_credential_ref_for_test(&self, cx: &App) -> Option<String> {
+        self.provider_draft
+            .as_ref()
+            .and_then(|draft| draft.live_credential_ref(cx))
+    }
+
+    /// Fetch (or refresh) the Host settings, configurable providers, credentials, and model catalog.
+    pub(super) fn reload_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_discovery();
+        self.loading = true;
+        self.load_error = None;
+        self.conflict = None;
+        self.confirm_remove_provider = false;
+        let generation = self.next_active_generation();
+        let task = self.backend.load_snapshot(cx);
+        let window_handle = window.window_handle();
+        self.active_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.active_task_generation != generation {
+                        return;
+                    }
+                    this.loading = false;
+                    match result {
+                        Ok(snapshot) => {
+                            this.apply_snapshot(snapshot, window, cx);
+                        }
+                        Err(error) => {
+                            this.load_error = Some(friendly_config_error(&error));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        }));
+        cx.notify();
+    }
+
+    fn apply_snapshot(
+        &mut self,
+        snapshot: ModelsSettingsSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.default_draft = Some(DefaultModelDraft::from_snapshot(&snapshot));
+        self.snapshot = Some(snapshot);
+        self.load_error = None;
+        self.conflict = None;
+        self.confirm_remove_provider = false;
+        // Reconcile selected section against refreshed data.
+        match self.selected.clone() {
+            NavSection::Issues if self.collect_issues().is_empty() => {
+                self.selected = NavSection::DefaultModel;
+                self.provider_draft = None;
+            }
+            NavSection::Provider(provider_id) => {
+                let exists = self.snapshot.as_ref().is_some_and(|snap| {
+                    snap.providers
+                        .iter()
+                        .any(|provider| provider.provider == provider_id)
+                });
+                if exists {
+                    self.rebuild_provider_draft(&provider_id, window, cx);
+                } else {
+                    self.selected = NavSection::DefaultModel;
+                    self.provider_draft = None;
+                }
+            }
+            NavSection::AddProvider => {
+                self.rebuild_add_provider_draft(window, cx);
+            }
+            NavSection::DefaultModel | NavSection::Issues => {
+                self.provider_draft = None;
+            }
+        }
+        // Refresh the window so an outer Sheet TitleBar immediately reflects updated
+        // Read-only / Connected status badges.
+        window.refresh();
+    }
+
+    fn is_read_only(&self, cx: &App) -> bool {
+        if !self.backend.host_state(cx).is_connected() {
+            return true;
+        }
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.settings.writable)
+    }
+
+    fn is_offline(&self, cx: &App) -> bool {
+        !self.backend.host_state(cx).is_connected()
+    }
+
+    fn secret_draft_non_empty(&self, cx: &App) -> bool {
+        !self.secret_input.read(cx).value().trim().is_empty()
+    }
+
+    pub(super) fn has_unsaved_changes(&self, cx: &App) -> bool {
+        if self.secret_draft_non_empty(cx) {
+            return true;
+        }
+        match &self.selected {
+            NavSection::DefaultModel => self
+                .default_draft
+                .as_ref()
+                .is_some_and(DefaultModelDraft::is_dirty),
+            NavSection::Issues => false,
+            NavSection::Provider(_) | NavSection::AddProvider => {
+                self.provider_draft.as_ref().is_some_and(|draft| {
+                    if draft.is_new {
+                        let id_entered = draft
+                            .provider_id_input
+                            .as_ref()
+                            .is_some_and(|input| !input.read(cx).value().trim().is_empty());
+                        if id_entered {
+                            return true;
+                        }
+                    }
+                    if draft.models_dirty {
+                        return true;
+                    }
+                    for (key, input) in &draft.text_inputs {
+                        let current = input.read(cx).value().to_string();
+                        let initial = draft
+                            .initial_text_values
+                            .get(key)
+                            .map_or("", String::as_str);
+                        if current != initial {
+                            return true;
+                        }
+                    }
+                    draft.bool_values != draft.initial_bool_values
+                        || draft.choice_values != draft.initial_choice_values
+                        || draft.multi_choice_values != draft.initial_multi_choice_values
+                })
+            }
+        }
+    }
+
+    fn request_nav_select(
+        &mut self,
+        target: NavSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving {
+            return;
+        }
+        if self.selected == target {
+            self.pending_nav = None;
+            cx.notify();
+            return;
+        }
+        if self.has_unsaved_changes(cx) {
+            self.pending_nav = Some(target);
+            cx.notify();
+            return;
+        }
+        self.switch_nav_now(target, window, cx);
+    }
+
+    fn switch_nav_now(&mut self, target: NavSection, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        self.clear_secret_draft(window, cx);
+        self.pending_nav = None;
+        self.banner = None;
+        self.conflict = None;
+        self.confirm_remove_provider = false;
+        self.cancel_discovery();
+        self.selected = target.clone();
+        match target {
+            NavSection::DefaultModel => {
+                self.provider_draft = None;
+                if let Some(snapshot) = self.snapshot.as_ref() {
+                    self.default_draft = Some(DefaultModelDraft::from_snapshot(snapshot));
+                }
+            }
+            NavSection::Issues => {
+                self.provider_draft = None;
+            }
+            NavSection::Provider(provider_id) => {
+                self.rebuild_provider_draft(&provider_id, window, cx);
+            }
+            NavSection::AddProvider => {
+                self.rebuild_add_provider_draft(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn discard_current_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        self.cancel_discovery();
+        self.clear_secret_draft(window, cx);
+        self.banner = None;
+        self.conflict = None;
+        self.pending_nav = None;
+        self.confirm_remove_provider = false;
+        match self.selected.clone() {
+            NavSection::DefaultModel => {
+                if let Some(draft) = self.default_draft.as_mut() {
+                    draft.discard();
+                }
+            }
+            NavSection::Provider(provider_id) => {
+                self.rebuild_provider_draft(&provider_id, window, cx);
+            }
+            NavSection::AddProvider => {
+                self.rebuild_add_provider_draft(window, cx);
+            }
+            NavSection::Issues => {}
+        }
+        cx.notify();
+    }
+
+    fn sorted_providers(&self) -> Vec<&ConfigurableProvider> {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return Vec::new();
+        };
+        let mut providers: Vec<&ConfigurableProvider> = snapshot.providers.iter().collect();
+        providers.sort_by_key(|provider| {
+            let status = self.provider_status(provider);
+            let rank = match status {
+                ProviderStatus::Error => 0u8,
+                ProviderStatus::Ready | ProviderStatus::Env => 1u8,
+                ProviderStatus::KeyMissing => {
+                    if provider.declared == Some(true) {
+                        2u8
+                    } else {
+                        3u8
+                    }
+                }
+            };
+            (rank, provider.display_name.to_ascii_lowercase())
+        });
+        providers
+    }
+
+    fn provider_status(&self, provider: &ConfigurableProvider) -> ProviderStatus {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return ProviderStatus::KeyMissing;
+        };
+        if provider.error.is_some()
+            || snapshot
+                .catalog
+                .failures
+                .iter()
+                .any(|failure| failure.provider == provider.provider)
+        {
+            return ProviderStatus::Error;
+        }
+        if let Some(cred_info) = self.provider_credential_info(provider) {
+            if cred_info.configured {
+                if cred_info.source.as_deref() == Some("env") {
+                    return ProviderStatus::Env;
+                }
+                return ProviderStatus::Ready;
+            }
+            return ProviderStatus::KeyMissing;
+        }
+        if snapshot
+            .catalog
+            .models
+            .iter()
+            .any(|model| model.route.provider == provider.provider)
+        {
+            ProviderStatus::Ready
+        } else {
+            ProviderStatus::KeyMissing
+        }
+    }
+
+    fn provider_credential_info(&self, provider: &ConfigurableProvider) -> Option<&CredentialInfo> {
+        let snapshot = self.snapshot.as_ref()?;
+        let ns_view = snapshot
+            .settings
+            .namespaces
+            .iter()
+            .find(|ns| ns.ns == provider.settings_ns)?;
+        let root_schema = SchemaNode::parse(&ns_view.schema).ok()?;
+        let sub_schema = root_schema.resolve_path(&provider.settings_path)?;
+        let cred_field = sub_schema.credential_fields().into_iter().next()?;
+        let current_val = resolve_value_at_path(&ns_view.value, &provider.settings_path);
+        let reference = effective_credential_ref(&provider.provider, cred_field, current_val);
+        snapshot.credentials.get(&reference)
+    }
+
+    fn collect_issues(&self) -> Vec<ProviderIssue> {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return Vec::new();
+        };
+        let mut issues = Vec::new();
+        let mut seen = BTreeSet::new();
+        for provider in &snapshot.providers {
+            if let Some(reason) = provider
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                seen.insert(provider.provider.clone());
+                issues.push(ProviderIssue {
+                    provider: provider.provider.clone(),
+                    display_name: provider.display_name.clone(),
+                    reason: reason.to_owned(),
+                    configurable: true,
+                });
+            }
+        }
+        for failure in &snapshot.catalog.failures {
+            if seen.insert(failure.provider.clone()) {
+                let configurable = snapshot
+                    .providers
+                    .iter()
+                    .any(|p| p.provider == failure.provider);
+                issues.push(ProviderIssue {
+                    provider: failure.provider.clone(),
+                    display_name: failure.display_name().to_owned(),
+                    reason: failure.reason.clone(),
+                    configurable,
+                });
+            }
+        }
+        issues
+    }
+
+    fn nav_items_in_order(&self) -> Vec<NavSection> {
+        let mut items = vec![NavSection::DefaultModel];
+        if !self.collect_issues().is_empty() {
+            items.push(NavSection::Issues);
+        }
+        for provider in self.sorted_providers() {
+            items.push(NavSection::Provider(provider.provider.clone()));
+        }
+        if let Some(snapshot) = self.snapshot.as_ref()
+            && !discover_addable_dict_targets(&snapshot.settings).is_empty()
+        {
+            items.push(NavSection::AddProvider);
+        }
+        items
+    }
+
+    fn move_nav(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.nav_items_in_order();
+        if items.is_empty() {
+            return;
+        }
+        let current = items
+            .iter()
+            .position(|item| item == &self.selected)
+            .unwrap_or(0);
+        let next = if delta < 0 {
+            current.saturating_sub(delta.unsigned_abs())
+        } else {
+            (current + delta.unsigned_abs()).min(items.len() - 1)
+        };
+        if let Some(target) = items.get(next).cloned() {
+            self.request_nav_select(target, window, cx);
+        }
+    }
+
+    fn rebuild_provider_draft(
+        &mut self,
+        provider_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            self.provider_draft = None;
+            return;
+        };
+        let Some(provider) = snapshot
+            .providers
+            .iter()
+            .find(|p| p.provider == provider_id)
+            .cloned()
+        else {
+            self.provider_draft = None;
+            return;
+        };
+        let Some(ns_view) = snapshot
+            .settings
+            .namespaces
+            .iter()
+            .find(|ns| ns.ns == provider.settings_ns)
+            .cloned()
+        else {
+            self.provider_draft = None;
+            return;
+        };
+        let Ok(root_schema) = SchemaNode::parse(&ns_view.schema) else {
+            self.provider_draft = None;
+            return;
+        };
+        let Some(sub_schema) = root_schema.resolve_path(&provider.settings_path).cloned() else {
+            self.provider_draft = None;
+            return;
+        };
+        let existing_value = resolve_value_at_path(&ns_view.value, &provider.settings_path);
+        let original_object = existing_value
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        let draft = build_form_draft(
+            false,
+            provider.settings_ns,
+            provider.settings_path,
+            None,
+            provider.provider,
+            sub_schema,
+            ns_view.revision,
+            original_object,
+            provider.default_base_url.as_deref(),
+            window,
+            cx,
+        );
+        self.provider_draft = Some(draft);
+    }
+
+    fn rebuild_add_provider_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            self.provider_draft = None;
+            return;
+        };
+        let targets = discover_addable_dict_targets(&snapshot.settings);
+        if targets.is_empty() {
+            self.provider_draft = None;
+            return;
+        }
+        let target_index = self.add_target_index.min(targets.len() - 1);
+        self.add_target_index = target_index;
+        let target = &targets[target_index];
+
+        let draft = build_form_draft(
+            true,
+            target.settings_ns.clone(),
+            vec![target.dict_field.clone()],
+            Some(target.dict_field.clone()),
+            String::new(),
+            target.item_schema.clone(),
+            target.revision,
+            Map::new(),
+            None,
+            window,
+            cx,
+        );
+        self.provider_draft = Some(draft);
+    }
+
+    // -----------------------------------------------------------------------
+    // Save / Clear Key / Remove / Discover Actions
+    // -----------------------------------------------------------------------
+
+    fn save_default_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || self.is_read_only(cx) {
+            return;
+        }
+        let Some(draft) = self.default_draft.clone() else {
+            return;
+        };
+        if draft.provider.trim().is_empty() || draft.model.trim().is_empty() {
+            self.banner = Some(PanelBanner::Error(
+                "Select a provider and model before saving.".to_owned(),
+            ));
+            cx.notify();
+            return;
+        }
+        let revision = self.snapshot.as_ref().and_then(|snap| {
+            snap.settings
+                .namespaces
+                .iter()
+                .find(|ns| ns.ns == DEFAULT_MODEL_NS)
+                .map(|ns| ns.revision)
+        });
+        let mut ops = vec![
+            SettingsPathOp::Set {
+                path: vec!["provider".to_owned()],
+                value: Value::String(draft.provider),
+            },
+            SettingsPathOp::Set {
+                path: vec!["model".to_owned()],
+                value: Value::String(draft.model),
+            },
+        ];
+        if let Some(effort) = draft.reasoning_effort.filter(|s| !s.trim().is_empty()) {
+            ops.push(SettingsPathOp::Set {
+                path: vec!["reasoningEffort".to_owned()],
+                value: Value::String(effort),
+            });
+        } else {
+            ops.push(SettingsPathOp::Unset {
+                path: vec!["reasoningEffort".to_owned()],
+            });
+        }
+
+        self.saving = true;
+        self.banner = None;
+        self.conflict = None;
+        let generation = self.next_active_generation();
+        let task = self
+            .backend
+            .mutate_settings(DEFAULT_MODEL_NS.to_owned(), ops, revision, cx);
+        let window_handle = window.window_handle();
+        self.active_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.active_task_generation != generation {
+                        return;
+                    }
+                    this.saving = false;
+                    match result {
+                        Ok(_) => {
+                            this.banner =
+                                Some(PanelBanner::Success("Default model saved.".to_owned()));
+                            this.reload_snapshot(window, cx);
+                        }
+                        Err(error) => {
+                            this.handle_mutation_error(DEFAULT_MODEL_NS, &error);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        }));
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn save_provider_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || self.is_read_only(cx) {
+            return;
+        }
+        let secret_text = self.secret_input.read(cx).value().trim().to_owned();
+        let Some(draft) = self.provider_draft.as_mut() else {
+            return;
+        };
+        draft.field_errors.clear();
+        self.banner = None;
+        self.conflict = None;
+
+        // Validate provider ID when creating a new dict entry.
+        let effective_provider_id = if draft.is_new {
+            let id = draft
+                .provider_id_input
+                .as_ref()
+                .map_or_default(|input| input.read(cx).value().trim().to_owned());
+            if id.is_empty() {
+                draft.field_errors.insert(
+                    "__provider_id__".to_owned(),
+                    "Provider ID is required.".to_owned(),
+                );
+            } else if !id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
+            {
+                draft.field_errors.insert(
+                    "__provider_id__".to_owned(),
+                    "Use letters, numbers, hyphens, dots, or underscores.".to_owned(),
+                );
+            } else if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.providers.iter().any(|p| p.provider == id))
+            {
+                draft.field_errors.insert(
+                    "__provider_id__".to_owned(),
+                    format!("Provider \"{id}\" already exists."),
+                );
+            }
+            id
+        } else {
+            draft.provider_id.clone()
+        };
+
+        // Assemble validated JSON object from generic schema fields while preserving unknown keys.
+        let mut assembled = draft.original_object.clone();
+        let mut error_in_advanced = false;
+
+        if let Some(fields) = draft
+            .schema
+            .object_fields()
+            .map(<[SchemaObjectField]>::to_vec)
+        {
+            for field in &fields {
+                if field.key == "models" {
+                    continue;
+                }
+                if field.schema.is_credential_ref() {
+                    let typed_ref = draft
+                        .text_inputs
+                        .get(&field.key)
+                        .map_or_default(|input| input.read(cx).value().trim().to_owned());
+                    let default_ref = field
+                        .schema
+                        .meta
+                        .default
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let resolved_ref = if !typed_ref.is_empty() {
+                        typed_ref.clone()
+                    } else if let Some(default_ref) = default_ref {
+                        default_ref
+                    } else {
+                        derive_credential_ref(&effective_provider_id)
+                    };
+                    if !typed_ref.is_empty() {
+                        assembled.insert(field.key.clone(), Value::String(typed_ref));
+                    } else if draft.is_new || field.schema.meta.required {
+                        if !resolved_ref.is_empty() {
+                            assembled
+                                .insert(field.key.clone(), Value::String(resolved_ref.clone()));
+                        }
+                    } else {
+                        // Allow explicitly clearing an optional override in Advanced without
+                        // silently restoring the stale `original_object` value.
+                        assembled.remove(&field.key);
+                    }
+                    if !resolved_ref.is_empty() {
+                        draft.credential_ref_name = Some(resolved_ref);
+                    }
+                    continue;
+                }
+                let label = field
+                    .schema
+                    .meta
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| humanize_field_key(&field.key));
+                if let Some(input) = draft.text_inputs.get(&field.key) {
+                    let raw = input.read(cx).value().to_string();
+                    match field.schema.kind {
+                        SchemaKind::String => {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() {
+                                if field.schema.meta.required {
+                                    draft
+                                        .field_errors
+                                        .insert(field.key.clone(), format!("{label} is required."));
+                                    if draft.advanced_keys.contains(&field.key) {
+                                        error_in_advanced = true;
+                                    }
+                                } else {
+                                    assembled.remove(&field.key);
+                                }
+                            } else {
+                                assembled
+                                    .insert(field.key.clone(), Value::String(trimmed.to_owned()));
+                            }
+                        }
+                        SchemaKind::Number | SchemaKind::Natural => {
+                            match parse_and_validate_number(&label, &raw, &field.schema) {
+                                Ok(Some(num_val)) => {
+                                    assembled.insert(field.key.clone(), num_val);
+                                }
+                                Ok(None) => {
+                                    assembled.remove(&field.key);
+                                }
+                                Err(err) => {
+                                    draft.field_errors.insert(field.key.clone(), err);
+                                    if draft.advanced_keys.contains(&field.key) {
+                                        error_in_advanced = true;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if let Some(&bool_val) = draft.bool_values.get(&field.key) {
+                    let was_present = draft.original_object.contains_key(&field.key);
+                    let changed =
+                        draft.initial_bool_values.get(&field.key).copied() != Some(bool_val);
+                    if was_present || changed {
+                        assembled.insert(field.key.clone(), Value::Bool(bool_val));
+                    }
+                } else if let Some(choice) = draft.choice_values.get(&field.key) {
+                    match choice {
+                        Some(val) if !val.is_empty() => {
+                            assembled.insert(field.key.clone(), Value::String(val.clone()));
+                        }
+                        _ => {
+                            if field.schema.meta.required {
+                                draft
+                                    .field_errors
+                                    .insert(field.key.clone(), format!("{label} is required."));
+                                if draft.advanced_keys.contains(&field.key) {
+                                    error_in_advanced = true;
+                                }
+                            } else {
+                                assembled.remove(&field.key);
+                            }
+                        }
+                    }
+                } else if let Some(selected_set) = draft.multi_choice_values.get(&field.key) {
+                    if selected_set.is_empty() {
+                        assembled.remove(&field.key);
+                    } else {
+                        assembled.insert(
+                            field.key.clone(),
+                            Value::Array(selected_set.iter().cloned().map(Value::String).collect()),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Assemble `models` array if present in schema.
+        if let Some(item_schema) = draft.schema.models_item_schema().cloned() {
+            let mut models_array = Vec::new();
+            let item_fields = item_schema.object_fields().unwrap_or(&[]);
+            for (index, row) in draft.models.iter_mut().enumerate() {
+                let mut row_obj = row.base_json.clone();
+                let mut row_has_error = false;
+                for field in item_fields {
+                    let label = format!("Model #{} {}", index + 1, humanize_field_key(&field.key));
+                    if let Some(input) = row.text_inputs.get(&field.key) {
+                        let raw = input.read(cx).value().to_string();
+                        match field.schema.kind {
+                            SchemaKind::String => {
+                                let trimmed = raw.trim();
+                                if trimmed.is_empty() {
+                                    if field.schema.meta.required {
+                                        draft.field_errors.insert(
+                                            format!("models.{index}.{}", field.key),
+                                            format!("{label} is required."),
+                                        );
+                                        row_has_error = true;
+                                    } else {
+                                        row_obj.remove(&field.key);
+                                    }
+                                } else {
+                                    row_obj.insert(
+                                        field.key.clone(),
+                                        Value::String(trimmed.to_owned()),
+                                    );
+                                }
+                            }
+                            SchemaKind::Number | SchemaKind::Natural => {
+                                match parse_and_validate_number(&label, &raw, &field.schema) {
+                                    Ok(Some(num)) => {
+                                        row_obj.insert(field.key.clone(), num);
+                                    }
+                                    Ok(None) => {
+                                        row_obj.remove(&field.key);
+                                    }
+                                    Err(err) => {
+                                        draft
+                                            .field_errors
+                                            .insert(format!("models.{index}.{}", field.key), err);
+                                        row_has_error = true;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if let Some(&bool_val) = row.bool_values.get(&field.key) {
+                        let was_present = row.base_json.contains_key(&field.key);
+                        let changed =
+                            row.initial_bool_values.get(&field.key).copied() != Some(bool_val);
+                        if was_present || changed {
+                            row_obj.insert(field.key.clone(), Value::Bool(bool_val));
+                        }
+                    } else if let Some(choice) = row.choice_values.get(&field.key) {
+                        if let Some(val) = choice {
+                            row_obj.insert(field.key.clone(), Value::String(val.clone()));
+                        } else if field.schema.meta.required {
+                            draft.field_errors.insert(
+                                format!("models.{index}.{}", field.key),
+                                format!("{label} is required."),
+                            );
+                            row_has_error = true;
+                        } else {
+                            row_obj.remove(&field.key);
+                        }
+                    } else if let Some(set) = row.multi_choice_values.get(&field.key) {
+                        if set.is_empty() {
+                            row_obj.remove(&field.key);
+                        } else {
+                            row_obj.insert(
+                                field.key.clone(),
+                                Value::Array(set.iter().cloned().map(Value::String).collect()),
+                            );
+                        }
+                    }
+                }
+                if row_has_error {
+                    row.expanded = true;
+                }
+                models_array.push(Value::Object(row_obj));
+            }
+            if !models_array.is_empty() || draft.original_object.contains_key("models") {
+                assembled.insert("models".to_owned(), Value::Array(models_array));
+            }
+        }
+
+        if !draft.field_errors.is_empty() {
+            if error_in_advanced {
+                draft.advanced_open = true;
+            }
+            self.banner = Some(PanelBanner::Error(
+                "Fix the highlighted fields before saving.".to_owned(),
+            ));
+            cx.notify();
+            return;
+        }
+
+        let is_new = draft.is_new;
+        let settings_ns = draft.settings_ns.clone();
+        let revision = draft.revision;
+        let target_path = if is_new {
+            let dict_field = draft
+                .dict_field
+                .clone()
+                .unwrap_or_else(|| "providers".to_owned());
+            vec![dict_field, effective_provider_id.clone()]
+        } else {
+            draft.settings_path.clone()
+        };
+        let cred_ref_to_save = if secret_text.is_empty() {
+            None
+        } else {
+            draft
+                .credential_ref_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    draft
+                        .credential_field_key
+                        .as_ref()
+                        .map(|_| derive_credential_ref(&effective_provider_id))
+                })
+        };
+
+        let settings_changed = is_new || assembled != draft.original_object;
+        if !settings_changed && cred_ref_to_save.is_none() {
+            return;
+        }
+
+        self.saving = true;
+        self.cancel_discovery();
+        let generation = self.next_active_generation();
+        let backend = Rc::clone(&self.backend);
+        let settings_task = if settings_changed {
+            if target_path.is_empty() {
+                Some(backend.update_settings(
+                    settings_ns.clone(),
+                    Value::Object(assembled),
+                    Some(revision),
+                    cx,
+                ))
+            } else {
+                Some(backend.mutate_settings(
+                    settings_ns.clone(),
+                    vec![SettingsPathOp::Set {
+                        path: target_path,
+                        value: Value::Object(assembled),
+                    }],
+                    Some(revision),
+                    cx,
+                ))
+            }
+        } else {
+            None
+        };
+
+        let window_handle = window.window_handle();
+        let next_provider_id = effective_provider_id.clone();
+        self.active_task = Some(cx.spawn(async move |this, cx| {
+            // 1. Apply settings mutation first (if any).
+            if let Some(task) = settings_task
+                && let Err(error) = task.await
+            {
+                let _ = window_handle.update(cx, |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.active_task_generation != generation {
+                            return;
+                        }
+                        this.saving = false;
+                        this.handle_mutation_error(&settings_ns, &error);
+                        if let Some(draft) = this.provider_draft.as_mut() {
+                            draft.advanced_open = true;
+                        }
+                        cx.notify();
+                    });
+                });
+                return;
+            }
+
+            // 2. Save credential if a secret was entered.
+            if let Some(cred_ref) = cred_ref_to_save {
+                let cred_task = cx.update(|cx| backend.set_credential(cred_ref, secret_text, cx));
+                if let Err(error) = cred_task.await {
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.active_task_generation != generation {
+                                return;
+                            }
+                            this.saving = false;
+                            this.clear_secret_draft(window, cx);
+                            if settings_changed {
+                                // Step 1 already persisted the provider / bumped its revision;
+                                // transition to the persisted provider and resync the snapshot
+                                // while preserving the credential error banner for clean retry.
+                                this.selected = NavSection::Provider(next_provider_id);
+                                this.banner = Some(PanelBanner::Error(format!(
+                                    "Provider settings saved, but API key failed: {}",
+                                    friendly_config_error(&error)
+                                )));
+                                this.reload_snapshot(window, cx);
+                            } else {
+                                this.handle_mutation_error(&settings_ns, &error);
+                            }
+                            cx.notify();
+                        });
+                    });
+                    return;
+                }
+            }
+
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.active_task_generation != generation {
+                        return;
+                    }
+                    this.saving = false;
+                    this.clear_secret_draft(window, cx);
+                    this.selected = NavSection::Provider(next_provider_id);
+                    this.banner = Some(PanelBanner::Success(if is_new {
+                        "Provider created.".to_owned()
+                    } else {
+                        "Changes saved.".to_owned()
+                    }));
+                    this.reload_snapshot(window, cx);
+                    cx.notify();
+                });
+            });
+        }));
+        cx.notify();
+    }
+
+    fn clear_saved_credential(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || self.is_read_only(cx) {
+            return;
+        }
+        let Some(reference) = self
+            .provider_draft
+            .as_ref()
+            .and_then(|draft| draft.live_credential_ref(cx))
+        else {
+            return;
+        };
+        let settings_ns = self
+            .provider_draft
+            .as_ref()
+            .map_or_default(|d| d.settings_ns.clone());
+        self.clear_secret_draft(window, cx);
+        self.saving = true;
+        self.banner = None;
+        let generation = self.next_active_generation();
+        let task = self.backend.unset_credential(reference, cx);
+        let window_handle = window.window_handle();
+        self.active_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.active_task_generation != generation {
+                        return;
+                    }
+                    this.saving = false;
+                    match result {
+                        Ok(()) => {
+                            this.banner = Some(PanelBanner::Success("API key cleared.".to_owned()));
+                            this.reload_snapshot(window, cx);
+                        }
+                        Err(error) => {
+                            this.handle_mutation_error(&settings_ns, &error);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        }));
+        cx.notify();
+    }
+
+    fn remove_current_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || self.is_read_only(cx) {
+            return;
+        }
+        let Some(draft) = self.provider_draft.as_ref() else {
+            return;
+        };
+        if draft.is_new || draft.settings_path.is_empty() {
+            return;
+        }
+        let settings_ns = draft.settings_ns.clone();
+        let path = draft.settings_path.clone();
+        let revision = draft.revision;
+
+        self.clear_secret_draft(window, cx);
+        self.saving = true;
+        self.confirm_remove_provider = false;
+        self.banner = None;
+        let generation = self.next_active_generation();
+        let task = self.backend.mutate_settings(
+            settings_ns.clone(),
+            vec![SettingsPathOp::Unset { path }],
+            Some(revision),
+            cx,
+        );
+        let window_handle = window.window_handle();
+        self.active_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.active_task_generation != generation {
+                        return;
+                    }
+                    this.saving = false;
+                    match result {
+                        Ok(_) => {
+                            this.selected = NavSection::DefaultModel;
+                            this.provider_draft = None;
+                            this.banner =
+                                Some(PanelBanner::Success("Provider removed.".to_owned()));
+                            this.reload_snapshot(window, cx);
+                        }
+                        Err(error) => {
+                            this.handle_mutation_error(&settings_ns, &error);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        }));
+        cx.notify();
+    }
+
+    fn run_discover_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_offline(cx) || self.saving {
+            return;
+        }
+        let secret_text = self.secret_input.read(cx).value().trim().to_owned();
+        let Some(draft) = self.provider_draft.as_mut() else {
+            return;
+        };
+        if draft.discovery.loading {
+            return;
+        }
+        let provider_id = if draft.is_new {
+            draft
+                .provider_id_input
+                .as_ref()
+                .map(|input| input.read(cx).value().trim().to_owned())
+                .filter(|s| !s.is_empty())
+        } else {
+            Some(draft.provider_id.clone())
+        };
+        let base_url = draft
+            .text_inputs
+            .get("baseURL")
+            .map(|input| input.read(cx).value().trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let api = draft
+            .choice_values
+            .get("api")
+            .and_then(Clone::clone)
+            .filter(|s| !s.is_empty());
+        let settings_ns = draft.settings_ns.clone();
+
+        draft.discovery.open = true;
+        draft.discovery.loading = true;
+        draft.discovery.error = None;
+        draft.discovery.results.clear();
+        draft.discovery.selected_ids.clear();
+
+        let request = ModelDiscoveryRequest {
+            provider: provider_id,
+            base_url,
+            api,
+            api_key: (!secret_text.is_empty()).then_some(secret_text),
+        };
+        self.discovery_generation = self.discovery_generation.wrapping_add(1);
+        let generation = self.discovery_generation;
+        let task = self.backend.discover_models(settings_ns, request, cx);
+        let window_handle = window.window_handle();
+        self.discovery_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = window_handle.update(cx, |_, _, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.discovery_generation != generation {
+                        return;
+                    }
+                    if let Some(draft) = this.provider_draft.as_mut() {
+                        draft.discovery.loading = false;
+                        match result {
+                            Ok(models) => {
+                                if models.is_empty() {
+                                    draft.discovery.error = Some(
+                                        "The endpoint returned no models. You can add model IDs manually."
+                                            .to_owned(),
+                                    );
+                                } else {
+                                    draft.discovery.results = models;
+                                }
+                            }
+                            Err(error) => {
+                                draft.discovery.error = Some(friendly_discovery_error(&error));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        }));
+        cx.notify();
+    }
+
+    fn apply_discovered_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.provider_draft.as_mut() else {
+            return;
+        };
+        let Some(item_schema) = draft.schema.models_item_schema().cloned() else {
+            return;
+        };
+        let existing_ids: BTreeSet<String> = draft
+            .models
+            .iter()
+            .filter_map(|row| {
+                row.text_inputs
+                    .get("id")
+                    .map(|input| input.read(cx).value().trim().to_owned())
+            })
+            .collect();
+        let selected: Vec<DiscoveredModel> = draft
+            .discovery
+            .results
+            .iter()
+            .filter(|item| {
+                draft.discovery.selected_ids.contains(&item.id) && !existing_ids.contains(&item.id)
+            })
+            .cloned()
+            .collect();
+
+        for item in selected {
+            let mut map = Map::new();
+            map.insert("id".to_owned(), Value::String(item.id));
+            if let Some(name) = item.name {
+                map.insert("name".to_owned(), Value::String(name));
+            }
+            if let Some(cw) = item.context_window {
+                map.insert("contextWindow".to_owned(), json!(cw));
+            }
+            if let Some(mt) = item.max_tokens {
+                map.insert("maxTokens".to_owned(), json!(mt));
+            }
+            draft
+                .models
+                .push(build_model_row_draft(&item_schema, &map, false, window, cx));
+            draft.models_dirty = true;
+        }
+        draft.discovery.open = false;
+        draft.discovery.selected_ids.clear();
+        cx.notify();
+    }
+
+    fn add_empty_model_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.provider_draft.as_mut() else {
+            return;
+        };
+        let Some(item_schema) = draft.schema.models_item_schema().cloned() else {
+            return;
+        };
+        draft.models.push(build_model_row_draft(
+            &item_schema,
+            &Map::new(),
+            true,
+            window,
+            cx,
+        ));
+        draft.models_dirty = true;
+        cx.notify();
+    }
+
+    fn remove_model_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(draft) = self.provider_draft.as_mut()
+            && index < draft.models.len()
+        {
+            draft.models.remove(index);
+            draft.models_dirty = true;
+            cx.notify();
+        }
+    }
+
+    fn handle_mutation_error(&mut self, namespace: &str, error: &HostConfigError) {
+        if let Some(conflict) = error.revision_conflict() {
+            let ns = if conflict.ns.is_empty() {
+                namespace.to_owned()
+            } else {
+                conflict.ns.clone()
+            };
+            self.conflict = Some(ConflictNotice {
+                namespace: ns,
+                message: "Configuration changed on the Host since you opened this view. Reload the latest values before saving."
+                    .to_owned(),
+            });
+            self.banner = None;
+            return;
+        }
+        self.banner = Some(PanelBanner::Error(friendly_config_error(error)));
+    }
+
+    // -----------------------------------------------------------------------
+    // Rendering: Left Nav Rail (LAY-01 isolated scroll owner #1)
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_lines)]
+    fn render_nav_rail(&self, tokens: &ResolvedTokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let issues = self.collect_issues();
+        let providers = self.sorted_providers();
+        let addable = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snap| !discover_addable_dict_targets(&snap.settings).is_empty());
+        let default_summary = self.default_model_summary();
+
+        let default_selected = self.selected == NavSection::DefaultModel;
+        let issues_selected = self.selected == NavSection::Issues;
+        let add_selected = self.selected == NavSection::AddProvider;
+        let nav_disabled = self.saving;
+        let selection = tokens.projected.selection;
+        let ring = tokens.projected.ring;
+
+        div()
+            .id("models-settings-nav-rail")
+            .test_support()
+            .w(px(NAV_RAIL_WIDTH))
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(tokens.metis.navigation_surface)
+            .border_r_1()
+            .border_color(tokens.metis.border_subtle)
+            .track_focus(&self.nav_focus)
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    match event.keystroke.key.as_str() {
+                        "up" => {
+                            this.move_nav(-1, window, cx);
+                            cx.stop_propagation();
+                        }
+                        "down" => {
+                            this.move_nav(1, window, cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                }),
+            )
+            // Top pinned section: Default Model + conditional Issues
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(tokens.metis.border_subtle)
+                    .child(
+                        BaseButton::new("models-nav-default-model")
+                            .accessibility_label("Default Model")
+                            .selected(default_selected)
+                            .disabled(nav_disabled)
+                            .when(!nav_disabled, Styled::cursor_pointer)
+                            .w_full()
+                            .min_h(px(NAV_ITEM_MIN_HEIGHT))
+                            .px_2()
+                            .py_1()
+                            .rounded(tokens.projected.radius)
+                            .flex_col()
+                            .items_start()
+                            .justify_center()
+                            .gap_0p5()
+                            .when(default_selected, |row| row.bg(selection).font_semibold())
+                            .hover(move |style| style.bg(selection))
+                            .focus_visible(move |style| {
+                                let mut style = style.bg(selection);
+                                style.box_shadow.get_or_insert_default().push(BoxShadow {
+                                    color: ring,
+                                    offset: Point::default(),
+                                    blur_radius: px(FOCUS_RING_BLUR),
+                                    spread_radius: px(FOCUS_RING_SPREAD),
+                                    inset: false,
+                                });
+                                style
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.request_nav_select(NavSection::DefaultModel, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(tokens.projected.font_size)
+                                    .text_color(tokens.projected.foreground)
+                                    .child("Default Model"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(tokens.metis.metadata_font_size)
+                                    .text_color(tokens.projected.muted_foreground)
+                                    .overflow_hidden()
+                                    .child(default_summary),
+                            ),
+                    )
+                    .when(!issues.is_empty(), |col| {
+                        let issues_label = format!("Issues ({})", issues.len());
+                        col.child(
+                            BaseButton::new("models-nav-issues")
+                                .accessibility_label(issues_label.clone())
+                                .selected(issues_selected)
+                                .disabled(nav_disabled)
+                                .when(!nav_disabled, Styled::cursor_pointer)
+                                .w_full()
+                                .min_h(px(NAV_ITEM_MIN_HEIGHT))
+                                .px_2()
+                                .py_1()
+                                .rounded(tokens.projected.radius)
+                                .items_center()
+                                .justify_between()
+                                .when(issues_selected, |row| row.bg(selection).font_semibold())
+                                .hover(move |style| style.bg(selection))
+                                .focus_visible(move |style| {
+                                    let mut style = style.bg(selection);
+                                    style.box_shadow.get_or_insert_default().push(BoxShadow {
+                                        color: ring,
+                                        offset: Point::default(),
+                                        blur_radius: px(FOCUS_RING_BLUR),
+                                        spread_radius: px(FOCUS_RING_SPREAD),
+                                        inset: false,
+                                    });
+                                    style
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.request_nav_select(NavSection::Issues, window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(tokens.projected.font_size)
+                                        .text_color(tokens.metis.status_info)
+                                        .child(issues_label),
+                                ),
+                        )
+                    }),
+            )
+            // Middle scrollable section: Providers list (sole scroll owner in nav rail)
+            .child(
+                div()
+                    .id("models-settings-nav-providers")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_size(tokens.metis.metadata_font_size)
+                            .text_color(tokens.projected.muted_foreground)
+                            .child("PROVIDERS"),
+                    )
+                    .when(providers.is_empty() && !self.loading, |col| {
+                        col.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.projected.muted_foreground)
+                                .child("No providers discovered."),
+                        )
+                    })
+                    .children(providers.into_iter().map(|provider| {
+                        let provider_id = provider.provider.clone();
+                        let selected = self.selected == NavSection::Provider(provider_id.clone());
+                        let status = self.provider_status(provider);
+                        let status_color = match status {
+                            ProviderStatus::Ready | ProviderStatus::Env => {
+                                tokens.metis.foreground_secondary
+                            }
+                            ProviderStatus::Error => tokens.metis.status_info,
+                            ProviderStatus::KeyMissing => tokens.projected.muted_foreground,
+                        };
+                        BaseButton::new(format!("models-nav-provider-{provider_id}"))
+                            .accessibility_label(format!(
+                                "{} ({})",
+                                provider.display_name,
+                                status.label()
+                            ))
+                            .selected(selected)
+                            .disabled(nav_disabled)
+                            .when(!nav_disabled, Styled::cursor_pointer)
+                            .w_full()
+                            .min_h(px(NAV_ITEM_MIN_HEIGHT))
+                            .px_2()
+                            .py_1()
+                            .rounded(tokens.projected.radius)
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .when(selected, |row| row.bg(selection).font_semibold())
+                            .hover(move |style| style.bg(selection))
+                            .focus_visible(move |style| {
+                                let mut style = style.bg(selection);
+                                style.box_shadow.get_or_insert_default().push(BoxShadow {
+                                    color: ring,
+                                    offset: Point::default(),
+                                    blur_radius: px(FOCUS_RING_BLUR),
+                                    spread_radius: px(FOCUS_RING_SPREAD),
+                                    inset: false,
+                                });
+                                style
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.request_nav_select(
+                                    NavSection::Provider(provider_id.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_size(tokens.projected.font_size)
+                                    .text_color(tokens.projected.foreground)
+                                    .child(provider.display_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(tokens.metis.metadata_font_size)
+                                    .text_color(status_color)
+                                    .child(status.label()),
+                            )
+                    })),
+            )
+            // Bottom pinned section: + Add provider
+            .when(addable, |rail| {
+                rail.child(
+                    div()
+                        .flex_none()
+                        .p_2()
+                        .border_t_1()
+                        .border_color(tokens.metis.border_subtle)
+                        .child(
+                            Button::new("models-nav-add-provider")
+                                .label("+ Add provider")
+                                .ghost()
+                                .w_full()
+                                .selected(add_selected)
+                                .disabled(self.is_read_only(cx) || self.saving)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.request_nav_select(NavSection::AddProvider, window, cx);
+                                })),
+                        ),
+                )
+            })
+    }
+
+    // -----------------------------------------------------------------------
+    // Rendering: Right Detail Pane (LAY-01 isolated scroll owner #2)
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_lines)]
+    fn render_detail_pane(
+        &self,
+        tokens: &ResolvedTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let host_state = self.backend.host_state(cx);
+        let offline = !host_state.is_connected();
+        let read_only = !offline
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snap| !snap.settings.writable);
+        let dirty = self.has_unsaved_changes(cx);
+
+        let body_content: AnyElement = if self.loading && self.snapshot.is_none() {
+            div()
+                .id("models-settings-loading")
+                .test_support()
+                .py_6()
+                .text_color(tokens.metis.foreground_secondary)
+                .child("Loading Host model configuration…")
+                .into_any_element()
+        } else if let Some(load_err) = self.load_error.as_ref() {
+            div()
+                .id("models-settings-load-error")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(tokens.metis.density_gap)
+                .py_4()
+                .child(
+                    div()
+                        .text_color(tokens.projected.foreground)
+                        .font_semibold()
+                        .child("Unable to load model settings"),
+                )
+                .child(
+                    div()
+                        .text_color(tokens.metis.foreground_secondary)
+                        .child(load_err.clone()),
+                )
+                .child(
+                    div().flex().gap_2().child(
+                        Button::new("models-retry-load")
+                            .label("Reload latest")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reload_snapshot(window, cx);
+                            })),
+                    ),
+                )
+                .into_any_element()
+        } else {
+            match &self.selected {
+                NavSection::DefaultModel => self.render_default_model_body(tokens, cx),
+                NavSection::Issues => self.render_issues_body(tokens, cx),
+                NavSection::Provider(_) | NavSection::AddProvider => {
+                    self.render_provider_form_body(tokens, cx)
+                }
+            }
+        };
+
+        let show_footer = matches!(
+            self.selected,
+            NavSection::DefaultModel | NavSection::Provider(_) | NavSection::AddProvider
+        ) && self.snapshot.is_some();
+
+        let primary_label = match &self.selected {
+            NavSection::AddProvider => {
+                if self.saving {
+                    "Creating…"
+                } else {
+                    "Create provider"
+                }
+            }
+            _ => {
+                if self.saving {
+                    "Saving…"
+                } else {
+                    "Save changes"
+                }
+            }
+        };
+
+        let can_save = !self.saving && !offline && !read_only && dirty;
+
+        div()
+            .id("models-settings-detail-pane")
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .bg(tokens.projected.background)
+            // Status banners (Offline / Read-Only / Revision Conflict / Unsaved Draft Guard)
+            .when(offline, |pane| {
+                let message = match &host_state {
+                    HostBannerState::Starting => {
+                        "Local Host is starting. Configuration changes are disabled until it connects."
+                            .to_owned()
+                    }
+                    HostBannerState::Offline(reason) => {
+                        format!(
+                            "Host is offline ({reason}). Viewing is read-only until reconnected."
+                        )
+                    }
+                    HostBannerState::Connected => String::new(),
+                };
+                pane.child(
+                    div()
+                        .id("models-settings-offline-banner")
+                        .test_support()
+                        .flex_none()
+                        .px_4()
+                        .py_2()
+                        .bg(tokens.metis.code_surface)
+                        .border_b_1()
+                        .border_color(tokens.metis.border_subtle)
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.metis.foreground_secondary)
+                        .child(message),
+                )
+            })
+            .when(read_only, |pane| {
+                pane.child(
+                    div()
+                        .id("models-settings-readonly-banner")
+                        .test_support()
+                        .flex_none()
+                        .px_4()
+                        .py_2()
+                        .bg(tokens.metis.code_surface)
+                        .border_b_1()
+                        .border_color(tokens.metis.border_subtle)
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.metis.foreground_secondary)
+                        .child(
+                            "Host configuration is read-only. Inspect values here or update the Host policy to enable edits.",
+                        ),
+                )
+            })
+            .when_some(self.conflict.clone(), |pane, conflict| {
+                pane.child(
+                    div()
+                        .id("models-settings-conflict-banner")
+                        .test_support()
+                        .flex_none()
+                        .px_4()
+                        .py_2()
+                        .bg(tokens.metis.code_surface)
+                        .border_b_1()
+                        .border_color(tokens.projected.border)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.metis.status_info)
+                                .child(format!("{}: {}", conflict.namespace, conflict.message)),
+                        )
+                        .child(
+                            Button::new("models-conflict-reload")
+                                .small()
+                                .label("Reload latest")
+                                .disabled(self.saving)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_secret_draft(window, cx);
+                                    this.reload_snapshot(window, cx);
+                                })),
+                        ),
+                )
+            })
+            .when_some(self.pending_nav.clone(), |pane, target| {
+                pane.child(
+                    div()
+                        .id("models-settings-unsaved-guard")
+                        .test_support()
+                        .flex_none()
+                        .px_4()
+                        .py_2()
+                        .bg(tokens.projected.selection)
+                        .border_b_1()
+                        .border_color(tokens.projected.border)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.projected.foreground)
+                                .child("Unsaved changes — discard before switching?"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    Button::new("models-guard-keep")
+                                        .small()
+                                        .ghost()
+                                        .label("Keep editing")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pending_nav = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("models-guard-discard")
+                                        .small()
+                                        .danger()
+                                        .label("Discard & switch")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.switch_nav_now(target.clone(), window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // Scrollable detail form body (sole scroll owner in detail pane)
+            .child(
+                div()
+                    .id("models-settings-detail-body")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_5()
+                    .py_4()
+                    .child(body_content),
+            )
+            // Sticky footer
+            .when(show_footer, |pane| {
+                pane.child(
+                    div()
+                        .id("models-settings-footer")
+                        .test_support()
+                        .flex_none()
+                        .px_5()
+                        .py_3()
+                        .border_t_1()
+                        .border_color(tokens.metis.border_subtle)
+                        .bg(tokens.projected.background)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().children(self.banner.as_ref().map(
+                            |banner| {
+                                let (id, text, color) = match banner {
+                                    PanelBanner::Error(msg) => (
+                                        "models-settings-error-notice",
+                                        msg.clone(),
+                                        tokens.metis.status_info,
+                                    ),
+                                    PanelBanner::Success(msg) => (
+                                        "models-settings-success-notice",
+                                        msg.clone(),
+                                        tokens.metis.foreground_secondary,
+                                    ),
+                                };
+                                div()
+                                    .id(id)
+                                    .test_support()
+                                    .text_size(tokens.metis.metadata_font_size)
+                                    .text_color(color)
+                                    .child(text)
+                            },
+                        )))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("models-settings-discard")
+                                        .label("Discard")
+                                        .ghost()
+                                        .disabled(!dirty || self.saving)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.discard_current_draft(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("models-settings-save")
+                                        .label(primary_label)
+                                        .primary()
+                                        .disabled(!can_save)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            match this.selected {
+                                                NavSection::DefaultModel => {
+                                                    this.save_default_model(window, cx);
+                                                }
+                                                NavSection::Provider(_)
+                                                | NavSection::AddProvider => {
+                                                    this.save_provider_draft(window, cx);
+                                                }
+                                                NavSection::Issues => {}
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+            })
+    }
+
+    // -----------------------------------------------------------------------
+    // Detail View: Default Model
+    // -----------------------------------------------------------------------
+
+    fn default_model_summary(&self) -> String {
+        let Some(draft) = self.default_draft.as_ref() else {
+            return "Not configured".to_owned();
+        };
+        if draft.model.is_empty() {
+            return "Not configured".to_owned();
+        }
+        match draft.reasoning_effort.as_deref() {
+            Some(effort) if !effort.is_empty() => format!("{} · {effort}", draft.model),
+            _ => draft.model.clone(),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_default_model_body(
+        &self,
+        tokens: &ResolvedTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return div().into_any_element();
+        };
+        let Some(draft) = self.default_draft.as_ref() else {
+            return div().into_any_element();
+        };
+        let read_only = self.is_read_only(cx);
+        let issues = self.collect_issues();
+        let catalog_models = &snapshot.catalog.models;
+
+        // Check if agent-default-model schema includes `reasoningEffort`.
+        let schema_supports_effort = snapshot
+            .settings
+            .namespaces
+            .iter()
+            .find(|ns| ns.ns == DEFAULT_MODEL_NS)
+            .and_then(|ns| SchemaNode::parse(&ns.schema).ok())
+            .and_then(|node| {
+                node.object_fields()
+                    .map(|fields| fields.iter().any(|f| f.key == "reasoningEffort"))
+            })
+            .unwrap_or(true);
+
+        let selected_route = ModelRoute {
+            provider: draft.provider.clone(),
+            model: draft.model.clone(),
+        };
+        let selected_catalog_model = catalog_models
+            .iter()
+            .find(|model| model.route == selected_route);
+
+        let grouped = group_catalog_models(catalog_models);
+
+        div()
+            .id("models-default-view")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(tokens.metis.border_subtle)
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_size(tokens.projected.font_size)
+                            .child("Default Model"),
+                    )
+                    .child(
+                        div()
+                            .text_size(tokens.metis.metadata_font_size)
+                            .text_color(tokens.projected.muted_foreground)
+                            .child("Choose the default model route used for new sessions on this Host."),
+                    ),
+            )
+            .when(catalog_models.is_empty(), |col| {
+                let first_provider = self
+                    .sorted_providers()
+                    .into_iter()
+                    .next()
+                    .map(|p| p.provider.clone());
+                col.child(
+                    div()
+                        .id("models-default-empty")
+                        .test_support()
+                        .p_3()
+                        .rounded(tokens.projected.radius)
+                        .bg(tokens.metis.code_surface)
+                        .border_1()
+                        .border_color(tokens.metis.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap(tokens.metis.density_gap)
+                        .child(
+                            div()
+                                .font_semibold()
+                                .text_size(tokens.projected.font_size)
+                                .child("No models are currently available"),
+                        )
+                        .child(
+                            div()
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.metis.foreground_secondary)
+                                .child(
+                                    "Select a provider on the left to add an API key, or add a custom OpenAI-compatible provider.",
+                                ),
+                        )
+                        .when_some(first_provider, |box_div, provider_id| {
+                            box_div.child(
+                                div().flex().flex_wrap().gap_2().child(
+                                    Button::new("models-empty-configure-first")
+                                        .small()
+                                        .label("Configure a provider")
+                                        .disabled(self.saving)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.request_nav_select(
+                                                NavSection::Provider(provider_id.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                            )
+                        }),
+                )
+            })
+            .when(!catalog_models.is_empty(), |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .children(grouped.into_iter().map(|(provider_label, models)| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(tokens.metis.metadata_font_size)
+                                        .text_color(tokens.projected.muted_foreground)
+                                        .child(provider_label),
+                                )
+                                .children(models.into_iter().map(|model| {
+                                    let is_selected = model.route == selected_route;
+                                    let route = model.route.clone();
+                                    let default_effort = model.default_effort.clone();
+                                    let model_name = model.name.clone();
+                                    let model_id = model.route.model.clone();
+                                    let selection = tokens.projected.selection;
+                                    let ring = tokens.projected.ring;
+                                    BaseButton::new(format!(
+                                        "models-default-choice-{}-{}",
+                                        route.provider, route.model
+                                    ))
+                                    .accessibility_label(format!("{model_name} ({model_id})"))
+                                    .selected(is_selected)
+                                    .disabled(read_only)
+                                    .when(!read_only, Styled::cursor_pointer)
+                                    .w_full()
+                                    .min_h(px(NAV_ITEM_MIN_HEIGHT))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(tokens.projected.radius)
+                                    .border_1()
+                                    .border_color(if is_selected {
+                                        tokens.projected.border
+                                    } else {
+                                        tokens.metis.border_subtle
+                                    })
+                                    .when(is_selected, |row| row.bg(selection))
+                                    .hover(move |style| style.bg(selection))
+                                    .focus_visible(move |style| {
+                                        let mut style = style.bg(selection);
+                                        style.box_shadow.get_or_insert_default().push(BoxShadow {
+                                            color: ring,
+                                            offset: Point::default(),
+                                            blur_radius: px(FOCUS_RING_BLUR),
+                                            spread_radius: px(FOCUS_RING_SPREAD),
+                                            inset: false,
+                                        });
+                                        style
+                                    })
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(d) = this.default_draft.as_mut() {
+                                            d.provider.clone_from(&route.provider);
+                                            d.model.clone_from(&route.model);
+                                            d.reasoning_effort.clone_from(&default_effort);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(tokens.projected.font_size)
+                                                    .text_color(tokens.projected.foreground)
+                                                    .when(is_selected, StyledExt::font_semibold)
+                                                    .child(model_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1()
+                                                    .rounded(tokens.projected.radius)
+                                                    .bg(tokens.metis.code_surface)
+                                                    .text_size(tokens.projected.mono_font_size)
+                                                    .text_color(tokens.metis.foreground_secondary)
+                                                    .child(model_id),
+                                            ),
+                                    )
+                                    .when(is_selected, |row| {
+                                        row.child(
+                                            div()
+                                                .text_size(tokens.metis.metadata_font_size)
+                                                .text_color(tokens.metis.status_info)
+                                                .child("Selected"),
+                                        )
+                                    })
+                                }))
+                        })),
+                )
+            })
+            .when_some(
+                selected_catalog_model.filter(|m| schema_supports_effort && !m.efforts.is_empty()),
+                |col, model| {
+                    let current_effort = draft.reasoning_effort.clone();
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(tokens.metis.density_gap)
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(tokens.metis.border_subtle)
+                            .child(
+                                div()
+                                    .text_size(tokens.metis.metadata_font_size)
+                                    .text_color(tokens.projected.muted_foreground)
+                                    .child("REASONING EFFORT"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("models-default-effort-auto")
+                                            .small()
+                                            .label("Provider default")
+                                            .selected(current_effort.is_none())
+                                            .disabled(read_only)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(d) = this.default_draft.as_mut() {
+                                                    d.reasoning_effort = None;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .children(model.efforts.iter().map(|effort| {
+                                        let effort_id = effort.id.clone();
+                                        let is_selected =
+                                            current_effort.as_deref() == Some(effort.id.as_str());
+                                        Button::new(format!("models-default-effort-{effort_id}"))
+                                            .small()
+                                            .label(effort.name.clone())
+                                            .selected(is_selected)
+                                            .disabled(read_only)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(d) = this.default_draft.as_mut() {
+                                                    d.reasoning_effort = Some(effort_id.clone());
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    })),
+                            ),
+                    )
+                },
+            )
+            .when(!issues.is_empty(), |col| {
+                col.child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(tokens.metis.border_subtle)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.metis.status_info)
+                                .child(format!(
+                                    "{} provider issue{} detected.",
+                                    issues.len(),
+                                    if issues.len() == 1 { "" } else { "s" }
+                                )),
+                        )
+                        .child(
+                            Button::new("models-default-jump-issues")
+                                .small()
+                                .ghost()
+                                .label("Review issues")
+                                .disabled(self.saving)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.request_nav_select(NavSection::Issues, window, cx);
+                                })),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Detail View: Issues
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_lines)]
+    fn render_issues_body(&self, tokens: &ResolvedTokens, cx: &mut Context<Self>) -> AnyElement {
+        let issues = self.collect_issues();
+        div()
+            .id("models-issues-view")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(tokens.metis.border_subtle)
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_size(tokens.projected.font_size)
+                            .child(format!("Provider Issues ({})", issues.len())),
+                    )
+                    .child(
+                        div()
+                            .text_size(tokens.metis.metadata_font_size)
+                            .text_color(tokens.projected.muted_foreground)
+                            .child("Resolve failing providers below to restore their models in the catalog."),
+                    ),
+            )
+            .when(issues.is_empty(), |col| {
+                col.child(
+                    div()
+                        .text_color(tokens.metis.foreground_secondary)
+                        .child("No provider issues reported."),
+                )
+            })
+            .children(issues.into_iter().map(|issue| {
+                let provider_id = issue.provider.clone();
+                div()
+                    .id(format!("models-issue-row-{provider_id}"))
+                    .test_support()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(tokens.metis.border_subtle)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .text_size(tokens.projected.font_size)
+                                            .child(issue.display_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1()
+                                            .rounded(tokens.projected.radius)
+                                            .bg(tokens.metis.code_surface)
+                                            .text_size(tokens.projected.mono_font_size)
+                                            .text_color(tokens.metis.foreground_secondary)
+                                            .child(issue.provider),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(tokens.metis.metadata_font_size)
+                                    .text_color(tokens.metis.status_info)
+                                    .child(issue.reason),
+                            ),
+                    )
+                    .when(issue.configurable, |row| {
+                        row.child(
+                            Button::new(format!("models-issue-fix-{provider_id}"))
+                                .small()
+                                .label("Fix provider")
+                                .disabled(self.saving)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.request_nav_select(
+                                        NavSection::Provider(provider_id.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
+            }))
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Detail View: Generic Schema-Driven Provider / Add Provider Form
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_lines)]
+    fn render_provider_form_body(
+        &self,
+        tokens: &ResolvedTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(draft) = self.provider_draft.as_ref() else {
+            return div()
+                .text_color(tokens.metis.foreground_secondary)
+                .child("Select a provider from the list.")
+                .into_any_element();
+        };
+        let read_only = self.is_read_only(cx);
+        let offline = self.is_offline(cx);
+        let snapshot = self.snapshot.as_ref();
+
+        let provider_entry = if draft.is_new {
+            None
+        } else {
+            snapshot.and_then(|snap| {
+                snap.providers
+                    .iter()
+                    .find(|p| p.provider == draft.provider_id)
+            })
+        };
+
+        let heading = if draft.is_new {
+            "Add Provider".to_owned()
+        } else {
+            provider_entry.map_or_else(
+                || draft.provider_id.clone(),
+                |entry| entry.display_name.clone(),
+            )
+        };
+
+        let provider_error = provider_entry.and_then(|entry| {
+            entry.error.clone().or_else(|| {
+                snapshot.and_then(|snap| {
+                    snap.catalog
+                        .failures
+                        .iter()
+                        .find(|f| f.provider == entry.provider)
+                        .map(|f| f.reason.clone())
+                })
+            })
+        });
+
+        let can_remove = !draft.is_new
+            && !draft.settings_path.is_empty()
+            && snapshot.is_some_and(|snap| {
+                snap.settings
+                    .namespaces
+                    .iter()
+                    .find(|ns| ns.ns == draft.settings_ns)
+                    .is_some_and(|ns| is_user_declared_dict_entry(ns, &draft.settings_path))
+            });
+
+        let addable_targets =
+            snapshot.map_or_default(|snap| discover_addable_dict_targets(&snap.settings));
+
+        let fields = draft.schema.object_fields().unwrap_or(&[]);
+
+        // Classify primary vs advanced fields strictly by schema structure/roles.
+        let mut primary_non_cred_fields = Vec::new();
+        let mut advanced_fields = Vec::new();
+        for field in fields {
+            if field.key == "models" {
+                continue;
+            }
+            if field.schema.is_credential_ref() {
+                // Credential ref variable name override lives in Advanced; the API Key input itself is primary.
+                advanced_fields.push(field);
+                continue;
+            }
+            let is_primary = field.key == "displayName"
+                || (draft.is_new && matches!(field.key.as_str(), "baseURL" | "api"));
+            if is_primary {
+                primary_non_cred_fields.push(field);
+            } else if is_editable_schema_field(&field.schema) {
+                advanced_fields.push(field);
+            }
+        }
+
+        let credential_section = draft
+            .credential_field_key
+            .as_ref()
+            .map(|_| self.render_credential_section(draft, tokens, read_only, cx));
+
+        let models_section = draft.schema.models_item_schema().map(|item_schema| {
+            Self::render_models_section(draft, item_schema, tokens, read_only, offline, cx)
+        });
+
+        let advanced_section = (!advanced_fields.is_empty()).then(|| {
+            let adv_content =
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(tokens.metis.density_gap)
+                    .pt_2()
+                    .children(advanced_fields.iter().map(|field| {
+                        Self::render_generic_field(draft, field, tokens, read_only, cx)
+                    }));
+            let weak = cx.weak_entity();
+            Disclosure::new(
+                "models-advanced",
+                draft.advanced_open,
+                draft.advanced_focus.clone(),
+            )
+            .summary(
+                div()
+                    .text_size(tokens.projected.font_size)
+                    .text_color(tokens.projected.foreground)
+                    .child("Advanced"),
+            )
+            .body(adv_content)
+            .on_toggle(move |open, _, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(draft) = this.provider_draft.as_mut() {
+                        draft.advanced_open = open;
+                        cx.notify();
+                    }
+                });
+            })
+        });
+
+        div()
+            .id("models-provider-form")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_4()
+            // Title row
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(tokens.metis.border_subtle)
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_size(tokens.projected.font_size)
+                            .child(heading),
+                    )
+                    .when(!draft.is_new, |row| {
+                        row.child(
+                            div()
+                                .id("models-provider-readonly-id")
+                                .test_support()
+                                .px_2()
+                                .py_1()
+                                .rounded(tokens.projected.radius)
+                                .bg(tokens.metis.code_surface)
+                                .text_size(tokens.projected.mono_font_size)
+                                .text_color(tokens.metis.foreground_secondary)
+                                .child(draft.provider_id.clone()),
+                        )
+                    }),
+            )
+            // Provider-level error banner
+            .when_some(provider_error, |col, err| {
+                col.child(
+                    div()
+                        .id("models-provider-error")
+                        .test_support()
+                        .p_2()
+                        .rounded(tokens.projected.radius)
+                        .bg(tokens.metis.code_surface)
+                        .border_1()
+                        .border_color(tokens.projected.border)
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.metis.status_info)
+                        .child(err),
+                )
+            })
+            // Namespace selector when >1 dict container namespace exists in Add mode
+            .when(draft.is_new && addable_targets.len() > 1, |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.projected.muted_foreground)
+                                .child("TARGET NAMESPACE"),
+                        )
+                        .child(div().flex().flex_wrap().gap_2().children(
+                            addable_targets.iter().enumerate().map(|(idx, target)| {
+                                Button::new(format!("models-add-target-{idx}"))
+                                    .small()
+                                    .label(target.settings_ns.clone())
+                                    .selected(idx == self.add_target_index)
+                                    .disabled(read_only || self.saving)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.saving {
+                                            return;
+                                        }
+                                        this.cancel_discovery();
+                                        this.add_target_index = idx;
+                                        this.clear_secret_draft(window, cx);
+                                        this.rebuild_add_provider_draft(window, cx);
+                                        cx.notify();
+                                    }))
+                            }),
+                        )),
+                )
+            })
+            // Provider ID input in Add mode
+            .when_some(draft.provider_id_input.as_ref(), |col, id_input| {
+                let err = draft.field_errors.get("__provider_id__").cloned();
+                col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            Label::new("Provider ID")
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.metis.foreground_secondary),
+                        )
+                        .child(
+                            Input::new(id_input)
+                                .id("models-add-provider-id")
+                                .aria_label("Provider ID")
+                                .disabled(read_only),
+                        )
+                        .when_some(err, |field_col, err_text| {
+                            field_col.child(
+                                div()
+                                    .text_size(tokens.metis.metadata_font_size)
+                                    .text_color(tokens.metis.status_info)
+                                    .child(err_text),
+                            )
+                        }),
+                )
+            })
+            // Primary API Key section
+            .children(credential_section)
+            // Primary schema fields (e.g. displayName, and baseURL/api in Add mode)
+            .children(
+                primary_non_cred_fields
+                    .iter()
+                    .map(|field| Self::render_generic_field(draft, field, tokens, read_only, cx)),
+            )
+            // Models section (generic: present whenever schema defines `models: array(object)`)
+            .children(models_section)
+            // Advanced collapsible section
+            .children(advanced_section)
+            // Remove provider section (generic: only for user-declared entries in a dict container)
+            .when(can_remove, |col| {
+                col.child(
+                    div()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(tokens.metis.border_subtle)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.projected.muted_foreground)
+                                .child(
+                                    "Remove this user-defined provider entry from Host settings.",
+                                ),
+                        )
+                        .child(if self.confirm_remove_provider {
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    Button::new("models-remove-cancel")
+                                        .small()
+                                        .ghost()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_remove_provider = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("models-remove-confirm")
+                                        .small()
+                                        .danger()
+                                        .label("Confirm remove")
+                                        .disabled(read_only || self.saving)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.remove_current_provider(window, cx);
+                                        })),
+                                )
+                                .into_any_element()
+                        } else {
+                            Button::new("models-remove-provider")
+                                .small()
+                                .danger()
+                                .label("Remove provider")
+                                .disabled(read_only || self.saving)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_remove_provider = true;
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_credential_section(
+        &self,
+        draft: &ProviderFormDraft,
+        tokens: &ResolvedTokens,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ref_name = draft
+            .live_credential_ref(cx)
+            .unwrap_or_else(|| derive_credential_ref(&draft.provider_id));
+        let cred_info = if draft.is_new {
+            None
+        } else {
+            self.snapshot
+                .as_ref()
+                .and_then(|snap| snap.credentials.get(&ref_name))
+        };
+        let is_configured = cred_info.is_some_and(|info| info.configured);
+        let cred_writable = cred_info.is_none_or(|info| info.writable) && !read_only;
+        let show_input = !is_configured || draft.replacing_secret;
+
+        div()
+            .id("models-credential-section")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap(tokens.metis.density_gap)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(tokens.metis.metadata_font_size)
+                            .text_color(tokens.projected.muted_foreground)
+                            .child("API KEY"),
+                    )
+                    .child(
+                        div()
+                            .id("models-credential-ref-preview")
+                            .test_support()
+                            .text_size(tokens.projected.mono_font_size)
+                            .text_color(tokens.projected.muted_foreground)
+                            .child(ref_name),
+                    ),
+            )
+            .when(!show_input, |col| {
+                let source_label = match cred_info.and_then(|info| info.source.as_deref()) {
+                    Some("env") => "From environment",
+                    _ => "Saved in Host credentials",
+                };
+                let masked = cred_info
+                    .and_then(|info| info.masked.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("••••••••");
+                let can_clear = cred_writable
+                    && cred_info.and_then(|info| info.source.as_deref()) != Some("env");
+                col.child(
+                    div()
+                        .id("models-credential-summary")
+                        .test_support()
+                        .p_2()
+                        .rounded(tokens.projected.radius)
+                        .bg(tokens.metis.code_surface)
+                        .border_1()
+                        .border_color(tokens.metis.border_subtle)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(tokens.projected.mono_font_size)
+                                        .text_color(tokens.projected.foreground)
+                                        .child(masked.to_owned()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(tokens.metis.metadata_font_size)
+                                        .text_color(tokens.projected.muted_foreground)
+                                        .child(source_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    Button::new("models-credential-replace")
+                                        .small()
+                                        .label("Replace key")
+                                        .disabled(!cred_writable)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_secret_draft(window, cx);
+                                            if let Some(d) = this.provider_draft.as_mut() {
+                                                d.replacing_secret = true;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(can_clear, |btns| {
+                                    btns.child(
+                                        Button::new("models-credential-clear")
+                                            .small()
+                                            .ghost()
+                                            .label("Clear key")
+                                            .disabled(!cred_writable || self.saving)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.clear_saved_credential(window, cx);
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+            })
+            .when(show_input, |col| {
+                col.child(
+                    // Intercept Undo/Redo in the capture phase so GPUI's InputState cannot
+                    // replay previously typed or pasted API keys from its undo_manager.
+                    div()
+                        .id("models-credential-input-wrap")
+                        .test_support()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .capture_action(|_: &Undo, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .capture_action(|_: &Redo, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.secret_input)
+                                    .id("models-credential-input")
+                                    .aria_label("API key")
+                                    .mask_toggle()
+                                    .content_type(InputContentType::Password)
+                                    .disabled(!cred_writable),
+                            ),
+                        )
+                        .when(draft.replacing_secret, |row| {
+                            row.child(
+                                Button::new("models-credential-cancel-replace")
+                                    .small()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear_secret_draft(window, cx);
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_models_section(
+        draft: &ProviderFormDraft,
+        item_schema: &SchemaNode,
+        tokens: &ResolvedTokens,
+        read_only: bool,
+        offline: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let item_fields = item_schema.object_fields().unwrap_or(&[]);
+        let filter_query = draft
+            .discovery
+            .filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let filtered_results: Vec<&DiscoveredModel> = draft
+            .discovery
+            .results
+            .iter()
+            .filter(|model| {
+                filter_query.is_empty()
+                    || model.id.to_ascii_lowercase().contains(&filter_query)
+                    || model
+                        .name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&filter_query))
+            })
+            .collect();
+
+        div()
+            .id("models-list-section")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap(tokens.metis.density_gap)
+            .pt_2()
+            .border_t_1()
+            .border_color(tokens.metis.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(tokens.metis.metadata_font_size)
+                            .text_color(tokens.projected.muted_foreground)
+                            .child("MODELS"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("models-discover-button")
+                                    .small()
+                                    .label(if draft.discovery.loading {
+                                        "Discovering…"
+                                    } else {
+                                        "Discover models"
+                                    })
+                                    .disabled(offline || draft.discovery.loading)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_discover_models(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("models-add-row-button")
+                                    .small()
+                                    .ghost()
+                                    .label("+ Add model")
+                                    .disabled(read_only)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_empty_model_row(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Inline Discovery Picker
+            .when(draft.discovery.open, |col| {
+                let selected_count = draft.discovery.selected_ids.len();
+                col.child(
+                    div()
+                        .id("models-discovery-picker")
+                        .test_support()
+                        .p_3()
+                        .rounded(tokens.projected.radius)
+                        .bg(tokens.metis.code_surface)
+                        .border_1()
+                        .border_color(tokens.projected.border)
+                        .flex()
+                        .flex_col()
+                        .gap(tokens.metis.density_gap)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_semibold()
+                                        .text_size(tokens.metis.metadata_font_size)
+                                        .child("Discovered Models"),
+                                )
+                                .child(
+                                    Button::new("models-discovery-close")
+                                        .small()
+                                        .ghost()
+                                        .label("Close")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_discovery();
+                                            if let Some(d) = this.provider_draft.as_mut() {
+                                                d.discovery.loading = false;
+                                                d.discovery.open = false;
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                        .when_some(draft.discovery.error.as_ref(), |picker, err| {
+                            picker.child(
+                                div()
+                                    .id("models-discovery-error")
+                                    .test_support()
+                                    .text_size(tokens.metis.metadata_font_size)
+                                    .text_color(tokens.metis.status_info)
+                                    .child(err.clone()),
+                            )
+                        })
+                        .when(!draft.discovery.results.is_empty(), |picker| {
+                            picker
+                                .child(
+                                    Input::new(&draft.discovery.filter_input)
+                                        .id("models-discovery-filter")
+                                        .aria_label("Filter discovered models"),
+                                )
+                                .child(div().flex().flex_col().gap_1().children(
+                                    filtered_results.into_iter().map(|item| {
+                                        let id = item.id.clone();
+                                        let checked = draft.discovery.selected_ids.contains(&id);
+                                        let name = item.name.clone();
+                                        let meta = format_discovered_meta(item);
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .min_h(px(HIT_TARGET_MIN_HEIGHT))
+                                            .child(
+                                                Checkbox::new(format!("models-discover-chk-{id}"))
+                                                    .checked(checked)
+                                                    .label(id.clone())
+                                                    .disabled(read_only)
+                                                    .on_click(cx.listener(move |this, next, _, cx| {
+                                                        if let Some(d) =
+                                                            this.provider_draft.as_mut()
+                                                        {
+                                                            if *next {
+                                                                d.discovery
+                                                                    .selected_ids
+                                                                    .insert(id.clone());
+                                                            } else {
+                                                                d.discovery
+                                                                    .selected_ids
+                                                                    .remove(&id);
+                                                            }
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap_2()
+                                                    .text_size(tokens.metis.metadata_font_size)
+                                                    .text_color(tokens.projected.muted_foreground)
+                                                    .children(name)
+                                                    .children(meta),
+                                            )
+                                    }),
+                                ))
+                                .child(
+                                    div().flex().justify_end().child(
+                                        Button::new("models-discovery-apply")
+                                            .small()
+                                            .primary()
+                                            .label(format!("Add selected ({selected_count})"))
+                                            .disabled(read_only || selected_count == 0)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.apply_discovered_models(window, cx);
+                                            })),
+                                    ),
+                                )
+                        }),
+                )
+            })
+            // Configured model rows
+            .when(draft.models.is_empty(), |col| {
+                col.child(
+                    div()
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.projected.muted_foreground)
+                        .child("No custom models listed. Built-in models (if any) stay available automatically."),
+                )
+            })
+            .children(draft.models.iter().enumerate().map(|(index, row)| {
+                let model_id = row
+                    .text_inputs
+                    .get("id")
+                    .map(|input| input.read(cx).value().to_string())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("Model #{}", index + 1));
+                let display_name = row
+                    .text_inputs
+                    .get("name")
+                    .map(|input| input.read(cx).value().to_string())
+                    .filter(|s| !s.trim().is_empty());
+
+                div()
+                    .id(format!("models-row-{index}"))
+                    .test_support()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(tokens.metis.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(tokens.metis.density_gap)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                Button::new(format!("models-row-toggle-{index}"))
+                                    .small()
+                                    .ghost()
+                                    .label(if row.expanded {
+                                        format!("▾ {model_id}")
+                                    } else {
+                                        format!("▸ {model_id}")
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(d) = this.provider_draft.as_mut()
+                                            && let Some(r) = d.models.get_mut(index)
+                                        {
+                                            r.expanded = !r.expanded;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .when_some(display_name, |r, name| {
+                                        r.child(
+                                            div()
+                                                .text_size(tokens.metis.metadata_font_size)
+                                                .text_color(tokens.projected.muted_foreground)
+                                                .child(name),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(format!("models-row-remove-{index}"))
+                                            .small()
+                                            .ghost()
+                                            .label("Remove")
+                                            .disabled(read_only)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_model_row(index, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(row.expanded, |row_col| {
+                        row_col.child(
+                            div()
+                                .pl_3()
+                                .flex()
+                                .flex_col()
+                                .gap(tokens.metis.density_gap)
+                                .children(item_fields.iter().filter_map(|field| {
+                                    Self::render_model_row_field(
+                                        draft, index, row, field, tokens, read_only, cx,
+                                    )
+                                })),
+                        )
+                    })
+            }))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn render_model_row_field(
+        draft: &ProviderFormDraft,
+        row_index: usize,
+        row: &ModelRowDraft,
+        field: &SchemaObjectField,
+        tokens: &ResolvedTokens,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let label = field
+            .schema
+            .meta
+            .label
+            .clone()
+            .unwrap_or_else(|| humanize_field_key(&field.key));
+        let err = draft
+            .field_errors
+            .get(&format!("models.{row_index}.{}", field.key))
+            .cloned();
+
+        if let Some(input) = row.text_inputs.get(&field.key) {
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        Label::new(label.clone())
+                            .text_size(tokens.metis.metadata_font_size)
+                            .text_color(tokens.metis.foreground_secondary),
+                    )
+                    .child(
+                        Input::new(input)
+                            .id(format!("models-row-{row_index}-{}", field.key))
+                            .aria_label(label)
+                            .disabled(read_only),
+                    )
+                    .when_some(err, |col, err_text| {
+                        col.child(
+                            div()
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.metis.status_info)
+                                .child(err_text),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        if let Some(&checked) = row.bool_values.get(&field.key) {
+            let field_key = field.key.clone();
+            return Some(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .min_h(px(HIT_TARGET_MIN_HEIGHT))
+                    .child(
+                        Label::new(label.clone())
+                            .text_size(tokens.metis.metadata_font_size)
+                            .text_color(tokens.metis.foreground_secondary),
+                    )
+                    .child(
+                        Switch::new(format!("models-row-{row_index}-{field_key}"))
+                            .checked(checked)
+                            .accessibility_label(label)
+                            .disabled(read_only)
+                            .on_change(cx.listener(move |this, next, _, cx| {
+                                if let Some(d) = this.provider_draft.as_mut()
+                                    && let Some(r) = d.models.get_mut(row_index)
+                                {
+                                    r.bool_values.insert(field_key.clone(), *next);
+                                    d.models_dirty = true;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if let Some(options) = field.schema.array_const_string_options() {
+            let selected_set = row.multi_choice_values.get(&field.key);
+            let field_key = field.key.clone();
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        Label::new(label)
+                            .text_size(tokens.metis.metadata_font_size)
+                            .text_color(tokens.metis.foreground_secondary),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .children(options.into_iter().map(|opt| {
+                                let checked = selected_set.is_some_and(|set| set.contains(&opt));
+                                let fk = field_key.clone();
+                                let opt_val = opt.clone();
+                                Checkbox::new(format!("models-row-{row_index}-{fk}-{opt_val}"))
+                                    .label(opt)
+                                    .checked(checked)
+                                    .disabled(read_only)
+                                    .on_click(cx.listener(move |this, next, _, cx| {
+                                        if let Some(d) = this.provider_draft.as_mut()
+                                            && let Some(r) = d.models.get_mut(row_index)
+                                        {
+                                            let set = r
+                                                .multi_choice_values
+                                                .entry(fk.clone())
+                                                .or_default();
+                                            if *next {
+                                                set.insert(opt_val.clone());
+                                            } else {
+                                                set.remove(&opt_val);
+                                            }
+                                            d.models_dirty = true;
+                                            cx.notify();
+                                        }
+                                    }))
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if let Some(options) = field.schema.const_string_options() {
+            let selected = row.choice_values.get(&field.key).and_then(Clone::clone);
+            let field_key = field.key.clone();
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        Label::new(label)
+                            .text_size(tokens.metis.metadata_font_size)
+                            .text_color(tokens.metis.foreground_secondary),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(options.into_iter().map(|opt| {
+                                let is_sel = selected.as_deref() == Some(opt.as_str());
+                                let fk = field_key.clone();
+                                let opt_val = opt.clone();
+                                Button::new(format!("models-row-{row_index}-{fk}-{opt_val}"))
+                                    .small()
+                                    .label(opt)
+                                    .selected(is_sel)
+                                    .disabled(read_only)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(d) = this.provider_draft.as_mut()
+                                            && let Some(r) = d.models.get_mut(row_index)
+                                        {
+                                            r.choice_values
+                                                .insert(fk.clone(), Some(opt_val.clone()));
+                                            d.models_dirty = true;
+                                            cx.notify();
+                                        }
+                                    }))
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        None
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_generic_field(
+        draft: &ProviderFormDraft,
+        field: &SchemaObjectField,
+        tokens: &ResolvedTokens,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = field
+            .schema
+            .meta
+            .label
+            .clone()
+            .unwrap_or_else(|| humanize_field_key(&field.key));
+        let description = field.schema.meta.description.clone();
+        let err = draft.field_errors.get(&field.key).cloned();
+
+        if let Some(input) = draft.text_inputs.get(&field.key) {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    Label::new(label.clone())
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.metis.foreground_secondary),
+                )
+                .child(
+                    Input::new(input)
+                        .id(format!("models-field-{}", field.key))
+                        .aria_label(label)
+                        .disabled(read_only),
+                )
+                .when_some(description, |col, desc| {
+                    col.child(
+                        div()
+                            .text_size(tokens.metis.metadata_font_size)
+                            .text_color(tokens.projected.muted_foreground)
+                            .child(desc),
+                    )
+                })
+                .when_some(err, |col, err_text| {
+                    col.child(
+                        div()
+                            .id(format!("models-field-error-{}", field.key))
+                            .test_support()
+                            .text_size(tokens.metis.metadata_font_size)
+                            .text_color(tokens.metis.status_info)
+                            .child(err_text),
+                    )
+                })
+                .into_any_element();
+        }
+
+        if let Some(&checked) = draft.bool_values.get(&field.key) {
+            let field_key = field.key.clone();
+            return div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .min_h(px(HIT_TARGET_MIN_HEIGHT))
+                .child(
+                    Label::new(label.clone())
+                        .text_size(tokens.projected.font_size)
+                        .text_color(tokens.projected.foreground),
+                )
+                .child(
+                    Switch::new(format!("models-field-{field_key}"))
+                        .checked(checked)
+                        .accessibility_label(label)
+                        .disabled(read_only)
+                        .on_change(cx.listener(move |this, next, _, cx| {
+                            if let Some(d) = this.provider_draft.as_mut() {
+                                d.bool_values.insert(field_key.clone(), *next);
+                                cx.notify();
+                            }
+                        })),
+                )
+                .into_any_element();
+        }
+
+        if let Some(options) = field.schema.const_string_options() {
+            let current = draft.choice_values.get(&field.key).and_then(Clone::clone);
+            let field_key = field.key.clone();
+            let required = field.schema.meta.required;
+            return div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    Label::new(label)
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.metis.foreground_secondary),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .when(!required, |row| {
+                            let fk = field_key.clone();
+                            row.child(
+                                Button::new(format!("models-field-{fk}-default"))
+                                    .small()
+                                    .label("Default")
+                                    .selected(current.is_none())
+                                    .disabled(read_only)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(d) = this.provider_draft.as_mut() {
+                                            d.choice_values.insert(fk.clone(), None);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
+                        .children(options.into_iter().map(|opt| {
+                            let is_selected = current.as_deref() == Some(opt.as_str());
+                            let fk = field_key.clone();
+                            let opt_val = opt.clone();
+                            Button::new(format!("models-field-{fk}-{opt_val}"))
+                                .small()
+                                .label(opt)
+                                .selected(is_selected)
+                                .disabled(read_only)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(d) = this.provider_draft.as_mut() {
+                                        d.choice_values.insert(fk.clone(), Some(opt_val.clone()));
+                                        cx.notify();
+                                    }
+                                }))
+                        })),
+                )
+                .when_some(err, |col, err_text| {
+                    col.child(
+                        div()
+                            .text_size(tokens.metis.metadata_font_size)
+                            .text_color(tokens.metis.status_info)
+                            .child(err_text),
+                    )
+                })
+                .into_any_element();
+        }
+
+        if let Some(options) = field.schema.array_const_string_options() {
+            let selected_set = draft.multi_choice_values.get(&field.key);
+            let field_key = field.key.clone();
+            return div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    Label::new(label)
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.metis.foreground_secondary),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .children(options.into_iter().map(|opt| {
+                            let checked = selected_set.is_some_and(|set| set.contains(&opt));
+                            let fk = field_key.clone();
+                            let opt_val = opt.clone();
+                            Checkbox::new(format!("models-field-{fk}-{opt_val}"))
+                                .label(opt)
+                                .checked(checked)
+                                .disabled(read_only)
+                                .on_click(cx.listener(move |this, next, _, cx| {
+                                    if let Some(d) = this.provider_draft.as_mut() {
+                                        let set =
+                                            d.multi_choice_values.entry(fk.clone()).or_default();
+                                        if *next {
+                                            set.insert(opt_val.clone());
+                                        } else {
+                                            set.remove(&opt_val);
+                                        }
+                                        cx.notify();
+                                    }
+                                }))
+                        })),
+                )
+                .into_any_element();
+        }
+
+        div().into_any_element()
+    }
+}
+
+impl Render for ModelsSettingsPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = (self.tokens_provider)(cx);
+        let status_badge = self.status_badge_label(cx);
+        let on_close = Rc::clone(&self.on_request_close);
+        let on_close_escape = Rc::clone(&self.on_request_close);
+
+        div()
+            .id("models-settings-panel")
+            .test_support()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(tokens.projected.background)
+            .text_color(tokens.projected.foreground)
+            // Close the Models Settings Sheet directly when Escape bubbles out of a
+            // focused text input. Use a plain callback (not cx.listener) so Workbench's
+            // close handler can wipe the secret draft without re-entrantly borrowing self.
+            .on_action(move |_: &InputEscape, window, cx| {
+                on_close_escape(window, cx);
+                cx.stop_propagation();
+            })
+            // Optional top header bar (enabled when hosted standalone; disabled inside Sheet
+            // where Sheet's built-in TitleBar renders the single title, status badge, and ×).
+            .when(self.embed_header, |panel| {
+                panel.child(
+                    div()
+                        .id("models-settings-header")
+                        .test_support()
+                        .flex_none()
+                        .px_4()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(tokens.metis.border_subtle)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_semibold()
+                                        .text_size(tokens.projected.font_size)
+                                        .child("Models"),
+                                )
+                                .child(
+                                    div()
+                                        .id("models-settings-host-status")
+                                        .test_support()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(tokens.projected.radius)
+                                        .bg(tokens.metis.code_surface)
+                                        .text_size(tokens.metis.metadata_font_size)
+                                        .text_color(tokens.metis.foreground_secondary)
+                                        .child(status_badge),
+                                ),
+                        )
+                        .child(
+                            Button::new("models-settings-close")
+                                .small()
+                                .ghost()
+                                .label("Close")
+                                .on_click(move |_, window, cx| {
+                                    on_close(window, cx);
+                                }),
+                        ),
+                )
+            })
+            // Outer split container: zero outer scroll; two sibling regions own their own scroll.
+            .child(
+                div()
+                    .id("models-settings-split")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .when(!self.embed_header, |split| {
+                        split.border_t_1().border_color(tokens.metis.border_subtle)
+                    })
+                    .flex()
+                    .flex_row()
+                    .child(self.render_nav_rail(&tokens, cx))
+                    .child(self.render_detail_pane(&tokens, cx)),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic Form Draft Builders & Helpers
+// ---------------------------------------------------------------------------
+
+fn is_editable_schema_field(schema: &SchemaNode) -> bool {
+    matches!(
+        schema.kind,
+        SchemaKind::String | SchemaKind::Number | SchemaKind::Natural | SchemaKind::Boolean
+    ) || schema.const_string_options().is_some()
+        || schema.array_const_string_options().is_some()
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn build_form_draft(
+    is_new: bool,
+    settings_ns: String,
+    settings_path: Vec<String>,
+    dict_field: Option<String>,
+    provider_id: String,
+    schema: SchemaNode,
+    revision: u64,
+    original_object: Map<String, Value>,
+    default_base_url: Option<&str>,
+    window: &mut Window,
+    cx: &mut Context<ModelsSettingsPanel>,
+) -> ProviderFormDraft {
+    let mut text_inputs = BTreeMap::new();
+    let mut initial_text_values = BTreeMap::new();
+    let mut bool_values = BTreeMap::new();
+    let mut initial_bool_values = BTreeMap::new();
+    let mut choice_values = BTreeMap::new();
+    let mut initial_choice_values = BTreeMap::new();
+    let mut multi_choice_values = BTreeMap::new();
+    let mut initial_multi_choice_values = BTreeMap::new();
+    let mut advanced_keys = BTreeSet::new();
+    let mut subscriptions = Vec::new();
+    let mut credential_field_key = None;
+    let mut credential_ref_name = None;
+
+    let provider_id_input = is_new.then(|| {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. my-gateway"));
+        let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                if let Some(d) = this.provider_draft.as_mut() {
+                    d.field_errors.remove("__provider_id__");
+                }
+                cx.notify();
+            }
+        });
+        subscriptions.push(sub);
+        input
+    });
+
+    let current_val = Value::Object(original_object.clone());
+
+    if let Some(fields) = schema.object_fields() {
+        for field in fields {
+            if field.key == "models" {
+                continue;
+            }
+            if field.schema.is_credential_ref() {
+                credential_field_key = Some(field.key.clone());
+                let resolved_ref =
+                    effective_credential_ref(&provider_id, field, Some(&current_val));
+                credential_ref_name = Some(resolved_ref.clone());
+                advanced_keys.insert(field.key.clone());
+                let initial = original_object
+                    .get(&field.key)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let has_schema_default = field
+                    .schema
+                    .meta
+                    .default
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let placeholder = if (is_new && !has_schema_default) || resolved_ref.is_empty() {
+                    "Derived automatically".to_owned()
+                } else {
+                    resolved_ref
+                };
+                let input = cx.new(|cx| {
+                    let mut state = InputState::new(window, cx).placeholder(placeholder);
+                    if !initial.is_empty() {
+                        state.set_value(initial.clone(), window, cx);
+                    }
+                    state
+                });
+                let key_for_sub = field.key.clone();
+                let sub = cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        if let Some(d) = this.provider_draft.as_mut() {
+                            d.field_errors.remove(&key_for_sub);
+                        }
+                        cx.notify();
+                    }
+                });
+                subscriptions.push(sub);
+                initial_text_values.insert(field.key.clone(), initial);
+                text_inputs.insert(field.key.clone(), input);
+                continue;
+            }
+
+            let is_primary = field.key == "displayName"
+                || (is_new && matches!(field.key.as_str(), "baseURL" | "api"));
+            if !is_primary {
+                advanced_keys.insert(field.key.clone());
+            }
+
+            match &field.schema.kind {
+                SchemaKind::String | SchemaKind::Number | SchemaKind::Natural => {
+                    let initial = original_object
+                        .get(&field.key)
+                        .and_then(json_scalar_to_string)
+                        .unwrap_or_default();
+                    let placeholder = if field.key == "baseURL" {
+                        default_base_url
+                            .map_or_else(|| "https://api.example.com/v1".to_owned(), str::to_owned)
+                    } else {
+                        field
+                            .schema
+                            .meta
+                            .default
+                            .as_ref()
+                            .and_then(json_scalar_to_string)
+                            .unwrap_or_default()
+                    };
+                    let input = cx.new(|cx| {
+                        let mut state = InputState::new(window, cx).placeholder(placeholder);
+                        if !initial.is_empty() {
+                            state.set_value(initial.clone(), window, cx);
+                        }
+                        state
+                    });
+                    let key_for_sub = field.key.clone();
+                    let sub = cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            if let Some(d) = this.provider_draft.as_mut() {
+                                d.field_errors.remove(&key_for_sub);
+                            }
+                            cx.notify();
+                        }
+                    });
+                    subscriptions.push(sub);
+                    initial_text_values.insert(field.key.clone(), initial);
+                    text_inputs.insert(field.key.clone(), input);
+                }
+                SchemaKind::Boolean => {
+                    let initial = original_object
+                        .get(&field.key)
+                        .and_then(Value::as_bool)
+                        .or_else(|| field.schema.meta.default.as_ref().and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    bool_values.insert(field.key.clone(), initial);
+                    initial_bool_values.insert(field.key.clone(), initial);
+                }
+                _ if field.schema.const_string_options().is_some() => {
+                    let initial = original_object
+                        .get(&field.key)
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            if is_new && field.key == "api" {
+                                field
+                                    .schema
+                                    .const_string_options()
+                                    .and_then(|opts| opts.into_iter().next())
+                            } else {
+                                None
+                            }
+                        });
+                    choice_values.insert(field.key.clone(), initial.clone());
+                    initial_choice_values.insert(field.key.clone(), initial);
+                }
+                _ if field.schema.array_const_string_options().is_some() => {
+                    let initial: BTreeSet<String> = original_object
+                        .get(&field.key)
+                        .and_then(Value::as_array)
+                        .map_or_default(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        });
+                    multi_choice_values.insert(field.key.clone(), initial.clone());
+                    initial_multi_choice_values.insert(field.key.clone(), initial);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut models = Vec::new();
+    if let Some(item_schema) = schema.models_item_schema()
+        && let Some(items) = original_object.get("models").and_then(Value::as_array)
+    {
+        for item in items {
+            if let Some(map) = item.as_object() {
+                models.push(build_model_row_draft(item_schema, map, false, window, cx));
+            }
+        }
+    }
+
+    let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter models…"));
+    let filter_sub = cx.subscribe(&filter_input, |_, _, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            cx.notify();
+        }
+    });
+
+    ProviderFormDraft {
+        is_new,
+        settings_ns,
+        settings_path,
+        dict_field,
+        provider_id,
+        provider_id_input,
+        schema,
+        revision,
+        original_object,
+        credential_field_key,
+        credential_ref_name,
+        replacing_secret: false,
+        text_inputs,
+        initial_text_values,
+        bool_values,
+        initial_bool_values,
+        choice_values,
+        initial_choice_values,
+        multi_choice_values,
+        initial_multi_choice_values,
+        models,
+        models_dirty: false,
+        advanced_open: false,
+        advanced_focus: cx.focus_handle(),
+        advanced_keys,
+        field_errors: BTreeMap::new(),
+        discovery: DiscoveryPanelState {
+            open: false,
+            loading: false,
+            error: None,
+            results: Vec::new(),
+            selected_ids: BTreeSet::new(),
+            filter_input,
+            _filter_sub: filter_sub,
+        },
+        _subscriptions: subscriptions,
+    }
+}
+
+fn build_model_row_draft(
+    item_schema: &SchemaNode,
+    map: &Map<String, Value>,
+    expanded: bool,
+    window: &mut Window,
+    cx: &mut Context<ModelsSettingsPanel>,
+) -> ModelRowDraft {
+    let mut text_inputs = BTreeMap::new();
+    let mut bool_values = BTreeMap::new();
+    let mut initial_bool_values = BTreeMap::new();
+    let mut choice_values = BTreeMap::new();
+    let mut multi_choice_values = BTreeMap::new();
+    let mut subscriptions = Vec::new();
+
+    if let Some(fields) = item_schema.object_fields() {
+        for field in fields {
+            match &field.schema.kind {
+                SchemaKind::String | SchemaKind::Number | SchemaKind::Natural => {
+                    let initial = map
+                        .get(&field.key)
+                        .and_then(json_scalar_to_string)
+                        .unwrap_or_default();
+                    let input = cx.new(|cx| {
+                        let mut state =
+                            InputState::new(window, cx).placeholder(humanize_field_key(&field.key));
+                        if !initial.is_empty() {
+                            state.set_value(initial, window, cx);
+                        }
+                        state
+                    });
+                    let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            if let Some(d) = this.provider_draft.as_mut() {
+                                d.models_dirty = true;
+                            }
+                            cx.notify();
+                        }
+                    });
+                    subscriptions.push(sub);
+                    text_inputs.insert(field.key.clone(), input);
+                }
+                SchemaKind::Boolean => {
+                    let initial = map
+                        .get(&field.key)
+                        .and_then(Value::as_bool)
+                        .or_else(|| field.schema.meta.default.as_ref().and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    bool_values.insert(field.key.clone(), initial);
+                    initial_bool_values.insert(field.key.clone(), initial);
+                }
+                _ if field.schema.const_string_options().is_some() => {
+                    let initial = map
+                        .get(&field.key)
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    choice_values.insert(field.key.clone(), initial);
+                }
+                _ if field.schema.array_const_string_options().is_some() => {
+                    let initial: BTreeSet<String> = map
+                        .get(&field.key)
+                        .and_then(Value::as_array)
+                        .map_or_default(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        });
+                    multi_choice_values.insert(field.key.clone(), initial);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    ModelRowDraft {
+        expanded,
+        base_json: map.clone(),
+        text_inputs,
+        bool_values,
+        initial_bool_values,
+        choice_values,
+        multi_choice_values,
+        _subscriptions: subscriptions,
+    }
+}
+
+fn json_scalar_to_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn group_catalog_models(models: &[CatalogModel]) -> Vec<(String, Vec<&CatalogModel>)> {
+    let mut groups: Vec<(String, String, Vec<&CatalogModel>)> = Vec::new();
+    for model in models {
+        if let Some((_, _, entries)) = groups
+            .iter_mut()
+            .find(|(provider_id, _, _)| provider_id == &model.route.provider)
+        {
+            entries.push(model);
+        } else {
+            groups.push((
+                model.route.provider.clone(),
+                model.provider_display_name().to_owned(),
+                vec![model],
+            ));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(_, label, entries)| (label, entries))
+        .collect()
+}
+
+fn format_discovered_meta(item: &DiscoveredModel) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(cw) = item.context_window {
+        parts.push(format!("{cw} ctx"));
+    }
+    if let Some(mt) = item.max_tokens {
+        parts.push(format!("{mt} max"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn friendly_config_error(error: &HostConfigError) -> String {
+    match error {
+        HostConfigError::Offline { reason, .. } => {
+            format!("Host is offline ({reason}). Check the Host connection and try again.")
+        }
+        HostConfigError::ReadOnly { message, .. } => {
+            format!("Host configuration is read-only: {message}")
+        }
+        HostConfigError::RevisionConflict(_) => {
+            "Configuration changed on the Host. Reload the latest values before saving.".to_owned()
+        }
+        HostConfigError::Executor(_) => {
+            "Unable to start the local Host request worker. Try again.".to_owned()
+        }
+        HostConfigError::Client { source, .. } => match source.as_ref() {
+            metis::client::ClientError::Remote { message, .. } if !message.trim().is_empty() => {
+                message.trim().to_owned()
+            }
+            other => other.to_string(),
+        },
+    }
+}
+
+fn friendly_discovery_error(error: &HostConfigError) -> String {
+    match error {
+        HostConfigError::Offline { reason, .. } => {
+            format!("Host is offline ({reason}). Reconnect before discovering models.")
+        }
+        HostConfigError::Client { source, .. } => match source.as_ref() {
+            metis::client::ClientError::Remote { code, message, .. } => {
+                if code == "DISCOVERY_UNSUPPORTED" {
+                    "This provider does not support automatic model discovery. Add model IDs manually."
+                        .to_owned()
+                } else if !message.trim().is_empty() {
+                    message.trim().to_owned()
+                } else {
+                    format!("Model discovery failed ({code}).")
+                }
+            }
+            other => other.to_string(),
+        },
+        other => friendly_config_error(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use metis::client::{ConfigurableProvider, SettingsDescription, SettingsNamespaceView};
+    use serde_json::json;
+
+    use super::{
+        SHEET_MAX_WIDTH, SHEET_MIN_WIDTH, SchemaKind, SchemaNode, collect_credential_refs,
+        derive_credential_ref, discover_addable_dict_targets, is_user_declared_dict_entry,
+        parse_and_validate_number, resolve_value_at_path, sheet_width_for_viewport,
+    };
+
+    #[test]
+    fn models_settings_schema_engine_parses_wire_graph_and_inline_nodes() {
+        let wire = json!({
+            "uid": 1,
+            "refs": {
+                "1": {
+                    "type": "object",
+                    "dict": {
+                        "providers": 2,
+                        "enabled": 6
+                    }
+                },
+                "2": {
+                    "type": "dict",
+                    "inner": "3",
+                    "sKey": { "type": "string" }
+                },
+                "3": {
+                    "type": "object",
+                    "dict": {
+                        "baseURL": {
+                            "type": "string",
+                            "meta": {
+                                "required": true,
+                                "description": { "en": "Endpoint base URL" },
+                                "label": "Endpoint URL"
+                            }
+                        },
+                        "apiKeyEnv": 4,
+                        "models": 5
+                    }
+                },
+                "4": {
+                    "type": "string",
+                    "meta": {
+                        "role": "credential-ref",
+                        "default": "WIRE_API_KEY"
+                    }
+                },
+                "5": {
+                    "type": "array",
+                    "inner": {
+                        "type": "object",
+                        "dict": {
+                            "id": { "type": "string", "meta": { "required": true } },
+                            "contextWindow": { "type": "natural", "meta": { "min": 1024 } }
+                        }
+                    }
+                },
+                "6": {
+                    "type": "boolean",
+                    "meta": { "default": true }
+                }
+            }
+        });
+
+        let root = SchemaNode::parse(&wire).expect("parse wire graph");
+        assert!(root.resolve_path(&[]).is_some());
+        let provider_schema = root
+            .resolve_path(&["providers".to_owned(), "acme".to_owned()])
+            .expect("resolve dict provider path");
+        assert!(provider_schema.has_models_array());
+        assert_eq!(provider_schema.credential_fields().len(), 1);
+        assert_eq!(provider_schema.credential_fields()[0].key, "apiKeyEnv");
+        assert_eq!(
+            provider_schema
+                .object_fields()
+                .expect("object fields")
+                .iter()
+                .find(|f| f.key == "baseURL")
+                .and_then(|f| f.schema.meta.description.as_deref()),
+            Some("Endpoint base URL")
+        );
+        assert!(root.resolve_path(&["nonexistent".to_owned()]).is_none());
+
+        // Inline schema parsing works without { uid, refs } wrapper.
+        let inline = json!({
+            "type": "object",
+            "dict": {
+                "apiKey": { "type": "string", "meta": { "role": "credential-ref" } }
+            }
+        });
+        let parsed_inline = SchemaNode::parse(&inline).expect("parse inline node");
+        assert_eq!(parsed_inline.resolve_path(&[]), Some(&parsed_inline));
+        assert_eq!(parsed_inline.credential_fields().len(), 1);
+        assert!(!parsed_inline.has_models_array());
+
+        // Cycle protection terminates cleanly with Unknown("cycle").
+        let cyclic = json!({
+            "uid": "a",
+            "refs": {
+                "a": { "type": "array", "inner": "a" }
+            }
+        });
+        let cyclic_node = SchemaNode::parse(&cyclic).expect("cyclic wire graph must not hang");
+        assert!(matches!(
+            cyclic_node.kind,
+            SchemaKind::Array { ref inner } if matches!(inner.kind, SchemaKind::Unknown(ref tag) if tag == "cycle")
+        ));
+
+        assert!(SchemaNode::parse(&json!("not-an-object")).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Keeps synthetic schema fixture and non-hardcoding assertions together.
+    fn models_settings_schema_engine_supports_synthetic_custom_namespace_without_hardcoding() {
+        // Synthetic custom namespace with non-standard names:
+        // namespace = "llm-custom-schema", container = "gateways", credential-ref field = "tokenRef".
+        // Includes a decoy plain field literally named "apiKeyEnv" WITHOUT role="credential-ref"
+        // to prove credential discovery relies strictly on schema metadata, never field names.
+        let synthetic_schema = json!({
+            "type": "object",
+            "dict": {
+                "gateways": {
+                    "type": "dict",
+                    "inner": {
+                        "type": "object",
+                        "dict": {
+                            "displayName": { "type": "string" },
+                            "tokenRef": {
+                                "type": "string",
+                                "meta": { "role": "credential-ref" }
+                            },
+                            "apiKeyEnv": {
+                                "type": "string",
+                                "meta": { "description": "Non-credential plain string" }
+                            },
+                            "protocol": {
+                                "type": "union",
+                                "list": [
+                                    { "type": "const", "value": "grpc" },
+                                    { "type": "const", "value": "http" },
+                                    { "type": "const", "value": null }
+                                ]
+                            },
+                            "capabilities": {
+                                "type": "array",
+                                "inner": {
+                                    "type": "union",
+                                    "list": [
+                                        { "type": "const", "value": "vision" },
+                                        { "type": "const", "value": "tools" }
+                                    ]
+                                }
+                            },
+                            "models": {
+                                "type": "array",
+                                "inner": {
+                                    "type": "object",
+                                    "dict": {
+                                        "id": { "type": "string", "meta": { "required": true } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let flat_schema = json!({
+            "type": "object",
+            "dict": {
+                "secretVar": {
+                    "type": "string",
+                    "meta": {
+                        "role": "credential-ref",
+                        "default": "SYNTH_FLAT_DEFAULT_KEY"
+                    }
+                }
+            }
+        });
+
+        let custom_ns = SettingsNamespaceView {
+            ns: "llm-custom-schema".to_owned(),
+            auto_generate: false,
+            schema: synthetic_schema,
+            value: json!({
+                "gateways": {
+                    "gw-explicit": { "tokenRef": "CUSTOM_GW_TOKEN" },
+                    "gw-derived": {}
+                }
+            }),
+            base: None,
+            user: Some(json!({
+                "gateways": {
+                    "gw-explicit": { "tokenRef": "CUSTOM_GW_TOKEN" }
+                }
+            })),
+            revision: 7,
+        };
+        let flat_ns = SettingsNamespaceView {
+            ns: "llm-flat-synth".to_owned(),
+            auto_generate: false,
+            schema: flat_schema,
+            value: json!({}),
+            base: None,
+            user: None,
+            revision: 3,
+        };
+
+        let settings = SettingsDescription {
+            writable: true,
+            has_document: true,
+            namespaces: vec![custom_ns.clone(), flat_ns],
+        };
+
+        let targets = discover_addable_dict_targets(&settings);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].settings_ns, "llm-custom-schema");
+        assert_eq!(targets[0].dict_field, "gateways");
+        assert_eq!(targets[0].revision, 7);
+        assert!(targets[0].item_schema.has_models_array());
+
+        let cred_fields = targets[0].item_schema.credential_fields();
+        assert_eq!(cred_fields.len(), 1);
+        assert_eq!(cred_fields[0].key, "tokenRef");
+
+        let fields = targets[0]
+            .item_schema
+            .object_fields()
+            .expect("gateway object fields");
+        let protocol = fields
+            .iter()
+            .find(|f| f.key == "protocol")
+            .expect("protocol");
+        assert_eq!(
+            protocol.schema.const_string_options(),
+            Some(vec!["grpc".to_owned(), "http".to_owned()])
+        );
+        let caps = fields
+            .iter()
+            .find(|f| f.key == "capabilities")
+            .expect("capabilities");
+        assert_eq!(
+            caps.schema.array_const_string_options(),
+            Some(vec!["vision".to_owned(), "tools".to_owned()])
+        );
+
+        let providers = vec![
+            ConfigurableProvider {
+                provider: "gw-explicit".to_owned(),
+                display_name: "Explicit Gateway".to_owned(),
+                settings_ns: "llm-custom-schema".to_owned(),
+                settings_path: vec!["gateways".to_owned(), "gw-explicit".to_owned()],
+                declared: Some(true),
+                default_base_url: None,
+                error: None,
+            },
+            ConfigurableProvider {
+                provider: "gw-derived".to_owned(),
+                display_name: "Derived Gateway".to_owned(),
+                settings_ns: "llm-custom-schema".to_owned(),
+                settings_path: vec!["gateways".to_owned(), "gw-derived".to_owned()],
+                declared: Some(false),
+                default_base_url: None,
+                error: None,
+            },
+            ConfigurableProvider {
+                provider: "flat-synth".to_owned(),
+                display_name: "Flat Synth".to_owned(),
+                settings_ns: "llm-flat-synth".to_owned(),
+                settings_path: vec![],
+                declared: None,
+                default_base_url: None,
+                error: None,
+            },
+        ];
+
+        let refs = collect_credential_refs(&settings, &providers);
+        assert_eq!(
+            refs,
+            vec![
+                "CUSTOM_GW_TOKEN".to_owned(),
+                "GW_DERIVED_API_KEY".to_owned(),
+                "SYNTH_FLAT_DEFAULT_KEY".to_owned(),
+            ]
+        );
+
+        assert!(is_user_declared_dict_entry(
+            &custom_ns,
+            &["gateways".to_owned(), "gw-explicit".to_owned()]
+        ));
+        assert!(!is_user_declared_dict_entry(
+            &custom_ns,
+            &["gateways".to_owned(), "gw-derived".to_owned()]
+        ));
+        assert!(!is_user_declared_dict_entry(&custom_ns, &[]));
+        assert_eq!(
+            resolve_value_at_path(
+                &custom_ns.value,
+                &[
+                    "gateways".to_owned(),
+                    "gw-explicit".to_owned(),
+                    "tokenRef".to_owned()
+                ]
+            ),
+            Some(&json!("CUSTOM_GW_TOKEN"))
+        );
+        assert_eq!(derive_credential_ref("my-gateway"), "MY_GATEWAY_API_KEY");
+        assert_eq!(derive_credential_ref("already_api_key"), "ALREADY_API_KEY");
+    }
+
+    #[test]
+    fn models_settings_schema_engine_validates_numbers_and_clamps_sheet_width() {
+        let natural = SchemaNode::parse(&json!({
+            "type": "natural",
+            "meta": { "required": true, "min": 100, "max": 1000 }
+        }))
+        .expect("parse natural");
+        assert!(natural.is_integer_number());
+        assert!(parse_and_validate_number("Max tokens", "", &natural).is_err());
+        assert!(parse_and_validate_number("Max tokens", "12.5", &natural).is_err());
+        assert!(parse_and_validate_number("Max tokens", "50", &natural).is_err());
+        assert!(parse_and_validate_number("Max tokens", "2000", &natural).is_err());
+        assert_eq!(
+            parse_and_validate_number("Max tokens", "512", &natural).expect("valid integer"),
+            Some(json!(512))
+        );
+
+        let stepped_int = SchemaNode::parse(&json!({
+            "type": "number",
+            "meta": { "step": 1, "min": 0 }
+        }))
+        .expect("parse stepped integer");
+        assert!(stepped_int.is_integer_number());
+        assert_eq!(
+            parse_and_validate_number("Retries", "", &stepped_int).expect("optional empty"),
+            None
+        );
+        assert!(parse_and_validate_number("Retries", "1.5", &stepped_int).is_err());
+
+        let float_field = SchemaNode::parse(&json!({
+            "type": "number",
+            "meta": { "min": 0.0, "max": 2.0 }
+        }))
+        .expect("parse float");
+        assert!(!float_field.is_integer_number());
+        assert_eq!(
+            parse_and_validate_number("Temperature", "0.75", &float_field).expect("valid float"),
+            Some(json!(0.75))
+        );
+        assert!(parse_and_validate_number("Temperature", "NaN", &float_field).is_err());
+        assert!(parse_and_validate_number("Temperature", "inf", &float_field).is_err());
+        assert!(parse_and_validate_number("Temperature", "2.5", &float_field).is_err());
+
+        // Viewport width clamping: max 820px, viewport - 48px margin, min 320px.
+        assert!((sheet_width_for_viewport(1440.) - SHEET_MAX_WIDTH).abs() < f32::EPSILON);
+        assert!((sheet_width_for_viewport(1120.) - SHEET_MAX_WIDTH).abs() < f32::EPSILON);
+        assert!((sheet_width_for_viewport(700.) - 652.).abs() < f32::EPSILON);
+        assert!((sheet_width_for_viewport(300.) - SHEET_MIN_WIDTH).abs() < f32::EPSILON);
+    }
+}

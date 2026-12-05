@@ -8,7 +8,7 @@
 
 - 纯行为与本地状态：[`identity.rs`](../crates/metis/src/workbench/identity.rs)、[`stats.rs`](../crates/metis/src/workbench/stats.rs)、[`history.rs`](../crates/metis/src/workbench/history.rs)、[`focus.rs`](../crates/metis/src/workbench/focus.rs)。
 - 主题与基础适配：[`theme.rs`](../crates/metis/src/workbench/theme.rs)、[`markdown.rs`](../crates/metis/src/workbench/markdown.rs)、[`disclosure.rs`](../crates/metis/src/workbench/disclosure.rs)。
-- 原生 Session 纵切：[`session.rs`](../crates/metis/src/workbench/session.rs)及其 `session/` 子模块；Host 快照与有序事件的纯适配位于 [`host_projection.rs`](../crates/metis/src/workbench/session/host_projection.rs)，交互覆盖从 [Session 测试](../crates/metis/src/workbench/session/tests.rs)和 [review 测试](../crates/metis/src/workbench/session/review_tests.rs)进入。
+- 原生 Session 纵切：[`session.rs`](../crates/metis/src/workbench/session.rs)及其 `session/` 子模块（含容器解耦的模型设置面板 [`models_settings.rs`](../crates/metis/src/workbench/session/models_settings.rs)）；Host 快照与有序事件的纯适配位于 [`host_projection.rs`](../crates/metis/src/workbench/session/host_projection.rs)，交互覆盖从 [Session 测试](../crates/metis/src/workbench/session/tests.rs)和 [review 测试](../crates/metis/src/workbench/session/review_tests.rs)进入。
 - Host 接入：[`local_host.rs`](../crates/metis/src/workbench/session/local_host.rs)管理 desktop 共享的 Host 接入和各 Session 的传输，接入侧栏的项目操作；[`host_bridge.rs`](../crates/metis/src/workbench/session/host_bridge.rs)生成单个 Session 的投影并转发动作。提示词与审批闭环见 [Session 传输集成测试](../crates/metis/tests/session_transport.rs)，产品冷启动流程见 [Workbench 冷启动测试](../crates/metis/src/workbench/session/cold_start_tests.rs)。
 
 Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型与 Effort。Workbench 通过来源 Session 的连接读取其所属 Worktree 的 `git/diff` 补丁，只显示当前审查请求的结果；补丁呈现在 Session 右侧的 review rail，文件状态与计数从同一 `DiffState` 派生。Subagent 暂为返回占位。`FocusTopology` 的方向移动待绑定产品键位。
@@ -38,7 +38,7 @@ Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型
 
 ### 2.3 `MainView` 与路由归属
 
-`MainView` 区分 Session 和父 Session 下的只读 Subagent。Diff 不是独立视图，而是 Session 内的设备本地 review rail：它属于 Worktree，来源 Session 只负责连接、关闭后的焦点与本地状态恢复；打开或关闭 rail 不进入 Back/Forward，也不改变选中的 Session。Subagent 路由只记录父 Session 来源与返回焦点。类型见 [`history.rs`](../crates/metis/src/workbench/history.rs)，rail 状态见 [`session.rs`](../crates/metis/src/workbench/session.rs)。
+`MainView` 区分 Session 和父 Session 下的只读 Subagent。原生实现遵循体验正本的四层容器语义分层：主区承载核心工作流（`Session` / 只读 `Subagent`）；伴随式检查器挂载为右侧非阻塞 `Rail`（`ReviewRail`）；工作流内领域配置挂载为右侧 `Sheet`，内容组件与外层容器解耦（如 `ModelsSettingsPanel` 通过 `ModelsSettingsBackend` 注入数据与动作，不绑定特定容器外壳）；阻塞性决策与后续完整应用偏好归属居中 `Dialog` 或独立 Preferences 视图。Diff 不是独立视图，而是 Session 内的设备本地 review rail：它属于 Worktree，来源 Session 只负责连接、关闭后的焦点与本地状态恢复；打开或关闭 rail 与右侧 `Sheet` 均不进入 Back/Forward，也不改变选中的 Session。Subagent 路由只记录父 Session 来源与返回焦点。类型见 [`history.rs`](../crates/metis/src/workbench/history.rs)，rail 与 `Sheet` 接入见 [`session.rs`](../crates/metis/src/workbench/session.rs)。
 
 路由恢复、深链或 Back/Forward 必须先校验目标存在性及父子、Session、Worktree 归属。非法或跨归属目标不得定位隐藏内容，应清理导航意图并回退到合法 Session 视图。
 
@@ -123,6 +123,13 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 - review rail 的开关是设备本地布局状态，不写入 `MainView` 历史；打开不改变选中的 Session，关闭恢复来源 Session 的草稿、选区、滚动和 Diff 入口焦点。文件行、状态和计数只从当前 `DiffState` 派生，不以 fixture 或另一份 patch 文本补齐；reviewed/Feedback 未接入时不得显示成已完成。
 - 只读 Subagent 的组件组合只包含 Transcript 投影与来源导航，不创建 Session 动作区；continuable 等投影字段不得改变这个约束。
 
+### 5.6 模型设置面板原生不变量
+
+- `ModelsSettingsPanel` 与外层 `Sheet` 容器及 Host 传输层解耦，表单与导航完全由 `llm/listConfigurableProviders`、`settings/describe`、`credentials/describe` 与 `session/modelCatalog` 驱动，不针对具体 Provider 硬编码表单分支；外层主体禁用自身滚动，将滚动权分别交给左栏 `Providers` 列表与右栏表单正文两个平级区域，无嵌套纵向滚动。
+- 唤起面板前先退掉短暂 `PopupMenu` 焦点层，再向 `FocusReducer` 压入 `FocusScope::Overlay("models-settings")`，并显式记录 Shell 触发句柄（顶栏 `Models…` 或 Composer `model-effort` 触发器）；按 `Escape` 或关闭只释放设置 `Sheet` 并恢复触发焦点，不关闭底层的 `ReviewRail`。
+- API Key 输入框启用掩码与 `InputContentType::Password`，在捕获阶段拦截 `Undo` / `Redo`，`Debug` 实现脱敏；保存、放弃、清除密钥、切换导航项或 `Sheet` `on_close` 时均调用 `clear_secret_draft` 重置掩码并清空值与撤销栈。`design_probe` 对 `Role::PasswordInput` 强制输出 `value: null`，确保明文不进入 `elements.json`。
+- 写入携带 `expectedRevision`，冲突时保留草稿并提供 `Reload latest`；Host 离线、启动中或只读时呈现状态横幅并禁用所有写操作；保存或删除完成后广播触发所有活动 Session 的 `ModelCatalog` 热刷新。
+
 ## 6. 安全边界
 
 安全策略以生产 [`markdown.rs`](../crates/metis/src/workbench/markdown.rs)和[安全测试](../crates/metis/tests/workbench_markdown_security.rs)为正本，本文只保留边界，不维护参数表：
@@ -132,6 +139,7 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 - 本切片拒绝所有 Markdown 图片，不得触发网络、文件或 `data:` 解码，也不得回退到不可信来源；后续放行策略另行评审。
 - Diff、cwd、command、结构化参数、reason 和审批 ID 都按不可信输入处理；校验数据、归属和代际，不把显示文本拼接成新的 shell 命令。
 - Git patch 和文件能力沿用真实 Host 边界。测试输入不得成为放宽路径、授权、图片、链接或队列规则的后门。
+- 模型设置的 API Key 凭据只在内存中短暂停留于掩码密码框，阻止 `Undo` / `Redo` 重放，在日志、`Debug` 与 `design_probe`（[`design_probe.rs`](../crates/metis/src/design_probe.rs)）中强制脱敏，并在提交、放弃、切换或关闭时清空草稿与撤销栈（见 [`models_settings.rs`](../crates/metis/src/workbench/session/models_settings.rs)）。
 
 ## 7. 验证顺序与 probe 退出条件
 
@@ -164,6 +172,7 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 8. **有界历史、流式与大文件性能**：参考平台、输入规模、warmed baseline 和延迟／内存／重建预算已预登记在[性能验收测试定义](../crates/metis/tests/workbench_performance.rs)；实际测量未完成。常规 CI 只编译并跳过这些定义，签署前必须实现测量体、在参考平台运行并记录结果，不得以“交互可用”等主观表述代替记录。大文件定义只覆盖 Editor 组件，不能据此关闭受当前 Host 文本上限约束的产品流程验收。
 9. **少量受控原生视觉证据**：局部 Session 已完成，完整原生视觉验收仍未完成。2026-11-26 在 NixOS 的隔离 Sway headless Wayland 会话中，使用 Mesa lavapipe Vulkan、固定 CJK 字体和 1 倍缩放，先运行 `direnv exec . cargo build -p metis --bin metis`，再以 `direnv exec . node target/native-workbench-visual.mjs` 启动未入库的一次性 harness（环境变量选择状态和尺寸），由其调用 `grim -o HEADLESS-1 <临时 PNG>`。人工对照已确认原型，覆盖 1440×900 的 Dark/Light Session、1120×760 的审批加 Queue、以及 Offline/Stale；导航层级、审批 cwd/reason/来源入口、Queue、Composer 工具行与统计均可见，Offline 动作禁用。未覆盖原生弹层、成功/拒绝展开、多 Worktree、Subagent、Queue 空闲派发、焦点环视觉和真实输入；review rail 已在 1440×900、1120×760 与 1120×760 / 150% 采到运行态帧并人工对照，但尚未写入 golden，125% 仍待补。一次性 harness 与 PNG 在审查后删除，headless 断言未充当视觉证据。
 10. **冷启动到差异审查**：在 Linux 的 GPUI 无头环境下，真实 Host 测试覆盖打开含中文和空格路径的第二个项目、从 Session Header 打开该 Worktree 的 review rail 并检查 Git 补丁、切回原 Session 恢复草稿、重复打开复用 Session，以及关闭窗口清理传输与 Host。无效路径可重试，结果不会覆盖晚于请求的视图切换。验证入口：`cargo nextest run -p metis cold_start_tests`。桌面端的完整流程仍待验收。
+11. **模型与 Provider 设置回归**：`just models-settings-smoke` 覆盖通用 Schemastery 表单引擎（含无硬编码合成命名空间）、双入口与 `Escape` 焦点恢复、掩码密钥输入/`Undo`/`Redo` 拦截/`design_probe` `PasswordInput` 脱敏与草稿清空、离线/只读/修订冲突/未保存草稿拦截、`1120×760` 及 `125%` / `150%` 文本缩放，以及真实 Host 下的增删、模型发现、默认模型保存与 `ModelCatalog` 热刷新。桌面端视觉采集与 `design promote` 仍待完成。
 
 局部实现的保留偏差已经体验与工程双评审，范围和回收条件如下：
 

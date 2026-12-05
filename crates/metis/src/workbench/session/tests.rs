@@ -4071,11 +4071,12 @@ fn model_selector_groups_by_provider_disambiguates_duplicates_and_tracks_effort(
             Some("Shared Model · Provider Beta")
         );
         assert_eq!(window.find("model-effort").focused(), Some(true));
-        // Plain model has no Effort submenu.
+        // Plain model has no Effort submenu; Manage models… sits after a separator.
         window.press("enter", cx);
         let menu = window.within("popup-menu");
         assert_eq!(menu.find(0usize).label(), Some("Model"));
-        assert!(menu.try_find(1usize).is_none());
+        assert_eq!(menu.find(2usize).label(), Some("Manage models…"));
+        assert!(menu.try_find(3usize).is_none());
         window.press("escape", cx);
     });
     settle(&mut cx);
@@ -4143,8 +4144,10 @@ fn model_selector_surfaces_provider_failures_and_handles_empty_catalog(cx: &mut 
         let mut menu = window.within("popup-menu");
         assert_eq!(menu.find(0usize).label(), Some("Model"));
         assert_eq!(menu.find(1usize).label(), Some("Effort"));
-        // Keyboard navigation traverses Model -> Effort and wraps back to Model
-        // without landing on separator or failure status labels.
+        assert_eq!(menu.find(7usize).label(), Some("Manage models…"));
+        // Keyboard navigation traverses Model -> Effort -> Manage models… and wraps
+        // back to Model without landing on separators or failure status labels.
+        menu.press("down", cx);
         menu.press("down", cx);
         menu.press("down", cx);
         menu.press("down", cx);
@@ -4159,9 +4162,11 @@ fn model_selector_surfaces_provider_failures_and_handles_empty_catalog(cx: &mut 
     cx.update(|window, cx| {
         assert_eq!(window.find("model-effort").label(), Some("Model B + High"));
         assert_eq!(window.find("model-effort").focused(), Some(true));
-        // Pressing Up from an unopened selection wraps to Effort, skipping failure labels.
+        // Pressing Up from an unopened selection wraps to Manage models…, then Effort,
+        // skipping failure labels and separators.
         window.press("enter", cx);
         let mut menu = window.within("popup-menu");
+        menu.press("up", cx);
         menu.press("up", cx);
         menu.press("left", cx);
         window.render_frame(cx);
@@ -4197,14 +4202,10 @@ fn model_selector_surfaces_provider_failures_and_handles_empty_catalog(cx: &mut 
         assert_two_provider_failures(window);
         let mut menu = window.within("popup-menu");
         assert_eq!(menu.find(0usize).label(), Some("No available models"));
-        assert_eq!(
-            menu.find(1usize).label(),
-            Some("Configure a provider and API key")
-        );
-        // All-label menus absorb keyboard navigation without panicking or closing.
+        assert_eq!(menu.find(1usize).label(), Some("Configure models…"));
+        // Keyboard navigation skips static labels/separators and stays on Configure models….
         menu.press("down", cx);
         menu.press("up", cx);
-        menu.press("enter", cx);
         assert!(window.try_find("popup-menu").is_some());
         window.press("escape", cx);
     });
@@ -4244,14 +4245,10 @@ fn model_selector_empty_catalog_without_failures_shows_setup_guidance(cx: &mut T
         window.press("enter", cx);
         let mut menu = window.within("popup-menu");
         assert_eq!(menu.find(0usize).label(), Some("No available models"));
-        assert_eq!(
-            menu.find(1usize).label(),
-            Some("Configure a provider and API key")
-        );
+        assert_eq!(menu.find(1usize).label(), Some("Configure models…"));
         assert!(menu.try_find(2usize).is_none());
         menu.press("down", cx);
         menu.press("up", cx);
-        menu.press("enter", cx);
         assert!(window.try_find("popup-menu").is_some());
         window.press("escape", cx);
     });
@@ -4346,6 +4343,1594 @@ fn model_selector_disambiguates_duplicate_provider_display_names(cx: &mut TestAp
         assert_eq!(submenu.find(4usize).label(), Some("Shared Model"));
         window.press("escape", cx);
     });
+}
+
+// ---------------------------------------------------------------------------
+// Models & Providers Settings GPUI Behavior Tests
+// ---------------------------------------------------------------------------
+
+mod models_settings_test_support {
+    use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
+
+    use gpui_kit::{App, Task, VisualTestContext};
+    use metis::{
+        client::{
+            CatalogModel, CatalogProviderFailure, ConfigurableProvider, CredentialInfo,
+            DiscoveredModel, ModelCatalog, ModelDiscoveryRequest, ModelRoute, ModelSelection,
+            SettingsDescription, SettingsNamespaceView, SettingsPathOp,
+        },
+        session_transport::{HostConfigError, SettingsRevisionConflict},
+    };
+    use serde_json::{Value, json};
+
+    use super::super::models_settings::{
+        HostBannerState, ModelsSettingsBackend, ModelsSettingsSnapshot,
+    };
+
+    /// Advance GPUI's simulated clock past `gpui_component::Sheet`'s hardcoded 150ms
+    /// slide-in animation so right-aligned buttons rest inside the viewport.
+    pub(super) fn settle_sheet(cx: &mut VisualTestContext) {
+        super::settle(cx);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        super::settle(cx);
+    }
+
+    pub(super) struct MockModelsState {
+        pub(super) host_state: HostBannerState,
+        pub(super) snapshot: ModelsSettingsSnapshot,
+        pub(super) fail_next_save_conflict: Option<SettingsRevisionConflict>,
+        pub(super) fail_next_set_credential: Option<HostConfigError>,
+        pub(super) saved_credentials: Vec<(String, String)>,
+        pub(super) unset_credentials: Vec<String>,
+        pub(super) mutated_ops: Vec<(String, Vec<SettingsPathOp>, Option<u64>)>,
+        pub(super) updated_patches: Vec<(String, Value, Option<u64>)>,
+        pub(super) discovery_result: Result<Vec<DiscoveredModel>, String>,
+        pub(super) load_count: usize,
+    }
+
+    #[derive(Clone)]
+    pub(super) struct MockModelsBackend {
+        pub(super) state: Rc<RefCell<MockModelsState>>,
+    }
+
+    impl MockModelsBackend {
+        pub(super) fn new(snapshot: ModelsSettingsSnapshot) -> Self {
+            Self {
+                state: Rc::new(RefCell::new(MockModelsState {
+                    host_state: HostBannerState::Connected,
+                    snapshot,
+                    fail_next_save_conflict: None,
+                    fail_next_set_credential: None,
+                    saved_credentials: Vec::new(),
+                    unset_credentials: Vec::new(),
+                    mutated_ops: Vec::new(),
+                    updated_patches: Vec::new(),
+                    discovery_result: Ok(Vec::new()),
+                    load_count: 0,
+                })),
+            }
+        }
+    }
+
+    impl ModelsSettingsBackend for MockModelsBackend {
+        fn host_state(&self, _cx: &App) -> HostBannerState {
+            self.state.borrow().host_state.clone()
+        }
+
+        fn load_snapshot(
+            &self,
+            _cx: &mut App,
+        ) -> Task<Result<ModelsSettingsSnapshot, HostConfigError>> {
+            let mut state = self.state.borrow_mut();
+            state.load_count += 1;
+            let snapshot = state.snapshot.clone();
+            Task::ready(Ok(snapshot))
+        }
+
+        fn update_settings(
+            &self,
+            ns: String,
+            patch: Value,
+            expected_revision: Option<u64>,
+            _cx: &mut App,
+        ) -> Task<Result<SettingsNamespaceView, HostConfigError>> {
+            let mut state = self.state.borrow_mut();
+            if let Some(conflict) = state.fail_next_save_conflict.take() {
+                if let Some(actual) = conflict.actual
+                    && let Some(view) = state
+                        .snapshot
+                        .settings
+                        .namespaces
+                        .iter_mut()
+                        .find(|entry| entry.ns == ns)
+                {
+                    view.revision = actual;
+                }
+                return Task::ready(Err(HostConfigError::RevisionConflict(conflict)));
+            }
+            state
+                .updated_patches
+                .push((ns.clone(), patch.clone(), expected_revision));
+            let view = state
+                .snapshot
+                .settings
+                .namespaces
+                .iter_mut()
+                .find(|entry| entry.ns == ns)
+                .expect("mock namespace");
+            view.revision += 1;
+            view.value = patch;
+            Task::ready(Ok(view.clone()))
+        }
+
+        fn mutate_settings(
+            &self,
+            ns: String,
+            ops: Vec<SettingsPathOp>,
+            expected_revision: Option<u64>,
+            _cx: &mut App,
+        ) -> Task<Result<SettingsNamespaceView, HostConfigError>> {
+            let mut state = self.state.borrow_mut();
+            if let Some(conflict) = state.fail_next_save_conflict.take() {
+                if let Some(actual) = conflict.actual
+                    && let Some(view) = state
+                        .snapshot
+                        .settings
+                        .namespaces
+                        .iter_mut()
+                        .find(|entry| entry.ns == ns)
+                {
+                    view.revision = actual;
+                }
+                return Task::ready(Err(HostConfigError::RevisionConflict(conflict)));
+            }
+            state
+                .mutated_ops
+                .push((ns.clone(), ops.clone(), expected_revision));
+            let mut added_providers = Vec::new();
+            let result_view = {
+                let view = state
+                    .snapshot
+                    .settings
+                    .namespaces
+                    .iter_mut()
+                    .find(|entry| entry.ns == ns)
+                    .expect("mock namespace");
+                view.revision += 1;
+                for op in ops {
+                    if let SettingsPathOp::Set { path, value } = op
+                        && path.len() == 2
+                        && path[0] == "providers"
+                    {
+                        let provider_id = path[1].clone();
+                        let display_name = value
+                            .as_object()
+                            .and_then(|obj| obj.get("displayName"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&provider_id)
+                            .to_owned();
+                        if let Some(providers) = view
+                            .value
+                            .as_object_mut()
+                            .and_then(|obj| obj.get_mut("providers"))
+                            .and_then(Value::as_object_mut)
+                        {
+                            providers.insert(provider_id.clone(), value.clone());
+                        }
+                        if let Some(user_providers) = view
+                            .user
+                            .as_mut()
+                            .and_then(Value::as_object_mut)
+                            .and_then(|obj| obj.get_mut("providers"))
+                            .and_then(Value::as_object_mut)
+                        {
+                            user_providers.insert(provider_id.clone(), value);
+                        }
+                        added_providers.push((provider_id, display_name));
+                    }
+                }
+                view.clone()
+            };
+            for (provider_id, display_name) in added_providers {
+                if !state
+                    .snapshot
+                    .providers
+                    .iter()
+                    .any(|p| p.provider == provider_id)
+                {
+                    state.snapshot.providers.push(ConfigurableProvider {
+                        provider: provider_id.clone(),
+                        display_name,
+                        settings_ns: ns.clone(),
+                        settings_path: vec!["providers".to_owned(), provider_id],
+                        declared: Some(true),
+                        default_base_url: None,
+                        error: None,
+                    });
+                }
+            }
+            Task::ready(Ok(result_view))
+        }
+
+        fn set_credential(
+            &self,
+            reference: String,
+            value: String,
+            _cx: &mut App,
+        ) -> Task<Result<(), HostConfigError>> {
+            let mut state = self.state.borrow_mut();
+            if let Some(error) = state.fail_next_set_credential.take() {
+                return Task::ready(Err(error));
+            }
+            state
+                .saved_credentials
+                .push((reference.clone(), value.clone()));
+            state.snapshot.credentials.insert(
+                reference,
+                CredentialInfo {
+                    configured: true,
+                    source: Some("file".to_owned()),
+                    writable: true,
+                    masked: Some("sk-••••6789".to_owned()),
+                },
+            );
+            Task::ready(Ok(()))
+        }
+
+        fn unset_credential(
+            &self,
+            reference: String,
+            _cx: &mut App,
+        ) -> Task<Result<(), HostConfigError>> {
+            let mut state = self.state.borrow_mut();
+            state.unset_credentials.push(reference.clone());
+            state.snapshot.credentials.insert(
+                reference,
+                CredentialInfo {
+                    configured: false,
+                    source: None,
+                    writable: true,
+                    masked: None,
+                },
+            );
+            Task::ready(Ok(()))
+        }
+
+        fn discover_models(
+            &self,
+            _settings_ns: String,
+            _request: ModelDiscoveryRequest,
+            _cx: &mut App,
+        ) -> Task<Result<Vec<DiscoveredModel>, HostConfigError>> {
+            let result = self.state.borrow().discovery_result.clone();
+            Task::ready(result.map_err(|message| HostConfigError::ReadOnly {
+                operation: "discoverModels",
+                message,
+            }))
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // Declarative test fixture for Models Settings snapshots.
+    pub(super) fn sample_models_snapshot(writable: bool) -> ModelsSettingsSnapshot {
+        let pi_ai_schema = json!({
+            "type": "object",
+            "dict": {
+                "providers": {
+                    "type": "dict",
+                    "inner": {
+                        "type": "object",
+                        "dict": {
+                            "displayName": { "type": "string" },
+                            "apiKeyEnv": {
+                                "type": "string",
+                                "meta": { "role": "credential-ref" }
+                            },
+                            "baseURL": { "type": "string" },
+                            "api": {
+                                "type": "union",
+                                "list": [
+                                    { "type": "const", "value": "openai-completions" },
+                                    { "type": "const", "value": "anthropic-messages" }
+                                ]
+                            },
+                            "models": {
+                                "type": "array",
+                                "inner": {
+                                    "type": "object",
+                                    "dict": {
+                                        "id": { "type": "string", "meta": { "required": true } },
+                                        "name": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let default_schema = json!({
+            "type": "object",
+            "dict": {
+                "provider": { "type": "string" },
+                "model": { "type": "string" },
+                "reasoningEffort": { "type": "string" }
+            }
+        });
+
+        let mut credentials = HashMap::new();
+        credentials.insert(
+            "ALPHA_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: false,
+                source: None,
+                writable,
+                masked: None,
+            },
+        );
+        credentials.insert(
+            "BETA_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: true,
+                source: Some("file".to_owned()),
+                writable,
+                masked: Some("sk-••••beta".to_owned()),
+            },
+        );
+        credentials.insert(
+            "BROKEN_GW_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: false,
+                source: None,
+                writable,
+                masked: None,
+            },
+        );
+
+        ModelsSettingsSnapshot {
+            settings: SettingsDescription {
+                writable,
+                has_document: true,
+                namespaces: vec![
+                    SettingsNamespaceView {
+                        ns: "llm-pi-ai".to_owned(),
+                        auto_generate: false,
+                        schema: pi_ai_schema,
+                        value: json!({
+                            "providers": {
+                                "alpha": {
+                                    "displayName": "Alpha Gateway",
+                                    "apiKeyEnv": "ALPHA_API_KEY",
+                                    "baseURL": "https://alpha.example/v1",
+                                    "api": "openai-completions",
+                                    "models": [{ "id": "alpha-1", "name": "Alpha One" }]
+                                },
+                                "beta": {
+                                    "displayName": "Beta Gateway",
+                                    "apiKeyEnv": "BETA_API_KEY",
+                                    "baseURL": "https://beta.example/v1",
+                                    "api": "openai-completions",
+                                    "models": [{ "id": "beta-1", "name": "Beta One" }]
+                                },
+                                "broken-gw": {
+                                    "displayName": "Broken Gateway",
+                                    "apiKeyEnv": "BROKEN_GW_API_KEY",
+                                    "baseURL": "https://broken.example/v1",
+                                    "api": "openai-completions",
+                                    "models": []
+                                }
+                            }
+                        }),
+                        base: None,
+                        user: Some(json!({
+                            "providers": {
+                                "alpha": { "displayName": "Alpha Gateway" },
+                                "beta": { "displayName": "Beta Gateway" },
+                                "broken-gw": { "displayName": "Broken Gateway" }
+                            }
+                        })),
+                        revision: 1,
+                    },
+                    SettingsNamespaceView {
+                        ns: "agent-default-model".to_owned(),
+                        auto_generate: false,
+                        schema: default_schema,
+                        value: json!({
+                            "provider": "beta",
+                            "model": "beta-1"
+                        }),
+                        base: None,
+                        user: Some(json!({
+                            "provider": "beta",
+                            "model": "beta-1"
+                        })),
+                        revision: 1,
+                    },
+                ],
+            },
+            providers: vec![
+                ConfigurableProvider {
+                    provider: "alpha".to_owned(),
+                    display_name: "Alpha Gateway".to_owned(),
+                    settings_ns: "llm-pi-ai".to_owned(),
+                    settings_path: vec!["providers".to_owned(), "alpha".to_owned()],
+                    declared: Some(true),
+                    default_base_url: None,
+                    error: None,
+                },
+                ConfigurableProvider {
+                    provider: "beta".to_owned(),
+                    display_name: "Beta Gateway".to_owned(),
+                    settings_ns: "llm-pi-ai".to_owned(),
+                    settings_path: vec!["providers".to_owned(), "beta".to_owned()],
+                    declared: Some(true),
+                    default_base_url: None,
+                    error: None,
+                },
+                ConfigurableProvider {
+                    provider: "broken-gw".to_owned(),
+                    display_name: "Broken Gateway".to_owned(),
+                    settings_ns: "llm-pi-ai".to_owned(),
+                    settings_path: vec!["providers".to_owned(), "broken-gw".to_owned()],
+                    declared: Some(true),
+                    default_base_url: None,
+                    error: Some("authentication failed (HTTP 401)".to_owned()),
+                },
+            ],
+            credentials,
+            catalog: ModelCatalog {
+                models: vec![CatalogModel {
+                    route: ModelRoute {
+                        provider: "beta".to_owned(),
+                        model: "beta-1".to_owned(),
+                    },
+                    name: "Beta One".to_owned(),
+                    provider_name: "Beta Gateway".to_owned(),
+                    efforts: Vec::new(),
+                    default_effort: None,
+                }],
+                default: ModelSelection {
+                    route: ModelRoute {
+                        provider: "beta".to_owned(),
+                        model: "beta-1".to_owned(),
+                    },
+                    effort: None,
+                },
+                failures: vec![CatalogProviderFailure {
+                    provider: "broken-gw".to_owned(),
+                    provider_name: Some("Broken Gateway".to_owned()),
+                    reason: "authentication failed (HTTP 401)".to_owned(),
+                }],
+            },
+        }
+    }
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // Exercises all Models Settings entry points and Escape/STA-05 focus paths.
+fn models_settings_entry_points_and_escape_focus_restoration(cx: &mut TestAppContext) {
+    let backend = models_settings_test_support::MockModelsBackend::new(
+        models_settings_test_support::sample_models_snapshot(true),
+    );
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(backend.clone())));
+    });
+    settle(&mut cx);
+
+    // 1. Open from top bar `Models…` button -> Escape closes Sheet and restores focus to `models_entry_focus`.
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.click("models-settings-entry", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("models-settings-panel").is_some());
+    });
+    assert!(view.read_with(&cx, |view, _| view.models_settings_panel().is_some()));
+
+    cx.update(|window, cx| {
+        window.press("escape", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("models-settings-panel").is_none(),
+            "Escape must close Models Settings sheet"
+        );
+        assert_eq!(
+            window.find("models-settings-entry").focused(),
+            Some(true),
+            "Escape must restore focus to top-bar Models… button"
+        );
+    });
+    assert!(view.read_with(&cx, |view, _| view.models_settings_panel().is_none()));
+
+    // 2. Open from Composer non-empty menu (`Manage models…`) -> Escape restores focus to Composer model trigger.
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("composer");
+    let model_focus = composer.read_with(&cx, super::composer::Composer::menu_focus);
+    cx.update(|window, cx| {
+        window.focus(&model_focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let mut menu = window.within("popup-menu");
+        // Non-empty default preview has: 0=Model, 1=Effort, 2=sep, 3=Manage models….
+        assert_eq!(menu.find(3usize).label(), Some("Manage models…"));
+        menu.press("up", cx);
+        menu.press("enter", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("models-settings-panel").is_some(),
+            "Manage models… must open Models Settings sheet"
+        );
+    });
+    cx.update(|window, cx| {
+        window.press("escape", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("models-settings-panel").is_none());
+        assert_eq!(
+            window.find("model-effort").focused(),
+            Some(true),
+            "Escape after opening from Manage models… must restore focus to model-effort trigger"
+        );
+    });
+
+    // 3. Open from Composer empty-catalog menu (`Configure models…`) -> Escape restores focus to model trigger.
+    let mut empty = preview();
+    empty.sessions[0].models = Rc::default();
+    empty.sessions[0].initial_selection = None;
+    replace(&mut cx, &view, empty);
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        window.focus(&model_focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let mut menu = window.within("popup-menu");
+        assert_eq!(menu.find(1usize).label(), Some("Configure models…"));
+        menu.press("down", cx);
+        menu.press("enter", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("models-settings-panel").is_some(),
+            "Configure models… must open Models Settings sheet"
+        );
+    });
+    cx.update(|window, cx| {
+        window.press("escape", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("models-settings-panel").is_none());
+        assert_eq!(
+            window.find("model-effort").focused(),
+            Some(true),
+            "Escape after opening from Configure models… must restore focus to model-effort trigger"
+        );
+    });
+
+    // 4. STA-05: Opening while ReviewRail is open -> Escape closes ONLY Models Settings and keeps ReviewRail open!
+    cx.update(|window, cx| {
+        window.click("worktree-diff", cx);
+    });
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.review_rail.is_some()));
+
+    cx.update(|window, cx| {
+        window.click("models-settings-entry", cx);
+    });
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.models_settings_panel().is_some()));
+
+    cx.update(|window, cx| {
+        window.press("escape", cx);
+    });
+    settle(&mut cx);
+    assert!(
+        view.read_with(&cx, |view, _| view.models_settings_panel().is_none()),
+        "Escape must close Models Settings sheet"
+    );
+    assert!(
+        view.read_with(&cx, |view, _| view.review_rail.is_some()),
+        "Escape on Models Settings must NOT close the underlying ReviewRail"
+    );
+    cx.update(|window, _| {
+        assert_eq!(window.find("models-settings-entry").focused(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // Exercises masking, Debug redaction, Undo/Redo blocking, and all 5 wipe paths.
+fn models_settings_secret_input_masking_debug_redaction_undo_hardening_and_wipes(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::input::{Redo, Undo};
+
+    let backend = models_settings_test_support::MockModelsBackend::new(
+        models_settings_test_support::sample_models_snapshot(true),
+    );
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(backend.clone())));
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-alpha", cx);
+    });
+    settle(&mut cx);
+
+    let panel = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel open");
+    let secret_input = panel.read_with(&cx, |panel, _| panel.secret_input());
+
+    // Masked by default; mask toggle flips state.
+    assert!(
+        secret_input.read_with(&cx, |input, _| input.presentation().is_masked()),
+        "secret input must be masked by default"
+    );
+
+    let secret_v1 = "sk-secret-undo-hardening-112233";
+    cx.update(|window, cx| {
+        let focus = secret_input.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        secret_input.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.insert(secret_v1, window, cx);
+        });
+        window.render_frame(cx);
+    });
+    settle(&mut cx);
+    assert!(!secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert_eq!(
+        secret_input.read_with(&cx, |input, _| input.value().to_string()),
+        secret_v1
+    );
+
+    // Custom Debug output must never leak typed API key.
+    let debug_str = panel.read_with(&cx, |panel, _| format!("{panel:?}"));
+    assert!(
+        !debug_str.contains(secret_v1),
+        "ModelsSettingsPanel Debug leaked secret: {debug_str}"
+    );
+
+    // Undo / Redo dispatched in the secret input wrap must be intercepted and cannot mutate/replay.
+    cx.update(|window, cx| {
+        let focus = secret_input.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(Undo), cx);
+        window.dispatch_action(Box::new(Redo), cx);
+        window.render_frame(cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        secret_input.read_with(&cx, |input, _| input.value().to_string()),
+        secret_v1,
+        "capture-phase Undo/Redo interception must prevent undo stack execution"
+    );
+
+    // Path A: Discard resets masked == true, clears text, and prevents Undo replay.
+    cx.update(|window, cx| {
+        window.click("models-settings-discard", cx);
+    });
+    settle(&mut cx);
+    assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
+    cx.update(|window, cx| {
+        let focus = secret_input.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.dispatch_action(Box::new(Undo), cx);
+        window.dispatch_action(Box::new(Redo), cx);
+    });
+    settle(&mut cx);
+    assert!(
+        secret_input.read_with(&cx, |input, _| input.value().is_empty()),
+        "Undo/Redo after Discard must never replay the cleared secret"
+    );
+
+    // Path B: Switching providers after confirming draft guard resets masked == true and wipes draft.
+    let secret_v2 = "sk-secret-switch-wipe-445566";
+    cx.update(|window, cx| {
+        secret_input.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.insert(secret_v2, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("models-nav-provider-beta", cx);
+    });
+    settle(&mut cx);
+    assert!(panel.read_with(&cx, |panel, _| panel.has_pending_nav_guard()));
+    cx.update(|window, cx| {
+        window.click("models-guard-discard", cx);
+    });
+    settle(&mut cx);
+    assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
+
+    // Path C: Saving credential saves exact secret then resets masked == true and wipes draft.
+    let secret_v3 = "sk-secret-save-wipe-778899";
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-alpha", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        secret_input.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.insert(secret_v3, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("models-settings-save", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        backend.state.borrow().saved_credentials.as_slice(),
+        &[("ALPHA_API_KEY".to_owned(), secret_v3.to_owned())]
+    );
+    assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
+
+    // Path D: Closing via Escape wipes secret and resets masked == true.
+    let secret_v4 = "sk-secret-escape-wipe-001122";
+    cx.update(|window, cx| {
+        window.click("models-credential-replace", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        let focus = secret_input.focus_handle(cx);
+        window.focus(&focus, cx);
+        secret_input.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.insert(secret_v4, window, cx);
+        });
+        window.render_frame(cx);
+        window.press("escape", cx);
+    });
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.models_settings_panel().is_none()));
+    assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
+
+    // Path E: Explicit `close_models_settings` also wipes secret and resets masked == true.
+    cx.update(|window, cx| {
+        window.click("models-settings-entry", cx);
+    });
+    settle(&mut cx);
+    let panel2 = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel reopened");
+    let secret_input2 = panel2.read_with(&cx, |panel, _| panel.secret_input());
+    cx.update(|window, cx| {
+        secret_input2.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.insert("sk-close-method-wipe-334455", window, cx);
+        });
+        view.update(cx, |view, cx| view.close_models_settings(window, cx));
+    });
+    settle(&mut cx);
+    assert!(secret_input2.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret_input2.read_with(&cx, |input, _| input.value().is_empty()));
+}
+
+#[gpui_kit::test]
+fn models_settings_offline_and_readonly_disable_mutations_with_banners(cx: &mut TestAppContext) {
+    use super::models_settings::HostBannerState;
+
+    // 1. Offline state
+    let offline_backend = models_settings_test_support::MockModelsBackend::new(
+        models_settings_test_support::sample_models_snapshot(true),
+    );
+    offline_backend.state.borrow_mut().host_state =
+        HostBannerState::Offline("connection refused".to_owned());
+
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(offline_backend.clone())));
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.click("models-settings-entry", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-settings-offline-banner").is_some());
+        assert_eq!(
+            window.find("models-nav-add-provider").disabled(),
+            Some(true)
+        );
+        assert_eq!(window.find("models-settings-save").disabled(), Some(true));
+        window.click("models-nav-provider-alpha", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert_eq!(window.find("models-settings-save").disabled(), Some(true));
+        assert_eq!(window.find("models-remove-provider").disabled(), Some(true));
+        assert_eq!(window.find("models-discover-button").disabled(), Some(true));
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.close_models_settings(window, cx));
+    });
+    settle(&mut cx);
+
+    // 2. Read-only state (Host connected, settings.writable = false)
+    let readonly_backend = models_settings_test_support::MockModelsBackend::new(
+        models_settings_test_support::sample_models_snapshot(false),
+    );
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(readonly_backend.clone())));
+    });
+    cx.update(|window, cx| {
+        window.click("models-settings-entry", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-settings-readonly-banner").is_some());
+        assert!(window.try_find("models-settings-offline-banner").is_none());
+        assert_eq!(
+            window.find("models-nav-add-provider").disabled(),
+            Some(true)
+        );
+        assert_eq!(window.find("models-settings-save").disabled(), Some(true));
+        window.click("models-nav-provider-alpha", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert_eq!(window.find("models-settings-save").disabled(), Some(true));
+        assert_eq!(window.find("models-remove-provider").disabled(), Some(true));
+    });
+    assert_eq!(readonly_backend.state.borrow().mutated_ops.len(), 0);
+}
+
+#[gpui_kit::test]
+fn models_settings_revision_conflict_surfaces_banner_and_reload_latest_recovers(
+    cx: &mut TestAppContext,
+) {
+    use metis::session_transport::SettingsRevisionConflict;
+
+    let backend = models_settings_test_support::MockModelsBackend::new(
+        models_settings_test_support::sample_models_snapshot(true),
+    );
+    backend.state.borrow_mut().fail_next_save_conflict = Some(SettingsRevisionConflict {
+        ns: "llm-pi-ai".to_owned(),
+        expected: Some(1),
+        actual: Some(2),
+        message: "revision mismatch".to_owned(),
+    });
+
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(backend.clone())));
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-alpha", cx);
+    });
+    settle(&mut cx);
+
+    let panel = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel open");
+
+    // Edit displayName and trigger Save -> hits simulated RevisionConflict.
+    let display_input = panel
+        .read_with(&cx, |panel, _| panel.provider_field_input("displayName"))
+        .expect("displayName input");
+    cx.update(|window, cx| {
+        display_input.update(cx, |input, cx| {
+            input.set_value("Alpha Gateway Updated", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("models-settings-save", cx);
+    });
+    settle(&mut cx);
+
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("models-settings-conflict-banner").is_some(),
+            "RevisionConflict must surface conflict banner"
+        );
+    });
+    assert_eq!(backend.state.borrow().mutated_ops.len(), 0);
+
+    // Click `Reload latest` -> clears conflict and fetches revision 2.
+    let loads_before = backend.state.borrow().load_count;
+    cx.update(|window, cx| {
+        window.click("models-conflict-reload", cx);
+    });
+    settle(&mut cx);
+    assert!(backend.state.borrow().load_count > loads_before);
+    cx.update(|window, _| {
+        assert!(window.try_find("models-settings-conflict-banner").is_none());
+    });
+
+    // Now edit and save again -> succeeds with expected_revision == Some(2).
+    let refreshed_input = panel
+        .read_with(&cx, |panel, _| panel.provider_field_input("displayName"))
+        .expect("refreshed displayName input");
+    cx.update(|window, cx| {
+        refreshed_input.update(cx, |input, cx| {
+            input.set_value("Alpha Gateway Recovered", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("models-settings-save", cx);
+    });
+    settle(&mut cx);
+
+    let ops = backend.state.borrow().mutated_ops.clone();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].0, "llm-pi-ai");
+    assert_eq!(ops[0].2, Some(2));
+}
+
+#[gpui_kit::test]
+fn models_settings_issues_view_and_one_click_jump_to_failing_provider(cx: &mut TestAppContext) {
+    use super::models_settings::NavSection;
+
+    let backend = models_settings_test_support::MockModelsBackend::new(
+        models_settings_test_support::sample_models_snapshot(true),
+    );
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(backend)));
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+
+    let panel = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel open");
+
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-nav-issues").is_some());
+        window.click("models-nav-issues", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.selected_section().clone()),
+        NavSection::Issues
+    );
+
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-issues-view").is_some());
+        assert!(window.try_find("models-issue-row-broken-gw").is_some());
+        window.click("models-issue-fix-broken-gw", cx);
+    });
+    settle(&mut cx);
+
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.selected_section().clone()),
+        NavSection::Provider("broken-gw".to_owned())
+    );
+    cx.update(|window, _| {
+        assert!(window.try_find("models-provider-error").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn models_settings_unsaved_draft_guard_keep_editing_and_discard_switch(cx: &mut TestAppContext) {
+    use super::models_settings::NavSection;
+
+    let backend = models_settings_test_support::MockModelsBackend::new(
+        models_settings_test_support::sample_models_snapshot(true),
+    );
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(backend)));
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-alpha", cx);
+    });
+    settle(&mut cx);
+
+    let panel = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel open");
+
+    // Make provider draft dirty, then attempt to switch to beta.
+    let display_input = panel
+        .read_with(&cx, |panel, _| panel.provider_field_input("displayName"))
+        .expect("displayName input");
+    cx.update(|window, cx| {
+        display_input.update(cx, |input, cx| {
+            input.set_value("Alpha Gateway Draft", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("models-nav-provider-beta", cx);
+    });
+    settle(&mut cx);
+
+    assert!(panel.read_with(&cx, |panel, _| panel.has_pending_nav_guard()));
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.selected_section().clone()),
+        NavSection::Provider("alpha".to_owned())
+    );
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-settings-unsaved-guard").is_some());
+        window.click("models-guard-keep", cx);
+    });
+    settle(&mut cx);
+
+    assert!(!panel.read_with(&cx, |panel, _| panel.has_pending_nav_guard()));
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.selected_section().clone()),
+        NavSection::Provider("alpha".to_owned())
+    );
+    assert!(panel.read_with(
+        &cx,
+        super::models_settings::ModelsSettingsPanel::has_unsaved_changes
+    ));
+
+    // Trigger guard again and choose `Discard & switch`.
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-beta", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        window.click("models-guard-discard", cx);
+    });
+    settle(&mut cx);
+
+    assert!(!panel.read_with(&cx, |panel, _| panel.has_pending_nav_guard()));
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.selected_section().clone()),
+        NavSection::Provider("beta".to_owned())
+    );
+    assert!(!panel.read_with(
+        &cx,
+        super::models_settings::ModelsSettingsPanel::has_unsaved_changes
+    ));
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // Exercises partial-save recovery from Add mode through retry.
+fn models_settings_partial_save_step2_credential_failure_resyncs_and_recovers(
+    cx: &mut TestAppContext,
+) {
+    use metis::session_transport::HostConfigError;
+
+    use super::models_settings::NavSection;
+
+    let backend = models_settings_test_support::MockModelsBackend::new(
+        models_settings_test_support::sample_models_snapshot(true),
+    );
+    backend.state.borrow_mut().fail_next_set_credential = Some(HostConfigError::ReadOnly {
+        operation: "credentials/set",
+        message: "credential store temporarily locked".to_owned(),
+    });
+
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(backend.clone())));
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+
+    cx.update(|window, cx| {
+        window.click("models-nav-add-provider", cx);
+    });
+    settle(&mut cx);
+
+    let panel = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel open");
+    let id_input = panel
+        .read_with(&cx, |panel, _| panel.provider_id_input())
+        .expect("provider id input");
+    let display_input = panel
+        .read_with(&cx, |panel, _| panel.provider_field_input("displayName"))
+        .expect("displayName input");
+    let base_url_input = panel
+        .read_with(&cx, |panel, _| panel.provider_field_input("baseURL"))
+        .expect("baseURL input");
+    let secret_input = panel.read_with(&cx, |panel, _| panel.secret_input());
+
+    let loads_before = backend.state.borrow().load_count;
+    cx.update(|window, cx| {
+        id_input.update(cx, |input, cx| input.set_value("gamma", window, cx));
+        display_input.update(cx, |input, cx| {
+            input.set_value("Gamma Gateway", window, cx);
+        });
+        base_url_input.update(cx, |input, cx| {
+            input.set_value("https://gamma.example/v1", window, cx);
+        });
+        secret_input.update(cx, |input, cx| {
+            input.set_value("sk-gamma-retry-secret", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("models-settings-save", cx);
+    });
+    settle(&mut cx);
+
+    // Step 1 created the provider and bumped revision; Step 2 failed -> panel must transition to
+    // the persisted provider, reload the new revision, keep the error banner, and wipe the secret.
+    assert_eq!(backend.state.borrow().mutated_ops.len(), 1);
+    assert_eq!(backend.state.borrow().saved_credentials.len(), 0);
+    assert!(backend.state.borrow().load_count > loads_before);
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.selected_section().clone()),
+        NavSection::Provider("gamma".to_owned())
+    );
+    assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
+    assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("models-settings-error-notice").is_some(),
+            "credential failure banner must survive partial-save snapshot resync"
+        );
+    });
+
+    // Retry only the API key: must NOT re-run mutate_settings or hit RevisionConflict.
+    cx.update(|window, cx| {
+        secret_input.update(cx, |input, cx| {
+            input.set_value("sk-gamma-retry-secret", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("models-settings-save", cx);
+    });
+    settle(&mut cx);
+
+    assert_eq!(
+        backend.state.borrow().mutated_ops.len(),
+        1,
+        "retrying API key after partial save must not re-mutate unchanged provider settings"
+    );
+    assert_eq!(
+        backend.state.borrow().saved_credentials.as_slice(),
+        &[(
+            "GAMMA_API_KEY".to_owned(),
+            "sk-gamma-retry-secret".to_owned()
+        )]
+    );
+    cx.update(|window, _| {
+        assert!(window.try_find("models-credential-summary").is_some());
+    });
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // Verifies optional boolean defaults, model-row Switch, and no silent false injection.
+fn models_settings_boolean_model_row_switch_and_no_silent_false_injection(cx: &mut TestAppContext) {
+    use metis::client::SettingsPathOp;
+    use serde_json::json;
+
+    let mut snapshot = models_settings_test_support::sample_models_snapshot(true);
+    // Augment schema with optional top-level and model-row booleans (both with and without default).
+    let pi_ai = snapshot
+        .settings
+        .namespaces
+        .iter_mut()
+        .find(|ns| ns.ns == "llm-pi-ai")
+        .expect("llm-pi-ai");
+    let provider_dict = pi_ai.schema["dict"]["providers"]["inner"]["dict"]
+        .as_object_mut()
+        .expect("provider dict");
+    provider_dict.insert("debugMode".to_owned(), json!({ "type": "boolean" }));
+    provider_dict.insert(
+        "strictSsl".to_owned(),
+        json!({ "type": "boolean", "meta": { "default": true } }),
+    );
+    let model_dict = provider_dict["models"]["inner"]["dict"]
+        .as_object_mut()
+        .expect("model dict");
+    model_dict.insert("reasoning".to_owned(), json!({ "type": "boolean" }));
+    model_dict.insert(
+        "supportsTools".to_owned(),
+        json!({ "type": "boolean", "meta": { "default": true } }),
+    );
+
+    let backend = models_settings_test_support::MockModelsBackend::new(snapshot);
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(backend.clone())));
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-alpha", cx);
+    });
+    settle(&mut cx);
+
+    let panel = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel open");
+    let secret_input = panel.read_with(&cx, |panel, _| panel.secret_input());
+
+    // 1. Saving only an API key must NOT write settings or inject omitted optional booleans.
+    cx.update(|window, cx| {
+        secret_input.update(cx, |input, cx| {
+            input.set_value("sk-alpha-bool-check", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("models-settings-save", cx);
+    });
+    settle(&mut cx);
+    assert!(
+        backend.state.borrow().mutated_ops.is_empty(),
+        "saving only a credential must not inject omitted optional booleans into settings"
+    );
+
+    // 2. Expand model row 0: Switch must render for both model booleans with schema defaults respected.
+    cx.update(|window, cx| {
+        window.click("models-row-toggle-0", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(
+            window.try_find("models-row-0-reasoning").is_some(),
+            "model-row boolean Switch must render"
+        );
+        assert!(
+            window.try_find("models-row-0-supportsTools").is_some(),
+            "model-row boolean Switch with default=true must render"
+        );
+        // Toggle only `reasoning` (default false -> true); leave `supportsTools` untouched.
+        window.click("models-row-0-reasoning", cx);
+        window.render_frame(cx);
+        window.click("models-settings-save", cx);
+    });
+    settle(&mut cx);
+
+    let ops = backend.state.borrow().mutated_ops.clone();
+    assert_eq!(ops.len(), 1);
+    let SettingsPathOp::Set { value, .. } = &ops[0].1[0] else {
+        panic!("expected Set op");
+    };
+    let obj = value.as_object().expect("provider object");
+    assert!(
+        !obj.contains_key("debugMode"),
+        "untouched optional bool must not be injected"
+    );
+    assert!(
+        !obj.contains_key("strictSsl"),
+        "untouched default-true bool must not be injected"
+    );
+    let model0 = obj["models"][0].as_object().expect("model 0");
+    assert_eq!(model0.get("reasoning"), Some(&json!(true)));
+    assert!(
+        !model0.contains_key("supportsTools"),
+        "untouched optional model-row bool must not be injected"
+    );
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // Verifies Sheet × button, backdrop click, and re-open guard secret wipes.
+fn models_settings_sheet_close_button_and_backdrop_wipe_secret_and_undo(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        Modifiers,
+        component::input::{Redo, Undo},
+        point,
+    };
+
+    let backend = models_settings_test_support::MockModelsBackend::new(
+        models_settings_test_support::sample_models_snapshot(true),
+    );
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(backend)));
+    });
+    settle(&mut cx);
+
+    // 1. Built-in Sheet `×` close button triggers Sheet::on_close and wipes secret + undo history.
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-settings-header").is_some());
+        assert!(
+            window.try_find("models-settings-close").is_none(),
+            "Sheet-hosted panel must rely on Sheet's single × close button"
+        );
+        window.click("models-nav-provider-alpha", cx);
+    });
+    settle(&mut cx);
+
+    let panel1 = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel open");
+    let secret1 = panel1.read_with(&cx, |panel, _| panel.secret_input());
+    cx.update(|window, cx| {
+        secret1.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.insert("sk-close-x-button-wipe", window, cx);
+        });
+        window.render_frame(cx);
+        window.within("sheet-content").click("close", cx);
+    });
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.models_settings_panel().is_none()));
+    assert!(secret1.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret1.read_with(&cx, |input, _| input.value().is_empty()));
+    cx.update(|window, cx| {
+        let focus = secret1.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.dispatch_action(Box::new(Undo), cx);
+        window.dispatch_action(Box::new(Redo), cx);
+    });
+    settle(&mut cx);
+    assert!(secret1.read_with(&cx, |input, _| input.value().is_empty()));
+
+    // 2. Backdrop overlay click triggers Sheet::on_close and wipes secret + undo history.
+    cx.update(|window, cx| {
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-alpha", cx);
+    });
+    settle(&mut cx);
+    let panel2 = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel reopened");
+    let secret2 = panel2.read_with(&cx, |panel, _| panel.secret_input());
+    cx.update(|window, cx| {
+        secret2.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.insert("sk-backdrop-click-wipe", window, cx);
+        });
+        window.render_frame(cx);
+    });
+    cx.simulate_click(point(px(20.), px(200.)), Modifiers::default());
+    settle(&mut cx);
+    assert!(
+        view.read_with(&cx, |view, _| view.models_settings_panel().is_none()),
+        "backdrop click must close Sheet and clear models_settings_panel"
+    );
+    assert!(secret2.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret2.read_with(&cx, |input, _| input.value().is_empty()));
+
+    // 3. Re-opening while already open wipes the prior panel's secret before replacing it.
+    cx.update(|window, cx| {
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-alpha", cx);
+    });
+    settle(&mut cx);
+    let panel3 = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel opened");
+    let secret3 = panel3.read_with(&cx, |panel, _| panel.secret_input());
+    cx.update(|window, cx| {
+        secret3.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.insert("sk-reopen-guard-wipe", window, cx);
+        });
+        view.update(cx, |view, cx| {
+            view.open_models_settings_from_header(window, cx);
+        });
+    });
+    settle(&mut cx);
+    assert!(secret3.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret3.read_with(&cx, |input, _| input.value().is_empty()));
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // Verifies dynamic Add-mode cred ref, apiKeyEnv clearing, auto-expand on model error, and keyboard nav.
+fn models_settings_dynamic_cred_ref_clear_api_key_env_auto_expand_and_keyboard_nav(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::SettingsPathOp;
+
+    use super::models_settings::NavSection;
+
+    let backend = models_settings_test_support::MockModelsBackend::new(
+        models_settings_test_support::sample_models_snapshot(true),
+    );
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(backend.clone())));
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+
+    let panel = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel open");
+
+    // 1. Default Model choice and left-rail nav items are Tab-reachable buttons with Enter activation.
+    cx.update(|window, cx| {
+        assert_ne!(
+            window.find("models-default-choice-beta-beta-1").disabled(),
+            Some(true)
+        );
+        let mut reached_choice = false;
+        let mut reached_nav_alpha = false;
+        for _ in 0..20 {
+            window.press("tab", cx);
+            window.render_frame(cx);
+            if window.find("models-default-choice-beta-beta-1").focused() == Some(true) {
+                reached_choice = true;
+            }
+            if window.find("models-nav-provider-alpha").focused() == Some(true) {
+                reached_nav_alpha = true;
+            }
+            if reached_choice && reached_nav_alpha {
+                break;
+            }
+        }
+        assert!(
+            reached_choice,
+            "Tab traversal must reach Default Model choice buttons"
+        );
+        assert!(
+            reached_nav_alpha,
+            "Tab traversal must reach left-rail provider nav items"
+        );
+        // Tab back to `models-nav-provider-alpha` if needed and activate via Enter.
+        for _ in 0..20 {
+            if window.find("models-nav-provider-alpha").focused() == Some(true) {
+                break;
+            }
+            window.press("tab", cx);
+            window.render_frame(cx);
+        }
+        assert_eq!(
+            window.find("models-nav-provider-alpha").focused(),
+            Some(true)
+        );
+        window.press("enter", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.selected_section().clone()),
+        NavSection::Provider("alpha".to_owned()),
+        "Enter on a focused left-rail nav item must activate it"
+    );
+
+    cx.update(|window, cx| {
+        window.click("models-nav-add-provider", cx);
+    });
+    settle(&mut cx);
+
+    // 2. Add-mode credential ref preview updates dynamically as Provider ID changes.
+    assert_eq!(
+        panel.read_with(
+            &cx,
+            super::models_settings::ModelsSettingsPanel::live_credential_ref_for_test
+        ),
+        Some("CUSTOM_API_KEY".to_owned())
+    );
+    let id_input = panel
+        .read_with(&cx, |panel, _| panel.provider_id_input())
+        .expect("provider id input");
+    cx.update(|window, cx| {
+        id_input.update(cx, |input, cx| {
+            input.set_value("my-custom-gw", window, cx);
+        });
+        window.render_frame(cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        panel.read_with(
+            &cx,
+            super::models_settings::ModelsSettingsPanel::live_credential_ref_for_test
+        ),
+        Some("MY_CUSTOM_GW_API_KEY".to_owned())
+    );
+
+    // Discard Add draft and switch to `alpha` via nav rail.
+    cx.update(|window, cx| {
+        window.click("models-settings-discard", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-alpha", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.selected_section().clone()),
+        NavSection::Provider("alpha".to_owned())
+    );
+
+    // 3. Collapsed model row with validation error auto-expands on Save.
+    cx.update(|window, cx| {
+        window.click("models-add-row-button", cx);
+    });
+    settle(&mut cx);
+    // Collapse the newly added empty row (index 1), then click Save -> must auto-expand row 1.
+    cx.update(|window, cx| {
+        window.click("models-row-toggle-1", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.model_row_expanded(1)),
+        Some(false)
+    );
+    cx.update(|window, cx| {
+        window.click("models-settings-save", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.model_row_expanded(1)),
+        Some(true),
+        "validation failure on a collapsed model row must auto-expand that row"
+    );
+    assert_eq!(backend.state.borrow().mutated_ops.len(), 0);
+
+    // Remove the invalid row, then clear explicit `apiKeyEnv` in Advanced and Save.
+    cx.update(|window, cx| {
+        window.click("models-row-remove-1", cx);
+    });
+    settle(&mut cx);
+    let api_key_env_input = panel
+        .read_with(&cx, |panel, _| panel.provider_field_input("apiKeyEnv"))
+        .expect("apiKeyEnv input");
+    cx.update(|window, cx| {
+        api_key_env_input.update(cx, |input, cx| input.set_value("", window, cx));
+        window.render_frame(cx);
+        window.click("models-settings-save", cx);
+    });
+    settle(&mut cx);
+
+    let ops = backend.state.borrow().mutated_ops.clone();
+    assert_eq!(ops.len(), 1);
+    let SettingsPathOp::Set { value, .. } = &ops[0].1[0] else {
+        panic!("expected Set op");
+    };
+    assert!(
+        !value
+            .as_object()
+            .expect("provider object")
+            .contains_key("apiKeyEnv"),
+        "clearing explicit apiKeyEnv in Advanced must remove it instead of restoring original_object"
+    );
 }
 
 #[path = "review_tests.rs"]
