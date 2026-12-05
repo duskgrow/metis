@@ -15,7 +15,9 @@ use tokio::sync::mpsc;
 
 use super::{
     ConnectionState, EffectResult, SessionIntent, SessionKey, SessionProjection,
-    host_projection::{HostSessionReducer, UserQuestionProjection},
+    host_projection::{
+        HostSessionReducer, JobOutputProjection, SessionJobsProjection, UserQuestionProjection,
+    },
 };
 use crate::workbench::history::ApprovalDecision;
 
@@ -70,6 +72,7 @@ pub(super) struct HostSessionBridge {
     link: LinkState,
     generation: u64,
     prompt_counter: u64,
+    follow_counter: u64,
     pending_prompt: Option<PendingPrompt>,
     prompt_receipt: Option<PromptReceipt>,
     catalog: CatalogState,
@@ -99,6 +102,7 @@ impl HostSessionBridge {
             link: LinkState::Connecting,
             generation: previous_generation,
             prompt_counter: 0,
+            follow_counter: 0,
             pending_prompt: None,
             prompt_receipt: None,
             catalog: CatalogState::Unavailable,
@@ -287,6 +291,123 @@ impl HostSessionBridge {
         }
     }
 
+    /// Carry retained job output buffers from a replaced bridge so re-following
+    /// a job after reconnect resumes from its prior `next_offset`.
+    pub(super) fn carry_job_outputs_from(&mut self, previous: &mut Self) {
+        self.follow_counter = self.follow_counter.max(previous.follow_counter);
+        let carried = previous.reducer.take_carried_job_outputs();
+        if !carried.is_empty() {
+            self.reducer.carry_job_outputs(carried);
+        }
+    }
+
+    /// Return the unified durable + live background-job projection for this Session.
+    #[allow(dead_code)] // Consumed by the Jobs Rail and ToolCall cards.
+    pub(super) fn jobs_projection(&self) -> SessionJobsProjection {
+        self.reducer.jobs_projection()
+    }
+
+    /// Return the bounded (`128 KiB`) output tail buffer for a followed job, if any.
+    #[allow(dead_code)] // Consumed by the Jobs Rail output inspector.
+    pub(super) fn job_output(&self, job_id: &str) -> Option<JobOutputProjection> {
+        self.reducer.job_output(job_id)
+    }
+
+    /// Start or resume on-demand `job/follow` output streaming for `job_id`.
+    #[allow(dead_code)] // Consumed by the Jobs Rail and ToolCall inspect action.
+    pub(super) fn follow_job_output(&mut self, job_id: &str) -> EffectResult {
+        if self.link != LinkState::Online {
+            return EffectResult::Unavailable;
+        }
+        self.follow_counter = self.follow_counter.wrapping_add(1);
+        let follow_id = self.follow_counter;
+        let from = self.reducer.begin_job_follow(job_id, follow_id);
+        match self.commands.try_send(TransportCommand::FollowJobOutput {
+            job_id: job_id.to_owned(),
+            follow_id,
+            from,
+        }) {
+            Ok(()) => {
+                self.dirty = true;
+                EffectResult::Recorded
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.reducer.apply_job_follow_ended(
+                    job_id,
+                    follow_id,
+                    Some(ClientError::CommandQueueFull.to_string()),
+                );
+                self.dirty = true;
+                EffectResult::Unavailable
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.reducer.apply_job_follow_ended(
+                    job_id,
+                    follow_id,
+                    Some(ClientError::ConnectionClosed.to_string()),
+                );
+                self.dirty = true;
+                EffectResult::Unavailable
+            }
+        }
+    }
+
+    /// Cancel any active `job/follow` stream for `job_id` and drop its client tail buffer.
+    #[allow(dead_code)] // Consumed on collapse, rail close, and session switch.
+    pub(super) fn unfollow_job_output(&mut self, job_id: &str) -> bool {
+        let follow_id = self.reducer.active_job_follow_id(job_id);
+        let cleared = self.reducer.unfollow_job_output(job_id);
+        if self.link == LinkState::Online {
+            match self.commands.try_send(TransportCommand::UnfollowJobOutput {
+                job_id: job_id.to_owned(),
+                follow_id,
+            }) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.push_notice(format!(
+                        "Could not cancel job output stream for {job_id} because the session command queue is full."
+                    ));
+                    self.dirty = true;
+                }
+            }
+        }
+        self.dirty |= cleared;
+        cleared
+    }
+
+    /// Request human cancellation of a running job via `job/kill`, reflecting
+    /// `Stopping` honestly until Host confirms a terminal status or rejects.
+    #[allow(dead_code)] // Consumed by the Jobs Rail and ToolCall stop action.
+    pub(super) fn kill_job(&mut self, job_id: &str) -> EffectResult {
+        if self.link != LinkState::Online {
+            return EffectResult::Unavailable;
+        }
+        if !self.reducer.begin_job_kill(job_id) {
+            return EffectResult::Unavailable;
+        }
+        match self.commands.try_send(TransportCommand::KillJob {
+            job_id: job_id.to_owned(),
+        }) {
+            Ok(()) => {
+                self.dirty = true;
+                EffectResult::Recorded
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.reducer.fail_job_kill(job_id);
+                self.push_notice(format!(
+                    "Could not stop job {job_id} because the session command queue is full."
+                ));
+                self.dirty = true;
+                EffectResult::Unavailable
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.reducer.fail_job_kill(job_id);
+                self.dirty = true;
+                EffectResult::Unavailable
+            }
+        }
+    }
+
     #[cfg(all(test, unix))]
     pub(super) fn cursor(&self) -> Option<i64> {
         self.reducer.cursor()
@@ -332,6 +453,11 @@ impl HostSessionBridge {
                 }
                 self.apply_model_catalog(result);
             }
+            TransportEvent::JobList { .. }
+            | TransportEvent::JobListStatus { .. }
+            | TransportEvent::JobFollowFrame { .. }
+            | TransportEvent::JobFollowEnded { .. }
+            | TransportEvent::JobKillResult { .. } => self.apply_job_event(event),
             TransportEvent::PromptAccepted {
                 request_id,
                 admitted_through,
@@ -374,6 +500,7 @@ impl HostSessionBridge {
                 self.pending_git_diff = None;
                 self.finish_unacknowledged_prompt();
                 self.reducer.mark_user_questions_offline();
+                self.reducer.mark_jobs_offline();
                 if matches!(self.catalog, CatalogState::Loading) {
                     self.catalog = CatalogState::Unavailable;
                 }
@@ -383,6 +510,54 @@ impl HostSessionBridge {
                     self.push_notice(format!("Host connection closed: {error}"));
                 }
             }
+        }
+    }
+
+    fn apply_job_event(&mut self, event: TransportEvent) {
+        if self.link != LinkState::Online {
+            return;
+        }
+        match event {
+            TransportEvent::JobList { jobs } => {
+                self.reducer.apply_job_list(jobs);
+                self.dirty = true;
+            }
+            TransportEvent::JobListStatus { error } => {
+                self.reducer
+                    .apply_job_list_status(error.map(|err| err.to_string()));
+                self.dirty = true;
+            }
+            TransportEvent::JobFollowFrame {
+                job_id,
+                follow_id,
+                frame,
+            } => {
+                if self
+                    .reducer
+                    .apply_job_follow_frame(&job_id, follow_id, &frame)
+                {
+                    self.dirty = true;
+                }
+            }
+            TransportEvent::JobFollowEnded {
+                job_id,
+                follow_id,
+                error,
+            } => {
+                if self.reducer.apply_job_follow_ended(
+                    &job_id,
+                    follow_id,
+                    error.map(|err| err.to_string()),
+                ) {
+                    self.dirty = true;
+                }
+            }
+            TransportEvent::JobKillResult { job_id, outcome } => {
+                if self.reducer.apply_job_kill_result(&job_id, outcome) {
+                    self.dirty = true;
+                }
+            }
+            _ => unreachable!("only job transport events route to apply_job_event"),
         }
     }
 
@@ -398,6 +573,12 @@ impl HostSessionBridge {
         if operation == "$events/result"
             && let Some(event_id) = request_id.as_deref()
             && self.reducer.fail_user_question(event_id, error.to_string())
+        {
+            self.dirty = true;
+        }
+        if operation == "job/kill"
+            && let Some(job_id) = request_id.as_deref()
+            && self.reducer.fail_job_kill(job_id)
         {
             self.dirty = true;
         }
@@ -430,6 +611,7 @@ impl HostSessionBridge {
                 self.pending_git_diff = None;
                 self.finish_unacknowledged_prompt();
                 self.reducer.mark_user_questions_offline();
+                self.reducer.mark_jobs_offline();
                 if matches!(self.catalog, CatalogState::Loading) {
                     self.catalog = CatalogState::Unavailable;
                 }
@@ -1972,5 +2154,399 @@ mod tests {
         );
         assert!(bridge_2.dismiss_settled_user_question("uq-1"));
         assert!(bridge_2.active_user_question().is_none());
+    }
+
+    fn running_job_view(id: &str) -> metis::client::JobView {
+        metis::client::JobView {
+            id: id.to_owned(),
+            kind: "bash".to_owned(),
+            label: "cargo check".to_owned(),
+            owner: Some("session-1".to_owned()),
+            output_limit_bytes: None,
+            status: metis::client::JobStatus::Running,
+            progress: Some("1/3".to_owned()),
+            detail: None,
+            started_at: 100,
+            finished_at: None,
+            output: metis::client::JobOutputMeta {
+                total: 5,
+                earliest: 0,
+                spill_paths: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn job_bridge_follow_and_unfollow_output() {
+        use crate::workbench::session::host_projection::JobProjectionStatus;
+        use metis::client::{JobChunk, JobChunkChannel, JobFollowFrame};
+
+        let mut fx = fixture();
+        connect(&fx);
+        let _ = fx.bridge.borrow_mut().poll();
+
+        let running_job = running_job_view("bash-7");
+        send(
+            &fx,
+            TransportEvent::JobList {
+                jobs: vec![running_job.clone()],
+            },
+        );
+        assert!(fx.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            fx.bridge
+                .borrow()
+                .jobs_projection()
+                .job("bash-7")
+                .unwrap()
+                .status,
+            JobProjectionStatus::Running
+        );
+
+        assert_eq!(
+            fx.bridge.borrow_mut().follow_job_output("bash-7"),
+            EffectResult::Recorded
+        );
+        let follow_id = match fx.commands.try_recv() {
+            Ok(TransportCommand::FollowJobOutput {
+                job_id,
+                follow_id,
+                from: None,
+            }) => {
+                assert_eq!(job_id, "bash-7");
+                follow_id
+            }
+            other => panic!("expected FollowJobOutput, got {other:?}"),
+        };
+        send(
+            &fx,
+            TransportEvent::JobFollowFrame {
+                job_id: "bash-7".to_owned(),
+                follow_id,
+                frame: JobFollowFrame::Opened {
+                    job: running_job,
+                    from: 0,
+                },
+            },
+        );
+        send(
+            &fx,
+            TransportEvent::JobFollowFrame {
+                job_id: "bash-7".to_owned(),
+                follow_id,
+                frame: JobFollowFrame::Output {
+                    chunks: vec![JobChunk {
+                        at: 0,
+                        text: "hello\n".to_owned(),
+                        channel: Some(JobChunkChannel::Stdout),
+                        gap_before: false,
+                    }],
+                    next: 6,
+                    lossy: false,
+                },
+            },
+        );
+        assert!(fx.bridge.borrow_mut().poll().is_some());
+        let out = fx
+            .bridge
+            .borrow()
+            .job_output("bash-7")
+            .expect("job output present");
+        assert_eq!(out.text(), "hello\n");
+        assert_eq!(out.next_offset, 6);
+        assert!(out.following);
+
+        assert!(fx.bridge.borrow_mut().unfollow_job_output("bash-7"));
+        assert!(fx.bridge.borrow().job_output("bash-7").is_none());
+        assert!(matches!(
+            fx.commands.try_recv(),
+            Ok(TransportCommand::UnfollowJobOutput {
+                ref job_id,
+                follow_id: Some(id),
+            }) if job_id == "bash-7" && id == follow_id
+        ));
+    }
+
+    fn job_status(
+        fx: &Fixture,
+        job_id: &str,
+    ) -> crate::workbench::session::host_projection::JobProjectionStatus {
+        fx.bridge
+            .borrow()
+            .jobs_projection()
+            .job(job_id)
+            .expect("job present")
+            .status
+    }
+
+    #[test]
+    fn job_bridge_kill_optimism_failure_and_settlement() {
+        use crate::workbench::session::host_projection::JobProjectionStatus;
+        use metis::client::{JobFollowFrame, JobKillOutcome, JobStatus};
+
+        let mut fx = fixture();
+        connect(&fx);
+        let _ = fx.bridge.borrow_mut().poll();
+
+        let running_job = running_job_view("bash-7");
+        send(
+            &fx,
+            TransportEvent::JobList {
+                jobs: vec![running_job.clone()],
+            },
+        );
+        assert!(fx.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            fx.bridge.borrow_mut().follow_job_output("bash-7"),
+            EffectResult::Recorded
+        );
+        let follow_id = match fx.commands.try_recv() {
+            Ok(TransportCommand::FollowJobOutput { follow_id, .. }) => follow_id,
+            other => panic!("expected FollowJobOutput, got {other:?}"),
+        };
+
+        // Kill job -> optimistic Stopping, then failed RPC reverts to Running.
+        assert_eq!(
+            fx.bridge.borrow_mut().kill_job("bash-7"),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fx.commands.try_recv(),
+            Ok(TransportCommand::KillJob { ref job_id }) if job_id == "bash-7"
+        ));
+        assert_eq!(job_status(&fx, "bash-7"), JobProjectionStatus::Stopping);
+        send(
+            &fx,
+            TransportEvent::CommandFailed {
+                operation: "job/kill",
+                error: ClientError::Protocol("temporary failure"),
+                request_id: Some("bash-7".to_owned()),
+            },
+        );
+        assert!(fx.bridge.borrow_mut().poll().is_some());
+        assert_eq!(job_status(&fx, "bash-7"), JobProjectionStatus::Running);
+
+        // Retry kill -> Requested keeps Stopping until terminal Killed arrives.
+        assert_eq!(
+            fx.bridge.borrow_mut().kill_job("bash-7"),
+            EffectResult::Recorded
+        );
+        let _ = fx.commands.try_recv();
+        send(
+            &fx,
+            TransportEvent::JobKillResult {
+                job_id: "bash-7".to_owned(),
+                outcome: JobKillOutcome::Requested,
+            },
+        );
+        assert!(fx.bridge.borrow_mut().poll().is_some());
+        assert_eq!(job_status(&fx, "bash-7"), JobProjectionStatus::Stopping);
+        let mut killed = running_job;
+        killed.status = JobStatus::Killed;
+        killed.finished_at = Some(250);
+        send(
+            &fx,
+            TransportEvent::JobFollowFrame {
+                job_id: "bash-7".to_owned(),
+                follow_id,
+                frame: JobFollowFrame::Status { job: killed },
+            },
+        );
+        send(
+            &fx,
+            TransportEvent::JobFollowEnded {
+                job_id: "bash-7".to_owned(),
+                follow_id,
+                error: None,
+            },
+        );
+        assert!(fx.bridge.borrow_mut().poll().is_some());
+        assert_eq!(job_status(&fx, "bash-7"), JobProjectionStatus::Killed);
+        assert!(!fx.bridge.borrow().job_output("bash-7").unwrap().following);
+    }
+
+    fn recv_follow_command(
+        commands: &mut mpsc::Receiver<TransportCommand>,
+        expected_job_id: &str,
+        expected_from: Option<u64>,
+    ) -> u64 {
+        match commands.try_recv() {
+            Ok(TransportCommand::FollowJobOutput {
+                job_id,
+                follow_id,
+                from,
+            }) => {
+                assert_eq!(job_id, expected_job_id);
+                assert_eq!(from, expected_from);
+                follow_id
+            }
+            other => panic!("expected FollowJobOutput({expected_job_id}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn job_bridge_rapid_refollow_ignores_stale_ended_and_notices_full_unfollow_queue() {
+        use metis::client::JobFollowFrame;
+
+        let (commands, mut command_rx) = mpsc::channel(2);
+        let (event_tx, events) = mpsc::channel(16);
+        let mut bridge =
+            HostSessionBridge::new(session_key(), "Project".to_owned(), 0, commands, events);
+        event_tx
+            .try_send(TransportEvent::Connected {
+                client_id: "client-1".to_owned(),
+            })
+            .unwrap();
+        let _ = bridge.poll();
+
+        // Rapid A -> B -> A follow sequence assigns monotonic follow_ids.
+        assert_eq!(bridge.follow_job_output("job-a"), EffectResult::Recorded);
+        let first_a = recv_follow_command(&mut command_rx, "job-a", None);
+        assert_eq!(bridge.follow_job_output("job-b"), EffectResult::Recorded);
+        let follow_b = recv_follow_command(&mut command_rx, "job-b", None);
+        assert_eq!(bridge.follow_job_output("job-a"), EffectResult::Recorded);
+        let second_a = recv_follow_command(&mut command_rx, "job-a", None);
+        assert!(first_a < follow_b && follow_b < second_a);
+
+        // Stale JobFollowEnded(job-a, first_a) must NOT clobber active (job-a, second_a).
+        event_tx
+            .try_send(TransportEvent::JobFollowEnded {
+                job_id: "job-a".to_owned(),
+                follow_id: first_a,
+                error: Some(ClientError::Protocol("stale end")),
+            })
+            .unwrap();
+        event_tx
+            .try_send(TransportEvent::JobFollowFrame {
+                job_id: "job-a".to_owned(),
+                follow_id: second_a,
+                frame: JobFollowFrame::Opened {
+                    job: running_job_view("job-a"),
+                    from: 0,
+                },
+            })
+            .unwrap();
+        let _ = bridge.poll();
+        let output = bridge.job_output("job-a").expect("active output buffer");
+        assert!(output.following);
+        assert!(output.error.is_none());
+
+        // Saturate the bounded command queue (capacity 2) and verify unfollow reports a notice.
+        assert!(bridge.request_model_catalog_refresh(), "fill queue slot 1");
+        assert!(bridge.request_model_catalog_refresh(), "fill queue slot 2");
+        assert!(bridge.unfollow_job_output("job-a"));
+        assert!(bridge.job_output("job-a").is_none());
+        let notices = bridge.take_notices();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("job-a") && notice.contains("queue is full")),
+            "expected command-queue-full notice on unfollow, got {notices:?}"
+        );
+    }
+
+    fn send_opened_and_output(
+        event_tx: &mpsc::Sender<TransportEvent>,
+        job_view: metis::client::JobView,
+        follow_id: u64,
+        from: u64,
+        text: &str,
+        next: u64,
+    ) {
+        use metis::client::{JobChunk, JobChunkChannel, JobFollowFrame};
+
+        let job_id = job_view.id.clone();
+        event_tx
+            .try_send(TransportEvent::JobFollowFrame {
+                job_id: job_id.clone(),
+                follow_id,
+                frame: JobFollowFrame::Opened {
+                    job: job_view,
+                    from,
+                },
+            })
+            .unwrap();
+        event_tx
+            .try_send(TransportEvent::JobFollowFrame {
+                job_id,
+                follow_id,
+                frame: JobFollowFrame::Output {
+                    chunks: vec![JobChunk {
+                        at: from,
+                        text: text.to_owned(),
+                        channel: Some(JobChunkChannel::Stdout),
+                        gap_before: false,
+                    }],
+                    next,
+                    lossy: false,
+                },
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn job_bridge_replacement_carries_output_buffer_next_offset_for_resume() {
+        use super::super::local_host::follow_bridge_from_previous;
+
+        let (commands_1, mut command_rx_1) = mpsc::channel(4);
+        let (event_tx_1, events_1) = mpsc::channel(8);
+        let mut bridge_1 =
+            HostSessionBridge::new(session_key(), "Project".to_owned(), 0, commands_1, events_1);
+        event_tx_1
+            .try_send(TransportEvent::Connected {
+                client_id: "client-1".to_owned(),
+            })
+            .unwrap();
+        let _ = bridge_1.poll();
+
+        assert_eq!(bridge_1.follow_job_output("bash-7"), EffectResult::Recorded);
+        let follow_1 = recv_follow_command(&mut command_rx_1, "bash-7", None);
+        let job_view = running_job_view("bash-7");
+        send_opened_and_output(&event_tx_1, job_view.clone(), follow_1, 0, "before\n", 7);
+        let _ = bridge_1.poll();
+
+        // Transport closes and reconnect replaces the bridge via follow_bridge_from_previous.
+        event_tx_1
+            .try_send(TransportEvent::Closed { reason: None })
+            .unwrap();
+        let _ = bridge_1.poll();
+        assert!(bridge_1.has_terminated());
+
+        let (commands_2, mut command_rx_2) = mpsc::channel(4);
+        let (event_tx_2, events_2) = mpsc::channel(8);
+        let mut bridge_2 = follow_bridge_from_previous(
+            Some(&mut bridge_1),
+            session_key(),
+            "Project".to_owned(),
+            1,
+            commands_2,
+            events_2,
+        );
+        let carried = bridge_2
+            .job_output("bash-7")
+            .expect("carried job output preserved across bridge replacement");
+        assert_eq!(carried.next_offset, 7);
+        assert_eq!(carried.text(), "before\n");
+        assert!(!carried.following);
+
+        event_tx_2
+            .try_send(TransportEvent::Connected {
+                client_id: "client-2".to_owned(),
+            })
+            .unwrap();
+        let _ = bridge_2.poll();
+
+        // Re-following on the replacement bridge sends from: Some(7) with a newer follow_id.
+        assert_eq!(bridge_2.follow_job_output("bash-7"), EffectResult::Recorded);
+        let follow_2 = recv_follow_command(&mut command_rx_2, "bash-7", Some(7));
+        assert!(follow_2 > follow_1);
+
+        // Seamless resume appends new chunks without duplicating prior text.
+        send_opened_and_output(&event_tx_2, job_view, follow_2, 7, "after\n", 13);
+        let _ = bridge_2.poll();
+        let resumed = bridge_2.job_output("bash-7").expect("resumed output");
+        assert!(resumed.following);
+        assert_eq!(resumed.text(), "before\nafter\n");
+        assert_eq!(resumed.next_offset, 13);
     }
 }
