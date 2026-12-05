@@ -75,8 +75,8 @@
 - **容器与布局**：右侧滑入 `Sheet`（宽 `min(820px, viewport - 48px)`，通高占满视口）。
   - 固定顶栏：标题 `Models` + Host 状态标识（`Connected` / `Offline` / `Read-only`）+ 关闭 `×`。
   - 主体非滚动双栏容器（`flex_1`、`min_h_0`、`overflow_hidden`）：
-    - **左栏（`224px`，`metis.navigation_surface`，右缘 `1px border_subtle`）**：顶部固定 `Default Model`（含当前路由副标题）与按需出现的 `Issues (N)` 跳转行；中部为可独立滚动的 `Providers` 清单（已配置优先，次为内置可用，每行含名称 + 状态词 `Ready` / `Env` / `Key missing` / `Error`）；底部固定 `+ Add provider` 动作行。
-    - **右栏（`flex_1`，`projected.background`）**：1 次点击直出对应内容——选中 `Default Model` 时展示默认路由选择与全局失败诊断直达入口；选中任意 Provider 时直出凭据、模型列表、`Discover models`、折叠 `Advanced` 与删除区；选中 `+ Add provider` 时直出内置/自定义分段创建表单。右栏底部设粘性操作栏（`Discard` + `Save changes` / `Create provider` 及非字段错误条）。
+    - **左栏（`224px`，`metis.navigation_surface`，右缘 `1px border_subtle`）**：顶部固定 `Default Model`（含当前路由副标题）与按需出现的 `Issues (N)` 跳转行；中部为可独立滚动的已配置 `Providers` 清单（包含根级单例、已在 Host 配置写入、由环境变量/凭据或目录激活或报错的 Provider，每行含名称 + 状态词 `Ready` / `Env` / `Key missing` / `Error`，不把未启用的几十个休眠目录预设直接倾倒进左栏）；底部固定 `+ Add provider` 动作行。
+    - **右栏（`flex_1`，`projected.background`）**：1 次点击直出对应内容——选中 `Default Model` 时展示默认路由选择与全局失败诊断直达入口；选中任意 Provider 时在头部直出来源标识（`Built-in` / `Catalog preset` / `Custom`）、命名空间与当前/默认端点，下方直出凭据、模型列表、`Discover models`、折叠 `Advanced` 与删除区；选中 `+ Add provider` 时在一级视图内提供 `Built-in catalog (N)`（含搜索过滤、可见默认端点的预设列表与同页就地配置区，零嵌套滚动）与 `Custom provider` 分段切换。右栏底部设粘性操作栏（`Discard` + `Save changes` / `Enable provider` / `Create provider` 及非字段错误条）。
 - **层级与密度**：中密度（`density_gap = 8px`）；继承 `ReviewRail` 右侧抽屉空间语法，保留左侧会话上下文，且通高为长模型列表提供最大纵向空间。
 - **代价**：较窄单列抽屉宽约 200px，在 `1120×760` 下左留白约 `300px`（仍可见侧栏/对话脉络）。
 

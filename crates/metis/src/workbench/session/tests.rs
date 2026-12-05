@@ -4463,6 +4463,7 @@ mod models_settings_test_support {
             Task::ready(Ok(view.clone()))
         }
 
+        #[allow(clippy::too_many_lines)] // Test mock applying Set/Unset mutations to snapshot providers.
         fn mutate_settings(
             &self,
             ns: String,
@@ -4488,6 +4489,7 @@ mod models_settings_test_support {
                 .mutated_ops
                 .push((ns.clone(), ops.clone(), expected_revision));
             let mut added_providers = Vec::new();
+            let mut removed_providers = Vec::new();
             let result_view = {
                 let view = state
                     .snapshot
@@ -4498,36 +4500,61 @@ mod models_settings_test_support {
                     .expect("mock namespace");
                 view.revision += 1;
                 for op in ops {
-                    if let SettingsPathOp::Set { path, value } = op
-                        && path.len() == 2
-                        && path[0] == "providers"
-                    {
-                        let provider_id = path[1].clone();
-                        let display_name = value
-                            .as_object()
-                            .and_then(|obj| obj.get("displayName"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&provider_id)
-                            .to_owned();
-                        if let Some(providers) = view
-                            .value
-                            .as_object_mut()
-                            .and_then(|obj| obj.get_mut("providers"))
-                            .and_then(Value::as_object_mut)
+                    match op {
+                        SettingsPathOp::Set { path, value }
+                            if path.len() == 2 && path[0] == "providers" =>
                         {
-                            providers.insert(provider_id.clone(), value.clone());
+                            let provider_id = path[1].clone();
+                            let display_name = value
+                                .as_object()
+                                .and_then(|obj| obj.get("displayName"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&provider_id)
+                                .to_owned();
+                            if let Some(providers) = view
+                                .value
+                                .as_object_mut()
+                                .and_then(|obj| obj.get_mut("providers"))
+                                .and_then(Value::as_object_mut)
+                            {
+                                providers.insert(provider_id.clone(), value.clone());
+                            }
+                            if let Some(user_providers) = view
+                                .user
+                                .as_mut()
+                                .and_then(Value::as_object_mut)
+                                .and_then(|obj| obj.get_mut("providers"))
+                                .and_then(Value::as_object_mut)
+                            {
+                                user_providers.insert(provider_id.clone(), value);
+                            }
+                            added_providers.push((provider_id, display_name));
                         }
-                        if let Some(user_providers) = view
-                            .user
-                            .as_mut()
-                            .and_then(Value::as_object_mut)
-                            .and_then(|obj| obj.get_mut("providers"))
-                            .and_then(Value::as_object_mut)
+                        SettingsPathOp::Unset { path }
+                            if path.len() == 2 && path[0] == "providers" =>
                         {
-                            user_providers.insert(provider_id.clone(), value);
+                            let provider_id = path[1].clone();
+                            if let Some(providers) = view
+                                .value
+                                .as_object_mut()
+                                .and_then(|obj| obj.get_mut("providers"))
+                                .and_then(Value::as_object_mut)
+                            {
+                                providers.remove(&provider_id);
+                            }
+                            if let Some(user_providers) = view
+                                .user
+                                .as_mut()
+                                .and_then(Value::as_object_mut)
+                                .and_then(|obj| obj.get_mut("providers"))
+                                .and_then(Value::as_object_mut)
+                            {
+                                user_providers.remove(&provider_id);
+                            }
+                            removed_providers.push(provider_id);
                         }
-                        added_providers.push((provider_id, display_name));
+                        _ => {}
                     }
                 }
                 view.clone()
@@ -4549,6 +4576,14 @@ mod models_settings_test_support {
                         error: None,
                     });
                 }
+            }
+            for provider_id in removed_providers {
+                // Custom user-declared entries disappear on Unset; built-in catalog presets
+                // (`declared == Some(false)`) remain in `listConfigurableProviders` as dormant.
+                state
+                    .snapshot
+                    .providers
+                    .retain(|p| p.provider != provider_id || p.declared != Some(true));
             }
             Task::ready(Ok(result_view))
         }
@@ -4803,6 +4838,131 @@ mod models_settings_test_support {
                 }],
             },
         }
+    }
+
+    #[allow(clippy::too_many_lines)] // Declarative test fixture covering singleton, env-backed, failing, and dormant presets.
+    pub(super) fn sample_models_snapshot_with_catalog(writable: bool) -> ModelsSettingsSnapshot {
+        let mut snapshot = sample_models_snapshot(writable);
+        let deepseek_schema = json!({
+            "type": "object",
+            "dict": {
+                "apiKeyEnv": {
+                    "type": "string",
+                    "meta": { "role": "credential-ref", "default": "DEEPSEEK_API_KEY" }
+                },
+                "baseURL": { "type": "string" }
+            }
+        });
+        snapshot.settings.namespaces.push(SettingsNamespaceView {
+            ns: "llm-deepseek".to_owned(),
+            auto_generate: false,
+            schema: deepseek_schema,
+            value: json!({}),
+            base: None,
+            user: None,
+            revision: 1,
+        });
+
+        snapshot.credentials.insert(
+            "DEEPSEEK_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: false,
+                source: None,
+                writable,
+                masked: None,
+            },
+        );
+        snapshot.credentials.insert(
+            "ANTHROPIC_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: true,
+                source: Some("env".to_owned()),
+                writable,
+                masked: Some("sk-ant-••••env".to_owned()),
+            },
+        );
+
+        // Singleton built-in provider (always configured).
+        snapshot.providers.push(ConfigurableProvider {
+            provider: "deepseek-official".to_owned(),
+            display_name: "DeepSeek".to_owned(),
+            settings_ns: "llm-deepseek".to_owned(),
+            settings_path: vec![],
+            declared: None,
+            default_base_url: Some("https://api.deepseek.com".to_owned()),
+            error: None,
+        });
+        // Env-backed built-in preset (not in settings dict, stays visible in left rail; display_name == provider).
+        snapshot.providers.push(ConfigurableProvider {
+            provider: "anthropic".to_owned(),
+            display_name: "anthropic".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "anthropic".to_owned()],
+            declared: Some(false),
+            default_base_url: Some("https://api.anthropic.com".to_owned()),
+            error: None,
+        });
+        // Failing built-in preset (not in settings dict, stays visible in left rail).
+        snapshot.providers.push(ConfigurableProvider {
+            provider: "failing-preset".to_owned(),
+            display_name: "Failing Preset".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "failing-preset".to_owned()],
+            declared: Some(false),
+            default_base_url: Some("https://failing.example/v1".to_owned()),
+            error: Some("quota exceeded".to_owned()),
+        });
+
+        // 15 dormant built-in catalog presets (exceeds CATALOG_PRESET_VISIBLE_LIMIT = 12).
+        for (id, name, url) in [
+            ("openai", "OpenAI", "https://api.openai.com/v1"),
+            (
+                "google",
+                "Google Gemini",
+                "https://generativelanguage.googleapis.com",
+            ),
+            ("groq", "Groq", "https://api.groq.com/openai/v1"),
+            ("mistral", "Mistral", "https://api.mistral.ai/v1"),
+            ("openrouter", "OpenRouter", "https://openrouter.ai/api/v1"),
+            ("xai", "xAI", "https://api.x.ai/v1"),
+            ("cerebras", "Cerebras", "https://api.cerebras.ai/v1"),
+            ("cohere", "Cohere", "https://api.cohere.ai/v2"),
+            (
+                "fireworks",
+                "Fireworks",
+                "https://api.fireworks.ai/inference/v1",
+            ),
+            ("together", "Together", "https://api.together.xyz/v1"),
+            ("perplexity", "Perplexity", "https://api.perplexity.ai"),
+            (
+                "bedrock",
+                "Amazon Bedrock",
+                "https://bedrock-runtime.us-east-1.amazonaws.com",
+            ),
+            (
+                "vertex",
+                "Google Vertex",
+                "https://us-central1-aiplatform.googleapis.com",
+            ),
+            (
+                "azure-openai",
+                "Azure OpenAI",
+                "https://example.openai.azure.com",
+            ),
+            ("zhipu", "Zhipu", "https://open.bigmodel.cn/api/paas/v4"),
+        ] {
+            snapshot.providers.push(ConfigurableProvider {
+                provider: id.to_owned(),
+                display_name: name.to_owned(),
+                settings_ns: "llm-pi-ai".to_owned(),
+                settings_path: vec!["providers".to_owned(), id.to_owned()],
+                declared: Some(false),
+                default_base_url: Some(url.to_owned()),
+                error: None,
+            });
+        }
+
+        snapshot
     }
 }
 
@@ -5930,6 +6090,420 @@ fn models_settings_dynamic_cred_ref_clear_api_key_env_auto_expand_and_keyboard_n
             .expect("provider object")
             .contains_key("apiKeyEnv"),
         "clearing explicit apiKeyEnv in Advanced must remove it instead of restoring original_object"
+    );
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // Exercises left-rail filtering, catalog preset search/enable/remove, secret wipe, and upfront metadata.
+fn models_settings_catalog_presets_filter_switch_secret_wipe_and_upfront_metadata(
+    cx: &mut TestAppContext,
+) {
+    use super::models_settings::{AddProviderMode, NavSection};
+
+    let backend = models_settings_test_support::MockModelsBackend::new(
+        models_settings_test_support::sample_models_snapshot_with_catalog(true),
+    );
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(backend.clone())));
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+
+    let panel = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel open");
+
+    // 1. Left rail lists ONLY configured, env-backed, or failing providers — never dormant presets.
+    let configured_ids = panel.read_with(&cx, |panel, _| panel.configured_provider_ids());
+    for expected in [
+        "deepseek-official",
+        "alpha",
+        "beta",
+        "broken-gw",
+        "anthropic",
+        "failing-preset",
+    ] {
+        assert!(
+            configured_ids.iter().any(|id| id == expected),
+            "expected {expected:?} in configured left rail: {configured_ids:?}"
+        );
+    }
+    for dormant in ["openai", "google", "groq", "mistral"] {
+        assert!(
+            !configured_ids.iter().any(|id| id == dormant),
+            "dormant preset {dormant:?} must not appear in left rail"
+        );
+    }
+    cx.update(|window, _| {
+        assert!(
+            window
+                .try_find("models-nav-provider-deepseek-official")
+                .is_some()
+        );
+        assert!(window.try_find("models-nav-provider-anthropic").is_some());
+        assert!(
+            window
+                .try_find("models-nav-provider-failing-preset")
+                .is_some()
+        );
+        assert!(window.try_find("models-nav-provider-openai").is_none());
+        assert!(window.try_find("models-nav-provider-groq").is_none());
+    });
+
+    // 2. Upfront Provider Detail metadata: identical display_name/provider omits redundant ID pill;
+    //    source badge, namespace pill, and default endpoint are visible without expanding Advanced.
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-anthropic", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("models-provider-readonly-id").is_none(),
+            "identical display_name == provider must not duplicate readonly ID pill"
+        );
+        assert!(window.try_find("models-provider-source-badge").is_some());
+        assert!(window.try_find("models-provider-namespace").is_some());
+        assert!(window.try_find("models-provider-endpoint").is_some());
+        assert!(
+            window.try_find("models-remove-provider").is_none(),
+            "env-only preset not written in settings must not offer Remove provider"
+        );
+    });
+
+    // Singleton built-in provider with distinct display name renders readonly ID + upfront endpoint, no Remove.
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-deepseek-official", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("models-provider-readonly-id").is_some());
+        assert!(window.try_find("models-provider-source-badge").is_some());
+        assert!(window.try_find("models-provider-namespace").is_some());
+        assert!(window.try_find("models-provider-endpoint").is_some());
+        assert!(
+            window.try_find("models-remove-provider").is_none(),
+            "singleton built-in provider must not offer Remove provider"
+        );
+    });
+
+    // 3. `+ Add provider` defaults to Built-in catalog mode when dormant presets exist.
+    cx.update(|window, cx| {
+        window.click("models-nav-add-provider", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.add_mode()),
+        AddProviderMode::Catalog
+    );
+    cx.update(|window, _| {
+        assert!(window.try_find("models-add-mode-catalog").is_some());
+        assert!(window.try_find("models-add-mode-custom").is_some());
+        assert!(window.try_find("models-catalog-filter").is_some());
+        assert!(window.try_find("models-catalog-truncated-hint").is_some());
+        assert!(window.try_find("models-catalog-select-prompt").is_some());
+        assert_eq!(window.find("models-settings-save").disabled(), Some(true));
+    });
+
+    // 4. Filter by default endpoint URL narrows the preset list and shows distinct endpoints.
+    let filter_input = panel.read_with(&cx, |panel, _| panel.catalog_filter_input());
+    cx.update(|window, cx| {
+        filter_input.update(cx, |input, cx| {
+            input.set_value("groq.com", window, cx);
+        });
+        window.render_frame(cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        let groq_row = window.find("models-catalog-preset-groq");
+        assert!(
+            groq_row
+                .label()
+                .is_some_and(|label| label.contains("https://api.groq.com/openai/v1")),
+            "preset row must expose default endpoint"
+        );
+        assert!(window.try_find("models-catalog-preset-openai").is_none());
+        window.click("models-catalog-preset-groq", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel
+            .selected_catalog_preset_id()
+            .map(str::to_owned)),
+        Some("groq".to_owned())
+    );
+    cx.update(|window, _| {
+        assert!(window.try_find("models-catalog-selected-form").is_some());
+        assert!(
+            window
+                .try_find("models-catalog-selected-endpoint")
+                .is_some()
+        );
+        assert_ne!(window.find("models-settings-save").disabled(), Some(true));
+    });
+
+    // 5. Typing an API key then switching preset OR switching to Custom mode wipes and re-masks secret.
+    let secret_input = panel.read_with(&cx, |panel, _| panel.secret_input());
+    cx.update(|window, cx| {
+        secret_input.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.insert("sk-groq-secret-before-switch", window, cx);
+        });
+        filter_input.update(cx, |input, cx| input.set_value("openai", window, cx));
+        window.render_frame(cx);
+        window.click("models-catalog-preset-openai", cx);
+    });
+    settle(&mut cx);
+    assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
+
+    cx.update(|window, cx| {
+        secret_input.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.insert("sk-openai-secret-before-mode-switch", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("models-add-mode-custom", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.add_mode()),
+        AddProviderMode::Custom
+    );
+    assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
+
+    // 6. Switch back to Built-in catalog, enable `openai` with a key -> moves into left rail.
+    cx.update(|window, cx| {
+        window.click("models-add-mode-catalog", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        secret_input.update(cx, |input, cx| {
+            input.set_value("sk-openai-enabled-key", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("models-settings-save", cx);
+    });
+    settle(&mut cx);
+
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.selected_section().clone()),
+        NavSection::Provider("openai".to_owned())
+    );
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel.configured_provider_ids())
+            .iter()
+            .any(|id| id == "openai")
+    );
+    assert!(
+        !panel
+            .read_with(&cx, |panel, _| panel.dormant_catalog_provider_ids())
+            .iter()
+            .any(|id| id == "openai")
+    );
+    assert_eq!(
+        backend.state.borrow().saved_credentials.as_slice(),
+        &[(
+            "OPENAI_API_KEY".to_owned(),
+            "sk-openai-enabled-key".to_owned()
+        )]
+    );
+
+    // 7. Directly click `Remove provider` WITHOUT clicking `Clear key` first:
+    //    must unset the unshared file-backed `OPENAI_API_KEY` alongside the settings entry
+    //    so the built-in preset cleanly leaves the left rail and returns to `Built-in catalog`.
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel.current_remove_hint_for_test())
+            .is_some_and(|hint| hint.contains("OPENAI_API_KEY")),
+        "remove hint must truthfully mention the unshared saved API key being removed"
+    );
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-credential-summary").is_some());
+        assert!(window.try_find("models-remove-provider").is_some());
+        assert!(window.try_find("models-remove-hint").is_some());
+        window.click("models-remove-provider", cx);
+        window.render_frame(cx);
+        window.click("models-remove-confirm", cx);
+    });
+    settle(&mut cx);
+
+    assert_eq!(
+        backend.state.borrow().unset_credentials.as_slice(),
+        &["OPENAI_API_KEY".to_owned()],
+        "removing a provider with an unshared file-backed credential must unset that credential"
+    );
+    assert!(
+        !panel
+            .read_with(&cx, |panel, _| panel.configured_provider_ids())
+            .iter()
+            .any(|id| id == "openai"),
+        "removed built-in preset must leave the configured left rail"
+    );
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel.dormant_catalog_provider_ids())
+            .iter()
+            .any(|id| id == "openai"),
+        "removed built-in preset must return to dormant catalog presets"
+    );
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // Covers env-backed and shared-credential removal semantics end to end.
+fn models_settings_remove_provider_preserves_env_and_shared_credentials(cx: &mut TestAppContext) {
+    use serde_json::json;
+
+    let mut snapshot = models_settings_test_support::sample_models_snapshot_with_catalog(true);
+    // Give env-backed `anthropic` a user settings override so it is removable, and add `beta-mirror`
+    // sharing `BETA_API_KEY` with `beta`.
+    let pi_ai = snapshot
+        .settings
+        .namespaces
+        .iter_mut()
+        .find(|ns| ns.ns == "llm-pi-ai")
+        .expect("llm-pi-ai");
+    for layer in [Some(&mut pi_ai.value), pi_ai.user.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        let providers = layer["providers"].as_object_mut().expect("providers map");
+        providers.insert(
+            "anthropic".to_owned(),
+            json!({ "baseURL": "https://proxy.anthropic.example" }),
+        );
+        providers.insert(
+            "beta-mirror".to_owned(),
+            json!({
+                "displayName": "Beta Mirror",
+                "apiKeyEnv": "BETA_API_KEY",
+                "baseURL": "https://beta-mirror.example/v1",
+                "api": "openai-completions",
+                "models": [{ "id": "beta-m1", "name": "Beta Mirror One" }]
+            }),
+        );
+    }
+    snapshot
+        .providers
+        .push(metis::client::ConfigurableProvider {
+            provider: "beta-mirror".to_owned(),
+            display_name: "Beta Mirror".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "beta-mirror".to_owned()],
+            declared: Some(true),
+            default_base_url: None,
+            error: None,
+        });
+
+    let backend = models_settings_test_support::MockModelsBackend::new(snapshot);
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(backend.clone())));
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+
+    let panel = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel open");
+
+    // 1. Removing user settings overrides on env-backed `anthropic` must NOT unset `ANTHROPIC_API_KEY`
+    //    and must display a truthful notice explaining it stays active via the environment variable.
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-anthropic", cx);
+    });
+    settle(&mut cx);
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel.current_remove_hint_for_test())
+            .is_some_and(|hint| {
+                hint.contains("ANTHROPIC_API_KEY") && hint.contains("environment variable")
+            }),
+        "env-backed preset remove hint must explain it stays active via env var"
+    );
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-remove-hint").is_some());
+        window.click("models-remove-provider", cx);
+        window.render_frame(cx);
+        window.click("models-remove-confirm", cx);
+    });
+    settle(&mut cx);
+
+    assert!(
+        backend.state.borrow().unset_credentials.is_empty(),
+        "env-backed credential must not be unset via Host credentials API"
+    );
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel.configured_provider_ids())
+            .iter()
+            .any(|id| id == "anthropic"),
+        "env-backed preset remains active in left rail after removing settings overrides"
+    );
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel
+                .banner_text_for_test()
+                .map(str::to_owned))
+            .is_some_and(|banner| {
+                banner.contains("still active via environment variable ANTHROPIC_API_KEY")
+            }),
+        "success notice must truthfully report env-backed provider remains active"
+    );
+    cx.update(|window, _| {
+        assert!(window.try_find("models-settings-success-notice").is_some());
+    });
+
+    // 2. Removing `beta-mirror` whose `BETA_API_KEY` is shared with `beta` must NOT unset `BETA_API_KEY`.
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-beta-mirror", cx);
+    });
+    settle(&mut cx);
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel.current_remove_hint_for_test())
+            .is_some_and(|hint| hint.contains("Shared API key BETA_API_KEY")),
+        "shared-credential provider remove hint must state shared key will be kept"
+    );
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-remove-hint").is_some());
+        window.click("models-remove-provider", cx);
+        window.render_frame(cx);
+        window.click("models-remove-confirm", cx);
+    });
+    settle(&mut cx);
+
+    assert!(
+        backend.state.borrow().unset_credentials.is_empty(),
+        "shared file-backed credential must not be unset while another configured provider uses it"
+    );
+    assert!(
+        !panel
+            .read_with(&cx, |panel, _| panel.configured_provider_ids())
+            .iter()
+            .any(|id| id == "beta-mirror"),
+        "removed custom provider must leave left rail"
+    );
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel.configured_provider_ids())
+            .iter()
+            .any(|id| id == "beta"),
+        "peer provider sharing BETA_API_KEY must stay configured"
     );
 }
 

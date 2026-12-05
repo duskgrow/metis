@@ -2347,7 +2347,7 @@ fn provider_bridge_real_host_readonly_storage_maps_to_readonly_error(cx: &mut Te
 fn models_settings_real_host_schema_crud_discovery_default_and_hot_refresh(
     cx: &mut TestAppContext,
 ) {
-    use super::models_settings::NavSection;
+    use super::models_settings::{AddProviderMode, NavSection};
 
     let directory = TestDirectory::new("models-settings-e2e");
     let (handle, view) = open_cold_start(cx, cold_start_config(&directory));
@@ -2428,11 +2428,128 @@ fn models_settings_real_host_schema_crud_discovery_default_and_hot_refresh(
             !snap.credentials.is_empty(),
             "expected credentials/describe to populate credential info"
         );
+        // Fresh Host returns built-in pi-ai presets, but the left rail only displays configured
+        // providers (not all dormant presets), while dormant presets live in `+ Add provider`.
+        let configured_ids = panel.configured_provider_ids();
+        let dormant_ids = panel.dormant_catalog_provider_ids();
+        assert!(
+            configured_ids.iter().any(|id| id == "deepseek-official"),
+            "singleton deepseek-official must appear in configured left rail: {configured_ids:?}"
+        );
+        assert!(
+            dormant_ids.len() >= 10,
+            "fresh Host must surface dormant built-in catalog presets in + Add provider, got {}",
+            dormant_ids.len()
+        );
+        assert!(
+            dormant_ids.iter().any(|id| id == "openai"),
+            "expected openai in dormant catalog presets: {dormant_ids:?}"
+        );
+        assert!(
+            !configured_ids.iter().any(|id| id == "openai"),
+            "unconfigured openai preset must not clutter left rail: {configured_ids:?}"
+        );
+    });
+    cx.update(|window, _| {
+        assert!(
+            window
+                .try_find("models-nav-provider-deepseek-official")
+                .is_some()
+        );
+        assert!(window.try_find("models-nav-provider-openai").is_none());
     });
 
-    // Switch to `+ Add provider` and exercise model discovery failure + success against loopback stub.
+    // Enable a built-in catalog preset (`openai`) from `+ Add provider` -> `Built-in catalog`
+    // WITH a saved API key, verify its upfront endpoint and left-rail promotion, then directly
+    // click `Remove provider` (without clicking `Clear key` first) and verify it cleanly unsets
+    // both the settings entry and `OPENAI_API_KEY` so `openai` returns to dormant presets.
     cx.update(|window, cx| {
         window.click("models-nav-add-provider", cx);
+    });
+    render(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.add_mode()),
+        AddProviderMode::Catalog
+    );
+    let catalog_filter = panel.read_with(&cx, |panel, _| panel.catalog_filter_input());
+    let preset_secret_input = panel.read_with(&cx, |panel, _| panel.secret_input());
+    cx.update(|window, cx| {
+        catalog_filter.update(cx, |input, cx| input.set_value("openai", window, cx));
+        window.render_frame(cx);
+        let openai_row = window.find("models-catalog-preset-openai");
+        assert!(
+            openai_row
+                .label()
+                .is_some_and(|label| label.contains("http")),
+            "catalog preset row must visibly surface defaultBaseURL"
+        );
+        window.click("models-catalog-preset-openai", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("models-catalog-selected-form").is_some());
+        assert!(
+            window
+                .try_find("models-catalog-selected-endpoint")
+                .is_some()
+        );
+        preset_secret_input.update(cx, |input, cx| {
+            input.set_value("sk-openai-catalog-e2e-remove-1234", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("models-settings-save", cx);
+    });
+    wait_for(
+        &mut cx,
+        "built-in catalog preset enabled into left rail",
+        |cx| {
+            panel.read_with(cx, |panel, _| {
+                !panel.is_saving()
+                    && !panel.is_loading()
+                    && panel.selected_section() == &NavSection::Provider("openai".to_owned())
+                    && panel
+                        .configured_provider_ids()
+                        .iter()
+                        .any(|id| id == "openai")
+            })
+        },
+    );
+    render(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-nav-provider-openai").is_some());
+        assert!(window.try_find("models-provider-source-badge").is_some());
+        assert!(window.try_find("models-provider-endpoint").is_some());
+        assert!(
+            window.try_find("models-credential-summary").is_some(),
+            "enabled catalog preset must show saved API key summary before direct removal"
+        );
+        window.click("models-remove-provider", cx);
+        window.render_frame(cx);
+        window.click("models-remove-confirm", cx);
+    });
+    wait_for(
+        &mut cx,
+        "removed built-in catalog preset returns to dormant presets",
+        |cx| {
+            panel.read_with(cx, |panel, _| {
+                !panel.is_saving()
+                    && !panel.is_loading()
+                    && !panel
+                        .configured_provider_ids()
+                        .iter()
+                        .any(|id| id == "openai")
+                    && panel
+                        .dormant_catalog_provider_ids()
+                        .iter()
+                        .any(|id| id == "openai")
+            })
+        },
+    );
+    render(&mut cx);
+
+    // Switch to `+ Add provider` -> `Custom provider` and exercise model discovery failure + success against loopback stub.
+    cx.update(|window, cx| {
+        window.click("models-nav-add-provider", cx);
+        window.render_frame(cx);
+        window.click("models-add-mode-custom", cx);
     });
     render(&mut cx);
 

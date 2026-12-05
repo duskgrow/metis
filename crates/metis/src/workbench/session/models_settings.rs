@@ -53,6 +53,7 @@ const FOCUS_RING_BLUR: f32 = 0.;
 const FOCUS_RING_SPREAD: f32 = 2.;
 const SCHEMA_MAX_DEPTH: usize = 32;
 const DEFAULT_MODEL_NS: &str = "agent-default-model";
+const CATALOG_PRESET_VISIBLE_LIMIT: usize = 12;
 
 /// Compute the clamped Variant A Sheet width for the current viewport.
 #[must_use]
@@ -549,13 +550,25 @@ pub(super) fn resolve_value_at_path<'a>(root: &'a Value, path: &[String]) -> Opt
     Some(cursor)
 }
 
-/// True when `path` addresses an entry explicitly defined in the namespace's `user` layer.
+/// Parse every namespace schema in `settings` at most once into a lookup map keyed by namespace ID.
+fn parse_namespace_schemas(settings: &SettingsDescription) -> BTreeMap<String, SchemaNode> {
+    settings
+        .namespaces
+        .iter()
+        .filter_map(|ns| {
+            SchemaNode::parse(&ns.schema)
+                .ok()
+                .map(|node| (ns.ns.clone(), node))
+        })
+        .collect()
+}
+
+/// True when `path` addresses a dict-backed provider entry explicitly present in the user layer of
+/// Host settings (e.g. `["providers", "openai"]` or `["providers", "my-gateway"]`), which can be
+/// removed via `SettingsPathOp::Unset`. Base-only entries cannot be removed via user-layer `unset`.
 #[must_use]
-pub(super) fn is_user_declared_dict_entry(
-    namespace: &SettingsNamespaceView,
-    path: &[String],
-) -> bool {
-    if path.is_empty() {
+pub(super) fn is_removable_dict_entry(namespace: &SettingsNamespaceView, path: &[String]) -> bool {
+    if path.len() < 2 {
         return false;
     }
     namespace
@@ -563,6 +576,323 @@ pub(super) fn is_user_declared_dict_entry(
         .as_ref()
         .and_then(|user| resolve_value_at_path(user, path))
         .is_some_and(|value| !value.is_null())
+}
+
+/// True when `provider` is backed by a root singleton namespace (`settings_path.is_empty()`)
+/// or has an explicit non-null entry written in Host settings.
+#[must_use]
+pub(super) fn is_provider_in_settings(
+    provider: &ConfigurableProvider,
+    settings: &SettingsDescription,
+) -> bool {
+    if provider.settings_path.is_empty() {
+        return true;
+    }
+    settings
+        .namespaces
+        .iter()
+        .find(|ns| ns.ns == provider.settings_ns)
+        .and_then(|ns| resolve_value_at_path(&ns.value, &provider.settings_path))
+        .is_some_and(|value| !value.is_null())
+}
+
+fn provider_credential_refs_with_schemas(
+    snapshot: &ModelsSettingsSnapshot,
+    provider: &ConfigurableProvider,
+    parsed_schemas: &BTreeMap<String, SchemaNode>,
+) -> Vec<String> {
+    let Some(ns_view) = snapshot
+        .settings
+        .namespaces
+        .iter()
+        .find(|ns| ns.ns == provider.settings_ns)
+    else {
+        return Vec::new();
+    };
+    let Some(root_schema) = parsed_schemas.get(&provider.settings_ns) else {
+        return Vec::new();
+    };
+    let Some(sub_schema) = root_schema.resolve_path(&provider.settings_path) else {
+        return Vec::new();
+    };
+    let current_val = resolve_value_at_path(&ns_view.value, &provider.settings_path);
+    sub_schema
+        .credential_fields()
+        .into_iter()
+        .map(|cred_field| effective_credential_ref(&provider.provider, cred_field, current_val))
+        .filter(|reference| !reference.is_empty())
+        .collect()
+}
+
+fn provider_credential_info_with_schemas<'a>(
+    snapshot: &'a ModelsSettingsSnapshot,
+    provider: &ConfigurableProvider,
+    parsed_schemas: &BTreeMap<String, SchemaNode>,
+) -> Option<&'a CredentialInfo> {
+    let reference = provider_credential_refs_with_schemas(snapshot, provider, parsed_schemas)
+        .into_iter()
+        .next()?;
+    snapshot.credentials.get(&reference)
+}
+
+fn is_provider_configured_with_schemas(
+    provider: &ConfigurableProvider,
+    snapshot: &ModelsSettingsSnapshot,
+    parsed_schemas: &BTreeMap<String, SchemaNode>,
+) -> bool {
+    if is_provider_in_settings(provider, &snapshot.settings) {
+        return true;
+    }
+    if provider
+        .error
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty())
+    {
+        return true;
+    }
+    if snapshot
+        .catalog
+        .failures
+        .iter()
+        .any(|failure| failure.provider == provider.provider)
+    {
+        return true;
+    }
+    if snapshot
+        .catalog
+        .models
+        .iter()
+        .any(|model| model.route.provider == provider.provider)
+    {
+        return true;
+    }
+    provider_credential_info_with_schemas(snapshot, provider, parsed_schemas)
+        .is_some_and(|info| info.configured)
+}
+
+/// True when `provider` should appear in the left `PROVIDERS` rail rather than dormant
+/// built-in catalog presets: either configured in settings (including singletons) or
+/// active/env-backed/failing in the live Host snapshot.
+#[cfg(test)]
+#[must_use]
+fn is_provider_configured(
+    provider: &ConfigurableProvider,
+    snapshot: &ModelsSettingsSnapshot,
+) -> bool {
+    let parsed_schemas = parse_namespace_schemas(&snapshot.settings);
+    is_provider_configured_with_schemas(provider, snapshot, &parsed_schemas)
+}
+
+/// Credential follow-up action determined before removing a dict-backed provider entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ProviderRemovalCredentialAction {
+    /// No configured credential associated with this provider.
+    None,
+    /// Unshared, writable, file-backed credential that should be unset alongside the settings entry.
+    UnsetFileCredential(String),
+    /// Environment-backed credential that Host cannot unset.
+    EnvBacked(String),
+    /// File-backed credential shared with another configured provider; leave it untouched.
+    SharedFileCredential(String),
+    /// Configured file-backed credential is read-only and cannot be unset.
+    ReadOnlyCredential(String),
+}
+
+fn plan_provider_removal_credential(
+    snapshot: &ModelsSettingsSnapshot,
+    provider_id: &str,
+    parsed_schemas: &BTreeMap<String, SchemaNode>,
+) -> ProviderRemovalCredentialAction {
+    let Some(provider) = snapshot
+        .providers
+        .iter()
+        .find(|entry| entry.provider == provider_id)
+    else {
+        return ProviderRemovalCredentialAction::None;
+    };
+    let Some(cred_ref) = provider_credential_refs_with_schemas(snapshot, provider, parsed_schemas)
+        .into_iter()
+        .next()
+    else {
+        return ProviderRemovalCredentialAction::None;
+    };
+    let Some(cred_info) = snapshot.credentials.get(&cred_ref) else {
+        return ProviderRemovalCredentialAction::None;
+    };
+    if !cred_info.configured {
+        return ProviderRemovalCredentialAction::None;
+    }
+    if cred_info.source.as_deref() == Some("env") {
+        return ProviderRemovalCredentialAction::EnvBacked(cred_ref);
+    }
+    let is_shared = snapshot.providers.iter().any(|other| {
+        other.provider != provider.provider
+            && is_provider_configured_with_schemas(other, snapshot, parsed_schemas)
+            && provider_credential_refs_with_schemas(snapshot, other, parsed_schemas)
+                .iter()
+                .any(|other_ref| other_ref == &cred_ref)
+    });
+    if is_shared {
+        return ProviderRemovalCredentialAction::SharedFileCredential(cred_ref);
+    }
+    if !cred_info.writable {
+        return ProviderRemovalCredentialAction::ReadOnlyCredential(cred_ref);
+    }
+    ProviderRemovalCredentialAction::UnsetFileCredential(cred_ref)
+}
+
+fn provider_removal_hint(
+    source: ProviderSourceKind,
+    cred_action: &ProviderRemovalCredentialAction,
+) -> String {
+    match (source, cred_action) {
+        (
+            ProviderSourceKind::CatalogPreset,
+            ProviderRemovalCredentialAction::UnsetFileCredential(cred_ref),
+        ) => format!(
+            "Remove this provider entry and its saved API key ({cred_ref}), returning it to the built-in catalog."
+        ),
+        (_, ProviderRemovalCredentialAction::UnsetFileCredential(cred_ref)) => format!(
+            "Remove this provider entry and its saved API key ({cred_ref}) from Host settings."
+        ),
+        (
+            ProviderSourceKind::CatalogPreset,
+            ProviderRemovalCredentialAction::EnvBacked(cred_ref),
+        ) => format!(
+            "Remove this provider's settings overrides. It will remain active via environment variable {cred_ref}."
+        ),
+        (_, ProviderRemovalCredentialAction::EnvBacked(cred_ref)) => format!(
+            "Remove this provider entry from Host settings. Environment variable {cred_ref} is not modified."
+        ),
+        (
+            ProviderSourceKind::CatalogPreset,
+            ProviderRemovalCredentialAction::SharedFileCredential(cred_ref),
+        ) => format!(
+            "Remove this provider's settings overrides. Shared API key {cred_ref} will be kept, so this preset may stay active."
+        ),
+        (_, ProviderRemovalCredentialAction::SharedFileCredential(cred_ref)) => format!(
+            "Remove this provider entry from Host settings. Shared API key {cred_ref} will be kept."
+        ),
+        (
+            ProviderSourceKind::CatalogPreset,
+            ProviderRemovalCredentialAction::ReadOnlyCredential(cred_ref),
+        ) => format!(
+            "Remove this provider's settings overrides. Read-only credential {cred_ref} cannot be cleared here."
+        ),
+        (_, ProviderRemovalCredentialAction::ReadOnlyCredential(cred_ref)) => format!(
+            "Remove this provider entry from Host settings. Read-only credential {cred_ref} cannot be cleared here."
+        ),
+        (ProviderSourceKind::CatalogPreset, ProviderRemovalCredentialAction::None) => {
+            "Remove this provider entry from Host settings and return it to the built-in catalog."
+                .to_owned()
+        }
+        (_, ProviderRemovalCredentialAction::None) => {
+            "Remove this provider entry from Host settings.".to_owned()
+        }
+    }
+}
+
+fn provider_removal_banner(
+    is_catalog_preset: bool,
+    cred_action: &ProviderRemovalCredentialAction,
+    unset_result: Option<Result<(), HostConfigError>>,
+) -> PanelBanner {
+    match cred_action {
+        ProviderRemovalCredentialAction::UnsetFileCredential(_) => match unset_result {
+            Some(Ok(())) => PanelBanner::Success("Provider and saved API key removed.".to_owned()),
+            Some(Err(error)) => PanelBanner::Error(format!(
+                "Provider settings removed, but clearing saved API key failed: {}",
+                friendly_config_error(&error)
+            )),
+            None => PanelBanner::Success("Provider removed.".to_owned()),
+        },
+        ProviderRemovalCredentialAction::EnvBacked(cred_ref) => {
+            if is_catalog_preset {
+                PanelBanner::Success(format!(
+                    "Provider settings removed; still active via environment variable {cred_ref}."
+                ))
+            } else {
+                PanelBanner::Success(format!(
+                    "Provider removed; environment variable {cred_ref} was not modified."
+                ))
+            }
+        }
+        ProviderRemovalCredentialAction::SharedFileCredential(cred_ref) => PanelBanner::Success(
+            format!("Provider settings removed; shared API key {cred_ref} was kept."),
+        ),
+        ProviderRemovalCredentialAction::ReadOnlyCredential(cred_ref) => PanelBanner::Success(
+            format!("Provider settings removed; read-only credential {cred_ref} was kept."),
+        ),
+        ProviderRemovalCredentialAction::None => {
+            PanelBanner::Success("Provider removed.".to_owned())
+        }
+    }
+}
+
+fn is_provider_in_addable_dict(
+    provider: &ConfigurableProvider,
+    addable_targets: &[AddableDictTarget],
+) -> bool {
+    provider.settings_path.len() >= 2
+        && addable_targets.iter().any(|target| {
+            target.settings_ns == provider.settings_ns
+                && target.dict_field == provider.settings_path[0]
+        })
+}
+
+/// Origin classification shown as a subtle badge in the provider detail header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ProviderSourceKind {
+    BuiltIn,
+    CatalogPreset,
+    Custom,
+}
+
+impl ProviderSourceKind {
+    #[must_use]
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "Built-in",
+            Self::CatalogPreset => "Catalog preset",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+#[must_use]
+pub(super) fn classify_provider_source(provider: &ConfigurableProvider) -> ProviderSourceKind {
+    if provider.settings_path.is_empty() {
+        ProviderSourceKind::BuiltIn
+    } else if provider.declared == Some(true) {
+        ProviderSourceKind::Custom
+    } else {
+        ProviderSourceKind::CatalogPreset
+    }
+}
+
+/// Filter dormant built-in catalog presets by display name, ID, namespace, or default endpoint.
+#[must_use]
+pub(super) fn filter_catalog_presets<'a>(
+    presets: &[&'a ConfigurableProvider],
+    query: &str,
+) -> Vec<&'a ConfigurableProvider> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return presets.to_vec();
+    }
+    presets
+        .iter()
+        .copied()
+        .filter(|preset| {
+            preset.display_name.to_ascii_lowercase().contains(&needle)
+                || preset.provider.to_ascii_lowercase().contains(&needle)
+                || preset.settings_ns.to_ascii_lowercase().contains(&needle)
+                || preset
+                    .default_base_url
+                    .as_deref()
+                    .is_some_and(|url| url.to_ascii_lowercase().contains(&needle))
+        })
+        .collect()
 }
 
 /// Resolve the effective credential ref name for a credential field on a provider.
@@ -601,6 +931,7 @@ pub(super) fn collect_credential_refs(
     settings: &SettingsDescription,
     providers: &[ConfigurableProvider],
 ) -> Vec<String> {
+    let parsed_schemas = parse_namespace_schemas(settings);
     let mut refs = BTreeSet::new();
     for provider in providers {
         let Some(ns_view) = settings
@@ -610,7 +941,7 @@ pub(super) fn collect_credential_refs(
         else {
             continue;
         };
-        let Ok(root_schema) = SchemaNode::parse(&ns_view.schema) else {
+        let Some(root_schema) = parsed_schemas.get(&provider.settings_ns) else {
             continue;
         };
         let Some(sub_schema) = root_schema.resolve_path(&provider.settings_path) else {
@@ -636,13 +967,13 @@ pub(super) struct AddableDictTarget {
     pub(super) revision: u64,
 }
 
-#[must_use]
-pub(super) fn discover_addable_dict_targets(
+fn discover_addable_dict_targets_with_schemas(
     settings: &SettingsDescription,
+    parsed_schemas: &BTreeMap<String, SchemaNode>,
 ) -> Vec<AddableDictTarget> {
     let mut targets = Vec::new();
     for ns in &settings.namespaces {
-        let Ok(root) = SchemaNode::parse(&ns.schema) else {
+        let Some(root) = parsed_schemas.get(&ns.ns) else {
             continue;
         };
         for (dict_field, inner) in root.dict_containers() {
@@ -655,6 +986,13 @@ pub(super) fn discover_addable_dict_targets(
         }
     }
     targets
+}
+
+#[cfg(test)]
+#[must_use]
+fn discover_addable_dict_targets(settings: &SettingsDescription) -> Vec<AddableDictTarget> {
+    let parsed_schemas = parse_namespace_schemas(settings);
+    discover_addable_dict_targets_with_schemas(settings, &parsed_schemas)
 }
 
 /// Convert camelCase / `snake_case` schema keys into readable English labels.
@@ -774,6 +1112,13 @@ pub(super) enum NavSection {
     AddProvider,
 }
 
+/// Active sub-mode inside the 1-level `+ Add provider` detail pane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AddProviderMode {
+    Catalog,
+    Custom,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ProviderIssue {
     pub(super) provider: String,
@@ -878,6 +1223,7 @@ struct DiscoveryPanelState {
 #[allow(clippy::struct_excessive_bools)]
 struct ProviderFormDraft {
     is_new: bool,
+    catalog_preset_id: Option<String>,
     settings_ns: String,
     settings_path: Vec<String>,
     dict_field: Option<String>,
@@ -908,6 +1254,10 @@ struct ProviderFormDraft {
 }
 
 impl ProviderFormDraft {
+    fn is_custom_new(&self) -> bool {
+        self.is_new && self.catalog_preset_id.is_none()
+    }
+
     /// Compute the live effective credential reference from the current form inputs.
     ///
     /// Uses an explicitly typed override first, then any schema default, and otherwise
@@ -933,10 +1283,8 @@ impl ProviderFormDraft {
         {
             return Some(default_ref.to_owned());
         }
-        let live_provider_id = if self.is_new {
-            self.provider_id_input
-                .as_ref()
-                .map_or_default(|input| input.read(cx).value().trim().to_owned())
+        let live_provider_id = if let Some(input) = self.provider_id_input.as_ref() {
+            input.read(cx).value().trim().to_owned()
         } else {
             self.provider_id.clone()
         };
@@ -949,6 +1297,7 @@ impl fmt::Debug for ProviderFormDraft {
         formatter
             .debug_struct("ProviderFormDraft")
             .field("is_new", &self.is_new)
+            .field("catalog_preset_id", &self.catalog_preset_id)
             .field("settings_ns", &self.settings_ns)
             .field("settings_path", &self.settings_path)
             .field("provider_id", &self.provider_id)
@@ -989,12 +1338,21 @@ pub(super) struct ModelsSettingsPanel {
     loading: bool,
     saving: bool,
     snapshot: Option<ModelsSettingsSnapshot>,
+    /// Parsed `SchemaNode` cache keyed by namespace ID, rebuilt once per `apply_snapshot` so
+    /// per-frame renders never re-parse Schemastery graphs across dozens of catalog presets.
+    parsed_schemas: BTreeMap<String, SchemaNode>,
+    /// Dict containers capable of adding new providers, derived once per `apply_snapshot`.
+    addable_targets: Vec<AddableDictTarget>,
     load_error: Option<String>,
     selected: NavSection,
     pending_nav: Option<NavSection>,
     default_draft: Option<DefaultModelDraft>,
     provider_draft: Option<ProviderFormDraft>,
+    add_mode: AddProviderMode,
     add_target_index: usize,
+    selected_catalog_preset_id: Option<String>,
+    catalog_filter_input: Entity<InputState>,
+    _catalog_filter_sub: Subscription,
     /// Persistent masked password input shared across provider edits and creation.
     /// Always wiped (`set_masked(true)` + `set_value("")`) on save, discard, switch, or close.
     secret_input: Entity<InputState>,
@@ -1046,6 +1404,15 @@ impl ModelsSettingsPanel {
                 cx.notify();
             }
         });
+        let catalog_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter presets by name, ID, or endpoint…")
+        });
+        let catalog_filter_sub =
+            cx.subscribe(&catalog_filter_input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let this = Self {
             backend,
             tokens_provider,
@@ -1054,12 +1421,18 @@ impl ModelsSettingsPanel {
             loading: true,
             saving: false,
             snapshot: None,
+            parsed_schemas: BTreeMap::new(),
+            addable_targets: Vec::new(),
             load_error: None,
             selected: NavSection::DefaultModel,
             pending_nav: None,
             default_draft: None,
             provider_draft: None,
+            add_mode: AddProviderMode::Catalog,
             add_target_index: 0,
+            selected_catalog_preset_id: None,
+            catalog_filter_input,
+            _catalog_filter_sub: catalog_filter_sub,
             secret_input,
             _secret_sub: secret_sub,
             banner: None,
@@ -1226,6 +1599,65 @@ impl ModelsSettingsPanel {
             .and_then(|draft| draft.live_credential_ref(cx))
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn banner_text_for_test(&self) -> Option<&str> {
+        match self.banner.as_ref()? {
+            PanelBanner::Error(msg) | PanelBanner::Success(msg) => Some(msg.as_str()),
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn current_remove_hint_for_test(&self) -> Option<String> {
+        let draft = self.provider_draft.as_ref()?;
+        let snapshot = self.snapshot.as_ref()?;
+        let provider_entry = snapshot
+            .providers
+            .iter()
+            .find(|p| p.provider == draft.provider_id);
+        let source = provider_entry.map_or(ProviderSourceKind::Custom, classify_provider_source);
+        let action =
+            plan_provider_removal_credential(snapshot, &draft.provider_id, &self.parsed_schemas);
+        Some(provider_removal_hint(source, &action))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn add_mode(&self) -> AddProviderMode {
+        self.add_mode
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn catalog_filter_input(&self) -> Entity<InputState> {
+        self.catalog_filter_input.clone()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn selected_catalog_preset_id(&self) -> Option<&str> {
+        self.selected_catalog_preset_id.as_deref()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn configured_provider_ids(&self) -> Vec<String> {
+        self.sorted_providers()
+            .into_iter()
+            .map(|provider| provider.provider.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn dormant_catalog_provider_ids(&self) -> Vec<String> {
+        self.dormant_catalog_providers()
+            .into_iter()
+            .map(|provider| provider.provider.clone())
+            .collect()
+    }
+
     /// Fetch (or refresh) the Host settings, configurable providers, credentials, and model catalog.
     pub(super) fn reload_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_discovery();
@@ -1266,6 +1698,9 @@ impl ModelsSettingsPanel {
         cx: &mut Context<Self>,
     ) {
         self.default_draft = Some(DefaultModelDraft::from_snapshot(&snapshot));
+        self.parsed_schemas = parse_namespace_schemas(&snapshot.settings);
+        self.addable_targets =
+            discover_addable_dict_targets_with_schemas(&snapshot.settings, &self.parsed_schemas);
         self.snapshot = Some(snapshot);
         self.load_error = None;
         self.conflict = None;
@@ -1278,9 +1713,14 @@ impl ModelsSettingsPanel {
             }
             NavSection::Provider(provider_id) => {
                 let exists = self.snapshot.as_ref().is_some_and(|snap| {
-                    snap.providers
-                        .iter()
-                        .any(|provider| provider.provider == provider_id)
+                    snap.providers.iter().any(|provider| {
+                        provider.provider == provider_id
+                            && is_provider_configured_with_schemas(
+                                provider,
+                                snap,
+                                &self.parsed_schemas,
+                            )
+                    })
                 });
                 if exists {
                     self.rebuild_provider_draft(&provider_id, window, cx);
@@ -1392,6 +1832,10 @@ impl ModelsSettingsPanel {
         self.conflict = None;
         self.confirm_remove_provider = false;
         self.cancel_discovery();
+        self.selected_catalog_preset_id = None;
+        self.catalog_filter_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
         self.selected = target.clone();
         match target {
             NavSection::DefaultModel => {
@@ -1407,6 +1851,11 @@ impl ModelsSettingsPanel {
                 self.rebuild_provider_draft(&provider_id, window, cx);
             }
             NavSection::AddProvider => {
+                self.add_mode = if self.dormant_catalog_providers().is_empty() {
+                    AddProviderMode::Custom
+                } else {
+                    AddProviderMode::Catalog
+                };
                 self.rebuild_add_provider_draft(window, cx);
             }
         }
@@ -1444,23 +1893,106 @@ impl ModelsSettingsPanel {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return Vec::new();
         };
-        let mut providers: Vec<&ConfigurableProvider> = snapshot.providers.iter().collect();
+        let mut providers: Vec<&ConfigurableProvider> = snapshot
+            .providers
+            .iter()
+            .filter(|provider| {
+                is_provider_configured_with_schemas(provider, snapshot, &self.parsed_schemas)
+            })
+            .collect();
         providers.sort_by_key(|provider| {
             let status = self.provider_status(provider);
+            let is_singleton = provider.settings_path.is_empty();
             let rank = match status {
                 ProviderStatus::Error => 0u8,
-                ProviderStatus::Ready | ProviderStatus::Env => 1u8,
-                ProviderStatus::KeyMissing => {
-                    if provider.declared == Some(true) {
-                        2u8
+                ProviderStatus::Ready | ProviderStatus::Env => {
+                    if is_singleton {
+                        1u8
                     } else {
+                        2u8
+                    }
+                }
+                ProviderStatus::KeyMissing => {
+                    if is_singleton {
                         3u8
+                    } else {
+                        4u8
                     }
                 }
             };
-            (rank, provider.display_name.to_ascii_lowercase())
+            (
+                rank,
+                provider.display_name.to_ascii_lowercase(),
+                provider.provider.to_ascii_lowercase(),
+            )
         });
         providers
+    }
+
+    fn dormant_catalog_providers(&self) -> Vec<&ConfigurableProvider> {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return Vec::new();
+        };
+        if self.addable_targets.is_empty() {
+            return Vec::new();
+        }
+        let mut presets: Vec<&ConfigurableProvider> = snapshot
+            .providers
+            .iter()
+            .filter(|provider| {
+                !is_provider_configured_with_schemas(provider, snapshot, &self.parsed_schemas)
+                    && is_provider_in_addable_dict(provider, &self.addable_targets)
+            })
+            .collect();
+        presets.sort_by_key(|provider| {
+            (
+                provider.display_name.to_ascii_lowercase(),
+                provider.provider.to_ascii_lowercase(),
+            )
+        });
+        presets
+    }
+
+    fn switch_add_mode(
+        &mut self,
+        mode: AddProviderMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving || self.add_mode == mode {
+            return;
+        }
+        if mode == AddProviderMode::Catalog && self.dormant_catalog_providers().is_empty() {
+            return;
+        }
+        self.cancel_discovery();
+        self.clear_secret_draft(window, cx);
+        self.banner = None;
+        self.conflict = None;
+        self.add_mode = mode;
+        self.rebuild_add_provider_draft(window, cx);
+        cx.notify();
+    }
+
+    fn select_catalog_preset(
+        &mut self,
+        preset_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving {
+            return;
+        }
+        if self.selected_catalog_preset_id.as_deref() == Some(preset_id.as_str()) {
+            return;
+        }
+        self.cancel_discovery();
+        self.clear_secret_draft(window, cx);
+        self.banner = None;
+        self.conflict = None;
+        self.selected_catalog_preset_id = Some(preset_id);
+        self.rebuild_add_provider_draft(window, cx);
+        cx.notify();
     }
 
     fn provider_status(&self, provider: &ConfigurableProvider) -> ProviderStatus {
@@ -1499,17 +2031,7 @@ impl ModelsSettingsPanel {
 
     fn provider_credential_info(&self, provider: &ConfigurableProvider) -> Option<&CredentialInfo> {
         let snapshot = self.snapshot.as_ref()?;
-        let ns_view = snapshot
-            .settings
-            .namespaces
-            .iter()
-            .find(|ns| ns.ns == provider.settings_ns)?;
-        let root_schema = SchemaNode::parse(&ns_view.schema).ok()?;
-        let sub_schema = root_schema.resolve_path(&provider.settings_path)?;
-        let cred_field = sub_schema.credential_fields().into_iter().next()?;
-        let current_val = resolve_value_at_path(&ns_view.value, &provider.settings_path);
-        let reference = effective_credential_ref(&provider.provider, cred_field, current_val);
-        snapshot.credentials.get(&reference)
+        provider_credential_info_with_schemas(snapshot, provider, &self.parsed_schemas)
     }
 
     fn collect_issues(&self) -> Vec<ProviderIssue> {
@@ -1559,9 +2081,7 @@ impl ModelsSettingsPanel {
         for provider in self.sorted_providers() {
             items.push(NavSection::Provider(provider.provider.clone()));
         }
-        if let Some(snapshot) = self.snapshot.as_ref()
-            && !discover_addable_dict_targets(&snapshot.settings).is_empty()
-        {
+        if !self.addable_targets.is_empty() {
             items.push(NavSection::AddProvider);
         }
         items
@@ -1615,7 +2135,7 @@ impl ModelsSettingsPanel {
             self.provider_draft = None;
             return;
         };
-        let Ok(root_schema) = SchemaNode::parse(&ns_view.schema) else {
+        let Some(root_schema) = self.parsed_schemas.get(&provider.settings_ns) else {
             self.provider_draft = None;
             return;
         };
@@ -1631,6 +2151,7 @@ impl ModelsSettingsPanel {
 
         let draft = build_form_draft(
             false,
+            None,
             provider.settings_ns,
             provider.settings_path,
             None,
@@ -1646,33 +2167,98 @@ impl ModelsSettingsPanel {
     }
 
     fn rebuild_add_provider_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(snapshot) = self.snapshot.as_ref() else {
-            self.provider_draft = None;
-            return;
-        };
-        let targets = discover_addable_dict_targets(&snapshot.settings);
-        if targets.is_empty() {
+        if self.snapshot.is_none() {
             self.provider_draft = None;
             return;
         }
-        let target_index = self.add_target_index.min(targets.len() - 1);
-        self.add_target_index = target_index;
-        let target = &targets[target_index];
+        let dormant_empty = self.dormant_catalog_providers().is_empty();
+        if dormant_empty && self.add_mode == AddProviderMode::Catalog {
+            self.add_mode = AddProviderMode::Custom;
+            self.selected_catalog_preset_id = None;
+        }
 
-        let draft = build_form_draft(
-            true,
-            target.settings_ns.clone(),
-            vec![target.dict_field.clone()],
-            Some(target.dict_field.clone()),
-            String::new(),
-            target.item_schema.clone(),
-            target.revision,
-            Map::new(),
-            None,
-            window,
-            cx,
-        );
-        self.provider_draft = Some(draft);
+        match self.add_mode {
+            AddProviderMode::Catalog => {
+                let Some(preset_id) = self.selected_catalog_preset_id.clone() else {
+                    self.provider_draft = None;
+                    return;
+                };
+                let Some(preset) = self
+                    .dormant_catalog_providers()
+                    .into_iter()
+                    .find(|provider| provider.provider == preset_id)
+                    .cloned()
+                else {
+                    self.selected_catalog_preset_id = None;
+                    self.provider_draft = None;
+                    return;
+                };
+                let Some(snapshot) = self.snapshot.as_ref() else {
+                    self.provider_draft = None;
+                    return;
+                };
+                let Some(ns_view) = snapshot
+                    .settings
+                    .namespaces
+                    .iter()
+                    .find(|ns| ns.ns == preset.settings_ns)
+                    .cloned()
+                else {
+                    self.provider_draft = None;
+                    return;
+                };
+                let Some(root_schema) = self.parsed_schemas.get(&preset.settings_ns) else {
+                    self.provider_draft = None;
+                    return;
+                };
+                let Some(sub_schema) = root_schema.resolve_path(&preset.settings_path).cloned()
+                else {
+                    self.provider_draft = None;
+                    return;
+                };
+                let dict_field = preset.settings_path.first().cloned();
+                let draft = build_form_draft(
+                    true,
+                    Some(preset.provider.clone()),
+                    preset.settings_ns,
+                    preset.settings_path,
+                    dict_field,
+                    preset.provider,
+                    sub_schema,
+                    ns_view.revision,
+                    Map::new(),
+                    preset.default_base_url.as_deref(),
+                    window,
+                    cx,
+                );
+                self.provider_draft = Some(draft);
+            }
+            AddProviderMode::Custom => {
+                if self.snapshot.is_none() || self.addable_targets.is_empty() {
+                    self.provider_draft = None;
+                    return;
+                }
+                let target_index = self.add_target_index.min(self.addable_targets.len() - 1);
+                self.add_target_index = target_index;
+                let target = self.addable_targets[target_index].clone();
+
+                let draft = build_form_draft(
+                    true,
+                    None,
+                    target.settings_ns,
+                    vec![target.dict_field.clone()],
+                    Some(target.dict_field),
+                    String::new(),
+                    target.item_schema,
+                    target.revision,
+                    Map::new(),
+                    None,
+                    window,
+                    cx,
+                );
+                self.provider_draft = Some(draft);
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1767,12 +2353,9 @@ impl ModelsSettingsPanel {
         self.banner = None;
         self.conflict = None;
 
-        // Validate provider ID when creating a new dict entry.
-        let effective_provider_id = if draft.is_new {
-            let id = draft
-                .provider_id_input
-                .as_ref()
-                .map_or_default(|input| input.read(cx).value().trim().to_owned());
+        // Validate provider ID when creating a new custom dict entry.
+        let effective_provider_id = if let Some(id_input) = draft.provider_id_input.as_ref() {
+            let id = id_input.read(cx).value().trim().to_owned();
             if id.is_empty() {
                 draft.field_errors.insert(
                     "__provider_id__".to_owned(),
@@ -1786,15 +2369,22 @@ impl ModelsSettingsPanel {
                     "__provider_id__".to_owned(),
                     "Use letters, numbers, hyphens, dots, or underscores.".to_owned(),
                 );
-            } else if self
-                .snapshot
-                .as_ref()
-                .is_some_and(|snap| snap.providers.iter().any(|p| p.provider == id))
-            {
-                draft.field_errors.insert(
-                    "__provider_id__".to_owned(),
-                    format!("Provider \"{id}\" already exists."),
-                );
+            } else if let Some(already_configured) = self.snapshot.as_ref().and_then(|snap| {
+                snap.providers
+                    .iter()
+                    .find(|p| p.provider == id)
+                    .map(|p| is_provider_configured_with_schemas(p, snap, &self.parsed_schemas))
+            }) {
+                let message = if already_configured {
+                    format!("Provider \"{id}\" already exists.")
+                } else {
+                    format!(
+                        "Provider \"{id}\" is in the Built-in catalog. Enable it from Built-in catalog instead."
+                    )
+                };
+                draft
+                    .field_errors
+                    .insert("__provider_id__".to_owned(), message);
             }
             id
         } else {
@@ -2036,9 +2626,10 @@ impl ModelsSettingsPanel {
         }
 
         let is_new = draft.is_new;
+        let is_catalog_preset = draft.catalog_preset_id.is_some();
         let settings_ns = draft.settings_ns.clone();
         let revision = draft.revision;
-        let target_path = if is_new {
+        let target_path = if draft.is_custom_new() {
             let dict_field = draft
                 .dict_field
                 .clone()
@@ -2155,8 +2746,14 @@ impl ModelsSettingsPanel {
                     }
                     this.saving = false;
                     this.clear_secret_draft(window, cx);
+                    this.selected_catalog_preset_id = None;
+                    this.catalog_filter_input.update(cx, |state, cx| {
+                        state.set_value("", window, cx);
+                    });
                     this.selected = NavSection::Provider(next_provider_id);
-                    this.banner = Some(PanelBanner::Success(if is_new {
+                    this.banner = Some(PanelBanner::Success(if is_catalog_preset {
+                        "Provider enabled.".to_owned()
+                    } else if is_new {
                         "Provider created.".to_owned()
                     } else {
                         "Changes saved.".to_owned()
@@ -2227,12 +2824,27 @@ impl ModelsSettingsPanel {
         let settings_ns = draft.settings_ns.clone();
         let path = draft.settings_path.clone();
         let revision = draft.revision;
+        let is_catalog_preset = self.snapshot.as_ref().is_some_and(|snap| {
+            snap.providers
+                .iter()
+                .find(|entry| entry.provider == draft.provider_id)
+                .is_some_and(|entry| {
+                    classify_provider_source(entry) == ProviderSourceKind::CatalogPreset
+                })
+        });
+        let cred_action = self
+            .snapshot
+            .as_ref()
+            .map_or(ProviderRemovalCredentialAction::None, |snap| {
+                plan_provider_removal_credential(snap, &draft.provider_id, &self.parsed_schemas)
+            });
 
         self.clear_secret_draft(window, cx);
         self.saving = true;
         self.confirm_remove_provider = false;
         self.banner = None;
         let generation = self.next_active_generation();
+        let backend = Rc::clone(&self.backend);
         let task = self.backend.mutate_settings(
             settings_ns.clone(),
             vec![SettingsPathOp::Unset { path }],
@@ -2241,25 +2853,44 @@ impl ModelsSettingsPanel {
         );
         let window_handle = window.window_handle();
         self.active_task = Some(cx.spawn(async move |this, cx| {
-            let result = task.await;
+            if let Err(error) = task.await {
+                let _ = window_handle.update(cx, |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.active_task_generation != generation {
+                            return;
+                        }
+                        this.saving = false;
+                        this.handle_mutation_error(&settings_ns, &error);
+                        cx.notify();
+                    });
+                });
+                return;
+            }
+
+            // If this provider owned an unshared file-backed credential, unset it now so
+            // removing a built-in catalog preset cleanly returns it to `Built-in catalog`
+            // without leaving an orphan key in `credentials.yaml`.
+            let unset_result =
+                if let ProviderRemovalCredentialAction::UnsetFileCredential(ref cred_ref) =
+                    cred_action
+                {
+                    let cred_task = cx.update(|cx| backend.unset_credential(cred_ref.clone(), cx));
+                    Some(cred_task.await)
+                } else {
+                    None
+                };
+            let banner = provider_removal_banner(is_catalog_preset, &cred_action, unset_result);
+
             let _ = window_handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
                     if this.active_task_generation != generation {
                         return;
                     }
                     this.saving = false;
-                    match result {
-                        Ok(_) => {
-                            this.selected = NavSection::DefaultModel;
-                            this.provider_draft = None;
-                            this.banner =
-                                Some(PanelBanner::Success("Provider removed.".to_owned()));
-                            this.reload_snapshot(window, cx);
-                        }
-                        Err(error) => {
-                            this.handle_mutation_error(&settings_ns, &error);
-                        }
-                    }
+                    this.selected = NavSection::DefaultModel;
+                    this.provider_draft = None;
+                    this.banner = Some(banner);
+                    this.reload_snapshot(window, cx);
                     cx.notify();
                 });
             });
@@ -2278,14 +2909,11 @@ impl ModelsSettingsPanel {
         if draft.discovery.loading {
             return;
         }
-        let provider_id = if draft.is_new {
-            draft
-                .provider_id_input
-                .as_ref()
-                .map(|input| input.read(cx).value().trim().to_owned())
-                .filter(|s| !s.is_empty())
+        let provider_id = if let Some(input) = draft.provider_id_input.as_ref() {
+            let trimmed = input.read(cx).value().trim().to_owned();
+            (!trimmed.is_empty()).then_some(trimmed)
         } else {
-            Some(draft.provider_id.clone())
+            (!draft.provider_id.is_empty()).then_some(draft.provider_id.clone())
         };
         let base_url = draft
             .text_inputs
@@ -2449,10 +3077,7 @@ impl ModelsSettingsPanel {
     fn render_nav_rail(&self, tokens: &ResolvedTokens, cx: &mut Context<Self>) -> impl IntoElement {
         let issues = self.collect_issues();
         let providers = self.sorted_providers();
-        let addable = self
-            .snapshot
-            .as_ref()
-            .is_some_and(|snap| !discover_addable_dict_targets(&snap.settings).is_empty());
+        let addable = !self.addable_targets.is_empty();
         let default_summary = self.default_model_summary();
 
         let default_selected = self.selected == NavSection::DefaultModel;
@@ -2613,7 +3238,7 @@ impl ModelsSettingsPanel {
                                 .py_2()
                                 .text_size(tokens.metis.metadata_font_size)
                                 .text_color(tokens.projected.muted_foreground)
-                                .child("No providers discovered."),
+                                .child("No providers configured."),
                         )
                     })
                     .children(providers.into_iter().map(|provider| {
@@ -2765,9 +3390,8 @@ impl ModelsSettingsPanel {
             match &self.selected {
                 NavSection::DefaultModel => self.render_default_model_body(tokens, cx),
                 NavSection::Issues => self.render_issues_body(tokens, cx),
-                NavSection::Provider(_) | NavSection::AddProvider => {
-                    self.render_provider_form_body(tokens, cx)
-                }
+                NavSection::Provider(_) => self.render_provider_form_body(tokens, cx),
+                NavSection::AddProvider => self.render_add_provider_body(tokens, cx),
             }
         };
 
@@ -2776,14 +3400,30 @@ impl ModelsSettingsPanel {
             NavSection::DefaultModel | NavSection::Provider(_) | NavSection::AddProvider
         ) && self.snapshot.is_some();
 
+        let catalog_preset_ready = self.selected == NavSection::AddProvider
+            && self.add_mode == AddProviderMode::Catalog
+            && self
+                .provider_draft
+                .as_ref()
+                .is_some_and(|draft| draft.catalog_preset_id.is_some());
+
         let primary_label = match &self.selected {
-            NavSection::AddProvider => {
-                if self.saving {
-                    "Creating…"
-                } else {
-                    "Create provider"
+            NavSection::AddProvider => match self.add_mode {
+                AddProviderMode::Catalog => {
+                    if self.saving {
+                        "Enabling…"
+                    } else {
+                        "Enable provider"
+                    }
                 }
-            }
+                AddProviderMode::Custom => {
+                    if self.saving {
+                        "Creating…"
+                    } else {
+                        "Create provider"
+                    }
+                }
+            },
             _ => {
                 if self.saving {
                     "Saving…"
@@ -2793,7 +3433,7 @@ impl ModelsSettingsPanel {
             }
         };
 
-        let can_save = !self.saving && !offline && !read_only && dirty;
+        let can_save = !self.saving && !offline && !read_only && (dirty || catalog_preset_ready);
 
         div()
             .id("models-settings-detail-pane")
@@ -3061,12 +3701,9 @@ impl ModelsSettingsPanel {
         let catalog_models = &snapshot.catalog.models;
 
         // Check if agent-default-model schema includes `reasoningEffort`.
-        let schema_supports_effort = snapshot
-            .settings
-            .namespaces
-            .iter()
-            .find(|ns| ns.ns == DEFAULT_MODEL_NS)
-            .and_then(|ns| SchemaNode::parse(&ns.schema).ok())
+        let schema_supports_effort = self
+            .parsed_schemas
+            .get(DEFAULT_MODEL_NS)
             .and_then(|node| {
                 node.object_fields()
                     .map(|fields| fields.iter().any(|f| f.key == "reasoningEffort"))
@@ -3116,6 +3753,7 @@ impl ModelsSettingsPanel {
                     .into_iter()
                     .next()
                     .map(|p| p.provider.clone());
+                let can_add = !self.addable_targets.is_empty();
                 col.child(
                     div()
                         .id("models-default-empty")
@@ -3139,24 +3777,46 @@ impl ModelsSettingsPanel {
                                 .text_size(tokens.metis.metadata_font_size)
                                 .text_color(tokens.metis.foreground_secondary)
                                 .child(
-                                    "Select a provider on the left to add an API key, or add a custom OpenAI-compatible provider.",
+                                    "Select a provider on the left to add an API key, or use + Add provider to enable a built-in preset or custom endpoint.",
                                 ),
                         )
-                        .when_some(first_provider, |box_div, provider_id| {
+                        .when(first_provider.is_some() || can_add, |box_div| {
                             box_div.child(
-                                div().flex().flex_wrap().gap_2().child(
-                                    Button::new("models-empty-configure-first")
-                                        .small()
-                                        .label("Configure a provider")
-                                        .disabled(self.saving)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.request_nav_select(
-                                                NavSection::Provider(provider_id.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                ),
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .when_some(first_provider, |row, provider_id| {
+                                        row.child(
+                                            Button::new("models-empty-configure-first")
+                                                .small()
+                                                .label("Configure a provider")
+                                                .disabled(self.saving)
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.request_nav_select(
+                                                        NavSection::Provider(provider_id.clone()),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    })
+                                    .when(can_add && !read_only, |row| {
+                                        row.child(
+                                            Button::new("models-empty-add-provider")
+                                                .small()
+                                                .ghost()
+                                                .label("Add provider")
+                                                .disabled(self.saving)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.request_nav_select(
+                                                        NavSection::AddProvider,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    }),
                             )
                         }),
                 )
@@ -3470,67 +4130,132 @@ impl ModelsSettingsPanel {
     // Detail View: Generic Schema-Driven Provider / Add Provider Form
     // -----------------------------------------------------------------------
 
-    #[allow(clippy::too_many_lines)]
-    fn render_provider_form_body(
-        &self,
+    fn render_metadata_pill(
+        id: String,
+        text: impl Into<gpui_kit::SharedString>,
+        font_size: gpui_kit::Pixels,
+        text_color: gpui_kit::Hsla,
         tokens: &ResolvedTokens,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .test_support()
+            .px_2()
+            .py_0p5()
+            .rounded(tokens.projected.radius)
+            .bg(tokens.metis.code_surface)
+            .text_size(font_size)
+            .text_color(text_color)
+            .child(text.into())
+    }
+
+    fn render_provider_metadata_header(
+        id_prefix: &'static str,
+        heading: String,
+        provider_id: &str,
+        settings_ns: &str,
+        source: ProviderSourceKind,
+        endpoint: Option<(&'static str, String)>,
+        tokens: &ResolvedTokens,
+    ) -> AnyElement {
+        let show_distinct_id = !provider_id.is_empty() && heading != provider_id;
+        div()
+            .id(format!("{id_prefix}-header"))
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pb_2()
+            .border_b_1()
+            .border_color(tokens.metis.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_size(tokens.projected.font_size)
+                                    .child(heading),
+                            )
+                            .when(show_distinct_id, |row| {
+                                row.child(Self::render_metadata_pill(
+                                    format!("{id_prefix}-readonly-id"),
+                                    provider_id.to_owned(),
+                                    tokens.projected.mono_font_size,
+                                    tokens.metis.foreground_secondary,
+                                    tokens,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(Self::render_metadata_pill(
+                                format!("{id_prefix}-source-badge"),
+                                source.label(),
+                                tokens.metis.metadata_font_size,
+                                tokens.metis.foreground_secondary,
+                                tokens,
+                            ))
+                            .child(Self::render_metadata_pill(
+                                format!("{id_prefix}-namespace"),
+                                settings_ns.to_owned(),
+                                tokens.projected.mono_font_size,
+                                tokens.projected.muted_foreground,
+                                tokens,
+                            )),
+                    ),
+            )
+            .when_some(endpoint, |col, (label, url)| {
+                col.child(
+                    div()
+                        .id(format!("{id_prefix}-endpoint"))
+                        .test_support()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.projected.muted_foreground)
+                                .child(format!("{label}:")),
+                        )
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .text_size(tokens.projected.mono_font_size)
+                                .text_color(tokens.metis.foreground_secondary)
+                                .child(url),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_provider_draft_sections(
+        &self,
+        draft: &ProviderFormDraft,
+        tokens: &ResolvedTokens,
+        read_only: bool,
+        offline: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(draft) = self.provider_draft.as_ref() else {
-            return div()
-                .text_color(tokens.metis.foreground_secondary)
-                .child("Select a provider from the list.")
-                .into_any_element();
-        };
-        let read_only = self.is_read_only(cx);
-        let offline = self.is_offline(cx);
-        let snapshot = self.snapshot.as_ref();
-
-        let provider_entry = if draft.is_new {
-            None
-        } else {
-            snapshot.and_then(|snap| {
-                snap.providers
-                    .iter()
-                    .find(|p| p.provider == draft.provider_id)
-            })
-        };
-
-        let heading = if draft.is_new {
-            "Add Provider".to_owned()
-        } else {
-            provider_entry.map_or_else(
-                || draft.provider_id.clone(),
-                |entry| entry.display_name.clone(),
-            )
-        };
-
-        let provider_error = provider_entry.and_then(|entry| {
-            entry.error.clone().or_else(|| {
-                snapshot.and_then(|snap| {
-                    snap.catalog
-                        .failures
-                        .iter()
-                        .find(|f| f.provider == entry.provider)
-                        .map(|f| f.reason.clone())
-                })
-            })
-        });
-
-        let can_remove = !draft.is_new
-            && !draft.settings_path.is_empty()
-            && snapshot.is_some_and(|snap| {
-                snap.settings
-                    .namespaces
-                    .iter()
-                    .find(|ns| ns.ns == draft.settings_ns)
-                    .is_some_and(|ns| is_user_declared_dict_entry(ns, &draft.settings_path))
-            });
-
-        let addable_targets =
-            snapshot.map_or_default(|snap| discover_addable_dict_targets(&snap.settings));
-
         let fields = draft.schema.object_fields().unwrap_or(&[]);
+        let is_custom_new = draft.is_custom_new();
 
         // Classify primary vs advanced fields strictly by schema structure/roles.
         let mut primary_non_cred_fields = Vec::new();
@@ -3545,7 +4270,7 @@ impl ModelsSettingsPanel {
                 continue;
             }
             let is_primary = field.key == "displayName"
-                || (draft.is_new && matches!(field.key.as_str(), "baseURL" | "api"));
+                || (is_custom_new && matches!(field.key.as_str(), "baseURL" | "api"));
             if is_primary {
                 primary_non_cred_fields.push(field);
             } else if is_editable_schema_field(&field.schema) {
@@ -3596,43 +4321,94 @@ impl ModelsSettingsPanel {
         });
 
         div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .children(credential_section)
+            .children(
+                primary_non_cred_fields
+                    .iter()
+                    .map(|field| Self::render_generic_field(draft, field, tokens, read_only, cx)),
+            )
+            .children(models_section)
+            .children(advanced_section)
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_provider_form_body(
+        &self,
+        tokens: &ResolvedTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(draft) = self.provider_draft.as_ref() else {
+            return div()
+                .text_color(tokens.metis.foreground_secondary)
+                .child("Select a provider from the list.")
+                .into_any_element();
+        };
+        let read_only = self.is_read_only(cx);
+        let offline = self.is_offline(cx);
+        let snapshot = self.snapshot.as_ref();
+
+        let provider_entry = snapshot.and_then(|snap| {
+            snap.providers
+                .iter()
+                .find(|p| p.provider == draft.provider_id)
+        });
+
+        let heading = provider_entry.map_or_else(
+            || draft.provider_id.clone(),
+            |entry| entry.display_name.clone(),
+        );
+        let provider_source =
+            provider_entry.map_or(ProviderSourceKind::Custom, classify_provider_source);
+        let endpoint = endpoint_for_draft(
+            draft,
+            provider_entry.and_then(|entry| entry.default_base_url.as_deref()),
+            cx,
+        );
+
+        let provider_error = provider_entry.and_then(|entry| {
+            entry.error.clone().or_else(|| {
+                snapshot.and_then(|snap| {
+                    snap.catalog
+                        .failures
+                        .iter()
+                        .find(|f| f.provider == entry.provider)
+                        .map(|f| f.reason.clone())
+                })
+            })
+        });
+
+        let can_remove = !draft.is_new
+            && snapshot.is_some_and(|snap| {
+                snap.settings
+                    .namespaces
+                    .iter()
+                    .find(|ns| ns.ns == draft.settings_ns)
+                    .is_some_and(|ns| is_removable_dict_entry(ns, &draft.settings_path))
+            });
+        let removal_cred_action = snapshot.map_or(ProviderRemovalCredentialAction::None, |snap| {
+            plan_provider_removal_credential(snap, &draft.provider_id, &self.parsed_schemas)
+        });
+        let remove_hint = provider_removal_hint(provider_source, &removal_cred_action);
+
+        div()
             .id("models-provider-form")
             .test_support()
             .flex()
             .flex_col()
             .gap_4()
-            // Title row
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(tokens.metis.border_subtle)
-                    .child(
-                        div()
-                            .font_semibold()
-                            .text_size(tokens.projected.font_size)
-                            .child(heading),
-                    )
-                    .when(!draft.is_new, |row| {
-                        row.child(
-                            div()
-                                .id("models-provider-readonly-id")
-                                .test_support()
-                                .px_2()
-                                .py_1()
-                                .rounded(tokens.projected.radius)
-                                .bg(tokens.metis.code_surface)
-                                .text_size(tokens.projected.mono_font_size)
-                                .text_color(tokens.metis.foreground_secondary)
-                                .child(draft.provider_id.clone()),
-                        )
-                    }),
-            )
+            .child(Self::render_provider_metadata_header(
+                "models-provider",
+                heading,
+                &draft.provider_id,
+                &draft.settings_ns,
+                provider_source,
+                endpoint,
+                tokens,
+            ))
             // Provider-level error banner
             .when_some(provider_error, |col, err| {
                 col.child(
@@ -3649,82 +4425,8 @@ impl ModelsSettingsPanel {
                         .child(err),
                 )
             })
-            // Namespace selector when >1 dict container namespace exists in Add mode
-            .when(draft.is_new && addable_targets.len() > 1, |col| {
-                col.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(tokens.metis.metadata_font_size)
-                                .text_color(tokens.projected.muted_foreground)
-                                .child("TARGET NAMESPACE"),
-                        )
-                        .child(div().flex().flex_wrap().gap_2().children(
-                            addable_targets.iter().enumerate().map(|(idx, target)| {
-                                Button::new(format!("models-add-target-{idx}"))
-                                    .small()
-                                    .label(target.settings_ns.clone())
-                                    .selected(idx == self.add_target_index)
-                                    .disabled(read_only || self.saving)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if this.saving {
-                                            return;
-                                        }
-                                        this.cancel_discovery();
-                                        this.add_target_index = idx;
-                                        this.clear_secret_draft(window, cx);
-                                        this.rebuild_add_provider_draft(window, cx);
-                                        cx.notify();
-                                    }))
-                            }),
-                        )),
-                )
-            })
-            // Provider ID input in Add mode
-            .when_some(draft.provider_id_input.as_ref(), |col, id_input| {
-                let err = draft.field_errors.get("__provider_id__").cloned();
-                col.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            Label::new("Provider ID")
-                                .text_size(tokens.metis.metadata_font_size)
-                                .text_color(tokens.metis.foreground_secondary),
-                        )
-                        .child(
-                            Input::new(id_input)
-                                .id("models-add-provider-id")
-                                .aria_label("Provider ID")
-                                .disabled(read_only),
-                        )
-                        .when_some(err, |field_col, err_text| {
-                            field_col.child(
-                                div()
-                                    .text_size(tokens.metis.metadata_font_size)
-                                    .text_color(tokens.metis.status_info)
-                                    .child(err_text),
-                            )
-                        }),
-                )
-            })
-            // Primary API Key section
-            .children(credential_section)
-            // Primary schema fields (e.g. displayName, and baseURL/api in Add mode)
-            .children(
-                primary_non_cred_fields
-                    .iter()
-                    .map(|field| Self::render_generic_field(draft, field, tokens, read_only, cx)),
-            )
-            // Models section (generic: present whenever schema defines `models: array(object)`)
-            .children(models_section)
-            // Advanced collapsible section
-            .children(advanced_section)
-            // Remove provider section (generic: only for user-declared entries in a dict container)
+            .child(self.render_provider_draft_sections(draft, tokens, read_only, offline, cx))
+            // Remove provider section (generic: any configured dict-backed entry in Host settings)
             .when(can_remove, |col| {
                 col.child(
                     div()
@@ -3738,11 +4440,11 @@ impl ModelsSettingsPanel {
                         .gap_2()
                         .child(
                             div()
+                                .id("models-remove-hint")
+                                .test_support()
                                 .text_size(tokens.metis.metadata_font_size)
                                 .text_color(tokens.projected.muted_foreground)
-                                .child(
-                                    "Remove this user-defined provider entry from Host settings.",
-                                ),
+                                .child(remove_hint),
                         )
                         .child(if self.confirm_remove_provider {
                             div()
@@ -3784,6 +4486,437 @@ impl ModelsSettingsPanel {
                         }),
                 )
             })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_add_provider_body(
+        &self,
+        tokens: &ResolvedTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let read_only = self.is_read_only(cx);
+        let offline = self.is_offline(cx);
+        let dormant_presets = self.dormant_catalog_providers();
+        let has_catalog = !dormant_presets.is_empty();
+
+        div()
+            .id("models-provider-form")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_4()
+            // Title row
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(tokens.metis.border_subtle)
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_size(tokens.projected.font_size)
+                            .child("Add Provider"),
+                    )
+                    .when(has_catalog, |col| {
+                        let catalog_label = format!("Built-in catalog ({})", dormant_presets.len());
+                        col.child(
+                            div()
+                                .id("models-add-mode-switch")
+                                .test_support()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("models-add-mode-catalog")
+                                        .small()
+                                        .label(catalog_label)
+                                        .selected(self.add_mode == AddProviderMode::Catalog)
+                                        .disabled(self.saving)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.switch_add_mode(
+                                                AddProviderMode::Catalog,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("models-add-mode-custom")
+                                        .small()
+                                        .label("Custom provider")
+                                        .selected(self.add_mode == AddProviderMode::Custom)
+                                        .disabled(self.saving)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.switch_add_mode(
+                                                AddProviderMode::Custom,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                if has_catalog && self.add_mode == AddProviderMode::Catalog {
+                    self.render_catalog_mode_body(&dormant_presets, tokens, read_only, offline, cx)
+                } else {
+                    self.render_custom_add_mode_body(
+                        &self.addable_targets,
+                        tokens,
+                        read_only,
+                        offline,
+                        cx,
+                    )
+                },
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_catalog_mode_body(
+        &self,
+        dormant_presets: &[&ConfigurableProvider],
+        tokens: &ResolvedTokens,
+        read_only: bool,
+        offline: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let query = self.catalog_filter_input.read(cx).value().to_string();
+        let filtered = filter_catalog_presets(dormant_presets, &query);
+        let total_filtered = filtered.len();
+
+        let mut visible: Vec<&ConfigurableProvider> = filtered
+            .iter()
+            .copied()
+            .take(CATALOG_PRESET_VISIBLE_LIMIT)
+            .collect();
+        if let Some(selected_id) = self.selected_catalog_preset_id.as_deref()
+            && !visible.iter().any(|p| p.provider == selected_id)
+            && let Some(selected_preset) =
+                filtered.iter().copied().find(|p| p.provider == selected_id)
+        {
+            if visible.len() == CATALOG_PRESET_VISIBLE_LIMIT {
+                visible.pop();
+            }
+            visible.push(selected_preset);
+        }
+
+        let selection = tokens.projected.selection;
+        let ring = tokens.projected.ring;
+        let selected_preset = self.selected_catalog_preset_id.as_deref().and_then(|id| {
+            dormant_presets
+                .iter()
+                .copied()
+                .find(|preset| preset.provider == id)
+        });
+
+        div()
+            .id("models-catalog-view")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                Input::new(&self.catalog_filter_input)
+                    .id("models-catalog-filter")
+                    .aria_label("Filter built-in catalog presets")
+                    .disabled(self.saving),
+            )
+            // Bounded preset list rendered directly in the single right-pane scroll container (LAY-01).
+            .when(visible.is_empty(), |col| {
+                col.child(
+                    div()
+                        .id("models-catalog-empty")
+                        .test_support()
+                        .p_3()
+                        .rounded(tokens.projected.radius)
+                        .bg(tokens.metis.code_surface)
+                        .border_1()
+                        .border_color(tokens.metis.border_subtle)
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.metis.foreground_secondary)
+                        .child("No matching built-in presets. Try another search or switch to Custom provider."),
+                )
+            })
+            .when(!visible.is_empty(), |col| {
+                col.child(div().flex().flex_col().gap_1().children(visible.iter().map(
+                    |preset| {
+                        let preset_id = preset.provider.clone();
+                        let is_selected = self.selected_catalog_preset_id.as_deref()
+                            == Some(preset.provider.as_str());
+                        let show_id_pill = preset.display_name != preset.provider;
+                        let endpoint = preset
+                            .default_base_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let a11y_label = match endpoint.as_deref() {
+                            Some(url) => format!("{} ({url})", preset.display_name),
+                            None => preset.display_name.clone(),
+                        };
+
+                        BaseButton::new(format!("models-catalog-preset-{preset_id}"))
+                            .accessibility_label(a11y_label)
+                            .selected(is_selected)
+                            .disabled(self.saving)
+                            .when(!self.saving, Styled::cursor_pointer)
+                            .w_full()
+                            .min_h(px(NAV_ITEM_MIN_HEIGHT))
+                            .px_3()
+                            .py_1()
+                            .rounded(tokens.projected.radius)
+                            .border_1()
+                            .border_color(if is_selected {
+                                tokens.projected.border
+                            } else {
+                                tokens.metis.border_subtle
+                            })
+                            .when(is_selected, |row| row.bg(selection))
+                            .hover(move |style| style.bg(selection))
+                            .focus_visible(move |style| {
+                                let mut style = style.bg(selection);
+                                style.box_shadow.get_or_insert_default().push(BoxShadow {
+                                    color: ring,
+                                    offset: Point::default(),
+                                    blur_radius: px(FOCUS_RING_BLUR),
+                                    spread_radius: px(FOCUS_RING_SPREAD),
+                                    inset: false,
+                                });
+                                style
+                            })
+                            .flex_col()
+                            .items_start()
+                            .gap_0p5()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_catalog_preset(preset_id.clone(), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(tokens.projected.font_size)
+                                                    .text_color(tokens.projected.foreground)
+                                                    .when(is_selected, StyledExt::font_semibold)
+                                                    .child(preset.display_name.clone()),
+                                            )
+                                            .when(show_id_pill, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px_1()
+                                                        .rounded(tokens.projected.radius)
+                                                        .bg(tokens.metis.code_surface)
+                                                        .text_size(tokens.projected.mono_font_size)
+                                                        .text_color(
+                                                            tokens.metis.foreground_secondary,
+                                                        )
+                                                        .child(preset.provider.clone()),
+                                                )
+                                            }),
+                                    )
+                                    .child(if is_selected {
+                                        div()
+                                            .text_size(tokens.metis.metadata_font_size)
+                                            .text_color(tokens.metis.status_info)
+                                            .child("Selected")
+                                    } else {
+                                        div()
+                                            .text_size(tokens.metis.metadata_font_size)
+                                            .text_color(tokens.projected.muted_foreground)
+                                            .child(preset.settings_ns.clone())
+                                    }),
+                            )
+                            .when_some(endpoint, |row, url| {
+                                row.child(
+                                    div()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .text_size(tokens.projected.mono_font_size)
+                                        .text_color(tokens.projected.muted_foreground)
+                                        .child(url),
+                                )
+                            })
+                    },
+                )))
+            })
+            .when(total_filtered > visible.len(), |col| {
+                let caption = if query.trim().is_empty() {
+                    format!(
+                        "Showing {} of {} presets — type to filter by name, ID, or endpoint.",
+                        visible.len(),
+                        total_filtered
+                    )
+                } else {
+                    format!(
+                        "Showing {} of {} matching presets — refine search to narrow.",
+                        visible.len(),
+                        total_filtered
+                    )
+                };
+                col.child(
+                    div()
+                        .id("models-catalog-truncated-hint")
+                        .test_support()
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.projected.muted_foreground)
+                        .child(caption),
+                )
+            })
+            // In-place configuration form for the selected preset (strictly 1-level, zero drill-down).
+            .child(
+                if let (Some(preset), Some(draft)) = (
+                    selected_preset,
+                    self.provider_draft
+                        .as_ref()
+                        .filter(|d| d.catalog_preset_id.is_some()),
+                ) {
+                    let endpoint =
+                        endpoint_for_draft(draft, preset.default_base_url.as_deref(), cx);
+                    div()
+                        .id("models-catalog-selected-form")
+                        .test_support()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(tokens.metis.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(Self::render_provider_metadata_header(
+                            "models-catalog-selected",
+                            preset.display_name.clone(),
+                            &preset.provider,
+                            &preset.settings_ns,
+                            ProviderSourceKind::CatalogPreset,
+                            endpoint,
+                            tokens,
+                        ))
+                        .child(
+                            self.render_provider_draft_sections(
+                                draft, tokens, read_only, offline, cx,
+                            ),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("models-catalog-select-prompt")
+                        .test_support()
+                        .p_3()
+                        .rounded(tokens.projected.radius)
+                        .bg(tokens.metis.code_surface)
+                        .border_1()
+                        .border_color(tokens.metis.border_subtle)
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.metis.foreground_secondary)
+                        .child("Select a built-in provider preset above to enter an API key and enable it on this Host.")
+                        .into_any_element()
+                },
+            )
+            .into_any_element()
+    }
+
+    fn render_custom_add_mode_body(
+        &self,
+        addable_targets: &[AddableDictTarget],
+        tokens: &ResolvedTokens,
+        read_only: bool,
+        offline: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(draft) = self.provider_draft.as_ref() else {
+            return div()
+                .text_color(tokens.metis.foreground_secondary)
+                .child("No addable provider namespaces are available on this Host.")
+                .into_any_element();
+        };
+
+        div()
+            .id("models-custom-add-view")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_4()
+            // Namespace selector when >1 dict container namespace exists in Custom Add mode
+            .when(addable_targets.len() > 1, |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.projected.muted_foreground)
+                                .child("TARGET NAMESPACE"),
+                        )
+                        .child(div().flex().flex_wrap().gap_2().children(
+                            addable_targets.iter().enumerate().map(|(idx, target)| {
+                                Button::new(format!("models-add-target-{idx}"))
+                                    .small()
+                                    .label(target.settings_ns.clone())
+                                    .selected(idx == self.add_target_index)
+                                    .disabled(read_only || self.saving)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.saving {
+                                            return;
+                                        }
+                                        this.cancel_discovery();
+                                        this.add_target_index = idx;
+                                        this.clear_secret_draft(window, cx);
+                                        this.rebuild_add_provider_draft(window, cx);
+                                        cx.notify();
+                                    }))
+                            }),
+                        )),
+                )
+            })
+            // Provider ID input in Custom Add mode
+            .when_some(draft.provider_id_input.as_ref(), |col, id_input| {
+                let err = draft.field_errors.get("__provider_id__").cloned();
+                col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            Label::new("Provider ID")
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.metis.foreground_secondary),
+                        )
+                        .child(
+                            Input::new(id_input)
+                                .id("models-add-provider-id")
+                                .aria_label("Provider ID")
+                                .disabled(read_only),
+                        )
+                        .when_some(err, |field_col, err_text| {
+                            field_col.child(
+                                div()
+                                    .text_size(tokens.metis.metadata_font_size)
+                                    .text_color(tokens.metis.status_info)
+                                    .child(err_text),
+                            )
+                        }),
+                )
+            })
+            .child(self.render_provider_draft_sections(draft, tokens, read_only, offline, cx))
             .into_any_element()
     }
 
@@ -4739,9 +5872,29 @@ fn is_editable_schema_field(schema: &SchemaNode) -> bool {
         || schema.array_const_string_options().is_some()
 }
 
+fn endpoint_for_draft(
+    draft: &ProviderFormDraft,
+    default_base_url: Option<&str>,
+    cx: &App,
+) -> Option<(&'static str, String)> {
+    let configured = draft
+        .text_inputs
+        .get("baseURL")
+        .map(|input| input.read(cx).value().trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(url) = configured {
+        return Some(("Endpoint", url));
+    }
+    default_base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|url| ("Default endpoint", url.to_owned()))
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn build_form_draft(
     is_new: bool,
+    catalog_preset_id: Option<String>,
     settings_ns: String,
     settings_path: Vec<String>,
     dict_field: Option<String>,
@@ -4753,6 +5906,7 @@ fn build_form_draft(
     window: &mut Window,
     cx: &mut Context<ModelsSettingsPanel>,
 ) -> ProviderFormDraft {
+    let is_custom_new = is_new && catalog_preset_id.is_none();
     let mut text_inputs = BTreeMap::new();
     let mut initial_text_values = BTreeMap::new();
     let mut bool_values = BTreeMap::new();
@@ -4766,7 +5920,7 @@ fn build_form_draft(
     let mut credential_field_key = None;
     let mut credential_ref_name = None;
 
-    let provider_id_input = is_new.then(|| {
+    let provider_id_input = is_custom_new.then(|| {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. my-gateway"));
         let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -4805,11 +5959,12 @@ fn build_form_draft(
                     .as_ref()
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.trim().is_empty());
-                let placeholder = if (is_new && !has_schema_default) || resolved_ref.is_empty() {
-                    "Derived automatically".to_owned()
-                } else {
-                    resolved_ref
-                };
+                let placeholder =
+                    if (is_custom_new && !has_schema_default) || resolved_ref.is_empty() {
+                        "Derived automatically".to_owned()
+                    } else {
+                        resolved_ref
+                    };
                 let input = cx.new(|cx| {
                     let mut state = InputState::new(window, cx).placeholder(placeholder);
                     if !initial.is_empty() {
@@ -4833,7 +5988,7 @@ fn build_form_draft(
             }
 
             let is_primary = field.key == "displayName"
-                || (is_new && matches!(field.key.as_str(), "baseURL" | "api"));
+                || (is_custom_new && matches!(field.key.as_str(), "baseURL" | "api"));
             if !is_primary {
                 advanced_keys.insert(field.key.clone());
             }
@@ -4891,7 +6046,7 @@ fn build_form_draft(
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                         .or_else(|| {
-                            if is_new && field.key == "api" {
+                            if is_custom_new && field.key == "api" {
                                 field
                                     .schema
                                     .const_string_options()
@@ -4941,6 +6096,7 @@ fn build_form_draft(
 
     ProviderFormDraft {
         is_new,
+        catalog_preset_id,
         settings_ns,
         settings_path,
         dict_field,
@@ -5154,13 +6310,21 @@ fn friendly_discovery_error(error: &HostConfigError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use metis::client::{ConfigurableProvider, SettingsDescription, SettingsNamespaceView};
+    use std::collections::HashMap;
+
+    use metis::client::{
+        CatalogModel, CatalogProviderFailure, ConfigurableProvider, CredentialInfo, ModelCatalog,
+        ModelRoute, ModelSelection, SettingsDescription, SettingsNamespaceView,
+    };
     use serde_json::json;
 
     use super::{
-        SHEET_MAX_WIDTH, SHEET_MIN_WIDTH, SchemaKind, SchemaNode, collect_credential_refs,
-        derive_credential_ref, discover_addable_dict_targets, is_user_declared_dict_entry,
-        parse_and_validate_number, resolve_value_at_path, sheet_width_for_viewport,
+        ModelsSettingsSnapshot, ProviderRemovalCredentialAction, ProviderSourceKind,
+        SHEET_MAX_WIDTH, SHEET_MIN_WIDTH, SchemaKind, SchemaNode, classify_provider_source,
+        collect_credential_refs, derive_credential_ref, discover_addable_dict_targets,
+        filter_catalog_presets, is_provider_configured, is_provider_in_settings,
+        is_removable_dict_entry, parse_and_validate_number, parse_namespace_schemas,
+        plan_provider_removal_credential, resolve_value_at_path, sheet_width_for_viewport,
     };
 
     #[test]
@@ -5346,7 +6510,11 @@ mod tests {
                     "gw-derived": {}
                 }
             }),
-            base: None,
+            base: Some(json!({
+                "gateways": {
+                    "gw-derived": {}
+                }
+            })),
             user: Some(json!({
                 "gateways": {
                     "gw-explicit": { "tokenRef": "CUSTOM_GW_TOKEN" }
@@ -5442,15 +6610,25 @@ mod tests {
             ]
         );
 
-        assert!(is_user_declared_dict_entry(
+        // Only user-layer dict entries can be removed via `settings/mutate` `unset`.
+        assert!(is_removable_dict_entry(
             &custom_ns,
             &["gateways".to_owned(), "gw-explicit".to_owned()]
         ));
-        assert!(!is_user_declared_dict_entry(
+        // Base-only entries (present in `value` and `base`, absent from `user`) are NOT removable.
+        assert!(!is_removable_dict_entry(
             &custom_ns,
             &["gateways".to_owned(), "gw-derived".to_owned()]
         ));
-        assert!(!is_user_declared_dict_entry(&custom_ns, &[]));
+        assert!(!is_removable_dict_entry(
+            &custom_ns,
+            &["gateways".to_owned(), "gw-dormant".to_owned()]
+        ));
+        assert!(!is_removable_dict_entry(
+            &custom_ns,
+            &["gateways".to_owned()]
+        ));
+        assert!(!is_removable_dict_entry(&custom_ns, &[]));
         assert_eq!(
             resolve_value_at_path(
                 &custom_ns.value,
@@ -5464,6 +6642,395 @@ mod tests {
         );
         assert_eq!(derive_credential_ref("my-gateway"), "MY_GATEWAY_API_KEY");
         assert_eq!(derive_credential_ref("already_api_key"), "ALREADY_API_KEY");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Verifies all configured vs dormant classification axes in one fixture.
+    fn models_settings_classifies_configured_vs_dormant_presets_sources_and_filters() {
+        let dict_schema = json!({
+            "type": "object",
+            "dict": {
+                "providers": {
+                    "type": "dict",
+                    "inner": {
+                        "type": "object",
+                        "dict": {
+                            "apiKeyEnv": { "type": "string", "meta": { "role": "credential-ref" } },
+                            "baseURL": { "type": "string" }
+                        }
+                    }
+                }
+            }
+        });
+        let singleton_schema = json!({
+            "type": "object",
+            "dict": {
+                "apiKeyEnv": {
+                    "type": "string",
+                    "meta": { "role": "credential-ref", "default": "DEEPSEEK_API_KEY" }
+                }
+            }
+        });
+
+        let singleton = ConfigurableProvider {
+            provider: "deepseek-official".to_owned(),
+            display_name: "DeepSeek".to_owned(),
+            settings_ns: "llm-deepseek".to_owned(),
+            settings_path: vec![],
+            declared: None,
+            default_base_url: Some("https://api.deepseek.com".to_owned()),
+            error: None,
+        };
+        let in_settings_preset = ConfigurableProvider {
+            provider: "openai".to_owned(),
+            display_name: "OpenAI".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "openai".to_owned()],
+            declared: Some(false),
+            default_base_url: Some("https://api.openai.com/v1".to_owned()),
+            error: None,
+        };
+        let custom_gateway = ConfigurableProvider {
+            provider: "my-gw".to_owned(),
+            display_name: "My Gateway".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "my-gw".to_owned()],
+            declared: Some(true),
+            default_base_url: None,
+            error: None,
+        };
+        let env_backed_preset = ConfigurableProvider {
+            provider: "anthropic".to_owned(),
+            display_name: "Anthropic".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "anthropic".to_owned()],
+            declared: Some(false),
+            default_base_url: Some("https://api.anthropic.com".to_owned()),
+            error: None,
+        };
+        let catalog_active_preset = ConfigurableProvider {
+            provider: "google".to_owned(),
+            display_name: "Google Gemini".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "google".to_owned()],
+            declared: Some(false),
+            default_base_url: Some("https://generativelanguage.googleapis.com".to_owned()),
+            error: None,
+        };
+        let failing_preset = ConfigurableProvider {
+            provider: "groq".to_owned(),
+            display_name: "Groq".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "groq".to_owned()],
+            declared: Some(false),
+            default_base_url: Some("https://api.groq.com/openai/v1".to_owned()),
+            error: None,
+        };
+        let dormant_mistral = ConfigurableProvider {
+            provider: "mistral".to_owned(),
+            display_name: "Mistral".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "mistral".to_owned()],
+            declared: Some(false),
+            default_base_url: Some("https://api.mistral.ai/v1".to_owned()),
+            error: None,
+        };
+        let dormant_openrouter = ConfigurableProvider {
+            provider: "openrouter".to_owned(),
+            display_name: "OpenRouter".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "openrouter".to_owned()],
+            declared: Some(false),
+            default_base_url: Some("https://openrouter.ai/api/v1".to_owned()),
+            error: None,
+        };
+
+        let mut credentials = HashMap::new();
+        credentials.insert(
+            "ANTHROPIC_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: true,
+                source: Some("env".to_owned()),
+                writable: true,
+                masked: Some("sk-ant-••••".to_owned()),
+            },
+        );
+        credentials.insert(
+            "MISTRAL_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: false,
+                source: None,
+                writable: true,
+                masked: None,
+            },
+        );
+
+        let snapshot = ModelsSettingsSnapshot {
+            settings: SettingsDescription {
+                writable: true,
+                has_document: true,
+                namespaces: vec![
+                    SettingsNamespaceView {
+                        ns: "llm-deepseek".to_owned(),
+                        auto_generate: false,
+                        schema: singleton_schema,
+                        value: json!({}),
+                        base: None,
+                        user: None,
+                        revision: 1,
+                    },
+                    SettingsNamespaceView {
+                        ns: "llm-pi-ai".to_owned(),
+                        auto_generate: false,
+                        schema: dict_schema,
+                        value: json!({
+                            "providers": {
+                                "openai": { "apiKeyEnv": "OPENAI_API_KEY" },
+                                "my-gw": { "baseURL": "https://gw.example/v1" },
+                                "mistral": null
+                            }
+                        }),
+                        base: None,
+                        user: None,
+                        revision: 1,
+                    },
+                ],
+            },
+            providers: vec![
+                singleton.clone(),
+                in_settings_preset.clone(),
+                custom_gateway.clone(),
+                env_backed_preset.clone(),
+                catalog_active_preset.clone(),
+                failing_preset.clone(),
+                dormant_mistral.clone(),
+                dormant_openrouter.clone(),
+            ],
+            credentials,
+            catalog: ModelCatalog {
+                models: vec![CatalogModel {
+                    route: ModelRoute {
+                        provider: "google".to_owned(),
+                        model: "gemini-2.5-flash".to_owned(),
+                    },
+                    name: "Gemini 2.5 Flash".to_owned(),
+                    provider_name: "Google Gemini".to_owned(),
+                    efforts: Vec::new(),
+                    default_effort: None,
+                }],
+                default: ModelSelection {
+                    route: ModelRoute {
+                        provider: String::new(),
+                        model: String::new(),
+                    },
+                    effort: None,
+                },
+                failures: vec![CatalogProviderFailure {
+                    provider: "groq".to_owned(),
+                    provider_name: Some("Groq".to_owned()),
+                    reason: "rate limit exceeded".to_owned(),
+                }],
+            },
+        };
+
+        assert!(is_provider_in_settings(&singleton, &snapshot.settings));
+        assert!(is_provider_in_settings(
+            &in_settings_preset,
+            &snapshot.settings
+        ));
+        assert!(is_provider_in_settings(&custom_gateway, &snapshot.settings));
+        assert!(!is_provider_in_settings(
+            &env_backed_preset,
+            &snapshot.settings
+        ));
+        assert!(!is_provider_in_settings(
+            &dormant_mistral,
+            &snapshot.settings
+        ));
+
+        assert!(is_provider_configured(&singleton, &snapshot));
+        assert!(is_provider_configured(&in_settings_preset, &snapshot));
+        assert!(is_provider_configured(&custom_gateway, &snapshot));
+        assert!(is_provider_configured(&env_backed_preset, &snapshot));
+        assert!(is_provider_configured(&catalog_active_preset, &snapshot));
+        assert!(is_provider_configured(&failing_preset, &snapshot));
+        assert!(!is_provider_configured(&dormant_mistral, &snapshot));
+        assert!(!is_provider_configured(&dormant_openrouter, &snapshot));
+
+        assert_eq!(
+            classify_provider_source(&singleton),
+            ProviderSourceKind::BuiltIn
+        );
+        assert_eq!(
+            classify_provider_source(&in_settings_preset),
+            ProviderSourceKind::CatalogPreset
+        );
+        assert_eq!(
+            classify_provider_source(&custom_gateway),
+            ProviderSourceKind::Custom
+        );
+
+        let dormant = vec![&dormant_mistral, &dormant_openrouter];
+        assert_eq!(filter_catalog_presets(&dormant, "").len(), 2);
+        assert_eq!(
+            filter_catalog_presets(&dormant, "mistral.ai")
+                .iter()
+                .map(|p| p.provider.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mistral"]
+        );
+        assert_eq!(
+            filter_catalog_presets(&dormant, "OpenRouter")
+                .iter()
+                .map(|p| p.provider.as_str())
+                .collect::<Vec<_>>(),
+            vec!["openrouter"]
+        );
+        assert_eq!(filter_catalog_presets(&dormant, "does-not-exist").len(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Exercises all 5 provider-removal credential cleanup branches in one fixture.
+    fn models_settings_plans_provider_removal_credential_cleanup() {
+        let dict_schema = json!({
+            "type": "object",
+            "dict": {
+                "providers": {
+                    "type": "dict",
+                    "inner": {
+                        "type": "object",
+                        "dict": {
+                            "apiKeyEnv": { "type": "string", "meta": { "role": "credential-ref" } }
+                        }
+                    }
+                }
+            }
+        });
+
+        let make_provider = |id: &str, declared: bool| ConfigurableProvider {
+            provider: id.to_owned(),
+            display_name: id.to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), id.to_owned()],
+            declared: Some(declared),
+            default_base_url: None,
+            error: None,
+        };
+
+        let mut credentials = HashMap::new();
+        credentials.insert(
+            "OPENAI_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: true,
+                source: Some("file".to_owned()),
+                writable: true,
+                masked: Some("sk-••••1".to_owned()),
+            },
+        );
+        credentials.insert(
+            "ANTHROPIC_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: true,
+                source: Some("env".to_owned()),
+                writable: true,
+                masked: Some("sk-••••2".to_owned()),
+            },
+        );
+        credentials.insert(
+            "SHARED_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: true,
+                source: Some("file".to_owned()),
+                writable: true,
+                masked: Some("sk-••••3".to_owned()),
+            },
+        );
+        credentials.insert(
+            "RO_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: true,
+                source: Some("file".to_owned()),
+                writable: false,
+                masked: Some("sk-••••4".to_owned()),
+            },
+        );
+        credentials.insert(
+            "EMPTY_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: false,
+                source: None,
+                writable: true,
+                masked: None,
+            },
+        );
+
+        let user_layer = json!({
+            "providers": {
+                "openai": { "apiKeyEnv": "OPENAI_API_KEY" },
+                "anthropic": { "apiKeyEnv": "ANTHROPIC_API_KEY" },
+                "shared-a": { "apiKeyEnv": "SHARED_API_KEY" },
+                "shared-b": { "apiKeyEnv": "SHARED_API_KEY" },
+                "ro-gw": { "apiKeyEnv": "RO_API_KEY" },
+                "empty-gw": { "apiKeyEnv": "EMPTY_API_KEY" }
+            }
+        });
+        let snapshot = ModelsSettingsSnapshot {
+            settings: SettingsDescription {
+                writable: true,
+                has_document: true,
+                namespaces: vec![SettingsNamespaceView {
+                    ns: "llm-pi-ai".to_owned(),
+                    auto_generate: false,
+                    schema: dict_schema,
+                    value: user_layer.clone(),
+                    base: None,
+                    user: Some(user_layer),
+                    revision: 1,
+                }],
+            },
+            providers: vec![
+                make_provider("openai", false),
+                make_provider("anthropic", false),
+                make_provider("shared-a", true),
+                make_provider("shared-b", true),
+                make_provider("ro-gw", true),
+                make_provider("empty-gw", true),
+            ],
+            credentials,
+            catalog: ModelCatalog {
+                models: Vec::new(),
+                default: ModelSelection {
+                    route: ModelRoute {
+                        provider: String::new(),
+                        model: String::new(),
+                    },
+                    effort: None,
+                },
+                failures: Vec::new(),
+            },
+        };
+        let schemas = parse_namespace_schemas(&snapshot.settings);
+
+        assert_eq!(
+            plan_provider_removal_credential(&snapshot, "openai", &schemas),
+            ProviderRemovalCredentialAction::UnsetFileCredential("OPENAI_API_KEY".to_owned())
+        );
+        assert_eq!(
+            plan_provider_removal_credential(&snapshot, "anthropic", &schemas),
+            ProviderRemovalCredentialAction::EnvBacked("ANTHROPIC_API_KEY".to_owned())
+        );
+        assert_eq!(
+            plan_provider_removal_credential(&snapshot, "shared-a", &schemas),
+            ProviderRemovalCredentialAction::SharedFileCredential("SHARED_API_KEY".to_owned())
+        );
+        assert_eq!(
+            plan_provider_removal_credential(&snapshot, "ro-gw", &schemas),
+            ProviderRemovalCredentialAction::ReadOnlyCredential("RO_API_KEY".to_owned())
+        );
+        assert_eq!(
+            plan_provider_removal_credential(&snapshot, "empty-gw", &schemas),
+            ProviderRemovalCredentialAction::None
+        );
     }
 
     #[test]

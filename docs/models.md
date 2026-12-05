@@ -26,11 +26,13 @@ Metis 复用了 dsh 内置的两类模型适配器：
 桌面工作台提供内置的模型与 Provider 设置面板，用于查看和配置当前 Host 的 API Key、自定义网关与默认模型，无需手改配置文件。
 
 - **打开入口**：Session 顶栏的 `Models…` 按钮始终可用（即使尚未打开任何 Session 或 Host 处于离线状态，也可打开查看现状）；Composer 的模型菜单在目录为空时提供 `Configure models…`，已有可用模型时在菜单底部提供 `Manage models…`。
-- **布局与范围**：面板以右侧双栏分栏 `Sheet` 呈现——左栏包含 `Default Model`、按需出现的 `Issues (N)`、`Providers` 列表及底部 `+ Add provider`，右栏直接呈现所选对象的配置表单与粘性操作栏（`Discard` 与 `Save changes` / `Create provider`）。面板仅支持 **API Key 鉴权**，不提供账号登录或 OAuth。
+- **布局与范围**：面板以右侧双栏分栏 `Sheet` 呈现——左栏包含 `Default Model`、按需出现的 `Issues (N)`、已配置/已就绪的 `Providers` 列表及底部 `+ Add provider`，右栏直接呈现所选对象的配置表单与粘性操作栏（`Discard` 与 `Save changes` / `Enable provider` / `Create provider`）。面板仅支持 **API Key 鉴权**，不提供账号登录或 OAuth。
 - **Schema 驱动能力**：导航条目与表单字段由 Host 的 `llm/listConfigurableProviders`、`settings/describe`、`credentials/describe` 与 `session/modelCatalog` 通用驱动，覆盖 `llm-pi-ai`、`llm-deepseek`、`agent-default-model` 以及其他遵循相同 schema 约定的 Provider 命名空间：
-  - 支持查看内置与自定义 Provider、通过 `+ Add provider` 添加 Provider，以及通过 `Remove provider` 删除用户层条目；
+  - 左栏 `Providers` 仅展示已在配置中声明（含根级内置单例）、已由环境变量/凭据或模型目录激活、或存在错误的 Provider；未启用的内置目录预设统一收在 `+ Add provider` 的 `Built-in catalog` 分段中，可按名称、ID 或默认端点实时过滤并在同页直接配置启用；
+  - `+ Add provider` 保持一级切换，在同一视图内提供 `Built-in catalog (N)` 与 `Custom provider` 两种模式；已启用的字典容器条目（无论来自内置预设还是自定义网关）均可在详情页底部通过 `Remove provider` 从 Host 配置移除，并同步清理仅由该条目使用的已存 API Key（环境变量与被其他 Provider 共用的密钥不会被删除；无环境变量回退的内置预设移除后回到 `Built-in catalog`）；
+  - Provider 详情页头部直接展示来源标识（`Built-in` / `Catalog preset` / `Custom`）、所属命名空间与当前/默认端点地址，次级参数（含可覆写的 `Base URL` 与凭据变量名）收在可折叠的 `Advanced` 区中；
   - API Key 凭据以只读脱敏摘要呈现，提供 `Replace key` 与 `Clear key` 操作，录入时采用掩码密码输入框且不回填已存明文；
-  - 支持点击 `Discover models` 在线拉取可用模型并在行内显示失败原因，次级参数收在可折叠的 `Advanced` 区中；
+  - 支持点击 `Discover models` 在线拉取可用模型并在行内显示失败原因；
   - 在 `Default Model` 视图可设置新建会话的默认模型与 `reasoningEffort`；保存后立即广播热刷新所有活动 Session 与窗口的 `ModelCatalog`，无需重连 Host。
 - **状态与安全边界**：Host 离线、启动中或配置为只读时，面板顶部展示状态说明并禁用所有写操作；并发修改触发 `expectedRevision` 冲突时保留当前表单并提供 `Reload latest` 重新拉取快照；切换存在未保存草稿的左栏项前会提示 `Keep editing` 或 `Discard & switch`。密钥输入绝不写入日志，在 `design_probe` 导出的 `elements.json` 中强制输出为 `null`，在输入框内拦截 `Undo` / `Redo`，并在保存、放弃、清除密钥、切换导航项或关闭面板时立即清空草稿与撤销历史。界面回归验收入口为 `just models-settings-smoke`。
 
