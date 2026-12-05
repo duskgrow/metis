@@ -40,9 +40,9 @@
 
 ### 数据来源与通用 Schema 映射
 
-- `llm/listConfigurableProviders` 返回 `ConfigurableProvider { provider, display_name, settings_ns, settings_path, declared, default_base_url, error }`：`llm-deepseek` 的 `settings_path` 为 `[]`（根对象），`llm-pi-ai` 内置与自定义 Provider 的 `settings_path` 为 `["providers", "<id>"]`（`dict` 容器项）。
+- `llm/listConfigurableProviders` 返回 `ConfigurableProvider { provider, display_name, settings_ns, settings_path, declared, default_base_url, native_auth, base_url_env, error }`：`llm-deepseek` 的 `settings_path` 为 `[]`（根对象），`llm-pi-ai` 内置与自定义 Provider 的 `settings_path` 为 `["providers", "<id>"]`（`dict` 容器项）。
 - `settings/describe` 返回 `SettingsNamespaceView { ns, schema, value, base, user, revision }`。通用 schema 遍历器按节点类型映射控件：
-  - `meta.role == "credential-ref"`：单一 **API key** 字段，不要求用户手填环境变量名（缺失时自动派生 `<ROUTE>_API_KEY`）。已存密钥呈只读脱敏摘要（`masked` 或 `••••••••`）+ `Replace key` / `Clear key`；未存密钥时显示密码输入框（带显隐眼标）与环境回退提示（如 `OPENAI_API_KEY`）。
+  - `meta.role == "credential-ref"`：单一 **API key** 字段，不要求用户手填环境变量名，按显式 `apiKeyEnv` → schema 默认值 → 过滤后的 `nativeAuth.env`（剔除 `baseURLEnv` 与含 `oauth` 项）→ `<ROUTE>_API_KEY` 派生名解析。已存密钥呈只读脱敏摘要（`masked` 或 `••••••••`）+ `Replace key` / `Clear key`；未存密钥时显示密码输入框（带显隐眼标）与主凭据变量名，多环境变量 Provider 附带轻量环境回退提示。纯 OAuth 预设（`nativeAuth.oauth == true` 且无可用非 OAuth 环境变量）不出现在 `Built-in catalog` 与自定义新增流程中；若已在配置中声明，则在左栏保留可移除入口，并在凭据区展示仅支持 API Key 的提示而非虚构密码框。当 `baseURL` 与 `defaultBaseURL` 均缺失而 `baseURLEnv` 非空时，在目录行、详情头部（`Endpoint env`）、过滤搜索与 `Base URL` 占位文本中直接呈现环境变量名。
   - `array(object)`（如 `models`）：展开展示单行摘要（等宽原始 `id` + 可选显示名），点击展开编辑容量/输入模态/推理级别，配 `Discover models` 搜索多选器（单遍发现并更新草稿）。
   - `union(const)` / `string` / `number` / `natural` / `boolean`：核心字段按顺序排布；`baseURL`、自定义 `api` 协议、凭据变量名及其他次级标量/枚举 schema 字段收入折叠 `Advanced` 区（`Disclosure`）；嵌套对象字段（如 `retryPolicy` 等非标量结构）不在首版表单展开，保存时按原始 JSON 原样无损保留。
   - `dict` 容器（如 `llm-pi-ai.providers`）：支持 `+ Add provider`（`SettingsPathOp::Set`）与用户层条目的 `Remove provider`（`SettingsPathOp::Unset`）；已建 Provider 的 `provider` ID 呈只读等宽标识，不可原位重命名。
