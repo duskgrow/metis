@@ -8,6 +8,7 @@ mod host_projection;
 mod local_host;
 mod models_settings;
 mod navigation;
+mod question_dock;
 mod timeline;
 mod tool_call;
 
@@ -42,11 +43,14 @@ use super::{
 use composer::Composer;
 use diff_review::DiffReview;
 use host_bridge::GitDiffResult;
+#[cfg(test)]
+use host_projection::UserQuestionLifecycle;
+use host_projection::UserQuestionProjection;
 use local_host::{ActiveHost, ProjectOpen};
 use metis::{
     client::{
         CatalogModel, CatalogProviderFailure, DiscoveredModel, ModelCatalog, ModelDiscoveryRequest,
-        ModelRoute, ModelSelection, SettingsNamespaceView, SettingsPathOp,
+        ModelRoute, ModelSelection, SettingsNamespaceView, SettingsPathOp, UserQuestionOutcome,
     },
     headless::HostMode,
     session_transport::{HostConfigError, LocalHostOwnership},
@@ -97,6 +101,18 @@ const COMPOSER_BODY_MAX_HEIGHT: f32 = 384.;
 const COMPOSER_CHROME_HEIGHT: f32 = 180.;
 /// The same chrome when no dock is present: stats and pacing only.
 const COMPOSER_CHROME_COMPACT: f32 = 100.;
+/// Fixed vertical chrome for the Question Dock header, footer, and spacing.
+const QUESTION_DOCK_CHROME_HEIGHT: f32 = 104.;
+/// Minimum scrollable height for the Question Dock body at narrow/scaled sizes.
+const QUESTION_BODY_MIN_HEIGHT: f32 = 64.;
+/// Maximum scrollable height for the Question Dock body on tall viewports.
+const QUESTION_BODY_MAX_HEIGHT: f32 = 240.;
+/// Minimum Composer body cap when the Question Dock is also visible.
+const COMPOSER_BODY_MIN_WITH_QUESTION: f32 = 76.;
+/// Unscaled padding/border/gap chrome shared when `ApprovalDock` and `QuestionDock` coexist.
+const COEXIST_FIXED_CHROME: f32 = 112.;
+/// Scaled text chrome (approval rows + question header/footer + stats) during coexistence.
+const COEXIST_SCALED_CHROME: f32 = 174.;
 /// The timeline keeps at least this much height above the composer.
 const MIN_TIMELINE_HEIGHT: f32 = 240.;
 const STATUS_NOTICE_BYTES: usize = 4 * 1024;
@@ -454,6 +470,10 @@ pub(super) enum EffectResult {
 
 pub(super) type EffectHandler = Rc<RefCell<dyn FnMut(SessionIntent) -> EffectResult>>;
 
+#[cfg(test)]
+pub(super) type UserQuestionHandler =
+    Rc<RefCell<dyn FnMut(SessionKey, String, UserQuestionOutcome) -> EffectResult>>;
+
 /// Owns only local navigation and focus. It never stores or rolls back Host
 /// facts; the current projection is supplied separately to each native view.
 pub(super) struct MainViewController {
@@ -464,9 +484,13 @@ pub(super) struct MainViewController {
 }
 
 impl MainViewController {
-    fn new(session: &SessionProjection, snapshot: NavigationSnapshot) -> Self {
+    fn new(
+        session: &SessionProjection,
+        question: Option<&UserQuestionProjection>,
+        snapshot: NavigationSnapshot,
+    ) -> Self {
         let mut navigation = NavigationState::new(session.key.clone());
-        let topology = Self::topology_for(navigation.current_view(), Some(session));
+        let topology = Self::topology_for(navigation.current_view(), Some(session), question);
         let mut focus = FocusReducer::new(topology.clone());
         let initial_anchor = session.decision_surface().map_or_else(
             || navigation.focus().clone(),
@@ -485,14 +509,19 @@ impl MainViewController {
         }
     }
 
-    fn topology_for(view: &MainView, session: Option<&SessionProjection>) -> FocusTopology {
+    fn topology_for(
+        view: &MainView,
+        session: Option<&SessionProjection>,
+        question: Option<&UserQuestionProjection>,
+    ) -> FocusTopology {
         let approval = session.and_then(|session| {
             session
                 .decision_surface()
                 .map(|call| call.key.call_id.clone())
         });
+        let question_id = question.map(|question| question.event_id.clone());
         let has_queue = session.is_some_and(|session| !session.queue.is_empty());
-        FocusTopology::new(view.clone(), approval, has_queue)
+        FocusTopology::new(view.clone(), approval, question_id, has_queue)
     }
 
     pub(super) fn current_session(&self) -> Option<&SessionKey> {
@@ -502,8 +531,12 @@ impl MainViewController {
         }
     }
 
-    fn sync_topology(&mut self, session: Option<&SessionProjection>) {
-        let topology = Self::topology_for(self.navigation.current_view(), session);
+    fn sync_topology(
+        &mut self,
+        session: Option<&SessionProjection>,
+        question: Option<&UserQuestionProjection>,
+    ) {
+        let topology = Self::topology_for(self.navigation.current_view(), session, question);
         debug_assert_eq!(topology.view(), self.navigation.current_view());
         debug_assert_ne!(topology.regions(), &[]);
         let intent = self.focus.rebuild(topology);
@@ -516,6 +549,7 @@ impl MainViewController {
         &mut self,
         projection: &WorkbenchProjection,
         snapshot: NavigationSnapshot,
+        question_for: impl FnOnce(&SessionKey) -> Option<UserQuestionProjection>,
     ) {
         self.snapshot = snapshot;
         let current = self.navigation.current_view().clone();
@@ -524,7 +558,9 @@ impl MainViewController {
         let session = self
             .current_session()
             .and_then(|key| projection.session(key));
-        let topology = Self::topology_for(self.navigation.current_view(), session);
+        let question = self.current_session().and_then(question_for);
+        let topology =
+            Self::topology_for(self.navigation.current_view(), session, question.as_ref());
         // Refreshing Host facts must not move focus in an unchanged view.
         let intent = if &current == self.navigation.current_view()
             || self.focus.current().scope != FocusScope::Shell
@@ -539,11 +575,17 @@ impl MainViewController {
         }
     }
 
-    fn open_session(&mut self, session: SessionKey, projection: &SessionProjection) -> bool {
+    fn open_session(
+        &mut self,
+        session: SessionKey,
+        projection: &SessionProjection,
+        question: Option<&UserQuestionProjection>,
+    ) -> bool {
         if !self.navigation.open_session(session, &self.snapshot) {
             return false;
         }
-        let topology = Self::topology_for(self.navigation.current_view(), Some(projection));
+        let topology =
+            Self::topology_for(self.navigation.current_view(), Some(projection), question);
         self.pending_focus = Some(
             self.focus
                 .restore(topology, self.navigation.focus().clone()),
@@ -551,14 +593,18 @@ impl MainViewController {
         true
     }
 
-    fn return_to_origin(&mut self, projection: &WorkbenchProjection) -> bool {
+    fn return_to_origin(
+        &mut self,
+        projection: &WorkbenchProjection,
+        question: Option<&UserQuestionProjection>,
+    ) -> bool {
         if !self.navigation.return_to_origin(&self.snapshot) {
             return false;
         }
         let session = self
             .current_session()
             .and_then(|key| projection.session(key));
-        let topology = Self::topology_for(self.navigation.current_view(), session);
+        let topology = Self::topology_for(self.navigation.current_view(), session, question);
         self.pending_focus = Some(
             self.focus
                 .restore(topology, self.navigation.focus().clone()),
@@ -566,22 +612,32 @@ impl MainViewController {
         true
     }
 
-    fn note_focus(&mut self, anchor: FocusAnchor, session: Option<&SessionProjection>) {
+    fn note_focus(
+        &mut self,
+        anchor: FocusAnchor,
+        session: Option<&SessionProjection>,
+        question: Option<&UserQuestionProjection>,
+    ) {
         if !self.navigation.set_focus_anchor(anchor.clone()) {
             return;
         }
-        let topology = Self::topology_for(self.navigation.current_view(), session);
+        let topology = Self::topology_for(self.navigation.current_view(), session, question);
         // The native control already has focus; only synchronize the logical
         // reducer and deliberately discard its resolution intent.
         let _ = self.focus.restore(topology, anchor);
     }
 
-    fn model_menu_changed(&mut self, open: bool, session: Option<&SessionProjection>) {
+    fn model_menu_changed(
+        &mut self,
+        open: bool,
+        session: Option<&SessionProjection>,
+        question: Option<&UserQuestionProjection>,
+    ) {
         let intent = if open {
             let trigger =
                 FocusAnchor::new(self.navigation.current_view().clone(), Region::Composer)
                     .with_item("model-effort");
-            self.note_focus(trigger, session);
+            self.note_focus(trigger, session, question);
             self.focus
                 .open_overlay("model-effort", Some("model-effort".to_owned()))
         } else {
@@ -590,15 +646,20 @@ impl MainViewController {
         if intent != FocusIntent::Noop {
             self.pending_focus = Some(intent);
         }
-        self.sync_topology(session);
+        self.sync_topology(session, question);
     }
 
-    fn host_filter_changed(&mut self, open: bool, session: Option<&SessionProjection>) {
+    fn host_filter_changed(
+        &mut self,
+        open: bool,
+        session: Option<&SessionProjection>,
+        question: Option<&UserQuestionProjection>,
+    ) {
         let intent = if open {
             let trigger =
                 FocusAnchor::new(self.navigation.current_view().clone(), Region::Navigation)
                     .with_item("host-filter");
-            self.note_focus(trigger, session);
+            self.note_focus(trigger, session, question);
             self.focus
                 .open_overlay("host-filter", Some("host-filter".to_owned()))
         } else {
@@ -607,7 +668,7 @@ impl MainViewController {
         if intent != FocusIntent::Noop {
             self.pending_focus = Some(intent);
         }
-        self.sync_topology(session);
+        self.sync_topology(session, question);
     }
 
     fn models_settings_changed(
@@ -615,6 +676,7 @@ impl MainViewController {
         open: bool,
         trigger: Option<FocusAnchor>,
         session: Option<&SessionProjection>,
+        question: Option<&UserQuestionProjection>,
     ) {
         let intent = if open {
             // Unwind any transient popup menu (e.g. Composer's model-effort menu) before
@@ -624,7 +686,7 @@ impl MainViewController {
                 let _ = self.focus.escape();
             }
             if let Some(anchor) = trigger {
-                self.note_focus(anchor, session);
+                self.note_focus(anchor, session, question);
             }
             if matches!(
                 self.focus.current().scope,
@@ -646,7 +708,7 @@ impl MainViewController {
         if intent != FocusIntent::Noop {
             self.pending_focus = Some(intent);
         }
-        self.sync_topology(session);
+        self.sync_topology(session, question);
     }
 
     fn restore_current_focus(&mut self) {
@@ -740,6 +802,10 @@ pub(crate) struct Workbench {
     models_settings_return_focus: Option<FocusHandle>,
     #[cfg(any(test, feature = "design-probe"))]
     models_settings_backend_override: Option<Rc<dyn ModelsSettingsBackend>>,
+    #[cfg(test)]
+    user_questions_override: BTreeMap<SessionKey, UserQuestionProjection>,
+    #[cfg(test)]
+    user_question_handler_override: Option<UserQuestionHandler>,
     effects: EffectHandler,
     host: Option<ActiveHost>,
     /// Deterministic previews have no Host attach and keep Session-only status.
@@ -767,6 +833,7 @@ impl Workbench {
         let controller = first.map(|session| {
             MainViewController::new(
                 session,
+                None,
                 navigation_snapshot(&projection, session.key.clone()),
             )
         });
@@ -783,7 +850,7 @@ impl Workbench {
         let timeline = first.map(|session| cx.new(|cx| SessionTimeline::new(session, parent, cx)));
         let parent = cx.weak_entity();
         let composer = first.map(|session| {
-            cx.new(|cx| Composer::new(session, parent, Rc::clone(effects), window, cx))
+            cx.new(|cx| Composer::new(session, None, parent, Rc::clone(effects), window, cx))
         });
         Self {
             theme,
@@ -802,6 +869,10 @@ impl Workbench {
             models_settings_return_focus: None,
             #[cfg(any(test, feature = "design-probe"))]
             models_settings_backend_override: None,
+            #[cfg(test)]
+            user_questions_override: BTreeMap::new(),
+            #[cfg(test)]
+            user_question_handler_override: None,
             effects: Rc::clone(effects),
             host: None,
             host_access: None,
@@ -1082,6 +1153,259 @@ impl Workbench {
         available.clamp(120. * scale, COMPOSER_BODY_MAX_HEIGHT * scale)
     }
 
+    /// Bounded scroll caps for `(composer_body, question_body)` so `MIN_TIMELINE_HEIGHT`
+    /// and the Stats footer remain preserved even when both docks coexist at 125%/150%.
+    pub(super) fn composer_layout_caps(
+        &self,
+        viewport_height: f32,
+        has_approval: bool,
+        has_question: bool,
+    ) -> (f32, f32) {
+        let scale = self.theme.text_scale();
+        if !has_question {
+            return (
+                self.composer_body_cap(viewport_height, has_approval),
+                QUESTION_BODY_MAX_HEIGHT * scale,
+            );
+        }
+        let budget =
+            (viewport_height - SESSION_HEADER_HEIGHT * scale - MIN_TIMELINE_HEIGHT).max(0.);
+        if has_approval {
+            // When ApprovalDock and QuestionDock coexist, split fixed padding/gaps from
+            // text-scaled rows and stay strictly inside `budget` so `MIN_TIMELINE_HEIGHT`
+            // and `composer-stats` remain intact even at 1120×760 / 150%.
+            let chrome = COEXIST_FIXED_CHROME + COEXIST_SCALED_CHROME * scale;
+            let remaining = (budget - chrome).max(0.);
+            let min_total = COMPOSER_BODY_MIN_WITH_QUESTION + QUESTION_BODY_MIN_HEIGHT;
+            if remaining < min_total {
+                let composer_body = (remaining * 0.42).max(0.);
+                let question_body = (remaining - composer_body).max(0.);
+                return (composer_body, question_body);
+            }
+            let composer_body = (remaining * 0.42).clamp(
+                COMPOSER_BODY_MIN_WITH_QUESTION,
+                COMPOSER_BODY_MAX_HEIGHT * scale,
+            );
+            let question_body = (remaining - composer_body)
+                .clamp(QUESTION_BODY_MIN_HEIGHT, QUESTION_BODY_MAX_HEIGHT * scale);
+            return (composer_body, question_body);
+        }
+        let remaining =
+            (budget - (COMPOSER_CHROME_COMPACT + QUESTION_DOCK_CHROME_HEIGHT) * scale).max(0.);
+        let composer_body = (remaining * 0.42).clamp(
+            COMPOSER_BODY_MIN_WITH_QUESTION,
+            COMPOSER_BODY_MAX_HEIGHT * scale,
+        );
+        let question_body = (remaining - composer_body)
+            .clamp(QUESTION_BODY_MIN_HEIGHT, QUESTION_BODY_MAX_HEIGHT * scale);
+        (composer_body, question_body)
+    }
+
+    fn active_user_question_for(&self, session: &SessionKey) -> Option<UserQuestionProjection> {
+        #[cfg(test)]
+        if self.host.is_none() {
+            return self.user_questions_override.get(session).cloned();
+        }
+        self.host.as_ref().and_then(|host| {
+            host.sessions
+                .try_borrow()
+                .ok()
+                .and_then(|sessions| sessions.get(session)?.bridge.active_user_question())
+        })
+    }
+
+    fn current_user_question(&self) -> Option<UserQuestionProjection> {
+        let key = self
+            .controller
+            .as_ref()
+            .and_then(MainViewController::current_session)?;
+        self.active_user_question_for(key)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn has_pending_user_question_for(&self, session: &SessionKey) -> bool {
+        if self.host.is_none() {
+            return self
+                .user_questions_override
+                .get(session)
+                .is_some_and(|question| question.lifecycle.blocks_composer());
+        }
+        self.host.as_ref().is_some_and(|host| {
+            host.sessions
+                .try_borrow()
+                .ok()
+                .and_then(|sessions| {
+                    sessions
+                        .get(session)
+                        .map(|active| active.bridge.has_pending_user_question())
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    pub(super) fn answer_user_question(
+        &mut self,
+        session: &SessionKey,
+        event_id: &str,
+        outcome: UserQuestionOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
+        if let Some(host) = &self.host {
+            let result = {
+                let mut sessions = host.sessions.borrow_mut();
+                sessions
+                    .get_mut(session)
+                    .map_or(EffectResult::Unavailable, |active| {
+                        active.bridge.answer_user_question(event_id, outcome)
+                    })
+            };
+            self.sync_user_question_view(session, window, cx);
+            self.show_current_host_notices(cx);
+            return result;
+        }
+        #[cfg(test)]
+        {
+            let online = self
+                .projection
+                .session(session)
+                .is_some_and(|proj| proj.connection == ConnectionState::Online);
+            if !online {
+                return EffectResult::Unavailable;
+            }
+            let Some(entry) = self.user_questions_override.get_mut(session) else {
+                return EffectResult::Unavailable;
+            };
+            if entry.event_id != event_id || !entry.lifecycle.is_answerable() {
+                return EffectResult::Unavailable;
+            }
+            entry.lifecycle = UserQuestionLifecycle::Submitting;
+            let result = self
+                .user_question_handler_override
+                .as_ref()
+                .map_or(EffectResult::Recorded, |handler| {
+                    (handler.borrow_mut())(session.clone(), event_id.to_owned(), outcome)
+                });
+            self.sync_user_question_view(session, window, cx);
+            result
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (session, event_id, outcome, window, cx);
+            EffectResult::Unavailable
+        }
+    }
+
+    pub(super) fn dismiss_settled_user_question(
+        &mut self,
+        session: &SessionKey,
+        event_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(host) = &self.host {
+            let dismissed = {
+                let mut sessions = host.sessions.borrow_mut();
+                sessions
+                    .get_mut(session)
+                    .is_some_and(|active| active.bridge.dismiss_settled_user_question(event_id))
+            };
+            if dismissed {
+                self.sync_user_question_view(session, window, cx);
+            }
+            return dismissed;
+        }
+        #[cfg(test)]
+        {
+            let dismissible = self
+                .user_questions_override
+                .get(session)
+                .is_some_and(|q| q.event_id == event_id && q.lifecycle.is_terminal_dismissible());
+            if !dismissible {
+                return false;
+            }
+            self.user_questions_override.remove(session);
+            self.sync_user_question_view(session, window, cx);
+            true
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (session, event_id, window, cx);
+            false
+        }
+    }
+
+    fn sync_user_question_view(
+        &mut self,
+        session: &SessionKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current) = self.current_projection().cloned() else {
+            return;
+        };
+        if &current.key != session {
+            return;
+        }
+        let question = self.active_user_question_for(session);
+        let question_had_focus = self
+            .composer
+            .as_ref()
+            .is_some_and(|composer| composer.read(cx).question_owns_focus(window, cx));
+        if let Some(controller) = &mut self.controller {
+            controller.sync_topology(Some(&current), question.as_ref());
+        }
+        if let Some(composer) = &self.composer {
+            composer.update(cx, |composer, cx| {
+                composer.set_user_question(session, question.clone(), window, cx);
+            });
+        }
+        let had_pending = self
+            .controller
+            .as_ref()
+            .is_some_and(|controller| controller.pending_focus.is_some());
+        self.apply_pending_focus(window, cx);
+        // If native focus was still inside a disappearing QuestionDock before the
+        // deferred focus-in notification landed, restore focus to Composer cleanly.
+        if !had_pending
+            && question.is_none()
+            && question_had_focus
+            && let Some(composer) = &self.composer
+        {
+            composer.read(cx).input_focus(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn set_user_question_for_test(
+        &mut self,
+        session: &SessionKey,
+        question: Option<UserQuestionProjection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match question {
+            Some(question) => {
+                self.user_questions_override
+                    .insert(session.clone(), question);
+            }
+            None => {
+                self.user_questions_override.remove(session);
+            }
+        }
+        self.sync_user_question_view(session, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn set_user_question_handler_for_test(
+        &mut self,
+        handler: Option<UserQuestionHandler>,
+    ) {
+        self.user_question_handler_override = handler;
+    }
+
     fn tokens(&self) -> ResolvedTokens {
         self.theme.resolved().clone()
     }
@@ -1115,8 +1439,9 @@ impl Workbench {
             timeline.update(cx, SessionTimeline::remeasure);
         }
         let current = self.current_projection().cloned();
+        let question = self.current_user_question();
         if let Some(controller) = &mut self.controller {
-            controller.sync_topology(current.as_ref());
+            controller.sync_topology(current.as_ref(), question.as_ref());
             controller.restore_current_focus();
         }
         self.apply_pending_focus(window, cx);
@@ -1148,11 +1473,13 @@ impl Workbench {
             return;
         }
         let current = self.current_projection().cloned();
+        let question = self.current_user_question();
         if let Some(controller) = &mut self.controller {
             controller.note_focus(
                 FocusAnchor::new(MainView::Session(call.session.clone()), Region::Timeline)
                     .with_item(call.call_id.clone()),
                 current.as_ref(),
+                question.as_ref(),
             );
         }
     }
@@ -1161,10 +1488,11 @@ impl Workbench {
         let Some(projection) = self.projection.session(&session).cloned() else {
             return;
         };
+        let question = self.active_user_question_for(&session);
         let Some(controller) = &mut self.controller else {
             return;
         };
-        if !controller.open_session(session, &projection) {
+        if !controller.open_session(session, &projection, question.as_ref()) {
             return;
         }
         self.replace_review_rail_source(&projection, cx);
@@ -1179,7 +1507,7 @@ impl Workbench {
         }
         if let Some(composer) = &self.composer {
             composer.update(cx, |composer, cx| {
-                composer.set_session(&projection, window, cx);
+                composer.set_session(&projection, question, window, cx);
             });
         }
         self.show_current_host_notices(cx);
@@ -1324,14 +1652,18 @@ impl Workbench {
     }
 
     fn return_to_origin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let origin_question = self
+            .source_session()
+            .and_then(|key| self.active_user_question_for(key));
         let Some(controller) = &mut self.controller else {
             return;
         };
-        if !controller.return_to_origin(&self.projection) {
+        if !controller.return_to_origin(&self.projection, origin_question.as_ref()) {
             return;
         }
         self.cancel_project_auto_selection();
         if let Some(projection) = self.current_projection().cloned() {
+            let question = self.active_user_question_for(&projection.key);
             if let Some(timeline) = &self.timeline {
                 timeline.update(cx, |timeline, cx| {
                     timeline.set_session(&projection, cx);
@@ -1339,7 +1671,7 @@ impl Workbench {
             }
             if let Some(composer) = &self.composer {
                 composer.update(cx, |composer, cx| {
-                    composer.set_session(&projection, window, cx);
+                    composer.set_session(&projection, question, window, cx);
                 });
             }
         }
@@ -1356,8 +1688,9 @@ impl Workbench {
             return;
         }
         let current = self.current_projection().cloned();
+        let question = self.current_user_question();
         if let Some(controller) = &mut self.controller {
-            controller.model_menu_changed(open, current.as_ref());
+            controller.model_menu_changed(open, current.as_ref(), question.as_ref());
         }
         self.apply_pending_focus(window, cx);
     }
@@ -1441,8 +1774,14 @@ impl Workbench {
         // restores focus deterministically even when no Session controller is active.
         self.models_settings_return_focus = Some(trigger_focus);
         let current = self.current_projection().cloned();
+        let question = self.current_user_question();
         if let Some(controller) = &mut self.controller {
-            controller.models_settings_changed(true, trigger_anchor, current.as_ref());
+            controller.models_settings_changed(
+                true,
+                trigger_anchor,
+                current.as_ref(),
+                question.as_ref(),
+            );
         }
 
         let backend = self.models_settings_backend(cx);
@@ -1541,8 +1880,9 @@ impl Workbench {
         }
         let fallback_focus = self.models_settings_return_focus.take();
         let current = self.current_projection().cloned();
+        let question = self.current_user_question();
         if let Some(controller) = &mut self.controller {
-            controller.models_settings_changed(false, None, current.as_ref());
+            controller.models_settings_changed(false, None, current.as_ref(), question.as_ref());
             self.apply_pending_focus(window, cx);
         } else if let Some(handle) = fallback_focus {
             handle.focus(window, cx);
@@ -1552,8 +1892,9 @@ impl Workbench {
 
     fn host_filter_changed(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.current_projection().cloned();
+        let question = self.current_user_question();
         if let Some(controller) = &mut self.controller {
-            controller.host_filter_changed(open, current.as_ref());
+            controller.host_filter_changed(open, current.as_ref(), question.as_ref());
         }
         self.apply_pending_focus(window, cx);
     }
@@ -1573,8 +1914,9 @@ impl Workbench {
 
     fn note_focus(&mut self, anchor: FocusAnchor, _cx: &mut App) {
         let current = self.current_projection().cloned();
+        let question = self.current_user_question();
         if let Some(controller) = &mut self.controller {
-            controller.note_focus(anchor, current.as_ref());
+            controller.note_focus(anchor, current.as_ref(), question.as_ref());
         }
     }
 
@@ -1604,11 +1946,13 @@ impl Workbench {
         // Seed its row anchor so removing the last row can fall back to Composer.
         if let Some(item_id) = removed_item {
             let current = self.current_projection().cloned();
+            let question = self.current_user_question();
             if let Some(controller) = &mut self.controller {
                 controller.note_focus(
                     FocusAnchor::new(MainView::Session(session.clone()), Region::Queue)
                         .with_item(item_id),
                     current.as_ref(),
+                    question.as_ref(),
                 );
             }
         }
@@ -1622,15 +1966,17 @@ impl Workbench {
         };
         projection.queue = queue;
         let current = self.current_projection().cloned();
+        let question = self.current_user_question();
         if let Some(controller) = &mut self.controller {
             if let Some(item_id) = focus_item {
                 controller.note_focus(
                     FocusAnchor::new(MainView::Session(session), Region::Queue).with_item(item_id),
                     current.as_ref(),
+                    question.as_ref(),
                 );
                 controller.restore_current_focus();
             } else {
-                controller.sync_topology(current.as_ref());
+                controller.sync_topology(current.as_ref(), question.as_ref());
             }
         }
         self.apply_pending_focus(window, cx);
@@ -1670,6 +2016,7 @@ impl Workbench {
     /// Replace Host facts while preserving native per-Session UI state. A
     /// refresh can retry the visible Queue even if the Host facts are unchanged;
     /// an update from a background Session must not trigger that retry.
+    #[allow(clippy::too_many_lines)] // Keeps projection replacement, topology sync, and focus restoration atomic.
     fn replace_projection(
         &mut self,
         mut projection: WorkbenchProjection,
@@ -1690,6 +2037,10 @@ impl Workbench {
         }
         let focus_header_after_close = self.close_stale_host_menu(&projection, window, cx);
         let previous_session = self.source_session().cloned();
+        let question_had_focus = self
+            .composer
+            .as_ref()
+            .is_some_and(|composer| composer.read(cx).question_owns_focus(window, cx));
         let navigation_changed = !self.projection.same_navigation(&projection);
 
         let refresh_current =
@@ -1703,23 +2054,36 @@ impl Workbench {
             self.composer = None;
             self.review_rail = None;
         } else {
-            let first = self.projection.sessions.first().expect("live Session");
-            match &mut self.controller {
-                Some(controller) if navigation_changed => {
+            let first = self
+                .projection
+                .sessions
+                .first()
+                .expect("live Session")
+                .clone();
+            if let Some(mut controller) = self.controller.take() {
+                if navigation_changed {
                     let snapshot = navigation_snapshot(&self.projection, first.key.clone());
-                    controller.replace_projection(&self.projection, snapshot);
-                }
-                Some(controller) if refresh_current => {
+                    controller.replace_projection(&self.projection, snapshot, |key| {
+                        self.active_user_question_for(key)
+                    });
+                } else if refresh_current {
+                    let current_question = controller
+                        .current_session()
+                        .and_then(|key| self.active_user_question_for(key));
                     let current = controller
                         .current_session()
                         .and_then(|key| self.projection.session(key));
-                    controller.sync_topology(current);
+                    controller.sync_topology(current, current_question.as_ref());
                 }
-                Some(_) => {}
-                None => {
-                    let snapshot = navigation_snapshot(&self.projection, first.key.clone());
-                    self.controller = Some(MainViewController::new(first, snapshot));
-                }
+                self.controller = Some(controller);
+            } else {
+                let first_question = self.active_user_question_for(&first.key);
+                let snapshot = navigation_snapshot(&self.projection, first.key.clone());
+                self.controller = Some(MainViewController::new(
+                    &first,
+                    first_question.as_ref(),
+                    snapshot,
+                ));
             }
             let selected = self.source_session().cloned();
             let reveal_selected = selected != previous_session;
@@ -1769,7 +2133,17 @@ impl Workbench {
             {
                 controller.take_focus_intent();
             } else {
+                let had_pending = controller.pending_focus.is_some();
                 self.apply_pending_focus(window, cx);
+                // If native focus was still inside a disappearing QuestionDock before the
+                // deferred focus-in notification landed, restore focus to Composer cleanly.
+                if !had_pending
+                    && question_had_focus
+                    && self.current_user_question().is_none()
+                    && let Some(composer) = &self.composer
+                {
+                    composer.read(cx).input_focus(cx).focus(window, cx);
+                }
             }
         } else if !focus_header_after_close {
             self.header_focus.clone().focus(window, cx);
@@ -1818,6 +2192,7 @@ impl Workbench {
         let Some(projection) = self.current_projection().cloned() else {
             return;
         };
+        let question = self.active_user_question_for(&projection.key);
         if let Some(timeline) = &self.timeline {
             timeline.update(cx, |timeline, cx| timeline.set_session(&projection, cx));
         } else {
@@ -1826,13 +2201,14 @@ impl Workbench {
         }
         if let Some(composer) = &self.composer {
             composer.update(cx, |composer, cx| {
-                composer.set_session(&projection, window, cx);
+                composer.set_session(&projection, question, window, cx);
             });
         } else {
             let parent = cx.weak_entity();
             let effects = Rc::clone(&self.effects);
-            self.composer =
-                Some(cx.new(|cx| Composer::new(&projection, parent, effects, window, cx)));
+            self.composer = Some(
+                cx.new(|cx| Composer::new(&projection, question, parent, effects, window, cx)),
+            );
         }
     }
 
@@ -1898,6 +2274,10 @@ impl Workbench {
                 .composer
                 .as_ref()
                 .map(|composer| ResolvedFocus::Handle(composer.read(cx).approval_focus(cx))),
+            Region::Question => self
+                .composer
+                .as_ref()
+                .map(|composer| ResolvedFocus::Handle(composer.read(cx).question_focus(cx))),
             Region::Queue => self.composer.as_ref().map(|composer| {
                 ResolvedFocus::Handle(
                     composer

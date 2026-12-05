@@ -6,8 +6,8 @@ use std::{collections::VecDeque, rc::Rc};
 
 use metis::{
     client::{
-        ApprovalOutcome, CatalogModel, CatalogProviderFailure, ClientResult, ModelCatalog,
-        ModelSelection,
+        ApprovalOutcome, CatalogModel, CatalogProviderFailure, ClientError, ClientResult,
+        HostEvent, ModelCatalog, ModelSelection, UserQuestionOutcome,
     },
     session_transport::{TransportCommand, TransportEvent},
 };
@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use super::{
     ConnectionState, EffectResult, SessionIntent, SessionKey, SessionProjection,
-    host_projection::HostSessionReducer,
+    host_projection::{HostSessionReducer, UserQuestionProjection},
 };
 use crate::workbench::history::ApprovalDecision;
 
@@ -221,6 +221,72 @@ impl HostSessionBridge {
         self.link == LinkState::Terminated
     }
 
+    /// Return the current visible user question (live blocking or undismissed terminal card).
+    pub(super) fn active_user_question(&self) -> Option<UserQuestionProjection> {
+        self.reducer.active_user_question()
+    }
+
+    /// True when a live blocking user question should hold Composer send as Queue.
+    #[cfg(test)]
+    pub(super) fn has_pending_user_question(&self) -> bool {
+        self.reducer.has_pending_user_question()
+    }
+
+    /// Validate `generation` and `client_id` fail-closed, mark the question `Submitting`,
+    /// and dispatch `TransportCommand::AnswerUserQuestion`.
+    pub(super) fn answer_user_question(
+        &mut self,
+        event_id: &str,
+        outcome: UserQuestionOutcome,
+    ) -> EffectResult {
+        if self.link != LinkState::Online {
+            return EffectResult::Unavailable;
+        }
+        let Some(request) = self
+            .reducer
+            .begin_user_question_submit(event_id, self.generation)
+        else {
+            return EffectResult::Unavailable;
+        };
+        match self
+            .commands
+            .try_send(TransportCommand::AnswerUserQuestion { request, outcome })
+        {
+            Ok(()) => {
+                self.dirty = true;
+                EffectResult::Recorded
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.reducer
+                    .fail_user_question(event_id, ClientError::CommandQueueFull.to_string());
+                self.dirty = true;
+                EffectResult::Unavailable
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.reducer
+                    .fail_user_question(event_id, ClientError::ConnectionClosed.to_string());
+                self.dirty = true;
+                EffectResult::Unavailable
+            }
+        }
+    }
+
+    /// Dismiss a terminal `Cancelled`, `Stale`, or `Offline` user-question card.
+    pub(super) fn dismiss_settled_user_question(&mut self, event_id: &str) -> bool {
+        let dismissed = self.reducer.dismiss_settled_user_question(event_id);
+        self.dirty |= dismissed;
+        dismissed
+    }
+
+    /// Carry undismissed user questions from a replaced bridge so reconnect keeps
+    /// them `Offline` until `TransportEvent::Connected` transitions them to `Stale`.
+    pub(super) fn carry_user_questions_from(&mut self, previous: &mut Self) {
+        let carried = previous.reducer.take_carried_user_questions();
+        if !carried.is_empty() {
+            self.reducer.carry_user_questions(carried);
+        }
+    }
+
     #[cfg(all(test, unix))]
     pub(super) fn cursor(&self) -> Option<i64> {
         self.reducer.cursor()
@@ -244,12 +310,18 @@ impl HostSessionBridge {
                 if self.link != LinkState::Online {
                     return;
                 }
+                let is_user_question = matches!(event, HostEvent::UserQuestion(_));
                 match self.reducer.apply_host_event(event) {
                     Ok(changed) => self.dirty |= changed,
                     Err(error) => {
                         // The reducer already failed closed on answerability.
                         self.dirty = true;
-                        self.push_notice(format!("Host approval tracking was disabled: {error}"));
+                        let notice = if is_user_question {
+                            format!("Host user-question tracking was disabled: {error}")
+                        } else {
+                            format!("Host approval tracking was disabled: {error}")
+                        };
+                        self.push_notice(notice);
                     }
                 }
             }
@@ -282,27 +354,16 @@ impl HostSessionBridge {
                     self.dirty = true;
                 }
             }
+            TransportEvent::UserQuestionAnswered { event_id } => {
+                if self.reducer.complete_user_question(&event_id) {
+                    self.dirty = true;
+                }
+            }
             TransportEvent::CommandFailed {
                 operation,
                 error,
                 request_id,
-            } => {
-                if operation == "session/cancel" {
-                    self.cancel_failed = true;
-                }
-                if self
-                    .pending_prompt
-                    .as_ref()
-                    .is_some_and(|prompt| request_id.as_ref() == Some(&prompt.request_id))
-                {
-                    self.finish_unacknowledged_prompt();
-                    self.dirty = true;
-                }
-                let request = request_id.map_or_else(String::new, |id| format!(" (request {id})"));
-                self.push_notice(format!(
-                    "{operation} was not completed by the Host{request}: {error}"
-                ));
-            }
+            } => self.apply_command_failed(operation, &error, request_id),
             TransportEvent::GitDiff { request_id, result } => {
                 if self.pending_git_diff == Some(request_id) {
                     self.pending_git_diff = None;
@@ -312,6 +373,7 @@ impl HostSessionBridge {
             TransportEvent::Closed { reason } => {
                 self.pending_git_diff = None;
                 self.finish_unacknowledged_prompt();
+                self.reducer.mark_user_questions_offline();
                 if matches!(self.catalog, CatalogState::Loading) {
                     self.catalog = CatalogState::Unavailable;
                 }
@@ -322,6 +384,35 @@ impl HostSessionBridge {
                 }
             }
         }
+    }
+
+    fn apply_command_failed(
+        &mut self,
+        operation: &'static str,
+        error: &ClientError,
+        request_id: Option<String>,
+    ) {
+        if operation == "session/cancel" {
+            self.cancel_failed = true;
+        }
+        if operation == "$events/result"
+            && let Some(event_id) = request_id.as_deref()
+            && self.reducer.fail_user_question(event_id, error.to_string())
+        {
+            self.dirty = true;
+        }
+        if self
+            .pending_prompt
+            .as_ref()
+            .is_some_and(|prompt| request_id.as_ref() == Some(&prompt.request_id))
+        {
+            self.finish_unacknowledged_prompt();
+            self.dirty = true;
+        }
+        let request = request_id.map_or_else(String::new, |id| format!(" (request {id})"));
+        self.push_notice(format!(
+            "{operation} was not completed by the Host{request}: {error}"
+        ));
     }
 
     fn apply_follow_frame(&mut self, frame: &serde_json::Value) {
@@ -338,6 +429,7 @@ impl HostSessionBridge {
                 self.link = LinkState::Terminated;
                 self.pending_git_diff = None;
                 self.finish_unacknowledged_prompt();
+                self.reducer.mark_user_questions_offline();
                 if matches!(self.catalog, CatalogState::Loading) {
                     self.catalog = CatalogState::Unavailable;
                 }
@@ -1625,5 +1717,260 @@ mod tests {
         assert!(bridge.has_terminated());
         assert!(!bridge.request_model_catalog_refresh());
         assert_eq!(bridge.take_notices(), Vec::<String>::new());
+    }
+
+    fn live_user_question(client_id: &str, event_id: &str) -> HostEvent {
+        use metis::client::{UserQuestionItem, UserQuestionRequest};
+        HostEvent::UserQuestion(UserQuestionRequest {
+            client_id: client_id.to_owned(),
+            event_id: event_id.to_owned(),
+            agent_id: "session-1".to_owned(),
+            questions: vec![UserQuestionItem {
+                id: "q-1".to_owned(),
+                question: "Pick a target".to_owned(),
+                header: Some("Target".to_owned()),
+                detail: None,
+                options: Vec::new(),
+                multi_select: false,
+                intent: None,
+            }],
+            wait: None,
+        })
+    }
+
+    #[test]
+    fn user_question_bridge_submits_retries_on_failure_and_settles_on_ack() {
+        use super::super::host_projection::UserQuestionLifecycle;
+        use metis::client::{UserQuestionAnswer, UserQuestionErrorCode};
+
+        let mut fixture = fixture();
+        connect(&fixture);
+        offer_models(&fixture);
+        send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
+        let _ = fixture.bridge.borrow_mut().poll();
+
+        send(
+            &fixture,
+            TransportEvent::Host(live_user_question("client-a", "uq-1")),
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert!(fixture.bridge.borrow().has_pending_user_question());
+        assert_eq!(
+            send_prompt(&fixture, 1, "blocked by pending question"),
+            EffectResult::Unavailable
+        );
+
+        let answer = UserQuestionOutcome::Answered {
+            answers: vec![UserQuestionAnswer {
+                id: "q-1".to_owned(),
+                selected: Vec::new(),
+                custom: Some("Staging".to_owned()),
+            }],
+        };
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .answer_user_question("uq-1", answer.clone()),
+            EffectResult::Recorded
+        );
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow()
+                .active_user_question()
+                .unwrap()
+                .lifecycle,
+            UserQuestionLifecycle::Submitting
+        );
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .answer_user_question("uq-1", answer.clone()),
+            EffectResult::Unavailable,
+            "duplicate submission while in flight must fail closed"
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::AnswerUserQuestion { ref request, .. }) if request.event_id == "uq-1"
+        ));
+
+        send(
+            &fixture,
+            TransportEvent::CommandFailed {
+                operation: "$events/result",
+                error: ClientError::ConnectionClosed,
+                request_id: Some("uq-1".to_owned()),
+            },
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert!(matches!(
+            fixture
+                .bridge
+                .borrow()
+                .active_user_question()
+                .unwrap()
+                .lifecycle,
+            UserQuestionLifecycle::Failed { .. }
+        ));
+
+        let cancel_outcome = UserQuestionOutcome::Rejected {
+            code: UserQuestionErrorCode::AskCancelled,
+            message: "the user cancelled ask_user_question".to_owned(),
+        };
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .answer_user_question("uq-1", cancel_outcome),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::AnswerUserQuestion {
+                ref request,
+                outcome: UserQuestionOutcome::Rejected {
+                    code: UserQuestionErrorCode::AskCancelled,
+                    ..
+                },
+            }) if request.event_id == "uq-1"
+        ));
+
+        send(
+            &fixture,
+            TransportEvent::UserQuestionAnswered {
+                event_id: "uq-1".to_owned(),
+            },
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert!(!fixture.bridge.borrow().has_pending_user_question());
+        assert!(fixture.bridge.borrow().active_user_question().is_none());
+    }
+
+    #[test]
+    fn user_question_bridge_handles_queue_full_offline_stale_and_dismiss() {
+        use super::super::host_projection::UserQuestionLifecycle;
+
+        let (commands, mut command_rx) = mpsc::channel(1);
+        let (event_tx, events) = mpsc::channel(8);
+        let mut bridge =
+            HostSessionBridge::new(session_key(), "Project".to_owned(), 0, commands, events);
+        event_tx
+            .try_send(TransportEvent::Connected {
+                client_id: "client-1".to_owned(),
+            })
+            .unwrap();
+        event_tx
+            .try_send(TransportEvent::Host(live_user_question("client-1", "uq-1")))
+            .unwrap();
+        let _ = bridge.poll();
+
+        assert!(bridge.request_model_catalog_refresh());
+        assert_eq!(
+            bridge.answer_user_question("uq-1", UserQuestionOutcome::Delegate),
+            EffectResult::Unavailable,
+            "full command queue transitions to Failed instead of dropping silently"
+        );
+        assert!(matches!(
+            bridge.active_user_question().unwrap().lifecycle,
+            UserQuestionLifecycle::Failed { .. }
+        ));
+        let _ = command_rx.try_recv();
+
+        event_tx
+            .try_send(TransportEvent::Closed { reason: None })
+            .unwrap();
+        let _ = bridge.poll();
+        assert_eq!(
+            bridge.active_user_question().unwrap().lifecycle,
+            UserQuestionLifecycle::Offline
+        );
+        assert_eq!(
+            bridge.answer_user_question("uq-1", UserQuestionOutcome::Delegate),
+            EffectResult::Unavailable
+        );
+
+        event_tx
+            .try_send(TransportEvent::Connected {
+                client_id: "client-2".to_owned(),
+            })
+            .unwrap();
+        let _ = bridge.poll();
+        assert_eq!(
+            bridge.active_user_question().unwrap().lifecycle,
+            UserQuestionLifecycle::Stale
+        );
+        assert_eq!(
+            bridge.answer_user_question("uq-1", UserQuestionOutcome::Delegate),
+            EffectResult::Unavailable,
+            "stale question from previous generation cannot be answered"
+        );
+        assert!(bridge.dismiss_settled_user_question("uq-1"));
+        assert!(bridge.active_user_question().is_none());
+    }
+
+    #[test]
+    fn user_question_bridge_replacement_carries_offline_question_to_stale_on_reconnect() {
+        use super::super::host_projection::UserQuestionLifecycle;
+
+        let (commands_1, _command_rx_1) = mpsc::channel(4);
+        let (event_tx_1, events_1) = mpsc::channel(8);
+        let mut bridge_1 =
+            HostSessionBridge::new(session_key(), "Project".to_owned(), 0, commands_1, events_1);
+        event_tx_1
+            .try_send(TransportEvent::Connected {
+                client_id: "client-1".to_owned(),
+            })
+            .unwrap();
+        event_tx_1
+            .try_send(TransportEvent::Host(live_user_question("client-1", "uq-1")))
+            .unwrap();
+        let _ = bridge_1.poll();
+        assert_eq!(
+            bridge_1.active_user_question().unwrap().lifecycle,
+            UserQuestionLifecycle::Pending
+        );
+
+        event_tx_1
+            .try_send(TransportEvent::Closed { reason: None })
+            .unwrap();
+        let _ = bridge_1.poll();
+        assert!(bridge_1.has_terminated());
+        assert_eq!(
+            bridge_1.active_user_question().unwrap().lifecycle,
+            UserQuestionLifecycle::Offline
+        );
+
+        let (commands_2, _command_rx_2) = mpsc::channel(4);
+        let (event_tx_2, events_2) = mpsc::channel(8);
+        let mut bridge_2 =
+            HostSessionBridge::new(session_key(), "Project".to_owned(), 1, commands_2, events_2);
+        bridge_2.carry_user_questions_from(&mut bridge_1);
+        assert_eq!(
+            bridge_2.active_user_question().unwrap().lifecycle,
+            UserQuestionLifecycle::Offline
+        );
+        assert_eq!(
+            bridge_2.answer_user_question("uq-1", UserQuestionOutcome::Delegate),
+            EffectResult::Unavailable
+        );
+
+        event_tx_2
+            .try_send(TransportEvent::Connected {
+                client_id: "client-2".to_owned(),
+            })
+            .unwrap();
+        let _ = bridge_2.poll();
+        assert_eq!(
+            bridge_2.active_user_question().unwrap().lifecycle,
+            UserQuestionLifecycle::Stale
+        );
+        assert_eq!(
+            bridge_2.answer_user_question("uq-1", UserQuestionOutcome::Delegate),
+            EffectResult::Unavailable
+        );
+        assert!(bridge_2.dismiss_settled_user_question("uq-1"));
+        assert!(bridge_2.active_user_question().is_none());
     }
 }

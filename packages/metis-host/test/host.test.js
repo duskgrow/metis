@@ -2470,3 +2470,288 @@ test(
     }
   },
 );
+
+async function openRemoteMuxEvents(webUrl, cookie) {
+  const socket = await new Promise((resolve, reject) => {
+    const request = httpRequest(new URL("/api/remote.mux", webUrl), {
+      headers: {
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-key": Buffer.alloc(16, 7).toString("base64"),
+        "sec-websocket-version": "13",
+        cookie,
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    request.once("response", (response) => {
+      response.resume();
+      reject(new Error(`unexpected WS HTTP status ${response.statusCode}`));
+    });
+    request.once("upgrade", (_response, upgradedSocket, head) => {
+      resolve({ socket: upgradedSocket, head });
+    });
+    request.once("error", reject);
+    request.end();
+  });
+
+  const sendFrame = (opcode, payloadBuf) => {
+    const mask = Buffer.from([1, 2, 3, 4]);
+    const len = payloadBuf.length;
+    let header;
+    if (len < 126) {
+      header = Buffer.from([0x80 | opcode, 0x80 | len]);
+    } else if (len < 65536) {
+      header = Buffer.alloc(4);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | 126;
+      header.writeUInt16BE(len, 2);
+    } else {
+      throw new Error("test frame payload too large");
+    }
+    const masked = Buffer.alloc(len);
+    for (let i = 0; i < len; i += 1) {
+      masked[i] = payloadBuf[i] ^ mask[i & 3];
+    }
+    socket.socket.write(Buffer.concat([header, mask, masked]));
+  };
+
+  let buffer = socket.head && socket.head.length > 0 ? Buffer.from(socket.head) : Buffer.alloc(0);
+  const queue = [];
+  const waiters = [];
+  const push = (item) => {
+    if (waiters.length > 0) {
+      waiters.shift()(item);
+    } else {
+      queue.push(item);
+    }
+  };
+  const drain = () => {
+    while (buffer.length >= 2) {
+      const opcode = buffer[0] & 0x0f;
+      const masked = (buffer[1] & 0x80) !== 0;
+      let length = buffer[1] & 0x7f;
+      let offset = 2;
+      if (length === 126) {
+        if (buffer.length < 4) return;
+        length = buffer.readUInt16BE(2);
+        offset = 4;
+      } else if (length === 127) {
+        if (buffer.length < 10) return;
+        length = Number(buffer.readBigUInt64BE(2));
+        offset = 10;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (buffer.length < offset + maskLen + length) return;
+      const payload = buffer.subarray(offset + maskLen, offset + maskLen + length);
+      buffer = buffer.subarray(offset + maskLen + length);
+      if (opcode === 0x9) {
+        sendFrame(0xa, payload);
+      } else if (opcode === 0x1) {
+        push(JSON.parse(payload.toString("utf8")));
+      } else if (opcode === 0x8) {
+        push(null);
+      }
+    }
+  };
+  socket.socket.on("data", (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    drain();
+  });
+  drain();
+
+  const nextFrame = (timeoutMs = 10_000) =>
+    new Promise((resolve, reject) => {
+      if (queue.length > 0) {
+        resolve(queue.shift());
+        return;
+      }
+      const timer = setTimeout(() => {
+        const idx = waiters.indexOf(onItem);
+        if (idx >= 0) waiters.splice(idx, 1);
+        reject(new Error("timed out waiting for remote.mux frame"));
+      }, timeoutMs);
+      const onItem = (item) => {
+        clearTimeout(timer);
+        resolve(item);
+      };
+      waiters.push(onItem);
+    });
+
+  sendFrame(
+    0x1,
+    Buffer.from(
+      JSON.stringify({
+        type: "open",
+        streamId: "events-1",
+        endpoint: "$events",
+        payload: { args: {} },
+      }),
+      "utf8",
+    ),
+  );
+
+  const readyFrame = await nextFrame();
+  assert.equal(readyFrame.type, "item", `unexpected $events frame: ${JSON.stringify(readyFrame)}`);
+  assert.equal(readyFrame.streamId, "events-1");
+  assert.equal(readyFrame.value.type, "ready");
+  assert.equal(typeof readyFrame.value.clientId, "string");
+
+  return {
+    clientId: readyFrame.value.clientId,
+    nextEvent: async () => {
+      while (true) {
+        const frame = await nextFrame();
+        assert.ok(frame, "remote.mux closed before expected event");
+        if (frame.type === "item" && frame.streamId === "events-1") {
+          return frame.value;
+        }
+      }
+    },
+    close: () => {
+      socket.socket.destroy();
+    },
+  };
+}
+
+test(
+  "builtin bundle mounts tool-ask-user in legacy mode and user-questions waterfall round-trips answers and cancellation",
+  { timeout: 30_000 },
+  async (t) => {
+    const fixture = fileURLToPath(
+      new URL("./user-question-fixture.js", import.meta.url),
+    );
+    const host = await launch(t, {
+      homePatch: [{ insert: [{ id: "metis-test-user-question", name: fixture }] }],
+    });
+    const { webUrl, authUrl } = await waitReady(host);
+    const answerAuthUrl = new URL(authUrl);
+    answerAuthUrl.searchParams.set("interactions", "answer");
+    const cookie = await authenticate(answerAuthUrl.href);
+
+    const builtinPatchPath = join(
+      host.home,
+      "host-profile",
+      "node_modules",
+      "@metis",
+      "host-builtin",
+      "cordis.patch.yml",
+    );
+    const builtinPatch = JSON.parse(await readFile(builtinPatchPath, "utf8"));
+    const insertEntry = builtinPatch.find((entry) => Array.isArray(entry.insert));
+    assert.ok(insertEntry, "@metis/host-builtin must contain an insert block");
+    const askUserEntry = insertEntry.insert.find(
+      (entry) => entry.id === "tool-ask-user",
+    );
+    assert.deepEqual(askUserEntry, {
+      id: "tool-ask-user",
+      name: "@deepseek-ai/dsh-tool-ask-user",
+      config: { mode: "legacy" },
+    });
+
+    const events = await openRemoteMuxEvents(webUrl, cookie);
+    t.after(() => events.close());
+
+    const projectDir = await mkdtemp(join(tmpdir(), "metis-uq-project-"));
+    t.after(async () => rm(projectDir, { recursive: true, force: true }));
+    const opened = await postRpc(webUrl, cookie, "project/open", {
+      path: projectDir,
+    });
+    assert.equal(opened.result.ok, true);
+    const created = await postRpc(webUrl, cookie, "session/create", {
+      workspaceId: opened.result.value.projectId,
+    });
+    assert.equal(created.result.ok, true);
+    const sessionId = created.result.value.sessionId;
+
+    assert.match(
+      host.logs(),
+      /\[metis-test\] ask_user_question registered=true legacy=true/u,
+      "Host must register ask_user_question in legacy blocking mode",
+    );
+
+    const waitForWaterfall = async () => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const ev = await events.nextEvent();
+        if (ev.type === "waterfall" && ev.event === "user-questions/request") {
+          return ev;
+        }
+      }
+      throw new Error("timed out waiting for user-questions/request waterfall");
+    };
+    const waitForLog = async (pattern) => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        if (pattern.test(host.logs())) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error(`timed out waiting for Host log matching ${pattern}`);
+    };
+
+    const promptAnswer = await postRpc(webUrl, cookie, "session/prompt", {
+      requestId: "uq-host-test-answer",
+      sessionId,
+      mode: "queue",
+      content: [{ type: "text", text: "METIS_TEST_USER_QUESTION_ANSWER" }],
+    });
+    assert.equal(promptAnswer.result.ok, true);
+
+    const answerWaterfall = await waitForWaterfall();
+    assert.equal(answerWaterfall.agentId, sessionId);
+    assert.equal(answerWaterfall.request.questions.length, 2);
+    assert.equal(answerWaterfall.request.questions[0].id, "q-mode");
+    assert.equal(answerWaterfall.request.questions[1].multiSelect, true);
+
+    const answerResult = await postRpcArgs(webUrl, cookie, "$events/result", {
+      clientId: events.clientId,
+      eventId: answerWaterfall.eventId,
+      outcome: {
+        kind: "result",
+        value: {
+          answers: [
+            { id: "q-mode", selected: ["Staging"] },
+            { id: "q-checks", selected: ["Unit", "Lint"], custom: "plus smoke" },
+          ],
+        },
+      },
+    });
+    assert.equal(answerResult.result.ok, true);
+    await waitForLog(
+      /\[metis-test\] user_question answered \{"answers":\[\{"id":"q-mode","selected":\["Staging"\]\},\{"id":"q-checks","selected":\["Unit","Lint"\],"custom":"plus smoke"\}\]\}/u,
+    );
+
+    const promptCancel = await postRpc(webUrl, cookie, "session/prompt", {
+      requestId: "uq-host-test-cancel",
+      sessionId,
+      mode: "queue",
+      content: [{ type: "text", text: "METIS_TEST_USER_QUESTION_CANCEL" }],
+    });
+    assert.equal(promptCancel.result.ok, true);
+
+    const cancelWaterfall = await waitForWaterfall();
+    assert.equal(cancelWaterfall.agentId, sessionId);
+    assert.equal(cancelWaterfall.request.questions[0].intent.kind, "plan-review");
+
+    const cancelResult = await postRpcArgs(webUrl, cookie, "$events/result", {
+      clientId: events.clientId,
+      eventId: cancelWaterfall.eventId,
+      outcome: {
+        kind: "rejected",
+        error: {
+          name: "UserQuestionError",
+          code: "ASK_CANCELLED",
+          message: "the user cancelled ask_user_question",
+        },
+      },
+    });
+    assert.equal(cancelResult.result.ok, true);
+    await waitForLog(
+      /\[metis-test\] user_question rejected UserQuestionError:ASK_CANCELLED:the user cancelled ask_user_question/u,
+    );
+
+    events.close();
+    host.child.stdin.write("METIS_SHUTDOWN\n");
+    const status = await host.exited;
+    assert.equal(status.code, 0);
+  },
+);

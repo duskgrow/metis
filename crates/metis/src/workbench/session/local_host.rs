@@ -17,10 +17,11 @@ use metis::{
     runtime::DshSupervisor,
     session_transport::{
         HostConfigError, LocalHostRegistry, LocalProjectClient, LocalSession, LocalSessionConfig,
-        LocalSessionError, SessionTransport,
+        LocalSessionError, SessionTransport, TransportCommand, TransportEvent,
     },
 };
 use serde_json::Value;
+use tokio::sync::mpsc;
 
 use super::{
     ConnectionState, EffectHandler, EffectResult, HostAccessState, SessionIntent, SessionKey,
@@ -256,13 +257,7 @@ impl ActiveHost {
         let mut transport = self.local.project_client().spawn_transport(&key.session_id);
         let events = transport.take_events().expect("new transport events");
         let mut wake = transport.take_wake().expect("new transport wake");
-        let bridge = HostSessionBridge::new(
-            key.clone(),
-            project_title.to_owned(),
-            previous_generation,
-            transport.commands(),
-            events,
-        );
+        let commands = transport.commands();
         let session = key.clone();
         let pump = cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -292,18 +287,49 @@ impl ActiveHost {
                 }
             }
         });
-        self.sessions.borrow_mut().insert(
-            key,
-            ActiveSession {
-                transport,
-                bridge,
-                connection: ConnectionState::Offline,
-                pump: Some(pump),
-                reconnect: None,
-                reconnect_attempt,
-            },
-        );
+        let replaced = {
+            let mut sessions = self.sessions.borrow_mut();
+            let bridge = follow_bridge_from_previous(
+                sessions.get_mut(&key).map(|active| &mut active.bridge),
+                key.clone(),
+                project_title.to_owned(),
+                previous_generation,
+                commands,
+                events,
+            );
+            sessions.insert(
+                key,
+                ActiveSession {
+                    transport,
+                    bridge,
+                    connection: ConnectionState::Offline,
+                    pump: Some(pump),
+                    reconnect: None,
+                    reconnect_attempt,
+                },
+            )
+        };
+        drop(replaced);
     }
+}
+
+/// Build a replacement bridge for a Session, carrying any undismissed user
+/// questions from the prior bridge as `Offline` until the new connection
+/// transitions them to `Stale`.
+pub(super) fn follow_bridge_from_previous(
+    previous: Option<&mut HostSessionBridge>,
+    key: SessionKey,
+    project_title: String,
+    previous_generation: u64,
+    commands: mpsc::Sender<TransportCommand>,
+    events: mpsc::Receiver<TransportEvent>,
+) -> HostSessionBridge {
+    let mut bridge =
+        HostSessionBridge::new(key, project_title, previous_generation, commands, events);
+    if let Some(previous) = previous {
+        bridge.carry_user_questions_from(previous);
+    }
+    bridge
 }
 
 impl Drop for ActiveHost {

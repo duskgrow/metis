@@ -31,10 +31,10 @@ Project、Worktree 和父 Session 的 subagent 分别拥有独立的展开状态
 
 工作台按四类容器语义分层组织界面，避免同类能力在不同容器中反复造轮子：
 
-1. **核心工作流** → 主区（`Session` 或只读 `Subagent`）。
+1. **核心工作流** → 主区（`Session` 或只读 `Subagent`）。Session 级阻塞性决策（工具审批与用户询问）固定挂载在主区 Composer 顶部的 **Composer Decision Dock**，保持时间线与 Diff 始终可见可滚动，不以遮罩阻断阅读上下文，也不抢占用户当前焦点。
 2. **伴随式检查器** → 右侧非阻塞 `Rail`（如 `Diff Review Rail`）。
 3. **工作流内领域配置** → 右侧 `Sheet`（如 `Models` 一级双栏配置面板；内部面板与外层容器解耦，不绑定特定外壳）。
-4. **阻塞性决策或后续完整应用偏好设置** → 居中 `Dialog` 或独立 Preferences 视图。
+4. **应用级或破坏性确认、以及后续完整应用偏好设置** → 居中 `Dialog` 或独立 Preferences 视图。
 
 主区同时只呈现 Session 或只读 Subagent 两种视图之一。Diff 是 Session 右侧的 review rail，不是与 Session 平级的视图：打开与关闭只改变设备本地布局，不进入 Back/Forward，也不改变选中的 Session。只读 Subagent 保留清晰的来源与返回路径，返回时恢复来源视图的本地状态和原入口焦点；普通导航与 Back/Forward 只改变视图和本地导航上下文，不回滚 Host、审批、执行、验证或审查事实。
 
@@ -50,7 +50,15 @@ Project、Worktree 和父 Session 的 subagent 分别拥有独立的展开状态
 
 Composer 草稿、Queue、焦点、文本选区和滚动位置按 Session 保留。普通切换恢复来源焦点、选区和滚动锚点；流式输出、审批和其他异步更新不得抢走用户已移至草稿或其他控件的焦点，也不得重置选区与滚动。Queue 可编辑和取消，审批完成或重连不自动重放。
 
-Composer 工具行左侧显示当前 Permission；右侧以合并入口呈现 Model + Effort，并放置 Send/Queue 主动作。主动作在在线且空闲时为 Send，在运行中或待审批时为 Queue；Offline 禁止发送和入队，但草稿仍可编辑。Model + Effort 配置按 Session 隔离；合并菜单的 root 分别提供 Model 与 Effort 入口，当前项使用 checked 等非颜色标记。切换模型后采用新模型的 default Effort 和有效 Effort 集合；模型不支持 Effort 时，trigger 和菜单均不呈现该维度。
+Composer 工具行左侧显示当前 Permission；右侧以合并入口呈现 Model + Effort，并放置 Send/Queue 主动作。主动作在在线且空闲时为 Send，在运行中、待审批或存在待回答的用户询问时为 Queue；Offline 禁止发送和入队，但草稿仍可编辑。Model + Effort 配置按 Session 隔离；合并菜单的 root 分别提供 Model 与 Effort 入口，当前项使用 checked 等非颜色标记。切换模型后采用新模型的 default Effort 和有效 Effort 集合；模型不支持 Effort 时，trigger 和菜单均不呈现该维度。
+
+### 用户询问（User Questions）
+
+当 Agent 在运行过程中向用户提出结构化问题时，工作台在 Composer 顶部决策槽内以单题分步布局（`1 / N`）呈现 **Composer Question Dock**（与待审批共存时固定位于审批条之下），用户可边对照时间线与 Diff 边作答：
+
+- **题型与意图**：支持单选（互斥选项与可选 `Other` 自定义输入）、多选（可同时提交所选项与 `Other` 文本）、纯自由文本、`plan-review` 与权限确认意图（`intent: "approval"`）。`plan-review` 通过 `AgentMarkdown` 安全渲染方案正文，按 `intent.approve` 精确绑定主强调动作，并在携带 `callId` 且 Host 在线时提供跳转源工具调用的入口；`intent: "approval"` 只呈现协议规定的固定决策动作，不提供 `Other` 自由文本，`subject.name` 仅作纯文本展示且绝不加载远端图标。显式跳过会提交空选择且无自定义文本，绝不被解释为批准或授权。
+- **焦点与队列约束**：问题到达、提交、取消或重连均不抢走用户当前焦点、选区与滚动位置；若用户正在问题区内操作而问题条消失，焦点回退至 Composer 输入区。存在未决问题（`Pending`、`Submitting`、`Failed`）期间，Composer 主动作切为 `Queue` 并暂停本地队列自动派发；对带计时续答语义的请求，界面诚实提示当前客户端不支持倒计时续答，允许立即回答、取消或转交（Delegate）。
+- **显式状态与草稿保留**：顶部与正文通过非颜色文字明确区分 `Pending`、`Submitting`、`Cancelled`、`Stale`、`Offline` 与 `Failed`。提交失败（`Failed`）与跨 Session 往返期间均按 `(Session, event_id)` 完整保留已填草稿以便重试；`Cancelled`、`Stale` 与 `Offline` 禁用提交动作并说明原因，提供显式 `Dismiss` 清理已终结提示。
 
 ### Activity、Usage 与 Context
 

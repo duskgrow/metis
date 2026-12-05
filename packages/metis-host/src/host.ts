@@ -540,6 +540,11 @@ async function writeBuiltinBundle(
                 id: "api-remotes",
                 name: "@deepseek-ai/dsh-api-remotes",
               },
+              {
+                id: "tool-ask-user",
+                name: "@deepseek-ai/dsh-tool-ask-user",
+                config: { mode: "legacy" },
+              },
               { id: "metis-host", name: plugin },
             ],
           },

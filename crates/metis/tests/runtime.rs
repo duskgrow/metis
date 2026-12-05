@@ -26,14 +26,14 @@ use metis::runtime::{ProcessContainment, RuntimePlatform};
 use process_wrap::std::ChildWrapper;
 #[cfg(target_os = "linux")]
 use std::net::SocketAddr;
-#[cfg(unix)]
-use support::fixture_runtime_config;
 
 use metis::{
     Error,
     client::{
         ApprovalOutcome, ApprovalRequest, ClientError, DshClient, DshClientConfig, DshStream,
         HostEvent, ModelDiscoveryRequest, ModelRoute, ModelSelection, SettingsPathOp,
+        UserQuestionAnswer, UserQuestionErrorCode, UserQuestionIntent, UserQuestionOutcome,
+        UserQuestionRequest,
     },
     headless::{
         CONNECTION_FILE_NAME, Headless, HeadlessConfig, HostMode, HostStateRoot, stop_with_root,
@@ -46,8 +46,8 @@ use metis::{
     },
 };
 use support::{
-    TestDirectory, approval_runtime_config, create_session_at, real_dsh_entrypoint, runtime_config,
-    workspace_root,
+    TestDirectory, approval_runtime_config, create_session_at, fixture_runtime_config,
+    real_dsh_entrypoint, runtime_config, workspace_root,
 };
 
 const CRASH_FIXTURE_ENV: &str = "METIS_TEST_CRASH_FIXTURE";
@@ -7595,4 +7595,225 @@ fn provider_config_hot_reloads_and_persists_across_private_and_service_hosts() {
     assert_unix_mode_0600(&root.join("credentials.yaml"));
     assert!(!root.join("runs").exists());
     assert_eq!(collect_paths_under(&project), project_snapshot_before);
+}
+
+async fn next_user_question_event(
+    events: &mut tokio::sync::mpsc::Receiver<TransportEvent>,
+    label: &str,
+) -> UserQuestionRequest {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Some(TransportEvent::Host(HostEvent::UserQuestion(request))) => break request,
+                Some(TransportEvent::Closed { reason }) => {
+                    panic!("transport closed before {label}: {reason:?}");
+                }
+                Some(_) => {}
+                None => panic!("transport ended before {label}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+}
+
+async fn await_user_question_answered(
+    events: &mut tokio::sync::mpsc::Receiver<TransportEvent>,
+    expected_event_id: &str,
+    label: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Some(TransportEvent::UserQuestionAnswered { ref event_id })
+                    if event_id == expected_event_id =>
+                {
+                    break;
+                }
+                Some(TransportEvent::CommandFailed {
+                    operation,
+                    error,
+                    request_id,
+                }) => {
+                    panic!(
+                        "unexpected CommandFailed on {label} ({operation}, {request_id:?}): {error}"
+                    );
+                }
+                Some(_) => {}
+                None => panic!("transport ended before {label}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+}
+
+async fn await_connected_client_id(
+    events: &mut tokio::sync::mpsc::Receiver<TransportEvent>,
+) -> String {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Some(TransportEvent::Connected { client_id }) => break client_id,
+                Some(TransportEvent::Closed { reason }) => {
+                    panic!("transport closed before Connected: {reason:?}");
+                }
+                Some(_) => {}
+                None => panic!("transport events closed before Connected"),
+            }
+        }
+    })
+    .await
+    .expect("wait for transport Connected")
+}
+
+async fn await_stale_user_question_failure(
+    events: &mut tokio::sync::mpsc::Receiver<TransportEvent>,
+    expected_event_id: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Some(TransportEvent::CommandFailed {
+                    operation: "$events/result",
+                    error: ClientError::Protocol(_),
+                    request_id,
+                }) if request_id.as_deref() == Some(expected_event_id) => break,
+                Some(TransportEvent::UserQuestionAnswered { ref event_id })
+                    if event_id == expected_event_id =>
+                {
+                    panic!("stale client_id unexpectedly settled user question");
+                }
+                Some(_) => {}
+                None => panic!("transport ended before stale CommandFailed"),
+            }
+        }
+    })
+    .await
+    .expect("wait for stale client_id CommandFailed");
+}
+
+async fn enqueue_fixture_prompt(transport: &SessionTransport, request_id: &str, text: &str) {
+    transport
+        .commands()
+        .send(TransportCommand::Prompt {
+            request_id: request_id.to_owned(),
+            text: text.to_owned(),
+            selection: None,
+        })
+        .await
+        .expect("enqueue fixture prompt");
+}
+
+#[tokio::test]
+async fn user_question_real_host_roundtrip_and_cancel() {
+    let directory = TestDirectory::new("user-question-fixture");
+    let config = fixture_runtime_config(&directory, "user-question-fixture.js");
+    let mut runtime = DshSupervisor::system()
+        .start(&config)
+        .expect("start Host with user-question fixture");
+
+    let setup_client = DshClient::connect(runtime.auth_url(), DshClientConfig::default())
+        .await
+        .expect("connect setup client");
+    let session_id = create_session_at(&setup_client, &directory.path).await;
+    setup_client.close().await.expect("close setup client");
+
+    let mut transport =
+        SessionTransport::spawn(runtime.auth_url(), &session_id, DshClientConfig::default());
+    let mut events = transport.take_events().expect("take transport events");
+    let connected_client_id = await_connected_client_id(&mut events).await;
+
+    // 1. Multi-question request: stale client_id fails closed, then valid structured answer succeeds.
+    enqueue_fixture_prompt(
+        &transport,
+        "uq-real-answer",
+        "METIS_TEST_USER_QUESTION_ANSWER",
+    )
+    .await;
+
+    let first_question = next_user_question_event(&mut events, "first UserQuestion").await;
+    assert_eq!(first_question.client_id, connected_client_id);
+    assert_eq!(first_question.agent_id, session_id);
+    assert_eq!(first_question.questions.len(), 2);
+    assert_eq!(first_question.questions[0].id, "q-mode");
+    assert_eq!(first_question.questions[1].id, "q-checks");
+    assert!(first_question.questions[1].multi_select);
+
+    let stale_request = UserQuestionRequest {
+        client_id: "stale-client-id".to_owned(),
+        ..first_question.clone()
+    };
+    transport
+        .answer_user_question(stale_request, UserQuestionOutcome::Delegate)
+        .expect("enqueue stale user question response");
+    await_stale_user_question_failure(&mut events, &first_question.event_id).await;
+
+    let first_event_id = first_question.event_id.clone();
+    let answers = vec![
+        UserQuestionAnswer {
+            id: "q-mode".to_owned(),
+            selected: vec!["Staging".to_owned()],
+            custom: None,
+        },
+        UserQuestionAnswer {
+            id: "q-checks".to_owned(),
+            selected: vec!["Unit".to_owned()],
+            custom: Some("plus smoke".to_owned()),
+        },
+    ];
+    transport
+        .answer_user_question(first_question, UserQuestionOutcome::Answered { answers })
+        .expect("enqueue structured user question answer");
+    await_user_question_answered(&mut events, &first_event_id, "structured answer").await;
+    wait_until(
+        || {
+            runtime.output_snapshot().contains(
+                r#"[metis-test] user_question answered {"answers":[{"id":"q-mode","selected":["Staging"]},{"id":"q-checks","selected":["Unit"],"custom":"plus smoke"}]}"#,
+            )
+        },
+        "user-question fixture structured answer log",
+    );
+
+    // 2. Plan-review question rejected with ASK_CANCELLED.
+    enqueue_fixture_prompt(
+        &transport,
+        "uq-real-cancel",
+        "METIS_TEST_USER_QUESTION_CANCEL",
+    )
+    .await;
+
+    let second_question = next_user_question_event(&mut events, "second UserQuestion").await;
+    assert_eq!(second_question.agent_id, session_id);
+    assert_eq!(
+        second_question.questions[0].intent,
+        Some(UserQuestionIntent::PlanReview {
+            approve: "Approve plan".to_owned(),
+            call_id: Some("call-plan-1".to_owned()),
+        })
+    );
+
+    let second_event_id = second_question.event_id.clone();
+    transport
+        .answer_user_question(
+            second_question,
+            UserQuestionOutcome::Rejected {
+                code: UserQuestionErrorCode::AskCancelled,
+                message: "the user cancelled ask_user_question".to_owned(),
+            },
+        )
+        .expect("enqueue ASK_CANCELLED rejection");
+    await_user_question_answered(&mut events, &second_event_id, "ASK_CANCELLED rejection").await;
+    wait_until(
+        || {
+            runtime.output_snapshot().contains(
+                "[metis-test] user_question rejected UserQuestionError:ASK_CANCELLED:the user cancelled ask_user_question",
+            )
+        },
+        "user-question fixture ASK_CANCELLED rejection log",
+    );
+
+    drop(events);
+    transport.close_and_join();
+    runtime.shutdown().expect("stop user-question fixture Host");
 }

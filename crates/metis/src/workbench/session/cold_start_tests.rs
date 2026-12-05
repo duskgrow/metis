@@ -2887,3 +2887,159 @@ fn models_settings_real_host_schema_crud_discovery_default_and_hot_refresh(
         "removing provider must not reconnect the session"
     );
 }
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn user_question_real_host_workbench_dock_answer_and_cancel(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("user-question-workbench");
+    let question_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/metis-host/test/user-question-fixture.js");
+    let config = model_fixture_config_with_plugins(
+        &directory,
+        "metis-model-reasoning",
+        "metis-shared",
+        &[("metis-user-question-fixture", question_fixture)],
+    );
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+
+    wait_for(&mut cx, "Host models ready", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.models.len() == 2)
+        })
+    });
+
+    let composer = view.read_with(&cx, |view, _| view.composer.clone().expect("Composer"));
+    let input = composer.read_with(&cx, super::composer::Composer::input_state);
+
+    // 1. Trigger a 2-question request from the real local Host and answer via QuestionDock.
+    render(&mut cx);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_value("METIS_TEST_USER_QUESTION_ANSWER", window, cx);
+        });
+    });
+    render(&mut cx);
+    cx.update(|window, cx| window.click("composer-submit", cx));
+
+    let label_in = |window: &mut gpui_kit::Window, id: &'static str| -> Option<String> {
+        let bounds = window.try_find(id)?.bounds();
+        test_support::texts(window).into_iter().find_map(|item| {
+            let b = item.bounds();
+            let inside = b.origin.x >= bounds.origin.x - px(1.)
+                && b.origin.y >= bounds.origin.y - px(1.)
+                && b.right() <= bounds.right() + px(1.)
+                && b.bottom() <= bounds.bottom() + px(1.);
+            inside.then(|| item.text().to_owned())
+        })
+    };
+
+    wait_for(&mut cx, "QuestionDock appears with Deploy 1 / 2", |cx| {
+        render(cx);
+        cx.update(|window, _| {
+            window.try_find("question-dock").is_some()
+                && label_in(window, "question-dock-step").as_deref() == Some("1 / 2")
+        })
+    });
+
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_in(window, "question-dock-heading").as_deref(),
+            Some("Deploy")
+        );
+        window.click("question-option-0", cx);
+    });
+    render(&mut cx);
+    cx.update(|window, cx| window.click("question-submit", cx));
+    render(&mut cx);
+
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_in(window, "question-dock-step").as_deref(),
+            Some("2 / 2")
+        );
+        assert_eq!(
+            label_in(window, "question-dock-heading").as_deref(),
+            Some("Checks")
+        );
+        window.click("question-option-0", cx);
+    });
+    render(&mut cx);
+
+    let checks_custom = composer
+        .read_with(&cx, |composer, _| {
+            composer.question_custom_input("q-checks")
+        })
+        .expect("q-checks custom input");
+    cx.update(|window, cx| {
+        checks_custom.update(cx, |input, cx| input.set_value("plus smoke", window, cx));
+    });
+    render(&mut cx);
+    cx.update(|window, cx| window.click("question-submit", cx));
+
+    wait_for(
+        &mut cx,
+        "Host logs exact structured user_question answer and dock clears",
+        |cx| {
+            render(cx);
+            let dock_gone = cx.update(|window, _| window.try_find("question-dock").is_none());
+            let host_logged = view.read_with(cx, |view, _| {
+                view.host.as_ref().is_some_and(|host| {
+                    host.local.runtime().output_snapshot().contains(
+                        r#"[metis-test] user_question answered {"answers":[{"id":"q-mode","selected":["Staging"]},{"id":"q-checks","selected":["Unit"],"custom":"plus smoke"}]}"#,
+                    )
+                })
+            });
+            dock_gone && host_logged
+        },
+    );
+
+    // Wait for the cancelled fixture turn to settle back to idle before sending the second trigger.
+    wait_for(&mut cx, "first turn settles idle", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.execution != ExecutionState::Running)
+        })
+    });
+
+    // 2. Trigger a plan-review question and cancel it via QuestionDock -> ASK_CANCELLED.
+    render(&mut cx);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_value("METIS_TEST_USER_QUESTION_CANCEL", window, cx);
+        });
+    });
+    render(&mut cx);
+    cx.update(|window, cx| window.click("composer-submit", cx));
+
+    wait_for(&mut cx, "Plan Review QuestionDock appears", |cx| {
+        render(cx);
+        cx.update(|window, _| {
+            window.try_find("question-dock").is_some()
+                && window
+                    .try_find("question-submit")
+                    .and_then(|el| el.label().map(str::to_owned))
+                    == Some("Approve plan".to_owned())
+        })
+    });
+
+    cx.update(|window, cx| window.click("question-cancel", cx));
+
+    wait_for(
+        &mut cx,
+        "Host logs ASK_CANCELLED rejection and dock clears",
+        |cx| {
+            render(cx);
+            let dock_gone = cx.update(|window, _| window.try_find("question-dock").is_none());
+            let host_logged = view.read_with(cx, |view, _| {
+                view.host.as_ref().is_some_and(|host| {
+                    host.local.runtime().output_snapshot().contains(
+                        "[metis-test] user_question rejected UserQuestionError:ASK_CANCELLED:",
+                    )
+                })
+            });
+            dock_gone && host_logged
+        },
+    );
+}

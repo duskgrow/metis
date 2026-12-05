@@ -351,6 +351,104 @@ impl ApprovalOutcome {
     }
 }
 
+/// One selectable option offered on a user question.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserQuestionOption {
+    pub label: String,
+    pub description: Option<String>,
+}
+
+/// Optional caller-declared presentation intent on a user question.
+///
+/// Unknown tags degrade gracefully to generic question UI instead of failing wire decode.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UserQuestionIntent {
+    PlanReview {
+        approve: String,
+        call_id: Option<String>,
+    },
+    Approval {
+        approve: String,
+        reject: String,
+        always: Option<String>,
+        subject_name: Option<String>,
+        display_question: Option<String>,
+        display_detail: Option<String>,
+        display_approve: Option<String>,
+    },
+    Unknown(String),
+}
+
+/// One structured question carried by a `user-questions/request` waterfall.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserQuestionItem {
+    pub id: String,
+    pub question: String,
+    pub header: Option<String>,
+    pub detail: Option<String>,
+    pub options: Vec<UserQuestionOption>,
+    pub multi_select: bool,
+    pub intent: Option<UserQuestionIntent>,
+}
+
+/// Optional foreground wait metadata attached to a user-question request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserQuestionWait {
+    pub call_id: String,
+    pub timed: bool,
+}
+
+/// One `user-questions/request` waterfall delivered by the answering `$events` generation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserQuestionRequest {
+    pub client_id: String,
+    /// Opaque correlation ID delivered at most once within this client generation.
+    pub event_id: String,
+    pub agent_id: String,
+    pub questions: Vec<UserQuestionItem>,
+    pub wait: Option<UserQuestionWait>,
+}
+
+/// Structured answer for one question item.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserQuestionAnswer {
+    pub id: String,
+    pub selected: Vec<String>,
+    pub custom: Option<String>,
+}
+
+/// Wire error codes recognized by `@deepseek-ai/dsh-user-questions`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UserQuestionErrorCode {
+    AskCancelled,
+    AskAborted,
+    AskTimedOut,
+}
+
+impl UserQuestionErrorCode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AskCancelled => "ASK_CANCELLED",
+            Self::AskAborted => "ASK_ABORTED",
+            Self::AskTimedOut => "ASK_TIMED_OUT",
+        }
+    }
+}
+
+/// Outcome returned for a `user-questions/request` waterfall via `$events/result`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UserQuestionOutcome {
+    Answered {
+        answers: Vec<UserQuestionAnswer>,
+    },
+    Rejected {
+        code: UserQuestionErrorCode,
+        message: String,
+    },
+    Delegate,
+}
+
 /// One item from the automatically opened `$events` stream.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostEvent {
@@ -359,7 +457,8 @@ pub enum HostEvent {
         args: Value,
     },
     Approval(ApprovalRequest),
-    /// A non-approval waterfall, retained as raw JSON for the caller.
+    UserQuestion(UserQuestionRequest),
+    /// A non-approval, non-user-question waterfall, retained as raw JSON for the caller.
     Waterfall {
         event: String,
         event_id: String,
@@ -993,6 +1092,25 @@ impl DshClient {
         }
         self.rpc("$events/result", approval_args(approval, outcome))
             .await?;
+        Ok(())
+    }
+
+    /// Answer, reject, or delegate one user-question waterfall through `$events/result`.
+    pub async fn answer_user_question(
+        &self,
+        request: &UserQuestionRequest,
+        outcome: &UserQuestionOutcome,
+    ) -> ClientResult<()> {
+        if request.client_id != self.client_id {
+            return Err(ClientError::Protocol(
+                "user question belongs to a different event generation",
+            ));
+        }
+        self.rpc(
+            "$events/result",
+            user_question_result_args(request, outcome),
+        )
+        .await?;
         Ok(())
     }
 
@@ -1958,6 +2076,49 @@ fn approval_args(approval: &ApprovalRequest, outcome: ApprovalOutcome) -> Value 
     })
 }
 
+fn user_question_result_args(
+    request: &UserQuestionRequest,
+    outcome: &UserQuestionOutcome,
+) -> Value {
+    let encoded_outcome = match outcome {
+        UserQuestionOutcome::Answered { answers } => {
+            let encoded_answers = answers
+                .iter()
+                .map(|answer| {
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("id".to_owned(), Value::String(answer.id.clone()));
+                    entry.insert(
+                        "selected".to_owned(),
+                        Value::Array(answer.selected.iter().cloned().map(Value::String).collect()),
+                    );
+                    if let Some(custom) = answer.custom.as_deref().filter(|text| !text.is_empty()) {
+                        entry.insert("custom".to_owned(), Value::String(custom.to_owned()));
+                    }
+                    Value::Object(entry)
+                })
+                .collect::<Vec<_>>();
+            json!({
+                "kind": "result",
+                "value": { "answers": encoded_answers },
+            })
+        }
+        UserQuestionOutcome::Rejected { code, message } => json!({
+            "kind": "rejected",
+            "error": {
+                "name": "UserQuestionError",
+                "code": code.as_str(),
+                "message": message,
+            },
+        }),
+        UserQuestionOutcome::Delegate => json!({ "kind": "next" }),
+    };
+    json!({
+        "clientId": request.client_id,
+        "eventId": request.event_id,
+        "outcome": encoded_outcome,
+    })
+}
+
 fn expect_accepted(value: &Value, message: &'static str) -> ClientResult<()> {
     if value.get("accepted").and_then(Value::as_bool) == Some(true) {
         Ok(())
@@ -2047,6 +2208,10 @@ fn parse_host_event(value: &Value, client_id: &str) -> ClientResult<HostEvent> {
                     agent_id,
                     request,
                 }))
+            } else if event == "user-questions/request" {
+                Ok(HostEvent::UserQuestion(parse_user_question_request(
+                    client_id, event_id, agent_id, &request,
+                )?))
             } else {
                 Ok(HostEvent::Waterfall {
                     event,
@@ -2086,6 +2251,267 @@ fn required_string_with_message(
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .ok_or(ClientError::Protocol(message))
+}
+
+fn parse_user_question_request(
+    client_id: &str,
+    event_id: String,
+    agent_id: String,
+    request: &Value,
+) -> ClientResult<UserQuestionRequest> {
+    let raw_questions =
+        request
+            .get("questions")
+            .and_then(Value::as_array)
+            .ok_or(ClientError::Protocol(
+                "user-questions/request omitted questions array",
+            ))?;
+    if raw_questions.is_empty() {
+        return Err(ClientError::Protocol(
+            "user-questions/request questions array must not be empty",
+        ));
+    }
+    let mut seen_ids = HashSet::with_capacity(raw_questions.len());
+    let mut questions = Vec::with_capacity(raw_questions.len());
+    for raw_question in raw_questions {
+        let item = parse_user_question_item(raw_question)?;
+        if !seen_ids.insert(item.id.clone()) {
+            return Err(ClientError::Protocol(
+                "user-questions/request questions array contained duplicate id",
+            ));
+        }
+        questions.push(item);
+    }
+    let wait = parse_optional_user_question_wait(request.get("wait"))?;
+    Ok(UserQuestionRequest {
+        client_id: client_id.to_owned(),
+        event_id,
+        agent_id,
+        questions,
+        wait,
+    })
+}
+
+fn parse_user_question_item(value: &Value) -> ClientResult<UserQuestionItem> {
+    if !value.is_object() {
+        return Err(ClientError::Protocol(
+            "user-questions/request item must be an object",
+        ));
+    }
+    let id = required_string_with_message(value, "id", "user-questions/request item omitted id")?;
+    let question = required_string_with_message(
+        value,
+        "question",
+        "user-questions/request item omitted question",
+    )?;
+    let header = parse_optional_non_empty_string(
+        value.get("header"),
+        "user-questions/request item header must be a string",
+    )?;
+    let detail = match value.get("detail") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => {
+            return Err(ClientError::Protocol(
+                "user-questions/request item detail must be a string",
+            ));
+        }
+    };
+    let options = match value.get("options") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(parse_user_question_option)
+            .collect::<ClientResult<Vec<_>>>()?,
+        Some(_) => {
+            return Err(ClientError::Protocol(
+                "user-questions/request item options must be an array",
+            ));
+        }
+    };
+    let multi_select = match value.get("multiSelect") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(ClientError::Protocol(
+                "user-questions/request item multiSelect must be a boolean",
+            ));
+        }
+    };
+    let intent = parse_optional_user_question_intent(value.get("intent"))?;
+    Ok(UserQuestionItem {
+        id,
+        question,
+        header,
+        detail,
+        options,
+        multi_select,
+        intent,
+    })
+}
+
+fn parse_user_question_option(value: &Value) -> ClientResult<UserQuestionOption> {
+    if !value.is_object() {
+        return Err(ClientError::Protocol(
+            "user-questions/request option must be an object",
+        ));
+    }
+    let label = required_string_with_message(
+        value,
+        "label",
+        "user-questions/request option omitted label",
+    )?;
+    let description = parse_optional_non_empty_string(
+        value.get("description"),
+        "user-questions/request option description must be a string",
+    )?;
+    Ok(UserQuestionOption { label, description })
+}
+
+fn parse_optional_user_question_intent(
+    value: Option<&Value>,
+) -> ClientResult<Option<UserQuestionIntent>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    if !value.is_object() {
+        return Err(ClientError::Protocol(
+            "user-questions/request intent must be an object",
+        ));
+    }
+    let kind =
+        required_string_with_message(value, "kind", "user-questions/request intent omitted kind")?;
+    match kind.as_str() {
+        "plan-review" => {
+            let approve = required_string_with_message(
+                value,
+                "approve",
+                "user-questions plan-review intent omitted approve",
+            )?;
+            let call_id = parse_optional_non_empty_string(
+                value.get("callId"),
+                "user-questions plan-review intent callId must be a string",
+            )?;
+            Ok(Some(UserQuestionIntent::PlanReview { approve, call_id }))
+        }
+        "approval" => {
+            let approve = required_string_with_message(
+                value,
+                "approve",
+                "user-questions approval intent omitted approve",
+            )?;
+            let reject = required_string_with_message(
+                value,
+                "reject",
+                "user-questions approval intent omitted reject",
+            )?;
+            let always = parse_optional_non_empty_string(
+                value.get("always"),
+                "user-questions approval intent always must be a string",
+            )?;
+            // `subject.icon` is intentionally ignored so Metis never stores or fetches
+            // remote icon URLs from untrusted protocol payloads.
+            let subject_name = match value.get("subject") {
+                None | Some(Value::Null) => None,
+                Some(subject) if subject.is_object() => parse_optional_non_empty_string(
+                    subject.get("name"),
+                    "user-questions approval intent subject.name must be a string",
+                )?,
+                Some(_) => {
+                    return Err(ClientError::Protocol(
+                        "user-questions approval intent subject must be an object",
+                    ));
+                }
+            };
+            let (display_question, display_detail, display_approve) = match value.get("display") {
+                None | Some(Value::Null) => (None, None, None),
+                Some(display) if display.is_object() => (
+                    parse_optional_localized_text(display.get("question"))?,
+                    parse_optional_localized_text(display.get("detail"))?,
+                    parse_optional_localized_text(display.get("approve"))?,
+                ),
+                Some(_) => {
+                    return Err(ClientError::Protocol(
+                        "user-questions approval intent display must be an object",
+                    ));
+                }
+            };
+            Ok(Some(UserQuestionIntent::Approval {
+                approve,
+                reject,
+                always,
+                subject_name,
+                display_question,
+                display_detail,
+                display_approve,
+            }))
+        }
+        _ => Ok(Some(UserQuestionIntent::Unknown(kind))),
+    }
+}
+
+fn parse_optional_user_question_wait(
+    value: Option<&Value>,
+) -> ClientResult<Option<UserQuestionWait>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    if !value.is_object() {
+        return Err(ClientError::Protocol(
+            "user-questions/request wait must be an object",
+        ));
+    }
+    let call_id = required_string_with_message(
+        value,
+        "callId",
+        "user-questions/request wait omitted callId",
+    )?;
+    let timed = match value.get("timed") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(ClientError::Protocol(
+                "user-questions/request wait.timed must be a boolean",
+            ));
+        }
+    };
+    Ok(Some(UserQuestionWait { call_id, timed }))
+}
+
+fn parse_optional_non_empty_string(
+    value: Option<&Value>,
+    error: &'static str,
+) -> ClientResult<Option<String>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok((!text.is_empty()).then(|| text.clone())),
+        Some(_) => Err(ClientError::Protocol(error)),
+    }
+}
+
+fn parse_optional_localized_text(value: Option<&Value>) -> ClientResult<Option<String>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    if let Some(text) = value.as_str() {
+        return Ok((!text.is_empty()).then(|| text.to_owned()));
+    }
+    let Some(map) = value.as_object() else {
+        return Err(ClientError::Protocol(
+            "user-questions approval display entry must be a string or locale map",
+        ));
+    };
+    if let Some(en) = map
+        .get("en")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        return Ok(Some(en.to_owned()));
+    }
+    Ok(map
+        .values()
+        .find_map(|entry| entry.as_str().filter(|text| !text.is_empty()))
+        .map(str::to_owned))
 }
 
 const STREAM_CAPACITY: usize = 64;
@@ -2654,7 +3080,7 @@ mod tests {
         let waterfall = parse_host_event(
             &json!({
                 "type": "waterfall",
-                "event": "user-questions/request",
+                "event": "custom/waterfall",
                 "eventId": "event-2",
                 "agentId": "agent-2",
                 "request": { "question": "continue?" },
@@ -3823,5 +4249,363 @@ mod tests {
         let fourth = &catalog.failures[3];
         assert_eq!(fourth.provider, "fallback-provider");
         assert_eq!(fourth.reason, "HTTP 401 upstream denied");
+    }
+
+    #[test]
+    fn user_question_parses_single_multi_and_free_text_items() {
+        let event = parse_host_event(
+            &json!({
+                "type": "waterfall",
+                "event": "user-questions/request",
+                "eventId": "uq-1",
+                "agentId": "session-1",
+                "request": {
+                    "questions": [
+                        {
+                            "id": "q-single",
+                            "header": "Target",
+                            "question": "Which environment?",
+                            "options": [
+                                { "label": "Staging", "description": "Safe first step" },
+                                { "label": "Production" }
+                            ],
+                            "multiSelect": false
+                        },
+                        {
+                            "id": "q-multi",
+                            "question": "Select checks",
+                            "options": [{ "label": "Lint" }, { "label": "Tests" }],
+                            "multiSelect": true
+                        },
+                        {
+                            "id": "q-free",
+                            "question": "Any additional notes?"
+                        }
+                    ]
+                }
+            }),
+            "client-1",
+        )
+        .expect("parse user-questions/request");
+
+        assert_eq!(
+            event,
+            HostEvent::UserQuestion(UserQuestionRequest {
+                client_id: "client-1".into(),
+                event_id: "uq-1".into(),
+                agent_id: "session-1".into(),
+                questions: vec![
+                    UserQuestionItem {
+                        id: "q-single".into(),
+                        question: "Which environment?".into(),
+                        header: Some("Target".into()),
+                        detail: None,
+                        options: vec![
+                            UserQuestionOption {
+                                label: "Staging".into(),
+                                description: Some("Safe first step".into()),
+                            },
+                            UserQuestionOption {
+                                label: "Production".into(),
+                                description: None,
+                            },
+                        ],
+                        multi_select: false,
+                        intent: None,
+                    },
+                    UserQuestionItem {
+                        id: "q-multi".into(),
+                        question: "Select checks".into(),
+                        header: None,
+                        detail: None,
+                        options: vec![
+                            UserQuestionOption {
+                                label: "Lint".into(),
+                                description: None,
+                            },
+                            UserQuestionOption {
+                                label: "Tests".into(),
+                                description: None,
+                            },
+                        ],
+                        multi_select: true,
+                        intent: None,
+                    },
+                    UserQuestionItem {
+                        id: "q-free".into(),
+                        question: "Any additional notes?".into(),
+                        header: None,
+                        detail: None,
+                        options: Vec::new(),
+                        multi_select: false,
+                        intent: None,
+                    },
+                ],
+                wait: None,
+            })
+        );
+    }
+
+    #[test]
+    fn user_question_parses_plan_review_and_wait() {
+        let plan_review = parse_host_event(
+            &json!({
+                "type": "waterfall",
+                "event": "user-questions/request",
+                "eventId": "uq-plan",
+                "agentId": "session-1",
+                "request": {
+                    "questions": [{
+                        "id": "review",
+                        "header": "Plan Review",
+                        "question": "Approve this plan?",
+                        "detail": "## Steps\n1. Build",
+                        "options": [
+                            { "label": "Approve", "description": "Start coding" },
+                            { "label": "Keep planning" }
+                        ],
+                        "intent": {
+                            "kind": "plan-review",
+                            "approve": "Approve",
+                            "callId": "call-42"
+                        }
+                    }],
+                    "wait": { "callId": "call-42", "timed": true }
+                }
+            }),
+            "client-a",
+        )
+        .expect("parse plan-review");
+        let HostEvent::UserQuestion(plan_req) = plan_review else {
+            panic!("expected UserQuestion");
+        };
+        assert_eq!(
+            plan_req.questions[0].intent,
+            Some(UserQuestionIntent::PlanReview {
+                approve: "Approve".into(),
+                call_id: Some("call-42".into()),
+            })
+        );
+        assert_eq!(
+            plan_req.wait,
+            Some(UserQuestionWait {
+                call_id: "call-42".into(),
+                timed: true,
+            })
+        );
+    }
+
+    #[test]
+    fn user_question_parses_approval_and_unknown_intents() {
+        let approval = parse_host_event(
+            &json!({
+                "type": "waterfall",
+                "event": "user-questions/request",
+                "eventId": "uq-approval",
+                "agentId": "session-1",
+                "request": {
+                    "questions": [{
+                        "id": "perm",
+                        "question": "Allow access?",
+                        "detail": "Read files in /tmp",
+                        "options": [
+                            { "label": "allow" },
+                            { "label": "deny" },
+                            { "label": "always" }
+                        ],
+                        "intent": {
+                            "kind": "approval",
+                            "approve": "allow",
+                            "reject": "deny",
+                            "always": "always",
+                            "subject": {
+                                "name": "mcp-github",
+                                "icon": "https://evil.example/tracker.png"
+                            },
+                            "display": {
+                                "question": { "en": "Allow mcp-github to read repos?", "zh": "允许？" },
+                                "detail": { "en": "Repository read scope" },
+                                "approve": { "en": "Allow once" }
+                            }
+                        }
+                    }]
+                }
+            }),
+            "client-a",
+        )
+        .expect("parse approval intent");
+        let HostEvent::UserQuestion(approval_req) = approval else {
+            panic!("expected UserQuestion");
+        };
+        assert_eq!(
+            approval_req.questions[0].intent,
+            Some(UserQuestionIntent::Approval {
+                approve: "allow".into(),
+                reject: "deny".into(),
+                always: Some("always".into()),
+                subject_name: Some("mcp-github".into()),
+                display_question: Some("Allow mcp-github to read repos?".into()),
+                display_detail: Some("Repository read scope".into()),
+                display_approve: Some("Allow once".into()),
+            })
+        );
+
+        let unknown = parse_host_event(
+            &json!({
+                "type": "waterfall",
+                "event": "user-questions/request",
+                "eventId": "uq-future",
+                "agentId": "session-1",
+                "request": {
+                    "questions": [{
+                        "id": "q1",
+                        "question": "Future prompt",
+                        "intent": { "kind": "future-widget", "extra": 123 }
+                    }]
+                }
+            }),
+            "client-a",
+        )
+        .expect("parse unknown intent");
+        let HostEvent::UserQuestion(unknown_req) = unknown else {
+            panic!("expected UserQuestion");
+        };
+        assert_eq!(
+            unknown_req.questions[0].intent,
+            Some(UserQuestionIntent::Unknown("future-widget".into()))
+        );
+    }
+
+    #[test]
+    fn user_question_rejects_malformed_payloads() {
+        let malformed_cases = [
+            json!({}),
+            json!({ "questions": [] }),
+            json!({ "questions": "not-an-array" }),
+            json!({ "questions": [{ "question": "missing id" }] }),
+            json!({ "questions": [{ "id": "q1" }] }),
+            json!({ "questions": [{ "id": "q1", "question": "bad opts", "options": "nope" }] }),
+            json!({ "questions": [{ "id": "q1", "question": "bad opt", "options": [{ "label": "" }] }] }),
+            json!({ "questions": [{ "id": "q1", "question": "bad multi", "multiSelect": "yes" }] }),
+            json!({ "questions": [{ "id": "q1", "question": "bad intent", "intent": { "kind": "plan-review" } }] }),
+            json!({ "questions": [{ "id": "q1", "question": "bad approval", "intent": { "kind": "approval", "approve": "ok" } }] }),
+            json!({ "questions": [{ "id": "q1", "question": "bad wait" }], "wait": { "timed": true } }),
+            json!({
+                "questions": [
+                    { "id": "q1", "question": "first" },
+                    { "id": "q1", "question": "duplicate" }
+                ]
+            }),
+        ];
+        for request in malformed_cases {
+            let result = parse_host_event(
+                &json!({
+                    "type": "waterfall",
+                    "event": "user-questions/request",
+                    "eventId": "uq-bad",
+                    "agentId": "session-1",
+                    "request": request,
+                }),
+                "client-1",
+            );
+            assert!(
+                matches!(result, Err(ClientError::Protocol(_))),
+                "expected protocol error for malformed request, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_question_result_serializes_answered_rejected_and_delegate() {
+        let request = UserQuestionRequest {
+            client_id: "client-9".into(),
+            event_id: "event-9".into(),
+            agent_id: "session-9".into(),
+            questions: vec![UserQuestionItem {
+                id: "q1".into(),
+                question: "Pick".into(),
+                header: None,
+                detail: None,
+                options: Vec::new(),
+                multi_select: false,
+                intent: None,
+            }],
+            wait: None,
+        };
+
+        let answered = user_question_result_args(
+            &request,
+            &UserQuestionOutcome::Answered {
+                answers: vec![
+                    UserQuestionAnswer {
+                        id: "q1".into(),
+                        selected: vec!["Staging".into()],
+                        custom: None,
+                    },
+                    UserQuestionAnswer {
+                        id: "q2".into(),
+                        selected: Vec::new(),
+                        custom: Some(String::new()),
+                    },
+                    UserQuestionAnswer {
+                        id: "q3".into(),
+                        selected: vec!["Lint".into()],
+                        custom: Some("extra context".into()),
+                    },
+                ],
+            },
+        );
+        assert_eq!(
+            answered,
+            json!({
+                "clientId": "client-9",
+                "eventId": "event-9",
+                "outcome": {
+                    "kind": "result",
+                    "value": {
+                        "answers": [
+                            { "id": "q1", "selected": ["Staging"] },
+                            { "id": "q2", "selected": [] },
+                            { "id": "q3", "selected": ["Lint"], "custom": "extra context" }
+                        ]
+                    }
+                }
+            })
+        );
+
+        let rejected = user_question_result_args(
+            &request,
+            &UserQuestionOutcome::Rejected {
+                code: UserQuestionErrorCode::AskCancelled,
+                message: "the user cancelled ask_user_question".into(),
+            },
+        );
+        assert_eq!(
+            rejected,
+            json!({
+                "clientId": "client-9",
+                "eventId": "event-9",
+                "outcome": {
+                    "kind": "rejected",
+                    "error": {
+                        "name": "UserQuestionError",
+                        "code": "ASK_CANCELLED",
+                        "message": "the user cancelled ask_user_question"
+                    }
+                }
+            })
+        );
+        assert_eq!(UserQuestionErrorCode::AskAborted.as_str(), "ASK_ABORTED");
+        assert_eq!(UserQuestionErrorCode::AskTimedOut.as_str(), "ASK_TIMED_OUT");
+
+        let delegate = user_question_result_args(&request, &UserQuestionOutcome::Delegate);
+        assert_eq!(
+            delegate,
+            json!({
+                "clientId": "client-9",
+                "eventId": "event-9",
+                "outcome": { "kind": "next" }
+            })
+        );
     }
 }

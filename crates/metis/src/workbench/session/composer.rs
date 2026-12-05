@@ -18,13 +18,20 @@ use gpui_kit::{
     px,
 };
 
-use metis::client::{CatalogModel, CatalogProviderFailure, ModelRoute, ModelSelection};
+use metis::client::{
+    CatalogModel, CatalogProviderFailure, ModelRoute, ModelSelection, UserQuestionOutcome,
+};
 
 use super::{
     ApprovalDecision, ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
     FocusAnchor, MainView, QueueItemProjection, Region, SessionIntent, SessionKey,
     SessionPermissionPolicy, SessionProjection, StatsInput, ToolCallKey, ToolCallProjection,
-    Workbench, approval_dock, host_bridge::PromptReceipt, logical_id, session_id,
+    Workbench, approval_dock,
+    host_bridge::PromptReceipt,
+    host_projection::{UserQuestionLifecycle, UserQuestionProjection},
+    logical_id,
+    question_dock::{self, QuestionDraftState},
+    session_id,
 };
 use crate::workbench::stats::{ContextSegmentKind, StatsProjection};
 
@@ -71,6 +78,8 @@ struct ComposerSession {
     menu_focus: FocusHandle,
     stats_focus: BTreeMap<StatsDomain, FocusHandle>,
     approval_focus: FocusHandle,
+    question_focus: FocusHandle,
+    question_draft: Option<QuestionDraftState>,
     local_selection: Option<ModelSelection>,
     submitted_draft: Option<String>,
     draft_retry_id: Option<String>,
@@ -79,6 +88,7 @@ struct ComposerSession {
     _input_subscription: Subscription,
     _queue_focus_subscription: Subscription,
     _approval_focus_subscription: Subscription,
+    _question_focus_subscription: Subscription,
 }
 
 type OpenChangeHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
@@ -89,6 +99,7 @@ pub(super) struct Composer {
     generation: u64,
     execution: ExecutionState,
     approval: Option<ToolCallProjection>,
+    user_question: Option<UserQuestionProjection>,
     permission: SessionPermissionPolicy,
     models: Rc<Vec<CatalogModel>>,
     catalog_failures: Rc<Vec<CatalogProviderFailure>>,
@@ -105,6 +116,7 @@ pub(super) struct Composer {
 impl Composer {
     pub(super) fn new(
         projection: &SessionProjection,
+        user_question: Option<UserQuestionProjection>,
         parent: WeakEntity<Workbench>,
         effects: EffectHandler,
         window: &mut Window,
@@ -116,6 +128,7 @@ impl Composer {
             generation: projection.generation,
             execution: projection.execution,
             approval: projection.decision_surface().cloned(),
+            user_question,
             permission: projection.permission,
             models: Rc::clone(&projection.models),
             catalog_failures: Rc::default(),
@@ -129,12 +142,14 @@ impl Composer {
             effects,
         };
         this.ensure_state(projection, window, cx);
+        this.sync_question_draft(window, cx);
         this
     }
 
     pub(super) fn set_session(
         &mut self,
         projection: &SessionProjection,
+        user_question: Option<UserQuestionProjection>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -147,6 +162,7 @@ impl Composer {
         self.generation = projection.generation;
         self.execution = projection.execution;
         self.approval = projection.decision_surface().cloned();
+        self.user_question = user_question;
         self.permission = projection.permission;
         self.models.clone_from(&projection.models);
         self.initial_selection
@@ -156,15 +172,59 @@ impl Composer {
         self.stats = projection.stats.clone();
         self.feedback = None;
         self.ensure_state(projection, window, cx);
+        self.sync_question_draft(window, cx);
         if dispatchable_session {
             self.drain_queue(false, window, cx);
         }
         cx.notify();
     }
 
+    pub(super) fn set_user_question(
+        &mut self,
+        session: &SessionKey,
+        user_question: Option<UserQuestionProjection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if &self.session != session {
+            return;
+        }
+        self.user_question = user_question;
+        self.sync_question_draft(window, cx);
+        cx.notify();
+    }
+
+    fn sync_question_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(projection) = self.user_question.clone() else {
+            if let Some(state) = self.states.get_mut(&self.session) {
+                state.question_draft = None;
+            }
+            return;
+        };
+        let needs_new = self.states.get(&self.session).is_some_and(|state| {
+            state
+                .question_draft
+                .as_ref()
+                .is_none_or(|draft| draft.event_id != projection.event_id)
+        });
+        if needs_new {
+            let draft = QuestionDraftState::new(&self.session, &projection, window, cx);
+            if let Some(state) = self.states.get_mut(&self.session) {
+                state.question_draft = Some(draft);
+            }
+        }
+    }
+
+    fn has_blocking_question(&self) -> bool {
+        self.user_question
+            .as_ref()
+            .is_some_and(|question| question.lifecycle.blocks_composer())
+    }
+
     fn can_dispatch(&self) -> bool {
         self.connection == ConnectionState::Online
             && self.approval.is_none()
+            && !self.has_blocking_question()
             && self.execution.is_idle()
             && !self.prompt_pending
     }
@@ -358,6 +418,70 @@ impl Composer {
         (focus, subscription)
     }
 
+    fn approval_focus_scope(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (FocusHandle, Subscription) {
+        let focus = cx.focus_handle();
+        let subscription = cx.on_focus_in(&focus, window, |this, window, cx| {
+            let Some(state) = this.states.get(&this.session) else {
+                return;
+            };
+            let focus = state.approval_focus.clone();
+            if !focus.contains_focused(window, cx) {
+                return;
+            }
+            let Some(call) = this.approval.as_ref() else {
+                return;
+            };
+            let anchor =
+                FocusAnchor::new(MainView::Session(this.session.clone()), Region::Approval)
+                    .with_item(call.key.call_id.clone());
+            let parent = this.parent.clone();
+            window.defer(cx, move |window, cx| {
+                if !focus.contains_focused(window, cx) {
+                    return;
+                }
+                if let Some(parent) = parent.upgrade() {
+                    parent.update(cx, |parent, cx| parent.note_focus(anchor, cx));
+                }
+            });
+        });
+        (focus, subscription)
+    }
+
+    fn question_focus_scope(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (FocusHandle, Subscription) {
+        let focus = cx.focus_handle();
+        let subscription = cx.on_focus_in(&focus, window, |this, window, cx| {
+            let Some(state) = this.states.get(&this.session) else {
+                return;
+            };
+            let focus = state.question_focus.clone();
+            if !focus.contains_focused(window, cx) {
+                return;
+            }
+            let Some(question) = this.user_question.as_ref() else {
+                return;
+            };
+            let anchor =
+                FocusAnchor::new(MainView::Session(this.session.clone()), Region::Question)
+                    .with_item(question.event_id.clone());
+            let parent = this.parent.clone();
+            window.defer(cx, move |window, cx| {
+                if !focus.contains_focused(window, cx) {
+                    return;
+                }
+                if let Some(parent) = parent.upgrade() {
+                    parent.update(cx, |parent, cx| parent.note_focus(anchor, cx));
+                }
+            });
+        });
+        (focus, subscription)
+    }
+
     fn ensure_state(
         &mut self,
         projection: &SessionProjection,
@@ -400,32 +524,8 @@ impl Composer {
             }
             InputEvent::PressEnter { .. } => {}
         });
-        let approval_focus = cx.focus_handle();
-        let approval_focus_subscription =
-            cx.on_focus_in(&approval_focus, window, |this, window, cx| {
-                let Some(state) = this.states.get(&this.session) else {
-                    return;
-                };
-                let focus = state.approval_focus.clone();
-                if !focus.contains_focused(window, cx) {
-                    return;
-                }
-                let Some(call) = this.approval.as_ref() else {
-                    return;
-                };
-                let anchor =
-                    FocusAnchor::new(MainView::Session(this.session.clone()), Region::Approval)
-                        .with_item(call.key.call_id.clone());
-                let parent = this.parent.clone();
-                window.defer(cx, move |window, cx| {
-                    if !focus.contains_focused(window, cx) {
-                        return;
-                    }
-                    if let Some(parent) = parent.upgrade() {
-                        parent.update(cx, |parent, cx| parent.note_focus(anchor, cx));
-                    }
-                });
-            });
+        let (approval_focus, approval_focus_subscription) = Self::approval_focus_scope(window, cx);
+        let (question_focus, question_focus_subscription) = Self::question_focus_scope(window, cx);
         let (queue_focus, queue_focus_subscription) = Self::queue_focus_scope(window, cx);
 
         let stats_focus = [
@@ -453,6 +553,8 @@ impl Composer {
                 menu_focus: cx.focus_handle(),
                 stats_focus,
                 approval_focus,
+                question_focus,
+                question_draft: None,
                 local_selection: None,
                 submitted_draft: None,
                 draft_retry_id: None,
@@ -461,6 +563,7 @@ impl Composer {
                 _input_subscription: input_subscription,
                 _queue_focus_subscription: queue_focus_subscription,
                 _approval_focus_subscription: approval_focus_subscription,
+                _question_focus_subscription: question_focus_subscription,
             },
         );
     }
@@ -520,6 +623,40 @@ impl Composer {
             .clone()
     }
 
+    pub(super) fn question_focus(&self, _: &App) -> FocusHandle {
+        self.states
+            .get(&self.session)
+            .expect("current Composer state")
+            .question_focus
+            .clone()
+    }
+
+    pub(super) fn question_owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.states
+            .get(&self.session)
+            .is_some_and(|state| state.question_focus.contains_focused(window, cx))
+    }
+
+    #[cfg(test)]
+    pub(super) fn question_custom_input(&self, question_id: &str) -> Option<Entity<TextareaState>> {
+        self.states
+            .get(&self.session)?
+            .question_draft
+            .as_ref()?
+            .answers
+            .get(question_id)
+            .map(|draft| draft.custom_input.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn question_body_scroll(&self) -> Option<&ScrollHandle> {
+        self.states
+            .get(&self.session)?
+            .question_draft
+            .as_ref()
+            .map(|draft| &draft.body_scroll)
+    }
+
     /// Whether any Composer-owned control currently owns native focus. Used to
     /// keep `Esc` from pulling focus out of a draft or Queue edit when it closes
     /// a rail that was opened earlier.
@@ -529,7 +666,8 @@ impl Composer {
         };
         state.input.read(cx).focus_handle(cx).is_focused(window)
             || state.menu_focus.is_focused(window)
-            || state.approval_focus.is_focused(window)
+            || state.approval_focus.contains_focused(window, cx)
+            || state.question_focus.contains_focused(window, cx)
             || state.queue_focus.is_focused(window)
             || state
                 .stats_focus
@@ -794,6 +932,299 @@ impl Composer {
         parent.update(cx, |parent, cx| parent.reveal_tool_call(call, window, cx));
     }
 
+    pub(super) fn on_question_custom_changed(
+        &mut self,
+        session: &SessionKey,
+        event_id: &str,
+        question_id: &str,
+        is_single_select: bool,
+        current_value: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.states.get_mut(session) else {
+            return;
+        };
+        let Some(draft) = state
+            .question_draft
+            .as_mut()
+            .filter(|draft| draft.event_id == event_id)
+        else {
+            return;
+        };
+        if let Some(item_draft) = draft.answers.get_mut(question_id) {
+            if item_draft.last_custom_text == current_value {
+                return;
+            }
+            item_draft.last_custom_text = current_value;
+            let non_empty = !item_draft.last_custom_text.trim().is_empty();
+            if non_empty {
+                item_draft.custom_active = true;
+                item_draft.skipped = false;
+                if is_single_select {
+                    item_draft.selected.clear();
+                }
+            } else if !is_single_select {
+                item_draft.custom_active = false;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_question_option(
+        &mut self,
+        question_id: &str,
+        label: &str,
+        multi_select: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.states.get_mut(&self.session) else {
+            return;
+        };
+        let Some(draft) = state.question_draft.as_mut() else {
+            return;
+        };
+        let Some(item_draft) = draft.answers.get_mut(question_id) else {
+            return;
+        };
+        item_draft.skipped = false;
+        if multi_select {
+            if let Some(pos) = item_draft
+                .selected
+                .iter()
+                .position(|chosen| chosen == label)
+            {
+                item_draft.selected.remove(pos);
+            } else {
+                item_draft.selected.push(label.to_owned());
+            }
+        } else {
+            item_draft.selected.clear();
+            item_draft.selected.push(label.to_owned());
+            item_draft.custom_active = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn activate_question_other(
+        &mut self,
+        question_id: &str,
+        multi_select: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.states.get_mut(&self.session) else {
+            return;
+        };
+        let Some(draft) = state.question_draft.as_mut() else {
+            return;
+        };
+        let Some(item_draft) = draft.answers.get_mut(question_id) else {
+            return;
+        };
+        item_draft.skipped = false;
+        if multi_select {
+            item_draft.custom_active = !item_draft.custom_active;
+        } else {
+            item_draft.selected.clear();
+            item_draft.custom_active = true;
+        }
+        if item_draft.custom_active {
+            item_draft
+                .custom_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn step_question(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let total = self
+            .user_question
+            .as_ref()
+            .map_or(0, |question| question.questions.len());
+        if total <= 1 {
+            return;
+        }
+        let Some(state) = self.states.get_mut(&self.session) else {
+            return;
+        };
+        let Some(draft) = state.question_draft.as_mut() else {
+            return;
+        };
+        let next = if delta < 0 {
+            draft.current_step.saturating_sub(delta.unsigned_abs())
+        } else {
+            (draft.current_step + delta.unsigned_abs()).min(total - 1)
+        };
+        if next != draft.current_step {
+            draft.current_step = next;
+            draft.body_scroll.set_offset(gpui_kit::Point::default());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn skip_question_step(
+        &mut self,
+        question_id: &str,
+        is_last: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let custom_input = if let Some(state) = self.states.get_mut(&self.session)
+            && let Some(draft) = state.question_draft.as_mut()
+            && let Some(item_draft) = draft.answers.get_mut(question_id)
+        {
+            item_draft.selected.clear();
+            item_draft.custom_active = false;
+            item_draft.skipped = true;
+            item_draft.last_custom_text.clear();
+            Some(item_draft.custom_input.clone())
+        } else {
+            None
+        };
+        if let Some(input) = custom_input {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if is_last {
+            self.submit_user_question(window, cx);
+        } else {
+            self.step_question(1, cx);
+        }
+    }
+
+    pub(super) fn ensure_plan_approve_selected(&mut self, question_id: &str, approve: &str) {
+        let Some(state) = self.states.get_mut(&self.session) else {
+            return;
+        };
+        let Some(draft) = state.question_draft.as_mut() else {
+            return;
+        };
+        let Some(item_draft) = draft.answers.get_mut(question_id) else {
+            return;
+        };
+        item_draft.skipped = false;
+        item_draft.custom_active = false;
+        item_draft.selected.clear();
+        item_draft.selected.push(approve.to_owned());
+    }
+
+    pub(super) fn choose_approval_question_option(
+        &mut self,
+        question_id: &str,
+        value: &str,
+        is_last: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_plan_approve_selected(question_id, value);
+        if is_last {
+            self.submit_user_question(window, cx);
+        } else {
+            self.step_question(1, cx);
+        }
+    }
+
+    pub(super) fn submit_user_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(projection) = self.user_question.as_ref() else {
+            return;
+        };
+        if self.connection != ConnectionState::Online || !projection.lifecycle.is_answerable() {
+            return;
+        }
+        let Some(state) = self.states.get(&self.session) else {
+            return;
+        };
+        let Some(draft) = state
+            .question_draft
+            .as_ref()
+            .filter(|draft| draft.event_id == projection.event_id)
+        else {
+            return;
+        };
+        let answers = draft.build_answers(&projection.questions, cx);
+        let event_id = projection.event_id.clone();
+        self.dispatch_user_question_outcome(
+            event_id,
+            UserQuestionOutcome::Answered { answers },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn cancel_user_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(projection) = self.user_question.as_ref() else {
+            return;
+        };
+        if self.connection != ConnectionState::Online || !projection.lifecycle.is_answerable() {
+            return;
+        }
+        let event_id = projection.event_id.clone();
+        self.dispatch_user_question_outcome(
+            event_id,
+            question_dock::cancelled_outcome(),
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn delegate_user_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(projection) = self.user_question.as_ref() else {
+            return;
+        };
+        if self.connection != ConnectionState::Online || !projection.lifecycle.is_answerable() {
+            return;
+        }
+        let event_id = projection.event_id.clone();
+        self.dispatch_user_question_outcome(event_id, UserQuestionOutcome::Delegate, window, cx);
+    }
+
+    fn dispatch_user_question_outcome(
+        &mut self,
+        event_id: String,
+        outcome: UserQuestionOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(parent) = self.parent.upgrade() else {
+            return;
+        };
+        if let Some(question) = self.user_question.as_mut()
+            && question.event_id == event_id
+        {
+            if !question.lifecycle.is_answerable() {
+                return;
+            }
+            question.lifecycle = UserQuestionLifecycle::Submitting;
+        }
+        let session = self.session.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = parent.update(cx, |parent, cx| {
+                parent.answer_user_question(&session, &event_id, outcome, window, cx)
+            });
+        });
+        cx.notify();
+    }
+
+    pub(super) fn dismiss_user_question(
+        &mut self,
+        event_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(parent) = self.parent.upgrade() else {
+            return;
+        };
+        let session = self.session.clone();
+        let event_id = event_id.to_owned();
+        window.defer(cx, move |window, cx| {
+            let _ = parent.update(cx, |parent, cx| {
+                parent.dismiss_settled_user_question(&session, &event_id, window, cx)
+            });
+        });
+        cx.notify();
+    }
+
     pub(super) fn decide(
         &mut self,
         call: ToolCallKey,
@@ -835,10 +1266,15 @@ impl Composer {
         };
         let input = state.input.clone();
         let text = input.read(cx).value().to_string();
+        let decision_pending = self.approval.is_some()
+            || self
+                .user_question
+                .as_ref()
+                .is_some_and(|question| question.lifecycle.blocks_composer());
         let action = primary_action(
             self.connection,
             self.execution,
-            self.approval.is_some(),
+            decision_pending,
             selection.is_some(),
             &text,
         );
@@ -945,11 +1381,12 @@ impl Render for Composer {
         let body_scroll = state.body_scroll.clone();
         let draft = input.read(cx).value().to_string();
         let selection = self.current_selection();
-        let action_kind = action_kind(self.execution, self.approval.is_some());
+        let decision_pending = self.approval.is_some() || self.has_blocking_question();
+        let action_kind = action_kind(self.execution, decision_pending);
         let action = primary_action(
             self.connection,
             self.execution,
-            self.approval.is_some(),
+            decision_pending,
             selection.is_some(),
             &draft,
         );
@@ -981,9 +1418,10 @@ impl Render for Composer {
         let catalog_available = self.connection == ConnectionState::Online
             && !self.loading_models
             && host_catalog_ready;
-        let body_cap = parent.read(cx).composer_body_cap(
+        let (body_cap, question_body_cap) = parent.read(cx).composer_layout_caps(
             window.viewport_size().height.into(),
             self.approval.is_some(),
+            self.user_question.is_some(),
         );
         let menu_listener = window.listener_for(&parent, |this, open: &bool, window, cx| {
             this.model_menu_changed(*open, window, cx);
@@ -1030,6 +1468,55 @@ impl Render for Composer {
                 tokens: tokens.clone(),
             }
         });
+        let question_dock = self.user_question.clone().and_then(|projection| {
+            let draft = state
+                .question_draft
+                .as_ref()
+                .filter(|draft| draft.event_id == projection.event_id)?;
+            let step = if projection.questions.is_empty() {
+                0
+            } else {
+                draft.current_step.min(projection.questions.len() - 1)
+            };
+            let current_item = projection.questions.get(step);
+            let item_draft = current_item.and_then(|item| draft.answers.get(&item.id));
+            let question_markdown = current_item
+                .and_then(|item| {
+                    draft
+                        .markdown
+                        .get(&question_dock::question_markdown_key(&item.id))
+                })
+                .cloned();
+            let detail_markdown = current_item
+                .and_then(|item| {
+                    draft
+                        .markdown
+                        .get(&question_dock::detail_markdown_key(&item.id))
+                })
+                .cloned();
+            let has_answer = match (current_item, item_draft) {
+                (Some(item), Some(item_draft)) => item_draft.has_answer(item, cx),
+                _ => false,
+            };
+            Some(question_dock::DockContext {
+                session: self.session.clone(),
+                connection: self.connection,
+                projection,
+                current_step: step,
+                body_scroll: draft.body_scroll.clone(),
+                body_max_height: question_body_cap,
+                pending_link: std::sync::Arc::clone(&draft.pending_link),
+                question_markdown,
+                detail_markdown,
+                selected: item_draft.map_or_default(|draft| draft.selected.clone()),
+                custom_active: item_draft.is_some_and(|draft| draft.custom_active),
+                skipped: item_draft.is_some_and(|draft| draft.skipped),
+                custom_input: item_draft.map(|draft| draft.custom_input.clone()),
+                has_answer,
+                focus: state.question_focus.clone(),
+                tokens: tokens.clone(),
+            })
+        });
 
         div()
             .id("session-composer")
@@ -1060,6 +1547,7 @@ impl Render for Composer {
                 }
             }))
             .children(approval_dock.map(|dock| approval_dock::render(&dock, cx)))
+            .children(question_dock.map(|dock| question_dock::render(&dock, cx)))
             .child(
                 div()
                     .id("session-composer-body-region")
@@ -1565,7 +2053,12 @@ fn render_stats(
     if !stats.has_visible_domain() {
         return None;
     }
-    let mut dock = div().id("composer-stats").flex().justify_center().gap_3();
+    let mut dock = div()
+        .id("composer-stats")
+        .test_support()
+        .flex()
+        .justify_center()
+        .gap_3();
     if let Some(activity) = &stats.activity {
         let summary = format!(
             "Activity · {} turns · {} steps",
