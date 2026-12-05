@@ -8,7 +8,7 @@
 
 - 纯行为与本地状态：[`identity.rs`](../crates/metis/src/workbench/identity.rs)、[`stats.rs`](../crates/metis/src/workbench/stats.rs)、[`history.rs`](../crates/metis/src/workbench/history.rs)、[`focus.rs`](../crates/metis/src/workbench/focus.rs)。
 - 主题与基础适配：[`theme.rs`](../crates/metis/src/workbench/theme.rs)、[`markdown.rs`](../crates/metis/src/workbench/markdown.rs)、[`disclosure.rs`](../crates/metis/src/workbench/disclosure.rs)。
-- 原生 Session 纵切：[`session.rs`](../crates/metis/src/workbench/session.rs)及其 `session/` 子模块（含审批条 [`approval_dock.rs`](../crates/metis/src/workbench/session/approval_dock.rs)、用户询问分步决策区 [`question_dock.rs`](../crates/metis/src/workbench/session/question_dock.rs) 以及容器解耦的模型设置面板 [`models_settings.rs`](../crates/metis/src/workbench/session/models_settings.rs)）；Host 快照与有序事件的纯适配位于 [`host_projection.rs`](../crates/metis/src/workbench/session/host_projection.rs)，交互覆盖从 [Session 测试](../crates/metis/src/workbench/session/tests.rs)和 [review 测试](../crates/metis/src/workbench/session/review_tests.rs)进入。
+- 原生 Session 纵切：[`session.rs`](../crates/metis/src/workbench/session.rs)及其 `session/` 子模块（含审批条 [`approval_dock.rs`](../crates/metis/src/workbench/session/approval_dock.rs)、用户询问分步决策区 [`question_dock.rs`](../crates/metis/src/workbench/session/question_dock.rs)、后台任务伴随 rail [`jobs_rail.rs`](../crates/metis/src/workbench/session/jobs_rail.rs) 以及容器解耦的模型设置面板 [`models_settings.rs`](../crates/metis/src/workbench/session/models_settings.rs)）；Host 快照与有序事件的纯适配位于 [`host_projection.rs`](../crates/metis/src/workbench/session/host_projection.rs)，交互覆盖从 [Session 测试](../crates/metis/src/workbench/session/tests.rs)和 [review 测试](../crates/metis/src/workbench/session/review_tests.rs)进入。
 - Host 接入：[`local_host.rs`](../crates/metis/src/workbench/session/local_host.rs)管理 desktop 共享的 Host 接入和各 Session 的传输，接入侧栏的项目操作；[`host_bridge.rs`](../crates/metis/src/workbench/session/host_bridge.rs)生成单个 Session 的投影并转发动作。提示词与审批闭环见 [Session 传输集成测试](../crates/metis/tests/session_transport.rs)，产品冷启动流程见 [Workbench 冷启动测试](../crates/metis/src/workbench/session/cold_start_tests.rs)。
 
 Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型与 Effort。Workbench 通过来源 Session 的连接读取其所属 Worktree 的 `git/diff` 补丁，只显示当前审查请求的结果；补丁呈现在 Session 右侧的 review rail，文件状态与计数从同一 `DiffState` 派生。Subagent 暂为返回占位。`FocusTopology` 的方向移动待绑定产品键位。
@@ -38,7 +38,7 @@ Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型
 
 ### 2.3 `MainView` 与路由归属
 
-`MainView` 区分 Session 和父 Session 下的只读 Subagent。原生实现遵循体验正本的四层容器语义分层：主区承载核心工作流（`Session` / 只读 `Subagent`），Session 级阻塞性决策（`ApprovalDock` 与 `QuestionDock`）作为 Composer 顶部 Decision Dock 留在主区内以维持时间线与 Diff 可见性；伴随式检查器挂载为右侧非阻塞 `Rail`（`ReviewRail`）；工作流内领域配置挂载为右侧 `Sheet`，内容组件与外层容器解耦（如 `ModelsSettingsPanel` 通过 `ModelsSettingsBackend` 注入数据与动作，不绑定特定容器外壳）；应用级 / 破坏性确认与后续完整应用偏好归属居中 `Dialog` 或独立 Preferences 视图。Diff 不是独立视图，而是 Session 内的设备本地 review rail：它属于 Worktree，来源 Session 只负责连接、关闭后的焦点与本地状态恢复；打开或关闭 rail 与右侧 `Sheet` 均不进入 Back/Forward，也不改变选中的 Session。Subagent 路由只记录父 Session 来源与返回焦点。类型见 [`history.rs`](../crates/metis/src/workbench/history.rs)，rail 与 `Sheet` 接入见 [`session.rs`](../crates/metis/src/workbench/session.rs)。
+`MainView` 区分 Session 和父 Session 下的只读 Subagent。原生实现遵循体验正本的四层容器语义分层：主区承载核心工作流（`Session` / 只读 `Subagent`），Session 级阻塞性决策（`ApprovalDock` 与 `QuestionDock`）作为 Composer 顶部 Decision Dock 留在主区内以维持时间线与 Diff 可见性；伴随式检查器挂载为右侧非阻塞 `Rail`（Worktree 作用域的 `ReviewRail` 与 Session 作用域的 `JobsRail` 互斥共用单一槽位）；工作流内领域配置挂载为右侧 `Sheet`，内容组件与外层容器解耦（如 `ModelsSettingsPanel` 通过 `ModelsSettingsBackend` 注入数据与动作，不绑定特定容器外壳）；应用级 / 破坏性确认与后续完整应用偏好归属居中 `Dialog` 或独立 Preferences 视图。Diff 与 Jobs 都不是独立视图，而是 Session 内的设备本地伴随 rail：前者属于 Worktree，来源 Session 只负责连接、关闭后的焦点与本地状态恢复；后者属于当前 Session，切 Session 时保持开启并切换到新 Session 投影同时取消旧流；打开或关闭任一 rail 与右侧 `Sheet` 均不进入 Back/Forward，也不改变选中的 Session。Subagent 路由只记录父 Session 来源与返回焦点。类型见 [`history.rs`](../crates/metis/src/workbench/history.rs)，rail 与 `Sheet` 接入见 [`session.rs`](../crates/metis/src/workbench/session.rs)。
 
 路由恢复、深链或 Back/Forward 必须先校验目标存在性及父子、Session、Worktree 归属。非法或跨归属目标不得定位隐藏内容，应清理导航意图并回退到合法 Session 视图。
 
@@ -137,6 +137,13 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 - 问题正文与 `detail`（含 `plan-review` 方案 Markdown）统一经 `AgentMarkdown` 与 `LinkConfirmation` 渲染（raw HTML 仅作文本、图片一律拒绝、链接仅完整 `https://` 经确认打开）；`intent: "approval"` 禁渲染 `Other` 输入，仅展示纯文本 `subject.name` 并严格忽略 `subject.icon`。
 - 焦点拓扑在 `Approval` 与 `Queue` 之间注册 `Region::Question`：问题到达或状态变更不抢占已有焦点；问题消失且焦点正位于 `QuestionDock` 内时，焦点回退至 Composer 输入区。提交前由 `HostSessionBridge` 对 `generation` 与 `client_id` 失败关闭校验并切入 `Submitting` 防止重复提交；`Cancelled`、`Stale` 与 `Offline` 禁用提交/取消并由显式 `Dismiss` 清理。
 
+### 5.8 后台任务（Jobs Rail 与 ToolCall 协同）原生不变量
+
+- **单槽互斥与作用域分离**：Layer 2 右侧伴随 `Rail` 同一时刻至多打开一个——`ReviewRail` 绑定 Worktree 作用域，[`JobsRail`](../crates/metis/src/workbench/session/jobs_rail.rs) 绑定 Session 作用域，二者共用 `ShellLayout`（宽屏 `380px`、紧凑 `360px`、窄窗覆盖与 `480px` 主阅读轴底线）。打开 `ReviewRail` 会关闭 `JobsRail` 并立即取消其展开任务的 `job/follow` 流；切换 Session 时 `JobsRail` 保持打开并切至目标 Session 投影，同时立即取消前一个 Session 上已展开的 `job/follow` 流并重置展开状态。
+- **单滚动所有权与按需单流约束**：`JobsRail` 仅在 `jobs-rail-body` 维护唯一一个纵向 `overflow_y_scroll()` 容器，展开输出区直接位于同一滚动流内（零嵌套滚动条）。仅在展开任务时发起 `job/follow`，展开另一任务前先 `unfollow` 旧任务，折叠或关闭时立即 `unfollow`，确保每个 Session 至多一条活跃输出流；重连后按保留的 `next_offset` 续跟，客户端尾部缓冲硬上限 `128 KiB`，并显式呈现通道标签（`stdout` / `stderr` / `log`）、截断、`lossy`、`gap_detected`、`spill_paths` 与流错误。
+- **`ToolCall <-> Job` 共享身份不变量**：`SessionJobsProjection` 按 `ToolCallKey`（优先 `rootCallId` 回退 `callId`）将后台任务摘要挂载到时间线既有 `ToolCall` 卡片行内（[`tool_call.rs`](../crates/metis/src/workbench/session/tool_call.rs) 与 [`timeline.rs`](../crates/metis/src/workbench/session/timeline.rs)），零重复卡片；行内展示实时七态摘要、`Inspect output`（打开 `JobsRail` 并订阅该任务输出）与 `Stop`（仅 `Running` 且在线时可用，发起 `job/kill` 并乐观进入 `Stopping`）。`JobsRail` 仅对 `tool_call.is_some()` 渲染 `View tool call` 跳转并展开源卡片。
+- **非抢焦点与 `Escape` 恢复**：后台任务到达、状态更新与输出流到达不抢占焦点、选区或滚动位置；存在 `FocusScope::Overlay`（如 `ModelsSettings` `Sheet`）时 `Escape` 只关闭最上层 Overlay 而不关闭底层 `JobsRail`；关闭 `JobsRail` 时若 Composer 未持有焦点，将焦点恢复至触发来源（Header `jobs-rail-entry` 或唤起它的源 `ToolCall` 卡片）。
+
 ## 6. 安全边界
 
 安全策略以生产 [`markdown.rs`](../crates/metis/src/workbench/markdown.rs)和[安全测试](../crates/metis/tests/workbench_markdown_security.rs)为正本，本文只保留边界，不维护参数表：
@@ -181,6 +188,7 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 10. **冷启动到差异审查**：在 Linux 的 GPUI 无头环境下，真实 Host 测试覆盖打开含中文和空格路径的第二个项目、从 Session Header 打开该 Worktree 的 review rail 并检查 Git 补丁、切回原 Session 恢复草稿、重复打开复用 Session，以及关闭窗口清理传输与 Host。无效路径可重试，结果不会覆盖晚于请求的视图切换。验证入口：`cargo nextest run -p metis cold_start_tests`。桌面端的完整流程仍待验收。
 11. **模型与 Provider 设置回归**：`just models-settings-smoke` 覆盖通用 Schemastery 表单引擎（含无硬编码合成命名空间）、双入口与 `Escape` 焦点恢复、掩码密钥输入/`Undo`/`Redo` 拦截/`design_probe` `PasswordInput` 脱敏与草稿清空、离线/只读/修订冲突/未保存草稿拦截、`1120×760` 及 `125%` / `150%` 文本缩放，以及真实 Host 下的增删、模型发现、默认模型保存与 `ModelCatalog` 热刷新。桌面端视觉采集与 `design promote` 仍待完成。
 12. **用户询问（Composer Question Dock）回归**：验证入口 `cargo nextest run -p metis user_question`，覆盖多题分步（`1 / N` 单选/多选 + `Other`/自由文本/跳过）、`Cancel`（`ASK_CANCELLED`）与非抢焦点/消失恢复焦点语义、`Pending` / `Submitting` / `Failed`（保留草稿重试）/ `Cancelled` / `Stale` / `Offline` 与 `Dismiss`、`plan-review`（`AgentMarkdown` 渲染、`intent.approve` 主按钮、`View plan call`）、`intent: "approval"`（无 `Other`、忽略 `subject.icon`）、Composer 队列阻塞与 `ApprovalDock` 共存、`1120×760` 及 `125%` / `150%` 缩放几何，以及真实 Host 下的回答与取消往返。桌面端视觉采集仍待完成。
+13. **后台任务（Jobs Rail 与 ToolCall 协同）回归**：验证入口 `cargo nextest run -p metis jobs_rail`，覆盖 Session Header `Jobs (N)` 低打扰计数、与 `ReviewRail` 的单槽互斥、`Escape` 与 `ModelsSettings` Overlay 的分层焦点恢复、按需单流 `follow`/`unfollow` 与跨 Session 清理、诚实七态（含 `Completed` 非零退出码、`Unknown`、`Offline`）与输出通道/截断/`lossy`/`gap_detected`/`spill_paths` 提示、`ToolCall` 共享身份与双向跳转、`1440×900` 与 `1120×760`（`1.0×` / `1.25×` / `1.5×`）缩放布局及最小命中区，以及真实 Host 下的实时输出流与终止闭环。桌面端视觉采集仍待完成。
 
 局部实现的保留偏差已经体验与工程双评审，范围和回收条件如下：
 

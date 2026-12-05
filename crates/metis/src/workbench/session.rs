@@ -5,6 +5,7 @@ mod composer;
 mod diff_review;
 mod host_bridge;
 mod host_projection;
+mod jobs_rail;
 mod local_host;
 mod models_settings;
 mod navigation;
@@ -15,8 +16,8 @@ mod tool_call;
 use std::{cell::RefCell, collections::BTreeMap, fmt::Write as _, rc::Rc};
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Render, SharedString, Subscription, Task,
-    WeakEntity, Window,
+    App, AppContext as _, Context, Entity, FocusHandle, Render, ScrollHandle, SharedString,
+    Subscription, Task, WeakEntity, Window,
     base::{Disableable as _, StyledExt as _, TestSupportExt as _},
     component::{
         Placement, ThemeMode, WindowExt as _,
@@ -43,9 +44,10 @@ use super::{
 use composer::Composer;
 use diff_review::DiffReview;
 use host_bridge::GitDiffResult;
+use host_projection::{JobOutputProjection, SessionJobsProjection, UserQuestionProjection};
 #[cfg(test)]
-use host_projection::UserQuestionLifecycle;
-use host_projection::UserQuestionProjection;
+use host_projection::{JobProjectionStatus, UserQuestionLifecycle};
+use jobs_rail::{JobsRailState, JobsReturnFocus};
 use local_host::{ActiveHost, ProjectOpen};
 use metis::{
     client::{
@@ -116,6 +118,7 @@ const COEXIST_SCALED_CHROME: f32 = 174.;
 /// The timeline keeps at least this much height above the composer.
 const MIN_TIMELINE_HEIGHT: f32 = 240.;
 const STATUS_NOTICE_BYTES: usize = 4 * 1024;
+const JOBS_ENTRY_ITEM_ID: &str = "jobs-rail-entry";
 const MODELS_ENTRY_ITEM_ID: &str = "models-settings-entry";
 const MODELS_OVERLAY_ID: &str = "models-settings";
 
@@ -474,6 +477,18 @@ pub(super) type EffectHandler = Rc<RefCell<dyn FnMut(SessionIntent) -> EffectRes
 pub(super) type UserQuestionHandler =
     Rc<RefCell<dyn FnMut(SessionKey, String, UserQuestionOutcome) -> EffectResult>>;
 
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::workbench::session) enum TestJobCommand {
+    Follow { session: SessionKey, job_id: String },
+    Unfollow { session: SessionKey, job_id: String },
+    Kill { session: SessionKey, job_id: String },
+}
+
+#[cfg(test)]
+pub(in crate::workbench::session) type TestJobCommandHandler =
+    Rc<RefCell<dyn FnMut(TestJobCommand) -> EffectResult>>;
+
 /// Owns only local navigation and focus. It never stores or rolls back Host
 /// facts; the current projection is supplied separately to each native view.
 pub(super) struct MainViewController {
@@ -793,8 +808,10 @@ pub(crate) struct Workbench {
     timeline: Option<Entity<SessionTimeline>>,
     composer: Option<Entity<Composer>>,
     review_rail: Option<ReviewRail>,
+    jobs_rail: Option<JobsRailState>,
     next_diff_request: u64,
     diff_entry_focus: FocusHandle,
+    jobs_entry_focus: FocusHandle,
     models_entry_focus: FocusHandle,
     source_return_focus: FocusHandle,
     header_focus: FocusHandle,
@@ -806,6 +823,12 @@ pub(crate) struct Workbench {
     user_questions_override: BTreeMap<SessionKey, UserQuestionProjection>,
     #[cfg(test)]
     user_question_handler_override: Option<UserQuestionHandler>,
+    #[cfg(test)]
+    jobs_override: BTreeMap<SessionKey, SessionJobsProjection>,
+    #[cfg(test)]
+    job_outputs_override: BTreeMap<(SessionKey, String), JobOutputProjection>,
+    #[cfg(test)]
+    job_command_handler_override: Option<TestJobCommandHandler>,
     effects: EffectHandler,
     host: Option<ActiveHost>,
     /// Deterministic previews have no Host attach and keep Session-only status.
@@ -860,8 +883,10 @@ impl Workbench {
             timeline,
             composer,
             review_rail: None,
+            jobs_rail: None,
             next_diff_request: 0,
             diff_entry_focus: cx.focus_handle(),
+            jobs_entry_focus: cx.focus_handle(),
             models_entry_focus: cx.focus_handle(),
             source_return_focus: cx.focus_handle(),
             header_focus: cx.focus_handle(),
@@ -873,6 +898,12 @@ impl Workbench {
             user_questions_override: BTreeMap::new(),
             #[cfg(test)]
             user_question_handler_override: None,
+            #[cfg(test)]
+            jobs_override: BTreeMap::new(),
+            #[cfg(test)]
+            job_outputs_override: BTreeMap::new(),
+            #[cfg(test)]
+            job_command_handler_override: None,
             effects: Rc::clone(effects),
             host: None,
             host_access: None,
@@ -909,6 +940,7 @@ impl Workbench {
         let Some(session) = self.current_projection().cloned() else {
             return;
         };
+        self.close_jobs_rail_silently(cx);
         let review = cx.new(|cx| DiffReview::new(Some((1, EffectResult::Recorded)), cx));
         review.update(cx, |review, cx| {
             review.complete(
@@ -926,10 +958,16 @@ impl Workbench {
         cx.notify();
     }
 
+    fn has_companion_rail(&self) -> bool {
+        self.review_rail.is_some() || self.jobs_rail.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn session_view(
         &self,
         timeline: Option<Entity<SessionTimeline>>,
         composer: Option<Entity<Composer>>,
+        current_jobs: Option<(&SessionKey, &SessionJobsProjection)>,
         tokens: &ResolvedTokens,
         header_height: f32,
         layout: ShellLayout,
@@ -940,6 +978,11 @@ impl Workbench {
             .review_rail
             .as_ref()
             .map(|_| self.review_rail(tokens, layout.rail_width, cx));
+        let rail = rail.or_else(|| {
+            self.jobs_rail
+                .as_ref()
+                .map(|_| self.jobs_rail_view(current_jobs, tokens, layout.rail_width, cx))
+        });
         let side_by_side = layout.rail_layout == RailLayout::SideBySide;
 
         let mut row = div()
@@ -1136,6 +1179,347 @@ impl Workbench {
                     .child(review),
             )
             .into_any_element()
+    }
+
+    fn jobs_rail_view(
+        &self,
+        current_jobs: Option<(&SessionKey, &SessionJobsProjection)>,
+        tokens: &ResolvedTokens,
+        rail_width: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let Some(state) = &self.jobs_rail else {
+            return div().into_any_element();
+        };
+        let fallback_projection;
+        let projection = match current_jobs {
+            Some((key, jobs)) if key == &state.session => jobs,
+            _ => {
+                fallback_projection = self.jobs_projection_for(&state.session);
+                &fallback_projection
+            }
+        };
+        let expanded_output = state
+            .expanded_job
+            .as_deref()
+            .and_then(|job_id| self.job_output_for(&state.session, job_id));
+        jobs_rail::render(
+            state,
+            projection,
+            expanded_output.as_ref(),
+            tokens,
+            rail_width,
+            cx,
+        )
+    }
+
+    fn jobs_projection_for(&self, session: &SessionKey) -> SessionJobsProjection {
+        #[cfg(test)]
+        if self.host.is_none() {
+            return self.jobs_override.get(session).cloned().unwrap_or_default();
+        }
+        self.host
+            .as_ref()
+            .and_then(|host| {
+                host.sessions
+                    .try_borrow()
+                    .ok()
+                    .and_then(|sessions| Some(sessions.get(session)?.bridge.jobs_projection()))
+            })
+            .unwrap_or_default()
+    }
+
+    fn job_output_for(&self, session: &SessionKey, job_id: &str) -> Option<JobOutputProjection> {
+        #[cfg(test)]
+        if self.host.is_none() {
+            return self
+                .job_outputs_override
+                .get(&(session.clone(), job_id.to_owned()))
+                .cloned();
+        }
+        self.host.as_ref().and_then(|host| {
+            host.sessions
+                .try_borrow()
+                .ok()
+                .and_then(|sessions| sessions.get(session)?.bridge.job_output(job_id))
+        })
+    }
+
+    fn follow_job_output(
+        &mut self,
+        session: &SessionKey,
+        job_id: &str,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
+        if let Some(host) = &self.host {
+            let result = {
+                let mut sessions = host.sessions.borrow_mut();
+                sessions
+                    .get_mut(session)
+                    .map_or(EffectResult::Unavailable, |active| {
+                        active.bridge.follow_job_output(job_id)
+                    })
+            };
+            self.show_current_host_notices(cx);
+            cx.notify();
+            return result;
+        }
+        #[cfg(test)]
+        {
+            let result = self.job_command_handler_override.as_ref().map_or(
+                EffectResult::Recorded,
+                |handler| {
+                    (handler.borrow_mut())(TestJobCommand::Follow {
+                        session: session.clone(),
+                        job_id: job_id.to_owned(),
+                    })
+                },
+            );
+            if result != EffectResult::Unavailable {
+                let key = (session.clone(), job_id.to_owned());
+                let entry =
+                    self.job_outputs_override
+                        .entry(key)
+                        .or_insert_with(|| JobOutputProjection {
+                            job_id: job_id.to_owned(),
+                            chunks: Vec::new(),
+                            buffered_bytes: 0,
+                            truncated_bytes: 0,
+                            next_offset: 0,
+                            earliest_offset: 0,
+                            total_bytes: 0,
+                            lossy: false,
+                            gap_detected: false,
+                            spill_paths: Vec::new(),
+                            following: true,
+                            error: None,
+                        });
+                entry.following = true;
+            }
+            cx.notify();
+            result
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (session, job_id, cx);
+            EffectResult::Unavailable
+        }
+    }
+
+    fn unfollow_job_output(
+        &mut self,
+        session: &SessionKey,
+        job_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(host) = &self.host {
+            let cleared = {
+                let mut sessions = host.sessions.borrow_mut();
+                sessions
+                    .get_mut(session)
+                    .is_some_and(|active| active.bridge.unfollow_job_output(job_id))
+            };
+            self.show_current_host_notices(cx);
+            cx.notify();
+            return cleared;
+        }
+        #[cfg(test)]
+        {
+            if let Some(handler) = &self.job_command_handler_override {
+                let _ = (handler.borrow_mut())(TestJobCommand::Unfollow {
+                    session: session.clone(),
+                    job_id: job_id.to_owned(),
+                });
+            }
+            let cleared = self
+                .job_outputs_override
+                .remove(&(session.clone(), job_id.to_owned()))
+                .is_some();
+            cx.notify();
+            cleared
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (session, job_id, cx);
+            false
+        }
+    }
+
+    pub(super) fn kill_job(
+        &mut self,
+        session: &SessionKey,
+        job_id: &str,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
+        if let Some(host) = &self.host {
+            let result = {
+                let mut sessions = host.sessions.borrow_mut();
+                sessions
+                    .get_mut(session)
+                    .map_or(EffectResult::Unavailable, |active| {
+                        active.bridge.kill_job(job_id)
+                    })
+            };
+            self.sync_timeline_jobs(session, cx);
+            self.show_current_host_notices(cx);
+            cx.notify();
+            return result;
+        }
+        #[cfg(test)]
+        {
+            let can_stop = self.jobs_override.get(session).is_some_and(|proj| {
+                !proj.offline
+                    && proj
+                        .job(job_id)
+                        .is_some_and(|job| job.status.is_stoppable())
+            });
+            if !can_stop {
+                return EffectResult::Unavailable;
+            }
+            let result = self.job_command_handler_override.as_ref().map_or(
+                EffectResult::Recorded,
+                |handler| {
+                    (handler.borrow_mut())(TestJobCommand::Kill {
+                        session: session.clone(),
+                        job_id: job_id.to_owned(),
+                    })
+                },
+            );
+            if result != EffectResult::Unavailable
+                && let Some(proj) = self.jobs_override.get_mut(session)
+                && let Some(job) = proj.jobs.iter_mut().find(|job| job.job_id == job_id)
+            {
+                job.status = JobProjectionStatus::Stopping;
+            }
+            self.sync_timeline_jobs(session, cx);
+            cx.notify();
+            result
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (session, job_id, cx);
+            EffectResult::Unavailable
+        }
+    }
+
+    pub(super) fn kill_current_session_job(
+        &mut self,
+        job_id: &str,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
+        let Some(session) = self
+            .jobs_rail
+            .as_ref()
+            .map(|rail| rail.session.clone())
+            .or_else(|| self.current_projection().map(|s| s.key.clone()))
+        else {
+            return EffectResult::Unavailable;
+        };
+        self.kill_job(&session, job_id, cx)
+    }
+
+    fn reconcile_expanded_job_for_projection(
+        &mut self,
+        session: &SessionKey,
+        projection: &SessionJobsProjection,
+        cx: &mut Context<Self>,
+    ) {
+        if !projection.job_list_synced || projection.offline {
+            return;
+        }
+        let stale_job_id = self
+            .jobs_rail
+            .as_ref()
+            .filter(|rail| &rail.session == session)
+            .and_then(|rail| rail.expanded_job.as_deref())
+            .filter(|job_id| projection.job(job_id).is_none())
+            .map(str::to_owned);
+        if let Some(job_id) = stale_job_id {
+            if let Some(rail) = &mut self.jobs_rail {
+                rail.expanded_job = None;
+            }
+            self.unfollow_job_output(session, &job_id, cx);
+        }
+    }
+
+    fn sync_timeline_jobs(&mut self, session: &SessionKey, cx: &mut Context<Self>) {
+        let jobs = self.jobs_projection_for(session);
+        self.reconcile_expanded_job_for_projection(session, &jobs, cx);
+        if let Some(timeline) = &self.timeline {
+            timeline.update(cx, |timeline, cx| {
+                timeline.set_jobs(session, jobs, cx);
+            });
+        }
+    }
+
+    pub(super) fn resume_expanded_job_follow_if_needed(
+        &mut self,
+        session: &SessionKey,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job_id) = self
+            .jobs_rail
+            .as_ref()
+            .filter(|rail| &rail.session == session)
+            .and_then(|rail| rail.expanded_job.clone())
+        else {
+            return;
+        };
+        let jobs = self.jobs_projection_for(session);
+        if jobs.job_list_synced && jobs.job(&job_id).is_none() {
+            return;
+        }
+        if self
+            .job_output_for(session, &job_id)
+            .is_none_or(|output| !output.following)
+        {
+            let _ = self.follow_job_output(session, &job_id, cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn set_jobs_for_test(
+        &mut self,
+        session: &SessionKey,
+        jobs: SessionJobsProjection,
+        cx: &mut Context<Self>,
+    ) {
+        self.jobs_override.insert(session.clone(), jobs);
+        self.sync_timeline_jobs(session, cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn set_job_output_for_test(
+        &mut self,
+        session: &SessionKey,
+        job_id: &str,
+        output: Option<JobOutputProjection>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (session.clone(), job_id.to_owned());
+        match output {
+            Some(output) => {
+                self.job_outputs_override.insert(key, output);
+            }
+            None => {
+                self.job_outputs_override.remove(&key);
+            }
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn set_job_command_handler_for_test(
+        &mut self,
+        handler: Option<TestJobCommandHandler>,
+    ) {
+        self.job_command_handler_override = handler;
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn jobs_body_scroll(&self) -> Option<ScrollHandle> {
+        self.jobs_rail.as_ref().map(|rail| rail.body_scroll.clone())
     }
 
     /// The composer body's scroll cap: the body never grows enough to squeeze
@@ -1496,13 +1880,17 @@ impl Workbench {
             return;
         }
         self.replace_review_rail_source(&projection, cx);
+        self.retarget_jobs_rail(&projection.key, cx);
         self.cancel_project_auto_selection();
         self.navigation.update(cx, |navigation, cx| {
             navigation.select_session(&self.projection, &projection.key, cx);
         });
+        let jobs = self.jobs_projection_for(&projection.key);
+        self.reconcile_expanded_job_for_projection(&projection.key, &jobs, cx);
         if let Some(timeline) = &self.timeline {
             timeline.update(cx, |timeline, cx| {
                 timeline.set_session(&projection, cx);
+                timeline.set_jobs(&projection.key, jobs, cx);
             });
         }
         if let Some(composer) = &self.composer {
@@ -1546,6 +1934,8 @@ impl Workbench {
         let Some(session) = self.current_projection().cloned() else {
             return;
         };
+        // Companion rails are mutually exclusive in the Layer 2 right slot.
+        self.close_jobs_rail_silently(cx);
         let worktree = session.key.worktree.clone();
         if self
             .review_rail
@@ -1612,6 +2002,179 @@ impl Workbench {
         cx.notify();
     }
 
+    fn toggle_jobs_rail_from_header(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.jobs_rail.is_some() {
+            self.close_jobs_rail(true, window, cx);
+            return;
+        }
+        let Some(session) = self.current_projection().cloned() else {
+            return;
+        };
+        // Companion rails are mutually exclusive in the Layer 2 right slot.
+        self.review_rail = None;
+        self.cancel_project_auto_selection();
+        self.jobs_rail = Some(JobsRailState::new(
+            session.key.clone(),
+            None,
+            JobsReturnFocus::HeaderEntry,
+        ));
+        self.note_focus(
+            FocusAnchor::new(MainView::Session(session.key), Region::Header)
+                .with_item(JOBS_ENTRY_ITEM_ID),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn inspect_job_from_tool_call(
+        &mut self,
+        call: ToolCallKey,
+        job_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.current_projection().cloned() else {
+            return;
+        };
+        if session.key != call.session {
+            return;
+        }
+        self.review_rail = None;
+        self.cancel_project_auto_selection();
+
+        let already_same = self.jobs_rail.as_ref().is_some_and(|rail| {
+            rail.session == call.session && rail.expanded_job.as_deref() == Some(job_id)
+        });
+        if already_same {
+            if let Some(rail) = &mut self.jobs_rail {
+                rail.return_focus = JobsReturnFocus::ToolCall(call);
+            }
+            if self
+                .job_output_for(&session.key, job_id)
+                .is_none_or(|output| !output.following)
+            {
+                let _ = self.follow_job_output(&session.key, job_id, cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some(previous) = self.jobs_rail.take()
+            && let Some(prev_job) = previous.expanded_job
+        {
+            self.unfollow_job_output(&previous.session, &prev_job, cx);
+        }
+
+        self.jobs_rail = Some(JobsRailState::new(
+            session.key.clone(),
+            Some(job_id.to_owned()),
+            JobsReturnFocus::ToolCall(call),
+        ));
+        let _ = self.follow_job_output(&session.key, job_id, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_job_expanded(&mut self, job_id: &str, cx: &mut Context<Self>) {
+        let Some((session, previous)) = self
+            .jobs_rail
+            .as_ref()
+            .map(|rail| (rail.session.clone(), rail.expanded_job.clone()))
+        else {
+            return;
+        };
+        if previous.as_deref() == Some(job_id) {
+            if let Some(rail) = &mut self.jobs_rail {
+                rail.expanded_job = None;
+            }
+            self.unfollow_job_output(&session, job_id, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(prev_id) = previous {
+            self.unfollow_job_output(&session, &prev_id, cx);
+        }
+        if let Some(rail) = &mut self.jobs_rail {
+            rail.expanded_job = Some(job_id.to_owned());
+        }
+        let _ = self.follow_job_output(&session, job_id, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_jobs_rail(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rail) = self.jobs_rail.take() else {
+            return;
+        };
+        if let Some(job_id) = rail.expanded_job {
+            self.unfollow_job_output(&rail.session, &job_id, cx);
+        }
+        if restore_focus && let Some(session) = self.current_projection().cloned() {
+            match rail.return_focus {
+                JobsReturnFocus::ToolCall(call) if call.session == session.key => {
+                    let tool_handle = self
+                        .timeline
+                        .as_ref()
+                        .and_then(|timeline| timeline.read(cx).tool_focus(&call.call_id));
+                    if let Some(handle) = tool_handle {
+                        self.note_focus(
+                            FocusAnchor::new(MainView::Session(call.session), Region::Timeline)
+                                .with_item(call.call_id),
+                            cx,
+                        );
+                        handle.focus(window, cx);
+                    } else {
+                        self.note_focus(
+                            FocusAnchor::new(MainView::Session(session.key), Region::Header)
+                                .with_item(JOBS_ENTRY_ITEM_ID),
+                            cx,
+                        );
+                        self.jobs_entry_focus.focus(window, cx);
+                    }
+                }
+                JobsReturnFocus::HeaderEntry | JobsReturnFocus::ToolCall(_) => {
+                    self.note_focus(
+                        FocusAnchor::new(MainView::Session(session.key), Region::Header)
+                            .with_item(JOBS_ENTRY_ITEM_ID),
+                        cx,
+                    );
+                    self.jobs_entry_focus.focus(window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_jobs_rail_silently(&mut self, cx: &mut Context<Self>) {
+        let Some(rail) = self.jobs_rail.take() else {
+            return;
+        };
+        if let Some(job_id) = rail.expanded_job {
+            self.unfollow_job_output(&rail.session, &job_id, cx);
+        }
+    }
+
+    /// Session-scoped `Jobs Rail` stays open across Session switches, cancels
+    /// any active `job/follow` stream on the previous Session, and resets its
+    /// expanded output state for the newly selected Session.
+    fn retarget_jobs_rail(&mut self, new_session: &SessionKey, cx: &mut Context<Self>) {
+        let Some(rail) = &mut self.jobs_rail else {
+            return;
+        };
+        if &rail.session == new_session {
+            return;
+        }
+        let old_session = std::mem::replace(&mut rail.session, new_session.clone());
+        let old_expanded = rail.expanded_job.take();
+        rail.return_focus = JobsReturnFocus::HeaderEntry;
+        rail.body_scroll = ScrollHandle::new();
+        if let Some(job_id) = old_expanded {
+            self.unfollow_job_output(&old_session, &job_id, cx);
+        }
+    }
+
     fn stop_active_turn(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.current_projection().cloned() else {
             return;
@@ -1663,10 +2226,14 @@ impl Workbench {
         }
         self.cancel_project_auto_selection();
         if let Some(projection) = self.current_projection().cloned() {
+            self.retarget_jobs_rail(&projection.key, cx);
             let question = self.active_user_question_for(&projection.key);
+            let jobs = self.jobs_projection_for(&projection.key);
+            self.reconcile_expanded_job_for_projection(&projection.key, &jobs, cx);
             if let Some(timeline) = &self.timeline {
                 timeline.update(cx, |timeline, cx| {
                     timeline.set_session(&projection, cx);
+                    timeline.set_jobs(&projection.key, jobs, cx);
                 });
             }
             if let Some(composer) = &self.composer {
@@ -2053,6 +2620,7 @@ impl Workbench {
             self.timeline = None;
             self.composer = None;
             self.review_rail = None;
+            self.close_jobs_rail_silently(cx);
         } else {
             let first = self
                 .projection
@@ -2087,6 +2655,9 @@ impl Workbench {
             }
             let selected = self.source_session().cloned();
             let reveal_selected = selected != previous_session;
+            if reveal_selected && let Some(selected_key) = selected.as_ref() {
+                self.retarget_jobs_rail(selected_key, cx);
+            }
             if navigation_changed || reveal_selected {
                 self.navigation.update(cx, |navigation, cx| {
                     navigation.replace_projection(
@@ -2193,11 +2764,20 @@ impl Workbench {
             return;
         };
         let question = self.active_user_question_for(&projection.key);
+        let jobs = self.jobs_projection_for(&projection.key);
+        self.reconcile_expanded_job_for_projection(&projection.key, &jobs, cx);
         if let Some(timeline) = &self.timeline {
-            timeline.update(cx, |timeline, cx| timeline.set_session(&projection, cx));
+            timeline.update(cx, |timeline, cx| {
+                timeline.set_session(&projection, cx);
+                timeline.set_jobs(&projection.key, jobs, cx);
+            });
         } else {
             let parent = cx.weak_entity();
-            self.timeline = Some(cx.new(|cx| SessionTimeline::new(&projection, parent, cx)));
+            let timeline = cx.new(|cx| SessionTimeline::new(&projection, parent, cx));
+            timeline.update(cx, |timeline, cx| {
+                timeline.set_jobs(&projection.key, jobs, cx);
+            });
+            self.timeline = Some(timeline);
         }
         if let Some(composer) = &self.composer {
             composer.update(cx, |composer, cx| {
@@ -2257,6 +2837,9 @@ impl Workbench {
             Region::Header if target.anchor.item_id.as_deref() == Some(DIFF_ENTRY_ITEM_ID) => {
                 Some(ResolvedFocus::Handle(self.diff_entry_focus.clone()))
             }
+            Region::Header if target.anchor.item_id.as_deref() == Some(JOBS_ENTRY_ITEM_ID) => {
+                Some(ResolvedFocus::Handle(self.jobs_entry_focus.clone()))
+            }
             Region::Header if target.anchor.item_id.as_deref() == Some(MODELS_ENTRY_ITEM_ID) => {
                 Some(ResolvedFocus::Handle(self.models_entry_focus.clone()))
             }
@@ -2306,11 +2889,13 @@ impl Render for Workbench {
         // The header is a fixed shell row; scale it with the text it holds so
         // the connection line cannot fall below its border at 125/150%.
         let header_height = SESSION_HEADER_HEIGHT * self.theme.text_scale();
-        let layout = ShellLayout::for_window(window, self.review_rail.is_some());
         let current_view = self
             .controller
             .as_ref()
             .map(|controller| controller.navigation.current_view().clone());
+        let rail_visible =
+            matches!(current_view, Some(MainView::Session(_))) && self.has_companion_rail();
+        let layout = ShellLayout::for_window(window, rail_visible);
         let current = current_view
             .as_ref()
             .and_then(|view| {
@@ -2328,6 +2913,17 @@ impl Render for Workbench {
             session.connection == ConnectionState::Online
                 && session.execution == ExecutionState::Running
         });
+        let current_session_jobs = current
+            .as_ref()
+            .map(|session| self.jobs_projection_for(&session.key));
+        let active_jobs = current_session_jobs
+            .as_ref()
+            .map_or(0, SessionJobsProjection::active_count);
+        let jobs_label = if active_jobs > 0 {
+            format!("Jobs ({active_jobs})")
+        } else {
+            "Jobs".to_owned()
+        };
         let title = current
             .as_ref()
             .map_or("No Session selected", |session| session.title.as_str());
@@ -2369,8 +2965,6 @@ impl Render for Workbench {
         let connection_line = connection_line.id("session-connection").test_support();
 
         let navigation = self.navigation.clone();
-        let timeline = self.timeline.clone();
-        let composer = self.composer.clone();
 
         div()
             .id("workbench-shell-root")
@@ -2382,8 +2976,12 @@ impl Render for Workbench {
             .text_color(tokens.projected.foreground)
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    let on_session_view = this.controller.as_ref().is_some_and(|controller| {
+                        matches!(controller.navigation.current_view(), MainView::Session(_))
+                    });
                     if event.keystroke.key != "escape"
-                        || this.review_rail.is_none()
+                        || !on_session_view
+                        || !this.has_companion_rail()
                         || this.models_settings_panel.is_some()
                     {
                         return;
@@ -2398,7 +2996,11 @@ impl Render for Workbench {
                         .composer
                         .as_ref()
                         .is_some_and(|composer| composer.read(cx).owns_focus(window, cx));
-                    this.close_review_rail(!composer_owns_focus, window, cx);
+                    if this.review_rail.is_some() {
+                        this.close_review_rail(!composer_owns_focus, window, cx);
+                    } else if this.jobs_rail.is_some() {
+                        this.close_jobs_rail(!composer_owns_focus, window, cx);
+                    }
                     cx.stop_propagation();
                 }),
             )
@@ -2449,7 +3051,7 @@ impl Render for Workbench {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_3()
+                                            .gap_2()
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -2471,6 +3073,18 @@ impl Render for Workbench {
                                                             .on_click(cx.listener(
                                                                 |this, _, _, cx| {
                                                                     this.open_worktree_diff(cx);
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(JOBS_ENTRY_ITEM_ID)
+                                                            .label(jobs_label)
+                                                            .track_focus(&self.jobs_entry_focus)
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.toggle_jobs_rail_from_header(
+                                                                        window, cx,
+                                                                    );
                                                                 },
                                                             )),
                                                     )
@@ -2543,8 +3157,12 @@ impl Render for Workbench {
                     )
                     .children(match current_view {
                         Some(MainView::Session(_)) => Some(self.session_view(
-                            timeline,
-                            composer,
+                            self.timeline.clone(),
+                            self.composer.clone(),
+                            current
+                                .as_ref()
+                                .zip(current_session_jobs.as_ref())
+                                .map(|(session, jobs)| (&session.key, jobs)),
                             &tokens,
                             header_height,
                             layout,

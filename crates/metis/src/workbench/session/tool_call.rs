@@ -9,14 +9,18 @@ use std::rc::Rc;
 
 use gpui_kit::{
     AnyElement, App, BoxShadow, FocusHandle, Hsla, IntoElement, Point, Window,
-    base::{Button, TestSupportExt as _},
-    component::label::Label,
+    base::{Button, Disableable as _, TestSupportExt as _},
+    component::{button::Button as ActionButton, label::Label},
     div,
     prelude::*,
     px,
 };
 
-use super::{ApprovalDecision, ApprovalState, ConnectionState, ExecutionState, ToolCallProjection};
+use super::{
+    ApprovalDecision, ApprovalState, ConnectionState, ExecutionState, ToolCallProjection,
+    host_projection::{JobProjectionStatus, JobSummary},
+    jobs_rail,
+};
 use crate::workbench::theme::ResolvedTokens;
 
 pub(super) struct ToolCardContext {
@@ -26,9 +30,14 @@ pub(super) struct ToolCardContext {
     pub(super) focus: FocusHandle,
     pub(super) tokens: ResolvedTokens,
     pub(super) on_toggle: ToolToggleHandler,
+    pub(super) job: Option<JobSummary>,
+    pub(super) jobs_offline: bool,
+    pub(super) on_inspect_job: Option<ToolJobAction>,
+    pub(super) on_stop_job: Option<ToolJobAction>,
 }
 
 pub(super) type ToolToggleHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+pub(super) type ToolJobAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
 const FOCUS_RING_BLUR: f32 = 0.;
 const FOCUS_RING_WIDTH: f32 = 2.;
@@ -68,6 +77,7 @@ pub(super) fn render(card: &ToolCardContext) -> AnyElement {
     let content = div()
         .flex_col()
         .child(summary)
+        .children(job_strip(card))
         .when(card.open, |this| this.child(body(card)));
 
     div()
@@ -111,6 +121,94 @@ fn body(card: &ToolCardContext) -> AnyElement {
         }))
         .child(Label::new(format!("Output\n{output}")))
         .into_any_element()
+}
+
+/// Inline background-job identity strip on the originating `ToolCall` card.
+/// Keeps one shared card identity (no duplicate execution card) while exposing
+/// live job state, `Inspect output`, and `Stop`.
+fn job_strip(card: &ToolCardContext) -> Option<AnyElement> {
+    let job = card.job.as_ref()?;
+    let call_id = &card.call.key.call_id;
+    let status_text =
+        jobs_rail::job_status_summary(job.status, job.progress.as_deref(), job.detail.as_deref());
+    let status_color = match job.status {
+        JobProjectionStatus::Failed
+        | JobProjectionStatus::Unknown
+        | JobProjectionStatus::Offline => card.tokens.metis.status_info,
+        JobProjectionStatus::Running
+        | JobProjectionStatus::Stopping
+        | JobProjectionStatus::Completed
+        | JobProjectionStatus::Killed => card.tokens.metis.foreground_secondary,
+    };
+
+    let inspect_action = card.on_inspect_job.clone();
+    let inspect_button = ActionButton::new(format!("tool-call-inspect-job-{call_id}"))
+        .label("Inspect output")
+        .min_h(px(MIN_HIT_TARGET))
+        .min_w(px(MIN_HIT_TARGET))
+        .on_click(move |_, window, cx| {
+            if let Some(handler) = &inspect_action {
+                handler(window, cx);
+            }
+        });
+
+    let stop_button = (!job.status.is_terminal()).then(|| {
+        let can_stop = job.status.is_stoppable()
+            && !card.jobs_offline
+            && card.connection == ConnectionState::Online;
+        let stop_label = if job.status == JobProjectionStatus::Stopping {
+            "Stopping…"
+        } else {
+            "Stop"
+        };
+        let stop_action = card.on_stop_job.clone();
+        let disabled_foreground = card.tokens.projected.muted_foreground;
+        ActionButton::new(format!("tool-call-stop-job-{call_id}"))
+            .label(stop_label)
+            .min_h(px(MIN_HIT_TARGET))
+            .min_w(px(MIN_HIT_TARGET))
+            .disabled(!can_stop)
+            .when(!can_stop, |button| button.text_color(disabled_foreground))
+            .on_click(move |_, window, cx| {
+                if let Some(handler) = &stop_action {
+                    handler(window, cx);
+                }
+            })
+    });
+
+    Some(
+        div()
+            .id(format!("tool-call-job-{call_id}"))
+            .test_support()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .pl_7()
+            .pr_2()
+            .py_1()
+            .child(
+                div()
+                    .id(format!("tool-call-job-status-{call_id}"))
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(card.tokens.metis.metadata_font_size)
+                    .text_color(status_color)
+                    .child(Label::new(status_text).text_color(status_color)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(inspect_button)
+                    .children(stop_button),
+            )
+            .into_any_element(),
+    )
 }
 
 /// One disclosure button for the card: the summary is the only control and the

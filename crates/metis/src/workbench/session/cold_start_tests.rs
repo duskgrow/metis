@@ -3043,3 +3043,193 @@ fn user_question_real_host_workbench_dock_answer_and_cancel(cx: &mut TestAppCont
         },
     );
 }
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn jobs_rail_real_host_workbench_live_output_stop_and_tool_call_identity(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("jobs-rail-workbench");
+    let job_fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/metis-host/test/job-fixture.js");
+    let config = model_fixture_config_with_plugins(
+        &directory,
+        "metis-model-reasoning",
+        "metis-shared",
+        &[("metis-job-fixture", job_fixture)],
+    );
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+
+    wait_for(&mut cx, "Host models ready", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.models.len() == 2)
+        })
+    });
+
+    // `job-fixture.js` calls `agent.model.select({ provider: "metis-job-fixture", model: "controlled" })`,
+    // which is not in `model-fixture.js`'s catalog; pick a catalog model via the real Composer menu
+    // if needed so `composer-submit` is enabled to send `METIS_TEST_JOB_START`.
+    let composer = view.read_with(&cx, |view, _| view.composer.clone().expect("Composer"));
+    let input = composer.read_with(&cx, super::composer::Composer::input_state);
+    let model_focus = composer.read_with(&cx, super::composer::Composer::menu_focus);
+    render(&mut cx);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_value("METIS_TEST_JOB_START", window, cx);
+        });
+    });
+    render(&mut cx);
+    let submit_disabled = cx.update(|window, _| window.find("composer-submit").disabled());
+    if submit_disabled == Some(true) {
+        cx.update(|window, cx| {
+            window.focus(&model_focus, cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+            let mut menu = window.within("popup-menu");
+            menu.press("down", cx);
+            menu.press("enter", cx);
+            window.render_frame(cx);
+            let mut submenu = window.within("submenu");
+            submenu.click(1usize, cx);
+        });
+        render(&mut cx);
+    }
+
+    // 1. Trigger a real background job linked to `call-job-root` (nested `call-job-sub`).
+    cx.update(|window, cx| window.click("composer-submit", cx));
+
+    // Wait for the live running job to appear in Jobs (1) header and on the linked ToolCall card.
+    wait_for(
+        &mut cx,
+        "live running job appears in header and linked ToolCall card",
+        |cx| {
+            render(cx);
+            cx.update(|window, _| {
+                window
+                    .try_find("jobs-rail-entry")
+                    .and_then(|el| el.label().map(str::to_owned))
+                    == Some("Jobs (1)".to_owned())
+                    && window
+                        .try_find("tool-call-inspect-job-call-job-root")
+                        .is_some()
+                    && window
+                        .try_find("tool-call-stop-job-call-job-root")
+                        .is_some()
+            })
+        },
+    );
+
+    // Verify single shared ToolCall card identity (no duplicate ToolCall card for `call-job-root` or `call-job-sub`).
+    let tool_count = view.read_with(&cx, |view, _| {
+        view.current_projection()
+            .expect("current session")
+            .items
+            .iter()
+            .filter(|item| matches!(item, TimelineItem::Tool(_)))
+            .count()
+    });
+    assert_eq!(
+        tool_count, 1,
+        "background job linked via rootCallId must share the single originating ToolCall card"
+    );
+    cx.update(|window, _| {
+        assert!(window.find("tool-call-call-job-root").visible());
+        assert!(window.try_find("tool-call-call-job-sub").is_none());
+    });
+
+    // 2. Click Inspect output on the ToolCall card -> opens Jobs Rail, expands job, streams real live stdout/stderr/log.
+    cx.update(|window, cx| window.click("tool-call-inspect-job-call-job-root", cx));
+    let job_id = view
+        .read_with(&cx, |view, _| {
+            view.jobs_rail
+                .as_ref()
+                .and_then(|rail| rail.expanded_job.clone())
+        })
+        .expect("expanded job id");
+
+    let output_id = format!("job-output-{job_id}");
+    wait_for(
+        &mut cx,
+        "real Host streams live stdout, stderr, and log chunks via job/follow",
+        |cx| {
+            render(cx);
+            cx.update(|window, _| {
+                let Some(bounds) = window.try_find(output_id.clone()).map(|el| el.bounds()) else {
+                    return false;
+                };
+                let combined = test_support::texts(window)
+                    .into_iter()
+                    .filter(|item| {
+                        let b = item.bounds();
+                        b.origin.x >= bounds.origin.x - px(1.)
+                            && b.origin.y >= bounds.origin.y - px(1.)
+                            && b.right() <= bounds.right() + px(1.)
+                            && b.bottom() <= bounds.bottom() + px(1.)
+                    })
+                    .map(|item| item.text().to_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                combined.contains("[stdout] stdout-line-1")
+                    && combined.contains("[stderr] stderr-line-1")
+                    && combined.contains("[log] phase-log-1")
+            })
+        },
+    );
+
+    // Verify bidirectional View tool call button is present and reveals the originating card.
+    let reveal_id = format!("job-reveal-tool-{job_id}");
+    cx.update(|window, cx| {
+        assert!(window.try_find(reveal_id.clone()).is_some());
+        window.click(reveal_id.clone(), cx);
+    });
+    render(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("tool-body-call-job-root").is_some());
+    });
+
+    // 3. Stop the live job via the Jobs Rail Stop button -> Stopping -> Killed (with closing-line output).
+    let stop_id = format!("job-stop-{job_id}");
+    cx.update(|window, cx| window.click(stop_id.clone(), cx));
+
+    let status_id = format!("job-status-{job_id}");
+    wait_for(
+        &mut cx,
+        "real Host kills the job and settles status to Killed with closing output",
+        |cx| {
+            render(cx);
+            cx.update(|window, _| {
+                let status_killed = window.try_find(status_id.clone()).is_some_and(|el| {
+                    let bounds = el.bounds();
+                    test_support::texts(window).into_iter().any(|item| {
+                        let b = item.bounds();
+                        b.origin.x >= bounds.origin.x - px(1.)
+                            && b.origin.y >= bounds.origin.y - px(1.)
+                            && b.right() <= bounds.right() + px(1.)
+                            && b.bottom() <= bounds.bottom() + px(1.)
+                            && item.text() == "Killed"
+                    })
+                });
+                let header_idle = window
+                    .try_find("jobs-rail-entry")
+                    .and_then(|el| el.label().map(str::to_owned))
+                    == Some("Jobs".to_owned());
+                let stop_removed = window.try_find(stop_id.clone()).is_none()
+                    && window
+                        .try_find("tool-call-stop-job-call-job-root")
+                        .is_none();
+                let has_closing_line = window.try_find(output_id.clone()).is_some_and(|el| {
+                    let bounds = el.bounds();
+                    test_support::texts(window).into_iter().any(|item| {
+                        let b = item.bounds();
+                        b.origin.x >= bounds.origin.x - px(1.)
+                            && b.origin.y >= bounds.origin.y - px(1.)
+                            && b.right() <= bounds.right() + px(1.)
+                            && b.bottom() <= bounds.bottom() + px(1.)
+                            && item.text().contains("closing-line")
+                    })
+                });
+                status_killed && header_idle && stop_removed && has_closing_line
+            })
+        },
+    );
+}

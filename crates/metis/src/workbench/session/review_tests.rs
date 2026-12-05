@@ -908,3 +908,216 @@ fn user_question_dock_coexistence_with_approval_and_queue_preserves_timeline_and
         });
     }
 }
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn jobs_rail_layout_narrow_window_and_scaled_text_preserve_chat_and_scroll_hygiene(
+    cx: &mut TestAppContext,
+) {
+    use super::super::host_projection::{JobOutputProjection, JobProjectionStatus};
+    use metis::client::{JobChunk, JobChunkChannel};
+
+    let linked_key = ToolCallKey {
+        session: session("one"),
+        call_id: "call-1".to_owned(),
+    };
+    let jobs = super::sample_jobs_projection(
+        vec![
+            super::sample_job_record(
+                "j-long",
+                "Long running verification pipeline with streaming logs",
+                JobProjectionStatus::Running,
+                Some("phase 3/4"),
+                None,
+                Some(linked_key),
+                true,
+            ),
+            super::sample_job_record(
+                "j-done",
+                "Completed build script",
+                JobProjectionStatus::Completed,
+                None,
+                Some("exit code: 0"),
+                None,
+                false,
+            ),
+            super::sample_job_record(
+                "j-unknown",
+                "Previous session daemon",
+                JobProjectionStatus::Unknown,
+                None,
+                None,
+                None,
+                false,
+            ),
+        ],
+        false,
+        None,
+    );
+    let long_chunks: Vec<JobChunk> = (1..=40)
+        .map(|i| JobChunk {
+            at: i,
+            text: format!(
+                "line {i:02}: verifying background job streaming output inside single rail body\n"
+            ),
+            channel: Some(if i % 5 == 0 {
+                JobChunkChannel::Stderr
+            } else {
+                JobChunkChannel::Stdout
+            }),
+            gap_before: false,
+        })
+        .collect();
+    let long_output = JobOutputProjection {
+        job_id: "j-long".to_owned(),
+        chunks: long_chunks,
+        buffered_bytes: 2800,
+        truncated_bytes: 0,
+        next_offset: 2800,
+        earliest_offset: 0,
+        total_bytes: 2800,
+        lossy: false,
+        gap_detected: false,
+        spill_paths: Vec::new(),
+        following: true,
+        error: None,
+    };
+
+    // 1. Wide desktop 1440×900: 268px sidebar, 380px rail, 16px gutter, >= 480px chat floor.
+    {
+        let (handle, view, _) = open_preview_at_scaled(cx, preview(), 1440., 900., 1.0);
+        let mut cx = visual(handle, cx);
+        settle(&mut cx);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.set_jobs_for_test(&session("one"), jobs.clone(), cx);
+                view.set_job_output_for_test(
+                    &session("one"),
+                    "j-long",
+                    Some(long_output.clone()),
+                    cx,
+                );
+            });
+        });
+        settle(&mut cx);
+        cx.update(|window, cx| window.click("jobs-rail-entry", cx));
+        settle(&mut cx);
+        cx.update(|window, cx| window.click("job-inspect-j-long", cx));
+        settle(&mut cx);
+
+        let body_scroll = view
+            .read_with(&cx, |view, _| view.jobs_body_scroll())
+            .expect("jobs body scroll handle");
+        cx.update(|window, _| {
+            let navigation = window.find("session-navigation").bounds();
+            let chat = window.find("session-chat-region").bounds();
+            let rail = window.find("session-jobs-rail").bounds();
+            assert_eq!(navigation.size.width, px(268.));
+            assert!(chat.size.width >= px(480.));
+            assert_eq!(rail.size.width, px(380.));
+            assert_eq!(rail.origin.x, chat.right() + px(16.));
+            assert!(rail.right() <= px(1440.5));
+            assert!(
+                body_scroll.max_offset().y > px(0.),
+                "1440x900: expanded long output must scroll in the single jobs-rail-body owner"
+            );
+        });
+    }
+
+    // 2. Minimum compact window 1120×760 across 1.0×, 1.25×, 1.5× text scales.
+    for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+        let (handle, view, _) = open_preview_at_scaled(cx, preview(), 1120., 760., text_scale);
+        let mut cx = visual(handle, cx);
+        settle(&mut cx);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.set_jobs_for_test(&session("one"), jobs.clone(), cx);
+                view.set_job_output_for_test(
+                    &session("one"),
+                    "j-long",
+                    Some(long_output.clone()),
+                    cx,
+                );
+            });
+        });
+        settle(&mut cx);
+        cx.update(|window, cx| window.click("jobs-rail-entry", cx));
+        settle(&mut cx);
+        cx.update(|window, cx| window.click("job-inspect-j-long", cx));
+        settle(&mut cx);
+
+        let body_scroll = view
+            .read_with(&cx, |view, _| view.jobs_body_scroll())
+            .expect("jobs body scroll handle");
+        cx.update(|window, _| {
+            let navigation = window.find("session-navigation").bounds();
+            let chat = window.find("session-chat-region").bounds();
+            let rail = window.find("session-jobs-rail").bounds();
+            let header = window.find("session-header").bounds();
+            let entry = window.find("jobs-rail-entry").bounds();
+            assert_eq!(navigation.size.width, px(240.));
+            assert!(
+                chat.size.width >= px(480.),
+                "scale {text_scale}: chat width dropped below 480px floor: {chat:?}"
+            );
+            assert_eq!(rail.size.width, px(360.));
+            assert_eq!(rail.origin.x, chat.right() + px(16.));
+            assert!(rail.right() <= px(1120.5) && rail.bottom() <= px(760.5));
+            assert!(
+                entry.right() <= header.right() + px(0.5),
+                "scale {text_scale}: jobs-rail-entry overflows header: {entry:?} vs {header:?}"
+            );
+            assert!(
+                body_scroll.max_offset().y > px(0.),
+                "scale {text_scale}: expanded long output must scroll in jobs-rail-body"
+            );
+
+            // Verify all buttons inside Jobs Rail meet A11Y-03 >= 24×24 minimum hit target.
+            let buttons: Vec<_> = window
+                .within("session-jobs-rail")
+                .elements()
+                .into_iter()
+                .filter(|el| el.role() == Some(Role::Button))
+                .collect();
+            assert!(
+                buttons.len() >= 5,
+                "scale {text_scale}: expected close + row + action buttons in Jobs Rail: {buttons:?}"
+            );
+            for button in buttons {
+                let size = button.bounds().size;
+                assert!(
+                    size.width >= px(24.) && size.height >= px(24.),
+                    "scale {text_scale}: Jobs Rail button below 24×24 hit target: {button:?}"
+                );
+            }
+        });
+    }
+
+    // 3. Narrow overlay threshold 1080×760: drops to 380px right overlay preserving >= 480px chat.
+    {
+        let (handle, view, _) = open_preview_at_scaled(cx, preview(), 1080., 760., 1.0);
+        let mut cx = visual(handle, cx);
+        settle(&mut cx);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.set_jobs_for_test(&session("one"), jobs.clone(), cx);
+            });
+        });
+        settle(&mut cx);
+        cx.update(|window, cx| window.click("jobs-rail-entry", cx));
+        settle(&mut cx);
+        cx.update(|window, _| {
+            let navigation = window.find("session-navigation").bounds();
+            let chat = window.find("session-chat-region").bounds();
+            let rail = window.find("session-jobs-rail").bounds();
+            assert_eq!(navigation.size.width, px(268.));
+            assert!(chat.size.width >= px(480.));
+            assert_eq!(rail.size.width, px(380.));
+            assert!(
+                rail.origin.x < chat.right(),
+                "1080x760: rail should overlay chat below side-by-side floor"
+            );
+            assert!(rail.right() <= px(1080.5));
+        });
+    }
+}

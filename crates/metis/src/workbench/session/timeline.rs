@@ -22,8 +22,10 @@ use gpui_kit::{
 
 use super::{
     ActiveTurnHeader, ConnectionState, FocusAnchor, MainView, Region, ResolvedTokens, SessionKey,
-    SessionProjection, TimelineItem, ToolCallProjection, Workbench, session_id,
-    tool_call::{self, ToolCardContext, ToolToggleHandler},
+    SessionProjection, TimelineItem, ToolCallProjection, Workbench,
+    host_projection::{JobSummary, SessionJobsProjection},
+    session_id,
+    tool_call::{self, ToolCardContext, ToolJobAction, ToolToggleHandler},
 };
 use crate::workbench::markdown::{AgentMarkdown, LinkConfirmation};
 
@@ -227,6 +229,7 @@ fn item_at_row(rows: &[TimelineRow], row: usize) -> Option<usize> {
 struct TimelineSession {
     items: Rc<Vec<TimelineItem>>,
     connection: ConnectionState,
+    jobs: Rc<SessionJobsProjection>,
     scroller: Entity<MessageScrollerState>,
     markdown: BTreeMap<String, Entity<TextViewState>>,
     item_ids: Vec<String>,
@@ -361,6 +364,7 @@ impl SessionTimeline {
             TimelineSession {
                 items: Rc::new(Vec::new()),
                 connection: projection.connection,
+                jobs: Rc::new(SessionJobsProjection::default()),
                 scroller,
                 markdown: BTreeMap::new(),
                 item_ids: Vec::new(),
@@ -372,6 +376,44 @@ impl SessionTimeline {
                 _scroll_subscription: scroll_subscription,
             },
         );
+    }
+
+    pub(super) fn set_jobs(
+        &mut self,
+        session: &SessionKey,
+        jobs: SessionJobsProjection,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.states.get_mut(session) else {
+            return;
+        };
+        if state.jobs.as_ref() == &jobs {
+            return;
+        }
+        let previous = Rc::clone(&state.jobs);
+        let offline_changed = previous.offline != jobs.offline;
+        let mut changed_rows = BTreeSet::new();
+        for (index, item) in state.items.iter().enumerate() {
+            if let TimelineItem::Tool(call) = item {
+                let prev_summary = previous.summary_for_tool_call(&call.key);
+                let next_summary = jobs.summary_for_tool_call(&call.key);
+                if (prev_summary != next_summary
+                    || (offline_changed && (prev_summary.is_some() || next_summary.is_some())))
+                    && let Some(row) = row_for_item(&state.rows, index)
+                {
+                    changed_rows.insert(row);
+                }
+            }
+        }
+        state.jobs = Rc::new(jobs);
+        for row in changed_rows {
+            state.scroller.update(cx, |scroller, cx| {
+                scroller.remeasure_items(row..row + 1, cx);
+            });
+        }
+        if &self.session == session {
+            cx.notify();
+        }
     }
 
     #[cfg(test)]
@@ -429,6 +471,13 @@ impl SessionTimeline {
             })
             .cloned()
             .or_else(|| Some(self.focus.clone()))
+    }
+
+    pub(super) fn tool_focus(&self, call_id: &str) -> Option<FocusHandle> {
+        self.states
+            .get(&self.session)
+            .and_then(|state| state.tool_focus.get(call_id))
+            .cloned()
     }
 
     fn jump_to_latest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -600,7 +649,9 @@ impl Render for SessionTimeline {
         let tool_bounds = Arc::clone(&state.tool_bounds);
         let active_card_bounds = Arc::clone(&state.active_card_bounds);
         let connection = state.connection;
+        let jobs = Rc::clone(&state.jobs);
         let entity = cx.entity().clone();
+        let parent_weak = self.parent.clone();
         let pending_link = Arc::clone(&self.pending_link);
         let show_jump = scroller.read(cx).is_scrolled_up();
         let timeline = MessageScroller::new(
@@ -613,6 +664,8 @@ impl Render for SessionTimeline {
                     row,
                     &items,
                     &entity,
+                    &parent_weak,
+                    &jobs,
                     &markdown,
                     &tool_focus,
                     &open_tools,
@@ -672,6 +725,8 @@ fn render_row(
     row: TimelineRow,
     items: &[TimelineItem],
     entity: &Entity<SessionTimeline>,
+    parent: &WeakEntity<Workbench>,
+    jobs: &SessionJobsProjection,
     markdown: &BTreeMap<String, Entity<TextViewState>>,
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
@@ -690,6 +745,8 @@ fn render_row(
             .child(render_item(
                 items[index].clone(),
                 entity,
+                parent,
+                jobs,
                 markdown,
                 tool_focus,
                 open_tools,
@@ -708,6 +765,8 @@ fn render_row(
             header,
             items,
             entity,
+            parent,
+            jobs,
             markdown,
             tool_focus,
             open_tools,
@@ -763,6 +822,8 @@ fn render_active_turn(
     header: ActiveTurnHeader,
     items: &[TimelineItem],
     entity: &Entity<SessionTimeline>,
+    parent: &WeakEntity<Workbench>,
+    jobs: &SessionJobsProjection,
     markdown: &BTreeMap<String, Entity<TextViewState>>,
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
@@ -829,6 +890,8 @@ fn render_active_turn(
                         .child(render_item(
                             items[index].clone(),
                             entity,
+                            parent,
+                            jobs,
                             markdown,
                             tool_focus,
                             open_tools,
@@ -856,6 +919,8 @@ fn render_active_turn(
 fn render_item(
     item: TimelineItem,
     entity: &Entity<SessionTimeline>,
+    parent: &WeakEntity<Workbench>,
+    jobs: &SessionJobsProjection,
     markdown: &BTreeMap<String, Entity<TextViewState>>,
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
@@ -913,6 +978,9 @@ fn render_item(
                     timeline.toggle_tool(&toggle_id, open, cx);
                 });
             };
+            let job = jobs.summary_for_tool_call(&call.key);
+            let jobs_offline = jobs.offline;
+            let (on_inspect_job, on_stop_job) = tool_job_callbacks(parent, &call.key, job.as_ref());
             let bounds_map = Arc::clone(tool_bounds);
             let bounds_id = call_id.clone();
             div()
@@ -931,10 +999,45 @@ fn render_item(
                     focus,
                     tokens: tokens.clone(),
                     on_toggle: Rc::new(on_toggle),
+                    job,
+                    jobs_offline,
+                    on_inspect_job,
+                    on_stop_job,
                 })
                 .into_any_element()
         }
     }
+}
+
+fn tool_job_callbacks(
+    parent: &WeakEntity<Workbench>,
+    call_key: &crate::workbench::identity::ToolCallKey,
+    job: Option<&JobSummary>,
+) -> (Option<ToolJobAction>, Option<ToolJobAction>) {
+    let Some(summary) = job else {
+        return (None, None);
+    };
+    let inspect_parent = parent.clone();
+    let inspect_call = call_key.clone();
+    let inspect_job_id = summary.job_id.clone();
+    let on_inspect: ToolJobAction = Rc::new(move |_, cx| {
+        if let Some(workbench) = inspect_parent.upgrade() {
+            workbench.update(cx, |workbench, cx| {
+                workbench.inspect_job_from_tool_call(inspect_call.clone(), &inspect_job_id, cx);
+            });
+        }
+    });
+    let stop_parent = parent.clone();
+    let stop_session = call_key.session.clone();
+    let stop_job_id = summary.job_id.clone();
+    let on_stop: ToolJobAction = Rc::new(move |_, cx| {
+        if let Some(workbench) = stop_parent.upgrade() {
+            workbench.update(cx, |workbench, cx| {
+                workbench.kill_job(&stop_session, &stop_job_id, cx);
+            });
+        }
+    });
+    (Some(on_inspect), Some(on_stop))
 }
 
 #[derive(gpui_kit::IntoElement)]
@@ -945,6 +1048,10 @@ struct ToolCallView {
     focus: FocusHandle,
     tokens: ResolvedTokens,
     on_toggle: ToolToggleHandler,
+    job: Option<JobSummary>,
+    jobs_offline: bool,
+    on_inspect_job: Option<ToolJobAction>,
+    on_stop_job: Option<ToolJobAction>,
 }
 
 impl RenderOnce for ToolCallView {
@@ -956,6 +1063,10 @@ impl RenderOnce for ToolCallView {
             focus: self.focus,
             tokens: self.tokens,
             on_toggle: self.on_toggle,
+            job: self.job,
+            jobs_offline: self.jobs_offline,
+            on_inspect_job: self.on_inspect_job,
+            on_stop_job: self.on_stop_job,
         };
         tool_call::render(&card)
     }
