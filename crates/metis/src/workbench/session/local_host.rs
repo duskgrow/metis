@@ -25,7 +25,8 @@ use tokio::sync::mpsc;
 
 use super::{
     ConnectionState, EffectHandler, EffectResult, HostAccessState, SessionIntent, SessionKey,
-    Workbench, WorkbenchProjection, bounded_status, host_bridge::HostSessionBridge,
+    SessionProjection, Workbench, WorkbenchProjection, bounded_status,
+    host_bridge::{GitDiffResult, HostSessionBridge, PromptReceipt},
 };
 use crate::workbench::identity::{ProjectKey, WorktreeKey};
 
@@ -673,6 +674,138 @@ impl Workbench {
             cx.notify();
         }
     }
+}
+
+struct PolledSessionBridge {
+    projection: Option<SessionProjection>,
+    host_connection: Option<ConnectionState>,
+    reconnected_online: bool,
+    diff: Option<GitDiffResult>,
+    receipt: Option<PromptReceipt>,
+    cancel_failed: bool,
+    reconnect_attempt: Option<u32>,
+}
+
+impl Workbench {
+    fn poll_session_bridge(
+        &self,
+        key: &SessionKey,
+        allow_reconnect: bool,
+        bridge: &mut HostSessionBridge,
+        active_connection: &mut ConnectionState,
+        reconnect_scheduled: bool,
+        reconnect_attempt: &mut u32,
+    ) -> PolledSessionBridge {
+        // Compare against the last published Session projection rather than socket-level
+        // `active_connection`, because `Connected` can arrive one tick before `Snapshot`.
+        let was_online = self
+            .projection
+            .session(key)
+            .is_some_and(|session| session.connection == ConnectionState::Online);
+        let projection = bridge.poll();
+        let host_connection = projection.as_ref().map(|session| session.connection);
+        if let Some(connection) = host_connection {
+            *active_connection = connection;
+        }
+        // Only a cached Session can recover in place; first-connect failures
+        // keep the explicit startup and project-opening error paths.
+        let next_reconnect_attempt =
+            (allow_reconnect && bridge.has_terminated() && !reconnect_scheduled).then(|| {
+                bridge.note_reconnect();
+                *reconnect_attempt
+            });
+        let projection = projection.filter(|_| bridge.has_snapshot());
+        // A socket without a fresh snapshot has not recovered the Session.
+        let now_online = projection
+            .as_ref()
+            .is_some_and(|session| session.connection == ConnectionState::Online);
+        if now_online {
+            *reconnect_attempt = 0;
+        }
+        PolledSessionBridge {
+            projection,
+            host_connection,
+            reconnected_online: !was_online && now_online,
+            diff: bridge.take_git_diff_result(),
+            receipt: bridge.take_prompt_receipt(),
+            cancel_failed: bridge.take_cancel_failed(),
+            reconnect_attempt: next_reconnect_attempt,
+        }
+    }
+
+    fn apply_polled_bridge(
+        &mut self,
+        key: &SessionKey,
+        following_project: bool,
+        polled: PolledSessionBridge,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if polled.cancel_failed {
+            self.stopping.remove(key);
+        }
+        // Apply an already-fetched patch before reporting a close in the same batch.
+        if let Some(diff) = polled.diff {
+            self.apply_git_diff_result(diff, cx);
+        }
+        if let Some(receipt) = polled.receipt
+            && let Some(composer) = &self.composer
+        {
+            composer.update(cx, |composer, cx| {
+                composer.settle_prompt(receipt, window, cx);
+            });
+        }
+        if let Some(session) = polled.projection {
+            let mut projection = self.projection.clone();
+            if let Some(previous) = projection
+                .sessions
+                .iter_mut()
+                .find(|previous| previous.key == session.key)
+            {
+                *previous = session;
+            } else {
+                projection.sessions.push(session);
+            }
+            self.status_notice = None;
+            self.replace_projection(projection, Some(key), window, cx);
+            if polled.reconnected_online {
+                self.resume_expanded_job_follow_if_needed(key, cx);
+            }
+            if following_project {
+                self.project_opened(key.clone(), window, cx);
+            }
+        }
+        if self
+            .current_projection()
+            .is_some_and(|session| &session.key == key)
+        {
+            self.show_current_host_notices(cx);
+        }
+        if let Some(attempt) = polled.reconnect_attempt {
+            self.schedule_reconnect(key, attempt, window, cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn drain_bridge_for_test(
+        &mut self,
+        key: &SessionKey,
+        active_connection: &mut ConnectionState,
+        bridge: &mut HostSessionBridge,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut reconnect_attempt = 0;
+        let polled = self.poll_session_bridge(
+            key,
+            false,
+            bridge,
+            active_connection,
+            false,
+            &mut reconnect_attempt,
+        );
+        self.apply_polled_bridge(key, false, polled, window, cx);
+    }
 
     pub(super) fn drain_session(
         &mut self,
@@ -683,19 +816,21 @@ impl Workbench {
         let following_project = matches!(&self.project_open, ProjectOpen::Opening { following: Some(session), .. } if key == session);
         let initial = self.projection.session(key).is_none();
         let Some(host) = &self.host else { return };
-        let (projection, host_connection, diff, receipt, cancel_failed, reconnect_attempt) = {
+        let polled = {
             let mut sessions = host.sessions.borrow_mut();
             let Some(active) = sessions.get_mut(key) else {
                 return;
             };
-            let bridge = &mut active.bridge;
-            let projection = bridge.poll();
-            let host_connection = projection.as_ref().map(|session| session.connection);
-            if let Some(connection) = host_connection {
-                active.connection = connection;
-            }
-            if (initial || following_project) && bridge.has_terminated() {
-                let reason = bridge.take_notices().join("\n");
+            let polled = self.poll_session_bridge(
+                key,
+                !initial && !following_project,
+                &mut active.bridge,
+                &mut active.connection,
+                active.reconnect.is_some(),
+                &mut active.reconnect_attempt,
+            );
+            if (initial || following_project) && active.bridge.has_terminated() {
+                let reason = active.bridge.take_notices().join("\n");
                 sessions.remove(key);
                 drop(sessions);
                 self.note_host_connection(host.connection(), cx);
@@ -715,73 +850,12 @@ impl Workbench {
                 }
                 return;
             }
-            // Only a cached Session can recover in place; first-connect failures
-            // keep the explicit startup and project-opening error paths.
-            let reconnect_attempt =
-                (!initial && bridge.has_terminated() && active.reconnect.is_none()).then(|| {
-                    bridge.note_reconnect();
-                    active.reconnect_attempt
-                });
-            let projection = projection.filter(|_| bridge.has_snapshot());
-            // A socket without a fresh snapshot has not recovered the Session.
-            if projection
-                .as_ref()
-                .is_some_and(|session| session.connection == ConnectionState::Online)
-            {
-                active.reconnect_attempt = 0;
-            }
-            (
-                projection,
-                host_connection,
-                bridge.take_git_diff_result(),
-                bridge.take_prompt_receipt(),
-                bridge.take_cancel_failed(),
-                reconnect_attempt,
-            )
+            polled
         };
-        if host_connection.is_some() {
+        if polled.host_connection.is_some() {
             self.note_host_connection(host.connection(), cx);
         }
-        if cancel_failed {
-            self.stopping.remove(key);
-        }
-        // Apply an already-fetched patch before reporting a close in the same batch.
-        if let Some(diff) = diff {
-            self.apply_git_diff_result(diff, cx);
-        }
-        if let Some(receipt) = receipt
-            && let Some(composer) = &self.composer
-        {
-            composer.update(cx, |composer, cx| {
-                composer.settle_prompt(receipt, window, cx);
-            });
-        }
-        if let Some(session) = projection {
-            let mut projection = self.projection.clone();
-            if let Some(previous) = projection
-                .sessions
-                .iter_mut()
-                .find(|previous| previous.key == session.key)
-            {
-                *previous = session;
-            } else {
-                projection.sessions.push(session);
-            }
-            self.status_notice = None;
-            self.replace_projection(projection, Some(key), window, cx);
-            if following_project {
-                self.project_opened(key.clone(), window, cx);
-            }
-        }
-        if self
-            .current_projection()
-            .is_some_and(|session| &session.key == key)
-        {
-            self.show_current_host_notices(cx);
-        }
-        if let Some(attempt) = reconnect_attempt {
-            self.schedule_reconnect(key, attempt, window, cx);
-        }
+        self.apply_polled_bridge(key, following_project, polled, window, cx);
     }
 
     pub(super) fn show_current_host_notices(&self, cx: &mut Context<Self>) {

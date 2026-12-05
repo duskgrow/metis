@@ -32,11 +32,11 @@ Project、Worktree 和父 Session 的 subagent 分别拥有独立的展开状态
 工作台按四类容器语义分层组织界面，避免同类能力在不同容器中反复造轮子：
 
 1. **核心工作流** → 主区（`Session` 或只读 `Subagent`）。Session 级阻塞性决策（工具审批与用户询问）固定挂载在主区 Composer 顶部的 **Composer Decision Dock**，保持时间线与 Diff 始终可见可滚动，不以遮罩阻断阅读上下文，也不抢占用户当前焦点。
-2. **伴随式检查器** → 右侧非阻塞 `Rail`（如 `Diff Review Rail`）。
+2. **伴随式检查器** → 右侧非阻塞 `Rail`（Worktree 作用域的 `Diff Review Rail` 与 Session 作用域的 `Jobs Rail` 共用单一右侧槽位，同一时刻至多打开一个）。
 3. **工作流内领域配置** → 右侧 `Sheet`（如 `Models` 一级双栏配置面板；内部面板与外层容器解耦，不绑定特定外壳）。
 4. **应用级或破坏性确认、以及后续完整应用偏好设置** → 居中 `Dialog` 或独立 Preferences 视图。
 
-主区同时只呈现 Session 或只读 Subagent 两种视图之一。Diff 是 Session 右侧的 review rail，不是与 Session 平级的视图：打开与关闭只改变设备本地布局，不进入 Back/Forward，也不改变选中的 Session。只读 Subagent 保留清晰的来源与返回路径，返回时恢复来源视图的本地状态和原入口焦点；普通导航与 Back/Forward 只改变视图和本地导航上下文，不回滚 Host、审批、执行、验证或审查事实。
+主区同时只呈现 Session 或只读 Subagent 两种视图之一。`Diff Review Rail` 与 `Jobs Rail` 都是 Session 右侧的伴随检查器，不是与 Session 平级的视图：打开与关闭只改变设备本地布局，不进入 Back/Forward，也不改变选中的 Session，且二者互斥共用同一右侧槽位。只读 Subagent 保留清晰的来源与返回路径，返回时恢复来源视图的本地状态和原入口焦点；普通导航与 Back/Forward 只改变视图和本地导航上下文，不回滚 Host、审批、执行、验证或审查事实。
 
 ### Agent-first Session 阅读轴
 
@@ -73,6 +73,14 @@ Diff 是 Session 右侧的 review rail，不是与 Session 平级的持久页或
 rail 当前只呈现补丁和文件状态，不伪造 reviewed 或 feedback；审查动作接入前不改变这些事实。
 
 Mark reviewed、Feedback 和 Approval 是独立事实与动作。Mark reviewed 只改变审查状态，不发送 Feedback，也不改变验证或 Approval；发送 Feedback 不自动标记 reviewed 或作出 Approval。三者不得互相补齐结果。
+
+### 后台任务（Jobs）
+
+当前 Session 的后台任务通过 Session Header 的低存在感 `Jobs` 入口与右侧伴随 `Jobs Rail` 查看，不新建独立任务页，也不打断对话主轴：
+
+- **低打扰入口与互斥槽位**：Header 入口采用中性样式，仅在存在活跃任务时附加计数（如 `Jobs (2)`），遵循「后台运行 ≠ 需要用户立即处理」；后台任务增减、状态变更或输出流到达均不抢占 Composer 草稿、决策槽或时间线的焦点、选区与滚动锚点。`Jobs Rail` 与 `Diff Review Rail` 共用右侧伴随槽位与同一 `ShellLayout` 几何（宽屏并排、紧凑并排与窄窗覆盖），打开其一会自动关闭另一者。
+- **Session 作用域与按需有界输出**：`Jobs Rail` 绑定当前 Session，并在单一纵向滚动体内以行内手风琴平铺任务列表；仅在展开某条任务时按需订阅 `job/follow` 实时输出（每 Session 至多一条活跃流），折叠、展开另一条、关闭 `Jobs Rail` 或切换 Session 时立即取消旧流。输出区按通道显式标注 `stdout` / `stderr` / `log`，客户端尾部缓冲保持有界，并以文字诚实提示截断、丢帧、缺口、溢出文件路径与流错误。
+- **诚实状态与 `ToolCall` 双向协同**：界面以非颜色文字区分 `Running`、`Stopping`、`Completed`、`Killed`、`Failed`、`Unknown`（如 Host 重启后未结算或列表同步失败，不伪造为 `Running`）与 `Offline`（断连时保留已有记录并禁用 `Stop`）；`Completed` 始终呈现非零退出码等 `detail`。源自工具调用的后台任务与时间线中既有 `ToolCall` 卡片共享同一身份，不生成重复卡片，在卡片行内提供实时状态、`Inspect output` 与 `Stop`；`Jobs Rail` 为有源工具的任务提供 `View tool call` 定位并展开源卡片，无归属任务省略该入口。按 `Escape`（有上层 Overlay 时只关 Overlay；Composer 持焦点时不夺走焦点）或关闭按钮收起 `Jobs Rail` 后，焦点恢复至触发入口或源 `ToolCall` 卡片。
 
 ### 只读 Subagent
 

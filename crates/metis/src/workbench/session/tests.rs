@@ -8590,5 +8590,1447 @@ fn user_question_replace_projection_uses_post_snapshot_session_and_restores_focu
     });
 }
 
+fn sample_job_record(
+    job_id: &str,
+    label: &str,
+    status: super::host_projection::JobProjectionStatus,
+    progress: Option<&str>,
+    detail: Option<&str>,
+    tool_call: Option<ToolCallKey>,
+    in_live_registry: bool,
+) -> super::host_projection::JobRecordProjection {
+    super::host_projection::JobRecordProjection {
+        job_id: job_id.to_owned(),
+        kind: "bash".to_owned(),
+        label: label.to_owned(),
+        owner: Some("agent-1".to_owned()),
+        status,
+        progress: progress.map(str::to_owned),
+        detail: detail.map(str::to_owned),
+        started_at: 1_700_000_000_000,
+        finished_at: status.is_terminal().then_some(1_700_000_005_000),
+        output: metis::client::JobOutputMeta {
+            total: 0,
+            earliest: 0,
+            spill_paths: Vec::new(),
+        },
+        output_limit_bytes: Some(128 * 1024),
+        cause: None,
+        producer_reported: None,
+        tool_call,
+        exact_call_id: None,
+        in_live_registry,
+    }
+}
+
+fn sample_jobs_projection(
+    jobs: Vec<super::host_projection::JobRecordProjection>,
+    offline: bool,
+    job_list_error: Option<&str>,
+) -> super::host_projection::SessionJobsProjection {
+    super::host_projection::SessionJobsProjection {
+        jobs,
+        job_list_synced: job_list_error.is_none(),
+        job_list_error: job_list_error.map(str::to_owned),
+        offline,
+    }
+}
+
+fn texts_within(window: &mut gpui_kit::Window, id: &str) -> Vec<String> {
+    let bounds = window.find(id.to_owned()).bounds();
+    test_support::texts(window)
+        .into_iter()
+        .filter(|item| {
+            let b = item.bounds();
+            b.origin.x >= bounds.origin.x - px(1.)
+                && b.origin.y >= bounds.origin.y - px(1.)
+                && b.right() <= bounds.right() + px(1.)
+                && b.bottom() <= bounds.bottom() + px(1.)
+        })
+        .map(|item| item.text().to_owned())
+        .collect()
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn jobs_rail_header_toggle_escape_focus_and_mutual_exclusion_with_diff_rail(
+    cx: &mut TestAppContext,
+) {
+    use super::TestJobCommand;
+    use super::host_projection::JobProjectionStatus;
+
+    let (handle, view, _) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let commands: Rc<RefCell<Vec<TestJobCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&commands);
+    cx.update(|_, cx| {
+        view.update(cx, |view, _| {
+            view.set_job_command_handler_for_test(Some(Rc::new(RefCell::new(move |cmd| {
+                recorded.borrow_mut().push(cmd);
+                EffectResult::Recorded
+            }))));
+        });
+    });
+
+    // Focus Composer with a draft & selection before jobs arrive — STA-06: must not steal focus.
+    set_draft(&mut cx, &view, "draft survives jobs", 2..7);
+    let input_focus = input(&view, &cx).read_with(&cx, gpui_kit::Focusable::focus_handle);
+    cx.update(|window, cx| {
+        input_focus.focus(window, cx);
+        assert_eq!(window.find("jobs-rail-entry").label(), Some("Jobs"));
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_jobs_for_test(
+                &session("one"),
+                sample_jobs_projection(
+                    vec![
+                        sample_job_record(
+                            "j-run",
+                            "cargo test",
+                            JobProjectionStatus::Running,
+                            Some("step 1/2"),
+                            None,
+                            None,
+                            true,
+                        ),
+                        sample_job_record(
+                            "j-stop",
+                            "vite dev",
+                            JobProjectionStatus::Stopping,
+                            None,
+                            None,
+                            None,
+                            true,
+                        ),
+                        sample_job_record(
+                            "j-done",
+                            "echo ok",
+                            JobProjectionStatus::Completed,
+                            None,
+                            Some("exit code: 0"),
+                            None,
+                            false,
+                        ),
+                    ],
+                    false,
+                    None,
+                ),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    cx.update(|window, _| {
+        assert_eq!(window.find("jobs-rail-entry").label(), Some("Jobs (2)"));
+        assert!(
+            input_focus.is_focused(window),
+            "background job updates must not steal Composer focus"
+        );
+    });
+    assert_eq!(
+        input(&view, &cx).read_with(&cx, |input, _| input.selected_range()),
+        2..7
+    );
+
+    // Clicking Jobs entry opens Jobs Rail; clicking again toggles it closed and restores focus.
+    cx.update(|window, cx| window.click("jobs-rail-entry", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.jobs_rail.is_some()));
+    cx.update(|window, _| {
+        assert!(window.find("session-jobs-rail").visible());
+        assert!(window.try_find("session-review-rail").is_none());
+    });
+
+    // Expand a job, then push live output chunks while Composer is focused — STA-06:
+    // live chunk updates must not steal Composer focus/draft/selection or disturb timeline scroll.
+    cx.update(|window, cx| window.click("job-inspect-j-run", cx));
+    settle(&mut cx);
+    assert_eq!(
+        commands.borrow().as_slice(),
+        &[TestJobCommand::Follow {
+            session: session("one"),
+            job_id: "j-run".to_owned(),
+        }]
+    );
+    let timeline_scroller = scroller(&view, &cx);
+    timeline_scroller.update(&mut cx, |state, cx| state.scroll_to_item(0, cx));
+    settle(&mut cx);
+    let scroll_before_chunks =
+        timeline_scroller.read_with(&cx, |state, _| state.logical_scroll_top());
+    cx.update(|window, cx| input_focus.focus(window, cx));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_job_output_for_test(
+                &session("one"),
+                "j-run",
+                Some(super::host_projection::JobOutputProjection {
+                    job_id: "j-run".to_owned(),
+                    chunks: vec![
+                        metis::client::JobChunk {
+                            at: 1,
+                            text: "live chunk 1\n".to_owned(),
+                            channel: Some(metis::client::JobChunkChannel::Stdout),
+                            gap_before: false,
+                        },
+                        metis::client::JobChunk {
+                            at: 2,
+                            text: "live chunk 2\n".to_owned(),
+                            channel: Some(metis::client::JobChunkChannel::Stdout),
+                            gap_before: false,
+                        },
+                    ],
+                    buffered_bytes: 26,
+                    truncated_bytes: 0,
+                    next_offset: 26,
+                    earliest_offset: 0,
+                    total_bytes: 26,
+                    lossy: false,
+                    gap_detected: false,
+                    spill_paths: Vec::new(),
+                    following: true,
+                    error: None,
+                }),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            input_focus.is_focused(window),
+            "live job output chunks must not steal Composer focus (STA-06)"
+        );
+    });
+    assert_eq!(
+        input(&view, &cx).read_with(&cx, |input, _| input.value()),
+        "draft survives jobs"
+    );
+    assert_eq!(
+        input(&view, &cx).read_with(&cx, |input, _| input.selected_range()),
+        2..7
+    );
+    assert_eq!(
+        timeline_scroller.read_with(&cx, |state, _| state.logical_scroll_top()),
+        scroll_before_chunks,
+        "live job output chunks must not disturb timeline scroll position (STA-06)"
+    );
+
+    // Open Review Diff -> closes Jobs Rail AND immediately unfollows the job.
+
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.jobs_rail.is_none()));
+    assert!(view.read_with(&cx, |view, _| view.review_rail.is_some()));
+    assert_eq!(
+        commands.borrow().last(),
+        Some(&TestJobCommand::Unfollow {
+            session: session("one"),
+            job_id: "j-run".to_owned(),
+        }),
+        "opening ReviewRail must immediately unfollow any expanded job"
+    );
+    cx.update(|window, _| {
+        assert!(window.try_find("session-jobs-rail").is_none());
+        assert!(window.find("session-review-rail").visible());
+    });
+
+    // Opening Jobs Rail closes ReviewRail (single open companion rail at a time).
+    cx.update(|window, cx| window.click("jobs-rail-entry", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.review_rail.is_none()));
+    assert!(view.read_with(&cx, |view, _| view.jobs_rail.is_some()));
+
+    // Toggle off via header button restores jobs_entry_focus.
+    cx.update(|window, cx| window.click("jobs-rail-entry", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.jobs_rail.is_none()));
+    cx.update(|window, _| {
+        assert_eq!(window.find("jobs-rail-entry").focused(), Some(true));
+    });
+
+    // Reopen Jobs Rail, then open Models Settings overlay -> Escape closes ONLY the overlay.
+    let mock_backend = models_settings_test_support::MockModelsBackend::new(
+        models_settings_test_support::sample_models_snapshot(true),
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |view, _| {
+            view.set_models_settings_backend_for_test(Some(Rc::new(mock_backend.clone())));
+        });
+    });
+    cx.update(|window, cx| window.click("jobs-rail-entry", cx));
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("models-settings-entry", cx));
+    models_settings_test_support::settle_sheet(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.models_settings_panel().is_some()));
+    assert!(view.read_with(&cx, |view, _| view.jobs_rail.is_some()));
+
+    cx.update(|window, cx| window.press("escape", cx));
+    models_settings_test_support::settle_sheet(&mut cx);
+    assert!(
+        view.read_with(&cx, |view, _| view.models_settings_panel().is_none()),
+        "Escape must close Models Settings overlay"
+    );
+    assert!(
+        view.read_with(&cx, |view, _| view.jobs_rail.is_some()),
+        "Escape on Models Settings overlay must leave Jobs Rail open underneath"
+    );
+
+    // Next Escape (with focus outside Composer) closes Jobs Rail and restores jobs_entry_focus.
+    let jobs_focus = view.read_with(&cx, |view, _| view.jobs_entry_focus.clone());
+    cx.update(|window, cx| jobs_focus.focus(window, cx));
+    cx.update(|window, cx| window.press("escape", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.jobs_rail.is_none()));
+    cx.update(|window, _| {
+        assert_eq!(window.find("jobs-rail-entry").focused(), Some(true));
+    });
+
+    // Escape while Composer owns focus closes Jobs Rail without stealing Composer focus.
+    cx.update(|window, cx| window.click("jobs-rail-entry", cx));
+    settle(&mut cx);
+    cx.update(|window, cx| input_focus.focus(window, cx));
+    cx.update(|window, cx| window.press("escape", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.jobs_rail.is_none()));
+    cx.update(|window, _| {
+        assert!(
+            input_focus.is_focused(window),
+            "Escape while Composer owns focus must keep Composer focused"
+        );
+    });
+    assert_eq!(
+        input(&view, &cx).read_with(&cx, |input, _| input.value()),
+        "draft survives jobs"
+    );
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn jobs_rail_on_demand_follow_unfollow_and_session_switch_cleanup(cx: &mut TestAppContext) {
+    use super::TestJobCommand;
+    use super::host_projection::JobProjectionStatus;
+
+    let (handle, view, _) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let commands: Rc<RefCell<Vec<TestJobCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&commands);
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_job_command_handler_for_test(Some(Rc::new(RefCell::new(move |cmd| {
+                recorded.borrow_mut().push(cmd);
+                EffectResult::Recorded
+            }))));
+            view.set_jobs_for_test(
+                &session("one"),
+                sample_jobs_projection(
+                    vec![
+                        sample_job_record(
+                            "j1",
+                            "build crate",
+                            JobProjectionStatus::Running,
+                            Some("compiling"),
+                            None,
+                            None,
+                            true,
+                        ),
+                        sample_job_record(
+                            "j2",
+                            "run lints",
+                            JobProjectionStatus::Running,
+                            None,
+                            None,
+                            None,
+                            true,
+                        ),
+                    ],
+                    false,
+                    None,
+                ),
+                cx,
+            );
+            view.set_jobs_for_test(
+                &session("two"),
+                sample_jobs_projection(
+                    vec![sample_job_record(
+                        "j-two-1",
+                        "session two watcher",
+                        JobProjectionStatus::Running,
+                        None,
+                        None,
+                        None,
+                        true,
+                    )],
+                    false,
+                    None,
+                ),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    // Opening Jobs Rail must NOT auto-follow any job (strictly on-demand).
+    cx.update(|window, cx| window.click("jobs-rail-entry", cx));
+    settle(&mut cx);
+    assert!(
+        commands.borrow().is_empty(),
+        "opening Jobs Rail must not start background job/follow streams"
+    );
+
+    // Expanding j1 follows j1.
+    cx.update(|window, cx| window.click("job-inspect-j1", cx));
+    settle(&mut cx);
+    assert_eq!(
+        commands.borrow().as_slice(),
+        &[TestJobCommand::Follow {
+            session: session("one"),
+            job_id: "j1".to_owned(),
+        }]
+    );
+    cx.update(|window, _| {
+        assert!(window.try_find("job-output-j1").is_some());
+        assert!(window.try_find("job-output-j2").is_none());
+    });
+
+    // Expanding j2 immediately unfollows j1 BEFORE following j2 (single stream per session).
+    cx.update(|window, cx| window.click("job-inspect-j2", cx));
+    settle(&mut cx);
+    assert_eq!(
+        commands.borrow().as_slice(),
+        &[
+            TestJobCommand::Follow {
+                session: session("one"),
+                job_id: "j1".to_owned(),
+            },
+            TestJobCommand::Unfollow {
+                session: session("one"),
+                job_id: "j1".to_owned(),
+            },
+            TestJobCommand::Follow {
+                session: session("one"),
+                job_id: "j2".to_owned(),
+            },
+        ]
+    );
+
+    // Collapsing j2 immediately unfollows j2.
+    cx.update(|window, cx| window.click("job-inspect-j2", cx));
+    settle(&mut cx);
+    assert_eq!(
+        commands.borrow().last(),
+        Some(&TestJobCommand::Unfollow {
+            session: session("one"),
+            job_id: "j2".to_owned(),
+        })
+    );
+    cx.update(|window, _| {
+        assert!(window.try_find("job-output-j2").is_none());
+    });
+
+    // Re-expand j2, then switch to session("two") -> unfollows j2, keeps rail open on session("two") with expanded reset.
+    cx.update(|window, cx| window.click("job-inspect-j2", cx));
+    settle(&mut cx);
+    commands.borrow_mut().clear();
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.open_session(session("two"), window, cx));
+    });
+    settle(&mut cx);
+
+    assert_eq!(
+        commands.borrow().as_slice(),
+        &[TestJobCommand::Unfollow {
+            session: session("one"),
+            job_id: "j2".to_owned(),
+        }],
+        "switching sessions must immediately unfollow the previous session's expanded job"
+    );
+    assert!(view.read_with(&cx, |view, _| {
+        view.jobs_rail
+            .as_ref()
+            .is_some_and(|rail| rail.session == session("two") && rail.expanded_job.is_none())
+    }));
+    cx.update(|window, _| {
+        assert!(window.find("session-jobs-rail").visible());
+        assert!(window.try_find("job-row-j-two-1").is_some());
+        assert!(window.try_find("job-row-j2").is_none());
+        assert_eq!(window.find("jobs-rail-entry").label(), Some("Jobs (1)"));
+    });
+
+    // Expanding j-two-1 and clicking Close immediately unfollows j-two-1.
+    commands.borrow_mut().clear();
+    cx.update(|window, cx| window.click("job-inspect-j-two-1", cx));
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("jobs-rail-close", cx));
+    settle(&mut cx);
+    assert_eq!(
+        commands.borrow().as_slice(),
+        &[
+            TestJobCommand::Follow {
+                session: session("two"),
+                job_id: "j-two-1".to_owned(),
+            },
+            TestJobCommand::Unfollow {
+                session: session("two"),
+                job_id: "j-two-1".to_owned(),
+            },
+        ]
+    );
+    assert!(view.read_with(&cx, |view, _| view.jobs_rail.is_none()));
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn jobs_rail_honest_statuses_stop_transition_output_notices_and_offline(cx: &mut TestAppContext) {
+    use super::TestJobCommand;
+    use super::host_projection::{JobOutputProjection, JobProjectionStatus};
+    use metis::client::{JobChunk, JobChunkChannel};
+
+    let (handle, view, _) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let commands: Rc<RefCell<Vec<TestJobCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&commands);
+
+    let all_seven = sample_jobs_projection(
+        vec![
+            sample_job_record(
+                "j-run",
+                "running job",
+                JobProjectionStatus::Running,
+                Some("step 2/5"),
+                None,
+                None,
+                true,
+            ),
+            sample_job_record(
+                "j-stopping",
+                "stopping job",
+                JobProjectionStatus::Stopping,
+                None,
+                None,
+                None,
+                true,
+            ),
+            sample_job_record(
+                "j-offline",
+                "offline job",
+                JobProjectionStatus::Offline,
+                None,
+                None,
+                None,
+                true,
+            ),
+            sample_job_record(
+                "j-unknown",
+                "post-restart job",
+                JobProjectionStatus::Unknown,
+                None,
+                None,
+                None,
+                false,
+            ),
+            sample_job_record(
+                "j-failed",
+                "failed job",
+                JobProjectionStatus::Failed,
+                None,
+                Some("panic at line 12"),
+                None,
+                false,
+            ),
+            sample_job_record(
+                "j-killed",
+                "killed job",
+                JobProjectionStatus::Killed,
+                None,
+                Some("user stop"),
+                None,
+                false,
+            ),
+            sample_job_record(
+                "j-completed",
+                "completed non-zero job",
+                JobProjectionStatus::Completed,
+                None,
+                Some("exit code: 2"),
+                None,
+                false,
+            ),
+        ],
+        false,
+        Some("job/list timed out"),
+    );
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_job_command_handler_for_test(Some(Rc::new(RefCell::new(move |cmd| {
+                recorded.borrow_mut().push(cmd);
+                EffectResult::Recorded
+            }))));
+            view.set_jobs_for_test(&session("one"), all_seven.clone(), cx);
+            view.set_job_output_for_test(
+                &session("one"),
+                "j-completed",
+                Some(JobOutputProjection {
+                    job_id: "j-completed".to_owned(),
+                    chunks: vec![
+                        JobChunk {
+                            at: 1,
+                            text: "normal line\n".to_owned(),
+                            channel: Some(JobChunkChannel::Stdout),
+                            gap_before: false,
+                        },
+                        JobChunk {
+                            at: 2,
+                            text: "error line\n".to_owned(),
+                            channel: Some(JobChunkChannel::Stderr),
+                            gap_before: true,
+                        },
+                        JobChunk {
+                            at: 3,
+                            text: "phase info\n".to_owned(),
+                            channel: Some(JobChunkChannel::Log),
+                            gap_before: false,
+                        },
+                    ],
+                    buffered_bytes: 34,
+                    truncated_bytes: 4096,
+                    next_offset: 4130,
+                    earliest_offset: 4096,
+                    total_bytes: 4130,
+                    lossy: true,
+                    gap_detected: true,
+                    spill_paths: vec!["/tmp/metis-job-spill.log".to_owned()],
+                    following: false,
+                    error: Some("stream stalled".to_owned()),
+                }),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| window.click("jobs-rail-entry", cx));
+    settle(&mut cx);
+
+    // Verify all 7 honest status labels, exit code: 2 detail, job_list_error banner, and Stop availability.
+    cx.update(|window, _| {
+        assert!(window.try_find("jobs-rail-error-banner").is_some());
+        for (id, expected) in [
+            ("job-status-j-run", "Running"),
+            ("job-status-j-stopping", "Stopping"),
+            ("job-status-j-offline", "Offline"),
+            ("job-status-j-unknown", "Unknown"),
+            ("job-status-j-failed", "Failed"),
+            ("job-status-j-killed", "Killed"),
+            ("job-status-j-completed", "Completed"),
+        ] {
+            let texts = texts_within(window, id);
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "expected {expected} inside {id}, got {texts:?}"
+            );
+        }
+        assert!(
+            texts_within(window, "job-detail-j-completed")
+                .iter()
+                .any(|t| t.contains("exit code: 2")),
+            "Completed non-zero detail must never be hidden"
+        );
+        assert_ne!(window.find("job-stop-j-run").disabled(), Some(true));
+        assert_eq!(window.find("job-stop-j-stopping").disabled(), Some(true));
+        assert_eq!(window.find("job-stop-j-offline").disabled(), Some(true));
+        assert_eq!(window.find("job-stop-j-unknown").disabled(), Some(true));
+        assert!(window.try_find("job-stop-j-completed").is_none());
+        assert!(window.try_find("job-stop-j-killed").is_none());
+        assert!(window.try_find("job-stop-j-failed").is_none());
+    });
+
+    // Clicking Stop on Running job dispatches Kill and transitions honestly to Stopping.
+    cx.update(|window, cx| window.click("job-stop-j-run", cx));
+    settle(&mut cx);
+    assert_eq!(
+        commands.borrow().as_slice(),
+        &[TestJobCommand::Kill {
+            session: session("one"),
+            job_id: "j-run".to_owned(),
+        }]
+    );
+    cx.update(|window, _| {
+        assert!(
+            texts_within(window, "job-status-j-run")
+                .iter()
+                .any(|t| t == "Stopping")
+        );
+        assert_eq!(window.find("job-stop-j-run").disabled(), Some(true));
+    });
+
+    // Scroll to the bottom of the single jobs-rail-body scroll container to inspect j-completed.
+    let body_scroll = view
+        .read_with(&cx, |view, _| view.jobs_body_scroll())
+        .expect("jobs body scroll handle");
+    cx.update(|_, _| {
+        let max_y = body_scroll.max_offset().y;
+        body_scroll.set_offset(gpui_kit::Point {
+            x: px(0.),
+            y: -max_y,
+        });
+    });
+    settle(&mut cx);
+
+    // Expand j-completed and verify stdout/stderr/log channels + truncation/lossy/gap/spill/error notices.
+    cx.update(|window, cx| window.click("job-inspect-j-completed", cx));
+    settle(&mut cx);
+    cx.update(|_, _| {
+        let max_y = body_scroll.max_offset().y;
+        body_scroll.set_offset(gpui_kit::Point {
+            x: px(0.),
+            y: -max_y,
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        let output_texts = texts_within(window, "job-output-j-completed").join("\n");
+        assert!(
+            output_texts.contains("[stdout] normal line"),
+            "stdout chunk missing: {output_texts}"
+        );
+        assert!(
+            output_texts.contains("[gap] [stderr] error line"),
+            "stderr + gap chunk missing: {output_texts}"
+        );
+        assert!(
+            output_texts.contains("[log] phase info"),
+            "log chunk missing: {output_texts}"
+        );
+        assert!(
+            output_texts.contains("4096 bytes dropped"),
+            "truncation notice missing: {output_texts}"
+        );
+        assert!(
+            output_texts.contains("lossy"),
+            "lossy notice missing: {output_texts}"
+        );
+        assert!(
+            output_texts.contains("gap detected"),
+            "gap_detected notice missing: {output_texts}"
+        );
+        assert!(
+            output_texts.contains("/tmp/metis-job-spill.log"),
+            "spill_paths notice missing: {output_texts}"
+        );
+        assert!(
+            output_texts.contains("stream stalled"),
+            "stream error notice missing: {output_texts}"
+        );
+    });
+
+    // Going offline displays the offline banner and disables Stop even on a Running job.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_jobs_for_test(
+                &session("one"),
+                sample_jobs_projection(
+                    vec![sample_job_record(
+                        "j-still-running",
+                        "background build",
+                        JobProjectionStatus::Running,
+                        None,
+                        None,
+                        None,
+                        true,
+                    )],
+                    true,
+                    None,
+                ),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("jobs-rail-offline-banner").is_some());
+        assert_eq!(
+            window.find("job-stop-j-still-running").disabled(),
+            Some(true),
+            "Stop must be disabled while session jobs projection is offline"
+        );
+    });
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn jobs_rail_tool_call_shared_identity_inspect_stop_and_reveal(cx: &mut TestAppContext) {
+    use super::TestJobCommand;
+    use super::host_projection::JobProjectionStatus;
+
+    let (handle, view, _) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let commands: Rc<RefCell<Vec<TestJobCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&commands);
+    let linked_key = ToolCallKey {
+        session: session("one"),
+        call_id: "call-1".to_owned(),
+    };
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_job_command_handler_for_test(Some(Rc::new(RefCell::new(move |cmd| {
+                recorded.borrow_mut().push(cmd);
+                EffectResult::Recorded
+            }))));
+            view.set_jobs_for_test(
+                &session("one"),
+                sample_jobs_projection(
+                    vec![
+                        sample_job_record(
+                            "j-linked",
+                            "cargo nextest",
+                            JobProjectionStatus::Running,
+                            Some("12/40"),
+                            None,
+                            Some(linked_key.clone()),
+                            true,
+                        ),
+                        sample_job_record(
+                            "j-unowned",
+                            "daemon watcher",
+                            JobProjectionStatus::Running,
+                            None,
+                            None,
+                            None,
+                            true,
+                        ),
+                    ],
+                    false,
+                    None,
+                ),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    // Single shared ToolCall card (zero duplicate cards), with inline live status, Inspect output, and Stop.
+    let tool_count = view.read_with(&cx, |view, _| {
+        view.current_projection()
+            .expect("current session")
+            .items
+            .iter()
+            .filter(|item| matches!(item, TimelineItem::Tool(_)))
+            .count()
+    });
+    assert_eq!(
+        tool_count, 1,
+        "linked background job must share the existing ToolCall card without creating duplicates"
+    );
+    cx.update(|window, _| {
+        assert!(window.find("tool-call-call-1").visible());
+        assert!(window.try_find("tool-call-j-linked").is_none());
+        let status_texts = texts_within(window, "tool-call-job-status-call-1").join(" ");
+        assert!(
+            status_texts.contains("Running") && status_texts.contains("12/40"),
+            "ToolCall inline status chip must show live job status + progress: {status_texts}"
+        );
+        assert!(window.try_find("tool-call-inspect-job-call-1").is_some());
+        assert_ne!(
+            window.find("tool-call-stop-job-call-1").disabled(),
+            Some(true)
+        );
+    });
+
+    // Clicking Inspect output on ToolCall opens Jobs Rail, expands j-linked, and follows it.
+    cx.update(|window, cx| window.click("tool-call-inspect-job-call-1", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| {
+        view.jobs_rail
+            .as_ref()
+            .is_some_and(|rail| rail.expanded_job.as_deref() == Some("j-linked"))
+    }));
+    assert_eq!(
+        commands.borrow().as_slice(),
+        &[TestJobCommand::Follow {
+            session: session("one"),
+            job_id: "j-linked".to_owned(),
+        }]
+    );
+
+    // Jobs Rail shows View tool call ONLY for the linked job, omitting it for unowned jobs.
+    cx.update(|window, _| {
+        assert!(window.try_find("job-reveal-tool-j-linked").is_some());
+        assert!(
+            window.try_find("job-reveal-tool-j-unowned").is_none(),
+            "unowned jobs must omit View tool call"
+        );
+        assert!(window.try_find("tool-body-call-1").is_none());
+    });
+
+    // Clicking View tool call reveals & expands the originating ToolCall card and focuses its summary.
+    cx.update(|window, cx| window.click("job-reveal-tool-j-linked", cx));
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("tool-body-call-1").is_some(),
+            "View tool call must expand the originating ToolCall card"
+        );
+        assert_eq!(window.find("tool-call-1-summary").focused(), Some(true));
+    });
+
+    // Closing Jobs Rail restores focus to the originating ToolCall trigger recorded by Inspect output.
+    let jobs_focus = view.read_with(&cx, |view, _| view.jobs_entry_focus.clone());
+    cx.update(|window, cx| jobs_focus.focus(window, cx));
+    cx.update(|window, cx| window.click("jobs-rail-close", cx));
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("session-jobs-rail").is_none());
+        assert_eq!(
+            window.find("tool-call-1-summary").focused(),
+            Some(true),
+            "closing Jobs Rail opened from a ToolCall must restore focus to that ToolCall"
+        );
+    });
+
+    // Clicking Stop on the ToolCall card calls kill_job and transitions inline status to Stopping.
+    cx.update(|window, cx| window.click("tool-call-stop-job-call-1", cx));
+    settle(&mut cx);
+    assert_eq!(
+        commands.borrow().last(),
+        Some(&TestJobCommand::Kill {
+            session: session("one"),
+            job_id: "j-linked".to_owned(),
+        })
+    );
+    cx.update(|window, _| {
+        let status_texts = texts_within(window, "tool-call-job-status-call-1").join(" ");
+        assert!(
+            status_texts.contains("Stopping"),
+            "ToolCall inline status must immediately reflect Stopping: {status_texts}"
+        );
+        assert_eq!(
+            window.find("tool-call-stop-job-call-1").disabled(),
+            Some(true)
+        );
+    });
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn jobs_rail_split_tick_connected_then_snapshot_resumes_expanded_job_follow(
+    cx: &mut TestAppContext,
+) {
+    use super::TestJobCommand;
+    use super::host_projection::{JobOutputProjection, JobProjectionStatus};
+    use metis::session_transport::TransportEvent;
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    let mut offline_preview = preview();
+    offline_preview.sessions[0].connection = ConnectionState::Offline;
+    let (handle, view, _) = open_preview_at(cx, offline_preview, 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let key = session("one");
+    let commands: Rc<RefCell<Vec<TestJobCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&commands);
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_job_command_handler_for_test(Some(Rc::new(RefCell::new(move |cmd| {
+                recorded.borrow_mut().push(cmd);
+                EffectResult::Recorded
+            }))));
+            view.set_jobs_for_test(
+                &key,
+                sample_jobs_projection(
+                    vec![sample_job_record(
+                        "j-live",
+                        "watch tests",
+                        JobProjectionStatus::Running,
+                        None,
+                        None,
+                        None,
+                        true,
+                    )],
+                    true,
+                    None,
+                ),
+                cx,
+            );
+            view.set_job_output_for_test(
+                &key,
+                "j-live",
+                Some(JobOutputProjection {
+                    job_id: "j-live".to_owned(),
+                    chunks: Vec::new(),
+                    buffered_bytes: 0,
+                    truncated_bytes: 0,
+                    next_offset: 0,
+                    earliest_offset: 0,
+                    total_bytes: 0,
+                    lossy: false,
+                    gap_detected: false,
+                    spill_paths: Vec::new(),
+                    following: false,
+                    error: None,
+                }),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    // Open Jobs Rail and expand j-live, then simulate transport disconnect clearing the
+    // active follow stream (`following: false`) before reconnect begins.
+    cx.update(|window, cx| window.click("jobs-rail-entry", cx));
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("job-inspect-j-live", cx));
+    settle(&mut cx);
+    commands.borrow_mut().clear();
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_job_output_for_test(
+                &key,
+                "j-live",
+                Some(JobOutputProjection {
+                    job_id: "j-live".to_owned(),
+                    chunks: Vec::new(),
+                    buffered_bytes: 0,
+                    truncated_bytes: 0,
+                    next_offset: 0,
+                    earliest_offset: 0,
+                    total_bytes: 0,
+                    lossy: false,
+                    gap_detected: false,
+                    spill_paths: Vec::new(),
+                    following: false,
+                    error: None,
+                }),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    let (command_sender, _command_receiver) = mpsc::channel(4);
+    let (event_sender, event_receiver) = mpsc::channel(8);
+    let mut bridge = local_host::follow_bridge_from_previous(
+        None,
+        key.clone(),
+        "Metis".to_owned(),
+        1,
+        command_sender,
+        event_receiver,
+    );
+    let mut active_connection = ConnectionState::Offline;
+
+    // Tick 1: Transport Connected arrives before Snapshot -> socket is Online,
+    // published Session stays Offline, and no Follow is emitted yet.
+    event_sender
+        .try_send(TransportEvent::Connected {
+            client_id: "split-tick-client".to_owned(),
+        })
+        .expect("queue Connected");
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.drain_bridge_for_test(&key, &mut active_connection, &mut bridge, window, cx);
+        });
+    });
+    settle(&mut cx);
+
+    assert_eq!(active_connection, ConnectionState::Online);
+    assert_eq!(
+        view.read_with(&cx, |view, _| {
+            view.projection
+                .session(&key)
+                .map(|session| session.connection)
+        }),
+        Some(ConnectionState::Offline),
+        "published Session must remain Offline until Snapshot arrives"
+    );
+    assert!(
+        commands.borrow().is_empty(),
+        "Tick 1 Connected without Snapshot must not emit job/follow yet"
+    );
+
+    // Tick 2: FollowFrame(Snapshot) arrives -> published Session flips Offline -> Online
+    // and auto-resumes job/follow for the expanded job despite active_connection already being Online.
+    let snapshot_frame = json!({
+        "type": "snapshot",
+        "header": {
+            "version": 4,
+            "id": key.session_id,
+            "createdAt": 0,
+            "cwd": "/workspace",
+            "isSeeded": false,
+        },
+        "cursor": -1,
+        "hasMore": false,
+        "records": [],
+        "projections": {
+            "asOfSeq": -1,
+            "values": {
+                "title": "Metis session",
+                "sessionListMetadata": { "blank": false, "lastPromptAt": null },
+            },
+        },
+        "assistantStream": { "revision": 0 },
+    });
+    event_sender
+        .try_send(TransportEvent::FollowFrame(snapshot_frame.clone()))
+        .expect("queue Snapshot");
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.drain_bridge_for_test(&key, &mut active_connection, &mut bridge, window, cx);
+        });
+    });
+    settle(&mut cx);
+
+    assert_eq!(
+        view.read_with(&cx, |view, _| {
+            view.projection
+                .session(&key)
+                .map(|session| session.connection)
+        }),
+        Some(ConnectionState::Online)
+    );
+    assert_eq!(
+        commands.borrow().as_slice(),
+        &[TestJobCommand::Follow {
+            session: key.clone(),
+            job_id: "j-live".to_owned(),
+        }],
+        "Tick 2 Snapshot after split-tick Connected must auto-resume job/follow"
+    );
+
+    // Tick 3: Subsequent drain while already published Online must NOT re-emit job/follow,
+    // even if `following` is false, because `was_online` is now true.
+    commands.borrow_mut().clear();
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_job_output_for_test(
+                &key,
+                "j-live",
+                Some(JobOutputProjection {
+                    job_id: "j-live".to_owned(),
+                    chunks: Vec::new(),
+                    buffered_bytes: 0,
+                    truncated_bytes: 0,
+                    next_offset: 0,
+                    earliest_offset: 0,
+                    total_bytes: 0,
+                    lossy: false,
+                    gap_detected: false,
+                    spill_paths: Vec::new(),
+                    following: false,
+                    error: None,
+                }),
+                cx,
+            );
+        });
+    });
+    event_sender
+        .try_send(TransportEvent::FollowFrame(snapshot_frame))
+        .expect("queue second frame");
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.drain_bridge_for_test(&key, &mut active_connection, &mut bridge, window, cx);
+        });
+    });
+    settle(&mut cx);
+    assert!(
+        commands.borrow().is_empty(),
+        "already-online drain must not emit duplicate job/follow"
+    );
+
+    // Guard check: resume_expanded_job_follow_if_needed must NOT emit job/follow when
+    // job_list_synced is true and the expanded job is absent from projection.jobs.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.jobs_override
+                .insert(key.clone(), sample_jobs_projection(Vec::new(), false, None));
+            view.resume_expanded_job_follow_if_needed(&key, cx);
+        });
+    });
+    settle(&mut cx);
+    assert!(
+        commands.borrow().is_empty(),
+        "resume_expanded_job_follow_if_needed must skip jobs absent from a synced job list"
+    );
+}
+
+#[gpui_kit::test]
+fn jobs_rail_vanishing_expanded_job_cleans_up_and_unfollows(cx: &mut TestAppContext) {
+    use super::TestJobCommand;
+    use super::host_projection::JobProjectionStatus;
+
+    let (handle, view, _) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let key = session("one");
+    let commands: Rc<RefCell<Vec<TestJobCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&commands);
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_job_command_handler_for_test(Some(Rc::new(RefCell::new(move |cmd| {
+                recorded.borrow_mut().push(cmd);
+                EffectResult::Recorded
+            }))));
+            view.set_jobs_for_test(
+                &key,
+                sample_jobs_projection(
+                    vec![sample_job_record(
+                        "j-vanish",
+                        "short task",
+                        JobProjectionStatus::Running,
+                        None,
+                        None,
+                        None,
+                        true,
+                    )],
+                    false,
+                    None,
+                ),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| window.click("jobs-rail-entry", cx));
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("job-inspect-j-vanish", cx));
+    settle(&mut cx);
+    commands.borrow_mut().clear();
+
+    // Unsynced or offline projections must NOT clear expanded_job prematurely.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_jobs_for_test(
+                &key,
+                sample_jobs_projection(Vec::new(), false, Some("transient list failure")),
+                cx,
+            );
+            view.set_jobs_for_test(&key, sample_jobs_projection(Vec::new(), true, None), cx);
+        });
+    });
+    settle(&mut cx);
+    assert_eq!(
+        view.read_with(&cx, |view, _| {
+            view.jobs_rail
+                .as_ref()
+                .and_then(|rail| rail.expanded_job.clone())
+        }),
+        Some("j-vanish".to_owned())
+    );
+    assert!(commands.borrow().is_empty());
+
+    // Once an online, synced projection omits j-vanish, expanded_job clears and unfollows it.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_jobs_for_test(&key, sample_jobs_projection(Vec::new(), false, None), cx);
+        });
+    });
+    settle(&mut cx);
+    assert_eq!(
+        view.read_with(&cx, |view, _| {
+            view.jobs_rail
+                .as_ref()
+                .and_then(|rail| rail.expanded_job.clone())
+        }),
+        None,
+        "dangling expanded_job must be cleared when absent from synced online job list"
+    );
+    assert_eq!(
+        commands.borrow().as_slice(),
+        &[TestJobCommand::Unfollow {
+            session: key,
+            job_id: "j-vanish".to_owned(),
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn jobs_rail_close_falls_back_to_header_when_originating_tool_evicted(cx: &mut TestAppContext) {
+    use super::host_projection::JobProjectionStatus;
+
+    let (handle, view, _) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let key = session("one");
+    let linked_key = ToolCallKey {
+        session: key.clone(),
+        call_id: "call-1".to_owned(),
+    };
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_jobs_for_test(
+                &key,
+                sample_jobs_projection(
+                    vec![sample_job_record(
+                        "j-linked",
+                        "cargo nextest",
+                        JobProjectionStatus::Running,
+                        None,
+                        None,
+                        Some(linked_key),
+                        true,
+                    )],
+                    false,
+                    None,
+                ),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    // Open Jobs Rail from the ToolCall card so return_focus records JobsReturnFocus::ToolCall.
+    cx.update(|window, cx| window.click("tool-call-inspect-job-call-1", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.jobs_rail.is_some()));
+
+    // Evict call-1 from the Session timeline while Jobs Rail is open.
+    let mut evicted = preview();
+    Rc::make_mut(&mut evicted.sessions[0].items)
+        .retain(|item| !matches!(item, TimelineItem::Tool(call) if call.key.call_id == "call-1"));
+    replace(&mut cx, &view, evicted);
+
+    // Closing Jobs Rail must fall back to the header Jobs entry rather than the timeline container.
+    cx.update(|window, cx| window.click("jobs-rail-close", cx));
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("session-jobs-rail").is_none());
+        assert_eq!(
+            window.find("jobs-rail-entry").focused(),
+            Some(true),
+            "evicted originating ToolCall must fall back to jobs-rail-entry focus"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn jobs_rail_coalesces_adjacent_same_channel_output_chunks(cx: &mut TestAppContext) {
+    use super::host_projection::{JobOutputProjection, JobProjectionStatus};
+    use metis::client::{JobChunk, JobChunkChannel};
+
+    let (handle, view, _) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let key = session("one");
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_jobs_for_test(
+                &key,
+                sample_jobs_projection(
+                    vec![sample_job_record(
+                        "j-coalesce",
+                        "stream writer",
+                        JobProjectionStatus::Running,
+                        None,
+                        None,
+                        None,
+                        true,
+                    )],
+                    false,
+                    None,
+                ),
+                cx,
+            );
+            view.set_job_output_for_test(
+                &key,
+                "j-coalesce",
+                Some(JobOutputProjection {
+                    job_id: "j-coalesce".to_owned(),
+                    chunks: vec![
+                        JobChunk {
+                            at: 1,
+                            text: "hello ".to_owned(),
+                            channel: Some(JobChunkChannel::Stdout),
+                            gap_before: false,
+                        },
+                        JobChunk {
+                            at: 2,
+                            text: "world\n".to_owned(),
+                            channel: Some(JobChunkChannel::Stdout),
+                            gap_before: false,
+                        },
+                        JobChunk {
+                            at: 3,
+                            text: "after gap\n".to_owned(),
+                            channel: Some(JobChunkChannel::Stdout),
+                            gap_before: true,
+                        },
+                        JobChunk {
+                            at: 4,
+                            text: "err-a ".to_owned(),
+                            channel: Some(JobChunkChannel::Stderr),
+                            gap_before: false,
+                        },
+                        JobChunk {
+                            at: 5,
+                            text: "err-b\n".to_owned(),
+                            channel: Some(JobChunkChannel::Stderr),
+                            gap_before: false,
+                        },
+                    ],
+                    buffered_bytes: 34,
+                    truncated_bytes: 0,
+                    next_offset: 34,
+                    earliest_offset: 0,
+                    total_bytes: 34,
+                    lossy: false,
+                    gap_detected: true,
+                    spill_paths: Vec::new(),
+                    following: true,
+                    error: None,
+                }),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| window.click("jobs-rail-entry", cx));
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("job-inspect-j-coalesce", cx));
+    settle(&mut cx);
+
+    cx.update(|window, _| {
+        assert_eq!(
+            texts_within(window, "job-output-chunk-j-coalesce-0"),
+            vec!["[stdout] hello world\n".to_owned()]
+        );
+        assert_eq!(
+            texts_within(window, "job-output-chunk-j-coalesce-1"),
+            vec!["[gap] [stdout] after gap\n".to_owned()]
+        );
+        assert_eq!(
+            texts_within(window, "job-output-chunk-j-coalesce-2"),
+            vec!["[stderr] err-a err-b\n".to_owned()]
+        );
+        assert!(
+            window.try_find("job-output-chunk-j-coalesce-3").is_none(),
+            "adjacent same-channel non-gap chunks must coalesce into 3 rows, not 5"
+        );
+    });
+}
+
 #[path = "review_tests.rs"]
 mod review_tests;
