@@ -1051,6 +1051,14 @@ impl Render for Composer {
                     this.select_effort(&action.selection, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &OpenModelsSettings, window, cx| {
+                if let Some(parent) = this.parent.upgrade() {
+                    let trigger_focus = this.menu_focus(cx);
+                    parent.update(cx, |workbench, cx| {
+                        workbench.open_models_settings_from_composer(trigger_focus, window, cx);
+                    });
+                }
+            }))
             .children(approval_dock.map(|dock| approval_dock::render(&dock, cx)))
             .child(
                 div()
@@ -1223,6 +1231,10 @@ struct SelectEffort {
     selection: ModelSelection,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, gpui_kit::Action)]
+#[action(namespace = metis_workbench, no_json)]
+struct OpenModelsSettings;
+
 const MAX_MENU_FAILURE_ROWS: usize = 4;
 const MAX_MENU_FAILURE_PROVIDER_BYTES: usize = 24;
 const MAX_MENU_FAILURE_REASON_BYTES: usize = 56;
@@ -1306,7 +1318,7 @@ impl RenderOnce for ModelEffortControl {
                 if models.is_empty() {
                     menu = menu
                         .label("No available models")
-                        .label("Configure a provider and API key");
+                        .menu("Configure models…", Box::new(OpenModelsSettings));
                 } else {
                     let model_rows = Rc::clone(&models);
                     let model_session = session.clone();
@@ -1347,7 +1359,13 @@ impl RenderOnce for ModelEffortControl {
                         });
                     }
                 }
-                append_catalog_failures(menu, &failures)
+                let menu = append_catalog_failures(menu, &failures);
+                if models.is_empty() {
+                    menu
+                } else {
+                    menu.separator()
+                        .menu("Manage models…", Box::new(OpenModelsSettings))
+                }
             })
             .on_open_change(move |open, window, cx| on_open_change(open, window, cx))
     }

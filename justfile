@@ -128,6 +128,13 @@ provider-bridge-smoke: _js-install
     cargo nextest run -p metis --no-default-features --lib session_transport::tests::provider_bridge_
     cargo nextest run -p metis --bin metis provider_bridge_
 
+# Exercise Models & Providers settings UI: generic schema engine, secret/undo hardening, focus/Escape restoration, design-probe password redaction, and real-Host CRUD/hot-refresh
+models-settings-smoke: _js-install
+    pnpm --filter @metis/dsh-host build
+    cargo build -p metis --bin metis
+    cargo nextest run -p metis --features design-probe --bin metis design_probe::tests::models_settings_
+    cargo nextest run -p metis --bin metis models_settings_
+
 # Exercise a live provider end-to-end (opt-in; skips with usage instructions when unconfigured)
 real-model-smoke: _js-install
     pnpm --filter @metis/dsh-host build

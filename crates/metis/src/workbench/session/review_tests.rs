@@ -594,7 +594,8 @@ fn model_selector_with_failures_stays_within_narrow_scaled_window(cx: &mut TestA
         assert!(reason.starts_with("First line second line"));
         assert!(reason.ends_with('…'));
         assert_eq!(menu.find(8usize).label(), Some("+2 more failed"));
-        assert!(menu.try_find(9usize).is_none());
+        assert_eq!(menu.find(10usize).label(), Some("Manage models…"));
+        assert!(menu.try_find(11usize).is_none());
         let menu_bounds = window.find("popup-menu").bounds();
         assert!(
             menu_bounds.right() <= px(860.),
@@ -602,4 +603,72 @@ fn model_selector_with_failures_stays_within_narrow_scaled_window(cx: &mut TestA
         );
         window.press("escape", cx);
     });
+}
+
+#[gpui_kit::test]
+fn models_settings_narrow_window_and_scaled_text_render_without_overflow(cx: &mut TestAppContext) {
+    for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+        let backend = super::models_settings_test_support::MockModelsBackend::new(
+            super::models_settings_test_support::sample_models_snapshot(true),
+        );
+        let (handle, view, _) = open_preview_at_scaled(cx, preview(), 1120., 760., text_scale);
+        let mut cx = visual(handle, cx);
+        view.update(&mut cx, |view, _| {
+            view.set_models_settings_backend_for_test(Some(Rc::new(backend)));
+        });
+        settle(&mut cx);
+
+        cx.update(|window, cx| {
+            window.click("models-settings-entry", cx);
+        });
+        super::models_settings_test_support::settle_sheet(&mut cx);
+
+        for (nav_id, expects_footer) in [
+            ("models-nav-default-model", true),
+            ("models-nav-issues", false),
+            ("models-nav-provider-alpha", true),
+            ("models-nav-add-provider", true),
+        ] {
+            cx.update(|window, cx| {
+                window.click(nav_id, cx);
+                window.render_frame(cx);
+                let panel_bounds = window.find("models-settings-panel").bounds();
+                let nav_bounds = window.find("models-settings-nav-rail").bounds();
+                let detail_bounds = window.find("models-settings-detail-pane").bounds();
+                assert!(
+                    window.try_find("models-settings-close").is_none(),
+                    "Sheet-hosted panel must not render a duplicate Close button"
+                );
+                assert!(
+                    window.try_find("models-settings-header").is_some(),
+                    "Sheet TitleBar must render the Models header"
+                );
+                assert!(
+                    panel_bounds.right() <= px(1120.5) && panel_bounds.bottom() <= px(760.5),
+                    "sheet overflows 1120x760 at scale {text_scale} on {nav_id}: {panel_bounds:?}"
+                );
+                assert!(
+                    nav_bounds.right() <= detail_bounds.left() + px(1.),
+                    "nav rail overlaps detail pane at scale {text_scale} on {nav_id}: {nav_bounds:?} vs {detail_bounds:?}"
+                );
+                assert!(
+                    detail_bounds.size.width > px(300.),
+                    "detail pane collapsed at scale {text_scale} on {nav_id}: {detail_bounds:?}"
+                );
+                if expects_footer {
+                    let footer_bounds = window.find("models-settings-footer").bounds();
+                    assert!(
+                        footer_bounds.bottom() <= px(760.5),
+                        "models-settings-footer overflows 1120x760 at scale {text_scale} on {nav_id}: {footer_bounds:?}"
+                    );
+                }
+            });
+            settle(&mut cx);
+        }
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.close_models_settings(window, cx));
+        });
+        settle(&mut cx);
+    }
 }

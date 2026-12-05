@@ -29,6 +29,13 @@ Project、Worktree 和父 Session 的 subagent 分别拥有独立的展开状态
 
 ## 主区视图与连续体验
 
+工作台按四类容器语义分层组织界面，避免同类能力在不同容器中反复造轮子：
+
+1. **核心工作流** → 主区（`Session` 或只读 `Subagent`）。
+2. **伴随式检查器** → 右侧非阻塞 `Rail`（如 `Diff Review Rail`）。
+3. **工作流内领域配置** → 右侧 `Sheet`（如 `Models` 一级双栏配置面板；内部面板与外层容器解耦，不绑定特定外壳）。
+4. **阻塞性决策或后续完整应用偏好设置** → 居中 `Dialog` 或独立 Preferences 视图。
+
 主区同时只呈现 Session 或只读 Subagent 两种视图之一。Diff 是 Session 右侧的 review rail，不是与 Session 平级的视图：打开与关闭只改变设备本地布局，不进入 Back/Forward，也不改变选中的 Session。只读 Subagent 保留清晰的来源与返回路径，返回时恢复来源视图的本地状态和原入口焦点；普通导航与 Back/Forward 只改变视图和本地导航上下文，不回滚 Host、审批、执行、验证或审查事实。
 
 ### Agent-first Session 阅读轴
@@ -64,6 +71,14 @@ Mark reviewed、Feedback 和 Approval 是独立事实与动作。Mark reviewed �
 Subagent 是父 Session 的投影，不计入领域 Session 集合，也不进入 Commands 或 Inbox；它不因为被展示而隐式拥有自己的 Worktree。只读 Subagent 视图复用 transcript 投影，不实例化 Composer、审批、Permission、Model、统计或 Diff 等 Session 动作区；continuable 不解锁这些动作。
 
 打开 Subagent 时保存父 Session 的本地状态，返回后恢复父视图与原 subagent 入口焦点，各 subagent 的滚动位置独立保留。
+
+### 模型与 Provider 设置
+
+Host 级模型与 Provider 配置以右侧一级双栏 `Sheet` 呈现，可由顶栏 `Models…` 或 Composer 模型菜单（`Configure models…` / `Manage models…`）唤起；无活动 Session 或 Host 离线时仍可打开查看当前配置与诊断（完整配置与凭据边界见[模型与多 Provider 配置](models.md#工作台模型设置界面)）。
+
+- 打开设置 `Sheet` 时压入独立焦点域 `FocusScope::Overlay("models-settings")`，不参与主 Shell 的方向区域移动；按 `Escape` 或关闭面板只关闭最上层设置 `Sheet` 并恢复焦点至 Shell 触发入口，不穿透关闭底层的 `ReviewRail`。
+- 存在未保存改动时切换左栏导航项需经行内确认（`Keep editing` / `Discard & switch`），不静默丢弃草稿或串味到其他 Provider；Host 离线、只读或修订冲突时以明确文字与恢复动作说明状态。
+- API Key 输入使用掩码密码框并拦截 `Undo` / `Redo`，已存密钥仅展示只读脱敏摘要，绝不落入诊断导出或日志，并在保存、放弃、清除密钥、切换导航项或关闭时立即清空草稿。
 
 ## 状态语义
 

@@ -196,6 +196,16 @@ fn parse_theme(value: &str) -> Result<ThemeMode> {
 }
 
 #[cfg(not(windows))]
+fn serialized_element_value(role: Option<gpui_kit::Role>, value: Option<&str>) -> Option<&str> {
+    // Defense-in-depth: never serialize password input values to elements.json.
+    if matches!(role, Some(gpui_kit::Role::PasswordInput)) {
+        None
+    } else {
+        value
+    }
+}
+
+#[cfg(not(windows))]
 #[allow(clippy::too_many_arguments)]
 fn export(
     window: &mut gpui_kit::Window,
@@ -213,11 +223,12 @@ fn export(
         .into_iter()
         .map(|element| {
             let bounds = element.bounds();
+            let role = element.role();
             serde_json::json!({
-                "role": element.role().map(|role| format!("{role:?}")),
+                "role": role.map(|role| format!("{role:?}")),
                 "label": element.label(),
                 "description": element.description(),
-                "value": element.value(),
+                "value": serialized_element_value(role, element.value()),
                 "placeholder": element.placeholder(),
                 "checked": element.checked(),
                 "selected": element.selected(),
@@ -283,4 +294,134 @@ fn export(
     )
     .map_err(|err| miette!("write meta.json: {err}"))?;
     Ok(())
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use gpui_kit::{
+        AppContext as _, Context, Entity, Render, Role, TestAppContext, VisualTestContext, Window,
+        component::input::{Input, InputContentType, InputState},
+        div,
+        prelude::*,
+        test::TestWindowExt as _,
+    };
+
+    use super::{export, serialized_element_value};
+
+    struct PasswordProbeView {
+        secret: Entity<InputState>,
+        plain: Entity<InputState>,
+    }
+
+    impl Render for PasswordProbeView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    Input::new(&self.secret)
+                        .id("probe-password")
+                        .aria_label("API key")
+                        .content_type(InputContentType::Password),
+                )
+                .child(
+                    Input::new(&self.plain)
+                        .id("probe-plain")
+                        .aria_label("Endpoint"),
+                )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn models_settings_design_probe_never_serializes_password_input_value(cx: &mut TestAppContext) {
+        let upstream_secret = "sk-upstream-redacted-secret-12345";
+        assert_eq!(
+            serialized_element_value(Some(Role::PasswordInput), Some(upstream_secret)),
+            None
+        );
+        assert_eq!(
+            serialized_element_value(Some(Role::TextInput), Some("https://example.test/v1")),
+            Some("https://example.test/v1")
+        );
+
+        let secret_text = "sk-probe-password-secret-998877";
+        let plain_text = "https://probe.example/v1";
+        let handle = cx.add_window(|window, cx| {
+            gpui_kit::init(cx);
+            let secret = cx.new(|cx| InputState::new(window, cx).masked(true));
+            let plain = cx.new(|cx| InputState::new(window, cx));
+            secret.update(cx, |input, cx| {
+                // Even if unmasked in the UI, Role::PasswordInput must never leak into elements.json.
+                input.set_masked(false, window, cx);
+                input.set_value(secret_text, window, cx);
+            });
+            plain.update(cx, |input, cx| {
+                input.set_value(plain_text, window, cx);
+            });
+            PasswordProbeView { secret, plain }
+        });
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let out_dir = std::env::temp_dir().join(format!(
+            "metis-design-probe-pw-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&out_dir).expect("create probe output directory");
+
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            export(
+                window,
+                cx,
+                &out_dir,
+                "default",
+                (800., 600.),
+                "dark",
+                1.0,
+                1.0,
+                "test",
+            )
+            .expect("export design probe elements");
+        });
+
+        let raw = std::fs::read_to_string(out_dir.join("elements.json"))
+            .expect("read exported elements.json");
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        assert!(
+            !raw.contains(secret_text),
+            "elements.json leaked password input secret: {raw}"
+        );
+        let elements: Vec<serde_json::Value> =
+            serde_json::from_str(&raw).expect("parse elements.json");
+        let password_el = elements
+            .iter()
+            .find(|el| el.get("role").and_then(serde_json::Value::as_str) == Some("PasswordInput"))
+            .expect("PasswordInput element present in elements.json");
+        assert!(
+            password_el
+                .get("value")
+                .is_some_and(serde_json::Value::is_null),
+            "PasswordInput value must be null, got: {password_el}"
+        );
+        let plain_el = elements
+            .iter()
+            .find(|el| {
+                el.get("role").and_then(serde_json::Value::as_str) == Some("TextInput")
+                    && el.get("label").and_then(serde_json::Value::as_str) == Some("Endpoint")
+            })
+            .expect("TextInput element present in elements.json");
+        assert_eq!(
+            plain_el.get("value").and_then(serde_json::Value::as_str),
+            Some(plain_text)
+        );
+    }
 }

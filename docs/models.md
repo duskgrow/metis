@@ -21,6 +21,19 @@ Metis 复用了 dsh 内置的两类模型适配器：
 
 客户端可以通过 Host 的 `settings/describe`、`settings/update`、`settings/mutate`、`credentials/describe`、`credentials/set`、`credentials/unset` 与 `llm/listConfigurableProviders` 接口在线读写配置；写入后 `session/modelCatalog` 立即返回最新的模型目录与默认选择，无需重启 Host。
 
+## 工作台模型设置界面
+
+桌面工作台提供内置的模型与 Provider 设置面板，用于查看和配置当前 Host 的 API Key、自定义网关与默认模型，无需手改配置文件。
+
+- **打开入口**：Session 顶栏的 `Models…` 按钮始终可用（即使尚未打开任何 Session 或 Host 处于离线状态，也可打开查看现状）；Composer 的模型菜单在目录为空时提供 `Configure models…`，已有可用模型时在菜单底部提供 `Manage models…`。
+- **布局与范围**：面板以右侧双栏分栏 `Sheet` 呈现——左栏包含 `Default Model`、按需出现的 `Issues (N)`、`Providers` 列表及底部 `+ Add provider`，右栏直接呈现所选对象的配置表单与粘性操作栏（`Discard` 与 `Save changes` / `Create provider`）。面板仅支持 **API Key 鉴权**，不提供账号登录或 OAuth。
+- **Schema 驱动能力**：导航条目与表单字段由 Host 的 `llm/listConfigurableProviders`、`settings/describe`、`credentials/describe` 与 `session/modelCatalog` 通用驱动，覆盖 `llm-pi-ai`、`llm-deepseek`、`agent-default-model` 以及其他遵循相同 schema 约定的 Provider 命名空间：
+  - 支持查看内置与自定义 Provider、通过 `+ Add provider` 添加 Provider，以及通过 `Remove provider` 删除用户层条目；
+  - API Key 凭据以只读脱敏摘要呈现，提供 `Replace key` 与 `Clear key` 操作，录入时采用掩码密码输入框且不回填已存明文；
+  - 支持点击 `Discover models` 在线拉取可用模型并在行内显示失败原因，次级参数收在可折叠的 `Advanced` 区中；
+  - 在 `Default Model` 视图可设置新建会话的默认模型与 `reasoningEffort`；保存后立即广播热刷新所有活动 Session 与窗口的 `ModelCatalog`，无需重连 Host。
+- **状态与安全边界**：Host 离线、启动中或配置为只读时，面板顶部展示状态说明并禁用所有写操作；并发修改触发 `expectedRevision` 冲突时保留当前表单并提供 `Reload latest` 重新拉取快照；切换存在未保存草稿的左栏项前会提示 `Keep editing` 或 `Discard & switch`。密钥输入绝不写入日志，在 `design_probe` 导出的 `elements.json` 中强制输出为 `null`，在输入框内拦截 `Undo` / `Redo`，并在保存、放弃、清除密钥、切换导航项或关闭面板时立即清空草稿与撤销历史。界面回归验收入口为 `just models-settings-smoke`。
+
 ## 最小配置示例
 
 如果需要在无界面主机上直接准备配置，可以编辑 `METIS_HOME/host/host-profile/cordis.patch.yml`（或通过 `settings/update` 写入同等结构）：

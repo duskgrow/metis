@@ -6,6 +6,7 @@ mod diff_review;
 mod host_bridge;
 mod host_projection;
 mod local_host;
+mod models_settings;
 mod navigation;
 mod timeline;
 mod tool_call;
@@ -13,10 +14,11 @@ mod tool_call;
 use std::{cell::RefCell, collections::BTreeMap, fmt::Write as _, rc::Rc};
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Render, SharedString, Subscription, Window,
-    base::{Disableable as _, TestSupportExt as _},
+    App, AppContext as _, Context, Entity, FocusHandle, Render, SharedString, Subscription, Task,
+    WeakEntity, Window,
+    base::{Disableable as _, StyledExt as _, TestSupportExt as _},
     component::{
-        ThemeMode,
+        Placement, ThemeMode, WindowExt as _,
         button::Button,
         diff::{DiffFile, DiffFileStatus},
         label::Label,
@@ -42,9 +44,16 @@ use diff_review::DiffReview;
 use host_bridge::GitDiffResult;
 use local_host::{ActiveHost, ProjectOpen};
 use metis::{
-    client::{CatalogModel, ModelSelection},
+    client::{
+        CatalogModel, CatalogProviderFailure, DiscoveredModel, ModelCatalog, ModelDiscoveryRequest,
+        ModelRoute, ModelSelection, SettingsNamespaceView, SettingsPathOp,
+    },
     headless::HostMode,
-    session_transport::LocalHostOwnership,
+    session_transport::{HostConfigError, LocalHostOwnership},
+};
+use models_settings::{
+    CloseRequestCallback, HostBannerState, ModelsSettingsBackend, ModelsSettingsPanel,
+    ModelsSettingsSnapshot, TokensProvider, collect_credential_refs, sheet_width_for_viewport,
 };
 use navigation::SessionNavigation;
 use timeline::SessionTimeline;
@@ -91,6 +100,8 @@ const COMPOSER_CHROME_COMPACT: f32 = 100.;
 /// The timeline keeps at least this much height above the composer.
 const MIN_TIMELINE_HEIGHT: f32 = 240.;
 const STATUS_NOTICE_BYTES: usize = 4 * 1024;
+const MODELS_ENTRY_ITEM_ID: &str = "models-settings-entry";
+const MODELS_OVERLAY_ID: &str = "models-settings";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum ConnectionState {
@@ -599,6 +610,45 @@ impl MainViewController {
         self.sync_topology(session);
     }
 
+    fn models_settings_changed(
+        &mut self,
+        open: bool,
+        trigger: Option<FocusAnchor>,
+        session: Option<&SessionProjection>,
+    ) {
+        let intent = if open {
+            // Unwind any transient popup menu (e.g. Composer's model-effort menu) before
+            // pushing the Models Settings sheet so Escape restores the shell trigger directly.
+            while matches!(self.focus.current().scope, FocusScope::Overlay(ref id) if id != MODELS_OVERLAY_ID)
+            {
+                let _ = self.focus.escape();
+            }
+            if let Some(anchor) = trigger {
+                self.note_focus(anchor, session);
+            }
+            if matches!(
+                self.focus.current().scope,
+                FocusScope::Overlay(ref id) if id == MODELS_OVERLAY_ID
+            ) {
+                FocusIntent::Noop
+            } else {
+                self.focus
+                    .open_overlay(MODELS_OVERLAY_ID, Some(MODELS_OVERLAY_ID.to_owned()))
+            }
+        } else if matches!(
+            self.focus.current().scope,
+            FocusScope::Overlay(ref id) if id == MODELS_OVERLAY_ID
+        ) {
+            self.focus.escape()
+        } else {
+            FocusIntent::Noop
+        };
+        if intent != FocusIntent::Noop {
+            self.pending_focus = Some(intent);
+        }
+        self.sync_topology(session);
+    }
+
     fn restore_current_focus(&mut self) {
         self.pending_focus = Some(FocusIntent::Focus(self.focus.current()));
     }
@@ -683,8 +733,13 @@ pub(crate) struct Workbench {
     review_rail: Option<ReviewRail>,
     next_diff_request: u64,
     diff_entry_focus: FocusHandle,
+    models_entry_focus: FocusHandle,
     source_return_focus: FocusHandle,
     header_focus: FocusHandle,
+    models_settings_panel: Option<Entity<ModelsSettingsPanel>>,
+    models_settings_return_focus: Option<FocusHandle>,
+    #[cfg(any(test, feature = "design-probe"))]
+    models_settings_backend_override: Option<Rc<dyn ModelsSettingsBackend>>,
     effects: EffectHandler,
     host: Option<ActiveHost>,
     /// Deterministic previews have no Host attach and keep Session-only status.
@@ -740,8 +795,13 @@ impl Workbench {
             review_rail: None,
             next_diff_request: 0,
             diff_entry_focus: cx.focus_handle(),
+            models_entry_focus: cx.focus_handle(),
             source_return_focus: cx.focus_handle(),
             header_focus: cx.focus_handle(),
+            models_settings_panel: None,
+            models_settings_return_focus: None,
+            #[cfg(any(test, feature = "design-probe"))]
+            models_settings_backend_override: None,
             effects: Rc::clone(effects),
             host: None,
             host_access: None,
@@ -1289,11 +1349,205 @@ impl Workbench {
     }
 
     fn model_menu_changed(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // When opening Models Settings from Composer's menu, the menu closes after the
+        // sheet has already taken focus; do not pop the models-settings overlay scope or
+        // steal focus back to the trigger while the sheet is active.
+        if !open && self.models_settings_panel.is_some() {
+            return;
+        }
         let current = self.current_projection().cloned();
         if let Some(controller) = &mut self.controller {
             controller.model_menu_changed(open, current.as_ref());
         }
         self.apply_pending_focus(window, cx);
+    }
+
+    pub(super) fn open_models_settings_from_header(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trigger = self.controller.as_ref().map(|controller| {
+            FocusAnchor::new(controller.navigation.current_view().clone(), Region::Header)
+                .with_item(MODELS_ENTRY_ITEM_ID)
+        });
+        let focus = self.models_entry_focus.clone();
+        self.open_models_settings(trigger, focus, window, cx);
+    }
+
+    pub(super) fn open_models_settings_from_composer(
+        &mut self,
+        trigger_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trigger = self.controller.as_ref().map(|controller| {
+            FocusAnchor::new(
+                controller.navigation.current_view().clone(),
+                Region::Composer,
+            )
+            .with_item("model-effort")
+        });
+        self.open_models_settings(trigger, trigger_focus, window, cx);
+    }
+
+    #[cfg(any(test, feature = "design-probe"))]
+    #[allow(dead_code)]
+    pub(in crate::workbench::session) fn set_models_settings_backend_for_test(
+        &mut self,
+        backend: Option<Rc<dyn ModelsSettingsBackend>>,
+    ) {
+        self.models_settings_backend_override = backend;
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(in crate::workbench::session) fn models_settings_panel(
+        &self,
+    ) -> Option<Entity<ModelsSettingsPanel>> {
+        self.models_settings_panel.clone()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(in crate::workbench::session) fn models_entry_focus(&self) -> FocusHandle {
+        self.models_entry_focus.clone()
+    }
+
+    #[allow(clippy::unused_self)] // Uses self.models_settings_backend_override under test/design-probe.
+    fn models_settings_backend(&self, cx: &Context<Self>) -> Rc<dyn ModelsSettingsBackend> {
+        #[cfg(any(test, feature = "design-probe"))]
+        if let Some(override_backend) = self.models_settings_backend_override.as_ref() {
+            return Rc::clone(override_backend);
+        }
+        Rc::new(WorkbenchModelsBackend {
+            workbench: cx.weak_entity(),
+        })
+    }
+
+    fn open_models_settings(
+        &mut self,
+        trigger_anchor: Option<FocusAnchor>,
+        trigger_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // If already open, wipe any in-progress secret draft before replacing the Sheet
+        // (open_sheet_at replaces the active sheet without invoking the prior on_close).
+        if let Some(existing) = self.models_settings_panel.take() {
+            existing.update(cx, |panel, cx| panel.clear_secret_draft(window, cx));
+        }
+        // Record the stable shell trigger handle before opening the Sheet so closing
+        // restores focus deterministically even when no Session controller is active.
+        self.models_settings_return_focus = Some(trigger_focus);
+        let current = self.current_projection().cloned();
+        if let Some(controller) = &mut self.controller {
+            controller.models_settings_changed(true, trigger_anchor, current.as_ref());
+        }
+
+        let backend = self.models_settings_backend(cx);
+        let workbench_for_tokens = cx.weak_entity();
+        let tokens_provider: TokensProvider = Rc::new(move |cx| {
+            workbench_for_tokens.upgrade().map_or_else(
+                || crate::workbench::theme::theme_definition(ThemeMode::Light).resolved,
+                |wb| wb.read(cx).theme.resolved().clone(),
+            )
+        });
+        let workbench_for_close_btn = cx.weak_entity();
+        let on_request_close: CloseRequestCallback = Rc::new(move |window, cx| {
+            window.close_sheet(cx);
+            if let Some(wb) = workbench_for_close_btn.upgrade() {
+                wb.update(cx, |this, cx| {
+                    this.on_models_settings_closed(window, cx);
+                });
+            }
+        });
+
+        let panel = cx.new(|cx| {
+            ModelsSettingsPanel::new(
+                backend,
+                Rc::clone(&tokens_provider),
+                on_request_close,
+                window,
+                cx,
+            )
+            .embed_header(false)
+        });
+        self.models_settings_panel = Some(panel.clone());
+
+        let workbench_for_sheet_close = cx.weak_entity();
+        let tokens_for_title = Rc::clone(&tokens_provider);
+        window.open_sheet_at(Placement::Right, cx, move |sheet, window, cx| {
+            let viewport = window.viewport_size();
+            let width = sheet_width_for_viewport(viewport.width.as_f32());
+            // Sheet wraps children in an outer vertical scroll container; supply a definite
+            // body height (viewport minus Sheet margin_top and its built-in TitleBar) so
+            // ModelsSettingsPanel owns both inner scroll regions and keeps its sticky footer pinned.
+            let margin_top = f32::from(gpui_kit::component::Theme::global(cx).sheet.margin_top);
+            // Sheet's built-in TitleBar uses py_2() (1.0rem) + Button::small() (h_6 = 1.5rem);
+            // keeping the title row within h_6 ensures a deterministic 2.5rem bar height.
+            let title_bar_reserve = (f32::from(window.rem_size()) * 2.5).ceil() + 2.;
+            let body_height = (viewport.height.as_f32() - margin_top - title_bar_reserve).max(240.);
+            let tokens = tokens_for_title(cx);
+            let status_badge = panel.read(cx).status_badge_label(cx);
+            let sheet_title = render_models_settings_sheet_title(&tokens, status_badge);
+            let wb = workbench_for_sheet_close.clone();
+            sheet
+                .title(sheet_title)
+                .size(px(width))
+                .resizable(false)
+                .overlay(true)
+                .overlay_closable(true)
+                .p_0()
+                .on_close(move |_, window, cx| {
+                    if let Some(workbench) = wb.upgrade() {
+                        workbench.update(cx, |this, cx| {
+                            this.on_models_settings_closed(window, cx);
+                        });
+                    }
+                })
+                .child(
+                    div()
+                        .id("models-settings-sheet-host")
+                        .test_support()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .h(px(body_height))
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(panel.clone()),
+                )
+        });
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(in crate::workbench::session) fn close_models_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_sheet(cx) {
+            window.close_sheet(cx);
+        }
+        self.on_models_settings_closed(window, cx);
+    }
+
+    fn on_models_settings_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.models_settings_panel.take() {
+            panel.update(cx, |panel, cx| panel.clear_secret_draft(window, cx));
+        }
+        let fallback_focus = self.models_settings_return_focus.take();
+        let current = self.current_projection().cloned();
+        if let Some(controller) = &mut self.controller {
+            controller.models_settings_changed(false, None, current.as_ref());
+            self.apply_pending_focus(window, cx);
+        } else if let Some(handle) = fallback_focus {
+            handle.focus(window, cx);
+        }
+        cx.notify();
     }
 
     fn host_filter_changed(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1627,6 +1881,9 @@ impl Workbench {
             Region::Header if target.anchor.item_id.as_deref() == Some(DIFF_ENTRY_ITEM_ID) => {
                 Some(ResolvedFocus::Handle(self.diff_entry_focus.clone()))
             }
+            Region::Header if target.anchor.item_id.as_deref() == Some(MODELS_ENTRY_ITEM_ID) => {
+                Some(ResolvedFocus::Handle(self.models_entry_focus.clone()))
+            }
             Region::SourceHeader | Region::Transcript => {
                 Some(ResolvedFocus::Handle(self.source_return_focus.clone()))
             }
@@ -1745,7 +2002,10 @@ impl Render for Workbench {
             .text_color(tokens.projected.foreground)
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                    if event.keystroke.key != "escape" || this.review_rail.is_none() {
+                    if event.keystroke.key != "escape"
+                        || this.review_rail.is_none()
+                        || this.models_settings_panel.is_some()
+                    {
                         return;
                     }
                     let overlay_open = this.controller.as_ref().is_some_and(|controller| {
@@ -1857,6 +2117,18 @@ impl Render for Workbench {
                                                             )),
                                                     )
                                                 },
+                                            )
+                                            .child(
+                                                Button::new(MODELS_ENTRY_ITEM_ID)
+                                                    .label("Models…")
+                                                    .track_focus(&self.models_entry_focus)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.open_models_settings_from_header(
+                                                                window, cx,
+                                                            );
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 Button::new("theme-toggle")
@@ -2043,6 +2315,208 @@ pub(super) fn session_id(session: &SessionKey) -> String {
             &session.session_id,
         ],
     )
+}
+
+fn render_models_settings_sheet_title(
+    tokens: &ResolvedTokens,
+    status_badge: &'static str,
+) -> impl IntoElement {
+    div()
+        .id("models-settings-header")
+        .test_support()
+        .h_6()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .font_semibold()
+                .text_size(tokens.projected.font_size)
+                .text_color(tokens.projected.foreground)
+                .child("Models"),
+        )
+        .child(
+            div()
+                .id("models-settings-host-status")
+                .test_support()
+                .h_5()
+                .px_2()
+                .rounded(tokens.projected.radius)
+                .bg(tokens.metis.code_surface)
+                .flex()
+                .items_center()
+                .text_size(tokens.metis.metadata_font_size)
+                .text_color(tokens.metis.foreground_secondary)
+                .child(status_badge),
+        )
+}
+
+struct WorkbenchModelsBackend {
+    workbench: WeakEntity<Workbench>,
+}
+
+impl ModelsSettingsBackend for WorkbenchModelsBackend {
+    fn host_state(&self, cx: &App) -> HostBannerState {
+        let Some(wb) = self.workbench.upgrade() else {
+            return HostBannerState::Offline("Workbench closed".to_owned());
+        };
+        let wb = wb.read(cx);
+        if wb.host.is_some() {
+            return HostBannerState::Connected;
+        }
+        match wb.host_access {
+            Some(HostAccessState::Starting) => HostBannerState::Starting,
+            Some(HostAccessState::Connected(_)) => HostBannerState::Connected,
+            Some(HostAccessState::Offline(_)) => {
+                HostBannerState::Offline("local Host is offline".to_owned())
+            }
+            None => HostBannerState::Offline("no Host attached".to_owned()),
+        }
+    }
+
+    fn load_snapshot(&self, cx: &mut App) -> Task<Result<ModelsSettingsSnapshot, HostConfigError>> {
+        let Some(wb) = self.workbench.upgrade() else {
+            return Task::ready(Err(HostConfigError::Offline {
+                operation: "models/loadSnapshot",
+                reason: "Workbench is closed".to_owned(),
+            }));
+        };
+        let client_opt = wb.read(cx).host.as_ref().map(ActiveHost::client);
+        let fallback_reason = match wb.read(cx).host_access {
+            Some(HostAccessState::Starting) => "local Host is still starting",
+            Some(HostAccessState::Offline(_)) | None => "local Host is offline",
+            Some(HostAccessState::Connected(_)) => "local Host handle is unavailable",
+        }
+        .to_owned();
+        let Some(client) = client_opt else {
+            return Task::ready(Err(HostConfigError::Offline {
+                operation: "settings/describe",
+                reason: fallback_reason,
+            }));
+        };
+        cx.background_executor().spawn(async move {
+            let settings = client.describe_settings()?;
+            let providers = client.list_configurable_providers()?;
+            let cred_refs = collect_credential_refs(&settings, &providers);
+            let credentials = if cred_refs.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                let borrowed: Vec<&str> = cred_refs.iter().map(String::as_str).collect();
+                client.describe_credentials(&borrowed)?
+            };
+            let catalog = match client.model_catalog() {
+                Ok(catalog) => catalog,
+                Err(error @ (HostConfigError::Offline { .. } | HostConfigError::Executor(_))) => {
+                    return Err(error);
+                }
+                Err(error) => ModelCatalog {
+                    default: ModelSelection {
+                        route: ModelRoute {
+                            provider: String::new(),
+                            model: String::new(),
+                        },
+                        effort: None,
+                    },
+                    models: Vec::new(),
+                    failures: vec![CatalogProviderFailure {
+                        provider: "model-catalog".to_owned(),
+                        provider_name: Some("Model Catalog".to_owned()),
+                        reason: error.to_string(),
+                    }],
+                },
+            };
+            Ok(ModelsSettingsSnapshot {
+                settings,
+                providers,
+                credentials,
+                catalog,
+            })
+        })
+    }
+
+    fn update_settings(
+        &self,
+        ns: String,
+        patch: serde_json::Value,
+        expected_revision: Option<u64>,
+        cx: &mut App,
+    ) -> Task<Result<SettingsNamespaceView, HostConfigError>> {
+        let Some(wb) = self.workbench.upgrade() else {
+            return Task::ready(Err(HostConfigError::Offline {
+                operation: "settings/update",
+                reason: "Workbench is closed".to_owned(),
+            }));
+        };
+        wb.update(cx, |this, cx| {
+            this.update_host_settings(ns, patch, expected_revision, cx)
+        })
+    }
+
+    fn mutate_settings(
+        &self,
+        ns: String,
+        ops: Vec<SettingsPathOp>,
+        expected_revision: Option<u64>,
+        cx: &mut App,
+    ) -> Task<Result<SettingsNamespaceView, HostConfigError>> {
+        let Some(wb) = self.workbench.upgrade() else {
+            return Task::ready(Err(HostConfigError::Offline {
+                operation: "settings/mutate",
+                reason: "Workbench is closed".to_owned(),
+            }));
+        };
+        wb.update(cx, |this, cx| {
+            this.mutate_host_settings(ns, ops, expected_revision, cx)
+        })
+    }
+
+    fn set_credential(
+        &self,
+        reference: String,
+        value: String,
+        cx: &mut App,
+    ) -> Task<Result<(), HostConfigError>> {
+        let Some(wb) = self.workbench.upgrade() else {
+            return Task::ready(Err(HostConfigError::Offline {
+                operation: "credentials/set",
+                reason: "Workbench is closed".to_owned(),
+            }));
+        };
+        wb.update(cx, |this, cx| {
+            this.set_host_credential(reference, value, cx)
+        })
+    }
+
+    fn unset_credential(
+        &self,
+        reference: String,
+        cx: &mut App,
+    ) -> Task<Result<(), HostConfigError>> {
+        let Some(wb) = self.workbench.upgrade() else {
+            return Task::ready(Err(HostConfigError::Offline {
+                operation: "credentials/unset",
+                reason: "Workbench is closed".to_owned(),
+            }));
+        };
+        wb.update(cx, |this, cx| this.unset_host_credential(reference, cx))
+    }
+
+    fn discover_models(
+        &self,
+        settings_ns: String,
+        request: ModelDiscoveryRequest,
+        cx: &mut App,
+    ) -> Task<Result<Vec<DiscoveredModel>, HostConfigError>> {
+        let Some(wb) = self.workbench.upgrade() else {
+            return Task::ready(Err(HostConfigError::Offline {
+                operation: "llm/discoverModels",
+                reason: "Workbench is closed".to_owned(),
+            }));
+        };
+        wb.update(cx, |this, cx| {
+            this.discover_host_models(settings_ns, request, cx)
+        })
+    }
 }
 
 #[cfg(test)]

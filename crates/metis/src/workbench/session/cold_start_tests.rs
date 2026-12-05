@@ -2341,3 +2341,327 @@ fn provider_bridge_real_host_readonly_storage_maps_to_readonly_error(cx: &mut Te
         );
     }
 }
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // End-to-end real-Host CRUD, discovery, default model, and catalog hot refresh.
+fn models_settings_real_host_schema_crud_discovery_default_and_hot_refresh(
+    cx: &mut TestAppContext,
+) {
+    use super::models_settings::NavSection;
+
+    let directory = TestDirectory::new("models-settings-e2e");
+    let (handle, view) = open_cold_start(cx, cold_start_config(&directory));
+    let mut cx = visual(handle, cx);
+
+    wait_for(
+        &mut cx,
+        "online Workbench session with catalog ready",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                let online = view
+                    .current_projection()
+                    .is_some_and(|session| session.connection == ConnectionState::Online);
+                let catalog_ready = view.host.as_ref().is_some_and(|host| {
+                    let sessions = host.sessions.borrow();
+                    !sessions.is_empty() && sessions.values().all(|s| s.bridge.catalog_ready())
+                });
+                online && catalog_ready
+            })
+        },
+    );
+
+    let (session_key, generation_before) = view.read_with(&cx, |view, _| {
+        let current = view.current_projection().expect("active session");
+        (current.key.clone(), current.generation)
+    });
+
+    // Open ModelsSettingsPanel through the top-bar entry and let Sheet slide-in settle.
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.click("models-settings-entry", cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(200));
+    render(&mut cx);
+
+    let panel = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("ModelsSettingsPanel opened");
+
+    wait_for(
+        &mut cx,
+        "ModelsSettingsPanel real-Host snapshot loaded",
+        |cx| {
+            panel.read_with(cx, |panel, _| {
+                panel.snapshot().is_some() && !panel.is_loading()
+            })
+        },
+    );
+    render(&mut cx);
+
+    // Verify real Host namespaces (`llm-pi-ai`, `llm-deepseek`, `agent-default-model`),
+    // configurable providers, and credentials metadata were loaded.
+    panel.read_with(&cx, |panel, _| {
+        let snap = panel.snapshot().expect("snapshot present");
+        for expected_ns in ["llm-pi-ai", "llm-deepseek", "agent-default-model"] {
+            assert!(
+                snap.settings
+                    .namespaces
+                    .iter()
+                    .any(|ns| ns.ns == expected_ns),
+                "expected namespace {expected_ns:?} in real Host settings"
+            );
+        }
+        assert!(
+            snap.providers
+                .iter()
+                .any(|p| p.provider == "deepseek-official"),
+            "expected deepseek-official in configurable providers"
+        );
+        assert!(
+            !snap
+                .providers
+                .iter()
+                .any(|p| p.provider == "deepseek-account"),
+            "deepseek-account must remain excluded"
+        );
+        assert!(
+            !snap.credentials.is_empty(),
+            "expected credentials/describe to populate credential info"
+        );
+    });
+
+    // Switch to `+ Add provider` and exercise model discovery failure + success against loopback stub.
+    cx.update(|window, cx| {
+        window.click("models-nav-add-provider", cx);
+    });
+    render(&mut cx);
+
+    let (stub_addr, stub_handle) = spawn_discovery_stub();
+    let provider_id = "acme-ui-gateway";
+    let model_id = "bridge-discovered-model";
+    let api_secret = "sk-acme-ui-e2e-secret-556677";
+
+    let id_input = panel
+        .read_with(&cx, |panel, _| panel.provider_id_input())
+        .expect("provider id input");
+    let display_input = panel
+        .read_with(&cx, |panel, _| panel.provider_field_input("displayName"))
+        .expect("displayName input");
+    let base_url_input = panel
+        .read_with(&cx, |panel, _| panel.provider_field_input("baseURL"))
+        .expect("baseURL input");
+    let secret_input = panel.read_with(&cx, |panel, _| panel.secret_input());
+
+    cx.update(|window, cx| {
+        id_input.update(cx, |input, cx| input.set_value(provider_id, window, cx));
+        display_input.update(cx, |input, cx| {
+            input.set_value("Acme UI Gateway", window, cx);
+        });
+        // First hit a failing endpoint to verify discovery error surfacing & secret redaction.
+        base_url_input.update(cx, |input, cx| {
+            input.set_value(format!("http://{stub_addr}/fail"), window, cx);
+        });
+        secret_input.update(cx, |input, cx| {
+            input.set_value(api_secret, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("models-field-api-openai-completions", cx);
+        window.render_frame(cx);
+        window.click("models-discover-button", cx);
+    });
+
+    wait_for(&mut cx, "failing model discovery completes", |cx| {
+        panel.read_with(cx, |panel, _| {
+            !panel.discovery_loading() && panel.discovery_error().is_some()
+        })
+    });
+    render(&mut cx);
+    let err_msg = panel
+        .read_with(&cx, |panel, _| panel.discovery_error())
+        .expect("discovery error text");
+    assert!(
+        !err_msg.contains(api_secret),
+        "discovery error leaked raw API secret: {err_msg}"
+    );
+    cx.update(|window, _| {
+        assert!(window.try_find("models-discovery-error").is_some());
+    });
+
+    // Now point to the valid stub endpoint, discover `bridge-discovered-model`, and apply it.
+    cx.update(|window, cx| {
+        base_url_input.update(cx, |input, cx| {
+            input.set_value(format!("http://{stub_addr}/v1"), window, cx);
+        });
+        window.render_frame(cx);
+        window.click("models-discover-button", cx);
+    });
+    wait_for(&mut cx, "successful model discovery completes", |cx| {
+        panel.read_with(cx, |panel, _| {
+            !panel.discovery_loading() && panel.discovery_error().is_none()
+        })
+    });
+    render(&mut cx);
+    stub_handle.join().expect("join discovery stub");
+
+    cx.update(|window, cx| {
+        window.click(format!("models-discover-chk-{model_id}"), cx);
+        window.render_frame(cx);
+        window.click("models-discovery-apply", cx);
+        window.render_frame(cx);
+        window.click("models-settings-save", cx);
+    });
+
+    wait_for(
+        &mut cx,
+        "provider creation, credential save, and snapshot reload complete",
+        |cx| {
+            panel.read_with(cx, |panel, _| {
+                !panel.is_saving()
+                    && !panel.is_loading()
+                    && panel.selected_section() == &NavSection::Provider(provider_id.to_owned())
+                    && panel.snapshot().is_some_and(|snap| {
+                        snap.providers.iter().any(|p| p.provider == provider_id)
+                    })
+            })
+        },
+    );
+    render(&mut cx);
+
+    // Saving must wipe and re-mask the secret input draft.
+    assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("models-credential-summary").is_some(),
+            "saved credential summary must appear after creating provider with API key"
+        );
+    });
+
+    // The Host config bridge must hot-refresh the active session's ModelCatalog without reconnecting.
+    let expected_route = ModelRoute {
+        provider: provider_id.to_owned(),
+        model: model_id.to_owned(),
+    };
+    wait_for(
+        &mut cx,
+        "active session ModelCatalog hot-refreshes with newly created provider model",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.projection
+                    .session(&session_key)
+                    .is_some_and(|session| {
+                        session
+                            .models
+                            .iter()
+                            .any(|model| model.route == expected_route)
+                    })
+            })
+        },
+    );
+    assert_eq!(
+        view.read_with(&cx, |view, _| {
+            view.projection
+                .session(&session_key)
+                .expect("session")
+                .generation
+        }),
+        generation_before,
+        "hot catalog refresh after creating provider must not reconnect the session"
+    );
+
+    // Update `agent-default-model` via the Default Model view and verify hot-refresh.
+    cx.update(|window, cx| {
+        window.click("models-nav-default-model", cx);
+    });
+    render(&mut cx);
+    cx.update(|window, cx| {
+        window.click(
+            format!("models-default-choice-{provider_id}-{model_id}"),
+            cx,
+        );
+        window.render_frame(cx);
+        window.click("models-settings-save", cx);
+    });
+    wait_for(&mut cx, "default model save completes", |cx| {
+        panel.read_with(cx, |panel, _| !panel.is_saving() && !panel.is_loading())
+    });
+
+    let expected_selection = ModelSelection {
+        route: expected_route.clone(),
+        effort: None,
+    };
+    wait_for(
+        &mut cx,
+        "active session default model hot-refreshes without reconnect",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.projection
+                    .session(&session_key)
+                    .is_some_and(|session| {
+                        session.initial_selection.as_ref() == Some(&expected_selection)
+                    })
+            })
+        },
+    );
+    assert_eq!(
+        view.read_with(&cx, |view, _| {
+            view.projection
+                .session(&session_key)
+                .expect("session")
+                .generation
+        }),
+        generation_before,
+        "updating default model must not reconnect the session"
+    );
+
+    // Remove the newly added provider via `Unset` and verify hot-refresh drops it cleanly.
+    cx.update(|window, cx| {
+        window.click(format!("models-nav-provider-{provider_id}"), cx);
+    });
+    render(&mut cx);
+    cx.update(|window, cx| {
+        window.click("models-remove-provider", cx);
+        window.render_frame(cx);
+        window.click("models-remove-confirm", cx);
+    });
+
+    wait_for(
+        &mut cx,
+        "provider removal completes in panel snapshot",
+        |cx| {
+            panel.read_with(cx, |panel, _| {
+                !panel.is_saving()
+                    && !panel.is_loading()
+                    && panel.snapshot().is_some_and(|snap| {
+                        !snap.providers.iter().any(|p| p.provider == provider_id)
+                    })
+            })
+        },
+    );
+    wait_for(
+        &mut cx,
+        "active session ModelCatalog drops removed provider without reconnect",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.projection
+                    .session(&session_key)
+                    .is_some_and(|session| {
+                        !session
+                            .models
+                            .iter()
+                            .any(|model| model.route == expected_route)
+                    })
+            })
+        },
+    );
+    assert_eq!(
+        view.read_with(&cx, |view, _| {
+            view.projection
+                .session(&session_key)
+                .expect("session")
+                .generation
+        }),
+        generation_before,
+        "removing provider must not reconnect the session"
+    );
+}
