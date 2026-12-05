@@ -4866,10 +4866,10 @@ mod models_settings_test_support {
         snapshot.credentials.insert(
             "DEEPSEEK_API_KEY".to_owned(),
             CredentialInfo {
-                configured: false,
-                source: None,
+                configured: true,
+                source: Some("file".to_owned()),
                 writable,
-                masked: None,
+                masked: Some("sk-ds-••••file".to_owned()),
             },
         );
         snapshot.credentials.insert(
@@ -4892,7 +4892,19 @@ mod models_settings_test_support {
             default_base_url: Some("https://api.deepseek.com".to_owned()),
             error: None,
         });
-        // Env-backed built-in preset (not in settings dict, stays visible in left rail; display_name == provider).
+        // Dormant `llm-pi-ai` DeepSeek preset sharing `DEEPSEEK_API_KEY` with `deepseek-official`;
+        // must stay dormant in `Built-in catalog` instead of duplicating DeepSeek in the left rail.
+        snapshot.providers.push(ConfigurableProvider {
+            provider: "deepseek".to_owned(),
+            display_name: "DeepSeek".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "deepseek".to_owned()],
+            declared: Some(false),
+            default_base_url: Some("https://api.deepseek.com".to_owned()),
+            error: None,
+        });
+        // Dormant built-in preset with an env-backed key (`ANTHROPIC_API_KEY`), not in settings;
+        // must stay dormant in `Built-in catalog` until explicitly enabled.
         snapshot.providers.push(ConfigurableProvider {
             provider: "anthropic".to_owned(),
             display_name: "anthropic".to_owned(),
@@ -4901,6 +4913,27 @@ mod models_settings_test_support {
             declared: Some(false),
             default_base_url: Some("https://api.anthropic.com".to_owned()),
             error: None,
+        });
+        // Catalog-active preset (not written in user settings, active via `catalog.models`;
+        // `display_name == provider` to verify no redundant readonly ID pill).
+        snapshot.providers.push(ConfigurableProvider {
+            provider: "catalog-active".to_owned(),
+            display_name: "catalog-active".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "catalog-active".to_owned()],
+            declared: Some(false),
+            default_base_url: Some("https://catalog-active.example/v1".to_owned()),
+            error: None,
+        });
+        snapshot.catalog.models.push(CatalogModel {
+            route: ModelRoute {
+                provider: "catalog-active".to_owned(),
+                model: "active-1".to_owned(),
+            },
+            name: "Active One".to_owned(),
+            provider_name: "catalog-active".to_owned(),
+            efforts: Vec::new(),
+            default_effort: None,
         });
         // Failing built-in preset (not in settings dict, stays visible in left rail).
         snapshot.providers.push(ConfigurableProvider {
@@ -6120,14 +6153,17 @@ fn models_settings_catalog_presets_filter_switch_secret_wipe_and_upfront_metadat
         .read_with(&cx, |view, _| view.models_settings_panel())
         .expect("panel open");
 
-    // 1. Left rail lists ONLY configured, env-backed, or failing providers — never dormant presets.
+    // 1. Left rail lists ONLY configured, catalog-active, or failing providers — never dormant
+    //    presets, even when their env var or shared credential (`ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`)
+    //    is configured.
     let configured_ids = panel.read_with(&cx, |panel, _| panel.configured_provider_ids());
+    let dormant_ids = panel.read_with(&cx, |panel, _| panel.dormant_catalog_provider_ids());
     for expected in [
         "deepseek-official",
         "alpha",
         "beta",
         "broken-gw",
-        "anthropic",
+        "catalog-active",
         "failing-preset",
     ] {
         assert!(
@@ -6135,10 +6171,21 @@ fn models_settings_catalog_presets_filter_switch_secret_wipe_and_upfront_metadat
             "expected {expected:?} in configured left rail: {configured_ids:?}"
         );
     }
-    for dormant in ["openai", "google", "groq", "mistral"] {
+    for dormant in [
+        "deepseek",
+        "anthropic",
+        "openai",
+        "google",
+        "groq",
+        "mistral",
+    ] {
         assert!(
             !configured_ids.iter().any(|id| id == dormant),
             "dormant preset {dormant:?} must not appear in left rail"
+        );
+        assert!(
+            dormant_ids.iter().any(|id| id == dormant),
+            "dormant preset {dormant:?} must remain in Built-in catalog: {dormant_ids:?}"
         );
     }
     cx.update(|window, _| {
@@ -6147,12 +6194,18 @@ fn models_settings_catalog_presets_filter_switch_secret_wipe_and_upfront_metadat
                 .try_find("models-nav-provider-deepseek-official")
                 .is_some()
         );
-        assert!(window.try_find("models-nav-provider-anthropic").is_some());
+        assert!(
+            window
+                .try_find("models-nav-provider-catalog-active")
+                .is_some()
+        );
         assert!(
             window
                 .try_find("models-nav-provider-failing-preset")
                 .is_some()
         );
+        assert!(window.try_find("models-nav-provider-deepseek").is_none());
+        assert!(window.try_find("models-nav-provider-anthropic").is_none());
         assert!(window.try_find("models-nav-provider-openai").is_none());
         assert!(window.try_find("models-nav-provider-groq").is_none());
     });
@@ -6160,7 +6213,7 @@ fn models_settings_catalog_presets_filter_switch_secret_wipe_and_upfront_metadat
     // 2. Upfront Provider Detail metadata: identical display_name/provider omits redundant ID pill;
     //    source badge, namespace pill, and default endpoint are visible without expanding Advanced.
     cx.update(|window, cx| {
-        window.click("models-nav-provider-anthropic", cx);
+        window.click("models-nav-provider-catalog-active", cx);
     });
     settle(&mut cx);
     cx.update(|window, _| {
@@ -6173,7 +6226,7 @@ fn models_settings_catalog_presets_filter_switch_secret_wipe_and_upfront_metadat
         assert!(window.try_find("models-provider-endpoint").is_some());
         assert!(
             window.try_find("models-remove-provider").is_none(),
-            "env-only preset not written in settings must not offer Remove provider"
+            "catalog-only preset not written in user settings must not offer Remove provider"
         );
     });
 
@@ -6211,8 +6264,64 @@ fn models_settings_catalog_presets_filter_switch_secret_wipe_and_upfront_metadat
         assert_eq!(window.find("models-settings-save").disabled(), Some(true));
     });
 
-    // 4. Filter by default endpoint URL narrows the preset list and shows distinct endpoints.
+    // 3b. Selecting a dormant catalog preset whose credential is already configured surfaces
+    //     a non-destructive summary instead of a blind empty password box, without `Clear key`.
     let filter_input = panel.read_with(&cx, |panel, _| panel.catalog_filter_input());
+    cx.update(|window, cx| {
+        filter_input.update(cx, |input, cx| input.set_value("anthropic", window, cx));
+        window.render_frame(cx);
+        window.click("models-catalog-preset-anthropic", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(
+            window.try_find("models-credential-summary").is_some(),
+            "dormant env-backed preset must surface existing credential summary"
+        );
+        assert!(
+            window.try_find("models-credential-input").is_none(),
+            "dormant preset with configured credential must not show a blind empty password box"
+        );
+        assert!(
+            window.try_find("models-credential-clear").is_none(),
+            "dormant preset must not expose Clear key before being enabled"
+        );
+        assert_eq!(
+            window.find("models-credential-replace").label(),
+            Some("Override key")
+        );
+        // Clicking `Override key` reveals the masked input; Cancel returns to the summary.
+        window.click("models-credential-replace", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("models-credential-input").is_some());
+        window.click("models-credential-cancel-replace", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("models-credential-summary").is_some());
+
+        // File-backed shared credential (`DEEPSEEK_API_KEY`) must also surface its summary
+        // without exposing `Clear key` before the dormant preset is enabled.
+        filter_input.update(cx, |input, cx| input.set_value("deepseek", window, cx));
+        window.render_frame(cx);
+        window.click("models-catalog-preset-deepseek", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("models-credential-summary").is_some(),
+            "dormant preset sharing a saved Host credential must surface existing summary"
+        );
+        assert!(window.try_find("models-credential-input").is_none());
+        assert!(
+            window.try_find("models-credential-clear").is_none(),
+            "dormant preset sharing a file-backed key must not expose Clear key before being enabled"
+        );
+        assert_eq!(
+            window.find("models-credential-replace").label(),
+            Some("Replace key")
+        );
+    });
+
+    // 4. Filter by default endpoint URL narrows the preset list and shows distinct endpoints.
     cx.update(|window, cx| {
         filter_input.update(cx, |input, cx| {
             input.set_value("groq.com", window, cx);
@@ -6363,8 +6472,10 @@ fn models_settings_remove_provider_preserves_env_and_shared_credentials(cx: &mut
     use serde_json::json;
 
     let mut snapshot = models_settings_test_support::sample_models_snapshot_with_catalog(true);
-    // Give env-backed `anthropic` a user settings override so it is removable, and add `beta-mirror`
-    // sharing `BETA_API_KEY` with `beta`.
+    // Explicitly configure:
+    // - env-backed catalog preset `anthropic` (`ANTHROPIC_API_KEY` from env),
+    // - shared-key catalog preset `deepseek` (`DEEPSEEK_API_KEY` shared with `deepseek-official`),
+    // - custom provider `beta-mirror` (`BETA_API_KEY` shared with `beta`).
     let pi_ai = snapshot
         .settings
         .namespaces
@@ -6379,6 +6490,10 @@ fn models_settings_remove_provider_preserves_env_and_shared_credentials(cx: &mut
         providers.insert(
             "anthropic".to_owned(),
             json!({ "baseURL": "https://proxy.anthropic.example" }),
+        );
+        providers.insert(
+            "deepseek".to_owned(),
+            json!({ "apiKeyEnv": "DEEPSEEK_API_KEY" }),
         );
         providers.insert(
             "beta-mirror".to_owned(),
@@ -6421,8 +6536,8 @@ fn models_settings_remove_provider_preserves_env_and_shared_credentials(cx: &mut
         .read_with(&cx, |view, _| view.models_settings_panel())
         .expect("panel open");
 
-    // 1. Removing user settings overrides on env-backed `anthropic` must NOT unset `ANTHROPIC_API_KEY`
-    //    and must display a truthful notice explaining it stays active via the environment variable.
+    // 1. Removing env-backed catalog preset `anthropic` must return it to `Built-in catalog`
+    //    while preserving `ANTHROPIC_API_KEY`.
     cx.update(|window, cx| {
         window.click("models-nav-provider-anthropic", cx);
     });
@@ -6431,9 +6546,10 @@ fn models_settings_remove_provider_preserves_env_and_shared_credentials(cx: &mut
         panel
             .read_with(&cx, |panel, _| panel.current_remove_hint_for_test())
             .is_some_and(|hint| {
-                hint.contains("ANTHROPIC_API_KEY") && hint.contains("environment variable")
+                hint.contains("built-in catalog")
+                    && hint.contains("Environment variable ANTHROPIC_API_KEY is not modified")
             }),
-        "env-backed preset remove hint must explain it stays active via env var"
+        "env-backed preset remove hint must state it returns to the built-in catalog without modifying env var"
     );
     cx.update(|window, cx| {
         assert!(window.try_find("models-remove-hint").is_some());
@@ -6448,11 +6564,18 @@ fn models_settings_remove_provider_preserves_env_and_shared_credentials(cx: &mut
         "env-backed credential must not be unset via Host credentials API"
     );
     assert!(
-        panel
+        !panel
             .read_with(&cx, |panel, _| panel.configured_provider_ids())
             .iter()
             .any(|id| id == "anthropic"),
-        "env-backed preset remains active in left rail after removing settings overrides"
+        "removed env-backed preset must leave the left rail"
+    );
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel.dormant_catalog_provider_ids())
+            .iter()
+            .any(|id| id == "anthropic"),
+        "removed env-backed preset must return to Built-in catalog"
     );
     assert!(
         panel
@@ -6460,15 +6583,77 @@ fn models_settings_remove_provider_preserves_env_and_shared_credentials(cx: &mut
                 .banner_text_for_test()
                 .map(str::to_owned))
             .is_some_and(|banner| {
-                banner.contains("still active via environment variable ANTHROPIC_API_KEY")
+                banner.contains("returned to the built-in catalog")
+                    && banner.contains("environment variable ANTHROPIC_API_KEY was not modified")
             }),
-        "success notice must truthfully report env-backed provider remains active"
+        "success notice must report preset returned to built-in catalog while keeping env var"
     );
     cx.update(|window, _| {
         assert!(window.try_find("models-settings-success-notice").is_some());
     });
 
-    // 2. Removing `beta-mirror` whose `BETA_API_KEY` is shared with `beta` must NOT unset `BETA_API_KEY`.
+    // 2. Removing shared-key catalog preset `deepseek` (`llm-pi-ai`) must return it to
+    //    `Built-in catalog` while keeping `DEEPSEEK_API_KEY` for `deepseek-official`.
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-deepseek", cx);
+    });
+    settle(&mut cx);
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel.current_remove_hint_for_test())
+            .is_some_and(|hint| {
+                hint.contains("built-in catalog")
+                    && hint.contains("Shared API key DEEPSEEK_API_KEY will be kept")
+            }),
+        "shared-key catalog preset remove hint must state it returns to the built-in catalog while keeping shared key"
+    );
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-remove-hint").is_some());
+        window.click("models-remove-provider", cx);
+        window.render_frame(cx);
+        window.click("models-remove-confirm", cx);
+    });
+    settle(&mut cx);
+
+    assert!(
+        backend.state.borrow().unset_credentials.is_empty(),
+        "shared DEEPSEEK_API_KEY must not be unset while deepseek-official uses it"
+    );
+    assert!(
+        !panel
+            .read_with(&cx, |panel, _| panel.configured_provider_ids())
+            .iter()
+            .any(|id| id == "deepseek"),
+        "removed shared-key catalog preset must leave the left rail"
+    );
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel.dormant_catalog_provider_ids())
+            .iter()
+            .any(|id| id == "deepseek"),
+        "removed shared-key catalog preset must return to Built-in catalog"
+    );
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel.configured_provider_ids())
+            .iter()
+            .any(|id| id == "deepseek-official"),
+        "deepseek-official sharing DEEPSEEK_API_KEY must stay configured"
+    );
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel
+                .banner_text_for_test()
+                .map(str::to_owned))
+            .is_some_and(|banner| {
+                banner.contains("returned to the built-in catalog")
+                    && banner.contains("shared API key DEEPSEEK_API_KEY was kept")
+            }),
+        "success notice must report shared-key catalog preset returned to built-in catalog"
+    );
+
+    // 3. Removing custom provider `beta-mirror` whose `BETA_API_KEY` is shared with `beta`
+    //    must NOT unset `BETA_API_KEY`.
     cx.update(|window, cx| {
         window.click("models-nav-provider-beta-mirror", cx);
     });
