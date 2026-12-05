@@ -5,14 +5,15 @@
 //! current-generation request.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     rc::Rc,
 };
 
 use metis::{
     client::{
-        ApprovalRequest, ClientError, ClientResult, HostEvent, ModelSelection, UserQuestionItem,
-        UserQuestionRequest, UserQuestionWait, parse_model_selection,
+        ApprovalRequest, ClientError, ClientResult, HostEvent, JobChunk, JobFollowFrame,
+        JobKillOutcome, JobOutputMeta, JobStatus, JobView, ModelSelection, UserQuestionItem,
+        UserQuestionRequest, UserQuestionWait, parse_job_status, parse_model_selection,
     },
     journal::{JournalUpdate, SessionJournal},
 };
@@ -27,6 +28,391 @@ use crate::workbench::{history::ApprovalDecision, stats::StatsInput};
 const VISIBLE_ITEM_LIMIT: usize = 200;
 const LIVE_APPROVAL_LIMIT: usize = 64;
 const LIVE_USER_QUESTION_LIMIT: usize = 32;
+const JOB_HISTORY_LIMIT: usize = 256;
+pub(super) const JOB_OUTPUT_BUFFER_BYTES: usize = 128 * 1024;
+
+/// Cause of a durable `job/settled` record (`@deepseek-ai/dsh-jobs/types`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum JobSettleCause {
+    Producer,
+    Kill,
+    Teardown,
+}
+
+/// Honest UI-facing status of one background job joined from durable Session
+/// events, live `job/list` rows, in-flight stop requests, and link state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum JobProjectionStatus {
+    Running,
+    Stopping,
+    Completed,
+    Killed,
+    Failed,
+    /// Durable history recorded `job/registered` without `job/settled`, and the
+    /// live `job/list` registry does not contain this job (e.g. after Host restart).
+    Unknown,
+    /// Transport disconnected while this job was live; state is uncertain until reconnected.
+    Offline,
+}
+
+#[allow(dead_code)] // Consumed by the Jobs Rail and ToolCall card surfaces.
+impl JobProjectionStatus {
+    pub(super) const fn is_active(self) -> bool {
+        matches!(self, Self::Running | Self::Stopping)
+    }
+
+    pub(super) const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Killed | Self::Failed)
+    }
+
+    pub(super) const fn is_stoppable(self) -> bool {
+        matches!(self, Self::Running)
+    }
+
+    fn sort_rank(self) -> u8 {
+        match self {
+            Self::Running => 0,
+            Self::Stopping => 1,
+            Self::Offline => 2,
+            Self::Unknown => 3,
+            Self::Failed => 4,
+            Self::Killed => 5,
+            Self::Completed => 6,
+        }
+    }
+}
+
+/// Compact summary attached via lookup to an originating `ToolCall` card.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Consumed by ToolCall cards.
+pub(super) struct JobSummary {
+    pub(super) job_id: String,
+    pub(super) kind: String,
+    pub(super) label: String,
+    pub(super) status: JobProjectionStatus,
+    pub(super) progress: Option<String>,
+    pub(super) detail: Option<String>,
+    pub(super) in_live_registry: bool,
+}
+
+/// Unified projection of one background job joined from durable Session events
+/// (`job/registered`, `job/settled`) and live `job/list` `JobView` rows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Fields exposed for Jobs Rail and ToolCall inspection.
+pub(super) struct JobRecordProjection {
+    pub(super) job_id: String,
+    pub(super) kind: String,
+    pub(super) label: String,
+    pub(super) owner: Option<String>,
+    pub(super) status: JobProjectionStatus,
+    pub(super) progress: Option<String>,
+    pub(super) detail: Option<String>,
+    pub(super) started_at: u64,
+    pub(super) finished_at: Option<u64>,
+    pub(super) output: JobOutputMeta,
+    pub(super) output_limit_bytes: Option<u64>,
+    pub(super) cause: Option<JobSettleCause>,
+    pub(super) producer_reported: Option<bool>,
+    /// Originating `ToolCallKey` resolved from `toolCall.rootCallId` (falling back
+    /// to `toolCall.callId`). `None` for unowned or non-tool jobs.
+    pub(super) tool_call: Option<ToolCallKey>,
+    /// Exact nested call id when `toolCall.callId` differed from `rootCallId`.
+    pub(super) exact_call_id: Option<String>,
+    /// Whether this job is currently present in the Host's live `job/list` registry.
+    pub(super) in_live_registry: bool,
+}
+
+#[allow(dead_code)] // Consumed by ToolCall card summaries.
+impl JobRecordProjection {
+    pub(super) fn summary(&self) -> JobSummary {
+        JobSummary {
+            job_id: self.job_id.clone(),
+            kind: self.kind.clone(),
+            label: self.label.clone(),
+            status: self.status,
+            progress: self.progress.clone(),
+            detail: self.detail.clone(),
+            in_live_registry: self.in_live_registry,
+        }
+    }
+}
+
+/// Complete background-job projection for one Session, supporting bidirectional
+/// lookup between `job_id` and originating `ToolCallKey` without spawning
+/// duplicate `ToolCall` cards.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[allow(dead_code)] // Consumed by Jobs Rail and ToolCall cards.
+pub(super) struct SessionJobsProjection {
+    pub(super) jobs: Vec<JobRecordProjection>,
+    pub(super) job_list_synced: bool,
+    pub(super) job_list_error: Option<String>,
+    pub(super) offline: bool,
+}
+
+#[allow(dead_code)] // Consumed by Jobs Rail and ToolCall lookup callers.
+impl SessionJobsProjection {
+    pub(super) fn job(&self, job_id: &str) -> Option<&JobRecordProjection> {
+        self.jobs.iter().find(|job| job.job_id == job_id)
+    }
+
+    pub(super) fn job_for_tool_call(&self, key: &ToolCallKey) -> Option<&JobRecordProjection> {
+        self.jobs
+            .iter()
+            .find(|job| job.tool_call.as_ref() == Some(key))
+    }
+
+    pub(super) fn jobs_for_tool_call<'a>(
+        &'a self,
+        key: &'a ToolCallKey,
+    ) -> Vec<&'a JobRecordProjection> {
+        self.jobs
+            .iter()
+            .filter(|job| job.tool_call.as_ref() == Some(key))
+            .collect()
+    }
+
+    pub(super) fn summary_for_tool_call(&self, key: &ToolCallKey) -> Option<JobSummary> {
+        self.job_for_tool_call(key)
+            .map(JobRecordProjection::summary)
+    }
+
+    pub(super) fn active_count(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|job| job.status.is_active())
+            .count()
+    }
+
+    pub(super) fn has_active_jobs(&self) -> bool {
+        self.jobs.iter().any(|job| job.status.is_active())
+    }
+}
+
+/// Bounded (`128 KiB`) client-side tail buffer for one followed job's output stream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Consumed by Jobs Rail output inspector.
+pub(super) struct JobOutputProjection {
+    pub(super) job_id: String,
+    pub(super) chunks: Vec<JobChunk>,
+    pub(super) buffered_bytes: usize,
+    pub(super) truncated_bytes: usize,
+    pub(super) next_offset: u64,
+    pub(super) earliest_offset: u64,
+    pub(super) total_bytes: u64,
+    pub(super) lossy: bool,
+    pub(super) gap_detected: bool,
+    pub(super) spill_paths: Vec<String>,
+    pub(super) following: bool,
+    pub(super) error: Option<String>,
+}
+
+#[allow(dead_code)] // Consumed by Jobs Rail output inspector and tests.
+impl JobOutputProjection {
+    pub(super) const fn is_truncated(&self) -> bool {
+        self.truncated_bytes > 0
+    }
+
+    pub(super) fn text(&self) -> String {
+        let mut out = String::with_capacity(self.buffered_bytes);
+        for chunk in &self.chunks {
+            out.push_str(&chunk.text);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+struct JobToolCallRef {
+    call_id: String,
+    root_call_id: String,
+}
+
+#[derive(Clone, Debug)]
+struct DurableJobRecord {
+    owner: Option<String>,
+    kind: String,
+    label: String,
+    started_at: u64,
+    finished_at: Option<u64>,
+    settled_status: Option<JobStatus>,
+    cause: Option<JobSettleCause>,
+    producer_reported: Option<bool>,
+    detail: Option<String>,
+    tool_call: Option<JobToolCallRef>,
+    last_seq: i64,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct JobOutputBuffer {
+    job_id: String,
+    active_follow_id: Option<u64>,
+    chunks: Vec<JobChunk>,
+    buffered_bytes: usize,
+    truncated_bytes: usize,
+    next_offset: u64,
+    earliest_offset: u64,
+    total_bytes: u64,
+    lossy: bool,
+    gap_detected: bool,
+    spill_paths: Vec<String>,
+    following: bool,
+    resuming_from: Option<u64>,
+    error: Option<String>,
+}
+
+impl JobOutputBuffer {
+    fn new(job_id: String, follow_id: u64) -> Self {
+        Self {
+            job_id,
+            active_follow_id: Some(follow_id),
+            chunks: Vec::new(),
+            buffered_bytes: 0,
+            truncated_bytes: 0,
+            next_offset: 0,
+            earliest_offset: 0,
+            total_bytes: 0,
+            lossy: false,
+            gap_detected: false,
+            spill_paths: Vec::new(),
+            following: true,
+            resuming_from: None,
+            error: None,
+        }
+    }
+
+    fn apply_frame(&mut self, frame: &JobFollowFrame) {
+        match frame {
+            JobFollowFrame::Opened { job, from } => {
+                if let Some(requested) = self.resuming_from.take() {
+                    if *from < requested {
+                        // Host reset or clamped the stream offset behind our buffered
+                        // tail; clear prior chunks so incoming frames do not duplicate text.
+                        self.chunks.clear();
+                        self.buffered_bytes = 0;
+                        self.truncated_bytes = 0;
+                        self.lossy = false;
+                        self.gap_detected = false;
+                    } else if *from > requested {
+                        self.lossy = true;
+                        self.gap_detected = true;
+                    }
+                } else {
+                    self.chunks.clear();
+                    self.buffered_bytes = 0;
+                    self.truncated_bytes = 0;
+                    self.lossy = false;
+                    self.gap_detected = false;
+                }
+                self.following = true;
+                self.next_offset = *from;
+                self.earliest_offset = job.output.earliest;
+                self.total_bytes = job.output.total;
+                self.spill_paths.clone_from(&job.output.spill_paths);
+                self.error = None;
+            }
+            JobFollowFrame::Output {
+                chunks,
+                next,
+                lossy,
+            } => {
+                if *lossy {
+                    self.lossy = true;
+                    self.gap_detected = true;
+                }
+                for chunk in chunks {
+                    if chunk.gap_before {
+                        self.gap_detected = true;
+                    }
+                    self.buffered_bytes += chunk.text.len();
+                    self.chunks.push(chunk.clone());
+                }
+                let dropped = trim_output_chunks_to_budget(
+                    &mut self.chunks,
+                    &mut self.buffered_bytes,
+                    JOB_OUTPUT_BUFFER_BYTES,
+                );
+                if dropped > 0 {
+                    self.truncated_bytes = self.truncated_bytes.saturating_add(dropped);
+                    self.gap_detected = true;
+                }
+                self.next_offset = self.next_offset.max(*next);
+                self.total_bytes = self.total_bytes.max(*next);
+            }
+            JobFollowFrame::Status { job } => {
+                self.earliest_offset = job.output.earliest;
+                self.total_bytes = self.total_bytes.max(job.output.total);
+                self.spill_paths.clone_from(&job.output.spill_paths);
+            }
+        }
+    }
+
+    fn projection(&self) -> JobOutputProjection {
+        JobOutputProjection {
+            job_id: self.job_id.clone(),
+            chunks: self.chunks.clone(),
+            buffered_bytes: self.buffered_bytes,
+            truncated_bytes: self.truncated_bytes,
+            next_offset: self.next_offset,
+            earliest_offset: self.earliest_offset,
+            total_bytes: self.total_bytes,
+            lossy: self.lossy,
+            gap_detected: self.gap_detected,
+            spill_paths: self.spill_paths.clone(),
+            following: self.following,
+            error: self.error.clone(),
+        }
+    }
+}
+
+fn trim_output_chunks_to_budget(
+    chunks: &mut Vec<JobChunk>,
+    buffered_bytes: &mut usize,
+    budget: usize,
+) -> usize {
+    let mut dropped = 0usize;
+    while *buffered_bytes > budget {
+        let Some(first) = chunks.first_mut() else {
+            *buffered_bytes = 0;
+            break;
+        };
+        let excess = *buffered_bytes - budget;
+        if excess >= first.text.len() {
+            let removed = chunks.remove(0);
+            *buffered_bytes -= removed.text.len();
+            dropped = dropped.saturating_add(removed.text.len());
+            if let Some(next_first) = chunks.first_mut() {
+                next_first.gap_before = true;
+            }
+        } else {
+            let mut cut = excess;
+            while !first.text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            first.text.drain(..cut);
+            first.at = first.at.saturating_add(cut as u64);
+            first.gap_before = true;
+            *buffered_bytes -= cut;
+            dropped = dropped.saturating_add(cut);
+            if first.text.is_empty() {
+                chunks.remove(0);
+                if let Some(next_first) = chunks.first_mut() {
+                    next_first.gap_before = true;
+                }
+            }
+        }
+    }
+    dropped
+}
+
+#[derive(Default)]
+struct LiveJobsState {
+    live_jobs: BTreeMap<String, JobView>,
+    list_synced: bool,
+    list_error: Option<String>,
+    offline: bool,
+    stopping: BTreeSet<String>,
+    outputs: BTreeMap<String, JobOutputBuffer>,
+}
 
 /// Lifecycle state of one live or recently settled `user-questions/request`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -106,6 +492,7 @@ pub(super) struct HostSessionReducer {
     approval_overflow: bool,
     user_questions: VecDeque<TrackedUserQuestion>,
     user_question_overflow: bool,
+    jobs: LiveJobsState,
 }
 
 impl HostSessionReducer {
@@ -121,6 +508,7 @@ impl HostSessionReducer {
             approval_overflow: false,
             user_questions: VecDeque::new(),
             user_question_overflow: false,
+            jobs: LiveJobsState::default(),
         }
     }
 
@@ -164,6 +552,7 @@ impl HostSessionReducer {
                 self.journal = journal;
                 self.state = state;
                 self.live_approvals = live_approvals;
+                self.prune_settled_stopping_jobs();
             }
             JournalUpdate::Append(events) => {
                 let events = parse_events(&events, &self.key)?;
@@ -171,6 +560,7 @@ impl HostSessionReducer {
                 for event in events {
                     self.state.apply(event, &mut self.live_approvals);
                 }
+                self.prune_settled_stopping_jobs();
             }
         }
         Ok(())
@@ -292,6 +682,15 @@ impl HostSessionReducer {
         self.live_approvals.clear();
         self.approval_overflow = false;
         self.user_question_overflow = false;
+        self.jobs.live_jobs.clear();
+        self.jobs.list_synced = false;
+        self.jobs.list_error = None;
+        self.jobs.offline = false;
+        self.jobs.stopping.clear();
+        for output in self.jobs.outputs.values_mut() {
+            output.active_follow_id = None;
+            output.following = false;
+        }
         for question in &mut self.user_questions {
             if !matches!(
                 question.lifecycle,
@@ -445,6 +844,401 @@ impl HostSessionReducer {
         true
     }
 
+    fn prune_settled_stopping_jobs(&mut self) {
+        self.jobs.stopping.retain(|job_id| {
+            let durable_settled = self
+                .state
+                .durable_jobs
+                .get(job_id)
+                .is_some_and(|record| record.settled_status.is_some());
+            let live_terminal = self
+                .jobs
+                .live_jobs
+                .get(job_id)
+                .is_some_and(|view| view.status.is_terminal());
+            !(durable_settled || live_terminal)
+        });
+    }
+
+    /// Replace the live `job/list` roster with the Host's whole-set snapshot.
+    pub(super) fn apply_job_list(&mut self, jobs: Vec<JobView>) {
+        self.jobs.live_jobs.clear();
+        for job in jobs {
+            if job.status.is_terminal() {
+                self.jobs.stopping.remove(&job.id);
+            }
+            self.jobs.live_jobs.insert(job.id.clone(), job);
+        }
+        self.jobs.list_synced = true;
+        self.jobs.list_error = None;
+        self.jobs.offline = false;
+        self.prune_settled_stopping_jobs();
+    }
+
+    /// Record a `job/list` stream end or failure honestly without clobbering
+    /// durable history or claiming unverified live jobs are still running.
+    pub(super) fn apply_job_list_status(&mut self, error: Option<String>) {
+        self.jobs.list_synced = false;
+        self.jobs.stopping.clear();
+        self.jobs.list_error = error;
+    }
+
+    /// Extract retained job output buffers for a replacement bridge, clearing
+    /// active follow state so reconnect can resume from `next_offset`.
+    pub(super) fn take_carried_job_outputs(&mut self) -> BTreeMap<String, JobOutputBuffer> {
+        let mut outputs = std::mem::take(&mut self.jobs.outputs);
+        for output in outputs.values_mut() {
+            output.following = false;
+            output.active_follow_id = None;
+            output.resuming_from = None;
+        }
+        outputs
+    }
+
+    /// Restore carried-over job output buffers from a replaced bridge's reducer
+    /// so re-following a job after reconnect can resume from `next_offset`.
+    pub(super) fn carry_job_outputs(&mut self, mut outputs: BTreeMap<String, JobOutputBuffer>) {
+        if outputs.is_empty() {
+            return;
+        }
+        for output in outputs.values_mut() {
+            output.following = false;
+            output.active_follow_id = None;
+            output.resuming_from = None;
+        }
+        self.jobs.outputs.extend(outputs);
+    }
+
+    /// Return the active follow correlation id for `job_id`, if any.
+    #[allow(dead_code)] // Consumed via HostSessionBridge::unfollow_job_output.
+    pub(super) fn active_job_follow_id(&self, job_id: &str) -> Option<u64> {
+        self.jobs
+            .outputs
+            .get(job_id)
+            .and_then(|buffer| buffer.active_follow_id)
+    }
+
+    /// Prepare to follow `job_id`'s output stream. Returns `Some(next_offset)`
+    /// when resuming a previously buffered stream for the same job, or `None`
+    /// for a fresh follow; drops any other job's output buffer so only inspected
+    /// jobs retain memory.
+    #[allow(dead_code)] // Consumed via HostSessionBridge::follow_job_output.
+    pub(super) fn begin_job_follow(&mut self, job_id: &str, follow_id: u64) -> Option<u64> {
+        self.jobs.outputs.retain(|id, _| id == job_id);
+        if let Some(existing) = self.jobs.outputs.get_mut(job_id) {
+            let resume = (existing.next_offset > 0).then_some(existing.next_offset);
+            existing.active_follow_id = Some(follow_id);
+            existing.following = true;
+            existing.resuming_from = resume;
+            existing.error = None;
+            resume
+        } else {
+            self.jobs.outputs.insert(
+                job_id.to_owned(),
+                JobOutputBuffer::new(job_id.to_owned(), follow_id),
+            );
+            None
+        }
+    }
+
+    /// Apply one frame from an active `job/follow` stream, ignoring stale frames
+    /// whose `follow_id` does not match the active follow buffer.
+    pub(super) fn apply_job_follow_frame(
+        &mut self,
+        job_id: &str,
+        follow_id: u64,
+        frame: &JobFollowFrame,
+    ) -> bool {
+        let Some(buffer) = self.jobs.outputs.get_mut(job_id) else {
+            return false;
+        };
+        if buffer.active_follow_id != Some(follow_id) {
+            return false;
+        }
+        match frame {
+            JobFollowFrame::Opened { job, .. } | JobFollowFrame::Status { job } => {
+                if job.status.is_terminal() {
+                    self.jobs.stopping.remove(&job.id);
+                }
+                self.jobs.live_jobs.insert(job.id.clone(), job.clone());
+            }
+            JobFollowFrame::Output { .. } => {}
+        }
+        buffer.apply_frame(frame);
+        true
+    }
+
+    /// Record that the active `job/follow` stream for `job_id` ended, ignoring
+    /// stale endings whose `follow_id` does not match the active follow buffer.
+    pub(super) fn apply_job_follow_ended(
+        &mut self,
+        job_id: &str,
+        follow_id: u64,
+        error: Option<String>,
+    ) -> bool {
+        let Some(buffer) = self.jobs.outputs.get_mut(job_id) else {
+            return false;
+        };
+        if buffer.active_follow_id != Some(follow_id) {
+            return false;
+        }
+        let changed = buffer.following || error.is_some();
+        buffer.following = false;
+        buffer.active_follow_id = None;
+        if error.is_some() {
+            buffer.error = error;
+        }
+        changed
+    }
+
+    /// Drop the output buffer for `job_id` when collapsing or closing the inspector.
+    #[allow(dead_code)] // Consumed via HostSessionBridge::unfollow_job_output.
+    pub(super) fn unfollow_job_output(&mut self, job_id: &str) -> bool {
+        self.jobs.outputs.remove(job_id).is_some()
+    }
+
+    /// Optimistically mark a live non-terminal job as `Stopping` while `job/kill`
+    /// is in flight or confirmed `Requested`.
+    #[allow(dead_code)] // Consumed via HostSessionBridge::kill_job.
+    pub(super) fn begin_job_kill(&mut self, job_id: &str) -> bool {
+        let Some(status) = self.project_job_status(job_id) else {
+            return false;
+        };
+        if !status.is_stoppable() {
+            return false;
+        }
+        self.jobs.stopping.insert(job_id.to_owned())
+    }
+
+    /// Reconcile a `job/kill` RPC receipt with optimistic stop state.
+    pub(super) fn apply_job_kill_result(&mut self, job_id: &str, outcome: JobKillOutcome) -> bool {
+        match outcome {
+            JobKillOutcome::Requested => {
+                let already_terminal = self
+                    .state
+                    .durable_jobs
+                    .get(job_id)
+                    .is_some_and(|record| record.settled_status.is_some())
+                    || self
+                        .jobs
+                        .live_jobs
+                        .get(job_id)
+                        .is_some_and(|view| view.status.is_terminal());
+                if already_terminal {
+                    self.jobs.stopping.remove(job_id)
+                } else {
+                    self.jobs.stopping.insert(job_id.to_owned())
+                }
+            }
+            JobKillOutcome::AlreadyFinished => self.jobs.stopping.remove(job_id),
+            JobKillOutcome::NotFound => {
+                let removed_stop = self.jobs.stopping.remove(job_id);
+                let removed_live = self.jobs.live_jobs.remove(job_id).is_some();
+                removed_stop || removed_live
+            }
+        }
+    }
+
+    /// Revert optimistic `Stopping` when `job/kill` fails before Host acceptance.
+    pub(super) fn fail_job_kill(&mut self, job_id: &str) -> bool {
+        self.jobs.stopping.remove(job_id)
+    }
+
+    /// Mark live jobs and active output streams offline on transport disconnect
+    /// without falsifying terminal history or post-restart `Unknown` records.
+    pub(super) fn mark_jobs_offline(&mut self) -> bool {
+        let mut changed = !self.jobs.offline;
+        self.jobs.offline = true;
+        self.jobs.stopping.clear();
+        for output in self.jobs.outputs.values_mut() {
+            output.active_follow_id = None;
+            if output.following {
+                output.following = false;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn resolve_tool_call_key(&self, tool_call: &JobToolCallRef) -> (ToolCallKey, Option<String>) {
+        let target_id = if tool_call.root_call_id.is_empty() {
+            tool_call.call_id.clone()
+        } else {
+            tool_call.root_call_id.clone()
+        };
+        let exact = (tool_call.call_id != target_id).then(|| tool_call.call_id.clone());
+        (
+            ToolCallKey {
+                session: self.key.clone(),
+                call_id: target_id,
+            },
+            exact,
+        )
+    }
+
+    fn project_job_status(&self, job_id: &str) -> Option<JobProjectionStatus> {
+        let durable = self.state.durable_jobs.get(job_id);
+        let live = self.jobs.live_jobs.get(job_id);
+        if durable.is_none() && live.is_none() {
+            return None;
+        }
+        Some(self.reconcile_job_status(job_id, durable, live))
+    }
+
+    fn reconcile_job_status(
+        &self,
+        job_id: &str,
+        durable: Option<&DurableJobRecord>,
+        live: Option<&JobView>,
+    ) -> JobProjectionStatus {
+        if let Some(status) = durable.and_then(|record| record.settled_status) {
+            return match status {
+                JobStatus::Completed => JobProjectionStatus::Completed,
+                JobStatus::Killed => JobProjectionStatus::Killed,
+                JobStatus::Failed => JobProjectionStatus::Failed,
+                JobStatus::Running | JobStatus::Stopping => JobProjectionStatus::Unknown,
+            };
+        }
+        if let Some(view) = live {
+            if view.status.is_terminal() {
+                return match view.status {
+                    JobStatus::Completed => JobProjectionStatus::Completed,
+                    JobStatus::Killed => JobProjectionStatus::Killed,
+                    JobStatus::Failed => JobProjectionStatus::Failed,
+                    JobStatus::Running | JobStatus::Stopping => unreachable!(),
+                };
+            }
+            if self.jobs.offline {
+                return JobProjectionStatus::Offline;
+            }
+            if !self.jobs.list_synced {
+                return JobProjectionStatus::Unknown;
+            }
+            if view.status == JobStatus::Stopping || self.jobs.stopping.contains(job_id) {
+                return JobProjectionStatus::Stopping;
+            }
+            return JobProjectionStatus::Running;
+        }
+        // Durable `job/registered` without `job/settled` and absent from live `job/list`:
+        // never fabricate `Running` across a restart or before live registry confirmation.
+        if self.jobs.list_synced {
+            JobProjectionStatus::Unknown
+        } else if self.jobs.offline {
+            JobProjectionStatus::Offline
+        } else {
+            JobProjectionStatus::Unknown
+        }
+    }
+
+    /// Build the unified, deterministically ordered background-job projection for this Session.
+    #[allow(dead_code)] // Consumed via HostSessionBridge::jobs_projection.
+    pub(super) fn jobs_projection(&self) -> SessionJobsProjection {
+        let mut all_ids = BTreeSet::new();
+        all_ids.extend(self.state.durable_jobs.keys().cloned());
+        all_ids.extend(self.jobs.live_jobs.keys().cloned());
+
+        let mut jobs = Vec::with_capacity(all_ids.len());
+        for job_id in all_ids {
+            let durable = self.state.durable_jobs.get(&job_id);
+            let live = self.jobs.live_jobs.get(&job_id);
+            let status = self.reconcile_job_status(&job_id, durable, live);
+            let (tool_call, exact_call_id) = durable
+                .and_then(|record| record.tool_call.as_ref())
+                .map_or((None, None), |tc| {
+                    let (key, exact) = self.resolve_tool_call_key(tc);
+                    (Some(key), exact)
+                });
+            let record = match (durable, live) {
+                (Some(d), Some(l)) => JobRecordProjection {
+                    job_id,
+                    kind: l.kind.clone(),
+                    label: l.label.clone(),
+                    owner: l.owner.clone().or_else(|| d.owner.clone()),
+                    status,
+                    progress: if status.is_terminal() {
+                        None
+                    } else {
+                        l.progress.clone()
+                    },
+                    detail: d.detail.clone().or_else(|| l.detail.clone()),
+                    started_at: l.started_at,
+                    finished_at: d.finished_at.or(l.finished_at),
+                    output: l.output.clone(),
+                    output_limit_bytes: l.output_limit_bytes,
+                    cause: d.cause,
+                    producer_reported: d.producer_reported,
+                    tool_call,
+                    exact_call_id,
+                    in_live_registry: self.jobs.list_synced,
+                },
+                (Some(d), None) => JobRecordProjection {
+                    job_id,
+                    kind: d.kind.clone(),
+                    label: d.label.clone(),
+                    owner: d.owner.clone(),
+                    status,
+                    progress: None,
+                    detail: d.detail.clone(),
+                    started_at: d.started_at,
+                    finished_at: d.finished_at,
+                    output: JobOutputMeta::default(),
+                    output_limit_bytes: None,
+                    cause: d.cause,
+                    producer_reported: d.producer_reported,
+                    tool_call,
+                    exact_call_id,
+                    in_live_registry: false,
+                },
+                (None, Some(l)) => JobRecordProjection {
+                    job_id,
+                    kind: l.kind.clone(),
+                    label: l.label.clone(),
+                    owner: l.owner.clone(),
+                    status,
+                    progress: if status.is_terminal() {
+                        None
+                    } else {
+                        l.progress.clone()
+                    },
+                    detail: l.detail.clone(),
+                    started_at: l.started_at,
+                    finished_at: l.finished_at,
+                    output: l.output.clone(),
+                    output_limit_bytes: l.output_limit_bytes,
+                    cause: None,
+                    producer_reported: None,
+                    tool_call: None,
+                    exact_call_id: None,
+                    in_live_registry: self.jobs.list_synced,
+                },
+                (None, None) => continue,
+            };
+            jobs.push(record);
+        }
+        jobs.sort_by(|a, b| {
+            a.status
+                .sort_rank()
+                .cmp(&b.status.sort_rank())
+                .then_with(|| b.started_at.cmp(&a.started_at))
+                .then_with(|| a.job_id.cmp(&b.job_id))
+        });
+        SessionJobsProjection {
+            jobs,
+            job_list_synced: self.jobs.list_synced,
+            job_list_error: self.jobs.list_error.clone(),
+            offline: self.jobs.offline,
+        }
+    }
+
+    /// Return the bounded output tail projection for a followed job, if active/retained.
+    #[allow(dead_code)] // Consumed via HostSessionBridge::job_output.
+    pub(super) fn job_output(&self, job_id: &str) -> Option<JobOutputProjection> {
+        self.jobs
+            .outputs
+            .get(job_id)
+            .map(JobOutputBuffer::projection)
+    }
+
     pub(super) fn projection(&mut self) -> SessionProjection {
         self.state.sync_assistant_stream();
         SessionProjection {
@@ -509,6 +1303,7 @@ struct ProjectionState {
     audits: BTreeMap<String, ApprovalAudit>,
     results: BTreeMap<String, SourcedResult>,
     assistant_stream: Option<AssistantStream>,
+    durable_jobs: BTreeMap<String, DurableJobRecord>,
 }
 
 impl ProjectionState {
@@ -527,6 +1322,7 @@ impl ProjectionState {
             audits: BTreeMap::new(),
             results: BTreeMap::new(),
             assistant_stream: None,
+            durable_jobs: BTreeMap::new(),
         }
     }
 
@@ -622,8 +1418,117 @@ impl ProjectionState {
                     self.recompute_approval(&call_id, live_approvals);
                 }
             }
+            DomainEvent::JobRegistered(registered) => self.apply_job_registered(*registered),
+            DomainEvent::JobSettled(settled) => self.apply_job_settled(*settled),
         }
         self.evict(live_approvals);
+    }
+
+    fn apply_job_registered(&mut self, event: JobRegisteredEvent) {
+        let JobRegisteredEvent {
+            seq,
+            job_id,
+            owner,
+            kind,
+            label,
+            started_at,
+            tool_call,
+        } = event;
+        self.durable_jobs
+            .entry(job_id)
+            .and_modify(|existing| {
+                existing.owner = owner.clone().or_else(|| existing.owner.clone());
+                existing.kind.clone_from(&kind);
+                existing.label.clone_from(&label);
+                existing.started_at = started_at;
+                if tool_call.is_some() {
+                    existing.tool_call.clone_from(&tool_call);
+                }
+                existing.last_seq = existing.last_seq.max(seq);
+            })
+            .or_insert_with(|| DurableJobRecord {
+                owner,
+                kind,
+                label,
+                started_at,
+                finished_at: None,
+                settled_status: None,
+                cause: None,
+                producer_reported: None,
+                detail: None,
+                tool_call,
+                last_seq: seq,
+            });
+        self.evict_durable_jobs();
+    }
+
+    fn apply_job_settled(&mut self, event: JobSettledEvent) {
+        let JobSettledEvent {
+            seq,
+            job_id,
+            owner,
+            kind,
+            label,
+            started_at,
+            finished_at,
+            status,
+            cause,
+            producer_reported,
+            detail,
+            tool_call,
+        } = event;
+        self.durable_jobs
+            .entry(job_id)
+            .and_modify(|existing| {
+                existing.owner = owner.clone().or_else(|| existing.owner.clone());
+                existing.kind.clone_from(&kind);
+                existing.label.clone_from(&label);
+                existing.started_at = started_at;
+                existing.finished_at = Some(finished_at);
+                existing.settled_status = Some(status);
+                existing.cause = Some(cause);
+                existing.producer_reported = Some(producer_reported);
+                existing.detail.clone_from(&detail);
+                if tool_call.is_some() {
+                    existing.tool_call.clone_from(&tool_call);
+                }
+                existing.last_seq = existing.last_seq.max(seq);
+            })
+            .or_insert_with(|| DurableJobRecord {
+                owner,
+                kind,
+                label,
+                started_at,
+                finished_at: Some(finished_at),
+                settled_status: Some(status),
+                cause: Some(cause),
+                producer_reported: Some(producer_reported),
+                detail,
+                tool_call,
+                last_seq: seq,
+            });
+        self.evict_durable_jobs();
+    }
+
+    fn evict_durable_jobs(&mut self) {
+        while self.durable_jobs.len() > JOB_HISTORY_LIMIT {
+            // Evict oldest settled jobs first so active/unsettled records are preserved.
+            let victim = self
+                .durable_jobs
+                .iter()
+                .filter(|(_, record)| record.settled_status.is_some())
+                .min_by_key(|(_, record)| record.last_seq)
+                .or_else(|| {
+                    self.durable_jobs
+                        .iter()
+                        .min_by_key(|(_, record)| record.last_seq)
+                })
+                .map(|(id, _)| id.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.durable_jobs.remove(&victim);
+        }
     }
 
     fn apply_message(
@@ -1217,6 +2122,33 @@ enum DomainEvent {
         id: String,
         outcome: String,
     },
+    JobRegistered(Box<JobRegisteredEvent>),
+    JobSettled(Box<JobSettledEvent>),
+}
+
+struct JobRegisteredEvent {
+    seq: i64,
+    job_id: String,
+    owner: Option<String>,
+    kind: String,
+    label: String,
+    started_at: u64,
+    tool_call: Option<JobToolCallRef>,
+}
+
+struct JobSettledEvent {
+    seq: i64,
+    job_id: String,
+    owner: Option<String>,
+    kind: String,
+    label: String,
+    started_at: u64,
+    finished_at: u64,
+    status: JobStatus,
+    cause: JobSettleCause,
+    producer_reported: bool,
+    detail: Option<String>,
+    tool_call: Option<JobToolCallRef>,
 }
 
 fn parse_events(events: &[Value], key: &SessionKey) -> ClientResult<Vec<DomainEvent>> {
@@ -1435,8 +2367,87 @@ fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent>
                     .to_owned(),
             })
         }
+        Some("job/registered") => parse_job_registered(event),
+        Some("job/settled") => parse_job_settled(event),
         _ => Ok(DomainEvent::Ignored),
     }
+}
+
+fn parse_job_tool_call(data: &Value) -> ClientResult<Option<JobToolCallRef>> {
+    let Some(value) = data.get("toolCall").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    if !value.is_object() {
+        return Err(ClientError::Protocol("Job toolCall was not an object"));
+    }
+    let call_id = required_string(value, "callId", "Job toolCall omitted callId")?.to_owned();
+    let root_call_id =
+        optional_string(value, "rootCallId", "Job toolCall rootCallId was not text")?
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| call_id.clone());
+    Ok(Some(JobToolCallRef {
+        call_id,
+        root_call_id,
+    }))
+}
+
+fn parse_job_registered(event: &Value) -> ClientResult<DomainEvent> {
+    let data = event.get("data").ok_or(ClientError::Protocol(
+        "Job registered event omitted its payload",
+    ))?;
+    Ok(DomainEvent::JobRegistered(Box::new(JobRegisteredEvent {
+        seq: event_seq(event)?,
+        job_id: required_string(data, "jobId", "Job registered event omitted jobId")?.to_owned(),
+        owner: optional_string(data, "owner", "Job registered owner was not text")?
+            .filter(|owner| !owner.is_empty()),
+        kind: required_string(data, "kind", "Job registered event omitted kind")?.to_owned(),
+        label: required_string(data, "label", "Job registered event omitted label")?.to_owned(),
+        started_at: required_u64(data, "startedAt", "Job registered event omitted startedAt")?,
+        tool_call: parse_job_tool_call(data)?,
+    })))
+}
+
+fn parse_job_settled(event: &Value) -> ClientResult<DomainEvent> {
+    let data = event.get("data").ok_or(ClientError::Protocol(
+        "Job settled event omitted its payload",
+    ))?;
+    let status = parse_job_status(required_string(
+        data,
+        "status",
+        "Job settled event omitted status",
+    )?)?;
+    if !status.is_terminal() {
+        return Err(ClientError::Protocol(
+            "Job settled event carried a non-terminal status",
+        ));
+    }
+    let cause = match required_string(data, "cause", "Job settled event omitted cause")? {
+        "producer" => JobSettleCause::Producer,
+        "kill" => JobSettleCause::Kill,
+        "teardown" => JobSettleCause::Teardown,
+        _ => return Err(ClientError::Protocol("Job settled event had unknown cause")),
+    };
+    let producer_reported = data
+        .get("producerReported")
+        .and_then(Value::as_bool)
+        .ok_or(ClientError::Protocol(
+            "Job settled event omitted producerReported",
+        ))?;
+    Ok(DomainEvent::JobSettled(Box::new(JobSettledEvent {
+        seq: event_seq(event)?,
+        job_id: required_string(data, "jobId", "Job settled event omitted jobId")?.to_owned(),
+        owner: optional_string(data, "owner", "Job settled owner was not text")?
+            .filter(|owner| !owner.is_empty()),
+        kind: required_string(data, "kind", "Job settled event omitted kind")?.to_owned(),
+        label: required_string(data, "label", "Job settled event omitted label")?.to_owned(),
+        started_at: required_u64(data, "startedAt", "Job settled event omitted startedAt")?,
+        finished_at: required_u64(data, "finishedAt", "Job settled event omitted finishedAt")?,
+        status,
+        cause,
+        producer_reported,
+        detail: optional_string(data, "detail", "Job settled detail was not text")?,
+        tool_call: parse_job_tool_call(data)?,
+    })))
 }
 
 fn parse_tool_call(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent> {
@@ -3084,5 +4095,528 @@ mod tests {
             "a new generation restores bounded tracking"
         );
         assert_eq!(reducer.active_user_question().unwrap().event_id, "uq-fresh");
+    }
+
+    fn job_registered_event(
+        seq: i64,
+        job_id: &str,
+        owner: &str,
+        label: &str,
+        started_at: u64,
+        tool_call: Option<(&str, &str)>,
+    ) -> Value {
+        let mut data = json!({
+            "jobId": job_id,
+            "owner": owner,
+            "kind": "bash",
+            "label": label,
+            "startedAt": started_at,
+        });
+        if let Some((call_id, root_call_id)) = tool_call {
+            data["toolCall"] = json!({
+                "callId": call_id,
+                "rootCallId": root_call_id,
+            });
+        }
+        event(seq, "job/registered", data)
+    }
+
+    fn job_settled_event(
+        seq: i64,
+        job_id: &str,
+        status: &str,
+        cause: &str,
+        detail: Option<&str>,
+        tool_call: Option<(&str, &str)>,
+    ) -> Value {
+        let mut data = json!({
+            "jobId": job_id,
+            "owner": "session-1",
+            "kind": "bash",
+            "label": "echo hi",
+            "startedAt": 2_000u64,
+            "finishedAt": 2_010u64,
+            "status": status,
+            "cause": cause,
+            "producerReported": true,
+        });
+        if let Some(detail) = detail {
+            data["detail"] = json!(detail);
+        }
+        if let Some((call_id, root_call_id)) = tool_call {
+            data["toolCall"] = json!({
+                "callId": call_id,
+                "rootCallId": root_call_id,
+            });
+        }
+        event(seq, "job/settled", data)
+    }
+
+    fn live_job_view(
+        id: &str,
+        owner: Option<&str>,
+        label: &str,
+        status: JobStatus,
+        started_at: u64,
+    ) -> JobView {
+        JobView {
+            id: id.to_owned(),
+            kind: "bash".to_owned(),
+            label: label.to_owned(),
+            owner: owner.map(str::to_owned),
+            output_limit_bytes: None,
+            status,
+            progress: (!status.is_terminal()).then(|| "step 1/2".to_owned()),
+            detail: status.is_terminal().then(|| "exit code: 0".to_owned()),
+            started_at,
+            finished_at: status.is_terminal().then_some(started_at + 500),
+            output: JobOutputMeta {
+                total: 120,
+                earliest: 0,
+                spill_paths: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn job_identity_joins_to_root_tool_call_without_duplicate_cards() {
+        let mut reducer = reducer();
+        let snap = snapshot(
+            &[
+                tool_call(1, "call-root"),
+                job_registered_event(
+                    2,
+                    "bash-1",
+                    "session-1",
+                    "sleep 30",
+                    1_000,
+                    Some(("call-ptc-sub", "call-root")),
+                ),
+            ],
+            2,
+            None,
+            false,
+            false,
+        );
+        reducer.apply(&snap).expect("apply snapshot with job");
+        reducer.apply_job_list(vec![live_job_view(
+            "bash-1",
+            Some("session-1"),
+            "sleep 30",
+            JobStatus::Running,
+            1_000,
+        )]);
+
+        // Joining job/registered + live JobView MUST NOT spawn a duplicate ToolCall card.
+        let projection = reducer.projection();
+        assert_eq!(projection.items.len(), 1);
+        assert_eq!(tool(&projection, "call-root").key.call_id, "call-root");
+
+        let jobs = reducer.jobs_projection();
+        assert_eq!(jobs.jobs.len(), 1);
+        assert!(jobs.job_list_synced);
+        assert_eq!(jobs.active_count(), 1);
+        let root_key = ToolCallKey::new(session_key(), "call-root");
+        let joined = jobs
+            .job_for_tool_call(&root_key)
+            .expect("job joined to root ToolCallKey");
+        assert_eq!(joined.job_id, "bash-1");
+        assert_eq!(joined.status, JobProjectionStatus::Running);
+        assert_eq!(joined.tool_call.as_ref(), Some(&root_key));
+        assert_eq!(joined.exact_call_id.as_deref(), Some("call-ptc-sub"));
+        assert!(joined.in_live_registry);
+        assert_eq!(
+            jobs.summary_for_tool_call(&root_key).unwrap().status,
+            JobProjectionStatus::Running
+        );
+    }
+
+    #[test]
+    fn job_fast_foreground_call_settles_without_ghost_running_or_clobbering_tool_result() {
+        let mut reducer = reducer();
+        let snap = snapshot(
+            &[
+                tool_call(1, "call-fast"),
+                job_registered_event(
+                    2,
+                    "bash-fast",
+                    "session-1",
+                    "echo hi",
+                    2_000,
+                    Some(("call-fast", "call-fast")),
+                ),
+                job_settled_event(
+                    3,
+                    "bash-fast",
+                    "completed",
+                    "producer",
+                    Some("exit code: 0"),
+                    Some(("call-fast", "call-fast")),
+                ),
+                tool_result(4, "call-fast", "hi\n", None),
+            ],
+            4,
+            None,
+            false,
+            false,
+        );
+        reducer
+            .apply(&snap)
+            .expect("apply fast foreground snapshot");
+        // Fast foreground bash calls are removed from the live registry on sync completion.
+        reducer.apply_job_list(vec![]);
+
+        let projection = reducer.projection();
+        assert_eq!(projection.items.len(), 1);
+        let call = tool(&projection, "call-fast");
+        assert_eq!(call.execution, ExecutionState::Succeeded);
+        assert_eq!(call.output.as_deref(), Some("hi\n"));
+
+        let jobs = reducer.jobs_projection();
+        assert_eq!(jobs.active_count(), 0);
+        let record = jobs.job("bash-fast").expect("settled durable job retained");
+        assert_eq!(record.status, JobProjectionStatus::Completed);
+        assert_eq!(record.cause, Some(JobSettleCause::Producer));
+        assert_eq!(record.producer_reported, Some(true));
+        assert_eq!(record.detail.as_deref(), Some("exit code: 0"));
+        assert!(!record.in_live_registry);
+    }
+
+    #[test]
+    fn job_unowned_live_job_projects_without_tool_call() {
+        let mut reducer = reducer();
+        reducer.apply_job_list(vec![live_job_view(
+            "workflow-1",
+            None,
+            "workspace indexer",
+            JobStatus::Running,
+            3_000,
+        )]);
+
+        let jobs = reducer.jobs_projection();
+        assert_eq!(jobs.jobs.len(), 1);
+        assert_eq!(jobs.jobs[0].job_id, "workflow-1");
+        assert_eq!(jobs.jobs[0].owner, None);
+        assert_eq!(jobs.jobs[0].tool_call, None);
+        assert_eq!(jobs.jobs[0].status, JobProjectionStatus::Running);
+    }
+
+    #[test]
+    fn job_post_restart_unsettled_record_projects_unknown_never_running() {
+        let mut reducer = reducer();
+        let snap = snapshot(
+            &[
+                tool_call(1, "call-lost"),
+                job_registered_event(
+                    2,
+                    "bash-lost",
+                    "session-1",
+                    "sleep 300",
+                    4_000,
+                    Some(("call-lost", "call-lost")),
+                ),
+            ],
+            2,
+            None,
+            false,
+            false,
+        );
+        reducer.apply(&snap).expect("apply post-restart snapshot");
+        // Before job/list syncs, never fabricate Running.
+        assert_eq!(
+            reducer.jobs_projection().job("bash-lost").unwrap().status,
+            JobProjectionStatus::Unknown
+        );
+        // After job/list syncs empty (Host restarted), status stays honestly Unknown.
+        reducer.apply_job_list(vec![]);
+        let jobs = reducer.jobs_projection();
+        assert!(jobs.job_list_synced);
+        let lost = jobs.job("bash-lost").expect("lost job present");
+        assert_eq!(lost.status, JobProjectionStatus::Unknown);
+        assert!(!lost.status.is_active());
+        assert!(!lost.status.is_stoppable());
+        assert!(!lost.in_live_registry);
+    }
+
+    #[test]
+    fn job_kill_optimism_transitions_running_to_stopping_and_settles_to_killed() {
+        let mut reducer = reducer();
+        reducer.apply_job_list(vec![live_job_view(
+            "bash-stop",
+            Some("session-1"),
+            "long task",
+            JobStatus::Running,
+            5_000,
+        )]);
+
+        assert!(reducer.begin_job_kill("bash-stop"));
+        assert_eq!(
+            reducer.jobs_projection().job("bash-stop").unwrap().status,
+            JobProjectionStatus::Stopping
+        );
+        assert!(!reducer.begin_job_kill("bash-stop"), "already stopping");
+
+        // Requested keeps Stopping until Host confirms terminal status.
+        reducer.apply_job_kill_result("bash-stop", JobKillOutcome::Requested);
+        assert_eq!(
+            reducer.jobs_projection().job("bash-stop").unwrap().status,
+            JobProjectionStatus::Stopping
+        );
+
+        // If a kill fails, status honestly reverts to Running.
+        assert!(reducer.fail_job_kill("bash-stop"));
+        assert_eq!(
+            reducer.jobs_projection().job("bash-stop").unwrap().status,
+            JobProjectionStatus::Running
+        );
+
+        // Re-request kill and confirm Host terminal Killed settles it.
+        assert!(reducer.begin_job_kill("bash-stop"));
+        reducer.apply_job_kill_result("bash-stop", JobKillOutcome::Requested);
+        reducer.apply_job_list(vec![live_job_view(
+            "bash-stop",
+            Some("session-1"),
+            "long task",
+            JobStatus::Killed,
+            5_000,
+        )]);
+        assert_eq!(
+            reducer.jobs_projection().job("bash-stop").unwrap().status,
+            JobProjectionStatus::Killed
+        );
+    }
+
+    #[test]
+    fn job_output_buffer_enforces_utf8_128kib_tail_tracks_loss_and_resumes_offset() {
+        use metis::client::JobChunkChannel;
+
+        let mut reducer = reducer();
+        assert_eq!(reducer.begin_job_follow("bash-out", 1), None);
+
+        let mut job = live_job_view(
+            "bash-out",
+            Some("session-1"),
+            "noisy",
+            JobStatus::Running,
+            6_000,
+        );
+        job.output.spill_paths = vec!["/tmp/noisy.spill".to_owned()];
+        assert!(reducer.apply_job_follow_frame(
+            "bash-out",
+            1,
+            &JobFollowFrame::Opened { job, from: 0 },
+        ));
+
+        // Push >128 KiB of 4-byte UTF-8 characters to verify char-boundary-safe tail truncation.
+        let big = "🚀".repeat(40_000); // 160_000 bytes
+        let big_len = big.len() as u64;
+        assert!(reducer.apply_job_follow_frame(
+            "bash-out",
+            1,
+            &JobFollowFrame::Output {
+                chunks: vec![JobChunk {
+                    at: 0,
+                    text: big,
+                    channel: Some(JobChunkChannel::Stdout),
+                    gap_before: false,
+                }],
+                next: big_len,
+                lossy: true,
+            },
+        ));
+
+        let output = reducer.job_output("bash-out").expect("output projection");
+        assert!(output.following);
+        assert!(output.buffered_bytes <= JOB_OUTPUT_BUFFER_BYTES);
+        assert!(output.is_truncated());
+        assert!(output.lossy);
+        assert!(output.gap_detected);
+        assert_eq!(output.next_offset, big_len);
+        assert_eq!(output.spill_paths, vec!["/tmp/noisy.spill"]);
+        assert!(output.chunks[0].gap_before);
+        assert!(output.text().chars().all(|ch| ch == '🚀'));
+
+        // Disconnect marks following=false and preserves next_offset for resume.
+        assert!(reducer.mark_jobs_offline());
+        assert!(!reducer.job_output("bash-out").unwrap().following);
+        assert_eq!(
+            reducer.jobs_projection().job("bash-out").unwrap().status,
+            JobProjectionStatus::Offline
+        );
+
+        // Resume returns prior next_offset!
+        assert_eq!(reducer.begin_job_follow("bash-out", 2), Some(big_len));
+        // Unfollow clears the output buffer cleanly.
+        assert!(reducer.unfollow_job_output("bash-out"));
+        assert!(reducer.job_output("bash-out").is_none());
+    }
+
+    #[test]
+    fn job_list_status_transitions_running_to_unknown_and_preserves_terminal() {
+        let mut reducer = reducer();
+        let snap = snapshot(
+            &[
+                tool_call(1, "call-live"),
+                job_registered_event(
+                    2,
+                    "bash-live",
+                    "session-1",
+                    "long build",
+                    1_000,
+                    Some(("call-live", "call-live")),
+                ),
+            ],
+            2,
+            None,
+            false,
+            false,
+        );
+        reducer.apply(&snap).expect("apply snapshot");
+
+        let mut terminal_live = live_job_view(
+            "bash-done",
+            None,
+            "finished unowned",
+            JobStatus::Completed,
+            2_000,
+        );
+        // Simulate a stale progress string on a terminal live-only row to verify clearing.
+        terminal_live.progress = Some("99%".to_owned());
+
+        reducer.apply_job_list(vec![
+            live_job_view(
+                "bash-live",
+                Some("session-1"),
+                "long build",
+                JobStatus::Running,
+                1_000,
+            ),
+            live_job_view("bash-unowned", None, "watcher", JobStatus::Running, 1_500),
+            terminal_live,
+        ]);
+        assert!(reducer.begin_job_kill("bash-live"));
+        assert_eq!(
+            reducer.jobs_projection().job("bash-live").unwrap().status,
+            JobProjectionStatus::Stopping
+        );
+        assert_eq!(
+            reducer.jobs_projection().job("bash-done").unwrap().progress,
+            None
+        );
+
+        reducer.apply_job_list_status(Some("job/list stream failed".to_owned()));
+        let jobs = reducer.jobs_projection();
+        assert!(!jobs.job_list_synced);
+        assert_eq!(
+            jobs.job_list_error.as_deref(),
+            Some("job/list stream failed")
+        );
+
+        let live_durable = jobs.job("bash-live").expect("durable job preserved");
+        assert_eq!(live_durable.status, JobProjectionStatus::Unknown);
+        assert!(!live_durable.status.is_stoppable());
+        assert!(!reducer.begin_job_kill("bash-live"));
+
+        let unowned = jobs.job("bash-unowned").expect("unowned job preserved");
+        assert_eq!(unowned.status, JobProjectionStatus::Unknown);
+        assert!(!unowned.status.is_stoppable());
+
+        let done = jobs.job("bash-done").expect("terminal live job preserved");
+        assert_eq!(done.status, JobProjectionStatus::Completed);
+        assert_eq!(done.progress, None);
+    }
+
+    #[test]
+    fn job_follow_correlates_follow_id_and_resets_buffer_when_resume_offset_clamps() {
+        use metis::client::JobChunkChannel;
+
+        let mut reducer = reducer();
+        // Rapid A -> B -> A follow sequence.
+        assert_eq!(reducer.begin_job_follow("job-a", 1), None);
+        assert_eq!(reducer.begin_job_follow("job-b", 2), None);
+        assert_eq!(reducer.begin_job_follow("job-a", 3), None);
+
+        // Stale end and frame from follow_id=1 must NOT clobber active follow_id=3.
+        assert!(!reducer.apply_job_follow_ended(
+            "job-a",
+            1,
+            Some("cancelled old follow".to_owned()),
+        ));
+        assert!(!reducer.apply_job_follow_frame(
+            "job-a",
+            1,
+            &JobFollowFrame::Output {
+                chunks: vec![JobChunk {
+                    at: 0,
+                    text: "stale".to_owned(),
+                    channel: Some(JobChunkChannel::Stdout),
+                    gap_before: false,
+                }],
+                next: 5,
+                lossy: false,
+            },
+        ));
+        let active = reducer.job_output("job-a").expect("active follow buffer");
+        assert!(active.following);
+        assert!(active.error.is_none());
+        assert_eq!(active.text(), "");
+
+        // Active follow_id=3 opens and receives output.
+        let view_a = live_job_view("job-a", Some("session-1"), "cmd a", JobStatus::Running, 100);
+        assert!(reducer.apply_job_follow_frame(
+            "job-a",
+            3,
+            &JobFollowFrame::Opened {
+                job: view_a.clone(),
+                from: 0,
+            },
+        ));
+        assert!(reducer.apply_job_follow_frame(
+            "job-a",
+            3,
+            &JobFollowFrame::Output {
+                chunks: vec![JobChunk {
+                    at: 0,
+                    text: "hello\n".to_owned(),
+                    channel: Some(JobChunkChannel::Stdout),
+                    gap_before: false,
+                }],
+                next: 6,
+                lossy: false,
+            },
+        ));
+        assert_eq!(reducer.job_output("job-a").unwrap().text(), "hello\n");
+
+        // Re-follow resumes from offset 6; if Host clamps/resets to from=0 (< 6),
+        // prior chunks are cleared so incoming output does not duplicate text.
+        assert_eq!(reducer.begin_job_follow("job-a", 4), Some(6));
+        assert!(reducer.apply_job_follow_frame(
+            "job-a",
+            4,
+            &JobFollowFrame::Opened {
+                job: view_a,
+                from: 0,
+            },
+        ));
+        assert!(reducer.job_output("job-a").unwrap().following);
+        assert_eq!(reducer.job_output("job-a").unwrap().text(), "");
+        assert!(reducer.apply_job_follow_frame(
+            "job-a",
+            4,
+            &JobFollowFrame::Output {
+                chunks: vec![JobChunk {
+                    at: 0,
+                    text: "hello\nworld\n".to_owned(),
+                    channel: Some(JobChunkChannel::Stdout),
+                    gap_before: false,
+                }],
+                next: 12,
+                lossy: false,
+            },
+        ));
+        let resumed = reducer.job_output("job-a").unwrap();
+        assert_eq!(resumed.text(), "hello\nworld\n");
+        assert_eq!(resumed.buffered_bytes, 12);
+        assert_eq!(resumed.next_offset, 12);
     }
 }

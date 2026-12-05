@@ -10,7 +10,10 @@ use std::{
     collections::HashMap,
     fmt, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, SystemTime},
 };
@@ -28,9 +31,9 @@ use crate::{
     client::{
         ApprovalOutcome, ApprovalRequest, ClientError, ClientResult, ConfigurableProvider,
         CredentialInfo, DiscoveredModel, DshClient, DshClientConfig, DshStream, HostEvent,
-        HostEvents, ModelCatalog, ModelDiscoveryRequest, ModelSelection, Project,
-        SettingsDescription, SettingsNamespaceView, SettingsPathOp, UserQuestionOutcome,
-        UserQuestionRequest,
+        HostEvents, JobFollowFrame, JobFollowStream, JobKillOutcome, JobListFrame, JobListStream,
+        JobView, ModelCatalog, ModelDiscoveryRequest, ModelSelection, Project, SettingsDescription,
+        SettingsNamespaceView, SettingsPathOp, UserQuestionOutcome, UserQuestionRequest,
     },
     headless::{HostMode, HostState},
     runtime::{DshRuntime, DshRuntimeConfig, DshSupervisor, SUPPORTED_HOST_PROTOCOL},
@@ -950,6 +953,19 @@ pub enum TransportCommand {
     /// Re-fetch the Host's model catalog on this connection without reconnecting
     /// and emit a fresh [`TransportEvent::ModelCatalog`].
     RefreshModelCatalog,
+    /// Open or replace the on-demand `job/follow` stream for `job_id`.
+    FollowJobOutput {
+        job_id: String,
+        follow_id: u64,
+        from: Option<u64>,
+    },
+    /// Cancel any active `job/follow` stream for `job_id` (and matching `follow_id` if given).
+    UnfollowJobOutput {
+        job_id: String,
+        follow_id: Option<u64>,
+    },
+    /// Terminate one background job visible to this session via `job/kill`.
+    KillJob { job_id: String },
 }
 
 /// Ordered transport notifications. Frames retain the Host JSON unchanged.
@@ -964,6 +980,32 @@ pub enum TransportEvent {
     /// The model catalog is read on connect and again on
     /// [`TransportCommand::RefreshModelCatalog`], independently of follow.
     ModelCatalog(ClientResult<ModelCatalog>),
+    /// Whole-set live background job roster for the active session from `job/list`.
+    JobList {
+        jobs: Vec<JobView>,
+    },
+    /// The per-session `job/list` stream ended or failed without interrupting
+    /// `session/follow` or other commands.
+    JobListStatus {
+        error: Option<ClientError>,
+    },
+    /// One frame from the active on-demand `job/follow` stream.
+    JobFollowFrame {
+        job_id: String,
+        follow_id: u64,
+        frame: JobFollowFrame,
+    },
+    /// The active on-demand `job/follow` stream ended (naturally, on replace/unfollow, or on error).
+    JobFollowEnded {
+        job_id: String,
+        follow_id: u64,
+        error: Option<ClientError>,
+    },
+    /// Receipt from `job/kill` for `job_id`.
+    JobKillResult {
+        job_id: String,
+        outcome: JobKillOutcome,
+    },
     /// Host acknowledgment. A new selected prompt also carries its admission cut.
     PromptAccepted {
         request_id: String,
@@ -1003,6 +1045,7 @@ pub struct SessionTransport {
     wake: Option<mpsc::Receiver<()>>,
     close: watch::Sender<bool>,
     thread: Option<thread::JoinHandle<()>>,
+    next_job_follow_id: AtomicU64,
 }
 
 impl SessionTransport {
@@ -1072,6 +1115,7 @@ impl SessionTransport {
             wake: Some(wake_receiver),
             close: close_sender,
             thread: Some(thread),
+            next_job_follow_id: AtomicU64::new(0),
         }
     }
 
@@ -1123,6 +1167,53 @@ impl SessionTransport {
     ) -> ClientResult<()> {
         self.commands
             .try_send(TransportCommand::AnswerUserQuestion { request, outcome })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
+            })
+    }
+
+    /// Open or replace the active on-demand `job/follow` stream for `job_id`.
+    pub fn follow_job_output(
+        &self,
+        job_id: impl Into<String>,
+        from: Option<u64>,
+    ) -> ClientResult<()> {
+        let follow_id = self
+            .next_job_follow_id
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        self.commands
+            .try_send(TransportCommand::FollowJobOutput {
+                job_id: job_id.into(),
+                follow_id,
+                from,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
+            })
+    }
+
+    /// Cancel any active on-demand `job/follow` stream for `job_id`.
+    pub fn unfollow_job_output(&self, job_id: impl Into<String>) -> ClientResult<()> {
+        self.commands
+            .try_send(TransportCommand::UnfollowJobOutput {
+                job_id: job_id.into(),
+                follow_id: None,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
+            })
+    }
+
+    /// Request human cancellation of `job_id` via `job/kill`.
+    pub fn kill_job(&self, job_id: impl Into<String>) -> ClientResult<()> {
+        self.commands
+            .try_send(TransportCommand::KillJob {
+                job_id: job_id.into(),
+            })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
                 mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
@@ -1219,11 +1310,63 @@ async fn closed(close: &mut watch::Receiver<bool>) {
     }
 }
 
+trait JobListFrameStream: Send + 'static {
+    fn next(
+        &mut self,
+    ) -> impl std::future::Future<Output = ClientResult<Option<JobListFrame>>> + Send;
+    fn cancel(&mut self);
+}
+
+impl JobListFrameStream for JobListStream {
+    async fn next(&mut self) -> ClientResult<Option<JobListFrame>> {
+        JobListStream::next(self).await
+    }
+
+    fn cancel(&mut self) {
+        JobListStream::cancel(self);
+    }
+}
+
+trait JobFollowFrameStream: Send + 'static {
+    fn next(
+        &mut self,
+    ) -> impl std::future::Future<Output = ClientResult<Option<JobFollowFrame>>> + Send;
+    fn cancel(&mut self);
+}
+
+impl JobFollowFrameStream for JobFollowStream {
+    async fn next(&mut self) -> ClientResult<Option<JobFollowFrame>> {
+        JobFollowStream::next(self).await
+    }
+
+    fn cancel(&mut self) {
+        JobFollowStream::cancel(self);
+    }
+}
+
 /// The RPC surface the command worker needs; tests substitute a scripted
 /// implementation instead of standing up a fake Host.
 trait SessionCommands: Send + Sync + 'static {
+    type JobList: JobListFrameStream;
+    type JobFollow: JobFollowFrameStream;
+
     fn model_catalog(&self)
     -> impl std::future::Future<Output = ClientResult<ModelCatalog>> + Send;
+    fn open_job_list(
+        &self,
+        session_id: &str,
+    ) -> impl std::future::Future<Output = ClientResult<Self::JobList>> + Send;
+    fn open_job_follow(
+        &self,
+        session_id: Option<&str>,
+        job_id: &str,
+        from: Option<u64>,
+    ) -> impl std::future::Future<Output = ClientResult<Self::JobFollow>> + Send;
+    fn kill_job(
+        &self,
+        session_id: &str,
+        job_id: &str,
+    ) -> impl std::future::Future<Output = ClientResult<JobKillOutcome>> + Send;
     fn prompt(
         &self,
         session_id: &str,
@@ -1259,8 +1402,28 @@ trait SessionCommands: Send + Sync + 'static {
 }
 
 impl SessionCommands for DshClient {
+    type JobList = JobListStream;
+    type JobFollow = JobFollowStream;
+
     async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
         DshClient::model_catalog(self).await
+    }
+
+    async fn open_job_list(&self, session_id: &str) -> ClientResult<JobListStream> {
+        DshClient::open_job_list(self, session_id).await
+    }
+
+    async fn open_job_follow(
+        &self,
+        session_id: Option<&str>,
+        job_id: &str,
+        from: Option<u64>,
+    ) -> ClientResult<JobFollowStream> {
+        DshClient::open_job_follow(self, session_id, job_id, from).await
+    }
+
+    async fn kill_job(&self, session_id: &str, job_id: &str) -> ClientResult<JobKillOutcome> {
+        DshClient::kill_job(self, session_id, job_id).await
     }
 
     async fn prompt(
@@ -1420,6 +1583,19 @@ async fn close_with_reason(outbox: &Outbox, close: &mut watch::Receiver<bool>, e
         .await;
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct JobFollowState {
+    generation: u64,
+    target: Option<JobFollowTarget>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct JobFollowTarget {
+    job_id: String,
+    follow_id: u64,
+    from: Option<u64>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     auth_url: &str,
@@ -1445,12 +1621,14 @@ async fn run(
     };
     let (rpc_sender, rpc_receiver) = mpsc::channel(COMMAND_CAPACITY);
     let (refresh_tx, refresh_rx) = watch::channel(0u64);
+    let (job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
     let worker = tokio::spawn(run_worker(
         opened.client,
         session_id.to_owned(),
         rpc_receiver,
         refresh_rx,
         host_refresh,
+        job_follow_rx,
         outbox.clone(),
         close.clone(),
     ));
@@ -1460,6 +1638,7 @@ async fn run(
         commands,
         rpc_sender.clone(),
         refresh_tx,
+        job_follow_tx,
         outbox,
         &mut close,
     )
@@ -1472,12 +1651,14 @@ async fn run(
 
 /// Forward frames, events, and commands without ever awaiting an RPC: command
 /// execution lives only in the worker, by ownership.
+#[allow(clippy::too_many_arguments)]
 async fn pump<F: FrameStream, E: EventStream>(
     mut follow: F,
     mut host_events: Option<E>,
     mut commands: mpsc::Receiver<TransportCommand>,
     rpc_sender: mpsc::Sender<TransportCommand>,
     refresh_catalog: watch::Sender<u64>,
+    job_follow: watch::Sender<JobFollowState>,
     outbox: &Outbox,
     close: &mut watch::Receiver<bool>,
 ) -> Option<ClientError> {
@@ -1486,53 +1667,15 @@ async fn pump<F: FrameStream, E: EventStream>(
             command = commands.recv() => {
                 match command {
                     None => break None,
-                    // Coalesce catalog refreshes directly into the watch channel so
-                    // they never wait behind slow RPCs or fail with CommandQueueFull.
-                    Some(TransportCommand::RefreshModelCatalog) => {
-                        refresh_catalog.send_modify(|version| *version = version.wrapping_add(1));
-                    }
                     Some(command) => {
-                        if let Err(full) = rpc_sender.try_send(command) {
-                            let error = ClientError::CommandQueueFull;
-                            let event = match full.into_inner() {
-                                TransportCommand::Prompt { request_id, .. } => {
-                                    TransportEvent::CommandFailed {
-                                        operation: "prompt submission",
-                                        error,
-                                        request_id: Some(request_id),
-                                    }
-                                }
-                                TransportCommand::Answer { .. } => TransportEvent::CommandFailed {
-                                    operation: "$events/result",
-                                    error,
-                                    request_id: None,
-                                },
-                                TransportCommand::AnswerUserQuestion { request, .. } => {
-                                    TransportEvent::CommandFailed {
-                                        operation: "$events/result",
-                                        error,
-                                        request_id: Some(request.event_id),
-                                    }
-                                }
-                                TransportCommand::Cancel => TransportEvent::CommandFailed {
-                                    operation: "session/cancel",
-                                    error,
-                                    request_id: None,
-                                },
-                                TransportCommand::GitDiff { request_id, .. } => {
-                                    TransportEvent::GitDiff { request_id, result: Err(error) }
-                                }
-                                TransportCommand::SessionPage { reply, .. } => {
-                                    let _ = reply.send(Err(error));
-                                    continue;
-                                }
-                                TransportCommand::RefreshModelCatalog => {
-                                    unreachable!("RefreshModelCatalog is handled via refresh_catalog")
-                                }
-                            };
-                            if outbox.publish(event, close).await.is_err() {
-                                break None;
-                            }
+                        if let Some(overflow) = route_pump_command(
+                            command,
+                            &rpc_sender,
+                            &refresh_catalog,
+                            &job_follow,
+                        ) && outbox.publish(overflow, close).await.is_err()
+                        {
+                            break None;
                         }
                     }
                 }
@@ -1573,6 +1716,103 @@ async fn pump<F: FrameStream, E: EventStream>(
     reason
 }
 
+fn route_pump_command(
+    command: TransportCommand,
+    rpc_sender: &mpsc::Sender<TransportCommand>,
+    refresh_catalog: &watch::Sender<u64>,
+    job_follow: &watch::Sender<JobFollowState>,
+) -> Option<TransportEvent> {
+    match command {
+        // Coalesce catalog refreshes directly into the watch channel so
+        // they never wait behind slow RPCs or fail with CommandQueueFull.
+        TransportCommand::RefreshModelCatalog => {
+            refresh_catalog.send_modify(|version| *version = version.wrapping_add(1));
+            None
+        }
+        // Route job/follow stream switches independently of unary RPCs so
+        // inspecting or collapsing a job never stalls behind a slow prompt/diff.
+        TransportCommand::FollowJobOutput {
+            job_id,
+            follow_id,
+            from,
+        } => {
+            job_follow.send_modify(|state| {
+                state.generation = state.generation.wrapping_add(1);
+                state.target = Some(JobFollowTarget {
+                    job_id,
+                    follow_id,
+                    from,
+                });
+            });
+            None
+        }
+        TransportCommand::UnfollowJobOutput { job_id, follow_id } => {
+            job_follow.send_if_modified(|state| {
+                if state.target.as_ref().is_some_and(|target| {
+                    target.job_id == job_id && follow_id.is_none_or(|id| target.follow_id == id)
+                }) {
+                    state.generation = state.generation.wrapping_add(1);
+                    state.target = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            None
+        }
+        other => {
+            let Err(full) = rpc_sender.try_send(other) else {
+                return None;
+            };
+            let error = ClientError::CommandQueueFull;
+            match full.into_inner() {
+                TransportCommand::Prompt { request_id, .. } => {
+                    Some(TransportEvent::CommandFailed {
+                        operation: "prompt submission",
+                        error,
+                        request_id: Some(request_id),
+                    })
+                }
+                TransportCommand::Answer { .. } => Some(TransportEvent::CommandFailed {
+                    operation: "$events/result",
+                    error,
+                    request_id: None,
+                }),
+                TransportCommand::AnswerUserQuestion { request, .. } => {
+                    Some(TransportEvent::CommandFailed {
+                        operation: "$events/result",
+                        error,
+                        request_id: Some(request.event_id),
+                    })
+                }
+                TransportCommand::Cancel => Some(TransportEvent::CommandFailed {
+                    operation: "session/cancel",
+                    error,
+                    request_id: None,
+                }),
+                TransportCommand::KillJob { job_id } => Some(TransportEvent::CommandFailed {
+                    operation: "job/kill",
+                    error,
+                    request_id: Some(job_id),
+                }),
+                TransportCommand::GitDiff { request_id, .. } => Some(TransportEvent::GitDiff {
+                    request_id,
+                    result: Err(error),
+                }),
+                TransportCommand::SessionPage { reply, .. } => {
+                    let _ = reply.send(Err(error));
+                    None
+                }
+                TransportCommand::RefreshModelCatalog
+                | TransportCommand::FollowJobOutput { .. }
+                | TransportCommand::UnfollowJobOutput { .. } => {
+                    unreachable!("watch-routed commands never enter rpc_sender")
+                }
+            }
+        }
+    }
+}
+
 /// Abort in-flight work so a slow RPC cannot delay shutdown, then wait for
 /// the worker to release the client.
 async fn shutdown_worker(
@@ -1584,17 +1824,22 @@ async fn shutdown_worker(
     let _ = worker.await;
 }
 
-/// Model discovery can wait on providers while history, Git and approval actions proceed.
+/// Model discovery and background job observation run concurrently with unary
+/// commands so neither blocks prompts, approvals, questions, or Git diffs.
+#[allow(clippy::too_many_arguments)]
 async fn run_worker<C: SessionCommands>(
     client: C,
     session_id: String,
     commands: mpsc::Receiver<TransportCommand>,
     local_refresh: watch::Receiver<u64>,
     host_refresh: Option<watch::Receiver<u64>>,
+    job_follow: watch::Receiver<JobFollowState>,
     outbox: Outbox,
     mut close: watch::Receiver<bool>,
 ) {
     let mut catalog_close = close.clone();
+    let mut job_list_close = close.clone();
+    let mut job_follow_close = close.clone();
     {
         let work = run_commands(&client, &session_id, commands, &outbox, &mut close);
         let catalog = run_catalog_loop(
@@ -1604,15 +1849,230 @@ async fn run_worker<C: SessionCommands>(
             &outbox,
             &mut catalog_close,
         );
+        let job_list = run_job_list_loop(&client, &session_id, &outbox, &mut job_list_close);
+        let job_follow = run_job_follow_loop(
+            &client,
+            &session_id,
+            job_follow,
+            &outbox,
+            &mut job_follow_close,
+        );
         tokio::select! {
             () = work => {},
             () = catalog => {},
+            () = job_list => {},
+            () = job_follow => {},
         }
     }
     tokio::select! {
         () = client.close() => {}
         () = closed(&mut close) => {}
     }
+}
+
+/// Maintain the per-session `job/list` stream independently of `session/follow`.
+/// Stream failures surface honestly as [`TransportEvent::JobListStatus`] without
+/// terminating the worker or interrupting the session follow stream.
+async fn run_job_list_loop<C: SessionCommands>(
+    client: &C,
+    session_id: &str,
+    outbox: &Outbox,
+    close: &mut watch::Receiver<bool>,
+) {
+    let mut stream = match tokio::select! {
+        result = client.open_job_list(session_id) => result,
+        () = closed(close) => return,
+    } {
+        Ok(stream) => stream,
+        Err(error) => {
+            if outbox
+                .publish(TransportEvent::JobListStatus { error: Some(error) }, close)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            closed(close).await;
+            return;
+        }
+    };
+    let end_error = loop {
+        let next = tokio::select! {
+            frame = stream.next() => frame,
+            () = closed(close) => {
+                stream.cancel();
+                return;
+            }
+        };
+        match next {
+            Ok(Some(JobListFrame::Rows { jobs })) => {
+                if outbox
+                    .publish(TransportEvent::JobList { jobs }, close)
+                    .await
+                    .is_err()
+                {
+                    stream.cancel();
+                    return;
+                }
+            }
+            Ok(None) => break None,
+            Err(error) => break Some(error),
+        }
+    };
+    stream.cancel();
+    if outbox
+        .publish(TransportEvent::JobListStatus { error: end_error }, close)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    closed(close).await;
+}
+
+/// Drive at most one on-demand `job/follow` stream at a time. Switching targets
+/// or unfollowing cancels the previous stream immediately so idle sessions and
+/// collapsed jobs carry zero output-stream overhead.
+async fn run_job_follow_loop<C: SessionCommands>(
+    client: &C,
+    session_id: &str,
+    mut watch: watch::Receiver<JobFollowState>,
+    outbox: &Outbox,
+    close: &mut watch::Receiver<bool>,
+) {
+    let mut seen_generation = 0u64;
+    loop {
+        let state = watch.borrow_and_update().clone();
+        let target = if state.generation == seen_generation {
+            tokio::select! {
+                () = closed(close) => return,
+                changed = watch.changed() => {
+                    if changed.is_err() {
+                        closed(close).await;
+                        return;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            seen_generation = state.generation;
+            state.target
+        };
+        let Some(target) = target else {
+            continue;
+        };
+        if !follow_one_job(client, session_id, target, &mut watch, outbox, close).await {
+            return;
+        }
+    }
+}
+
+async fn follow_one_job<C: SessionCommands>(
+    client: &C,
+    session_id: &str,
+    target: JobFollowTarget,
+    watch: &mut watch::Receiver<JobFollowState>,
+    outbox: &Outbox,
+    close: &mut watch::Receiver<bool>,
+) -> bool {
+    let job_id = target.job_id;
+    let follow_id = target.follow_id;
+    let opened = {
+        let open = client.open_job_follow(Some(session_id), &job_id, target.from);
+        tokio::pin!(open);
+        tokio::select! {
+            biased;
+            () = closed(close) => return false,
+            changed = watch.changed() => {
+                if changed.is_err() {
+                    closed(close).await;
+                    return false;
+                }
+                None
+            }
+            result = &mut open => Some(result),
+        }
+    };
+    let mut stream = match opened {
+        None => {
+            return outbox
+                .publish(
+                    TransportEvent::JobFollowEnded {
+                        job_id,
+                        follow_id,
+                        error: None,
+                    },
+                    close,
+                )
+                .await
+                .is_ok();
+        }
+        Some(Ok(stream)) => stream,
+        Some(Err(error)) => {
+            return outbox
+                .publish(
+                    TransportEvent::JobFollowEnded {
+                        job_id,
+                        follow_id,
+                        error: Some(error),
+                    },
+                    close,
+                )
+                .await
+                .is_ok();
+        }
+    };
+
+    let end_error = loop {
+        tokio::select! {
+            biased;
+            () = closed(close) => {
+                stream.cancel();
+                return false;
+            }
+            changed = watch.changed() => {
+                stream.cancel();
+                if changed.is_err() {
+                    closed(close).await;
+                    return false;
+                }
+                break None;
+            }
+            next = stream.next() => match next {
+                Ok(Some(frame)) => {
+                    if outbox
+                        .publish(
+                            TransportEvent::JobFollowFrame {
+                                job_id: job_id.clone(),
+                                follow_id,
+                                frame,
+                            },
+                            close,
+                        )
+                        .await
+                        .is_err()
+                    {
+                        stream.cancel();
+                        return false;
+                    }
+                }
+                Ok(None) => break None,
+                Err(error) => break Some(error),
+            }
+        }
+    };
+    stream.cancel();
+    outbox
+        .publish(
+            TransportEvent::JobFollowEnded {
+                job_id,
+                follow_id,
+                error: end_error,
+            },
+            close,
+        )
+        .await
+        .is_ok()
 }
 
 /// Resolves when either the per-transport or Host-shared refresh counter
@@ -1741,6 +2201,16 @@ async fn run_commands<C: SessionCommands>(
                         request_id: None,
                     }
                 }),
+                TransportCommand::KillJob { job_id } => {
+                    Some(match client.kill_job(session_id, &job_id).await {
+                        Ok(outcome) => TransportEvent::JobKillResult { job_id, outcome },
+                        Err(error) => TransportEvent::CommandFailed {
+                            operation: "job/kill",
+                            error,
+                            request_id: Some(job_id),
+                        },
+                    })
+                }
                 TransportCommand::GitDiff {
                     request_id,
                     project_id,
@@ -1760,7 +2230,9 @@ async fn run_commands<C: SessionCommands>(
                     );
                     None
                 }
-                TransportCommand::RefreshModelCatalog => None,
+                TransportCommand::RefreshModelCatalog
+                | TransportCommand::FollowJobOutput { .. }
+                | TransportCommand::UnfollowJobOutput { .. } => None,
             };
         if let Some(event) = event
             && outbox.publish(event, close).await.is_err()
@@ -1934,9 +2406,54 @@ mod tests {
         }
     }
 
+    struct PendingJobList;
+    impl JobListFrameStream for PendingJobList {
+        async fn next(&mut self) -> ClientResult<Option<JobListFrame>> {
+            std::future::pending().await
+        }
+        fn cancel(&mut self) {}
+    }
+
+    struct PendingJobFollow;
+    impl JobFollowFrameStream for PendingJobFollow {
+        async fn next(&mut self) -> ClientResult<Option<JobFollowFrame>> {
+            std::future::pending().await
+        }
+        fn cancel(&mut self) {}
+    }
+
     impl SessionCommands for FakeCommands {
+        type JobList = PendingJobList;
+        type JobFollow = PendingJobFollow;
+
         async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
             std::future::pending().await
+        }
+
+        async fn open_job_list(&self, _session_id: &str) -> ClientResult<PendingJobList> {
+            std::future::pending().await
+        }
+
+        async fn open_job_follow(
+            &self,
+            _session_id: Option<&str>,
+            _job_id: &str,
+            _from: Option<u64>,
+        ) -> ClientResult<PendingJobFollow> {
+            std::future::pending().await
+        }
+
+        fn kill_job(
+            &self,
+            _session_id: &str,
+            job_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<JobKillOutcome>> + Send {
+            self.state
+                .lock()
+                .expect("fake state")
+                .calls
+                .push(format!("kill-job:{job_id}"));
+            std::future::ready(Ok(JobKillOutcome::Requested))
         }
 
         fn prompt(
@@ -2089,6 +2606,7 @@ mod tests {
         commands.answer_error = true;
         let (command_sender, command_receiver) = mpsc::channel(8);
         let (_refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (_job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
         let (outbox, mut events, _wake) = outbox_channels(8);
         let (_close_sender, close) = watch::channel(false);
         let worker = tokio::spawn(run_worker(
@@ -2097,6 +2615,7 @@ mod tests {
             command_receiver,
             refresh_rx,
             None,
+            job_follow_rx,
             outbox,
             close,
         ));
@@ -2142,6 +2661,7 @@ mod tests {
         let (commands, state) = FakeCommands::recording();
         let (command_sender, command_receiver) = mpsc::channel(2);
         let (_refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (_job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
         let (outbox, mut events, _wake) = outbox_channels(2);
         let (_close_sender, close) = watch::channel(false);
         let worker = tokio::spawn(run_worker(
@@ -2150,6 +2670,7 @@ mod tests {
             command_receiver,
             refresh_rx,
             None,
+            job_follow_rx,
             outbox,
             close,
         ));
@@ -2179,6 +2700,7 @@ mod tests {
         let (commands, state) = FakeCommands::recording();
         let (command_sender, command_receiver) = mpsc::channel(2);
         let (_refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (_job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
         let (outbox, mut events, _wake) = outbox_channels(2);
         let (_close_sender, close) = watch::channel(false);
         let worker = tokio::spawn(run_worker(
@@ -2187,6 +2709,7 @@ mod tests {
             command_receiver,
             refresh_rx,
             None,
+            job_follow_rx,
             outbox,
             close,
         ));
@@ -2223,6 +2746,7 @@ mod tests {
         let (command_sender, command_receiver) = mpsc::channel(32);
         let (rpc_sender, rpc_receiver) = mpsc::channel(COMMAND_CAPACITY);
         let (refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
         let shutdown_sender = rpc_sender.clone();
         let (outbox, mut events, _wake) = outbox_channels(64);
         let (_close_sender, close) = watch::channel(false);
@@ -2232,6 +2756,7 @@ mod tests {
             rpc_receiver,
             refresh_rx,
             None,
+            job_follow_rx,
             outbox.clone(),
             close.clone(),
         ));
@@ -2247,6 +2772,7 @@ mod tests {
                 command_receiver,
                 rpc_sender,
                 refresh_tx,
+                job_follow_tx,
                 &pump_outbox,
                 &mut pump_close,
             )
@@ -2300,6 +2826,7 @@ mod tests {
         let (commands, state) = FakeCommands::recording();
         let (command_sender, command_receiver) = mpsc::channel(2);
         let (_refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (_job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
         let (outbox, mut events, _wake) = outbox_channels(2);
         let (_close_sender, close) = watch::channel(false);
         let worker = tokio::spawn(run_worker(
@@ -2308,6 +2835,7 @@ mod tests {
             command_receiver,
             refresh_rx,
             None,
+            job_follow_rx,
             outbox,
             close,
         ));
@@ -2330,6 +2858,7 @@ mod tests {
         let (command_sender, command_receiver) = mpsc::channel(32);
         let (rpc_sender, rpc_receiver) = mpsc::channel(COMMAND_CAPACITY);
         let (refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
         let shutdown_sender = rpc_sender.clone();
         let (outbox, mut events, _wake) = outbox_channels(64);
         let (_close_sender, close) = watch::channel(false);
@@ -2339,6 +2868,7 @@ mod tests {
             rpc_receiver,
             refresh_rx,
             None,
+            job_follow_rx,
             outbox.clone(),
             close.clone(),
         ));
@@ -2354,6 +2884,7 @@ mod tests {
                 command_receiver,
                 rpc_sender,
                 refresh_tx,
+                job_follow_tx,
                 &pump_outbox,
                 &mut pump_close,
             )
@@ -2911,6 +3442,9 @@ mod tests {
     }
 
     impl SessionCommands for RefreshingCommands {
+        type JobList = PendingJobList;
+        type JobFollow = PendingJobFollow;
+
         async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
             let call_index = {
                 let mut count = self.catalog_calls.lock().expect("catalog calls lock");
@@ -2926,6 +3460,27 @@ mod tests {
                 return Ok(Self::catalog_for("initial-model-1"));
             }
             Ok(Self::catalog_for(&format!("refreshed-model-{call_index}")))
+        }
+
+        async fn open_job_list(&self, _session_id: &str) -> ClientResult<PendingJobList> {
+            std::future::pending().await
+        }
+
+        async fn open_job_follow(
+            &self,
+            _session_id: Option<&str>,
+            _job_id: &str,
+            _from: Option<u64>,
+        ) -> ClientResult<PendingJobFollow> {
+            std::future::pending().await
+        }
+
+        fn kill_job(
+            &self,
+            _session_id: &str,
+            _job_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<JobKillOutcome>> + Send {
+            std::future::ready(Ok(JobKillOutcome::Requested))
         }
 
         fn prompt(
@@ -3032,6 +3587,7 @@ mod tests {
         let shutdown_sender = rpc_sender.clone();
         let (refresh_tx, refresh_rx) = watch::channel(0u64);
         let (host_refresh_tx, host_refresh_rx) = watch::channel(0u64);
+        let (job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
         let (outbox, mut events, _wake) = outbox_channels(8);
         let (_close_sender, close) = watch::channel(false);
         let worker = tokio::spawn(run_worker(
@@ -3040,6 +3596,7 @@ mod tests {
             rpc_receiver,
             refresh_rx,
             Some(host_refresh_rx),
+            job_follow_rx,
             outbox.clone(),
             close.clone(),
         ));
@@ -3054,6 +3611,7 @@ mod tests {
                 command_receiver,
                 rpc_sender,
                 refresh_tx,
+                job_follow_tx,
                 &pump_outbox,
                 &mut pump_close,
             )
@@ -3125,6 +3683,7 @@ mod tests {
         let (command_sender, command_receiver) = mpsc::channel(32);
         let (rpc_sender, rpc_receiver) = mpsc::channel(COMMAND_CAPACITY);
         let (refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
         let shutdown_sender = rpc_sender.clone();
         let (outbox, mut events, _wake) = outbox_channels(64);
         let (_close_sender, close) = watch::channel(false);
@@ -3134,6 +3693,7 @@ mod tests {
             rpc_receiver,
             refresh_rx,
             None,
+            job_follow_rx,
             outbox.clone(),
             close.clone(),
         ));
@@ -3149,6 +3709,7 @@ mod tests {
                 command_receiver,
                 rpc_sender,
                 refresh_tx,
+                job_follow_tx,
                 &pump_outbox,
                 &mut pump_close,
             )
@@ -3230,6 +3791,7 @@ mod tests {
         let (outbox, mut events, _wake) = outbox_channels(8);
         let (command_sender, command_receiver) = mpsc::channel(8);
         let (_local_refresh_tx, local_refresh_rx) = watch::channel(0);
+        let (_job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
         let (_close_sender, close_receiver) = watch::channel(false);
 
         let worker = tokio::spawn(run_worker(
@@ -3238,6 +3800,7 @@ mod tests {
             command_receiver,
             local_refresh_rx,
             None,
+            job_follow_rx,
             outbox,
             close_receiver,
         ));
@@ -3348,6 +3911,7 @@ mod tests {
             .try_send(prompt("blocker"))
             .expect("fill rpc queue");
         let (refresh_tx, _refresh_rx) = watch::channel(0);
+        let (job_follow_tx, _job_follow_rx) = watch::channel(JobFollowState::default());
         let (_close_sender, mut close_receiver) = watch::channel(false);
 
         let pump_task = tokio::spawn(async move {
@@ -3361,6 +3925,7 @@ mod tests {
                 command_receiver,
                 rpc_sender,
                 refresh_tx,
+                job_follow_tx,
                 &outbox,
                 &mut close_receiver,
             )
@@ -3393,5 +3958,574 @@ mod tests {
             } if id == "uq-timed"
         ));
         let _ = pump_task.await;
+    }
+
+    struct ScriptedJobListStream {
+        frames: VecDeque<ClientResult<Option<JobListFrame>>>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl JobListFrameStream for ScriptedJobListStream {
+        async fn next(&mut self) -> ClientResult<Option<JobListFrame>> {
+            match self.frames.pop_front() {
+                Some(item) => item,
+                None => std::future::pending().await,
+            }
+        }
+
+        fn cancel(&mut self) {
+            self.cancelled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct ScriptedJobFollowStream {
+        frames: VecDeque<ClientResult<Option<JobFollowFrame>>>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl JobFollowFrameStream for ScriptedJobFollowStream {
+        async fn next(&mut self) -> ClientResult<Option<JobFollowFrame>> {
+            match self.frames.pop_front() {
+                Some(item) => item,
+                None => std::future::pending().await,
+            }
+        }
+
+        fn cancel(&mut self) {
+            self.cancelled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Default)]
+    struct JobCommandsState {
+        list_open_result: Option<ClientResult<ScriptedJobListStream>>,
+        follow_opens: Vec<(Option<String>, String, Option<u64>)>,
+        follow_streams: VecDeque<ClientResult<ScriptedJobFollowStream>>,
+        kill_results: VecDeque<ClientResult<JobKillOutcome>>,
+        calls: Vec<String>,
+        closed: bool,
+    }
+
+    struct FakeJobCommands {
+        state: Arc<Mutex<JobCommandsState>>,
+    }
+
+    impl FakeJobCommands {
+        fn new(state: JobCommandsState) -> (Self, Arc<Mutex<JobCommandsState>>) {
+            let state = Arc::new(Mutex::new(state));
+            (
+                Self {
+                    state: Arc::clone(&state),
+                },
+                state,
+            )
+        }
+    }
+
+    impl SessionCommands for FakeJobCommands {
+        type JobList = ScriptedJobListStream;
+        type JobFollow = ScriptedJobFollowStream;
+
+        async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
+            std::future::pending().await
+        }
+
+        fn open_job_list(
+            &self,
+            session_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<ScriptedJobListStream>> + Send {
+            let mut guard = self.state.lock().expect("job commands state");
+            guard.calls.push(format!("job/list:{session_id}"));
+            std::future::ready(guard.list_open_result.take().unwrap_or_else(|| {
+                Ok(ScriptedJobListStream {
+                    frames: VecDeque::new(),
+                    cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                })
+            }))
+        }
+
+        fn open_job_follow(
+            &self,
+            session_id: Option<&str>,
+            job_id: &str,
+            from: Option<u64>,
+        ) -> impl std::future::Future<Output = ClientResult<ScriptedJobFollowStream>> + Send
+        {
+            let mut guard = self.state.lock().expect("job commands state");
+            guard
+                .follow_opens
+                .push((session_id.map(str::to_owned), job_id.to_owned(), from));
+            std::future::ready(
+                guard
+                    .follow_streams
+                    .pop_front()
+                    .unwrap_or_else(|| Err(ClientError::Protocol("no scripted follow stream"))),
+            )
+        }
+
+        fn kill_job(
+            &self,
+            session_id: &str,
+            job_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<JobKillOutcome>> + Send {
+            let mut guard = self.state.lock().expect("job commands state");
+            guard.calls.push(format!("job/kill:{session_id}:{job_id}"));
+            std::future::ready(
+                guard
+                    .kill_results
+                    .pop_front()
+                    .unwrap_or(Ok(JobKillOutcome::Requested)),
+            )
+        }
+
+        fn prompt(
+            &self,
+            _session_id: &str,
+            request_id: &str,
+            _text: &str,
+            _selection: Option<&ModelSelection>,
+        ) -> impl std::future::Future<Output = ClientResult<Option<i64>>> + Send {
+            self.state
+                .lock()
+                .expect("job commands state")
+                .calls
+                .push(format!("prompt:{request_id}"));
+            std::future::ready(Ok(None))
+        }
+
+        fn answer(
+            &self,
+            _request: &ApprovalRequest,
+            _outcome: ApprovalOutcome,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn answer_user_question(
+            &self,
+            _request: &UserQuestionRequest,
+            _outcome: &UserQuestionOutcome,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn cancel(
+            &self,
+            _session_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn git_diff(
+            &self,
+            _project_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<String>> + Send {
+            std::future::ready(Ok(String::new()))
+        }
+
+        fn session_page(
+            &self,
+            _session_id: &str,
+            through_seq: i64,
+            _before_seq: Option<i64>,
+        ) -> impl std::future::Future<Output = ClientResult<Value>> + Send {
+            std::future::ready(Ok(
+                json!({ "cursor": through_seq, "hasMore": false, "records": [] }),
+            ))
+        }
+
+        fn close(self) -> impl std::future::Future<Output = ()> + Send {
+            self.state.lock().expect("job commands state").closed = true;
+            std::future::ready(())
+        }
+    }
+
+    fn sample_job_view(id: &str, status: crate::client::JobStatus) -> JobView {
+        JobView {
+            id: id.to_owned(),
+            kind: "bash".to_owned(),
+            label: format!("cmd {id}"),
+            owner: Some("session-1".to_owned()),
+            output_limit_bytes: None,
+            status,
+            progress: None,
+            detail: None,
+            started_at: 1000,
+            finished_at: status.is_terminal().then_some(2000),
+            output: crate::client::JobOutputMeta::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn job_list_streams_rows_and_isolates_errors_from_commands_and_follow() {
+        use crate::client::JobStatus;
+
+        let list_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (commands, state) = FakeJobCommands::new(JobCommandsState {
+            list_open_result: Some(Ok(ScriptedJobListStream {
+                frames: VecDeque::from([
+                    Ok(Some(JobListFrame::Rows {
+                        jobs: vec![sample_job_view("bash-1", JobStatus::Running)],
+                    })),
+                    Err(ClientError::Protocol("simulated job/list failure")),
+                ]),
+                cancelled: Arc::clone(&list_cancelled),
+            })),
+            ..Default::default()
+        });
+
+        let (command_sender, command_receiver) = mpsc::channel(8);
+        let (_refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (_job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
+        let (outbox, mut events, _wake) = outbox_channels(16);
+        let (_close_sender, close) = watch::channel(false);
+
+        let worker = tokio::spawn(run_worker(
+            commands,
+            "session-1".to_owned(),
+            command_receiver,
+            refresh_rx,
+            None,
+            job_follow_rx,
+            outbox,
+            close,
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("job/list rows arrive")
+            .expect("rows event");
+        assert!(matches!(
+            first,
+            TransportEvent::JobList { ref jobs } if jobs.len() == 1 && jobs[0].id == "bash-1"
+        ));
+
+        let second = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("job/list error status arrives")
+            .expect("status event");
+        assert!(matches!(
+            second,
+            TransportEvent::JobListStatus {
+                error: Some(ClientError::Protocol("simulated job/list failure"))
+            }
+        ));
+        assert!(list_cancelled.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Even after job/list failed, unary commands continue to execute on the live worker.
+        command_sender
+            .send(prompt("after-list-error"))
+            .await
+            .expect("send prompt after job/list error");
+        let third = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("prompt succeeds despite job/list failure")
+            .expect("prompt event");
+        assert!(matches!(
+            third,
+            TransportEvent::PromptAccepted { ref request_id, .. } if request_id == "after-list-error"
+        ));
+
+        drop(command_sender);
+        worker.await.expect("worker exits cleanly");
+        assert!(state.lock().expect("state").closed);
+    }
+
+    async fn recv_job_event(events: &mut mpsc::Receiver<TransportEvent>) -> TransportEvent {
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("job transport event arrives")
+            .expect("job transport event")
+    }
+
+    fn scripted_follow_streams(
+        first_cancelled: Arc<std::sync::atomic::AtomicBool>,
+        second_cancelled: Arc<std::sync::atomic::AtomicBool>,
+    ) -> VecDeque<ClientResult<ScriptedJobFollowStream>> {
+        use crate::client::{JobChunk, JobChunkChannel, JobStatus};
+
+        VecDeque::from([
+            Ok(ScriptedJobFollowStream {
+                frames: VecDeque::from([
+                    Ok(Some(JobFollowFrame::Opened {
+                        job: sample_job_view("bash-1", JobStatus::Running),
+                        from: 0,
+                    })),
+                    Ok(Some(JobFollowFrame::Output {
+                        chunks: vec![JobChunk {
+                            at: 0,
+                            text: "first\n".to_owned(),
+                            channel: Some(JobChunkChannel::Stdout),
+                            gap_before: false,
+                        }],
+                        next: 6,
+                        lossy: false,
+                    })),
+                ]),
+                cancelled: first_cancelled,
+            }),
+            Ok(ScriptedJobFollowStream {
+                frames: VecDeque::from([Ok(Some(JobFollowFrame::Opened {
+                    job: sample_job_view("bash-2", JobStatus::Running),
+                    from: 10,
+                }))]),
+                cancelled: second_cancelled,
+            }),
+        ])
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn spawn_job_follow_harness(
+        commands: FakeJobCommands,
+    ) -> (
+        mpsc::Sender<TransportCommand>,
+        mpsc::Receiver<TransportEvent>,
+        mpsc::Sender<TransportCommand>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<Option<ClientError>>,
+        watch::Sender<bool>,
+    ) {
+        let (command_sender, command_receiver) = mpsc::channel(8);
+        let (rpc_sender, rpc_receiver) = mpsc::channel(8);
+        let shutdown_sender = rpc_sender.clone();
+        let (refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
+        let (outbox, events, _wake) = outbox_channels(16);
+        let (close_sender, close) = watch::channel(false);
+        let worker = tokio::spawn(run_worker(
+            commands,
+            "session-1".to_owned(),
+            rpc_receiver,
+            refresh_rx,
+            None,
+            job_follow_rx,
+            outbox.clone(),
+            close.clone(),
+        ));
+        let mut pump_close = close;
+        let pump_task = tokio::spawn(async move {
+            pump(
+                FakeFrames {
+                    frames: VecDeque::new(),
+                },
+                None::<HostEvents>,
+                command_receiver,
+                rpc_sender,
+                refresh_tx,
+                job_follow_tx,
+                &outbox,
+                &mut pump_close,
+            )
+            .await
+        });
+        (
+            command_sender,
+            events,
+            shutdown_sender,
+            worker,
+            pump_task,
+            close_sender,
+        )
+    }
+
+    #[tokio::test]
+    async fn job_follow_opens_on_demand_replaces_and_cancels_on_unfollow() {
+        let first_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (commands, state) = FakeJobCommands::new(JobCommandsState {
+            follow_streams: scripted_follow_streams(
+                Arc::clone(&first_cancelled),
+                Arc::clone(&second_cancelled),
+            ),
+            ..Default::default()
+        });
+        let (command_sender, mut events, shutdown_sender, worker, pump_task, _close) =
+            spawn_job_follow_harness(commands);
+
+        tokio::task::yield_now().await;
+        assert_eq!(state.lock().expect("state").follow_opens, []);
+
+        command_sender
+            .send(TransportCommand::FollowJobOutput {
+                job_id: "bash-1".to_owned(),
+                follow_id: 1,
+                from: None,
+            })
+            .await
+            .expect("follow bash-1");
+        assert!(matches!(
+            recv_job_event(&mut events).await,
+            TransportEvent::JobFollowFrame {
+                ref job_id,
+                follow_id: 1,
+                frame: JobFollowFrame::Opened { from: 0, .. }
+            } if job_id == "bash-1"
+        ));
+        assert!(matches!(
+            recv_job_event(&mut events).await,
+            TransportEvent::JobFollowFrame {
+                ref job_id,
+                follow_id: 1,
+                frame: JobFollowFrame::Output { next: 6, .. }
+            } if job_id == "bash-1"
+        ));
+
+        // Unfollowing a different job id or mismatched follow_id must NOT cancel bash-1.
+        for (job_id, follow_id) in [("bash-other", None), ("bash-1", Some(99))] {
+            command_sender
+                .send(TransportCommand::UnfollowJobOutput {
+                    job_id: job_id.to_owned(),
+                    follow_id,
+                })
+                .await
+                .expect("unfollow non-matching");
+        }
+        tokio::task::yield_now().await;
+        assert!(!first_cancelled.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Following bash-2 replaces and immediately cancels bash-1.
+        command_sender
+            .send(TransportCommand::FollowJobOutput {
+                job_id: "bash-2".to_owned(),
+                follow_id: 2,
+                from: Some(10),
+            })
+            .await
+            .expect("follow bash-2");
+        assert!(matches!(
+            recv_job_event(&mut events).await,
+            TransportEvent::JobFollowEnded {
+                ref job_id,
+                follow_id: 1,
+                error: None
+            } if job_id == "bash-1"
+        ));
+        assert!(first_cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(
+            recv_job_event(&mut events).await,
+            TransportEvent::JobFollowFrame {
+                ref job_id,
+                follow_id: 2,
+                frame: JobFollowFrame::Opened { from: 10, .. }
+            } if job_id == "bash-2"
+        ));
+
+        // Unfollowing bash-2 with its matching follow_id cancels it cleanly.
+        command_sender
+            .send(TransportCommand::UnfollowJobOutput {
+                job_id: "bash-2".to_owned(),
+                follow_id: Some(2),
+            })
+            .await
+            .expect("unfollow bash-2");
+        assert!(matches!(
+            recv_job_event(&mut events).await,
+            TransportEvent::JobFollowEnded {
+                ref job_id,
+                follow_id: 2,
+                error: None
+            } if job_id == "bash-2"
+        ));
+        assert!(second_cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            state.lock().expect("state").follow_opens,
+            vec![
+                (Some("session-1".to_owned()), "bash-1".to_owned(), None),
+                (Some("session-1".to_owned()), "bash-2".to_owned(), Some(10)),
+            ]
+        );
+
+        drop(command_sender);
+        let _ = pump_task.await;
+        shutdown_worker(worker, shutdown_sender).await;
+    }
+
+    #[tokio::test]
+    async fn job_kill_reports_outcome_and_correlates_failures() {
+        let (commands, state) = FakeJobCommands::new(JobCommandsState {
+            kill_results: VecDeque::from([
+                Ok(JobKillOutcome::Requested),
+                Ok(JobKillOutcome::AlreadyFinished),
+                Ok(JobKillOutcome::NotFound),
+                Err(ClientError::Protocol("kill failed")),
+            ]),
+            ..Default::default()
+        });
+
+        let (command_sender, command_receiver) = mpsc::channel(8);
+        let (_refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (_job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
+        let (outbox, mut events, _wake) = outbox_channels(8);
+        let (_close_sender, close) = watch::channel(false);
+
+        let worker = tokio::spawn(run_worker(
+            commands,
+            "session-1".to_owned(),
+            command_receiver,
+            refresh_rx,
+            None,
+            job_follow_rx,
+            outbox,
+            close,
+        ));
+
+        for id in ["bash-1", "bash-2", "bash-3", "bash-4"] {
+            command_sender
+                .send(TransportCommand::KillJob {
+                    job_id: id.to_owned(),
+                })
+                .await
+                .expect("send kill job");
+        }
+        drop(command_sender);
+        worker.await.expect("worker finishes");
+
+        assert!(matches!(
+            events.try_recv(),
+            Ok(TransportEvent::JobKillResult {
+                ref job_id,
+                outcome: JobKillOutcome::Requested,
+            }) if job_id == "bash-1"
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(TransportEvent::JobKillResult {
+                ref job_id,
+                outcome: JobKillOutcome::AlreadyFinished,
+            }) if job_id == "bash-2"
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(TransportEvent::JobKillResult {
+                ref job_id,
+                outcome: JobKillOutcome::NotFound,
+            }) if job_id == "bash-3"
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(TransportEvent::CommandFailed {
+                operation: "job/kill",
+                error: ClientError::Protocol("kill failed"),
+                request_id: Some(ref id),
+            }) if id == "bash-4"
+        ));
+        assert_eq!(
+            state
+                .lock()
+                .expect("state")
+                .calls
+                .iter()
+                .filter(|c| c.starts_with("job/kill:"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![
+                "job/kill:session-1:bash-1",
+                "job/kill:session-1:bash-2",
+                "job/kill:session-1:bash-3",
+                "job/kill:session-1:bash-4",
+            ]
+        );
     }
 }

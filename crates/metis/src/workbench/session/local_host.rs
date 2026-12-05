@@ -315,7 +315,8 @@ impl ActiveHost {
 
 /// Build a replacement bridge for a Session, carrying any undismissed user
 /// questions from the prior bridge as `Offline` until the new connection
-/// transitions them to `Stale`.
+/// transitions them to `Stale`, and preserving retained job output buffers so
+/// re-following after reconnect resumes from `next_offset`.
 pub(super) fn follow_bridge_from_previous(
     previous: Option<&mut HostSessionBridge>,
     key: SessionKey,
@@ -328,6 +329,7 @@ pub(super) fn follow_bridge_from_previous(
         HostSessionBridge::new(key, project_title, previous_generation, commands, events);
     if let Some(previous) = previous {
         bridge.carry_user_questions_from(previous);
+        bridge.carry_job_outputs_from(previous);
     }
     bridge
 }

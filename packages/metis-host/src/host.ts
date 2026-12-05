@@ -541,6 +541,10 @@ async function writeBuiltinBundle(
                 name: "@deepseek-ai/dsh-api-remotes",
               },
               {
+                id: "api-job-controller",
+                name: "@deepseek-ai/dsh-api-job-controller",
+              },
+              {
                 id: "tool-ask-user",
                 name: "@deepseek-ai/dsh-tool-ask-user",
                 config: { mode: "legacy" },

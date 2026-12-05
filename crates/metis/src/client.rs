@@ -449,6 +449,96 @@ pub enum UserQuestionOutcome {
     Delegate,
 }
 
+/// Lifecycle state of a Host background job (`@deepseek-ai/dsh-jobs/view`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobStatus {
+    Running,
+    Stopping,
+    Completed,
+    Killed,
+    Failed,
+}
+
+impl JobStatus {
+    /// True once the job reached a terminal outcome (`completed`, `killed`, or `failed`).
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Killed | Self::Failed)
+    }
+}
+
+/// Output ring coordinates and retained spill-file paths for one job.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct JobOutputMeta {
+    pub total: u64,
+    pub earliest: u64,
+    pub spill_paths: Vec<String>,
+}
+
+/// Read-only projection of one background job from `job/list` or `job/follow`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JobView {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub owner: Option<String>,
+    pub output_limit_bytes: Option<u64>,
+    pub status: JobStatus,
+    pub progress: Option<String>,
+    pub detail: Option<String>,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+    pub output: JobOutputMeta,
+}
+
+/// One frame from the `job/list` whole-set roster stream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JobListFrame {
+    Rows { jobs: Vec<JobView> },
+}
+
+/// Stream channel label of one output chunk (`@deepseek-ai/dsh-jobs/view`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobChunkChannel {
+    Stdout,
+    Stderr,
+    Log,
+}
+
+/// One retained chunk from a job's output ring.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JobChunk {
+    pub at: u64,
+    pub text: String,
+    pub channel: Option<JobChunkChannel>,
+    pub gap_before: bool,
+}
+
+/// One frame from the on-demand `job/follow` observation stream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JobFollowFrame {
+    Opened {
+        job: JobView,
+        from: u64,
+    },
+    Output {
+        chunks: Vec<JobChunk>,
+        next: u64,
+        lossy: bool,
+    },
+    Status {
+        job: JobView,
+    },
+}
+
+/// Outcome of a human-initiated `job/kill` RPC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobKillOutcome {
+    Requested,
+    AlreadyFinished,
+    NotFound,
+}
+
 /// One item from the automatically opened `$events` stream.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostEvent {
@@ -527,6 +617,46 @@ impl DshStream {
 impl Drop for DshStream {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+/// Typed wrapper over a `job/list` logical stream.
+pub struct JobListStream {
+    stream: DshStream,
+}
+
+impl JobListStream {
+    /// Read and parse the next `job/list` frame. `Ok(None)` is a Host `end` frame.
+    pub async fn next(&mut self) -> ClientResult<Option<JobListFrame>> {
+        match self.stream.next().await? {
+            Some(value) => parse_job_list_frame(&value).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Cancel this logical stream. Dropping the handle has the same effect.
+    pub fn cancel(&mut self) {
+        self.stream.cancel();
+    }
+}
+
+/// Typed wrapper over a `job/follow` logical stream.
+pub struct JobFollowStream {
+    stream: DshStream,
+}
+
+impl JobFollowStream {
+    /// Read and parse the next `job/follow` frame. `Ok(None)` is a Host `end` frame.
+    pub async fn next(&mut self) -> ClientResult<Option<JobFollowFrame>> {
+        match self.stream.next().await? {
+            Some(value) => parse_job_follow_frame(&value).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Cancel this logical stream. Dropping the handle has the same effect.
+    pub fn cancel(&mut self) {
+        self.stream.cancel();
     }
 }
 
@@ -1041,6 +1171,55 @@ impl DshClient {
             ));
         }
         Ok(stream)
+    }
+
+    /// Open the per-session `job/list` stream mirroring visible background jobs.
+    pub async fn open_job_list(&self, session_id: &str) -> ClientResult<JobListStream> {
+        let stream = self
+            .open_stream("job/list", job_list_args(session_id))
+            .await?;
+        let Some(opening) = stream.opening.as_ref() else {
+            return Err(ClientError::Protocol(
+                "job/list did not open with a rows frame",
+            ));
+        };
+        parse_job_list_frame(opening)?;
+        Ok(JobListStream { stream })
+    }
+
+    /// Open an on-demand `job/follow` output observation stream for one job.
+    pub async fn open_job_follow(
+        &self,
+        session_id: Option<&str>,
+        job_id: &str,
+        from: Option<u64>,
+    ) -> ClientResult<JobFollowStream> {
+        let stream = self
+            .open_stream("job/follow", job_follow_args(session_id, job_id, from))
+            .await?;
+        let Some(opening) = stream.opening.as_ref() else {
+            return Err(ClientError::Protocol(
+                "job/follow did not open with an opened frame",
+            ));
+        };
+        if !matches!(
+            parse_job_follow_frame(opening)?,
+            JobFollowFrame::Opened { .. }
+        ) {
+            return Err(ClientError::Protocol(
+                "job/follow did not open with an opened frame",
+            ));
+        }
+        Ok(JobFollowStream { stream })
+    }
+
+    /// Request human cancellation of a background job visible to `session_id`.
+    /// Maps Remote `job/not-found` cleanly into [`JobKillOutcome::NotFound`].
+    pub async fn kill_job(&self, session_id: &str, job_id: &str) -> ClientResult<JobKillOutcome> {
+        let response = self
+            .rpc("job/kill", job_kill_args(session_id, job_id))
+            .await;
+        map_job_kill_result(response)
     }
 
     /// Open a Remote stream with `payload.args` and wait for its first item.
@@ -2514,6 +2693,300 @@ fn parse_optional_localized_text(value: Option<&Value>) -> ClientResult<Option<S
         .map(str::to_owned))
 }
 
+fn job_list_args(session_id: &str) -> Value {
+    json!({
+        "request": {
+            "sessionId": session_id,
+        }
+    })
+}
+
+fn job_follow_args(session_id: Option<&str>, job_id: &str, from: Option<u64>) -> Value {
+    let mut request = serde_json::Map::new();
+    request.insert("jobId".to_owned(), json!(job_id));
+    if let Some(session_id) = session_id {
+        request.insert("sessionId".to_owned(), json!(session_id));
+    }
+    if let Some(from) = from {
+        request.insert("from".to_owned(), json!(from));
+    }
+    json!({ "request": Value::Object(request) })
+}
+
+fn job_kill_args(session_id: &str, job_id: &str) -> Value {
+    json!({
+        "request": {
+            "sessionId": session_id,
+            "jobId": job_id,
+        }
+    })
+}
+
+fn parse_optional_u64(value: Option<&Value>, error: &'static str) -> ClientResult<Option<u64>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or(ClientError::Protocol(error)),
+    }
+}
+
+fn parse_optional_string(
+    value: Option<&Value>,
+    error: &'static str,
+) -> ClientResult<Option<String>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(ClientError::Protocol(error)),
+    }
+}
+
+fn parse_optional_bool(value: Option<&Value>, error: &'static str) -> ClientResult<bool> {
+    match value {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(ClientError::Protocol(error)),
+    }
+}
+
+pub fn parse_job_status(status: &str) -> ClientResult<JobStatus> {
+    match status {
+        "running" => Ok(JobStatus::Running),
+        "stopping" => Ok(JobStatus::Stopping),
+        "completed" => Ok(JobStatus::Completed),
+        "killed" => Ok(JobStatus::Killed),
+        "failed" => Ok(JobStatus::Failed),
+        _ => Err(ClientError::Protocol("unknown job status")),
+    }
+}
+
+fn parse_job_output_meta(value: &Value) -> ClientResult<JobOutputMeta> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "job output metadata is not an object",
+    ))?;
+    let total = object
+        .get("total")
+        .and_then(Value::as_u64)
+        .ok_or(ClientError::Protocol("job output metadata omitted total"))?;
+    let earliest = object
+        .get("earliest")
+        .and_then(Value::as_u64)
+        .ok_or(ClientError::Protocol(
+            "job output metadata omitted earliest",
+        ))?;
+    let spill_paths = match object.get("spillPaths") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or(ClientError::Protocol(
+                        "job output spillPaths contained a non-string entry",
+                    ))
+            })
+            .collect::<ClientResult<Vec<_>>>()?,
+        Some(_) => {
+            return Err(ClientError::Protocol(
+                "job output spillPaths is not an array",
+            ));
+        }
+    };
+    Ok(JobOutputMeta {
+        total,
+        earliest,
+        spill_paths,
+    })
+}
+
+fn parse_job_view(value: &Value) -> ClientResult<JobView> {
+    let object = value
+        .as_object()
+        .ok_or(ClientError::Protocol("job view is not an object"))?;
+    let id = required_string_with_message(value, "id", "job view omitted id")?;
+    let kind = required_string_with_message(value, "kind", "job view omitted kind")?;
+    let label = required_string_with_message(value, "label", "job view omitted label")?;
+    let owner = parse_optional_non_empty_string(object.get("owner"), "job view owner is not text")?;
+    let output_limit_bytes = parse_optional_u64(
+        object.get("outputLimitBytes"),
+        "job view outputLimitBytes is not a non-negative integer",
+    )?;
+    let status = parse_job_status(
+        object
+            .get("status")
+            .and_then(Value::as_str)
+            .ok_or(ClientError::Protocol("job view omitted status"))?,
+    )?;
+    let progress = parse_optional_string(object.get("progress"), "job view progress is not text")?;
+    let detail = parse_optional_string(object.get("detail"), "job view detail is not text")?;
+    let started_at = object
+        .get("startedAt")
+        .and_then(Value::as_u64)
+        .ok_or(ClientError::Protocol("job view omitted startedAt"))?;
+    let finished_at = parse_optional_u64(
+        object.get("finishedAt"),
+        "job view finishedAt is not a non-negative integer",
+    )?;
+    let output = parse_job_output_meta(
+        object
+            .get("output")
+            .ok_or(ClientError::Protocol("job view omitted output metadata"))?,
+    )?;
+    Ok(JobView {
+        id,
+        kind,
+        label,
+        owner,
+        output_limit_bytes,
+        status,
+        progress,
+        detail,
+        started_at,
+        finished_at,
+        output,
+    })
+}
+
+fn parse_job_list_frame(value: &Value) -> ClientResult<JobListFrame> {
+    let object = value
+        .as_object()
+        .ok_or(ClientError::Protocol("job/list frame is not an object"))?;
+    if object.get("type").and_then(Value::as_str) != Some("rows") {
+        return Err(ClientError::Protocol("job/list frame had unexpected type"));
+    }
+    let jobs = object
+        .get("jobs")
+        .and_then(Value::as_array)
+        .ok_or(ClientError::Protocol("job/list frame omitted jobs array"))?
+        .iter()
+        .map(parse_job_view)
+        .collect::<ClientResult<Vec<_>>>()?;
+    Ok(JobListFrame::Rows { jobs })
+}
+
+fn parse_job_chunk_channel(value: Option<&Value>) -> ClientResult<Option<JobChunkChannel>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(label)) => Ok(match label.as_str() {
+            "stdout" => Some(JobChunkChannel::Stdout),
+            "stderr" => Some(JobChunkChannel::Stderr),
+            "log" => Some(JobChunkChannel::Log),
+            // Per `@deepseek-ai/dsh-jobs/view`, consumers treat unrecognized
+            // channel labels as absent rather than failing the output stream.
+            _ => None,
+        }),
+        Some(_) => Err(ClientError::Protocol("job chunk channel is not text")),
+    }
+}
+
+fn parse_job_chunk(value: &Value) -> ClientResult<JobChunk> {
+    let object = value
+        .as_object()
+        .ok_or(ClientError::Protocol("job chunk is not an object"))?;
+    let at = object
+        .get("at")
+        .and_then(Value::as_u64)
+        .ok_or(ClientError::Protocol("job chunk omitted at offset"))?;
+    let text = object
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or(ClientError::Protocol("job chunk omitted text"))?
+        .to_owned();
+    let channel = parse_job_chunk_channel(object.get("channel"))?;
+    let gap_before = parse_optional_bool(
+        object.get("gapBefore"),
+        "job chunk gapBefore is not a boolean",
+    )?;
+    Ok(JobChunk {
+        at,
+        text,
+        channel,
+        gap_before,
+    })
+}
+
+fn parse_job_follow_frame(value: &Value) -> ClientResult<JobFollowFrame> {
+    let object = value
+        .as_object()
+        .ok_or(ClientError::Protocol("job/follow frame is not an object"))?;
+    match object.get("type").and_then(Value::as_str) {
+        Some("opened") => {
+            let job = parse_job_view(
+                object
+                    .get("job")
+                    .ok_or(ClientError::Protocol("job/follow opened omitted job"))?,
+            )?;
+            let from = object
+                .get("from")
+                .and_then(Value::as_u64)
+                .ok_or(ClientError::Protocol(
+                    "job/follow opened omitted from offset",
+                ))?;
+            Ok(JobFollowFrame::Opened { job, from })
+        }
+        Some("output") => {
+            let chunks = object
+                .get("chunks")
+                .and_then(Value::as_array)
+                .ok_or(ClientError::Protocol("job/follow output omitted chunks"))?
+                .iter()
+                .map(parse_job_chunk)
+                .collect::<ClientResult<Vec<_>>>()?;
+            let next = object
+                .get("next")
+                .and_then(Value::as_u64)
+                .ok_or(ClientError::Protocol(
+                    "job/follow output omitted next offset",
+                ))?;
+            let lossy = parse_optional_bool(
+                object.get("lossy"),
+                "job/follow output lossy is not a boolean",
+            )?;
+            Ok(JobFollowFrame::Output {
+                chunks,
+                next,
+                lossy,
+            })
+        }
+        Some("status") => {
+            let job = parse_job_view(
+                object
+                    .get("job")
+                    .ok_or(ClientError::Protocol("job/follow status omitted job"))?,
+            )?;
+            Ok(JobFollowFrame::Status { job })
+        }
+        _ => Err(ClientError::Protocol(
+            "job/follow frame had unexpected type",
+        )),
+    }
+}
+
+fn parse_job_kill_outcome(value: &Value) -> ClientResult<JobKillOutcome> {
+    let outcome = value
+        .as_object()
+        .and_then(|object| object.get("outcome"))
+        .and_then(Value::as_str)
+        .ok_or(ClientError::Protocol("job/kill response omitted outcome"))?;
+    match outcome {
+        "requested" => Ok(JobKillOutcome::Requested),
+        "already-finished" => Ok(JobKillOutcome::AlreadyFinished),
+        _ => Err(ClientError::Protocol(
+            "job/kill response carried unknown outcome",
+        )),
+    }
+}
+
+fn map_job_kill_result(result: ClientResult<Value>) -> ClientResult<JobKillOutcome> {
+    match result {
+        Ok(value) => parse_job_kill_outcome(&value),
+        Err(ClientError::Remote { code, .. }) if code == "job/not-found" => {
+            Ok(JobKillOutcome::NotFound)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 const STREAM_CAPACITY: usize = 64;
 
 #[derive(Clone)]
@@ -2607,6 +3080,47 @@ fn lock_streams(shared: &MuxShared) -> std::sync::MutexGuard<'_, HashMap<String,
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+struct OpenStreamGuard<'a> {
+    commands: &'a mpsc::Sender<MuxCommand>,
+    shared: &'a Arc<MuxShared>,
+    stream_id: Option<String>,
+    send_cancel: bool,
+}
+
+impl<'a> OpenStreamGuard<'a> {
+    fn new(
+        commands: &'a mpsc::Sender<MuxCommand>,
+        shared: &'a Arc<MuxShared>,
+        stream_id: String,
+    ) -> Self {
+        Self {
+            commands,
+            shared,
+            stream_id: Some(stream_id),
+            send_cancel: false,
+        }
+    }
+
+    fn mark_open_sent(&mut self) {
+        self.send_cancel = true;
+    }
+
+    fn disarm(&mut self) {
+        self.stream_id = None;
+    }
+}
+
+impl Drop for OpenStreamGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(stream_id) = self.stream_id.take() {
+            let removed = lock_streams(self.shared).remove(&stream_id).is_some();
+            if self.send_cancel && removed {
+                cancel_or_stop(self.commands, self.shared, stream_id);
+            }
+        }
+    }
+}
+
 async fn open_mux_stream(
     commands: &mpsc::Sender<MuxCommand>,
     shared: &Arc<MuxShared>,
@@ -2620,9 +3134,9 @@ async fn open_mux_stream(
     let route = StreamRoute::new(sender);
     let overflowed = Arc::clone(&route.overflowed);
     lock_streams(shared).insert(stream_id.clone(), route);
+    let mut guard = OpenStreamGuard::new(commands, shared, stream_id.clone());
     // Cover a terminate racing between registration and this check.
     if let Some(error) = shared.terminal_failure() {
-        lock_streams(shared).remove(&stream_id);
         return Err(error);
     }
     let command = MuxCommand::Open {
@@ -2636,6 +3150,7 @@ async fn open_mux_stream(
                 .terminal_failure()
                 .unwrap_or(ClientError::ConnectionClosed));
         }
+        guard.mark_open_sent();
         match receiver.recv().await {
             Some(StreamMessage::Item(value)) => Ok(value),
             Some(StreamMessage::Failed(error)) => Err(error),
@@ -2652,18 +3167,16 @@ async fn open_mux_stream(
     let opening = match opened {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => {
-            lock_streams(shared).remove(&stream_id);
             return Err(error);
         }
         Err(_) => {
-            lock_streams(shared).remove(&stream_id);
-            cancel_or_stop(commands, shared, stream_id);
             return Err(ClientError::Timeout {
                 operation: "stream opening",
                 timeout: config.stream_open_timeout,
             });
         }
     };
+    guard.disarm();
     Ok(DshStream {
         id: stream_id,
         opening: Some(opening),
@@ -4607,5 +5120,361 @@ mod tests {
                 "outcome": { "kind": "next" }
             })
         );
+    }
+
+    #[test]
+    fn job_view_and_list_frame_parsing_covers_all_statuses_and_optional_fields() {
+        let frame = parse_job_list_frame(&json!({
+            "type": "rows",
+            "jobs": [
+                {
+                    "id": "bash-1",
+                    "kind": "bash",
+                    "label": "cargo test",
+                    "owner": "sess-1",
+                    "outputLimitBytes": 8192,
+                    "status": "running",
+                    "progress": "3/10",
+                    "startedAt": 1_700_000_000_000u64,
+                    "output": {
+                        "total": 4096,
+                        "earliest": 512,
+                        "spillPaths": ["/tmp/spill-1.log"]
+                    }
+                },
+                {
+                    "id": "bash-2",
+                    "kind": "bash",
+                    "label": "background sync",
+                    "status": "stopping",
+                    "startedAt": 1_700_000_000_100u64,
+                    "output": { "total": 0, "earliest": 0 }
+                },
+                {
+                    "id": "bash-3",
+                    "kind": "bash",
+                    "label": "build",
+                    "owner": "sess-1",
+                    "status": "completed",
+                    "detail": "exit code: 0",
+                    "startedAt": 1_700_000_000_200u64,
+                    "finishedAt": 1_700_000_000_500u64,
+                    "output": { "total": 100, "earliest": 0 }
+                },
+                {
+                    "id": "bash-4",
+                    "kind": "bash",
+                    "label": "long sleep",
+                    "owner": "sess-1",
+                    "status": "killed",
+                    "detail": "SIGTERM; cancelled by the user",
+                    "startedAt": 1_700_000_000_300u64,
+                    "finishedAt": 1_700_000_000_600u64,
+                    "output": { "total": 12, "earliest": 0 }
+                },
+                {
+                    "id": "bash-5",
+                    "kind": "bash",
+                    "label": "broken script",
+                    "owner": "sess-1",
+                    "status": "failed",
+                    "detail": "exit code: 2",
+                    "startedAt": 1_700_000_000_400u64,
+                    "finishedAt": 1_700_000_000_700u64,
+                    "output": { "total": 8, "earliest": 0 }
+                }
+            ]
+        }))
+        .expect("parse job/list rows frame");
+
+        let JobListFrame::Rows { jobs } = frame;
+        assert_eq!(jobs.len(), 5);
+        assert_eq!(jobs[0].id, "bash-1");
+        assert_eq!(jobs[0].owner.as_deref(), Some("sess-1"));
+        assert_eq!(jobs[0].output_limit_bytes, Some(8192));
+        assert_eq!(jobs[0].status, JobStatus::Running);
+        assert!(!jobs[0].status.is_terminal());
+        assert_eq!(jobs[0].progress.as_deref(), Some("3/10"));
+        assert_eq!(jobs[0].output.total, 4096);
+        assert_eq!(jobs[0].output.earliest, 512);
+        assert_eq!(jobs[0].output.spill_paths, vec!["/tmp/spill-1.log"]);
+
+        assert_eq!(jobs[1].owner, None);
+        assert_eq!(jobs[1].status, JobStatus::Stopping);
+        assert!(!jobs[1].status.is_terminal());
+        assert_eq!(jobs[1].output.spill_paths, Vec::<String>::new());
+
+        assert_eq!(jobs[2].status, JobStatus::Completed);
+        assert!(jobs[2].status.is_terminal());
+        assert_eq!(jobs[2].finished_at, Some(1_700_000_000_500));
+
+        assert_eq!(jobs[3].status, JobStatus::Killed);
+        assert!(jobs[3].status.is_terminal());
+        assert_eq!(jobs[4].status, JobStatus::Failed);
+        assert!(jobs[4].status.is_terminal());
+    }
+
+    #[test]
+    fn job_follow_frames_parse_opened_output_and_status_with_channels_and_loss_flags() {
+        let opened = parse_job_follow_frame(&json!({
+            "type": "opened",
+            "from": 128,
+            "job": {
+                "id": "bash-9",
+                "kind": "bash",
+                "label": "tail logs",
+                "owner": "sess-9",
+                "status": "running",
+                "startedAt": 1000,
+                "output": { "total": 256, "earliest": 128, "spillPaths": ["/tmp/a"] }
+            }
+        }))
+        .expect("parse opened frame");
+        assert!(matches!(
+            opened,
+            JobFollowFrame::Opened { from: 128, ref job } if job.id == "bash-9"
+        ));
+
+        let output = parse_job_follow_frame(&json!({
+            "type": "output",
+            "chunks": [
+                { "at": 128, "text": "out\n", "channel": "stdout", "gapBefore": true },
+                { "at": 132, "text": "err\n", "channel": "stderr" },
+                { "at": 136, "text": "note\n", "channel": "log" },
+                { "at": 141, "text": "future\n", "channel": "custom-future" }
+            ],
+            "next": 148,
+            "lossy": true
+        }))
+        .expect("parse output frame");
+        assert_eq!(
+            output,
+            JobFollowFrame::Output {
+                chunks: vec![
+                    JobChunk {
+                        at: 128,
+                        text: "out\n".into(),
+                        channel: Some(JobChunkChannel::Stdout),
+                        gap_before: true,
+                    },
+                    JobChunk {
+                        at: 132,
+                        text: "err\n".into(),
+                        channel: Some(JobChunkChannel::Stderr),
+                        gap_before: false,
+                    },
+                    JobChunk {
+                        at: 136,
+                        text: "note\n".into(),
+                        channel: Some(JobChunkChannel::Log),
+                        gap_before: false,
+                    },
+                    JobChunk {
+                        at: 141,
+                        text: "future\n".into(),
+                        channel: None,
+                        gap_before: false,
+                    },
+                ],
+                next: 148,
+                lossy: true,
+            }
+        );
+
+        let status = parse_job_follow_frame(&json!({
+            "type": "status",
+            "job": {
+                "id": "bash-9",
+                "kind": "bash",
+                "label": "tail logs",
+                "owner": "sess-9",
+                "status": "killed",
+                "detail": "cancelled by the user",
+                "startedAt": 1000,
+                "finishedAt": 2000,
+                "output": { "total": 148, "earliest": 0 }
+            }
+        }))
+        .expect("parse status frame");
+        assert!(matches!(
+            status,
+            JobFollowFrame::Status { ref job }
+                if job.status == JobStatus::Killed && job.finished_at == Some(2000)
+        ));
+    }
+
+    #[test]
+    fn job_kill_outcome_maps_requested_already_finished_and_not_found() {
+        assert_eq!(
+            map_job_kill_result(Ok(json!({ "outcome": "requested" }))).unwrap(),
+            JobKillOutcome::Requested
+        );
+        assert_eq!(
+            map_job_kill_result(Ok(json!({ "outcome": "already-finished" }))).unwrap(),
+            JobKillOutcome::AlreadyFinished
+        );
+        assert_eq!(
+            map_job_kill_result(Err(ClientError::Remote {
+                code: "job/not-found".into(),
+                message: "unknown job bash-missing".into(),
+                details: json!({ "sessionId": "sess-1", "jobId": "bash-missing" }),
+            }))
+            .unwrap(),
+            JobKillOutcome::NotFound
+        );
+        assert!(matches!(
+            map_job_kill_result(Err(ClientError::Remote {
+                code: "job/internal".into(),
+                message: "boom".into(),
+                details: json!({}),
+            })),
+            Err(ClientError::Remote { code, .. }) if code == "job/internal"
+        ));
+        assert!(matches!(
+            map_job_kill_result(Ok(json!({ "outcome": "unknown" }))),
+            Err(ClientError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn job_wire_parsers_reject_malformed_frames_and_payloads() {
+        for bad_list in [
+            json!("not-an-object"),
+            json!({ "type": "other", "jobs": [] }),
+            json!({ "type": "rows" }),
+            json!({ "type": "rows", "jobs": [{ "id": "", "kind": "bash", "label": "x", "status": "running", "startedAt": 1, "output": { "total": 0, "earliest": 0 } }] }),
+            json!({ "type": "rows", "jobs": [{ "id": "b-1", "kind": "bash", "label": "x", "status": "bogus", "startedAt": 1, "output": { "total": 0, "earliest": 0 } }] }),
+            json!({ "type": "rows", "jobs": [{ "id": "b-1", "kind": "bash", "label": "x", "status": "running", "startedAt": -1, "output": { "total": 0, "earliest": 0 } }] }),
+            json!({ "type": "rows", "jobs": [{ "id": "b-1", "kind": "bash", "label": "x", "status": "running", "startedAt": 1, "output": { "total": 0, "earliest": 0, "spillPaths": [42] } }] }),
+        ] {
+            assert!(
+                matches!(
+                    parse_job_list_frame(&bad_list),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for bad job/list frame: {bad_list}"
+            );
+        }
+
+        for bad_follow in [
+            json!({ "type": "unknown" }),
+            json!({ "type": "opened", "from": 0 }),
+            json!({ "type": "output", "chunks": [{ "at": 0, "text": "a", "channel": 123 }], "next": 1 }),
+            json!({ "type": "output", "chunks": [{ "at": 0, "text": "a", "gapBefore": "yes" }], "next": 1 }),
+            json!({ "type": "output", "chunks": [], "next": 0, "lossy": "true" }),
+            json!({ "type": "status" }),
+        ] {
+            assert!(
+                matches!(
+                    parse_job_follow_frame(&bad_follow),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for bad job/follow frame: {bad_follow}"
+            );
+        }
+    }
+
+    #[test]
+    fn job_request_args_serialize_expected_typert_envelopes() {
+        assert_eq!(
+            job_list_args("sess-1"),
+            json!({ "request": { "sessionId": "sess-1" } })
+        );
+        assert_eq!(
+            job_follow_args(Some("sess-1"), "bash-1", Some(42)),
+            json!({ "request": { "sessionId": "sess-1", "jobId": "bash-1", "from": 42 } })
+        );
+        assert_eq!(
+            job_follow_args(None, "bash-unowned", None),
+            json!({ "request": { "jobId": "bash-unowned" } })
+        );
+        assert_eq!(
+            job_kill_args("sess-1", "bash-1"),
+            json!({ "request": { "sessionId": "sess-1", "jobId": "bash-1" } })
+        );
+    }
+
+    #[tokio::test]
+    async fn job_open_mux_stream_drop_cancels_and_cleans_up_stream() {
+        let (socket, mut server) = websocket_pair().await;
+        let shared = Arc::new(MuxShared::new());
+        let (commands, command_receiver) = mpsc::channel(MUX_COMMAND_CAPACITY);
+        let task = tokio::spawn(run_mux(
+            socket,
+            command_receiver,
+            Duration::from_secs(1),
+            Arc::clone(&shared),
+            Arc::new(sensitive()),
+        ));
+        let config = DshClientConfig {
+            request_timeout: Duration::from_secs(1),
+            stream_open_timeout: Duration::from_secs(5),
+        };
+        let next_id = AtomicU64::new(0);
+
+        let open_frame = {
+            let open_future = open_mux_stream(
+                &commands,
+                &shared,
+                &next_id,
+                config,
+                "job/follow",
+                job_follow_args(Some("sess-1"), "bash-1", None),
+            );
+            tokio::pin!(open_future);
+            let frame = tokio::select! {
+                result = &mut open_future => {
+                    panic!(
+                        "open_mux_stream must stay pending before server sends opening item: {:?}",
+                        result.map(|stream| stream.id.clone())
+                    );
+                }
+                frame = timeout(Duration::from_secs(1), server.next()) => {
+                    frame
+                        .expect("read open frame")
+                        .expect("open frame precedes stream end")
+                        .expect("valid open frame")
+                }
+            };
+            let Message::Text(text) = frame else {
+                panic!("open must be a text frame");
+            };
+            let open: Value = serde_json::from_str(&text).expect("open frame is JSON");
+            let stream_id = open["streamId"]
+                .as_str()
+                .expect("open frame carries streamId");
+            assert!(
+                lock_streams(&shared).contains_key(stream_id),
+                "stream route must be registered while open is in flight"
+            );
+            open
+        };
+        // `open_future` was dropped mid-flight upon leaving the block above.
+        let stream_id = open_frame["streamId"]
+            .as_str()
+            .expect("open frame carries streamId");
+        assert!(
+            !lock_streams(&shared).contains_key(stream_id),
+            "dropping in-flight open_mux_stream must remove route from shared.streams"
+        );
+
+        let cancel = timeout(Duration::from_secs(1), server.next())
+            .await
+            .expect("dropping in-flight open must send cancel")
+            .expect("cancel frame precedes stream end")
+            .expect("valid cancel frame");
+        let Message::Text(cancel) = cancel else {
+            panic!("cancel must be a text frame");
+        };
+        let cancel: Value = serde_json::from_str(&cancel).expect("cancel frame is JSON");
+        assert_eq!(open_frame["type"], "open");
+        assert_eq!(cancel["type"], "cancel");
+        assert_eq!(cancel["streamId"], open_frame["streamId"]);
+
+        drop(commands);
+        timeout(Duration::from_secs(1), task)
+            .await
+            .expect("mux shutdown")
+            .expect("mux task must finish");
     }
 }

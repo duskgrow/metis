@@ -2755,3 +2755,319 @@ test(
     assert.equal(status.code, 0);
   },
 );
+
+async function openRemoteMuxConnection(webUrl, cookie) {
+  const socket = await new Promise((resolve, reject) => {
+    const request = httpRequest(new URL("/api/remote.mux", webUrl), {
+      headers: {
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-key": Buffer.alloc(16, 9).toString("base64"),
+        "sec-websocket-version": "13",
+        cookie,
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    request.once("response", (response) => {
+      response.resume();
+      reject(new Error(`unexpected WS HTTP status ${response.statusCode}`));
+    });
+    request.once("upgrade", (_response, upgradedSocket, head) => {
+      resolve({ socket: upgradedSocket, head });
+    });
+    request.once("error", reject);
+    request.end();
+  });
+
+  const sendFrame = (opcode, payloadBuf) => {
+    const mask = Buffer.from([5, 6, 7, 8]);
+    const len = payloadBuf.length;
+    let header;
+    if (len < 126) {
+      header = Buffer.from([0x80 | opcode, 0x80 | len]);
+    } else if (len < 65536) {
+      header = Buffer.alloc(4);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | 126;
+      header.writeUInt16BE(len, 2);
+    } else {
+      throw new Error("test frame payload too large");
+    }
+    const masked = Buffer.alloc(len);
+    for (let i = 0; i < len; i += 1) {
+      masked[i] = payloadBuf[i] ^ mask[i & 3];
+    }
+    socket.socket.write(Buffer.concat([header, mask, masked]));
+  };
+
+  let buffer = socket.head && socket.head.length > 0 ? Buffer.from(socket.head) : Buffer.alloc(0);
+  const queue = [];
+  const waiters = [];
+  const push = (item) => {
+    if (waiters.length > 0) {
+      waiters.shift()(item);
+    } else {
+      queue.push(item);
+    }
+  };
+  const drain = () => {
+    while (buffer.length >= 2) {
+      const opcode = buffer[0] & 0x0f;
+      const masked = (buffer[1] & 0x80) !== 0;
+      let length = buffer[1] & 0x7f;
+      let offset = 2;
+      if (length === 126) {
+        if (buffer.length < 4) return;
+        length = buffer.readUInt16BE(2);
+        offset = 4;
+      } else if (length === 127) {
+        if (buffer.length < 10) return;
+        length = Number(buffer.readBigUInt64BE(2));
+        offset = 10;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (buffer.length < offset + maskLen + length) return;
+      const payload = buffer.subarray(offset + maskLen, offset + maskLen + length);
+      buffer = buffer.subarray(offset + maskLen + length);
+      if (opcode === 0x9) {
+        sendFrame(0xa, payload);
+      } else if (opcode === 0x1) {
+        push(JSON.parse(payload.toString("utf8")));
+      } else if (opcode === 0x8) {
+        push(null);
+      }
+    }
+  };
+  socket.socket.on("data", (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    drain();
+  });
+  drain();
+
+  const nextFrame = (timeoutMs = 10_000) =>
+    new Promise((resolve, reject) => {
+      if (queue.length > 0) {
+        resolve(queue.shift());
+        return;
+      }
+      const timer = setTimeout(() => {
+        const idx = waiters.indexOf(onItem);
+        if (idx >= 0) waiters.splice(idx, 1);
+        reject(new Error("timed out waiting for remote.mux frame"));
+      }, timeoutMs);
+      const onItem = (item) => {
+        clearTimeout(timer);
+        resolve(item);
+      };
+      waiters.push(onItem);
+    });
+
+  return {
+    openStream: (streamId, endpoint, args) => {
+      sendFrame(
+        0x1,
+        Buffer.from(
+          JSON.stringify({
+            type: "open",
+            streamId,
+            endpoint,
+            payload: { args },
+          }),
+          "utf8",
+        ),
+      );
+    },
+    cancelStream: (streamId) => {
+      sendFrame(
+        0x1,
+        Buffer.from(JSON.stringify({ type: "cancel", streamId }), "utf8"),
+      );
+    },
+    nextFrame,
+    close: () => {
+      socket.socket.destroy();
+    },
+  };
+}
+
+test(
+  "builtin bundle mounts api-job-controller exposing authenticated job/list, job/follow, and job/kill",
+  { timeout: 60_000 },
+  async (t) => {
+    const fixture = fileURLToPath(
+      new URL("./job-fixture.js", import.meta.url),
+    );
+    const host = await launch(t, {
+      homePatch: [{ insert: [{ id: "job-fixture", name: fixture }] }],
+    });
+    const { webUrl, authUrl } = await waitReady(host);
+    const cookie = await authenticate(authUrl);
+
+    const builtinPatchPath = join(
+      host.home,
+      "host-profile",
+      "node_modules",
+      "@metis",
+      "host-builtin",
+      "cordis.patch.yml",
+    );
+    const builtinPatch = JSON.parse(await readFile(builtinPatchPath, "utf8"));
+    const insertEntry = builtinPatch.find((entry) => Array.isArray(entry.insert));
+    assert.ok(insertEntry, "builtin bundle should contain insert list");
+    assert.deepEqual(
+      insertEntry.insert.find((entry) => entry.id === "api-job-controller"),
+      {
+        id: "api-job-controller",
+        name: "@deepseek-ai/dsh-api-job-controller",
+      },
+    );
+
+    // Unauthenticated job/* RPC and remote.mux requests must remain rejected.
+    const unauthKill = await requestRpc(webUrl, null, "job/kill", {
+      sessionId: "sess-unauth",
+      jobId: "bash-unauth",
+    });
+    assert.equal(unauthKill.response.status, 401);
+    await assertWebSocketRejected(webUrl, null);
+
+    const projectDir = await mkdtemp(join(tmpdir(), "metis-host-job-"));
+    t.after(() => rm(projectDir, { recursive: true, force: true }));
+    const opened = await postRpc(webUrl, cookie, "project/open", {
+      path: projectDir,
+    });
+    assert.equal(opened.result.ok, true);
+    const created = await postRpc(webUrl, cookie, "session/create", {
+      workspaceId: opened.result.value.projectId,
+    });
+    assert.equal(created.result.ok, true);
+    const sessionId = created.result.value.sessionId;
+
+    const mux = await openRemoteMuxConnection(webUrl, cookie);
+    t.after(() => mux.close());
+
+    // Open job/list and confirm initial empty roster frame.
+    mux.openStream("job-list-1", "job/list", { request: { sessionId } });
+    const initialRows = await mux.nextFrame();
+    assert.equal(initialRows.type, "item");
+    assert.equal(initialRows.streamId, "job-list-1");
+    assert.equal(initialRows.value.type, "rows");
+    assert.deepEqual(initialRows.value.jobs, []);
+
+    // Trigger a live background job via the fixture.
+    const startPrompt = await postRpc(webUrl, cookie, "session/prompt", {
+      requestId: "job-host-test-start",
+      sessionId,
+      mode: "queue",
+      content: [{ type: "text", text: "METIS_TEST_JOB_START" }],
+    });
+    assert.equal(startPrompt.result.ok, true);
+
+    let runningJob;
+    const deadline = Date.now() + 15_000;
+    while (!runningJob && Date.now() < deadline) {
+      const frame = await mux.nextFrame(5_000);
+      if (
+        frame?.type === "item"
+        && frame.streamId === "job-list-1"
+        && frame.value.type === "rows"
+      ) {
+        runningJob = frame.value.jobs.find(
+          (job) => job.label === "fixture background job" && job.status === "running",
+        );
+      }
+    }
+    assert.ok(runningJob, `expected live running job in job/list; logs:\n${host.logs()}`);
+    assert.equal(runningJob.kind, "bash");
+    assert.equal(runningJob.owner, sessionId);
+    assert.equal(runningJob.progress, "step 1/2");
+
+    // Open job/follow and confirm opened + output chunks.
+    mux.openStream("job-follow-1", "job/follow", {
+      request: { sessionId, jobId: runningJob.id },
+    });
+    let openedFrame;
+    const chunks = [];
+    let statusFrame;
+    let sawEnd = false;
+    while ((!openedFrame || chunks.length < 3) && Date.now() < deadline) {
+      const frame = await mux.nextFrame(5_000);
+      if (frame?.streamId !== "job-follow-1") continue;
+      if (frame.type === "item" && frame.value.type === "opened") {
+        openedFrame = frame.value;
+      } else if (frame.type === "item" && frame.value.type === "output") {
+        chunks.push(...frame.value.chunks);
+      }
+    }
+    assert.ok(openedFrame, "expected job/follow opened frame");
+    assert.equal(openedFrame.from, 0);
+    assert.equal(openedFrame.job.id, runningJob.id);
+    assert.deepEqual(
+      chunks.map((c) => [c.channel, c.text]),
+      [
+        ["stdout", "stdout-line-1\n"],
+        ["stderr", "stderr-line-1\n"],
+        ["log", "phase-log-1\n"],
+      ],
+    );
+
+    // Kill the running job -> outcome: "requested", then observe final output + killed status.
+    const killRequested = await postRpc(webUrl, cookie, "job/kill", {
+      sessionId,
+      jobId: runningJob.id,
+    });
+    assert.equal(killRequested.result.ok, true);
+    assert.deepEqual(killRequested.result.value, { outcome: "requested" });
+
+    let killedInList = false;
+    while ((!statusFrame || !sawEnd || !killedInList) && Date.now() < deadline) {
+      const frame = await mux.nextFrame(5_000);
+      if (frame?.streamId === "job-follow-1") {
+        if (frame.type === "item" && frame.value.type === "output") {
+          chunks.push(...frame.value.chunks);
+        } else if (frame.type === "item" && frame.value.type === "status") {
+          statusFrame = frame.value;
+        } else if (frame.type === "end") {
+          sawEnd = true;
+        }
+      } else if (
+        frame?.streamId === "job-list-1"
+        && frame.type === "item"
+        && frame.value.type === "rows"
+      ) {
+        if (frame.value.jobs.some((j) => j.id === runningJob.id && j.status === "killed")) {
+          killedInList = true;
+        }
+      }
+    }
+    assert.ok(statusFrame, "expected terminal job/follow status frame");
+    assert.equal(statusFrame.job.status, "killed");
+    assert.ok(
+      chunks.some((c) => c.text.includes("closing-line")),
+      "expected drained closing-line chunk before terminal status",
+    );
+    assert.equal(sawEnd, true);
+    assert.equal(killedInList, true);
+
+    // Killing an already-finished job returns already-finished.
+    const killFinished = await postRpc(webUrl, cookie, "job/kill", {
+      sessionId,
+      jobId: runningJob.id,
+    });
+    assert.equal(killFinished.result.ok, true);
+    assert.deepEqual(killFinished.result.value, { outcome: "already-finished" });
+
+    // Killing an unknown job returns RemoteError("job/not-found").
+    const killMissing = await postRpc(webUrl, cookie, "job/kill", {
+      sessionId,
+      jobId: "bash-does-not-exist",
+    });
+    assert.equal(killMissing.result.ok, false);
+    assert.equal(killMissing.result.error.code, "job/not-found");
+
+    mux.cancelStream("job-list-1");
+    mux.close();
+    host.child.stdin.write("METIS_SHUTDOWN\n");
+    const status = await host.exited;
+    assert.equal(status.code, 0);
+  },
+);

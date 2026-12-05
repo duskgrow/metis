@@ -31,9 +31,9 @@ use metis::{
     Error,
     client::{
         ApprovalOutcome, ApprovalRequest, ClientError, DshClient, DshClientConfig, DshStream,
-        HostEvent, ModelDiscoveryRequest, ModelRoute, ModelSelection, SettingsPathOp,
-        UserQuestionAnswer, UserQuestionErrorCode, UserQuestionIntent, UserQuestionOutcome,
-        UserQuestionRequest,
+        HostEvent, JobChunkChannel, JobFollowFrame, JobKillOutcome, JobStatus,
+        ModelDiscoveryRequest, ModelRoute, ModelSelection, SettingsPathOp, UserQuestionAnswer,
+        UserQuestionErrorCode, UserQuestionIntent, UserQuestionOutcome, UserQuestionRequest,
     },
     headless::{
         CONNECTION_FILE_NAME, Headless, HeadlessConfig, HostMode, HostStateRoot, stop_with_root,
@@ -7816,4 +7816,303 @@ async fn user_question_real_host_roundtrip_and_cancel() {
     drop(events);
     transport.close_and_join();
     runtime.shutdown().expect("stop user-question fixture Host");
+}
+
+async fn await_real_job_start_and_identity(
+    events: &mut tokio::sync::mpsc::Receiver<TransportEvent>,
+    journal: &mut SessionJournal,
+    session_id: &str,
+    runtime: &metis::runtime::DshRuntime,
+) -> String {
+    let mut live_job_id = None;
+    let mut saw_tool_call = false;
+    let mut registered_job_id = None;
+    let mut registered_root_call_id = None;
+    let mut registered_call_id = None;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !(live_job_id.is_some() && saw_tool_call && registered_job_id.is_some()) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for live job/list and job/registered; logs:\n{}",
+            runtime.output_snapshot()
+        );
+        match next_transport_event(events, "job start lifecycle").await {
+            TransportEvent::JobList { jobs } => {
+                if let Some(job) = jobs
+                    .iter()
+                    .find(|j| j.label == "fixture background job" && j.status == JobStatus::Running)
+                {
+                    assert_eq!(job.kind, "bash");
+                    assert_eq!(job.owner.as_deref(), Some(session_id));
+                    assert_eq!(job.progress.as_deref(), Some("step 1/2"));
+                    live_job_id = Some(job.id.clone());
+                }
+            }
+            TransportEvent::FollowFrame(frame) => {
+                if frame["type"] == "assistant-stream" {
+                    continue;
+                }
+                for ev in journal
+                    .apply(&frame)
+                    .expect("apply follow frame")
+                    .into_events()
+                {
+                    if ev["type"] == "tool/call" && ev["data"]["callId"] == "call-job-root" {
+                        saw_tool_call = true;
+                    } else if ev["type"] == "job/registered" {
+                        registered_job_id = ev["data"]["jobId"].as_str().map(str::to_owned);
+                        registered_call_id =
+                            ev["data"]["toolCall"]["callId"].as_str().map(str::to_owned);
+                        registered_root_call_id = ev["data"]["toolCall"]["rootCallId"]
+                            .as_str()
+                            .map(str::to_owned);
+                    }
+                }
+            }
+            TransportEvent::PromptAccepted { .. }
+            | TransportEvent::ModelCatalog(_)
+            | TransportEvent::Host(_) => {}
+            other => panic!("unexpected event during job start: {other:?}"),
+        }
+    }
+    let job_id = live_job_id.expect("live job id");
+    assert_eq!(registered_job_id.as_deref(), Some(job_id.as_str()));
+    assert_eq!(registered_call_id.as_deref(), Some("call-job-sub"));
+    assert_eq!(registered_root_call_id.as_deref(), Some("call-job-root"));
+    job_id
+}
+
+async fn await_real_job_kill_settlement(
+    events: &mut tokio::sync::mpsc::Receiver<TransportEvent>,
+    journal: &mut SessionJournal,
+    job_id: &str,
+) {
+    let mut saw_kill_requested = false;
+    let mut saw_closing_chunk = false;
+    let mut saw_killed_status_frame = false;
+    let mut saw_follow_ended = false;
+    let mut saw_killed_in_list = false;
+    let mut saw_settled_event = false;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !(saw_kill_requested
+        && saw_closing_chunk
+        && saw_killed_status_frame
+        && saw_follow_ended
+        && saw_killed_in_list
+        && saw_settled_event)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for kill settlement (req={saw_kill_requested}, closing={saw_closing_chunk}, status={saw_killed_status_frame}, ended={saw_follow_ended}, list={saw_killed_in_list}, settled={saw_settled_event})"
+        );
+        match next_transport_event(events, "job kill settlement").await {
+            TransportEvent::JobKillResult {
+                job_id: kill_id,
+                outcome,
+            } => {
+                assert_eq!(kill_id, job_id);
+                assert_eq!(outcome, JobKillOutcome::Requested);
+                saw_kill_requested = true;
+            }
+            TransportEvent::JobFollowFrame {
+                job_id: frame_job_id,
+                frame: JobFollowFrame::Output { chunks, .. },
+                ..
+            } => {
+                assert_eq!(frame_job_id, job_id);
+                if chunks.iter().any(|c| c.text.contains("closing-line")) {
+                    saw_closing_chunk = true;
+                }
+            }
+            TransportEvent::JobFollowFrame {
+                job_id: frame_job_id,
+                frame: JobFollowFrame::Status { job },
+                ..
+            } => {
+                assert_eq!(frame_job_id, job_id);
+                assert_eq!(job.status, JobStatus::Killed);
+                saw_killed_status_frame = true;
+            }
+            TransportEvent::JobFollowEnded {
+                job_id: ended_id,
+                error,
+                ..
+            } => {
+                assert_eq!(ended_id, job_id);
+                assert!(error.is_none(), "expected clean follow end, got {error:?}");
+                saw_follow_ended = true;
+            }
+            TransportEvent::JobList { jobs } => {
+                if jobs
+                    .iter()
+                    .any(|j| j.id == job_id && j.status == JobStatus::Killed)
+                {
+                    saw_killed_in_list = true;
+                }
+            }
+            TransportEvent::FollowFrame(frame) => {
+                if frame["type"] == "assistant-stream" {
+                    continue;
+                }
+                for ev in journal
+                    .apply(&frame)
+                    .expect("apply follow frame")
+                    .into_events()
+                {
+                    if ev["type"] == "job/settled" && ev["data"]["jobId"] == job_id {
+                        assert_eq!(ev["data"]["status"], "killed");
+                        assert_eq!(ev["data"]["cause"], "kill");
+                        assert_eq!(ev["data"]["toolCall"]["rootCallId"], "call-job-root");
+                        saw_settled_event = true;
+                    }
+                }
+            }
+            TransportEvent::ModelCatalog(_) | TransportEvent::Host(_) => {}
+            other => panic!("unexpected event during job kill: {other:?}"),
+        }
+    }
+}
+
+async fn await_real_job_follow_output(
+    events: &mut tokio::sync::mpsc::Receiver<TransportEvent>,
+    journal: &mut SessionJournal,
+    job_id: &str,
+) {
+    let mut saw_opened = false;
+    let mut collected_chunks = Vec::new();
+    let follow_deadline = Instant::now() + Duration::from_secs(15);
+    while !(saw_opened && collected_chunks.len() >= 3) {
+        assert!(
+            Instant::now() < follow_deadline,
+            "timed out waiting for job/follow output"
+        );
+        match next_transport_event(events, "job follow frames").await {
+            TransportEvent::JobFollowFrame {
+                job_id: frame_job_id,
+                frame: JobFollowFrame::Opened { job, from },
+                ..
+            } => {
+                assert_eq!(frame_job_id, job_id);
+                assert_eq!(job.id, job_id);
+                assert_eq!(from, 0);
+                saw_opened = true;
+            }
+            TransportEvent::JobFollowFrame {
+                job_id: frame_job_id,
+                frame: JobFollowFrame::Output { chunks, .. },
+                ..
+            } => {
+                assert_eq!(frame_job_id, job_id);
+                collected_chunks.extend(chunks);
+            }
+            TransportEvent::FollowFrame(frame) if frame["type"] != "assistant-stream" => {
+                let _ = journal.apply(&frame).expect("apply follow frame");
+            }
+            TransportEvent::FollowFrame(_)
+            | TransportEvent::JobList { .. }
+            | TransportEvent::ModelCatalog(_)
+            | TransportEvent::Host(_) => {}
+            other => panic!("unexpected event while following job: {other:?}"),
+        }
+    }
+    assert_eq!(
+        collected_chunks
+            .iter()
+            .map(|c| (c.channel, c.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some(JobChunkChannel::Stdout), "stdout-line-1\n"),
+            (Some(JobChunkChannel::Stderr), "stderr-line-1\n"),
+            (Some(JobChunkChannel::Log), "phase-log-1\n"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn job_real_host_list_follow_kill_and_tool_call_identity() {
+    let directory = TestDirectory::new("job-real-host");
+    let config = fixture_runtime_config(&directory, "job-fixture.js");
+    let mut runtime = DshSupervisor::system()
+        .start(&config)
+        .expect("start Host with job fixture");
+
+    let setup_client = DshClient::connect(runtime.auth_url(), DshClientConfig::default())
+        .await
+        .expect("connect setup client");
+    let session_id = create_session_at(&setup_client, &directory.path).await;
+    setup_client.close().await.expect("close setup client");
+
+    let mut transport =
+        SessionTransport::spawn(runtime.auth_url(), &session_id, DshClientConfig::default());
+    let mut events = transport.take_events().expect("take transport events");
+    let _client_id = await_connected_client_id(&mut events).await;
+
+    let mut journal = SessionJournal::new(&session_id);
+    let (mut saw_initial_empty_list, mut saw_snapshot) = (false, false);
+    let init_deadline = Instant::now() + Duration::from_secs(15);
+    while !(saw_initial_empty_list && saw_snapshot) {
+        assert!(
+            Instant::now() < init_deadline,
+            "timed out waiting for initial job/list and snapshot"
+        );
+        match next_transport_event(&mut events, "initial job/list and snapshot").await {
+            TransportEvent::JobList { jobs } if jobs.is_empty() => saw_initial_empty_list = true,
+            TransportEvent::FollowFrame(frame) => {
+                let _ = journal.apply(&frame).expect("apply initial follow frame");
+                if frame["type"] == "snapshot" {
+                    saw_snapshot = true;
+                }
+            }
+            TransportEvent::ModelCatalog(_) | TransportEvent::Host(_) => {}
+            other => panic!("unexpected initial transport event: {other:?}"),
+        }
+    }
+
+    enqueue_fixture_prompt(&transport, "job-real-start", "METIS_TEST_JOB_START").await;
+    let job_id =
+        await_real_job_start_and_identity(&mut events, &mut journal, &session_id, &runtime).await;
+
+    transport
+        .follow_job_output(job_id.clone(), None)
+        .expect("enqueue FollowJobOutput");
+    await_real_job_follow_output(&mut events, &mut journal, &job_id).await;
+
+    transport.kill_job(job_id.clone()).expect("enqueue KillJob");
+    await_real_job_kill_settlement(&mut events, &mut journal, &job_id).await;
+
+    transport
+        .kill_job(job_id.clone())
+        .expect("enqueue already-finished KillJob");
+    transport
+        .kill_job("bash-does-not-exist")
+        .expect("enqueue not-found KillJob");
+    let (mut saw_already_finished, mut saw_not_found) = (false, false);
+    let post_deadline = Instant::now() + Duration::from_secs(10);
+    while !(saw_already_finished && saw_not_found) {
+        assert!(
+            Instant::now() < post_deadline,
+            "timed out waiting for post-kill receipts"
+        );
+        match next_transport_event(&mut events, "post-kill receipts").await {
+            TransportEvent::JobKillResult {
+                job_id: id,
+                outcome: JobKillOutcome::AlreadyFinished,
+            } if id == job_id => saw_already_finished = true,
+            TransportEvent::JobKillResult {
+                job_id: id,
+                outcome: JobKillOutcome::NotFound,
+            } if id == "bash-does-not-exist" => saw_not_found = true,
+            TransportEvent::FollowFrame(_)
+            | TransportEvent::JobList { .. }
+            | TransportEvent::Host(_)
+            | TransportEvent::ModelCatalog(_) => {}
+            other => panic!("unexpected post-kill event: {other:?}"),
+        }
+    }
+
+    drop(events);
+    transport.close_and_join();
+    runtime.shutdown().expect("stop job fixture Host");
 }
