@@ -33,6 +33,7 @@ pub(super) enum Region {
     Header,
     Timeline,
     Approval,
+    Question,
     Queue,
     Composer,
     SourceHeader,

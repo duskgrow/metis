@@ -255,14 +255,14 @@ fn session_action_availability_is_explicit_for_send_queue_offline_and_empty_draf
 fn session_controller_first_focus_and_overlay_return_are_pure_intents() {
     let projection = preview();
     let snapshot = navigation_snapshot(&projection, projection.sessions[0].key.clone());
-    let mut controller = MainViewController::new(&projection.sessions[0], snapshot);
+    let mut controller = MainViewController::new(&projection.sessions[0], None, snapshot);
     let Some(FocusIntent::Focus(initial)) = controller.take_focus_intent() else {
         panic!("initial focus intent");
     };
     assert_eq!(initial.scope, FocusScope::Shell);
     assert_eq!(initial.anchor.region, Region::Composer);
 
-    controller.model_menu_changed(true, Some(&projection.sessions[0]));
+    controller.model_menu_changed(true, Some(&projection.sessions[0]), None);
     assert_eq!(controller.focus.overlay_depth(), 1);
     let Some(FocusIntent::Focus(overlay)) = controller.take_focus_intent() else {
         panic!("overlay focus intent");
@@ -271,7 +271,7 @@ fn session_controller_first_focus_and_overlay_return_are_pure_intents() {
         overlay.scope,
         FocusScope::Overlay("model-effort".to_owned())
     );
-    controller.model_menu_changed(false, Some(&projection.sessions[0]));
+    controller.model_menu_changed(false, Some(&projection.sessions[0]), None);
     assert_eq!(controller.focus.overlay_depth(), 0);
     let Some(FocusIntent::CloseOverlay { restore, .. }) = controller.take_focus_intent() else {
         panic!("overlay close intent");
@@ -7153,6 +7153,1439 @@ fn models_settings_catalog_preset_preserves_multi_env_native_auth_on_enable(
             window.find("models-nav-provider-anthropic").label(),
             Some("Anthropic (Env)"),
             "multi-env catalog preset with companion env var set must render Env instead of Key missing"
+        );
+    });
+}
+
+fn label_text_in(window: &mut gpui_kit::Window, id: &'static str) -> Option<String> {
+    let bounds = window.try_find(id)?.bounds();
+    test_support::texts(window).into_iter().find_map(|item| {
+        let b = item.bounds();
+        let inside = b.origin.x >= bounds.origin.x - px(1.)
+            && b.origin.y >= bounds.origin.y - px(1.)
+            && b.right() <= bounds.right() + px(1.)
+            && b.bottom() <= bounds.bottom() + px(1.);
+        inside.then(|| item.text().to_owned())
+    })
+}
+
+fn sample_user_question_projection(
+    event_id: &str,
+    questions: Vec<metis::client::UserQuestionItem>,
+    wait: Option<metis::client::UserQuestionWait>,
+    lifecycle: super::host_projection::UserQuestionLifecycle,
+) -> super::host_projection::UserQuestionProjection {
+    super::host_projection::UserQuestionProjection {
+        event_id: event_id.to_owned(),
+        client_id: "client-1".to_owned(),
+        generation: 1,
+        questions,
+        wait,
+        lifecycle,
+    }
+}
+
+fn set_question_custom_text(
+    cx: &mut VisualTestContext,
+    view: &Entity<Workbench>,
+    question_id: &str,
+    text: &str,
+) {
+    let custom_input = view
+        .read_with(cx, |view, cx| {
+            view.composer
+                .as_ref()
+                .expect("Composer")
+                .read(cx)
+                .question_custom_input(question_id)
+        })
+        .expect("question custom input");
+    cx.update(|window, cx| {
+        custom_input.update(cx, |input, cx| input.set_value(text, window, cx));
+    });
+    settle(cx);
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn user_question_single_multi_freetext_step_navigation_and_submit(cx: &mut TestAppContext) {
+    use metis::client::{
+        UserQuestionAnswer, UserQuestionItem, UserQuestionOption, UserQuestionOutcome,
+    };
+
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let recorded: Rc<RefCell<Vec<(SessionKey, String, UserQuestionOutcome)>>> = Rc::default();
+    let recorded_hook = Rc::clone(&recorded);
+    view.update(&mut cx, |view, _| {
+        view.set_user_question_handler_for_test(Some(Rc::new(RefCell::new(
+            move |session, event_id, outcome| {
+                recorded_hook
+                    .borrow_mut()
+                    .push((session, event_id, outcome));
+                EffectResult::Recorded
+            },
+        ))));
+    });
+
+    let batch = sample_user_question_projection(
+        "evt-batch-1",
+        vec![
+            UserQuestionItem {
+                id: "q-env".to_owned(),
+                question: "Choose deployment environment".to_owned(),
+                header: Some("Deploy".to_owned()),
+                detail: None,
+                options: vec![
+                    UserQuestionOption {
+                        label: "Staging".to_owned(),
+                        description: Some("Roll out to staging first".to_owned()),
+                    },
+                    UserQuestionOption {
+                        label: "Production".to_owned(),
+                        description: Some("Deploy directly".to_owned()),
+                    },
+                ],
+                multi_select: false,
+                intent: None,
+            },
+            UserQuestionItem {
+                id: "q-checks".to_owned(),
+                question: "Select verification suites".to_owned(),
+                header: Some("Checks".to_owned()),
+                detail: None,
+                options: vec![
+                    UserQuestionOption {
+                        label: "Unit".to_owned(),
+                        description: None,
+                    },
+                    UserQuestionOption {
+                        label: "Lint".to_owned(),
+                        description: None,
+                    },
+                ],
+                multi_select: true,
+                intent: None,
+            },
+            UserQuestionItem {
+                id: "q-notes".to_owned(),
+                question: "Release notes for operator".to_owned(),
+                header: Some("Notes".to_owned()),
+                detail: None,
+                options: Vec::new(),
+                multi_select: false,
+                intent: None,
+            },
+            UserQuestionItem {
+                id: "q-extra".to_owned(),
+                question: "Optional tag".to_owned(),
+                header: Some("Tag".to_owned()),
+                detail: None,
+                options: vec![UserQuestionOption {
+                    label: "Canary".to_owned(),
+                    description: None,
+                }],
+                multi_select: false,
+                intent: None,
+            },
+        ],
+        None,
+        super::host_projection::UserQuestionLifecycle::Pending,
+    );
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(&session("one"), Some(batch), window, cx);
+        });
+    });
+    settle(&mut cx);
+
+    // Step 1 / 4: single-select option 0 ("Staging").
+    cx.update(|window, cx| {
+        assert!(window.try_find("question-dock").is_some());
+        assert_eq!(
+            label_text_in(window, "question-dock-step").as_deref(),
+            Some("1 / 4")
+        );
+        assert_eq!(window.find("question-submit").disabled(), Some(true));
+        window.click("question-option-0", cx);
+    });
+    settle(&mut cx);
+
+    // Session switch must hide Session one's dock without leaking or clearing its draft.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.open_session(session("two"), window, cx));
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("question-dock").is_none(),
+            "Session two has no active question"
+        );
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.open_session(session("one"), window, cx));
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-dock-step").as_deref(),
+            Some("1 / 4")
+        );
+        assert_eq!(
+            label_text_in(window, "question-option-0").as_deref(),
+            Some("[x]")
+        );
+        assert_ne!(window.find("question-submit").disabled(), Some(true));
+        window.click("question-submit", cx);
+    });
+    settle(&mut cx);
+
+    // Step 2 / 4: multi-select both options + "Other" custom text.
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-dock-step").as_deref(),
+            Some("2 / 4")
+        );
+        window.click("question-option-1", cx);
+        window.click("question-option-0", cx);
+    });
+    settle(&mut cx);
+    set_question_custom_text(&mut cx, &view, "q-checks", "plus smoke");
+
+    // Step back to 1 / 4 and forward to verify drafts survive step navigation.
+    cx.update(|window, cx| window.click("question-prev", cx));
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-dock-step").as_deref(),
+            Some("1 / 4")
+        );
+        assert_eq!(
+            label_text_in(window, "question-option-0").as_deref(),
+            Some("[x]")
+        );
+        window.click("question-submit", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-dock-step").as_deref(),
+            Some("2 / 4")
+        );
+        assert_eq!(
+            label_text_in(window, "question-option-0").as_deref(),
+            Some("[x]")
+        );
+        assert_eq!(
+            label_text_in(window, "question-option-1").as_deref(),
+            Some("[x]")
+        );
+        window.click("question-submit", cx);
+    });
+    settle(&mut cx);
+
+    // Step 3 / 4: free-text question.
+    cx.update(|window, _| {
+        assert_eq!(
+            label_text_in(window, "question-dock-step").as_deref(),
+            Some("3 / 4")
+        );
+        assert!(window.try_find("question-freetext-input").is_some());
+        assert_eq!(window.find("question-submit").disabled(), Some(true));
+    });
+    set_question_custom_text(&mut cx, &view, "q-notes", "Ship after QA");
+    cx.update(|window, cx| {
+        assert_ne!(window.find("question-submit").disabled(), Some(true));
+        window.click("question-submit", cx);
+    });
+    settle(&mut cx);
+
+    // Step 4 / 4: explicitly skip the final question (submits selected: [], custom: None).
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-dock-step").as_deref(),
+            Some("4 / 4")
+        );
+        assert_eq!(
+            window.find("question-submit").label(),
+            Some("Submit answers")
+        );
+        window.click("question-skip", cx);
+    });
+    settle(&mut cx);
+
+    let outcomes = recorded.borrow();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].0, session("one"));
+    assert_eq!(outcomes[0].1, "evt-batch-1");
+    assert_eq!(
+        outcomes[0].2,
+        UserQuestionOutcome::Answered {
+            answers: vec![
+                UserQuestionAnswer {
+                    id: "q-env".to_owned(),
+                    selected: vec!["Staging".to_owned()],
+                    custom: None,
+                },
+                UserQuestionAnswer {
+                    id: "q-checks".to_owned(),
+                    selected: vec!["Unit".to_owned(), "Lint".to_owned()],
+                    custom: Some("plus smoke".to_owned()),
+                },
+                UserQuestionAnswer {
+                    id: "q-notes".to_owned(),
+                    selected: Vec::new(),
+                    custom: Some("Ship after QA".to_owned()),
+                },
+                UserQuestionAnswer {
+                    id: "q-extra".to_owned(),
+                    selected: Vec::new(),
+                    custom: None,
+                },
+            ],
+        }
+    );
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn user_question_cancel_sends_ask_cancelled_and_preserves_focus_rules(cx: &mut TestAppContext) {
+    use metis::client::{
+        UserQuestionErrorCode, UserQuestionItem, UserQuestionOption, UserQuestionOutcome,
+        UserQuestionWait,
+    };
+
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    let recorded: Rc<RefCell<Vec<(SessionKey, String, UserQuestionOutcome)>>> = Rc::default();
+    let recorded_hook = Rc::clone(&recorded);
+    view.update(&mut cx, |view, _| {
+        view.set_user_question_handler_for_test(Some(Rc::new(RefCell::new(
+            move |session, event_id, outcome| {
+                recorded_hook
+                    .borrow_mut()
+                    .push((session, event_id, outcome));
+                EffectResult::Recorded
+            },
+        ))));
+    });
+
+    // Focus Composer with a draft and selection before any question arrives (STA-06).
+    set_draft(&mut cx, &view, "keep this draft", 2..7);
+    let composer_input = input(&view, &cx);
+
+    let timed_question = sample_user_question_projection(
+        "evt-timed-1",
+        vec![UserQuestionItem {
+            id: "q-1".to_owned(),
+            question: "Proceed with cleanup?".to_owned(),
+            header: Some("Cleanup".to_owned()),
+            detail: None,
+            options: vec![UserQuestionOption {
+                label: "Proceed".to_owned(),
+                description: None,
+            }],
+            multi_select: false,
+            intent: None,
+        }],
+        Some(UserQuestionWait {
+            call_id: "call-timed".to_owned(),
+            timed: true,
+        }),
+        super::host_projection::UserQuestionLifecycle::Pending,
+    );
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(&session("one"), Some(timed_question), window, cx);
+        });
+    });
+    settle(&mut cx);
+
+    // Arrival must NEVER steal focus, draft, or text selection from Composer (STA-06).
+    assert_eq!(
+        composer_input.read_with(&cx, |input, _| input.value()),
+        "keep this draft"
+    );
+    assert_eq!(
+        composer_input.read_with(&cx, |input, _| input.selected_range()),
+        2..7
+    );
+    cx.update(|window, cx| {
+        assert!(
+            composer_input.read(cx).focus_handle(cx).is_focused(window),
+            "question arrival must not steal focus from Composer"
+        );
+        assert!(window.try_find("question-timed-notice").is_some());
+        assert!(window.try_find("question-delegate").is_some());
+        window.click("question-delegate", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(recorded.borrow().len(), 1);
+    assert_eq!(recorded.borrow()[0].2, UserQuestionOutcome::Delegate);
+
+    // Next question: click Cancel -> sends ASK_CANCELLED, and removing a focused dock restores Composer (STA-05).
+    let cancel_question = sample_user_question_projection(
+        "evt-cancel-2",
+        vec![UserQuestionItem {
+            id: "q-cancel".to_owned(),
+            question: "Confirm overwrite?".to_owned(),
+            header: None,
+            detail: None,
+            options: vec![UserQuestionOption {
+                label: "Overwrite".to_owned(),
+                description: None,
+            }],
+            multi_select: false,
+            intent: None,
+        }],
+        None,
+        super::host_projection::UserQuestionLifecycle::Pending,
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(&session("one"), Some(cancel_question), window, cx);
+        });
+    });
+    settle(&mut cx);
+
+    let question_focus = view.read_with(&cx, |view, cx| {
+        view.composer
+            .as_ref()
+            .expect("Composer")
+            .read(cx)
+            .question_focus(cx)
+    });
+    cx.update(|window, cx| {
+        window.focus(&question_focus, cx);
+        window.render_frame(cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        view.read_with(&cx, |view, _| view
+            .controller
+            .as_ref()
+            .unwrap()
+            .navigation
+            .focus()
+            .region),
+        Region::Question
+    );
+
+    cx.update(|window, cx| window.click("question-cancel", cx));
+    settle(&mut cx);
+    assert_eq!(recorded.borrow().len(), 2);
+    assert!(matches!(
+        &recorded.borrow()[1].2,
+        UserQuestionOutcome::Rejected {
+            code: UserQuestionErrorCode::AskCancelled,
+            ..
+        }
+    ));
+
+    // Host settles and removes the dock while focused -> focus restores cleanly to Composer (STA-05).
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(&session("one"), None, window, cx);
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.try_find("question-dock").is_none());
+        assert!(
+            composer_input.read(cx).focus_handle(cx).is_focused(window),
+            "disappearing focused QuestionDock must restore focus to Composer"
+        );
+    });
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn user_question_lifecycle_states_cancelled_stale_offline_and_retryable_failure(
+    cx: &mut TestAppContext,
+) {
+    use super::host_projection::UserQuestionLifecycle;
+    use metis::client::{
+        UserQuestionAnswer, UserQuestionItem, UserQuestionOption, UserQuestionOutcome,
+    };
+
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let recorded: Rc<RefCell<Vec<(SessionKey, String, UserQuestionOutcome)>>> = Rc::default();
+    let recorded_hook = Rc::clone(&recorded);
+    view.update(&mut cx, |view, _| {
+        view.set_user_question_handler_for_test(Some(Rc::new(RefCell::new(
+            move |session, event_id, outcome| {
+                recorded_hook
+                    .borrow_mut()
+                    .push((session, event_id, outcome));
+                EffectResult::Recorded
+            },
+        ))));
+    });
+
+    let item = UserQuestionItem {
+        id: "q-retry".to_owned(),
+        question: "Provide target branch".to_owned(),
+        header: Some("Branch".to_owned()),
+        detail: None,
+        options: vec![UserQuestionOption {
+            label: "main".to_owned(),
+            description: None,
+        }],
+        multi_select: false,
+        intent: None,
+    };
+
+    let pending = sample_user_question_projection(
+        "evt-retry",
+        vec![item.clone()],
+        None,
+        UserQuestionLifecycle::Pending,
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(&session("one"), Some(pending), window, cx);
+        });
+    });
+    settle(&mut cx);
+
+    set_question_custom_text(&mut cx, &view, "q-retry", "release/v2");
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-dock-status").as_deref(),
+            Some("Pending")
+        );
+        window.click("question-submit", cx);
+    });
+    settle(&mut cx);
+
+    // Now in Submitting: duplicate click must be blocked (STA-03).
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-dock-status").as_deref(),
+            Some("Submitting…")
+        );
+        assert_eq!(window.find("question-submit").label(), Some("Submitting…"));
+        assert_eq!(window.find("question-submit").disabled(), Some(true));
+        window.click("question-submit", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(recorded.borrow().len(), 1);
+
+    // Transition to Failed: inline error shown AND draft text preserved for immediate retry.
+    let failed = sample_user_question_projection(
+        "evt-retry",
+        vec![item.clone()],
+        None,
+        UserQuestionLifecycle::Failed {
+            reason: "host temporarily busy".to_owned(),
+        },
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(&session("one"), Some(failed), window, cx);
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-dock-status").as_deref(),
+            Some("Failed")
+        );
+        let error_text = label_text_in(window, "question-dock-error").unwrap_or_default();
+        assert!(
+            error_text.contains("host temporarily busy"),
+            "missing failure reason: {error_text}"
+        );
+        assert_ne!(window.find("question-submit").disabled(), Some(true));
+        window.click("question-submit", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(recorded.borrow().len(), 2);
+    assert_eq!(
+        recorded.borrow()[1].2,
+        UserQuestionOutcome::Answered {
+            answers: vec![UserQuestionAnswer {
+                id: "q-retry".to_owned(),
+                selected: Vec::new(),
+                custom: Some("release/v2".to_owned()),
+            }],
+        }
+    );
+
+    // Verify all three terminal non-answerable states show non-color status & Dismiss cleans up.
+    for (event_id, lifecycle, expected_status) in [
+        (
+            "evt-cancelled",
+            UserQuestionLifecycle::Cancelled,
+            "Cancelled",
+        ),
+        ("evt-stale", UserQuestionLifecycle::Stale, "Stale"),
+        ("evt-offline", UserQuestionLifecycle::Offline, "Offline"),
+    ] {
+        let terminal =
+            sample_user_question_projection(event_id, vec![item.clone()], None, lifecycle);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_user_question_for_test(&session("one"), Some(terminal), window, cx);
+            });
+        });
+        settle(&mut cx);
+        cx.update(|window, cx| {
+            assert_eq!(
+                label_text_in(window, "question-dock-status").as_deref(),
+                Some(expected_status)
+            );
+            assert!(window.try_find("question-dock-notice").is_some());
+            assert_eq!(window.find("question-submit").disabled(), Some(true));
+            assert_eq!(window.find("question-cancel").disabled(), Some(true));
+            assert_ne!(window.find("question-dismiss").disabled(), Some(true));
+            window.click("question-dismiss", cx);
+        });
+        settle(&mut cx);
+        cx.update(|window, _| {
+            assert!(
+                window.try_find("question-dock").is_none(),
+                "Dismiss must clear {expected_status} question dock"
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn user_question_plan_review_and_approval_intent_and_queue_blocking(cx: &mut TestAppContext) {
+    use super::host_projection::UserQuestionLifecycle;
+    use metis::client::{
+        UserQuestionAnswer, UserQuestionIntent, UserQuestionItem, UserQuestionOption,
+        UserQuestionOutcome,
+    };
+
+    let (handle, view, intents) = open_preview(cx, queued_running_preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let recorded: Rc<RefCell<Vec<(SessionKey, String, UserQuestionOutcome)>>> = Rc::default();
+    let recorded_hook = Rc::clone(&recorded);
+    view.update(&mut cx, |view, _| {
+        view.set_user_question_handler_for_test(Some(Rc::new(RefCell::new(
+            move |session, event_id, outcome| {
+                recorded_hook
+                    .borrow_mut()
+                    .push((session, event_id, outcome));
+                EffectResult::Recorded
+            },
+        ))));
+    });
+
+    // Part 1: PlanReview intent with Markdown detail, exact `approve` label, and `View plan call`.
+    let plan_review = sample_user_question_projection(
+        "evt-plan",
+        vec![UserQuestionItem {
+            id: "q-plan".to_owned(),
+            question: "Review the rollout plan".to_owned(),
+            header: None,
+            detail: Some(
+                "## Plan\n\n<script>alert(1)</script>\n\n![blocked](https://evil.example/img.png)\n\n[Spec](https://docs.example.com/plan)"
+                    .to_owned(),
+            ),
+            options: vec![
+                UserQuestionOption {
+                    label: "Revise plan".to_owned(),
+                    description: Some("Request edits".to_owned()),
+                },
+                UserQuestionOption {
+                    label: "Approve plan".to_owned(),
+                    description: Some("Proceed with changes".to_owned()),
+                },
+            ],
+            multi_select: false,
+            intent: Some(UserQuestionIntent::PlanReview {
+                approve: "Approve plan".to_owned(),
+                call_id: Some("call-1".to_owned()),
+            }),
+        }],
+        None,
+        UserQuestionLifecycle::Pending,
+    );
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(&session("one"), Some(plan_review), window, cx);
+        });
+    });
+    settle(&mut cx);
+
+    // Even when execution becomes idle (`Succeeded`), a pending user question must keep
+    // Composer primary action on `Queue` and block local queue auto-dispatch.
+    replace(
+        &mut cx,
+        &view,
+        ended_queued_preview(ExecutionState::Succeeded),
+    );
+    assert!(
+        intents.borrow().is_empty(),
+        "pending user question must pause local queue auto-dispatch"
+    );
+    cx.update(|window, _| {
+        assert_eq!(window.find("composer-submit").label(), Some("Queue"));
+        assert_eq!(
+            label_text_in(window, "question-dock-heading").as_deref(),
+            Some("Plan review")
+        );
+        assert!(window.try_find("question-detail").is_some());
+        assert!(window.try_find("question-view-plan-call").is_some());
+        assert_eq!(window.find("question-submit").label(), Some("Approve plan"));
+    });
+
+    // Scroll inside the bounded question body so the options below the Markdown plan are visible.
+    let body_scroll = view
+        .read_with(&cx, |view, cx| {
+            view.composer
+                .as_ref()
+                .expect("Composer")
+                .read(cx)
+                .question_body_scroll()
+                .cloned()
+        })
+        .expect("question body scroll");
+    let scroll_y = cx.update(|window, _| {
+        let body = window.find("question-dock-body").bounds();
+        let opt = window.find("question-option-0").bounds();
+        -(opt.origin.y - body.origin.y)
+    });
+    body_scroll.set_offset(gpui_kit::point(px(0.), scroll_y));
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        // Selecting a non-approve option drops the approve label; choosing approve restores it.
+        window.click("question-option-0", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.find("question-submit").label(),
+            Some("Submit answer")
+        );
+        window.click("question-option-1", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(window.find("question-submit").label(), Some("Approve plan"));
+        window.click("question-view-plan-call", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("question-submit", cx));
+    settle(&mut cx);
+    assert_eq!(recorded.borrow().len(), 1);
+    assert_eq!(
+        recorded.borrow()[0].2,
+        UserQuestionOutcome::Answered {
+            answers: vec![UserQuestionAnswer {
+                id: "q-plan".to_owned(),
+                selected: vec!["Approve plan".to_owned()],
+                custom: None,
+            }],
+        }
+    );
+
+    // Part 2: Approval intent (no "Other", plain subject text, fixed buttons) + coexistence with ApprovalDock.
+    let approval_intent = sample_user_question_projection(
+        "evt-perm",
+        vec![UserQuestionItem {
+            id: "q-perm".to_owned(),
+            question: "Fallback question".to_owned(),
+            header: None,
+            detail: Some("Fallback detail".to_owned()),
+            options: Vec::new(),
+            multi_select: false,
+            intent: Some(UserQuestionIntent::Approval {
+                approve: "allow".to_owned(),
+                reject: "deny".to_owned(),
+                always: Some("always_allow".to_owned()),
+                subject_name: Some("git push".to_owned()),
+                display_question: Some("Allow pushing branch to origin?".to_owned()),
+                display_detail: Some("Remote: origin/main".to_owned()),
+                display_approve: Some("Approve push".to_owned()),
+            }),
+        }],
+        None,
+        UserQuestionLifecycle::Pending,
+    );
+
+    replace(&mut cx, &view, queued_preview());
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(&session("one"), Some(approval_intent), window, cx);
+        });
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        // Coexistence order: ApprovalDock sits strictly above QuestionDock.
+        let approval_bounds = window.find("approval-dock-call-1").bounds();
+        let question_bounds = window.find("question-dock").bounds();
+        assert!(
+            approval_bounds.bottom() <= question_bounds.top() + px(1.),
+            "ApprovalDock must stack above QuestionDock: {approval_bounds:?} vs {question_bounds:?}"
+        );
+
+        assert_eq!(
+            label_text_in(window, "question-dock-heading").as_deref(),
+            Some("Permission request")
+        );
+        assert!(
+            window.try_find("question-other-input").is_none(),
+            "approval intent must never render Other free-text input"
+        );
+        assert!(window.try_find("question-option-other").is_none());
+        assert_eq!(
+            label_text_in(window, "question-approval-subject").as_deref(),
+            Some("Subject: git push")
+        );
+        assert_eq!(
+            window.find("question-approval-approve").label(),
+            Some("Approve push")
+        );
+        assert_eq!(
+            window.find("question-approval-always").label(),
+            Some("always_allow")
+        );
+        assert_eq!(
+            window.find("question-approval-reject").label(),
+            Some("deny")
+        );
+        window.click("question-approval-always", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(recorded.borrow().len(), 2);
+    assert_eq!(
+        recorded.borrow()[1].2,
+        UserQuestionOutcome::Answered {
+            answers: vec![UserQuestionAnswer {
+                id: "q-perm".to_owned(),
+                selected: vec!["always_allow".to_owned()],
+                custom: None,
+            }],
+        }
+    );
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn user_question_reconnect_bridge_replacement_carries_offline_to_stale_with_draft(
+    cx: &mut TestAppContext,
+) {
+    use super::host_projection::UserQuestionLifecycle;
+    use metis::{
+        client::{
+            HostEvent, UserQuestionItem, UserQuestionOption, UserQuestionOutcome,
+            UserQuestionRequest,
+        },
+        session_transport::TransportEvent,
+    };
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let key = session("one");
+    let snapshot_frame = json!({
+        "type": "snapshot",
+        "header": {
+            "version": 4,
+            "id": key.session_id,
+            "createdAt": 0,
+            "cwd": "/workspace",
+            "isSeeded": false,
+        },
+        "cursor": -1,
+        "hasMore": false,
+        "records": [],
+        "projections": {
+            "asOfSeq": -1,
+            "values": {
+                "title": "Metis session",
+                "sessionListMetadata": { "blank": false, "lastPromptAt": null },
+            },
+        },
+        "assistantStream": { "revision": 0 },
+    });
+    let question_request = UserQuestionRequest {
+        client_id: "client-1".to_owned(),
+        event_id: "uq-reconnect".to_owned(),
+        agent_id: key.session_id.clone(),
+        questions: vec![UserQuestionItem {
+            id: "q-reconnect".to_owned(),
+            question: "Provide rollout note".to_owned(),
+            header: Some("Rollout".to_owned()),
+            detail: None,
+            options: vec![UserQuestionOption {
+                label: "Ship now".to_owned(),
+                description: None,
+            }],
+            multi_select: false,
+            intent: None,
+        }],
+        wait: None,
+    };
+
+    let (command_sender_1, _command_receiver_1) = mpsc::channel(4);
+    let (event_sender_1, event_receiver_1) = mpsc::channel(8);
+    let mut bridge_1 = local_host::follow_bridge_from_previous(
+        None,
+        key.clone(),
+        "Metis".to_owned(),
+        0,
+        command_sender_1,
+        event_receiver_1,
+    );
+    event_sender_1
+        .try_send(TransportEvent::Connected {
+            client_id: "client-1".to_owned(),
+        })
+        .unwrap();
+    event_sender_1
+        .try_send(TransportEvent::FollowFrame(snapshot_frame.clone()))
+        .unwrap();
+    event_sender_1
+        .try_send(TransportEvent::Host(HostEvent::UserQuestion(
+            question_request,
+        )))
+        .unwrap();
+    assert!(bridge_1.poll().is_some());
+    assert_eq!(
+        bridge_1.active_user_question().unwrap().lifecycle,
+        UserQuestionLifecycle::Pending
+    );
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(&key, bridge_1.active_user_question(), window, cx);
+        });
+    });
+    settle(&mut cx);
+    set_question_custom_text(&mut cx, &view, "q-reconnect", "preserve across reconnect");
+
+    // Disconnect bridge 1 -> Offline, preserving the user's draft in Composer.
+    event_sender_1
+        .try_send(TransportEvent::Closed { reason: None })
+        .unwrap();
+    assert!(bridge_1.poll().is_some());
+    assert!(bridge_1.has_terminated());
+    assert_eq!(
+        bridge_1.active_user_question().unwrap().lifecycle,
+        UserQuestionLifecycle::Offline
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(&key, bridge_1.active_user_question(), window, cx);
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert_eq!(
+            label_text_in(window, "question-dock-status").as_deref(),
+            Some("Offline")
+        );
+    });
+
+    // Replace bridge on reconnect via ActiveHost::follow's bridge builder.
+    let (command_sender_2, _command_receiver_2) = mpsc::channel(4);
+    let (event_sender_2, event_receiver_2) = mpsc::channel(8);
+    let mut bridge_2 = local_host::follow_bridge_from_previous(
+        Some(&mut bridge_1),
+        key.clone(),
+        "Metis".to_owned(),
+        1,
+        command_sender_2,
+        event_receiver_2,
+    );
+    assert_eq!(
+        bridge_2.active_user_question().unwrap().lifecycle,
+        UserQuestionLifecycle::Offline
+    );
+
+    // Reconnect bridge 2 -> Connected transitions carried Offline question to Stale.
+    event_sender_2
+        .try_send(TransportEvent::Connected {
+            client_id: "client-2".to_owned(),
+        })
+        .unwrap();
+    event_sender_2
+        .try_send(TransportEvent::FollowFrame(snapshot_frame))
+        .unwrap();
+    assert!(bridge_2.poll().is_some());
+    assert_eq!(
+        bridge_2.active_user_question().unwrap().lifecycle,
+        UserQuestionLifecycle::Stale
+    );
+    assert_eq!(
+        bridge_2.answer_user_question("uq-reconnect", UserQuestionOutcome::Delegate),
+        EffectResult::Unavailable
+    );
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(&key, bridge_2.active_user_question(), window, cx);
+        });
+    });
+    settle(&mut cx);
+
+    let preserved = view
+        .read_with(&cx, |view, cx| {
+            view.composer
+                .as_ref()
+                .expect("Composer")
+                .read(cx)
+                .question_custom_input("q-reconnect")
+                .map(|input| input.read(cx).value().to_string())
+        })
+        .expect("custom input preserved across reconnect");
+    assert_eq!(preserved, "preserve across reconnect");
+
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-dock-status").as_deref(),
+            Some("Stale")
+        );
+        assert_eq!(window.find("question-submit").disabled(), Some(true));
+        assert_eq!(window.find("question-cancel").disabled(), Some(true));
+        window.click("question-dismiss", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("question-dock").is_none());
+    });
+    assert!(bridge_2.dismiss_settled_user_question("uq-reconnect"));
+    assert!(bridge_2.active_user_question().is_none());
+}
+
+#[gpui_kit::test]
+fn user_question_multi_select_uncheck_other_suppresses_stale_custom_text(cx: &mut TestAppContext) {
+    use metis::client::{
+        UserQuestionAnswer, UserQuestionItem, UserQuestionOption, UserQuestionOutcome,
+    };
+
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let recorded: Rc<RefCell<Vec<(SessionKey, String, UserQuestionOutcome)>>> = Rc::default();
+    let recorded_hook = Rc::clone(&recorded);
+    view.update(&mut cx, |view, _| {
+        view.set_user_question_handler_for_test(Some(Rc::new(RefCell::new(
+            move |session, event_id, outcome| {
+                recorded_hook
+                    .borrow_mut()
+                    .push((session, event_id, outcome));
+                EffectResult::Recorded
+            },
+        ))));
+    });
+
+    let multi = sample_user_question_projection(
+        "evt-multi-other",
+        vec![UserQuestionItem {
+            id: "q-multi".to_owned(),
+            question: "Select suites".to_owned(),
+            header: Some("Checks".to_owned()),
+            detail: None,
+            options: vec![
+                UserQuestionOption {
+                    label: "Unit".to_owned(),
+                    description: None,
+                },
+                UserQuestionOption {
+                    label: "Lint".to_owned(),
+                    description: None,
+                },
+            ],
+            multi_select: true,
+            intent: None,
+        }],
+        None,
+        super::host_projection::UserQuestionLifecycle::Pending,
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(&session("one"), Some(multi), window, cx);
+        });
+    });
+    settle(&mut cx);
+
+    // Type custom text with no preset selected -> Other is checked and submit is enabled.
+    set_question_custom_text(&mut cx, &view, "q-multi", "stale custom note");
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-option-other").as_deref(),
+            Some("[x]")
+        );
+        assert_ne!(window.find("question-submit").disabled(), Some(true));
+        // Uncheck "Other (optional)" while no preset option is selected.
+        window.click("question-option-other", cx);
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-option-other").as_deref(),
+            Some("[ ]"),
+            "Other (optional) must uncheck even when no preset option is selected"
+        );
+        assert_eq!(
+            window.find("question-submit").disabled(),
+            Some(true),
+            "Submit must disable when Other is unchecked and no preset is selected"
+        );
+        window.click("question-option-0", cx);
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-option-other").as_deref(),
+            Some("[ ]")
+        );
+        assert_ne!(window.find("question-submit").disabled(), Some(true));
+        window.click("question-submit", cx);
+    });
+    settle(&mut cx);
+
+    assert_eq!(recorded.borrow().len(), 1);
+    assert_eq!(
+        recorded.borrow()[0].2,
+        UserQuestionOutcome::Answered {
+            answers: vec![UserQuestionAnswer {
+                id: "q-multi".to_owned(),
+                selected: vec!["Unit".to_owned()],
+                custom: None,
+            }],
+        }
+    );
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn user_question_plan_review_multistep_does_not_auto_approve_or_overwrite_skip(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::{
+        UserQuestionAnswer, UserQuestionIntent, UserQuestionItem, UserQuestionOption,
+        UserQuestionOutcome,
+    };
+
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let recorded: Rc<RefCell<Vec<(SessionKey, String, UserQuestionOutcome)>>> = Rc::default();
+    let recorded_hook = Rc::clone(&recorded);
+    view.update(&mut cx, |view, _| {
+        view.set_user_question_handler_for_test(Some(Rc::new(RefCell::new(
+            move |session, event_id, outcome| {
+                recorded_hook
+                    .borrow_mut()
+                    .push((session, event_id, outcome));
+                EffectResult::Recorded
+            },
+        ))));
+    });
+
+    let build_multistep_plan = |event_id: &str| {
+        sample_user_question_projection(
+            event_id,
+            vec![
+                UserQuestionItem {
+                    id: "q-plan-1".to_owned(),
+                    question: "Review step 1 plan".to_owned(),
+                    header: Some("Plan".to_owned()),
+                    detail: None,
+                    options: vec![
+                        UserQuestionOption {
+                            label: "Revise plan".to_owned(),
+                            description: None,
+                        },
+                        UserQuestionOption {
+                            label: "Approve plan".to_owned(),
+                            description: None,
+                        },
+                    ],
+                    multi_select: false,
+                    intent: Some(UserQuestionIntent::PlanReview {
+                        approve: "Approve plan".to_owned(),
+                        call_id: None,
+                    }),
+                },
+                UserQuestionItem {
+                    id: "q-confirm-2".to_owned(),
+                    question: "Proceed with follow-up?".to_owned(),
+                    header: Some("Confirm".to_owned()),
+                    detail: None,
+                    options: vec![
+                        UserQuestionOption {
+                            label: "Yes".to_owned(),
+                            description: None,
+                        },
+                        UserQuestionOption {
+                            label: "No".to_owned(),
+                            description: None,
+                        },
+                    ],
+                    multi_select: false,
+                    intent: None,
+                },
+            ],
+            None,
+            super::host_projection::UserQuestionLifecycle::Pending,
+        )
+    };
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(
+                &session("one"),
+                Some(build_multistep_plan("evt-plan-skip")),
+                window,
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    // Non-last PlanReview step must not enable Next question to silently auto-approve.
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.find("question-submit").label(),
+            Some("Next question")
+        );
+        assert_eq!(window.find("question-submit").disabled(), Some(true));
+        window.click("question-skip", cx);
+    });
+    settle(&mut cx);
+
+    // Navigate back via Previous: step 1 stays skipped and clicking Next must not approve it.
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-dock-step").as_deref(),
+            Some("2 / 2")
+        );
+        window.click("question-prev", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-dock-step").as_deref(),
+            Some("1 / 2")
+        );
+        assert_eq!(
+            label_text_in(window, "question-option-0").as_deref(),
+            Some("[ ]")
+        );
+        assert_eq!(
+            label_text_in(window, "question-option-1").as_deref(),
+            Some("[ ]")
+        );
+        assert_eq!(
+            window.find("question-submit").label(),
+            Some("Next question")
+        );
+        assert_ne!(window.find("question-submit").disabled(), Some(true));
+        window.click("question-submit", cx);
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        assert_eq!(
+            label_text_in(window, "question-dock-step").as_deref(),
+            Some("2 / 2")
+        );
+        window.click("question-option-0", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("question-submit", cx));
+    settle(&mut cx);
+
+    assert_eq!(recorded.borrow().len(), 1);
+    assert_eq!(
+        recorded.borrow()[0].2,
+        UserQuestionOutcome::Answered {
+            answers: vec![
+                UserQuestionAnswer {
+                    id: "q-plan-1".to_owned(),
+                    selected: Vec::new(),
+                    custom: None,
+                },
+                UserQuestionAnswer {
+                    id: "q-confirm-2".to_owned(),
+                    selected: vec!["Yes".to_owned()],
+                    custom: None,
+                },
+            ],
+        }
+    );
+
+    // Explicit choice after Skip + Previous clears skipped state and submits the chosen option.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(
+                &session("one"),
+                Some(build_multistep_plan("evt-plan-choose")),
+                window,
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("question-skip", cx));
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("question-prev", cx));
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("question-option-0", cx));
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("question-submit", cx));
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("question-option-1", cx));
+    settle(&mut cx);
+    cx.update(|window, cx| window.click("question-submit", cx));
+    settle(&mut cx);
+
+    assert_eq!(recorded.borrow().len(), 2);
+    assert_eq!(
+        recorded.borrow()[1].2,
+        UserQuestionOutcome::Answered {
+            answers: vec![
+                UserQuestionAnswer {
+                    id: "q-plan-1".to_owned(),
+                    selected: vec!["Revise plan".to_owned()],
+                    custom: None,
+                },
+                UserQuestionAnswer {
+                    id: "q-confirm-2".to_owned(),
+                    selected: vec!["No".to_owned()],
+                    custom: None,
+                },
+            ],
+        }
+    );
+}
+
+#[gpui_kit::test]
+fn user_question_replace_projection_uses_post_snapshot_session_and_restores_focus(
+    cx: &mut TestAppContext,
+) {
+    use crate::workbench::focus::FocusMove;
+    use metis::client::{UserQuestionItem, UserQuestionOption};
+
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    let question = sample_user_question_projection(
+        "evt-proj-fallback",
+        vec![UserQuestionItem {
+            id: "q-one".to_owned(),
+            question: "Session one question".to_owned(),
+            header: Some("One".to_owned()),
+            detail: None,
+            options: vec![UserQuestionOption {
+                label: "Continue".to_owned(),
+                description: None,
+            }],
+            multi_select: false,
+            intent: None,
+        }],
+        None,
+        super::host_projection::UserQuestionLifecycle::Pending,
+    );
+
+    // Part 1: Removing Session one falls back to Session two without leaking Session one's
+    // question into Session two's FocusTopology or Composer.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_user_question_for_test(&session("one"), Some(question.clone()), window, cx);
+        });
+    });
+    settle(&mut cx);
+
+    let mut only_two = preview();
+    only_two.sessions.retain(|s| s.key == session("two"));
+    replace(&mut cx, &view, only_two);
+    cx.update(|window, _| {
+        assert!(window.try_find("question-dock").is_none());
+    });
+    view.read_with(&cx, |view, _| {
+        let controller = view.controller.as_ref().expect("controller");
+        assert_eq!(controller.current_session(), Some(&session("two")));
+        let mut probe = controller.focus.clone();
+        if probe.shell_anchor().region == Region::Navigation {
+            probe.reduce(FocusMove::Right);
+        }
+        assert_ne!(
+            probe.shell_anchor().region,
+            Region::Question,
+            "deleted session's question must not leak into fallback session FocusTopology"
+        );
+        for _ in 0..4 {
+            probe.reduce(FocusMove::Up);
+            assert_ne!(
+                probe.shell_anchor().region,
+                Region::Question,
+                "deleted session's question must not leak into fallback session FocusTopology"
+            );
+        }
+    });
+
+    // Part 2: STA-05 native-focus fallback inside Workbench::replace_projection when a
+    // focused QuestionDock disappears before deferred focus-in updates logical focus.
+    replace(&mut cx, &view, preview());
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.open_session(session("one"), window, cx);
+            view.set_user_question_for_test(&session("one"), Some(question), window, cx);
+        });
+    });
+    settle(&mut cx);
+
+    let composer_input = input(&view, &cx);
+    let custom_input = view
+        .read_with(&cx, |view, cx| {
+            view.composer
+                .as_ref()
+                .expect("Composer")
+                .read(cx)
+                .question_custom_input("q-one")
+        })
+        .expect("question custom input");
+
+    cx.update(|window, cx| {
+        // Move native focus into QuestionDock without running deferred note_focus yet,
+        // then clear the question and refresh through Workbench::replace_projection.
+        custom_input.read(cx).focus_handle(cx).focus(window, cx);
+        view.update(cx, |view, cx| {
+            view.user_questions_override.remove(&session("one"));
+            view.replace_projection(preview(), Some(&session("one")), window, cx);
+        });
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        assert!(window.try_find("question-dock").is_none());
+        assert!(
+            composer_input.read(cx).focus_handle(cx).is_focused(window),
+            "replace_projection must restore native focus to Composer when focused QuestionDock disappears"
         );
     });
 }

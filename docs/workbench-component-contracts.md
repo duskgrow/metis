@@ -8,7 +8,7 @@
 
 - 纯行为与本地状态：[`identity.rs`](../crates/metis/src/workbench/identity.rs)、[`stats.rs`](../crates/metis/src/workbench/stats.rs)、[`history.rs`](../crates/metis/src/workbench/history.rs)、[`focus.rs`](../crates/metis/src/workbench/focus.rs)。
 - 主题与基础适配：[`theme.rs`](../crates/metis/src/workbench/theme.rs)、[`markdown.rs`](../crates/metis/src/workbench/markdown.rs)、[`disclosure.rs`](../crates/metis/src/workbench/disclosure.rs)。
-- 原生 Session 纵切：[`session.rs`](../crates/metis/src/workbench/session.rs)及其 `session/` 子模块（含容器解耦的模型设置面板 [`models_settings.rs`](../crates/metis/src/workbench/session/models_settings.rs)）；Host 快照与有序事件的纯适配位于 [`host_projection.rs`](../crates/metis/src/workbench/session/host_projection.rs)，交互覆盖从 [Session 测试](../crates/metis/src/workbench/session/tests.rs)和 [review 测试](../crates/metis/src/workbench/session/review_tests.rs)进入。
+- 原生 Session 纵切：[`session.rs`](../crates/metis/src/workbench/session.rs)及其 `session/` 子模块（含审批条 [`approval_dock.rs`](../crates/metis/src/workbench/session/approval_dock.rs)、用户询问分步决策区 [`question_dock.rs`](../crates/metis/src/workbench/session/question_dock.rs) 以及容器解耦的模型设置面板 [`models_settings.rs`](../crates/metis/src/workbench/session/models_settings.rs)）；Host 快照与有序事件的纯适配位于 [`host_projection.rs`](../crates/metis/src/workbench/session/host_projection.rs)，交互覆盖从 [Session 测试](../crates/metis/src/workbench/session/tests.rs)和 [review 测试](../crates/metis/src/workbench/session/review_tests.rs)进入。
 - Host 接入：[`local_host.rs`](../crates/metis/src/workbench/session/local_host.rs)管理 desktop 共享的 Host 接入和各 Session 的传输，接入侧栏的项目操作；[`host_bridge.rs`](../crates/metis/src/workbench/session/host_bridge.rs)生成单个 Session 的投影并转发动作。提示词与审批闭环见 [Session 传输集成测试](../crates/metis/tests/session_transport.rs)，产品冷启动流程见 [Workbench 冷启动测试](../crates/metis/src/workbench/session/cold_start_tests.rs)。
 
 Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型与 Effort。Workbench 通过来源 Session 的连接读取其所属 Worktree 的 `git/diff` 补丁，只显示当前审查请求的结果；补丁呈现在 Session 右侧的 review rail，文件状态与计数从同一 `DiffState` 派生。Subagent 暂为返回占位。`FocusTopology` 的方向移动待绑定产品键位。
@@ -38,7 +38,7 @@ Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型
 
 ### 2.3 `MainView` 与路由归属
 
-`MainView` 区分 Session 和父 Session 下的只读 Subagent。原生实现遵循体验正本的四层容器语义分层：主区承载核心工作流（`Session` / 只读 `Subagent`）；伴随式检查器挂载为右侧非阻塞 `Rail`（`ReviewRail`）；工作流内领域配置挂载为右侧 `Sheet`，内容组件与外层容器解耦（如 `ModelsSettingsPanel` 通过 `ModelsSettingsBackend` 注入数据与动作，不绑定特定容器外壳）；阻塞性决策与后续完整应用偏好归属居中 `Dialog` 或独立 Preferences 视图。Diff 不是独立视图，而是 Session 内的设备本地 review rail：它属于 Worktree，来源 Session 只负责连接、关闭后的焦点与本地状态恢复；打开或关闭 rail 与右侧 `Sheet` 均不进入 Back/Forward，也不改变选中的 Session。Subagent 路由只记录父 Session 来源与返回焦点。类型见 [`history.rs`](../crates/metis/src/workbench/history.rs)，rail 与 `Sheet` 接入见 [`session.rs`](../crates/metis/src/workbench/session.rs)。
+`MainView` 区分 Session 和父 Session 下的只读 Subagent。原生实现遵循体验正本的四层容器语义分层：主区承载核心工作流（`Session` / 只读 `Subagent`），Session 级阻塞性决策（`ApprovalDock` 与 `QuestionDock`）作为 Composer 顶部 Decision Dock 留在主区内以维持时间线与 Diff 可见性；伴随式检查器挂载为右侧非阻塞 `Rail`（`ReviewRail`）；工作流内领域配置挂载为右侧 `Sheet`，内容组件与外层容器解耦（如 `ModelsSettingsPanel` 通过 `ModelsSettingsBackend` 注入数据与动作，不绑定特定容器外壳）；应用级 / 破坏性确认与后续完整应用偏好归属居中 `Dialog` 或独立 Preferences 视图。Diff 不是独立视图，而是 Session 内的设备本地 review rail：它属于 Worktree，来源 Session 只负责连接、关闭后的焦点与本地状态恢复；打开或关闭 rail 与右侧 `Sheet` 均不进入 Back/Forward，也不改变选中的 Session。Subagent 路由只记录父 Session 来源与返回焦点。类型见 [`history.rs`](../crates/metis/src/workbench/history.rs)，rail 与 `Sheet` 接入见 [`session.rs`](../crates/metis/src/workbench/session.rs)。
 
 路由恢复、深链或 Back/Forward 必须先校验目标存在性及父子、Session、Worktree 归属。非法或跨归属目标不得定位隐藏内容，应清理导航意图并回退到合法 Session 视图。
 
@@ -106,7 +106,7 @@ Worktree Diff 已从 Session Header 接入右侧 review rail：打开/关闭、`
 - 每个 Session 的原生 Textarea 和 MessageScroller 持有草稿、选区和滚动位置。Send 在收到 Host 接收回执后清除本次提交的草稿，保留等待期间新编辑的内容。Queue 在本地保存文本后清除草稿。Send 和 Queue 的可用性遵循体验正本。
 - 队列的文本和顺序由设备上的原生 Queue editor 持有，跨快照保留。稳定条目标识用于定位、取消和焦点恢复。取消后聚焦相邻存活项，队列为空时回到 Composer。
 - 模型目录按连接加载，模型身份由 provider 和 model 共同确定。模型选择按 Session 保存。Send 和空闲派发使用提交时的选择，Host 绑定该次提示词的路由。参见 [ADR 0013](decisions/0013-bind-workbench-prompts-to-model-selection.md)。
-- 本地入队只更新界面。Session 在线、空闲、无待处理审批且拥有有效选择时，Composer 可按先进先出派发非空队首。接收回执到来前保留条目。未确认接收的条目暂停派发，用户可手动重试或取消。内容未修改的重试使用原请求标识，已经接收的提示词由 Host 去重。
+- 本地入队只更新界面。Session 在线、空闲、无待处理审批或阻塞性用户询问且拥有有效选择时，Composer 可按先进先出派发非空队首。接收回执到来前保留条目。未确认接收的条目暂停派发，用户可手动重试或取消。内容未修改的重试使用原请求标识，已经接收的提示词由 Host 去重。
 - 派发是 Host 驱动的更新，不把焦点移入其他 Queue 行；只有用户取消才把焦点交给相邻存活行。
 - Session 视图的 Header 在运行中提供 Stop，走 `session/cancel`。Intent 排队只表示请求已发出；执行状态以 Host 的 `TurnEnd` 为准，语义见[体验正本](workbench-experience.md)。传输失败时 Composer 反馈说明停止未完成并恢复 Stop 可用。
 - streaming 和审批异步更新不得抢走 draft、其他工具或 popover 的焦点，也不得重置 selection/scroll；jump-to-latest 恢复 tail，按钮即将隐藏且仍持有焦点时先聚焦对应 ToolSummary，再移除或禁用按钮。
@@ -129,6 +129,13 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 - 唤起面板前先退掉短暂 `PopupMenu` 焦点层，再向 `FocusReducer` 压入 `FocusScope::Overlay("models-settings")`，并显式记录 Shell 触发句柄（顶栏 `Models…` 或 Composer `model-effort` 触发器）；按 `Escape` 或关闭只释放设置 `Sheet` 并恢复触发焦点，不关闭底层的 `ReviewRail`。
 - API Key 输入框启用掩码与 `InputContentType::Password`，在捕获阶段拦截 `Undo` / `Redo`，`Debug` 实现脱敏；保存、放弃、清除密钥、切换导航项或 `Sheet` `on_close` 时均调用 `clear_secret_draft` 重置掩码并清空值与撤销栈。`design_probe` 对 `Role::PasswordInput` 强制输出 `value: null`，确保明文不进入 `elements.json`。
 - 写入携带 `expectedRevision`，冲突时保留草稿并提供 `Reload latest`；Host 离线、启动中或只读时呈现状态横幅并禁用所有写操作；保存或删除完成后广播触发所有活动 Session 的 `ModelCatalog` 热刷新。
+
+### 5.7 用户询问（Composer Question Dock）原生不变量
+
+- `QuestionDock`（[`question_dock.rs`](../crates/metis/src/workbench/session/question_dock.rs)）固定挂载在 `session-composer-body-region` 之上；当同一 Session 同时存在待处理审批与用户询问时，按 `ApprovalDock` 在上、`QuestionDock` 在下的固定顺序以 `1px border_subtle` 分隔纵排，不互相覆盖，且仅在 `render_question_body` 内部维护单一有界纵向滚动容器，确保 `1120×760` 与 `125%` / `150%` 文本缩放下仍保留 `MIN_TIMELINE_HEIGHT = 240px` 与 Stats 页脚。
+- 问答草稿按 `(SessionKey, event_id)` 隔离存储于 `ComposerSession`：同 `event_id` 在 `Submitting` → `Failed` 重试、`Offline` 断连或跨 Session 切回时完整保留步骤、所选项与自定义文本；切换 `event_id` 时重置草稿，不在 Session 间泄漏。
+- 问题正文与 `detail`（含 `plan-review` 方案 Markdown）统一经 `AgentMarkdown` 与 `LinkConfirmation` 渲染（raw HTML 仅作文本、图片一律拒绝、链接仅完整 `https://` 经确认打开）；`intent: "approval"` 禁渲染 `Other` 输入，仅展示纯文本 `subject.name` 并严格忽略 `subject.icon`。
+- 焦点拓扑在 `Approval` 与 `Queue` 之间注册 `Region::Question`：问题到达或状态变更不抢占已有焦点；问题消失且焦点正位于 `QuestionDock` 内时，焦点回退至 Composer 输入区。提交前由 `HostSessionBridge` 对 `generation` 与 `client_id` 失败关闭校验并切入 `Submitting` 防止重复提交；`Cancelled`、`Stale` 与 `Offline` 禁用提交/取消并由显式 `Dismiss` 清理。
 
 ## 6. 安全边界
 
@@ -173,6 +180,7 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 9. **少量受控原生视觉证据**：局部 Session 已完成，完整原生视觉验收仍未完成。2026-11-26 在 NixOS 的隔离 Sway headless Wayland 会话中，使用 Mesa lavapipe Vulkan、固定 CJK 字体和 1 倍缩放，先运行 `direnv exec . cargo build -p metis --bin metis`，再以 `direnv exec . node target/native-workbench-visual.mjs` 启动未入库的一次性 harness（环境变量选择状态和尺寸），由其调用 `grim -o HEADLESS-1 <临时 PNG>`。人工对照已确认原型，覆盖 1440×900 的 Dark/Light Session、1120×760 的审批加 Queue、以及 Offline/Stale；导航层级、审批 cwd/reason/来源入口、Queue、Composer 工具行与统计均可见，Offline 动作禁用。未覆盖原生弹层、成功/拒绝展开、多 Worktree、Subagent、Queue 空闲派发、焦点环视觉和真实输入；review rail 已在 1440×900、1120×760 与 1120×760 / 150% 采到运行态帧并人工对照，但尚未写入 golden，125% 仍待补。一次性 harness 与 PNG 在审查后删除，headless 断言未充当视觉证据。
 10. **冷启动到差异审查**：在 Linux 的 GPUI 无头环境下，真实 Host 测试覆盖打开含中文和空格路径的第二个项目、从 Session Header 打开该 Worktree 的 review rail 并检查 Git 补丁、切回原 Session 恢复草稿、重复打开复用 Session，以及关闭窗口清理传输与 Host。无效路径可重试，结果不会覆盖晚于请求的视图切换。验证入口：`cargo nextest run -p metis cold_start_tests`。桌面端的完整流程仍待验收。
 11. **模型与 Provider 设置回归**：`just models-settings-smoke` 覆盖通用 Schemastery 表单引擎（含无硬编码合成命名空间）、双入口与 `Escape` 焦点恢复、掩码密钥输入/`Undo`/`Redo` 拦截/`design_probe` `PasswordInput` 脱敏与草稿清空、离线/只读/修订冲突/未保存草稿拦截、`1120×760` 及 `125%` / `150%` 文本缩放，以及真实 Host 下的增删、模型发现、默认模型保存与 `ModelCatalog` 热刷新。桌面端视觉采集与 `design promote` 仍待完成。
+12. **用户询问（Composer Question Dock）回归**：验证入口 `cargo nextest run -p metis user_question`，覆盖多题分步（`1 / N` 单选/多选 + `Other`/自由文本/跳过）、`Cancel`（`ASK_CANCELLED`）与非抢焦点/消失恢复焦点语义、`Pending` / `Submitting` / `Failed`（保留草稿重试）/ `Cancelled` / `Stale` / `Offline` 与 `Dismiss`、`plan-review`（`AgentMarkdown` 渲染、`intent.approve` 主按钮、`View plan call`）、`intent: "approval"`（无 `Other`、忽略 `subject.icon`）、Composer 队列阻塞与 `ApprovalDock` 共存、`1120×760` 及 `125%` / `150%` 缩放几何，以及真实 Host 下的回答与取消往返。桌面端视觉采集仍待完成。
 
 局部实现的保留偏差已经体验与工程双评审，范围和回收条件如下：
 

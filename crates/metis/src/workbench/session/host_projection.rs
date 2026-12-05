@@ -4,12 +4,15 @@
 //! intent, infers success from connectivity, or revives an approval without a
 //! current-generation request.
 
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    rc::Rc,
+};
 
 use metis::{
     client::{
-        ApprovalRequest, ClientError, ClientResult, HostEvent, ModelSelection,
-        parse_model_selection,
+        ApprovalRequest, ClientError, ClientResult, HostEvent, ModelSelection, UserQuestionItem,
+        UserQuestionRequest, UserQuestionWait, parse_model_selection,
     },
     journal::{JournalUpdate, SessionJournal},
 };
@@ -23,9 +26,76 @@ use crate::workbench::{history::ApprovalDecision, stats::StatsInput};
 
 const VISIBLE_ITEM_LIMIT: usize = 200;
 const LIVE_APPROVAL_LIMIT: usize = 64;
+const LIVE_USER_QUESTION_LIMIT: usize = 32;
 
-/// One Session's bounded visible projection plus the approval requests
-/// answerable by the current `$events` generation.
+/// Lifecycle state of one live or recently settled `user-questions/request`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum UserQuestionLifecycle {
+    Pending,
+    Submitting,
+    Cancelled,
+    Stale,
+    Offline,
+    Failed { reason: String },
+}
+
+impl UserQuestionLifecycle {
+    /// Whether this question can accept an initial submission or retry.
+    pub(super) fn is_answerable(&self) -> bool {
+        matches!(self, Self::Pending | Self::Failed { .. })
+    }
+
+    /// Whether this question blocks Composer prompt dispatch.
+    pub(super) fn blocks_composer(&self) -> bool {
+        matches!(self, Self::Pending | Self::Submitting | Self::Failed { .. })
+    }
+
+    /// Whether this question is a terminal status card the user may dismiss.
+    pub(super) fn is_terminal_dismissible(&self) -> bool {
+        matches!(self, Self::Cancelled | Self::Stale | Self::Offline)
+    }
+}
+
+/// UI-facing projection of one `user-questions/request` tracked by the reducer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // `client_id` and `generation` stay available for diagnostics & test assertions.
+pub(super) struct UserQuestionProjection {
+    pub(super) event_id: String,
+    pub(super) client_id: String,
+    pub(super) generation: u64,
+    pub(super) questions: Vec<UserQuestionItem>,
+    pub(super) wait: Option<UserQuestionWait>,
+    pub(super) lifecycle: UserQuestionLifecycle,
+}
+
+impl UserQuestionProjection {
+    /// True when the request asks for timed foreground wait semantics unsupported in v1.
+    pub(super) fn is_timed(&self) -> bool {
+        self.wait.as_ref().is_some_and(|wait| wait.timed)
+    }
+}
+
+pub(super) struct TrackedUserQuestion {
+    request: UserQuestionRequest,
+    generation: u64,
+    lifecycle: UserQuestionLifecycle,
+}
+
+impl TrackedUserQuestion {
+    fn projection(&self) -> UserQuestionProjection {
+        UserQuestionProjection {
+            event_id: self.request.event_id.clone(),
+            client_id: self.request.client_id.clone(),
+            generation: self.generation,
+            questions: self.request.questions.clone(),
+            wait: self.request.wait.clone(),
+            lifecycle: self.lifecycle.clone(),
+        }
+    }
+}
+
+/// One Session's bounded visible projection plus the approval and user-question
+/// requests answerable by the current `$events` generation.
 pub(super) struct HostSessionReducer {
     key: SessionKey,
     client_id: String,
@@ -34,6 +104,8 @@ pub(super) struct HostSessionReducer {
     generation: u64,
     live_approvals: BTreeMap<String, ApprovalRequest>,
     approval_overflow: bool,
+    user_questions: VecDeque<TrackedUserQuestion>,
+    user_question_overflow: bool,
 }
 
 impl HostSessionReducer {
@@ -47,6 +119,8 @@ impl HostSessionReducer {
             generation,
             live_approvals: BTreeMap::new(),
             approval_overflow: false,
+            user_questions: VecDeque::new(),
+            user_question_overflow: false,
         }
     }
 
@@ -141,16 +215,62 @@ impl HostSessionReducer {
                     .recompute_approval(&call_id, &self.live_approvals);
                 Ok(changed)
             }
-            HostEvent::Cancelled { event_id } => {
-                let Some(request) = self.live_approvals.remove(&event_id) else {
+            HostEvent::UserQuestion(request) => {
+                if request.client_id != self.client_id
+                    || request.agent_id != self.key.session_id
+                    || self.user_question_overflow
+                    || self
+                        .user_questions
+                        .iter()
+                        .any(|entry| entry.request.event_id == request.event_id)
+                {
                     return Ok(false);
-                };
-                // `$events` delivers a request at most once within one client
-                // generation, so cancellation needs no unbounded tombstones.
-                if let Some(call_id) = request.request.get("callId").and_then(Value::as_str) {
-                    self.state.recompute_approval(call_id, &self.live_approvals);
                 }
+                if self.user_questions.len() >= LIVE_USER_QUESTION_LIMIT {
+                    if let Some(index) = self
+                        .user_questions
+                        .iter()
+                        .position(|entry| entry.lifecycle.is_terminal_dismissible())
+                    {
+                        self.user_questions.remove(index);
+                    } else {
+                        self.user_questions.clear();
+                        self.user_question_overflow = true;
+                        return Err(ClientError::Protocol(
+                            "Live user question capacity exceeded; answerability disabled for this generation",
+                        ));
+                    }
+                }
+                self.user_questions.push_back(TrackedUserQuestion {
+                    request,
+                    generation: self.generation,
+                    lifecycle: UserQuestionLifecycle::Pending,
+                });
                 Ok(true)
+            }
+            HostEvent::Cancelled { event_id } => {
+                let mut changed = false;
+                if let Some(request) = self.live_approvals.remove(&event_id) {
+                    // `$events` delivers a request at most once within one client
+                    // generation, so cancellation needs no unbounded tombstones.
+                    if let Some(call_id) = request.request.get("callId").and_then(Value::as_str) {
+                        self.state.recompute_approval(call_id, &self.live_approvals);
+                    }
+                    changed = true;
+                }
+                if let Some(question) = self
+                    .user_questions
+                    .iter_mut()
+                    .find(|entry| entry.request.event_id == event_id)
+                    && !matches!(
+                        question.lifecycle,
+                        UserQuestionLifecycle::Cancelled | UserQuestionLifecycle::Stale
+                    )
+                {
+                    question.lifecycle = UserQuestionLifecycle::Cancelled;
+                    changed = true;
+                }
+                Ok(changed)
             }
             HostEvent::Emit { .. } | HostEvent::Waterfall { .. } => Ok(false),
         }
@@ -171,6 +291,15 @@ impl HostSessionReducer {
         self.client_id = client_id.into();
         self.live_approvals.clear();
         self.approval_overflow = false;
+        self.user_question_overflow = false;
+        for question in &mut self.user_questions {
+            if !matches!(
+                question.lifecycle,
+                UserQuestionLifecycle::Cancelled | UserQuestionLifecycle::Stale
+            ) {
+                question.lifecycle = UserQuestionLifecycle::Stale;
+            }
+        }
         self.recompute_approvals();
     }
 
@@ -191,10 +320,129 @@ impl HostSessionReducer {
 
     pub(super) fn prompt_is_idle(&self) -> bool {
         self.state.execution.is_idle()
+            && !self.has_pending_user_question()
             && !self.state.items.iter().any(|entry| matches!(
                 &entry.item,
                 TimelineItem::Tool(call) if matches!(call.approval, ApprovalState::Pending | ApprovalState::Submitting)
             ))
+    }
+
+    /// True when at least one live blocking user question is awaiting an answer or retry.
+    pub(super) fn has_pending_user_question(&self) -> bool {
+        self.user_questions
+            .iter()
+            .any(|entry| entry.lifecycle.blocks_composer())
+    }
+
+    /// Return the current visible user question: the oldest live blocking question
+    /// when one exists, otherwise the oldest undismissed terminal status card.
+    pub(super) fn active_user_question(&self) -> Option<UserQuestionProjection> {
+        self.user_questions
+            .iter()
+            .find(|entry| entry.lifecycle.blocks_composer())
+            .or_else(|| self.user_questions.front())
+            .map(TrackedUserQuestion::projection)
+    }
+
+    /// Validate `generation` and `client_id` fail-closed and transition a `Pending` or
+    /// `Failed` question to `Submitting` to prevent duplicate submission.
+    pub(super) fn begin_user_question_submit(
+        &mut self,
+        event_id: &str,
+        generation: u64,
+    ) -> Option<UserQuestionRequest> {
+        if generation != self.generation || self.user_question_overflow {
+            return None;
+        }
+        let question = self
+            .user_questions
+            .iter_mut()
+            .find(|entry| entry.request.event_id == event_id)?;
+        if question.generation != self.generation
+            || question.request.client_id != self.client_id
+            || !question.lifecycle.is_answerable()
+        {
+            return None;
+        }
+        question.lifecycle = UserQuestionLifecycle::Submitting;
+        Some(question.request.clone())
+    }
+
+    /// Remove a user question once the Host acknowledges its `$events/result`.
+    pub(super) fn complete_user_question(&mut self, event_id: &str) -> bool {
+        let Some(index) = self
+            .user_questions
+            .iter()
+            .position(|entry| entry.request.event_id == event_id)
+        else {
+            return false;
+        };
+        self.user_questions.remove(index);
+        true
+    }
+
+    /// Mark an in-flight `Submitting` question as retryable `Failed` without
+    /// overwriting terminal `Cancelled`, `Stale`, or `Offline` states.
+    pub(super) fn fail_user_question(&mut self, event_id: &str, reason: impl Into<String>) -> bool {
+        let Some(question) = self
+            .user_questions
+            .iter_mut()
+            .find(|entry| entry.request.event_id == event_id)
+        else {
+            return false;
+        };
+        if question.lifecycle != UserQuestionLifecycle::Submitting {
+            return false;
+        }
+        if question.generation != self.generation || question.request.client_id != self.client_id {
+            question.lifecycle = UserQuestionLifecycle::Stale;
+        } else {
+            question.lifecycle = UserQuestionLifecycle::Failed {
+                reason: reason.into(),
+            };
+        }
+        true
+    }
+
+    /// Mark live questions `Offline` when the Host transport disconnects so
+    /// drafts stay visible and submission is disabled until reconnection.
+    pub(super) fn mark_user_questions_offline(&mut self) -> bool {
+        let mut changed = false;
+        for question in &mut self.user_questions {
+            if question.lifecycle.blocks_composer() {
+                question.lifecycle = UserQuestionLifecycle::Offline;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Extract undismissed user questions for a replacement bridge, marking any
+    /// live entries `Offline` until the new connection replaces the generation.
+    pub(super) fn take_carried_user_questions(&mut self) -> VecDeque<TrackedUserQuestion> {
+        self.mark_user_questions_offline();
+        std::mem::take(&mut self.user_questions)
+    }
+
+    /// Restore carried-over user questions from a replaced bridge's reducer,
+    /// keeping live entries `Offline` until `replace_generation` marks them `Stale`.
+    pub(super) fn carry_user_questions(&mut self, questions: VecDeque<TrackedUserQuestion>) {
+        if questions.is_empty() {
+            return;
+        }
+        self.user_questions.extend(questions);
+        self.mark_user_questions_offline();
+    }
+
+    /// Dismiss one terminal (`Cancelled`, `Stale`, or `Offline`) question notice.
+    pub(super) fn dismiss_settled_user_question(&mut self, event_id: &str) -> bool {
+        let Some(index) = self.user_questions.iter().position(|entry| {
+            entry.request.event_id == event_id && entry.lifecycle.is_terminal_dismissible()
+        }) else {
+            return false;
+        };
+        self.user_questions.remove(index);
+        true
     }
 
     pub(super) fn projection(&mut self) -> SessionProjection {
@@ -2662,5 +2910,179 @@ mod tests {
         assert_eq!(tools.state.items.len(), VISIBLE_ITEM_LIMIT);
         assert_eq!(ids(&tools.projection()).first().unwrap(), "tool:call-50");
         assert_eq!(ids(&tools.projection()).last().unwrap(), "tool:call-249");
+    }
+
+    fn live_user_question(client_id: &str, event_id: &str) -> HostEvent {
+        HostEvent::UserQuestion(UserQuestionRequest {
+            client_id: client_id.to_owned(),
+            event_id: event_id.to_owned(),
+            agent_id: "session-1".to_owned(),
+            questions: vec![UserQuestionItem {
+                id: format!("q-{event_id}"),
+                question: format!("Question for {event_id}?"),
+                header: Some("Confirm".to_owned()),
+                detail: None,
+                options: Vec::new(),
+                multi_select: false,
+                intent: None,
+            }],
+            wait: None,
+        })
+    }
+
+    #[test]
+    fn user_question_lifecycle_handles_submit_fail_retry_and_complete() {
+        let mut reducer = reducer();
+        assert!(!reducer.has_pending_user_question());
+        assert!(reducer.active_user_question().is_none());
+
+        assert!(
+            reducer
+                .apply_host_event(live_user_question("client-a", "uq-1"))
+                .unwrap()
+        );
+        assert!(reducer.has_pending_user_question());
+        assert!(!reducer.prompt_is_idle());
+        assert_eq!(
+            reducer.active_user_question().unwrap().lifecycle,
+            UserQuestionLifecycle::Pending
+        );
+
+        let submitted = reducer
+            .begin_user_question_submit("uq-1", 1)
+            .expect("Pending transitions to Submitting");
+        assert_eq!(submitted.event_id, "uq-1");
+        assert_eq!(
+            reducer.active_user_question().unwrap().lifecycle,
+            UserQuestionLifecycle::Submitting
+        );
+        assert!(
+            reducer.begin_user_question_submit("uq-1", 1).is_none(),
+            "duplicate submit while Submitting must fail closed"
+        );
+        assert!(
+            !reducer.dismiss_settled_user_question("uq-1"),
+            "live Submitting question cannot be dismissed"
+        );
+
+        assert!(reducer.fail_user_question("uq-1", "Host timed out"));
+        assert_eq!(
+            reducer.active_user_question().unwrap().lifecycle,
+            UserQuestionLifecycle::Failed {
+                reason: "Host timed out".to_owned(),
+            }
+        );
+        assert!(reducer.has_pending_user_question());
+
+        let retried = reducer
+            .begin_user_question_submit("uq-1", 1)
+            .expect("Failed question remains retryable");
+        assert_eq!(retried.event_id, "uq-1");
+        assert!(reducer.complete_user_question("uq-1"));
+        assert!(!reducer.has_pending_user_question());
+        assert!(reducer.active_user_question().is_none());
+        assert!(reducer.prompt_is_idle());
+    }
+
+    #[test]
+    fn user_question_cancelled_stale_offline_and_dismiss_semantics() {
+        let mut reducer = reducer();
+        assert!(
+            reducer
+                .apply_host_event(live_user_question("client-a", "uq-1"))
+                .unwrap()
+        );
+        assert!(
+            reducer
+                .apply_host_event(HostEvent::Cancelled {
+                    event_id: "uq-1".to_owned(),
+                })
+                .unwrap()
+        );
+        assert_eq!(
+            reducer.active_user_question().unwrap().lifecycle,
+            UserQuestionLifecycle::Cancelled
+        );
+        assert!(!reducer.has_pending_user_question());
+        assert!(reducer.begin_user_question_submit("uq-1", 1).is_none());
+        assert!(
+            !reducer.fail_user_question("uq-1", "late RPC error"),
+            "late RPC failure must not revive Cancelled into Failed"
+        );
+        assert!(reducer.dismiss_settled_user_question("uq-1"));
+        assert!(reducer.active_user_question().is_none());
+
+        assert!(
+            reducer
+                .apply_host_event(live_user_question("client-a", "uq-2"))
+                .unwrap()
+        );
+        assert!(reducer.mark_user_questions_offline());
+        assert_eq!(
+            reducer.active_user_question().unwrap().lifecycle,
+            UserQuestionLifecycle::Offline
+        );
+        assert!(!reducer.has_pending_user_question());
+        assert!(reducer.begin_user_question_submit("uq-2", 1).is_none());
+
+        reducer.replace_generation(2, "client-b");
+        assert_eq!(
+            reducer.active_user_question().unwrap().lifecycle,
+            UserQuestionLifecycle::Stale
+        );
+        assert!(reducer.begin_user_question_submit("uq-2", 2).is_none());
+
+        assert!(
+            reducer
+                .apply_host_event(live_user_question("client-b", "uq-3"))
+                .unwrap()
+        );
+        assert_eq!(
+            reducer.active_user_question().unwrap().event_id,
+            "uq-3",
+            "a live question takes precedence over an undismissed Stale card"
+        );
+        assert!(reducer.dismiss_settled_user_question("uq-2"));
+        assert!(reducer.complete_user_question("uq-3"));
+        assert!(reducer.active_user_question().is_none());
+    }
+
+    #[test]
+    fn user_question_queue_is_fifo_and_overflow_fails_closed() {
+        let mut reducer = reducer();
+        assert!(
+            !reducer
+                .apply_host_event(live_user_question("foreign-client", "uq-foreign"))
+                .unwrap(),
+            "foreign client_id must be ignored"
+        );
+
+        for index in 0..LIVE_USER_QUESTION_LIMIT {
+            assert!(
+                reducer
+                    .apply_host_event(live_user_question("client-a", &format!("uq-{index}")))
+                    .unwrap()
+            );
+        }
+        assert_eq!(reducer.active_user_question().unwrap().event_id, "uq-0");
+
+        let overflow = reducer.apply_host_event(live_user_question("client-a", "uq-overflow"));
+        assert!(matches!(overflow, Err(ClientError::Protocol(_))));
+        assert!(reducer.active_user_question().is_none());
+        assert!(
+            !reducer
+                .apply_host_event(live_user_question("client-a", "uq-after-overflow"))
+                .unwrap(),
+            "overflow disables answerability for the remainder of the generation"
+        );
+
+        reducer.replace_generation(2, "client-b");
+        assert!(
+            reducer
+                .apply_host_event(live_user_question("client-b", "uq-fresh"))
+                .unwrap(),
+            "a new generation restores bounded tracking"
+        );
+        assert_eq!(reducer.active_user_question().unwrap().event_id, "uq-fresh");
     }
 }

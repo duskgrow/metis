@@ -9,19 +9,28 @@ pub(super) struct FocusTopology {
     view: MainView,
     regions: Vec<Region>,
     approval: Option<String>,
+    question: Option<String>,
 }
 
 impl FocusTopology {
-    pub(super) fn new(view: MainView, approval: Option<String>, has_queue: bool) -> Self {
-        let approval = match view {
-            MainView::Session(_) => approval,
-            MainView::Subagent { .. } => None,
+    pub(super) fn new(
+        view: MainView,
+        approval: Option<String>,
+        question: Option<String>,
+        has_queue: bool,
+    ) -> Self {
+        let (approval, question) = match view {
+            MainView::Session(_) => (approval, question),
+            MainView::Subagent { .. } => (None, None),
         };
         let regions = match &view {
             MainView::Session(_) => {
                 let mut regions = vec![Region::Header, Region::Timeline];
                 if approval.is_some() {
                     regions.push(Region::Approval);
+                }
+                if question.is_some() {
+                    regions.push(Region::Question);
                 }
                 if has_queue {
                     regions.push(Region::Queue);
@@ -35,6 +44,7 @@ impl FocusTopology {
             view,
             regions,
             approval,
+            question,
         }
     }
 
@@ -261,6 +271,7 @@ impl FocusReducer {
         let region = self.topology.regions[target];
         let item_id = match region {
             Region::Approval => self.topology.approval.clone(),
+            Region::Question => self.topology.question.clone(),
             Region::Timeline if self.shell.region == Region::Approval => self.shell.item_id.clone(),
             _ => None,
         };
@@ -336,6 +347,18 @@ fn normalize_anchor(topology: &FocusTopology, mut anchor: FocusAnchor) -> FocusA
                     item_id: anchor.item_id,
                 };
             }
+            Region::Question => {
+                if let Some(event_id) = &topology.question
+                    && anchor
+                        .item_id
+                        .as_ref()
+                        .is_none_or(|current| current == event_id)
+                {
+                    anchor.item_id = Some(event_id.clone());
+                    return anchor;
+                }
+                return FocusAnchor::new(topology.view.clone(), Region::Composer);
+            }
             Region::Queue if !topology.contains(Region::Queue) => {
                 return FocusAnchor::new(topology.view.clone(), Region::Composer);
             }
@@ -390,7 +413,7 @@ mod tests {
 
     #[test]
     fn session_without_optional_regions_skips_them_and_never_wraps() {
-        let topology = FocusTopology::new(session_view("session"), None, false);
+        let topology = FocusTopology::new(session_view("session"), None, None, false);
         assert_eq!(
             topology.regions(),
             &[Region::Header, Region::Timeline, Region::Composer]
@@ -416,7 +439,12 @@ mod tests {
 
     #[test]
     fn session_orders_approval_and_queue_and_uses_stable_tool_identity() {
-        let topology = FocusTopology::new(session_view("session"), Some("call-1".to_owned()), true);
+        let topology = FocusTopology::new(
+            session_view("session"),
+            Some("call-1".to_owned()),
+            None,
+            true,
+        );
         assert_eq!(
             topology.regions(),
             &[
@@ -464,7 +492,7 @@ mod tests {
 
     #[test]
     fn subagent_has_only_source_and_transcript_regions() {
-        let topology = FocusTopology::new(subagent_view(), None, false);
+        let topology = FocusTopology::new(subagent_view(), None, None, false);
         assert_eq!(
             topology.regions(),
             &[Region::SourceHeader, Region::Transcript]
@@ -497,7 +525,7 @@ mod tests {
     fn navigation_restores_last_active_without_changing_session_selection() {
         let selected = session("selected");
         let view = MainView::Session(selected.clone());
-        let topology = FocusTopology::new(view.clone(), None, false);
+        let topology = FocusTopology::new(view.clone(), None, None, false);
         let navigation = NavigationState::new(selected);
         let mut focus = FocusReducer::new(topology.clone());
         let history_anchor = FocusAnchor::new(view, Region::Timeline).with_item("message-9");
@@ -523,11 +551,11 @@ mod tests {
     #[test]
     fn background_approval_updates_topology_without_stealing_focus() {
         let view = session_view("session");
-        let mut focus = FocusReducer::new(FocusTopology::new(view.clone(), None, false));
+        let mut focus = FocusReducer::new(FocusTopology::new(view.clone(), None, None, false));
         expect_focus(focus.reduce(FocusMove::Right));
         assert_shell(focus.shell_anchor(), Region::Composer, None);
 
-        let with_approval = FocusTopology::new(view.clone(), Some("call-1".to_owned()), true);
+        let with_approval = FocusTopology::new(view.clone(), Some("call-1".to_owned()), None, true);
         assert_eq!(focus.rebuild(with_approval.clone()), FocusIntent::Noop);
         assert_shell(focus.shell_anchor(), Region::Composer, None);
 
@@ -539,16 +567,20 @@ mod tests {
             None,
         );
 
-        let first_visit =
-            FocusReducer::new(FocusTopology::new(view, Some("call-2".to_owned()), false));
+        let first_visit = FocusReducer::new(FocusTopology::new(
+            view,
+            Some("call-2".to_owned()),
+            None,
+            false,
+        ));
         assert_shell(first_visit.shell_anchor(), Region::Navigation, None);
     }
 
     #[test]
     fn disappeared_approval_uses_tool_summary_and_queue_uses_composer() {
         let view = session_view("session");
-        let with_both = FocusTopology::new(view.clone(), Some("call-1".to_owned()), true);
-        let without_both = FocusTopology::new(view, None, false);
+        let with_both = FocusTopology::new(view.clone(), Some("call-1".to_owned()), None, true);
+        let without_both = FocusTopology::new(view, None, None, false);
         let mut focus = FocusReducer::new(with_both.clone());
         expect_focus(focus.reduce(FocusMove::Right));
 
@@ -566,13 +598,14 @@ mod tests {
     #[test]
     fn hidden_last_active_is_repaired_before_navigation_returns_to_main() {
         let view = session_view("session");
-        let with_approval = FocusTopology::new(view.clone(), Some("call-1".to_owned()), false);
+        let with_approval =
+            FocusTopology::new(view.clone(), Some("call-1".to_owned()), None, false);
         let mut focus = FocusReducer::new(with_approval);
         expect_focus(focus.reduce(FocusMove::Right));
         expect_focus(focus.reduce(FocusMove::Left));
 
         assert_eq!(
-            focus.rebuild(FocusTopology::new(view, None, false)),
+            focus.rebuild(FocusTopology::new(view, None, None, false)),
             FocusIntent::Noop
         );
         assert_shell(focus.shell_anchor(), Region::Navigation, None);
@@ -585,7 +618,7 @@ mod tests {
 
     #[test]
     fn overlays_pause_direction_and_escape_unwinds_one_scope_at_a_time() {
-        let topology = FocusTopology::new(session_view("session"), None, false);
+        let topology = FocusTopology::new(session_view("session"), None, None, false);
         let mut focus = FocusReducer::new(topology);
         expect_focus(focus.reduce(FocusMove::Right));
         let shell_trigger = focus.current();
@@ -625,13 +658,14 @@ mod tests {
     #[test]
     fn rebuilding_under_overlay_preserves_scope_and_repairs_return_anchor() {
         let view = session_view("session");
-        let with_approval = FocusTopology::new(view.clone(), Some("call-1".to_owned()), false);
+        let with_approval =
+            FocusTopology::new(view.clone(), Some("call-1".to_owned()), None, false);
         let mut focus = FocusReducer::new(with_approval);
         expect_focus(focus.reduce(FocusMove::Right));
         expect_focus(focus.open_overlay("approval-actions", None));
 
         assert_eq!(
-            focus.rebuild(FocusTopology::new(view, None, false)),
+            focus.rebuild(FocusTopology::new(view, None, None, false)),
             FocusIntent::Noop
         );
         assert_eq!(focus.overlay_depth(), 1);
@@ -656,9 +690,9 @@ mod tests {
         let mut navigation = NavigationState::new(parent.clone());
         assert!(navigation.open_subagent(child, &snapshot));
         let subagent = navigation.current_view().clone();
-        let mut focus = FocusReducer::new(FocusTopology::new(subagent.clone(), None, false));
+        let mut focus = FocusReducer::new(FocusTopology::new(subagent.clone(), None, None, false));
         expect_focus(focus.restore(
-            FocusTopology::new(subagent.clone(), None, false),
+            FocusTopology::new(subagent.clone(), None, None, false),
             navigation.focus().clone(),
         ));
         expect_focus(focus.reduce(FocusMove::Down));
@@ -667,16 +701,64 @@ mod tests {
         assert!(navigation.back(&snapshot));
         let source_anchor = navigation.focus().clone();
         assert_shell(&source_anchor, Region::Timeline, Some("child"));
-        let session_topology = FocusTopology::new(MainView::Session(parent), None, false);
+        let session_topology = FocusTopology::new(MainView::Session(parent), None, None, false);
         expect_focus(focus.restore(session_topology.clone(), source_anchor.clone()));
         assert_eq!(focus.rebuild(session_topology), FocusIntent::Noop);
         assert_eq!(focus.shell_anchor(), &source_anchor);
 
         assert!(navigation.forward(&snapshot));
         expect_focus(focus.restore(
-            FocusTopology::new(subagent, None, false),
+            FocusTopology::new(subagent, None, None, false),
             navigation.focus().clone(),
         ));
         assert_shell(focus.shell_anchor(), Region::Transcript, None);
+    }
+
+    #[test]
+    fn user_question_region_orders_below_approval_never_steals_and_restores_composer() {
+        let view = session_view("session");
+        let base = FocusTopology::new(view.clone(), None, None, false);
+        let with_both = FocusTopology::new(
+            view.clone(),
+            Some("call-1".to_owned()),
+            Some("evt-1".to_owned()),
+            true,
+        );
+        assert_eq!(
+            with_both.regions(),
+            &[
+                Region::Header,
+                Region::Timeline,
+                Region::Approval,
+                Region::Question,
+                Region::Queue,
+                Region::Composer,
+            ]
+        );
+
+        let mut focus = FocusReducer::new(base.clone());
+        expect_focus(focus.reduce(FocusMove::Right));
+        assert_shell(focus.shell_anchor(), Region::Composer, None);
+
+        // Arrival of a user question must never steal focus from the Composer.
+        assert_eq!(focus.rebuild(with_both.clone()), FocusIntent::Noop);
+        assert_shell(focus.shell_anchor(), Region::Composer, None);
+
+        // Explicit upward traversal reaches Question cleanly between Queue and Approval.
+        assert_shell(
+            &expect_focus(focus.reduce(FocusMove::Up)).anchor,
+            Region::Queue,
+            None,
+        );
+        assert_shell(
+            &expect_focus(focus.reduce(FocusMove::Up)).anchor,
+            Region::Question,
+            Some("evt-1"),
+        );
+
+        // When the focused question disappears, focus restores to the Composer.
+        let target = expect_focus(focus.rebuild(base));
+        assert_eq!(target.scope, FocusScope::Shell);
+        assert_shell(&target.anchor, Region::Composer, None);
     }
 }

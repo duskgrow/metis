@@ -694,3 +694,217 @@ fn models_settings_narrow_window_and_scaled_text_render_without_overflow(cx: &mu
         settle(&mut cx);
     }
 }
+
+#[gpui_kit::test]
+fn user_question_dock_narrow_window_and_scaled_text_preserve_timeline_and_footer(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::{UserQuestionIntent, UserQuestionItem, UserQuestionOption};
+
+    let long_detail = (1..=14)
+        .map(|step| format!("{step}. Verify rollout checkpoint {step} before continuing."))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let plan_question = super::sample_user_question_projection(
+        "evt-scale-plan",
+        vec![UserQuestionItem {
+            id: "q-scale".to_owned(),
+            question: "Approve this multi-step migration plan?".to_owned(),
+            header: Some("Plan review".to_owned()),
+            detail: Some(format!("## Migration Plan\n\n{long_detail}")),
+            options: vec![
+                UserQuestionOption {
+                    label: "Approve plan".to_owned(),
+                    description: Some("Execute all migration steps in order".to_owned()),
+                },
+                UserQuestionOption {
+                    label: "Revise scope".to_owned(),
+                    description: Some("Narrow the rollout to staging first".to_owned()),
+                },
+                UserQuestionOption {
+                    label: "Hold rollout".to_owned(),
+                    description: Some("Pause until next release window".to_owned()),
+                },
+            ],
+            multi_select: false,
+            intent: Some(UserQuestionIntent::PlanReview {
+                approve: "Approve plan".to_owned(),
+                call_id: Some("call-1".to_owned()),
+            }),
+        }],
+        None,
+        super::super::host_projection::UserQuestionLifecycle::Pending,
+    );
+
+    for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+        let (handle, view, _) = open_preview_at_scaled(cx, preview(), 1120., 760., text_scale);
+        let mut cx = visual(handle, cx);
+        settle(&mut cx);
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_user_question_for_test(
+                    &session("one"),
+                    Some(plan_question.clone()),
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(&mut cx);
+
+        let body_scroll = view
+            .read_with(&cx, |view, cx| {
+                view.composer
+                    .as_ref()
+                    .expect("Composer")
+                    .read(cx)
+                    .question_body_scroll()
+                    .cloned()
+            })
+            .expect("question body scroll handle");
+
+        cx.update(|window, _| {
+            let timeline = window.find("session-timeline-content").bounds();
+            assert!(
+                timeline.size.height >= px(MIN_TIMELINE_HEIGHT - 1.),
+                "scale {text_scale}: timeline collapsed below MIN_TIMELINE_HEIGHT: {timeline:?}"
+            );
+
+            let dock = window.find("question-dock").bounds();
+            assert!(
+                dock.right() <= px(1120.5) && dock.bottom() <= px(760.5),
+                "scale {text_scale}: question-dock overflows 1120x760: {dock:?}"
+            );
+
+            let stats = window.find("composer-stats").bounds();
+            assert!(
+                stats.right() <= px(1120.5) && stats.bottom() <= px(760.5),
+                "scale {text_scale}: composer-stats footer clipped at 1120x760: {stats:?}"
+            );
+
+            assert!(
+                body_scroll.max_offset().y > px(0.),
+                "scale {text_scale}: long plan-review detail must scroll inside question-dock-body"
+            );
+
+            let buttons: Vec<_> = window
+                .within("question-dock")
+                .elements()
+                .into_iter()
+                .filter(|element| element.role() == Some(Role::Button))
+                .collect();
+            assert!(
+                buttons.len() >= 4,
+                "scale {text_scale}: expected interactive option/action buttons: {buttons:?}"
+            );
+            for button in buttons {
+                let size = button.bounds().size;
+                assert!(
+                    size.width >= px(24.) && size.height >= px(24.),
+                    "scale {text_scale}: hit target below 24x24: {button:?}"
+                );
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn user_question_dock_coexistence_with_approval_and_queue_preserves_timeline_and_stats(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::{UserQuestionIntent, UserQuestionItem, UserQuestionOption};
+
+    let long_detail = (1..=14)
+        .map(|step| format!("{step}. Verify rollout checkpoint {step} before continuing."))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let plan_question = super::sample_user_question_projection(
+        "evt-coexist-plan",
+        vec![UserQuestionItem {
+            id: "q-coexist".to_owned(),
+            question: "Approve plan while approval dock and queue are active?".to_owned(),
+            header: Some("Plan review".to_owned()),
+            detail: Some(format!("## Migration Plan\n\n{long_detail}")),
+            options: vec![
+                UserQuestionOption {
+                    label: "Approve plan".to_owned(),
+                    description: Some("Proceed with migration".to_owned()),
+                },
+                UserQuestionOption {
+                    label: "Revise scope".to_owned(),
+                    description: Some("Narrow scope first".to_owned()),
+                },
+            ],
+            multi_select: false,
+            intent: Some(UserQuestionIntent::PlanReview {
+                approve: "Approve plan".to_owned(),
+                call_id: Some("call-1".to_owned()),
+            }),
+        }],
+        None,
+        super::super::host_projection::UserQuestionLifecycle::Pending,
+    );
+
+    for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+        let (handle, view, _) =
+            open_preview_at_scaled(cx, queued_preview(), 1120., 760., text_scale);
+        let mut cx = visual(handle, cx);
+        settle(&mut cx);
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_user_question_for_test(
+                    &session("one"),
+                    Some(plan_question.clone()),
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(&mut cx);
+
+        let body_scroll = view
+            .read_with(&cx, |view, cx| {
+                view.composer
+                    .as_ref()
+                    .expect("Composer")
+                    .read(cx)
+                    .question_body_scroll()
+                    .cloned()
+            })
+            .expect("question body scroll handle");
+
+        cx.update(|window, _| {
+            let timeline = window.find("session-timeline-content").bounds();
+            assert!(
+                timeline.size.height >= px(MIN_TIMELINE_HEIGHT - 1.),
+                "scale {text_scale}: coexistence collapsed timeline below MIN_TIMELINE_HEIGHT: {timeline:?}"
+            );
+
+            let approval = window.find("approval-dock-call-1").bounds();
+            let dock = window.find("question-dock").bounds();
+            assert!(
+                approval.bottom() <= dock.top() + px(1.),
+                "scale {text_scale}: ApprovalDock must stack above QuestionDock: {approval:?} vs {dock:?}"
+            );
+            assert!(
+                dock.right() <= px(1120.5) && dock.bottom() <= px(760.5),
+                "scale {text_scale}: question-dock overflows 1120x760: {dock:?}"
+            );
+
+            let stats = window.find("composer-stats").bounds();
+            assert!(
+                stats.right() <= px(1120.5) && stats.bottom() <= px(760.5),
+                "scale {text_scale}: composer-stats footer clipped at 1120x760: {stats:?}"
+            );
+
+            assert!(
+                body_scroll.max_offset().y > px(0.),
+                "scale {text_scale}: long plan-review detail must scroll inside question-dock-body"
+            );
+        });
+    }
+}

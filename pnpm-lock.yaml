@@ -59,6 +59,9 @@ importers:
       '@deepseek-ai/dsh-host-webserver':
         specifier: 0.2.2-rc.3
         version: 0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)
+      '@deepseek-ai/dsh-tool-ask-user':
+        specifier: 0.2.2-rc.3
+        version: 0.2.2-rc.3(c85dbb63a5e715140cc7b199df9c4f8d)
       '@deepseek-ai/dsh-typert-protocol':
         specifier: 0.2.2-rc.3
         version: 0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)

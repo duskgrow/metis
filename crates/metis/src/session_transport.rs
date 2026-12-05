@@ -29,7 +29,8 @@ use crate::{
         ApprovalOutcome, ApprovalRequest, ClientError, ClientResult, ConfigurableProvider,
         CredentialInfo, DiscoveredModel, DshClient, DshClientConfig, DshStream, HostEvent,
         HostEvents, ModelCatalog, ModelDiscoveryRequest, ModelSelection, Project,
-        SettingsDescription, SettingsNamespaceView, SettingsPathOp,
+        SettingsDescription, SettingsNamespaceView, SettingsPathOp, UserQuestionOutcome,
+        UserQuestionRequest,
     },
     headless::{HostMode, HostState},
     runtime::{DshRuntime, DshRuntimeConfig, DshSupervisor, SUPPORTED_HOST_PROTOCOL},
@@ -930,6 +931,10 @@ pub enum TransportCommand {
         request: ApprovalRequest,
         outcome: ApprovalOutcome,
     },
+    AnswerUserQuestion {
+        request: UserQuestionRequest,
+        outcome: UserQuestionOutcome,
+    },
     /// Request cancellation of the active turn. Acceptance means the Host
     /// received the request, not that the turn already stopped.
     Cancel,
@@ -964,8 +969,13 @@ pub enum TransportEvent {
         request_id: String,
         admitted_through: Option<i64>,
     },
+    /// Host acknowledgment that a user-question waterfall response was accepted.
+    UserQuestionAnswered {
+        event_id: String,
+    },
     /// A recorded intent failed; no success state is inferred. `request_id`
-    /// correlates a failed prompt so the caller can retry it unchanged.
+    /// correlates a failed prompt or user-question response so the caller can
+    /// retry it unchanged.
     CommandFailed {
         operation: &'static str,
         error: ClientError,
@@ -1105,6 +1115,20 @@ impl SessionTransport {
             })
     }
 
+    /// Enqueue a user-question answer, rejection, or delegation for `$events/result`.
+    pub fn answer_user_question(
+        &self,
+        request: UserQuestionRequest,
+        outcome: UserQuestionOutcome,
+    ) -> ClientResult<()> {
+        self.commands
+            .try_send(TransportCommand::AnswerUserQuestion { request, outcome })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
+            })
+    }
+
     /// Take the ordered event stream exactly once, for the UI-thread bridge.
     pub fn take_events(&mut self) -> Option<mpsc::Receiver<TransportEvent>> {
         self.events.take()
@@ -1212,6 +1236,11 @@ trait SessionCommands: Send + Sync + 'static {
         request: &ApprovalRequest,
         outcome: ApprovalOutcome,
     ) -> impl std::future::Future<Output = ClientResult<()>> + Send;
+    fn answer_user_question(
+        &self,
+        request: &UserQuestionRequest,
+        outcome: &UserQuestionOutcome,
+    ) -> impl std::future::Future<Output = ClientResult<()>> + Send;
     fn cancel(
         &self,
         session_id: &str,
@@ -1256,6 +1285,14 @@ impl SessionCommands for DshClient {
         outcome: ApprovalOutcome,
     ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
         DshClient::answer(self, request, outcome)
+    }
+
+    fn answer_user_question(
+        &self,
+        request: &UserQuestionRequest,
+        outcome: &UserQuestionOutcome,
+    ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+        DshClient::answer_user_question(self, request, outcome)
     }
 
     fn cancel(
@@ -1470,6 +1507,13 @@ async fn pump<F: FrameStream, E: EventStream>(
                                     error,
                                     request_id: None,
                                 },
+                                TransportCommand::AnswerUserQuestion { request, .. } => {
+                                    TransportEvent::CommandFailed {
+                                        operation: "$events/result",
+                                        error,
+                                        request_id: Some(request.event_id),
+                                    }
+                                }
                                 TransportCommand::Cancel => TransportEvent::CommandFailed {
                                     operation: "session/cancel",
                                     error,
@@ -1677,6 +1721,19 @@ async fn run_commands<C: SessionCommands>(
                         }
                     })
                 }
+                TransportCommand::AnswerUserQuestion { request, outcome } => {
+                    let event_id = request.event_id.clone();
+                    Some(
+                        match client.answer_user_question(&request, &outcome).await {
+                            Ok(()) => TransportEvent::UserQuestionAnswered { event_id },
+                            Err(error) => TransportEvent::CommandFailed {
+                                operation: "$events/result",
+                                error,
+                                request_id: Some(event_id),
+                            },
+                        },
+                    )
+                }
                 TransportCommand::Cancel => client.cancel(session_id).await.err().map(|error| {
                     TransportEvent::CommandFailed {
                         operation: "session/cancel",
@@ -1850,6 +1907,7 @@ mod tests {
         prompt_error: bool,
 
         answer_error: bool,
+        expected_client_id: Option<String>,
         pending: bool,
     }
 
@@ -1862,6 +1920,7 @@ mod tests {
                     prompt_error: false,
 
                     answer_error: false,
+                    expected_client_id: None,
                     pending: false,
                 },
                 state,
@@ -1920,6 +1979,34 @@ mod tests {
             async move {
                 if error {
                     Err(ClientError::Protocol("scripted answer failure"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        fn answer_user_question(
+            &self,
+            request: &UserQuestionRequest,
+            _outcome: &UserQuestionOutcome,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            self.state
+                .lock()
+                .expect("fake state")
+                .calls
+                .push(format!("user-question:{}", request.event_id));
+            let error = self.answer_error;
+            let mismatch = self
+                .expected_client_id
+                .as_deref()
+                .is_some_and(|expected| expected != request.client_id);
+            async move {
+                if mismatch {
+                    Err(ClientError::Protocol(
+                        "user question belongs to a different event generation",
+                    ))
+                } else if error {
+                    Err(ClientError::Protocol("scripted user question failure"))
                 } else {
                     Ok(())
                 }
@@ -2868,6 +2955,14 @@ mod tests {
             std::future::ready(Ok(()))
         }
 
+        fn answer_user_question(
+            &self,
+            _request: &UserQuestionRequest,
+            _outcome: &UserQuestionOutcome,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
         fn cancel(
             &self,
             _session_id: &str,
@@ -3124,5 +3219,179 @@ mod tests {
             .await
             .expect("pump stops")
             .expect("pump task joins");
+    }
+
+    #[tokio::test]
+    async fn user_question_worker_acks_correlates_failures_and_rejects_stale_client_id() {
+        use crate::client::{UserQuestionAnswer, UserQuestionItem, UserQuestionWait};
+
+        let (mut commands, state) = FakeCommands::recording();
+        commands.expected_client_id = Some("client-live".to_owned());
+        let (outbox, mut events, _wake) = outbox_channels(8);
+        let (command_sender, command_receiver) = mpsc::channel(8);
+        let (_local_refresh_tx, local_refresh_rx) = watch::channel(0);
+        let (_close_sender, close_receiver) = watch::channel(false);
+
+        let worker = tokio::spawn(run_worker(
+            commands,
+            "session-1".to_owned(),
+            command_receiver,
+            local_refresh_rx,
+            None,
+            outbox,
+            close_receiver,
+        ));
+
+        let live_request = UserQuestionRequest {
+            client_id: "client-live".to_owned(),
+            event_id: "uq-1".to_owned(),
+            agent_id: "session-1".to_owned(),
+            questions: vec![UserQuestionItem {
+                id: "q1".to_owned(),
+                question: "Continue?".to_owned(),
+                header: None,
+                detail: None,
+                options: Vec::new(),
+                multi_select: false,
+                intent: None,
+            }],
+            wait: Some(UserQuestionWait {
+                call_id: "call-timed".to_owned(),
+                timed: true,
+            }),
+        };
+        let stale_request = UserQuestionRequest {
+            client_id: "client-old".to_owned(),
+            event_id: "uq-stale".to_owned(),
+            ..live_request.clone()
+        };
+
+        command_sender
+            .send(TransportCommand::AnswerUserQuestion {
+                request: live_request,
+                outcome: UserQuestionOutcome::Answered {
+                    answers: vec![UserQuestionAnswer {
+                        id: "q1".to_owned(),
+                        selected: Vec::new(),
+                        custom: Some("yes".to_owned()),
+                    }],
+                },
+            })
+            .await
+            .expect("send live answer");
+        command_sender
+            .send(TransportCommand::AnswerUserQuestion {
+                request: stale_request,
+                outcome: UserQuestionOutcome::Delegate,
+            })
+            .await
+            .expect("send stale answer");
+        drop(command_sender);
+
+        assert!(matches!(
+            events.recv().await,
+            Some(TransportEvent::UserQuestionAnswered { ref event_id }) if event_id == "uq-1"
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(TransportEvent::CommandFailed {
+                operation: "$events/result",
+                error: ClientError::Protocol(_),
+                request_id: Some(ref id),
+            }) if id == "uq-stale"
+        ));
+        worker.await.expect("worker finishes");
+        assert_eq!(
+            state.lock().expect("fake state").calls,
+            vec!["user-question:uq-1", "user-question:uq-stale"]
+        );
+    }
+
+    #[tokio::test]
+    async fn user_question_pump_preserves_event_id_on_queue_full_and_surfaces_timed_requests() {
+        use crate::client::{UserQuestionItem, UserQuestionWait};
+
+        struct OneShotEvents(Option<HostEvent>);
+        impl EventStream for OneShotEvents {
+            async fn next(&mut self) -> ClientResult<HostEvent> {
+                match self.0.take() {
+                    Some(event) => Ok(event),
+                    None => std::future::pending().await,
+                }
+            }
+            fn cancel(&mut self) {}
+        }
+
+        let timed_request = UserQuestionRequest {
+            client_id: "client-1".to_owned(),
+            event_id: "uq-timed".to_owned(),
+            agent_id: "session-1".to_owned(),
+            questions: vec![UserQuestionItem {
+                id: "q1".to_owned(),
+                question: "Timed prompt".to_owned(),
+                header: None,
+                detail: None,
+                options: Vec::new(),
+                multi_select: false,
+                intent: None,
+            }],
+            wait: Some(UserQuestionWait {
+                call_id: "call-9".to_owned(),
+                timed: true,
+            }),
+        };
+
+        let (outbox, mut events, _wake) = outbox_channels(8);
+        let (command_sender, command_receiver) = mpsc::channel(4);
+        let (rpc_sender, _rpc_receiver) = mpsc::channel(1);
+        rpc_sender
+            .try_send(prompt("blocker"))
+            .expect("fill rpc queue");
+        let (refresh_tx, _refresh_rx) = watch::channel(0);
+        let (_close_sender, mut close_receiver) = watch::channel(false);
+
+        let pump_task = tokio::spawn(async move {
+            pump(
+                FakeFrames {
+                    frames: VecDeque::new(),
+                },
+                Some(OneShotEvents(Some(HostEvent::UserQuestion(
+                    timed_request.clone(),
+                )))),
+                command_receiver,
+                rpc_sender,
+                refresh_tx,
+                &outbox,
+                &mut close_receiver,
+            )
+            .await
+        });
+
+        let delivered = events.recv().await.expect("timed user question delivered");
+        let TransportEvent::Host(HostEvent::UserQuestion(req)) = delivered else {
+            panic!("expected HostEvent::UserQuestion, got {delivered:?}");
+        };
+        assert_eq!(req.event_id, "uq-timed");
+        assert!(req.wait.as_ref().is_some_and(|w| w.timed));
+
+        command_sender
+            .send(TransportCommand::AnswerUserQuestion {
+                request: req,
+                outcome: UserQuestionOutcome::Delegate,
+            })
+            .await
+            .expect("send overflow answer");
+        drop(command_sender);
+
+        let failed = events.recv().await.expect("queue-full failure");
+        assert!(matches!(
+            failed,
+            TransportEvent::CommandFailed {
+                operation: "$events/result",
+                error: ClientError::CommandQueueFull,
+                request_id: Some(ref id),
+            } if id == "uq-timed"
+        ));
+        let _ = pump_task.await;
     }
 }
