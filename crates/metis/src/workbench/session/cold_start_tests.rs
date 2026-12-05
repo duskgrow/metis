@@ -2428,6 +2428,25 @@ fn models_settings_real_host_schema_crud_discovery_default_and_hot_refresh(
             !snap.credentials.is_empty(),
             "expected credentials/describe to populate credential info"
         );
+        let collected_refs =
+            super::models_settings::collect_credential_refs(&snap.settings, &snap.providers);
+        assert_eq!(
+            snap.credentials.len(),
+            collected_refs.len(),
+            "loading all providers' credential refs (including >64-ref chunking) must populate every ref"
+        );
+        assert!(
+            snap.credentials.contains_key("GEMINI_API_KEY"),
+            "google nativeAuth ref GEMINI_API_KEY must be described"
+        );
+        assert!(
+            snap.credentials.contains_key("HF_TOKEN"),
+            "huggingface nativeAuth ref HF_TOKEN must be described"
+        );
+        assert!(
+            !snap.credentials.contains_key("OPENAI_CODEX_API_KEY"),
+            "pure-OAuth openai-codex must not invent OPENAI_CODEX_API_KEY"
+        );
         // Fresh Host returns built-in pi-ai presets, but the left rail only displays configured
         // providers (not all dormant presets), while dormant presets live in `+ Add provider`.
         let configured_ids = panel.configured_provider_ids();
@@ -2444,6 +2463,10 @@ fn models_settings_real_host_schema_crud_discovery_default_and_hot_refresh(
         assert!(
             dormant_ids.iter().any(|id| id == "openai"),
             "expected openai in dormant catalog presets: {dormant_ids:?}"
+        );
+        assert!(
+            !dormant_ids.iter().any(|id| id == "openai-codex"),
+            "pure-OAuth openai-codex must be filtered out of Built-in catalog: {dormant_ids:?}"
         );
         assert!(
             !configured_ids.iter().any(|id| id == "openai"),
@@ -2540,6 +2563,21 @@ fn models_settings_real_host_schema_crud_discovery_default_and_hot_refresh(
     );
     let catalog_filter = panel.read_with(&cx, |panel, _| panel.catalog_filter_input());
     let preset_secret_input = panel.read_with(&cx, |panel, _| panel.secret_input());
+    // Verify `google` resolves `GEMINI_API_KEY` via real Host `nativeAuth`.
+    cx.update(|window, cx| {
+        catalog_filter.update(cx, |input, cx| input.set_value("google", window, cx));
+        window.render_frame(cx);
+        window.click("models-catalog-preset-google", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        panel.read_with(
+            &cx,
+            super::models_settings::ModelsSettingsPanel::live_credential_ref_for_test,
+        ),
+        Some("GEMINI_API_KEY".to_owned()),
+        "real Host google preset must resolve GEMINI_API_KEY from nativeAuth"
+    );
     cx.update(|window, cx| {
         catalog_filter.update(cx, |input, cx| input.set_value("openai", window, cx));
         window.render_frame(cx);

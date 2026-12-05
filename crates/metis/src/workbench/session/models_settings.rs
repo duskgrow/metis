@@ -6,7 +6,7 @@
 //! `llm/listConfigurableProviders`, `credentials/describe`, and `session/modelCatalog`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     rc::Rc,
 };
@@ -34,7 +34,7 @@ use gpui_kit::{
 use metis::{
     client::{
         CatalogModel, ConfigurableProvider, CredentialInfo, DiscoveredModel, ModelCatalog,
-        ModelDiscoveryRequest, ModelRoute, SettingsDescription, SettingsNamespaceView,
+        ModelDiscoveryRequest, ModelRoute, NativeAuth, SettingsDescription, SettingsNamespaceView,
         SettingsPathOp,
     },
     session_transport::HostConfigError,
@@ -596,6 +596,154 @@ pub(super) fn is_provider_in_settings(
         .is_some_and(|value| !value.is_null())
 }
 
+/// Resolved credential references for one provider credential field.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ResolvedProviderCredentials {
+    /// Primary API key reference used to read, write, clear, and clean up credentials.
+    /// `None` for pure-OAuth presets that have no explicit override or schema default.
+    pub(super) primary: Option<String>,
+    /// Filtered non-OAuth, non-`baseURLEnv` native auth environment variables in wire order.
+    pub(super) native_env: Vec<String>,
+}
+
+/// Match `dsh-api-settings-controller`'s `credentialRefSchema` (`^[A-Za-z_][A-Za-z0-9_]*$`).
+#[must_use]
+pub(super) fn is_valid_credential_ref_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Filter `native_auth.env` by removing invalid credential ref names, entries listed in
+/// `base_url_env`, and any entry containing `"oauth"` (case-insensitive), preserving order
+/// without duplicates.
+#[must_use]
+pub(super) fn filtered_native_auth_env(
+    native_auth: &NativeAuth,
+    base_url_env: &[String],
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    native_auth
+        .env
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| {
+            is_valid_credential_ref_name(entry)
+                && !base_url_env.iter().any(|base| base.trim() == *entry)
+                && !entry.to_ascii_lowercase().contains("oauth")
+                && seen.insert(*entry)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// True when a built-in provider preset relies strictly on OAuth with no API-key env vars.
+#[must_use]
+pub(super) fn is_pure_oauth_provider(provider: &ConfigurableProvider) -> bool {
+    provider.native_auth.as_ref().is_some_and(|auth| {
+        auth.oauth && filtered_native_auth_env(auth, &provider.base_url_env).is_empty()
+    })
+}
+
+/// Format `base_url_env` entries as a comma-separated list for metadata and placeholders.
+#[must_use]
+pub(super) fn format_base_url_env(base_url_env: &[String]) -> Option<String> {
+    let cleaned: Vec<&str> = base_url_env
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    (!cleaned.is_empty()).then(|| cleaned.join(", "))
+}
+
+/// Unified credential-ref resolution shared across collection, drafts, display, save, and removal.
+///
+/// Precedence:
+/// 1. Explicit non-empty `apiKeyEnv` in settings/draft
+/// 2. Schema `meta.default`
+/// 3. Filtered `native_auth.env` (preferring `derive_credential_ref(provider_id)` if present,
+///    otherwise the first filtered entry)
+/// 4. Fallback to `derive_credential_ref(provider_id)` when `native_auth` is absent (or non-OAuth
+///    with no filtered env entries)
+/// 5. Pure-OAuth preset (`oauth == true` with empty filtered env) returns `primary: None`
+#[must_use]
+pub(super) fn resolve_provider_credentials(
+    provider_id: &str,
+    explicit_value: Option<&str>,
+    schema_default: Option<&str>,
+    native_auth: Option<&NativeAuth>,
+    base_url_env: &[String],
+) -> ResolvedProviderCredentials {
+    let native_env =
+        native_auth.map_or_default(|auth| filtered_native_auth_env(auth, base_url_env));
+
+    if let Some(explicit) = explicit_value.map(str::trim).filter(|s| !s.is_empty()) {
+        return ResolvedProviderCredentials {
+            primary: Some(explicit.to_owned()),
+            native_env,
+        };
+    }
+    if let Some(default_ref) = schema_default.map(str::trim).filter(|s| !s.is_empty()) {
+        return ResolvedProviderCredentials {
+            primary: Some(default_ref.to_owned()),
+            native_env,
+        };
+    }
+    if let Some(auth) = native_auth {
+        if !native_env.is_empty() {
+            let derived = derive_credential_ref(provider_id);
+            let primary = if native_env.iter().any(|entry| entry == &derived) {
+                derived
+            } else {
+                native_env[0].clone()
+            };
+            return ResolvedProviderCredentials {
+                primary: Some(primary),
+                native_env,
+            };
+        }
+        if auth.oauth {
+            return ResolvedProviderCredentials {
+                primary: None,
+                native_env,
+            };
+        }
+    }
+    ResolvedProviderCredentials {
+        primary: Some(derive_credential_ref(provider_id)),
+        native_env,
+    }
+}
+
+fn explicit_field_str<'a>(current_object: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    current_object
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn resolve_provider_field_credentials(
+    provider: &ConfigurableProvider,
+    field: &SchemaObjectField,
+    current_object: Option<&Value>,
+) -> ResolvedProviderCredentials {
+    let explicit = explicit_field_str(current_object, &field.key);
+    let schema_default = field.schema.meta.default.as_ref().and_then(Value::as_str);
+    resolve_provider_credentials(
+        &provider.provider,
+        explicit,
+        schema_default,
+        provider.native_auth.as_ref(),
+        &provider.base_url_env,
+    )
+}
+
 fn provider_credential_refs_with_schemas(
     snapshot: &ModelsSettingsSnapshot,
     provider: &ConfigurableProvider,
@@ -619,8 +767,11 @@ fn provider_credential_refs_with_schemas(
     sub_schema
         .credential_fields()
         .into_iter()
-        .map(|cred_field| effective_credential_ref(&provider.provider, cred_field, current_val))
-        .filter(|reference| !reference.is_empty())
+        .filter_map(|cred_field| {
+            resolve_provider_field_credentials(provider, cred_field, current_val)
+                .primary
+                .filter(|reference| !reference.is_empty())
+        })
         .collect()
 }
 
@@ -629,10 +780,36 @@ fn provider_credential_info_with_schemas<'a>(
     provider: &ConfigurableProvider,
     parsed_schemas: &BTreeMap<String, SchemaNode>,
 ) -> Option<&'a CredentialInfo> {
-    let reference = provider_credential_refs_with_schemas(snapshot, provider, parsed_schemas)
-        .into_iter()
-        .next()?;
-    snapshot.credentials.get(&reference)
+    let ns_view = snapshot
+        .settings
+        .namespaces
+        .iter()
+        .find(|ns| ns.ns == provider.settings_ns)?;
+    let root_schema = parsed_schemas.get(&provider.settings_ns)?;
+    let sub_schema = root_schema.resolve_path(&provider.settings_path)?;
+    let current_val = resolve_value_at_path(&ns_view.value, &provider.settings_path);
+    let cred_field = sub_schema.credential_fields().into_iter().next()?;
+    let has_explicit = explicit_field_str(current_val, &cred_field.key).is_some();
+    let resolved = resolve_provider_field_credentials(provider, cred_field, current_val);
+
+    let primary_info = resolved
+        .primary
+        .as_deref()
+        .and_then(|reference| snapshot.credentials.get(reference));
+    if primary_info.is_some_and(|info| info.configured) {
+        return primary_info;
+    }
+    if !has_explicit
+        && let Some(companion_info) = resolved.native_env.iter().find_map(|reference| {
+            snapshot
+                .credentials
+                .get(reference)
+                .filter(|info| info.configured)
+        })
+    {
+        return Some(companion_info);
+    }
+    primary_info
 }
 
 /// True when `provider` should appear in the left `PROVIDERS` rail rather than dormant
@@ -730,63 +907,59 @@ fn plan_provider_removal_credential(
     ProviderRemovalCredentialAction::UnsetFileCredential(cred_ref)
 }
 
+/// True when removing a configured provider entry returns it to the Built-in catalog
+/// (excludes pure-OAuth presets, which are intentionally filtered out of the catalog).
+#[must_use]
+fn returns_to_builtin_catalog_on_removal(provider: &ConfigurableProvider) -> bool {
+    classify_provider_source(provider) == ProviderSourceKind::CatalogPreset
+        && !is_pure_oauth_provider(provider)
+}
+
 fn provider_removal_hint(
-    source: ProviderSourceKind,
+    returns_to_catalog: bool,
     cred_action: &ProviderRemovalCredentialAction,
 ) -> String {
-    match (source, cred_action) {
-        (
-            ProviderSourceKind::CatalogPreset,
-            ProviderRemovalCredentialAction::UnsetFileCredential(cred_ref),
-        ) => format!(
+    match (returns_to_catalog, cred_action) {
+        (true, ProviderRemovalCredentialAction::UnsetFileCredential(cred_ref)) => format!(
             "Remove this provider entry and its saved API key ({cred_ref}), returning it to the built-in catalog."
         ),
-        (_, ProviderRemovalCredentialAction::UnsetFileCredential(cred_ref)) => format!(
+        (false, ProviderRemovalCredentialAction::UnsetFileCredential(cred_ref)) => format!(
             "Remove this provider entry and its saved API key ({cred_ref}) from Host settings."
         ),
-        (
-            ProviderSourceKind::CatalogPreset,
-            ProviderRemovalCredentialAction::EnvBacked(cred_ref),
-        ) => format!(
+        (true, ProviderRemovalCredentialAction::EnvBacked(cred_ref)) => format!(
             "Remove this provider entry and return it to the built-in catalog. Environment variable {cred_ref} is not modified."
         ),
-        (_, ProviderRemovalCredentialAction::EnvBacked(cred_ref)) => format!(
+        (false, ProviderRemovalCredentialAction::EnvBacked(cred_ref)) => format!(
             "Remove this provider entry from Host settings. Environment variable {cred_ref} is not modified."
         ),
-        (
-            ProviderSourceKind::CatalogPreset,
-            ProviderRemovalCredentialAction::SharedFileCredential(cred_ref),
-        ) => format!(
+        (true, ProviderRemovalCredentialAction::SharedFileCredential(cred_ref)) => format!(
             "Remove this provider entry and return it to the built-in catalog. Shared API key {cred_ref} will be kept."
         ),
-        (_, ProviderRemovalCredentialAction::SharedFileCredential(cred_ref)) => format!(
+        (false, ProviderRemovalCredentialAction::SharedFileCredential(cred_ref)) => format!(
             "Remove this provider entry from Host settings. Shared API key {cred_ref} will be kept."
         ),
-        (
-            ProviderSourceKind::CatalogPreset,
-            ProviderRemovalCredentialAction::ReadOnlyCredential(cred_ref),
-        ) => format!(
+        (true, ProviderRemovalCredentialAction::ReadOnlyCredential(cred_ref)) => format!(
             "Remove this provider entry and return it to the built-in catalog. Read-only credential {cred_ref} cannot be cleared here."
         ),
-        (_, ProviderRemovalCredentialAction::ReadOnlyCredential(cred_ref)) => format!(
+        (false, ProviderRemovalCredentialAction::ReadOnlyCredential(cred_ref)) => format!(
             "Remove this provider entry from Host settings. Read-only credential {cred_ref} cannot be cleared here."
         ),
-        (ProviderSourceKind::CatalogPreset, ProviderRemovalCredentialAction::None) => {
+        (true, ProviderRemovalCredentialAction::None) => {
             "Remove this provider entry from Host settings and return it to the built-in catalog."
                 .to_owned()
         }
-        (_, ProviderRemovalCredentialAction::None) => {
+        (false, ProviderRemovalCredentialAction::None) => {
             "Remove this provider entry from Host settings.".to_owned()
         }
     }
 }
 
 fn provider_removal_banner(
-    is_catalog_preset: bool,
+    returns_to_catalog: bool,
     cred_action: &ProviderRemovalCredentialAction,
     unset_result: Option<Result<(), HostConfigError>>,
 ) -> PanelBanner {
-    let prefix = if is_catalog_preset {
+    let prefix = if returns_to_catalog {
         "Provider returned to the built-in catalog"
     } else {
         "Provider removed"
@@ -854,7 +1027,7 @@ pub(super) fn classify_provider_source(provider: &ConfigurableProvider) -> Provi
     }
 }
 
-/// Filter dormant built-in catalog presets by display name, ID, namespace, or default endpoint.
+/// Filter dormant built-in catalog presets by display name, ID, namespace, default endpoint, or endpoint env vars.
 #[must_use]
 pub(super) fn filter_catalog_presets<'a>(
     presets: &[&'a ConfigurableProvider],
@@ -875,41 +1048,16 @@ pub(super) fn filter_catalog_presets<'a>(
                     .default_base_url
                     .as_deref()
                     .is_some_and(|url| url.to_ascii_lowercase().contains(&needle))
+                || preset
+                    .base_url_env
+                    .iter()
+                    .any(|env_var| env_var.to_ascii_lowercase().contains(&needle))
         })
         .collect()
 }
 
-/// Resolve the effective credential ref name for a credential field on a provider.
-#[must_use]
-pub(super) fn effective_credential_ref(
-    provider_id: &str,
-    field: &SchemaObjectField,
-    current_object: Option<&Value>,
-) -> String {
-    if let Some(existing) = current_object
-        .and_then(Value::as_object)
-        .and_then(|obj| obj.get(&field.key))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
-        return existing.to_owned();
-    }
-    if let Some(default_ref) = field
-        .schema
-        .meta
-        .default
-        .as_ref()
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
-        return default_ref.to_owned();
-    }
-    derive_credential_ref(provider_id)
-}
-
-/// Collect every credential reference referenced across all configurable providers by walking schemas.
+/// Collect every primary and filtered companion credential reference across all configurable
+/// providers by walking schemas and native auth metadata.
 #[must_use]
 pub(super) fn collect_credential_refs(
     settings: &SettingsDescription,
@@ -933,9 +1081,17 @@ pub(super) fn collect_credential_refs(
         };
         let current_value = resolve_value_at_path(&ns_view.value, &provider.settings_path);
         for cred_field in sub_schema.credential_fields() {
-            let reference = effective_credential_ref(&provider.provider, cred_field, current_value);
-            if !reference.is_empty() {
-                refs.insert(reference);
+            let resolved = resolve_provider_field_credentials(provider, cred_field, current_value);
+            if let Some(primary) = resolved
+                .primary
+                .filter(|reference| is_valid_credential_ref_name(reference))
+            {
+                refs.insert(primary);
+            }
+            for env_var in resolved.native_env {
+                if is_valid_credential_ref_name(&env_var) {
+                    refs.insert(env_var);
+                }
             }
         }
     }
@@ -1216,6 +1372,8 @@ struct ProviderFormDraft {
     schema: SchemaNode,
     revision: u64,
     original_object: Map<String, Value>,
+    native_auth: Option<NativeAuth>,
+    base_url_env: Vec<String>,
     credential_field_key: Option<String>,
     credential_ref_name: Option<String>,
     replacing_secret: bool,
@@ -1242,37 +1400,38 @@ impl ProviderFormDraft {
         self.is_new && self.catalog_preset_id.is_none()
     }
 
-    /// Compute the live effective credential reference from the current form inputs.
-    ///
-    /// Uses an explicitly typed override first, then any schema default, and otherwise
-    /// derives `<PROVIDER>_API_KEY` from the live provider ID (including Add-mode edits).
-    fn live_credential_ref(&self, cx: &App) -> Option<String> {
+    /// Compute the live resolved credentials from the current form inputs using the shared resolver.
+    fn resolve_live_credentials(&self, cx: &App) -> Option<ResolvedProviderCredentials> {
         let cred_key = self.credential_field_key.as_ref()?;
         let typed_ref = self
             .text_inputs
             .get(cred_key)
             .map_or_default(|input| input.read(cx).value().trim().to_owned());
-        if !typed_ref.is_empty() {
-            return Some(typed_ref);
-        }
-        if let Some(default_ref) = self
+        let schema_default = self
             .schema
             .credential_fields()
             .into_iter()
             .find(|field| field.key == *cred_key)
             .and_then(|field| field.schema.meta.default.as_ref())
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(default_ref.to_owned());
-        }
+            .and_then(Value::as_str);
         let live_provider_id = if let Some(input) = self.provider_id_input.as_ref() {
             input.read(cx).value().trim().to_owned()
         } else {
             self.provider_id.clone()
         };
-        Some(derive_credential_ref(&live_provider_id))
+        Some(resolve_provider_credentials(
+            &live_provider_id,
+            (!typed_ref.is_empty()).then_some(typed_ref.as_str()),
+            schema_default,
+            self.native_auth.as_ref(),
+            &self.base_url_env,
+        ))
+    }
+
+    /// Compute the live effective primary credential reference from the current form inputs.
+    fn live_credential_ref(&self, cx: &App) -> Option<String> {
+        self.resolve_live_credentials(cx)
+            .and_then(|resolved| resolved.primary)
     }
 }
 
@@ -1472,9 +1631,7 @@ impl ModelsSettingsPanel {
         self.discovery_task = None;
     }
 
-    /// Explicitly wipe the masked secret input and its undo history.
-    /// Called on Save, Discard, Clear key, navigation switch, and Sheet `on_close`.
-    pub(super) fn clear_secret_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn wipe_secret_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.secret_input.update(cx, |state, cx| {
             state.set_masked(true, window, cx);
             state.set_value("", window, cx);
@@ -1482,6 +1639,12 @@ impl ModelsSettingsPanel {
         if let Some(draft) = self.provider_draft.as_mut() {
             draft.replacing_secret = false;
         }
+    }
+
+    /// Explicitly wipe the masked secret input and its undo history.
+    /// Called on Save, Discard, Clear key, navigation switch, and Sheet `on_close`.
+    pub(super) fn clear_secret_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wipe_secret_input(window, cx);
         cx.notify();
     }
 
@@ -1585,6 +1748,27 @@ impl ModelsSettingsPanel {
 
     #[cfg(test)]
     #[allow(dead_code)]
+    pub(super) fn provider_field_error_for_test(&self, key: &str) -> Option<&str> {
+        self.provider_draft
+            .as_ref()
+            .and_then(|draft| draft.field_errors.get(key).map(String::as_str))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn current_endpoint_for_test(&self, cx: &App) -> Option<(&'static str, String)> {
+        let draft = self.provider_draft.as_ref()?;
+        let default_base_url = self.snapshot.as_ref().and_then(|snap| {
+            snap.providers
+                .iter()
+                .find(|entry| entry.provider == draft.provider_id)
+                .and_then(|entry| entry.default_base_url.as_deref())
+        });
+        endpoint_for_draft(draft, default_base_url, cx)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn banner_text_for_test(&self) -> Option<&str> {
         match self.banner.as_ref()? {
             PanelBanner::Error(msg) | PanelBanner::Success(msg) => Some(msg.as_str()),
@@ -1600,10 +1784,10 @@ impl ModelsSettingsPanel {
             .providers
             .iter()
             .find(|p| p.provider == draft.provider_id);
-        let source = provider_entry.map_or(ProviderSourceKind::Custom, classify_provider_source);
+        let returns_to_catalog = provider_entry.is_some_and(returns_to_builtin_catalog_on_removal);
         let action =
             plan_provider_removal_credential(snapshot, &draft.provider_id, &self.parsed_schemas);
-        Some(provider_removal_hint(source, &action))
+        Some(provider_removal_hint(returns_to_catalog, &action))
     }
 
     #[cfg(test)]
@@ -1738,7 +1922,12 @@ impl ModelsSettingsPanel {
     }
 
     pub(super) fn has_unsaved_changes(&self, cx: &App) -> bool {
-        if self.secret_draft_non_empty(cx) {
+        let has_active_secret_draft = self.secret_draft_non_empty(cx)
+            && self
+                .provider_draft
+                .as_ref()
+                .is_some_and(|draft| draft.live_credential_ref(cx).is_some());
+        if has_active_secret_draft {
             return true;
         }
         match &self.selected {
@@ -1918,6 +2107,7 @@ impl ModelsSettingsPanel {
             .iter()
             .filter(|provider| {
                 !is_provider_configured(provider, snapshot)
+                    && !is_pure_oauth_provider(provider)
                     && is_provider_in_addable_dict(provider, &self.addable_targets)
             })
             .collect();
@@ -2137,6 +2327,8 @@ impl ModelsSettingsPanel {
             ns_view.revision,
             original_object,
             provider.default_base_url.as_deref(),
+            provider.native_auth,
+            provider.base_url_env,
             window,
             cx,
         );
@@ -2205,6 +2397,8 @@ impl ModelsSettingsPanel {
                     ns_view.revision,
                     Map::new(),
                     preset.default_base_url.as_deref(),
+                    preset.native_auth,
+                    preset.base_url_env,
                     window,
                     cx,
                 );
@@ -2230,6 +2424,8 @@ impl ModelsSettingsPanel {
                     target.revision,
                     Map::new(),
                     None,
+                    None,
+                    Vec::new(),
                     window,
                     cx,
                 );
@@ -2346,14 +2542,20 @@ impl ModelsSettingsPanel {
                     "__provider_id__".to_owned(),
                     "Use letters, numbers, hyphens, dots, or underscores.".to_owned(),
                 );
-            } else if let Some(already_configured) = self.snapshot.as_ref().and_then(|snap| {
-                snap.providers
-                    .iter()
-                    .find(|p| p.provider == id)
-                    .map(|p| is_provider_configured(p, snap))
-            }) {
+            } else if let Some((already_configured, is_pure_oauth)) =
+                self.snapshot.as_ref().and_then(|snap| {
+                    snap.providers
+                        .iter()
+                        .find(|p| p.provider == id)
+                        .map(|p| (is_provider_configured(p, snap), is_pure_oauth_provider(p)))
+                })
+            {
                 let message = if already_configured {
                     format!("Provider \"{id}\" already exists.")
+                } else if is_pure_oauth {
+                    format!(
+                        "Provider \"{id}\" is an OAuth-only built-in preset and is not supported in Metis (API-key authentication only)."
+                    )
                 } else {
                     format!(
                         "Provider \"{id}\" is in the Built-in catalog. Enable it from Built-in catalog instead."
@@ -2386,37 +2588,34 @@ impl ModelsSettingsPanel {
                         .text_inputs
                         .get(&field.key)
                         .map_or_default(|input| input.read(cx).value().trim().to_owned());
-                    let default_ref = field
-                        .schema
-                        .meta
-                        .default
-                        .as_ref()
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    let resolved_ref = if !typed_ref.is_empty() {
-                        typed_ref.clone()
-                    } else if let Some(default_ref) = default_ref {
-                        default_ref
-                    } else {
-                        derive_credential_ref(&effective_provider_id)
-                    };
+                    let schema_default = field.schema.meta.default.as_ref().and_then(Value::as_str);
+                    let resolved_ref = resolve_provider_credentials(
+                        &effective_provider_id,
+                        (!typed_ref.is_empty()).then_some(typed_ref.as_str()),
+                        schema_default,
+                        draft.native_auth.as_ref(),
+                        &draft.base_url_env,
+                    )
+                    .primary;
+                    let preserve_native_auth_chain = draft.catalog_preset_id.is_some()
+                        && draft.native_auth.is_some()
+                        && secret_text.is_empty()
+                        && !field.schema.meta.required;
                     if !typed_ref.is_empty() {
                         assembled.insert(field.key.clone(), Value::String(typed_ref));
-                    } else if draft.is_new || field.schema.meta.required {
-                        if !resolved_ref.is_empty() {
-                            assembled
-                                .insert(field.key.clone(), Value::String(resolved_ref.clone()));
+                    } else if (draft.is_new && !preserve_native_auth_chain)
+                        || field.schema.meta.required
+                    {
+                        if let Some(ref reference) = resolved_ref {
+                            assembled.insert(field.key.clone(), Value::String(reference.clone()));
                         }
                     } else {
-                        // Allow explicitly clearing an optional override in Advanced without
-                        // silently restoring the stale `original_object` value.
+                        // Allow explicitly clearing an optional override in Advanced (or keeping
+                        // a built-in preset's native multi-env auth chain unset when no explicit
+                        // key is written) without silently pinning a single `apiKeyEnv`.
                         assembled.remove(&field.key);
                     }
-                    if !resolved_ref.is_empty() {
-                        draft.credential_ref_name = Some(resolved_ref);
-                    }
+                    draft.credential_ref_name = resolved_ref;
                     continue;
                 }
                 let label = field
@@ -2622,12 +2821,6 @@ impl ModelsSettingsPanel {
                 .credential_ref_name
                 .clone()
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    draft
-                        .credential_field_key
-                        .as_ref()
-                        .map(|_| derive_credential_ref(&effective_provider_id))
-                })
         };
 
         let settings_changed = is_new || assembled != draft.original_object;
@@ -2801,13 +2994,11 @@ impl ModelsSettingsPanel {
         let settings_ns = draft.settings_ns.clone();
         let path = draft.settings_path.clone();
         let revision = draft.revision;
-        let is_catalog_preset = self.snapshot.as_ref().is_some_and(|snap| {
+        let returns_to_catalog = self.snapshot.as_ref().is_some_and(|snap| {
             snap.providers
                 .iter()
                 .find(|entry| entry.provider == draft.provider_id)
-                .is_some_and(|entry| {
-                    classify_provider_source(entry) == ProviderSourceKind::CatalogPreset
-                })
+                .is_some_and(returns_to_builtin_catalog_on_removal)
         });
         let cred_action = self
             .snapshot
@@ -2856,7 +3047,7 @@ impl ModelsSettingsPanel {
                 } else {
                     None
                 };
-            let banner = provider_removal_banner(is_catalog_preset, &cred_action, unset_result);
+            let banner = provider_removal_banner(returns_to_catalog, &cred_action, unset_result);
 
             let _ = window_handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
@@ -4369,7 +4560,8 @@ impl ModelsSettingsPanel {
         let removal_cred_action = snapshot.map_or(ProviderRemovalCredentialAction::None, |snap| {
             plan_provider_removal_credential(snap, &draft.provider_id, &self.parsed_schemas)
         });
-        let remove_hint = provider_removal_hint(provider_source, &removal_cred_action);
+        let returns_to_catalog = provider_entry.is_some_and(returns_to_builtin_catalog_on_removal);
+        let remove_hint = provider_removal_hint(returns_to_catalog, &removal_cred_action);
 
         div()
             .id("models-provider-form")
@@ -4633,7 +4825,11 @@ impl ModelsSettingsPanel {
                             .as_deref()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                format_base_url_env(&preset.base_url_env)
+                                    .map(|vars| format!("Endpoint env: {vars}"))
+                            });
                         let a11y_label = match endpoint.as_deref() {
                             Some(url) => format!("{} ({url})", preset.display_name),
                             None => preset.display_name.clone(),
@@ -4905,9 +5101,51 @@ impl ModelsSettingsPanel {
         read_only: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let ref_name = draft
-            .live_credential_ref(cx)
-            .unwrap_or_else(|| derive_credential_ref(&draft.provider_id));
+        let resolved = draft.resolve_live_credentials(cx);
+        let Some(ref_name) = resolved.as_ref().and_then(|r| r.primary.clone()) else {
+            return div()
+                .id("models-credential-section")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(tokens.metis.density_gap)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.projected.muted_foreground)
+                                .child("API KEY"),
+                        )
+                        .child(
+                            div()
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.projected.muted_foreground)
+                                .child("OAuth only"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("models-credential-oauth-unsupported")
+                        .test_support()
+                        .p_2()
+                        .rounded(tokens.projected.radius)
+                        .bg(tokens.metis.code_surface)
+                        .border_1()
+                        .border_color(tokens.metis.border_subtle)
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.metis.foreground_secondary)
+                        .child(
+                            "This preset uses OAuth authentication, which is not supported in Metis (API-key authentication only). Remove this provider or configure an explicit API key variable in Advanced.",
+                        ),
+                )
+                .into_any_element();
+        };
         let is_dormant_catalog_preset = draft.catalog_preset_id.is_some();
         let cred_info = if draft.is_custom_new() {
             None
@@ -4919,6 +5157,29 @@ impl ModelsSettingsPanel {
         let is_configured = cred_info.is_some_and(|info| info.configured);
         let cred_writable = cred_info.is_none_or(|info| info.writable) && !read_only;
         let show_input = !is_configured || draft.replacing_secret;
+        let companion_env_hint = resolved
+            .as_ref()
+            .filter(|r| r.native_env.len() > 1)
+            .map(|r| {
+                r.native_env
+                    .iter()
+                    .filter(|env_var| env_var.as_str() != ref_name.as_str())
+                    .map(|env_var| {
+                        let configured = self
+                            .snapshot
+                            .as_ref()
+                            .and_then(|snap| snap.credentials.get(env_var))
+                            .is_some_and(|info| info.configured);
+                        if configured {
+                            format!("{env_var} (set)")
+                        } else {
+                            env_var.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|entries| !entries.is_empty())
+            .map(|entries| format!("Also supports: {}", entries.join(", ")));
 
         div()
             .id("models-credential-section")
@@ -5080,6 +5341,16 @@ impl ModelsSettingsPanel {
                                     })),
                             )
                         }),
+                )
+            })
+            .when_some(companion_env_hint, |col, hint| {
+                col.child(
+                    div()
+                        .id("models-credential-companion-env")
+                        .test_support()
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.projected.muted_foreground)
+                        .child(hint),
                 )
             })
             .into_any_element()
@@ -5761,7 +6032,18 @@ impl ModelsSettingsPanel {
 }
 
 impl Render for ModelsSettingsPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let should_wipe_hidden_secret = self
+            .provider_draft
+            .as_ref()
+            .is_some_and(|draft| draft.live_credential_ref(cx).is_none())
+            && {
+                let secret = self.secret_input.read(cx);
+                !secret.value().is_empty() || !secret.presentation().is_masked()
+            };
+        if should_wipe_hidden_secret {
+            self.wipe_secret_input(window, cx);
+        }
         let tokens = (self.tokens_provider)(cx);
         let status_badge = self.status_badge_label(cx);
         let on_close = Rc::clone(&self.on_request_close);
@@ -5881,10 +6163,10 @@ fn endpoint_for_draft(
     if let Some(url) = configured {
         return Some(("Endpoint", url));
     }
-    default_base_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|url| ("Default endpoint", url.to_owned()))
+    if let Some(url) = default_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(("Default endpoint", url.to_owned()));
+    }
+    format_base_url_env(&draft.base_url_env).map(|vars| ("Endpoint env", vars))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -5899,6 +6181,8 @@ fn build_form_draft(
     revision: u64,
     original_object: Map<String, Value>,
     default_base_url: Option<&str>,
+    native_auth: Option<NativeAuth>,
+    base_url_env: Vec<String>,
     window: &mut Window,
     cx: &mut Context<ModelsSettingsPanel>,
 ) -> ProviderFormDraft {
@@ -5939,28 +6223,31 @@ fn build_form_draft(
             }
             if field.schema.is_credential_ref() {
                 credential_field_key = Some(field.key.clone());
-                let resolved_ref =
-                    effective_credential_ref(&provider_id, field, Some(&current_val));
-                credential_ref_name = Some(resolved_ref.clone());
+                let explicit = explicit_field_str(Some(&current_val), &field.key);
+                let schema_default = field.schema.meta.default.as_ref().and_then(Value::as_str);
+                let resolved_ref = resolve_provider_credentials(
+                    &provider_id,
+                    explicit,
+                    schema_default,
+                    native_auth.as_ref(),
+                    &base_url_env,
+                )
+                .primary;
+                credential_ref_name.clone_from(&resolved_ref);
                 advanced_keys.insert(field.key.clone());
                 let initial = original_object
                     .get(&field.key)
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let has_schema_default = field
-                    .schema
-                    .meta
-                    .default
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-                let placeholder =
-                    if (is_custom_new && !has_schema_default) || resolved_ref.is_empty() {
-                        "Derived automatically".to_owned()
-                    } else {
-                        resolved_ref
-                    };
+                let has_schema_default = schema_default.is_some_and(|s| !s.trim().is_empty());
+                let placeholder = if is_custom_new && !has_schema_default {
+                    "Derived automatically".to_owned()
+                } else {
+                    resolved_ref
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Optional API key variable".to_owned())
+                };
                 let input = cx.new(|cx| {
                     let mut state = InputState::new(window, cx).placeholder(placeholder);
                     if !initial.is_empty() {
@@ -5969,10 +6256,31 @@ fn build_form_draft(
                     state
                 });
                 let key_for_sub = field.key.clone();
+                let window_handle = window.window_handle();
                 let sub = cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
                         if let Some(d) = this.provider_draft.as_mut() {
                             d.field_errors.remove(&key_for_sub);
+                        }
+                        let no_live_cred_ref = this
+                            .provider_draft
+                            .as_ref()
+                            .is_some_and(|draft| draft.live_credential_ref(cx).is_none());
+                        if no_live_cred_ref {
+                            let panel = cx.entity().downgrade();
+                            cx.defer(move |cx| {
+                                let _ = window_handle.update(cx, |_, window, cx| {
+                                    if let Some(panel) = panel.upgrade() {
+                                        panel.update(cx, |this, cx| {
+                                            if this.provider_draft.as_ref().is_some_and(|draft| {
+                                                draft.live_credential_ref(cx).is_none()
+                                            }) {
+                                                this.clear_secret_draft(window, cx);
+                                            }
+                                        });
+                                    }
+                                });
+                            });
                         }
                         cx.notify();
                     }
@@ -5997,7 +6305,14 @@ fn build_form_draft(
                         .unwrap_or_default();
                     let placeholder = if field.key == "baseURL" {
                         default_base_url
-                            .map_or_else(|| "https://api.example.com/v1".to_owned(), str::to_owned)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                format_base_url_env(&base_url_env)
+                                    .map(|vars| format!("Derived from {vars}"))
+                            })
+                            .unwrap_or_else(|| "https://api.example.com/v1".to_owned())
                     } else {
                         field
                             .schema
@@ -6101,6 +6416,8 @@ fn build_form_draft(
         schema,
         revision,
         original_object,
+        native_auth,
+        base_url_env,
         credential_field_key,
         credential_ref_name,
         replacing_secret: false,
@@ -6310,7 +6627,7 @@ mod tests {
 
     use metis::client::{
         CatalogModel, CatalogProviderFailure, ConfigurableProvider, CredentialInfo, ModelCatalog,
-        ModelRoute, ModelSelection, SettingsDescription, SettingsNamespaceView,
+        ModelRoute, ModelSelection, NativeAuth, SettingsDescription, SettingsNamespaceView,
     };
     use serde_json::json;
 
@@ -6318,10 +6635,12 @@ mod tests {
         ModelsSettingsSnapshot, ProviderRemovalCredentialAction, ProviderSourceKind,
         SHEET_MAX_WIDTH, SHEET_MIN_WIDTH, SchemaKind, SchemaNode, classify_provider_source,
         collect_credential_refs, derive_credential_ref, discover_addable_dict_targets,
-        filter_catalog_presets, is_provider_configured, is_provider_in_settings,
-        is_removable_dict_entry, parse_and_validate_number, parse_namespace_schemas,
-        plan_provider_removal_credential, provider_credential_refs_with_schemas,
-        resolve_value_at_path, sheet_width_for_viewport,
+        filter_catalog_presets, filtered_native_auth_env, format_base_url_env,
+        is_provider_configured, is_provider_in_settings, is_pure_oauth_provider,
+        is_removable_dict_entry, is_valid_credential_ref_name, parse_and_validate_number,
+        parse_namespace_schemas, plan_provider_removal_credential,
+        provider_credential_info_with_schemas, provider_credential_refs_with_schemas,
+        resolve_provider_credentials, resolve_value_at_path, sheet_width_for_viewport,
     };
 
     #[test]
@@ -6575,6 +6894,8 @@ mod tests {
                 settings_path: vec!["gateways".to_owned(), "gw-explicit".to_owned()],
                 declared: Some(true),
                 default_base_url: None,
+                native_auth: None,
+                base_url_env: Vec::new(),
                 error: None,
             },
             ConfigurableProvider {
@@ -6584,6 +6905,8 @@ mod tests {
                 settings_path: vec!["gateways".to_owned(), "gw-derived".to_owned()],
                 declared: Some(false),
                 default_base_url: None,
+                native_auth: None,
+                base_url_env: Vec::new(),
                 error: None,
             },
             ConfigurableProvider {
@@ -6593,6 +6916,8 @@ mod tests {
                 settings_path: vec![],
                 declared: None,
                 default_base_url: None,
+                native_auth: None,
+                base_url_env: Vec::new(),
                 error: None,
             },
         ];
@@ -6676,6 +7001,8 @@ mod tests {
             settings_path: vec![],
             declared: None,
             default_base_url: Some("https://api.deepseek.com".to_owned()),
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         };
         let in_settings_preset = ConfigurableProvider {
@@ -6685,6 +7012,8 @@ mod tests {
             settings_path: vec!["providers".to_owned(), "openai".to_owned()],
             declared: Some(false),
             default_base_url: Some("https://api.openai.com/v1".to_owned()),
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         };
         let custom_gateway = ConfigurableProvider {
@@ -6694,6 +7023,8 @@ mod tests {
             settings_path: vec!["providers".to_owned(), "my-gw".to_owned()],
             declared: Some(true),
             default_base_url: None,
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         };
         let env_backed_preset = ConfigurableProvider {
@@ -6703,6 +7034,8 @@ mod tests {
             settings_path: vec!["providers".to_owned(), "anthropic".to_owned()],
             declared: Some(false),
             default_base_url: Some("https://api.anthropic.com".to_owned()),
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         };
         let dormant_deepseek_preset = ConfigurableProvider {
@@ -6712,6 +7045,8 @@ mod tests {
             settings_path: vec!["providers".to_owned(), "deepseek".to_owned()],
             declared: Some(false),
             default_base_url: Some("https://api.deepseek.com".to_owned()),
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         };
         let catalog_active_preset = ConfigurableProvider {
@@ -6721,6 +7056,8 @@ mod tests {
             settings_path: vec!["providers".to_owned(), "google".to_owned()],
             declared: Some(false),
             default_base_url: Some("https://generativelanguage.googleapis.com".to_owned()),
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         };
         let failing_preset = ConfigurableProvider {
@@ -6730,6 +7067,8 @@ mod tests {
             settings_path: vec!["providers".to_owned(), "groq".to_owned()],
             declared: Some(false),
             default_base_url: Some("https://api.groq.com/openai/v1".to_owned()),
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         };
         let dormant_mistral = ConfigurableProvider {
@@ -6739,6 +7078,8 @@ mod tests {
             settings_path: vec!["providers".to_owned(), "mistral".to_owned()],
             declared: Some(false),
             default_base_url: Some("https://api.mistral.ai/v1".to_owned()),
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         };
         let dormant_openrouter = ConfigurableProvider {
@@ -6748,6 +7089,8 @@ mod tests {
             settings_path: vec!["providers".to_owned(), "openrouter".to_owned()],
             declared: Some(false),
             default_base_url: Some("https://openrouter.ai/api/v1".to_owned()),
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         };
 
@@ -6937,6 +7280,8 @@ mod tests {
             settings_path: vec!["providers".to_owned(), id.to_owned()],
             declared: Some(declared),
             default_base_url: None,
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         };
 
@@ -7050,6 +7395,8 @@ mod tests {
                     settings_path: vec!["providers".to_owned(), "openai-dormant".to_owned()],
                     declared: Some(false),
                     default_base_url: None,
+                    native_auth: None,
+                    base_url_env: Vec::new(),
                     error: None,
                 },
                 make_provider("anthropic", false),
@@ -7154,5 +7501,447 @@ mod tests {
         assert!((sheet_width_for_viewport(1120.) - SHEET_MAX_WIDTH).abs() < f32::EPSILON);
         assert!((sheet_width_for_viewport(700.) - 652.).abs() < f32::EPSILON);
         assert!((sheet_width_for_viewport(300.) - SHEET_MIN_WIDTH).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Covers all nativeAuth / baseURLEnv / pure-OAuth resolution cases in one matrix.
+    fn models_settings_resolves_native_auth_pure_oauth_and_base_url_env() {
+        let auth = |env: &[&str], oauth: bool| NativeAuth {
+            env: env.iter().map(|s| (*s).to_owned()).collect(),
+            oauth,
+        };
+        let envs = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        // 1. Anthropic prefers derived `ANTHROPIC_API_KEY`, strips `ANTHROPIC_OAUTH_TOKEN`,
+        //    and retains `ANTHROPIC_AUTH_TOKEN` as a companion env var.
+        let anthropic_auth = auth(
+            &[
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_OAUTH_TOKEN",
+                "ANTHROPIC_API_KEY",
+            ],
+            true,
+        );
+        let anthropic =
+            resolve_provider_credentials("anthropic", None, None, Some(&anthropic_auth), &[]);
+        assert_eq!(anthropic.primary.as_deref(), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(
+            anthropic.native_env,
+            envs(&["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"])
+        );
+
+        // 2. Non-derived native env providers pick their first filtered native env var.
+        let google_auth = auth(&["GEMINI_API_KEY"], false);
+        assert_eq!(
+            resolve_provider_credentials("google", None, None, Some(&google_auth), &[])
+                .primary
+                .as_deref(),
+            Some("GEMINI_API_KEY")
+        );
+        let hf_auth = auth(&["HF_TOKEN"], false);
+        assert_eq!(
+            resolve_provider_credentials("huggingface", None, None, Some(&hf_auth), &[])
+                .primary
+                .as_deref(),
+            Some("HF_TOKEN")
+        );
+        let azure_auth = auth(&["AZURE_OPENAI_API_KEY"], false);
+        assert_eq!(
+            resolve_provider_credentials(
+                "azure",
+                None,
+                None,
+                Some(&azure_auth),
+                &envs(&["AZURE_OPENAI_BASE_URL", "AZURE_OPENAI_RESOURCE_NAME"])
+            )
+            .primary
+            .as_deref(),
+            Some("AZURE_OPENAI_API_KEY")
+        );
+        let copilot_auth = auth(&["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"], true);
+        assert_eq!(
+            resolve_provider_credentials("github-copilot", None, None, Some(&copilot_auth), &[])
+                .primary
+                .as_deref(),
+            Some("COPILOT_GITHUB_TOKEN")
+        );
+        let bedrock_auth = auth(
+            &[
+                "AWS_BEARER_TOKEN_BEDROCK",
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_REGION",
+            ],
+            false,
+        );
+        let bedrock = resolve_provider_credentials(
+            "amazon-bedrock",
+            None,
+            None,
+            Some(&bedrock_auth),
+            &envs(&["AWS_REGION", "AWS_DEFAULT_REGION"]),
+        );
+        assert_eq!(bedrock.primary.as_deref(), Some("AWS_BEARER_TOKEN_BEDROCK"));
+        assert_eq!(
+            bedrock.native_env,
+            envs(&[
+                "AWS_BEARER_TOKEN_BEDROCK",
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+            ])
+        );
+
+        // 3. Cloudflare strips `baseURLEnv` entries before picking primary and companion vars.
+        let cf_auth = auth(
+            &[
+                "CLOUDFLARE_ACCOUNT_ID",
+                "CLOUDFLARE_GATEWAY_ID",
+                "CLOUDFLARE_API_KEY",
+            ],
+            false,
+        );
+        let cf = resolve_provider_credentials(
+            "cloudflare-ai-gateway",
+            None,
+            None,
+            Some(&cf_auth),
+            &envs(&["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"]),
+        );
+        assert_eq!(cf.primary.as_deref(), Some("CLOUDFLARE_API_KEY"));
+        assert_eq!(cf.native_env, envs(&["CLOUDFLARE_API_KEY"]));
+
+        // 4. `native_auth: None` falls back to `derive_credential_ref`.
+        assert_eq!(
+            resolve_provider_credentials("qwen-token-plan-individual-cn", None, None, None, &[])
+                .primary
+                .as_deref(),
+            Some("QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY")
+        );
+
+        // 5. Pure-OAuth preset returns `None` instead of inventing `OPENAI_CODEX_API_KEY`,
+        //    while an explicit override still wins.
+        let codex_auth = auth(&[], true);
+        let codex =
+            resolve_provider_credentials("openai-codex", None, None, Some(&codex_auth), &[]);
+        assert_eq!(codex.primary, None);
+        assert_eq!(codex.native_env, Vec::<String>::new());
+        assert_eq!(
+            resolve_provider_credentials(
+                "openai-codex",
+                Some("EXPLICIT_CODEX_KEY"),
+                None,
+                Some(&codex_auth),
+                &[],
+            )
+            .primary
+            .as_deref(),
+            Some("EXPLICIT_CODEX_KEY")
+        );
+
+        // 6. Precedence: explicit > schema default > native_auth.
+        assert_eq!(
+            resolve_provider_credentials(
+                "google",
+                Some("CUSTOM_GEMINI_KEY"),
+                Some("SCHEMA_DEFAULT_KEY"),
+                Some(&google_auth),
+                &[],
+            )
+            .primary
+            .as_deref(),
+            Some("CUSTOM_GEMINI_KEY")
+        );
+        assert_eq!(
+            resolve_provider_credentials(
+                "google",
+                None,
+                Some("SCHEMA_DEFAULT_KEY"),
+                Some(&google_auth),
+                &[],
+            )
+            .primary
+            .as_deref(),
+            Some("SCHEMA_DEFAULT_KEY")
+        );
+
+        // 7. Pure-OAuth classification vs hybrid OAuth + env providers.
+        let make = |id: &str, native_auth: Option<NativeAuth>, base_url_env: Vec<String>| {
+            ConfigurableProvider {
+                provider: id.to_owned(),
+                display_name: id.to_owned(),
+                settings_ns: "llm-pi-ai".to_owned(),
+                settings_path: vec!["providers".to_owned(), id.to_owned()],
+                declared: Some(false),
+                default_base_url: None,
+                native_auth,
+                base_url_env,
+                error: None,
+            }
+        };
+        let codex_provider = make("openai-codex", Some(codex_auth), Vec::new());
+        let anthropic_provider = make("anthropic", Some(anthropic_auth), Vec::new());
+        let copilot_provider = make("github-copilot", Some(copilot_auth), Vec::new());
+        let bedrock_provider = make(
+            "amazon-bedrock",
+            Some(bedrock_auth),
+            envs(&["AWS_REGION", "AWS_DEFAULT_REGION"]),
+        );
+        let azure_provider = make("azure", Some(azure_auth), envs(&["AZURE_OPENAI_BASE_URL"]));
+        let moonshot_auth = auth(&["MOONSHOT_API_KEY"], false);
+        let moonshot_global = make("moonshotai", Some(moonshot_auth.clone()), Vec::new());
+        let moonshot_cn = make("moonshotai-cn", Some(moonshot_auth), Vec::new());
+
+        assert!(is_pure_oauth_provider(&codex_provider));
+        assert!(!is_pure_oauth_provider(&anthropic_provider));
+        assert!(!is_pure_oauth_provider(&copilot_provider));
+        assert!(!is_pure_oauth_provider(&bedrock_provider));
+
+        // 8. `baseURLEnv` filtering and formatting.
+        assert_eq!(
+            format_base_url_env(&bedrock_provider.base_url_env).as_deref(),
+            Some("AWS_REGION, AWS_DEFAULT_REGION")
+        );
+        assert_eq!(format_base_url_env(&[]), None);
+        let presets = vec![&bedrock_provider, &azure_provider, &anthropic_provider];
+        assert_eq!(
+            filter_catalog_presets(&presets, "aws_region")
+                .iter()
+                .map(|p| p.provider.as_str())
+                .collect::<Vec<_>>(),
+            vec!["amazon-bedrock"]
+        );
+        assert_eq!(
+            filter_catalog_presets(&presets, "AZURE_OPENAI_BASE_URL")
+                .iter()
+                .map(|p| p.provider.as_str())
+                .collect::<Vec<_>>(),
+            vec!["azure"]
+        );
+
+        // 9. `collect_credential_refs`, companion env status check, and shared native-ref removal.
+        let dict_schema = json!({
+            "type": "object",
+            "dict": {
+                "providers": {
+                    "type": "dict",
+                    "inner": {
+                        "type": "object",
+                        "dict": {
+                            "apiKeyEnv": { "type": "string", "meta": { "role": "credential-ref" } }
+                        }
+                    }
+                }
+            }
+        });
+        let user_layer = json!({
+            "providers": {
+                "anthropic": {},
+                "moonshotai": {},
+                "moonshotai-cn": {},
+                "openai-codex": {}
+            }
+        });
+        let settings = SettingsDescription {
+            writable: true,
+            has_document: true,
+            namespaces: vec![SettingsNamespaceView {
+                ns: "llm-pi-ai".to_owned(),
+                auto_generate: false,
+                schema: dict_schema,
+                value: user_layer.clone(),
+                base: None,
+                user: Some(user_layer),
+                revision: 1,
+            }],
+        };
+        let all_providers = vec![
+            anthropic_provider,
+            codex_provider,
+            bedrock_provider,
+            moonshot_global,
+            moonshot_cn,
+        ];
+        let collected = collect_credential_refs(&settings, &all_providers);
+        assert!(collected.contains(&"ANTHROPIC_API_KEY".to_owned()));
+        assert!(collected.contains(&"ANTHROPIC_AUTH_TOKEN".to_owned()));
+        assert!(!collected.contains(&"ANTHROPIC_OAUTH_TOKEN".to_owned()));
+        assert!(collected.contains(&"AWS_BEARER_TOKEN_BEDROCK".to_owned()));
+        assert!(collected.contains(&"AWS_ACCESS_KEY_ID".to_owned()));
+        assert!(!collected.contains(&"AWS_REGION".to_owned()));
+        assert!(collected.contains(&"MOONSHOT_API_KEY".to_owned()));
+        assert!(
+            !collected.contains(&"OPENAI_CODEX_API_KEY".to_owned()),
+            "pure-OAuth preset must not invent OPENAI_CODEX_API_KEY: {collected:?}"
+        );
+
+        let mut credentials = HashMap::new();
+        credentials.insert(
+            "ANTHROPIC_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: false,
+                source: None,
+                writable: true,
+                masked: None,
+            },
+        );
+        credentials.insert(
+            "ANTHROPIC_AUTH_TOKEN".to_owned(),
+            CredentialInfo {
+                configured: true,
+                source: Some("env".to_owned()),
+                writable: true,
+                masked: Some("sk-ant-••••auth".to_owned()),
+            },
+        );
+        credentials.insert(
+            "MOONSHOT_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: true,
+                source: Some("file".to_owned()),
+                writable: true,
+                masked: Some("sk-moon-••••".to_owned()),
+            },
+        );
+        let snapshot = ModelsSettingsSnapshot {
+            settings,
+            providers: all_providers,
+            credentials,
+            catalog: ModelCatalog {
+                models: Vec::new(),
+                default: ModelSelection {
+                    route: ModelRoute {
+                        provider: String::new(),
+                        model: String::new(),
+                    },
+                    effort: None,
+                },
+                failures: Vec::new(),
+            },
+        };
+        let schemas = parse_namespace_schemas(&snapshot.settings);
+        let anthropic_entry = snapshot
+            .providers
+            .iter()
+            .find(|p| p.provider == "anthropic")
+            .expect("anthropic");
+        let anthropic_info =
+            provider_credential_info_with_schemas(&snapshot, anthropic_entry, &schemas)
+                .expect("companion env credential info");
+        assert!(anthropic_info.configured);
+        assert_eq!(anthropic_info.source.as_deref(), Some("env"));
+
+        // Removing `moonshotai` must detect that configured `moonshotai-cn` shares `MOONSHOT_API_KEY`.
+        assert_eq!(
+            plan_provider_removal_credential(&snapshot, "moonshotai", &schemas),
+            ProviderRemovalCredentialAction::SharedFileCredential("MOONSHOT_API_KEY".to_owned())
+        );
+        // Removing pure-OAuth `openai-codex` must not touch any credential.
+        assert_eq!(
+            plan_provider_removal_credential(&snapshot, "openai-codex", &schemas),
+            ProviderRemovalCredentialAction::None
+        );
+    }
+
+    #[test]
+    fn models_settings_filters_invalid_credential_ref_names() {
+        assert!(is_valid_credential_ref_name("ANTHROPIC_API_KEY"));
+        assert!(is_valid_credential_ref_name("_PRIVATE_1"));
+        assert!(is_valid_credential_ref_name("a"));
+        assert!(!is_valid_credential_ref_name(""));
+        assert!(!is_valid_credential_ref_name("4O_PROXY_API_KEY"));
+        assert!(!is_valid_credential_ref_name("sk-ant-api03-secret"));
+        assert!(!is_valid_credential_ref_name("HAS SPACE"));
+        assert!(!is_valid_credential_ref_name("DOT.NAME"));
+        assert!(!is_valid_credential_ref_name("NON_ASCII_密钥"));
+
+        let noisy_auth = NativeAuth {
+            env: vec![
+                " 1BAD_DIGIT ".to_owned(),
+                "BAD-HYPHEN".to_owned(),
+                "sk-live-pasted".to_owned(),
+                "ANTHROPIC_OAUTH_TOKEN".to_owned(),
+                "VALID_PRIMARY_KEY".to_owned(),
+                "BASE_URL_VAR".to_owned(),
+                "_VALID_COMPANION_2".to_owned(),
+            ],
+            oauth: false,
+        };
+        assert_eq!(
+            filtered_native_auth_env(&noisy_auth, &["BASE_URL_VAR".to_owned()]),
+            vec![
+                "VALID_PRIMARY_KEY".to_owned(),
+                "_VALID_COMPANION_2".to_owned(),
+            ]
+        );
+
+        let dict_schema = json!({
+            "type": "object",
+            "dict": {
+                "providers": {
+                    "type": "dict",
+                    "inner": {
+                        "type": "object",
+                        "dict": {
+                            "apiKeyEnv": { "type": "string", "meta": { "role": "credential-ref" } }
+                        }
+                    }
+                }
+            }
+        });
+        let user_layer = json!({
+            "providers": {
+                "4o-proxy": {},
+                "pasted-secret-gw": { "apiKeyEnv": "sk-ant-api03-accidental-secret" },
+                "valid-gw": { "apiKeyEnv": "VALID_GW_KEY" }
+            }
+        });
+        let settings = SettingsDescription {
+            writable: true,
+            has_document: true,
+            namespaces: vec![SettingsNamespaceView {
+                ns: "llm-pi-ai".to_owned(),
+                auto_generate: false,
+                schema: dict_schema,
+                value: user_layer.clone(),
+                base: None,
+                user: Some(user_layer),
+                revision: 1,
+            }],
+        };
+        let make_provider =
+            |id: &str, native_auth: Option<NativeAuth>, base_url_env: Vec<String>| {
+                ConfigurableProvider {
+                    provider: id.to_owned(),
+                    display_name: id.to_owned(),
+                    settings_ns: "llm-pi-ai".to_owned(),
+                    settings_path: vec!["providers".to_owned(), id.to_owned()],
+                    declared: Some(true),
+                    default_base_url: None,
+                    native_auth,
+                    base_url_env,
+                    error: None,
+                }
+            };
+        let providers = vec![
+            // Digit-prefixed custom provider ID derives `4O_PROXY_API_KEY` (invalid identifier).
+            make_provider("4o-proxy", None, Vec::new()),
+            // User accidentally pasted an API key into `apiKeyEnv` in `cordis.patch.yml`.
+            make_provider(
+                "pasted-secret-gw",
+                Some(noisy_auth),
+                vec!["BASE_URL_VAR".to_owned()],
+            ),
+            make_provider("valid-gw", None, Vec::new()),
+        ];
+
+        let refs = collect_credential_refs(&settings, &providers);
+        assert_eq!(
+            refs,
+            vec![
+                "VALID_GW_KEY".to_owned(),
+                "VALID_PRIMARY_KEY".to_owned(),
+                "_VALID_COMPANION_2".to_owned(),
+            ]
+        );
     }
 }

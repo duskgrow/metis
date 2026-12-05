@@ -2525,7 +2525,12 @@ mod tests {
                     "settingsNs": "llm-pi-ai",
                     "settingsPath": ["providers", "openai"],
                     "declared": true,
-                    "defaultBaseURL": "https://api.openai.com/v1"
+                    "defaultBaseURL": "https://api.openai.com/v1",
+                    "nativeAuth": {
+                        "env": ["OPENAI_API_KEY"],
+                        "oauth": true
+                    },
+                    "baseURLEnv": ["OPENAI_BASE_URL"]
                 }]
             }),
             "/api/settings/update" => json!({
@@ -2655,6 +2660,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn provider_bridge_local_project_client_propagates_readonly_conflict_offline_and_redacts_secrets()
      {
         let cred_secret = "opaque-non-sk-credential-secret-987654";
@@ -2688,6 +2694,17 @@ mod tests {
             .list_configurable_providers()
             .expect("list_configurable_providers succeeds");
         assert_eq!(providers[0].provider, "openai");
+        assert_eq!(
+            providers[0].native_auth,
+            Some(crate::client::NativeAuth {
+                env: vec!["OPENAI_API_KEY".to_owned()],
+                oauth: true,
+            })
+        );
+        assert_eq!(
+            providers[0].base_url_env,
+            vec!["OPENAI_BASE_URL".to_owned()]
+        );
 
         let conflict_err = client
             .update_settings("llm-pi-ai", json!({ "providers": {} }), Some(1))

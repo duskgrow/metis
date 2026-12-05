@@ -4573,6 +4573,8 @@ mod models_settings_test_support {
                         settings_path: vec!["providers".to_owned(), provider_id],
                         declared: Some(true),
                         default_base_url: None,
+                        native_auth: None,
+                        base_url_env: Vec::new(),
                         error: None,
                     });
                 }
@@ -4791,6 +4793,8 @@ mod models_settings_test_support {
                     settings_path: vec!["providers".to_owned(), "alpha".to_owned()],
                     declared: Some(true),
                     default_base_url: None,
+                    native_auth: None,
+                    base_url_env: Vec::new(),
                     error: None,
                 },
                 ConfigurableProvider {
@@ -4800,6 +4804,8 @@ mod models_settings_test_support {
                     settings_path: vec!["providers".to_owned(), "beta".to_owned()],
                     declared: Some(true),
                     default_base_url: None,
+                    native_auth: None,
+                    base_url_env: Vec::new(),
                     error: None,
                 },
                 ConfigurableProvider {
@@ -4809,6 +4815,8 @@ mod models_settings_test_support {
                     settings_path: vec!["providers".to_owned(), "broken-gw".to_owned()],
                     declared: Some(true),
                     default_base_url: None,
+                    native_auth: None,
+                    base_url_env: Vec::new(),
                     error: Some("authentication failed (HTTP 401)".to_owned()),
                 },
             ],
@@ -4890,6 +4898,8 @@ mod models_settings_test_support {
             settings_path: vec![],
             declared: None,
             default_base_url: Some("https://api.deepseek.com".to_owned()),
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         });
         // Dormant `llm-pi-ai` DeepSeek preset sharing `DEEPSEEK_API_KEY` with `deepseek-official`;
@@ -4901,6 +4911,8 @@ mod models_settings_test_support {
             settings_path: vec!["providers".to_owned(), "deepseek".to_owned()],
             declared: Some(false),
             default_base_url: Some("https://api.deepseek.com".to_owned()),
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         });
         // Dormant built-in preset with an env-backed key (`ANTHROPIC_API_KEY`), not in settings;
@@ -4912,6 +4924,8 @@ mod models_settings_test_support {
             settings_path: vec!["providers".to_owned(), "anthropic".to_owned()],
             declared: Some(false),
             default_base_url: Some("https://api.anthropic.com".to_owned()),
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         });
         // Catalog-active preset (not written in user settings, active via `catalog.models`;
@@ -4923,6 +4937,8 @@ mod models_settings_test_support {
             settings_path: vec!["providers".to_owned(), "catalog-active".to_owned()],
             declared: Some(false),
             default_base_url: Some("https://catalog-active.example/v1".to_owned()),
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         });
         snapshot.catalog.models.push(CatalogModel {
@@ -4943,6 +4959,8 @@ mod models_settings_test_support {
             settings_path: vec!["providers".to_owned(), "failing-preset".to_owned()],
             declared: Some(false),
             default_base_url: Some("https://failing.example/v1".to_owned()),
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: Some("quota exceeded".to_owned()),
         });
 
@@ -4991,6 +5009,8 @@ mod models_settings_test_support {
                 settings_path: vec!["providers".to_owned(), id.to_owned()],
                 declared: Some(false),
                 default_base_url: Some(url.to_owned()),
+                native_auth: None,
+                base_url_env: Vec::new(),
                 error: None,
             });
         }
@@ -6515,6 +6535,8 @@ fn models_settings_remove_provider_preserves_env_and_shared_credentials(cx: &mut
             settings_path: vec!["providers".to_owned(), "beta-mirror".to_owned()],
             declared: Some(true),
             default_base_url: None,
+            native_auth: None,
+            base_url_env: Vec::new(),
             error: None,
         });
 
@@ -6690,6 +6712,449 @@ fn models_settings_remove_provider_preserves_env_and_shared_credentials(cx: &mut
             .any(|id| id == "beta"),
         "peer provider sharing BETA_API_KEY must stay configured"
     );
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // Covers pure-OAuth exclusion/rejection/configured safety, nativeAuth ref resolution, and baseURLEnv surfacing.
+fn models_settings_native_auth_pure_oauth_and_base_url_env(cx: &mut TestAppContext) {
+    use metis::client::{ConfigurableProvider, NativeAuth};
+    use serde_json::json;
+
+    let mut snapshot = models_settings_test_support::sample_models_snapshot(true);
+    snapshot.providers.extend([
+        ConfigurableProvider {
+            provider: "openai-codex".to_owned(),
+            display_name: "OpenAI Codex".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "openai-codex".to_owned()],
+            declared: Some(false),
+            default_base_url: Some("https://chatgpt.com/backend-api".to_owned()),
+            native_auth: Some(NativeAuth {
+                env: Vec::new(),
+                oauth: true,
+            }),
+            base_url_env: Vec::new(),
+            error: None,
+        },
+        ConfigurableProvider {
+            provider: "anthropic".to_owned(),
+            display_name: "Anthropic".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "anthropic".to_owned()],
+            declared: Some(false),
+            default_base_url: Some("https://api.anthropic.com".to_owned()),
+            native_auth: Some(NativeAuth {
+                env: vec![
+                    "ANTHROPIC_AUTH_TOKEN".to_owned(),
+                    "ANTHROPIC_OAUTH_TOKEN".to_owned(),
+                    "ANTHROPIC_API_KEY".to_owned(),
+                ],
+                oauth: true,
+            }),
+            base_url_env: Vec::new(),
+            error: None,
+        },
+        ConfigurableProvider {
+            provider: "google".to_owned(),
+            display_name: "Google Gemini".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "google".to_owned()],
+            declared: Some(false),
+            default_base_url: Some("https://generativelanguage.googleapis.com".to_owned()),
+            native_auth: Some(NativeAuth {
+                env: vec!["GEMINI_API_KEY".to_owned()],
+                oauth: false,
+            }),
+            base_url_env: Vec::new(),
+            error: None,
+        },
+        ConfigurableProvider {
+            provider: "amazon-bedrock".to_owned(),
+            display_name: "Amazon Bedrock".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "amazon-bedrock".to_owned()],
+            declared: Some(false),
+            default_base_url: None,
+            native_auth: Some(NativeAuth {
+                env: vec![
+                    "AWS_BEARER_TOKEN_BEDROCK".to_owned(),
+                    "AWS_ACCESS_KEY_ID".to_owned(),
+                    "AWS_SECRET_ACCESS_KEY".to_owned(),
+                    "AWS_REGION".to_owned(),
+                ],
+                oauth: false,
+            }),
+            base_url_env: vec!["AWS_REGION".to_owned(), "AWS_DEFAULT_REGION".to_owned()],
+            error: None,
+        },
+    ]);
+
+    let backend = models_settings_test_support::MockModelsBackend::new(snapshot);
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(backend.clone())));
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+    let panel = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel open");
+
+    // 1. Pure-OAuth `openai-codex` is excluded from Built-in catalog; hybrid `anthropic`,
+    //    `google`, and `amazon-bedrock` remain present.
+    let dormant_ids = panel.read_with(&cx, |panel, _| panel.dormant_catalog_provider_ids());
+    assert!(
+        !dormant_ids.iter().any(|id| id == "openai-codex"),
+        "pure-OAuth openai-codex must be excluded from Built-in catalog: {dormant_ids:?}"
+    );
+    for expected in ["anthropic", "google", "amazon-bedrock"] {
+        assert!(
+            dormant_ids.iter().any(|id| id == expected),
+            "expected {expected} in Built-in catalog: {dormant_ids:?}"
+        );
+    }
+
+    // 2. Open `+ Add provider` -> `Built-in catalog`:
+    //    - `google` resolves `GEMINI_API_KEY` (not `GOOGLE_API_KEY`).
+    //    - `amazon-bedrock` matches `AWS_REGION` filter, surfaces `Endpoint env`,
+    //      resolves `AWS_BEARER_TOKEN_BEDROCK`, and renders multi-env companion hint.
+    cx.update(|window, cx| {
+        window.click("models-nav-add-provider", cx);
+    });
+    settle(&mut cx);
+    let filter_input = panel.read_with(&cx, |panel, _| panel.catalog_filter_input());
+
+    cx.update(|window, cx| {
+        assert!(
+            window
+                .try_find("models-catalog-preset-openai-codex")
+                .is_none()
+        );
+        window.click("models-catalog-preset-google", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        panel.read_with(
+            &cx,
+            super::models_settings::ModelsSettingsPanel::live_credential_ref_for_test,
+        ),
+        Some("GEMINI_API_KEY".to_owned())
+    );
+    cx.update(|window, _| {
+        assert!(window.try_find("models-credential-companion-env").is_none());
+    });
+
+    cx.update(|window, cx| {
+        filter_input.update(cx, |input, cx| input.set_value("AWS_REGION", window, cx));
+        window.render_frame(cx);
+        let bedrock_row = window.find("models-catalog-preset-amazon-bedrock");
+        assert!(
+            bedrock_row
+                .label()
+                .is_some_and(|label| label.contains("Endpoint env: AWS_REGION, AWS_DEFAULT_REGION")),
+            "catalog preset row must surface Endpoint env when defaultBaseURL is absent"
+        );
+        window.click("models-catalog-preset-amazon-bedrock", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        panel.read_with(
+            &cx,
+            super::models_settings::ModelsSettingsPanel::live_credential_ref_for_test,
+        ),
+        Some("AWS_BEARER_TOKEN_BEDROCK".to_owned())
+    );
+    assert_eq!(
+        panel.read_with(
+            &cx,
+            super::models_settings::ModelsSettingsPanel::current_endpoint_for_test,
+        ),
+        Some(("Endpoint env", "AWS_REGION, AWS_DEFAULT_REGION".to_owned()))
+    );
+    cx.update(|window, _| {
+        assert!(
+            window
+                .try_find("models-catalog-selected-endpoint")
+                .is_some()
+        );
+        assert!(
+            window.try_find("models-credential-companion-env").is_some(),
+            "multi-env provider must render companion native env hint"
+        );
+    });
+
+    // 3. Switching to Custom provider mode and entering `openai-codex` must show an
+    //    OAuth-unsupported validation error instead of claiming it is in Built-in catalog.
+    cx.update(|window, cx| {
+        window.click("models-add-mode-custom", cx);
+    });
+    settle(&mut cx);
+    let id_input = panel
+        .read_with(&cx, |panel, _| panel.provider_id_input())
+        .expect("provider id input");
+    cx.update(|window, cx| {
+        id_input.update(cx, |input, cx| input.set_value("openai-codex", window, cx));
+        window.render_frame(cx);
+        window.click("models-settings-save", cx);
+    });
+    settle(&mut cx);
+    let err = panel
+        .read_with(&cx, |panel, _| {
+            panel
+                .provider_field_error_for_test("__provider_id__")
+                .map(str::to_owned)
+        })
+        .expect("validation error on openai-codex");
+    assert!(
+        err.contains("OAuth") && err.contains("not supported"),
+        "expected OAuth-unsupported validation error, got: {err}"
+    );
+    assert!(
+        !err.contains("Enable it from Built-in catalog"),
+        "must not tell user to enable filtered pure-OAuth preset from catalog: {err}"
+    );
+
+    // 4. Simulate a user who already configured `openai-codex` in `cordis.patch.yml`:
+    //    must stay visible in the left rail, show calm OAuth-unsupported notice instead of
+    //    a bogus `OPENAI_CODEX_API_KEY` password input, and remain removable.
+    {
+        let mut state = backend.state.borrow_mut();
+        let pi_ai = state
+            .snapshot
+            .settings
+            .namespaces
+            .iter_mut()
+            .find(|ns| ns.ns == "llm-pi-ai")
+            .expect("llm-pi-ai");
+        pi_ai.value["providers"]["openai-codex"] = json!({});
+        if let Some(user) = pi_ai.user.as_mut() {
+            user["providers"]["openai-codex"] = json!({});
+        }
+    }
+    cx.update(|window, cx| {
+        window.click("models-settings-discard", cx);
+        window.render_frame(cx);
+        panel.update(cx, |panel, cx| {
+            panel.reload_snapshot(window, cx);
+        });
+    });
+    settle(&mut cx);
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel.configured_provider_ids())
+            .iter()
+            .any(|id| id == "openai-codex"),
+        "already-configured pure-OAuth preset must remain visible in left rail"
+    );
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-openai-codex", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        panel.read_with(
+            &cx,
+            super::models_settings::ModelsSettingsPanel::live_credential_ref_for_test,
+        ),
+        None,
+        "configured pure-OAuth preset without explicit apiKeyEnv must not invent OPENAI_CODEX_API_KEY"
+    );
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.current_remove_hint_for_test()),
+        Some("Remove this provider entry from Host settings.".to_owned()),
+        "configured pure-OAuth preset removal hint must not claim it returns to built-in catalog"
+    );
+    // Typing an explicit `apiKeyEnv` reveals the secret input; clearing `apiKeyEnv` back to empty
+    // must wipe/re-mask the hidden secret draft and leave `has_unsaved_changes` false.
+    let api_key_env_input = panel
+        .read_with(&cx, |panel, _| panel.provider_field_input("apiKeyEnv"))
+        .expect("apiKeyEnv input");
+    let secret_input = panel.read_with(&cx, |panel, _| panel.secret_input());
+    cx.update(|window, cx| {
+        api_key_env_input.update(cx, |input, cx| {
+            input.set_value("CUSTOM_CODEX_KEY", window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("models-credential-input").is_some());
+        secret_input.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.set_value("sk-codex-temp-secret", window, cx);
+        });
+        window.render_frame(cx);
+    });
+    assert!(panel.read_with(
+        &cx,
+        super::models_settings::ModelsSettingsPanel::has_unsaved_changes,
+    ));
+    cx.update(|window, cx| {
+        api_key_env_input.update(cx, |input, cx| input.set_value("", window, cx));
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        panel.read_with(
+            &cx,
+            super::models_settings::ModelsSettingsPanel::live_credential_ref_for_test,
+        ),
+        None
+    );
+    assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
+    assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(!panel.read_with(
+        &cx,
+        super::models_settings::ModelsSettingsPanel::has_unsaved_changes,
+    ));
+
+    cx.update(|window, cx| {
+        assert!(
+            window
+                .try_find("models-credential-oauth-unsupported")
+                .is_some(),
+            "configured pure-OAuth preset must show calm unsupported-OAuth notice"
+        );
+        assert!(
+            window.try_find("models-credential-input").is_none(),
+            "configured pure-OAuth preset must not render a bogus API key input"
+        );
+        assert!(window.try_find("models-remove-provider").is_some());
+        window.click("models-remove-provider", cx);
+        window.render_frame(cx);
+        window.click("models-remove-confirm", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel
+            .banner_text_for_test()
+            .map(str::to_owned)),
+        Some("Provider removed.".to_owned()),
+        "removing pure-OAuth preset must report plain removal rather than returning to catalog"
+    );
+    assert!(
+        !panel
+            .read_with(&cx, |panel, _| panel.configured_provider_ids())
+            .iter()
+            .any(|id| id == "openai-codex"),
+        "configured pure-OAuth preset must be removable"
+    );
+    assert!(
+        backend.state.borrow().unset_credentials.is_empty(),
+        "removing pure-OAuth preset must not unset any credential"
+    );
+}
+
+#[gpui_kit::test]
+fn models_settings_catalog_preset_preserves_multi_env_native_auth_on_enable(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::{ConfigurableProvider, CredentialInfo, NativeAuth};
+
+    let mut snapshot = models_settings_test_support::sample_models_snapshot(true);
+    snapshot.providers.push(ConfigurableProvider {
+        provider: "anthropic".to_owned(),
+        display_name: "Anthropic".to_owned(),
+        settings_ns: "llm-pi-ai".to_owned(),
+        settings_path: vec!["providers".to_owned(), "anthropic".to_owned()],
+        declared: Some(false),
+        default_base_url: Some("https://api.anthropic.com".to_owned()),
+        native_auth: Some(NativeAuth {
+            env: vec![
+                "ANTHROPIC_AUTH_TOKEN".to_owned(),
+                "ANTHROPIC_OAUTH_TOKEN".to_owned(),
+                "ANTHROPIC_API_KEY".to_owned(),
+            ],
+            oauth: true,
+        }),
+        base_url_env: Vec::new(),
+        error: None,
+    });
+    // Only the companion env var `ANTHROPIC_AUTH_TOKEN` is configured; primary `ANTHROPIC_API_KEY` is unset.
+    snapshot.credentials.insert(
+        "ANTHROPIC_API_KEY".to_owned(),
+        CredentialInfo {
+            configured: false,
+            source: None,
+            writable: true,
+            masked: None,
+        },
+    );
+    snapshot.credentials.insert(
+        "ANTHROPIC_AUTH_TOKEN".to_owned(),
+        CredentialInfo {
+            configured: true,
+            source: Some("env".to_owned()),
+            writable: true,
+            masked: Some("sk-ant-••••auth".to_owned()),
+        },
+    );
+
+    let backend = models_settings_test_support::MockModelsBackend::new(snapshot);
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(backend.clone())));
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+    let panel = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel open");
+
+    // Enable `anthropic` from Built-in catalog without typing a new secret or explicit `apiKeyEnv`.
+    cx.update(|window, cx| {
+        window.click("models-nav-add-provider", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        window.click("models-catalog-preset-anthropic", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        window.click("models-settings-save", cx);
+    });
+    settle(&mut cx);
+
+    // Persisted entry must NOT pin `apiKeyEnv`, so Host keeps its multi-env native auth chain.
+    {
+        let state = backend.state.borrow();
+        let pi_ai = state
+            .snapshot
+            .settings
+            .namespaces
+            .iter()
+            .find(|ns| ns.ns == "llm-pi-ai")
+            .expect("llm-pi-ai");
+        let entry = pi_ai.value["providers"]["anthropic"]
+            .as_object()
+            .expect("anthropic persisted as object");
+        assert!(
+            !entry.contains_key("apiKeyEnv"),
+            "enabling multi-env catalog preset without typing a secret must not pin apiKeyEnv: {entry:?}"
+        );
+        assert_eq!(state.saved_credentials, Vec::new());
+    }
+
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel.configured_provider_ids())
+            .iter()
+            .any(|id| id == "anthropic")
+    );
+    cx.update(|window, _| {
+        assert_eq!(
+            window.find("models-nav-provider-anthropic").label(),
+            Some("Anthropic (Env)"),
+            "multi-env catalog preset with companion env var set must render Env instead of Key missing"
+        );
+    });
 }
 
 #[path = "review_tests.rs"]

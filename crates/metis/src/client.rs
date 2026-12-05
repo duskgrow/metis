@@ -39,6 +39,8 @@ use tokio_tungstenite::{
 const MAX_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MUX_COMMAND_CAPACITY: usize = 64;
+// `dsh-api-settings-controller` enforces `MAX_DESCRIBE_REFS = 64` per RPC call.
+const MAX_DESCRIBE_CREDENTIAL_REFS: usize = 64;
 
 /// Deadlines used by one client. Long-lived stream reads have no implicit deadline.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -267,6 +269,14 @@ pub enum SettingsPathOp {
     Unset { path: Vec<String> },
 }
 
+/// Native authentication metadata advertised for a built-in provider by
+/// `llm/listConfigurableProviders`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeAuth {
+    pub env: Vec<String>,
+    pub oauth: bool,
+}
+
 /// One configurable provider entry returned by `llm/listConfigurableProviders`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigurableProvider {
@@ -276,6 +286,8 @@ pub struct ConfigurableProvider {
     pub settings_path: Vec<String>,
     pub declared: Option<bool>,
     pub default_base_url: Option<String>,
+    pub native_auth: Option<NativeAuth>,
+    pub base_url_env: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -640,14 +652,30 @@ impl DshClient {
     }
 
     /// Describe one batch of Host credential references (masked metadata only).
+    ///
+    /// Deduplicates while preserving first-seen order and splits requests into
+    /// chunks of at most 64 refs to stay within the Host RPC limit.
     pub async fn describe_credentials(
         &self,
         refs: &[&str],
     ) -> ClientResult<HashMap<String, CredentialInfo>> {
-        let value = self
-            .rpc("credentials/describe", json!({ "refs": refs }))
-            .await?;
-        parse_credentials_describe(&value)
+        if refs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut seen = HashSet::with_capacity(refs.len());
+        let unique: Vec<&str> = refs
+            .iter()
+            .copied()
+            .filter(|reference| seen.insert(*reference))
+            .collect();
+        let mut described = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(MAX_DESCRIBE_CREDENTIAL_REFS) {
+            let value = self
+                .rpc("credentials/describe", json!({ "refs": chunk }))
+                .await?;
+            described.extend(parse_credentials_describe(&value)?);
+        }
+        Ok(described)
     }
 
     /// Store one API key under `reference` in the Host's `credentials.yaml`.
@@ -1718,6 +1746,60 @@ fn parse_settings_namespace(value: &Value) -> ClientResult<SettingsNamespaceView
     })
 }
 
+fn parse_optional_native_auth(
+    object: &serde_json::Map<String, Value>,
+) -> ClientResult<Option<NativeAuth>> {
+    let Some(field) = object.get("nativeAuth").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let auth = field.as_object().ok_or(ClientError::Protocol(
+        "configurable provider nativeAuth was not an object",
+    ))?;
+    let env = auth
+        .get("env")
+        .and_then(Value::as_array)
+        .ok_or(ClientError::Protocol(
+            "configurable provider nativeAuth omitted env array",
+        ))?
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or(ClientError::Protocol(
+                    "configurable provider nativeAuth.env contained non-string",
+                ))
+        })
+        .collect::<ClientResult<Vec<_>>>()?;
+    let oauth = auth
+        .get("oauth")
+        .and_then(Value::as_bool)
+        .ok_or(ClientError::Protocol(
+            "configurable provider nativeAuth omitted boolean oauth",
+        ))?;
+    Ok(Some(NativeAuth { env, oauth }))
+}
+
+fn parse_optional_string_array(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    not_array_msg: &'static str,
+    non_string_msg: &'static str,
+) -> ClientResult<Vec<String>> {
+    let Some(field) = object.get(key).filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    field
+        .as_array()
+        .ok_or(ClientError::Protocol(not_array_msg))?
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or(ClientError::Protocol(non_string_msg))
+        })
+        .collect()
+}
+
 fn parse_configurable_providers(value: &Value) -> ClientResult<Vec<ConfigurableProvider>> {
     let items = value.as_array().ok_or(ClientError::Protocol(
         "llm/listConfigurableProviders must return an array",
@@ -1778,6 +1860,13 @@ fn parse_configurable_providers(value: &Value) -> ClientResult<Vec<ConfigurableP
                         ))
                 })
                 .transpose()?;
+            let native_auth = parse_optional_native_auth(object)?;
+            let base_url_env = parse_optional_string_array(
+                object,
+                "baseURLEnv",
+                "configurable provider baseURLEnv was not an array",
+                "configurable provider baseURLEnv contained non-string",
+            )?;
             let error = object
                 .get("error")
                 .map(|field| {
@@ -1796,6 +1885,8 @@ fn parse_configurable_providers(value: &Value) -> ClientResult<Vec<ConfigurableP
                 settings_path,
                 declared,
                 default_base_url,
+                native_auth,
+                base_url_env,
                 error,
             })
         })
@@ -3316,6 +3407,250 @@ mod tests {
                 ]
             })
         );
+    }
+
+    #[test]
+    fn provider_config_parse_configurable_providers_native_auth_and_base_url_env() {
+        let payload = json!([
+            {
+                "provider": "amazon-bedrock",
+                "displayName": "Amazon Bedrock",
+                "settingsNs": "llm-pi-ai",
+                "settingsPath": ["providers", "amazon-bedrock"],
+                "declared": false,
+                "nativeAuth": {
+                    "env": ["AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID"],
+                    "oauth": false
+                },
+                "baseURLEnv": ["AWS_REGION", "AWS_DEFAULT_REGION"]
+            },
+            {
+                "provider": "openai-codex",
+                "displayName": "OpenAI Codex",
+                "settingsNs": "llm-pi-ai",
+                "settingsPath": ["providers", "openai-codex"],
+                "declared": false,
+                "nativeAuth": {
+                    "env": [],
+                    "oauth": true
+                },
+                "baseURLEnv": null
+            },
+            {
+                "provider": "custom-gw",
+                "displayName": "Custom Gateway",
+                "settingsNs": "llm-pi-ai",
+                "settingsPath": ["providers", "custom-gw"],
+                "declared": true,
+                "nativeAuth": null
+            }
+        ]);
+
+        let parsed = parse_configurable_providers(&payload).expect("valid configurable providers");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            parsed[0].native_auth,
+            Some(NativeAuth {
+                env: vec![
+                    "AWS_BEARER_TOKEN_BEDROCK".to_owned(),
+                    "AWS_ACCESS_KEY_ID".to_owned(),
+                ],
+                oauth: false,
+            })
+        );
+        assert_eq!(
+            parsed[0].base_url_env,
+            vec!["AWS_REGION".to_owned(), "AWS_DEFAULT_REGION".to_owned()]
+        );
+        assert_eq!(
+            parsed[1].native_auth,
+            Some(NativeAuth {
+                env: Vec::new(),
+                oauth: true,
+            })
+        );
+        assert_eq!(parsed[1].base_url_env, Vec::<String>::new());
+        assert_eq!(parsed[2].native_auth, None);
+        assert_eq!(parsed[2].base_url_env, Vec::<String>::new());
+
+        let base_entry = || {
+            json!({
+                "provider": "p",
+                "displayName": "P",
+                "settingsNs": "llm-pi-ai",
+                "settingsPath": ["providers", "p"]
+            })
+        };
+        for mutate in [
+            |entry: &mut Value| entry["nativeAuth"] = json!("not-an-object"),
+            |entry: &mut Value| entry["nativeAuth"] = json!({ "oauth": false }),
+            |entry: &mut Value| entry["nativeAuth"] = json!({ "env": [42], "oauth": false }),
+            |entry: &mut Value| entry["nativeAuth"] = json!({ "env": [] }),
+            |entry: &mut Value| entry["nativeAuth"] = json!({ "env": [], "oauth": "true" }),
+            |entry: &mut Value| entry["baseURLEnv"] = json!("AWS_REGION"),
+            |entry: &mut Value| entry["baseURLEnv"] = json!(["AWS_REGION", 7]),
+        ] {
+            let mut entry = base_entry();
+            mutate(&mut entry);
+            let err = parse_configurable_providers(&Value::Array(vec![entry])).unwrap_err();
+            assert!(
+                matches!(err, ClientError::Protocol(_)),
+                "expected protocol error for malformed provider entry, got {err:?}"
+            );
+        }
+    }
+
+    async fn spawn_describe_credentials_stub() -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<Vec<String>>>>,
+        JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind describe_credentials stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let recorded_batches: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = Arc::clone(&recorded_batches);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let recorded = Arc::clone(&recorded_bg);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0_u8; 4096];
+                    let header_end = loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos + 4;
+                                }
+                            }
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_length {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let envelope: Value =
+                        serde_json::from_slice(&buf[header_end..header_end + content_length])
+                            .expect("decode rpc envelope");
+                    let rpc_id = envelope["rpcId"].as_str().unwrap_or_default();
+                    let refs: Vec<String> = envelope["payload"]["args"]["refs"]
+                        .as_array()
+                        .expect("refs array")
+                        .iter()
+                        .map(|v| v.as_str().expect("ref str").to_owned())
+                        .collect();
+                    recorded.lock().expect("lock batches").push(refs.clone());
+
+                    let result = if refs.len() > MAX_DESCRIBE_CREDENTIAL_REFS {
+                        json!({
+                            "ok": false,
+                            "error": {
+                                "code": "gateway/bad-request",
+                                "message": "too many credential refs",
+                                "details": {}
+                            }
+                        })
+                    } else {
+                        let mut map = serde_json::Map::new();
+                        for reference in refs {
+                            map.insert(
+                                reference,
+                                json!({
+                                    "configured": false,
+                                    "writable": true
+                                }),
+                            );
+                        }
+                        json!({ "ok": true, "value": Value::Object(map) })
+                    };
+                    let body = json!({
+                        "type": "server-response",
+                        "rpcId": rpc_id,
+                        "result": result,
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, recorded_batches, server)
+    }
+
+    #[tokio::test]
+    async fn provider_config_describe_credentials_chunks_and_skips_empty() {
+        let (addr, recorded_batches, server) = spawn_describe_credentials_stub().await;
+
+        let (commands, _rx) = mpsc::channel(1);
+        let client = DshClient {
+            http: reqwest::Client::builder()
+                .redirect(Policy::none())
+                .build()
+                .expect("build http client"),
+            base_url: Url::parse(&format!("http://{addr}/")).expect("base url"),
+            cookie: Cookie("dsh_session=test".to_owned()),
+            sensitive: Arc::new(sensitive()),
+            config: DshClientConfig::default(),
+            next_id: AtomicU64::new(1),
+            commands,
+            shared: Arc::new(MuxShared::new()),
+            events: None,
+            client_id: "test-client".to_owned(),
+            task: None,
+        };
+
+        // 1. Empty slice must return immediately with zero RPC calls.
+        let empty = client
+            .describe_credentials(&[])
+            .await
+            .expect("empty describe_credentials");
+        assert!(empty.is_empty());
+        assert!(recorded_batches.lock().expect("lock batches").is_empty());
+
+        // 2. 130 unique refs plus duplicates must deduplicate in order and split into 64 + 64 + 2.
+        let unique_owned: Vec<String> = (0..130)
+            .map(|idx| format!("REF_{idx:03}_API_KEY"))
+            .collect();
+        let mut with_dups: Vec<&str> = unique_owned.iter().map(String::as_str).collect();
+        with_dups.insert(5, unique_owned[0].as_str());
+        with_dups.insert(100, unique_owned[64].as_str());
+
+        let described = client
+            .describe_credentials(&with_dups)
+            .await
+            .expect("chunked describe_credentials");
+        assert_eq!(described.len(), 130);
+        for key in &unique_owned {
+            assert!(described.contains_key(key), "missing {key}");
+        }
+
+        let batches = recorded_batches.lock().expect("lock batches").clone();
+        let lengths: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(lengths, vec![64, 64, 2]);
+        let flattened: Vec<String> = batches.into_iter().flatten().collect();
+        assert_eq!(flattened, unique_owned);
+
+        server.abort();
     }
 
     #[test]

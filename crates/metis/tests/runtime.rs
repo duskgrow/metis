@@ -7154,6 +7154,22 @@ async fn store_and_verify_provider_credentials(client: &DshClient) {
         .await
         .expect("describe temporary credential after unset");
     assert!(!after_unset[temp_ref].configured);
+
+    // Exceeding dsh's 64-ref per-RPC cap must transparently chunk without `gateway/bad-request`.
+    let mut bulk_owned: Vec<String> = vec![
+        "ACME_GATEWAY_API_KEY".to_owned(),
+        "ANTHROPIC_API_KEY".to_owned(),
+        "DEEPSEEK_API_KEY".to_owned(),
+    ];
+    bulk_owned.extend((0..72).map(|idx| format!("METIS_BULK_CHUNK_{idx:02}_API_KEY")));
+    let bulk_refs: Vec<&str> = bulk_owned.iter().map(String::as_str).collect();
+    let bulk_described = client
+        .describe_credentials(&bulk_refs)
+        .await
+        .expect("describe >64 credentials across chunked RPCs");
+    assert_eq!(bulk_described.len(), bulk_owned.len());
+    assert!(bulk_described["ANTHROPIC_API_KEY"].configured);
+    assert!(!bulk_described["METIS_BULK_CHUNK_71_API_KEY"].configured);
 }
 
 fn spawn_model_discovery_stub() -> (
@@ -7286,7 +7302,54 @@ async fn verify_configurable_providers_and_settings(client: &DshClient) {
             .iter()
             .any(|entry| entry.provider == "anthropic")
     );
-    assert!(configurable.iter().any(|entry| entry.provider == "google"));
+    let google = configurable
+        .iter()
+        .find(|entry| entry.provider == "google")
+        .expect("google configurable provider");
+    assert!(
+        google
+            .native_auth
+            .as_ref()
+            .is_some_and(|auth| auth.env.iter().any(|var| var == "GEMINI_API_KEY")),
+        "expected google nativeAuth.env to include GEMINI_API_KEY: {google:?}"
+    );
+    let huggingface = configurable
+        .iter()
+        .find(|entry| entry.provider == "huggingface")
+        .expect("huggingface configurable provider");
+    assert!(
+        huggingface
+            .native_auth
+            .as_ref()
+            .is_some_and(|auth| auth.env.iter().any(|var| var == "HF_TOKEN")),
+        "expected huggingface nativeAuth.env to include HF_TOKEN: {huggingface:?}"
+    );
+    let openai_codex = configurable
+        .iter()
+        .find(|entry| entry.provider == "openai-codex")
+        .expect("openai-codex configurable provider");
+    assert!(
+        openai_codex
+            .native_auth
+            .as_ref()
+            .is_some_and(|auth| auth.oauth && auth.env.is_empty()),
+        "expected openai-codex to advertise pure OAuth: {openai_codex:?}"
+    );
+    let bedrock = configurable
+        .iter()
+        .find(|entry| entry.provider == "amazon-bedrock")
+        .expect("amazon-bedrock configurable provider");
+    assert!(
+        bedrock.base_url_env.iter().any(|var| var == "AWS_REGION"),
+        "expected amazon-bedrock baseURLEnv to include AWS_REGION: {bedrock:?}"
+    );
+    assert!(
+        bedrock
+            .native_auth
+            .as_ref()
+            .is_some_and(|auth| !auth.env.is_empty()),
+        "expected amazon-bedrock nativeAuth.env to be populated: {bedrock:?}"
+    );
 
     let settings = client
         .describe_settings()
