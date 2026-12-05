@@ -635,10 +635,17 @@ fn provider_credential_info_with_schemas<'a>(
     snapshot.credentials.get(&reference)
 }
 
-fn is_provider_configured_with_schemas(
+/// True when `provider` should appear in the left `PROVIDERS` rail rather than dormant
+/// built-in catalog presets: either explicitly configured in settings (including root
+/// singletons) or active/failing in the live Host catalog.
+///
+/// Credential presence alone never promotes a dormant catalog preset, because
+/// `dsh-llm-pi-ai` ignores unconfigured presets even when a shared environment variable
+/// or credential ref (such as `DEEPSEEK_API_KEY`) is configured for another provider.
+#[must_use]
+fn is_provider_configured(
     provider: &ConfigurableProvider,
     snapshot: &ModelsSettingsSnapshot,
-    parsed_schemas: &BTreeMap<String, SchemaNode>,
 ) -> bool {
     if is_provider_in_settings(provider, &snapshot.settings) {
         return true;
@@ -658,29 +665,11 @@ fn is_provider_configured_with_schemas(
     {
         return true;
     }
-    if snapshot
+    snapshot
         .catalog
         .models
         .iter()
         .any(|model| model.route.provider == provider.provider)
-    {
-        return true;
-    }
-    provider_credential_info_with_schemas(snapshot, provider, parsed_schemas)
-        .is_some_and(|info| info.configured)
-}
-
-/// True when `provider` should appear in the left `PROVIDERS` rail rather than dormant
-/// built-in catalog presets: either configured in settings (including singletons) or
-/// active/env-backed/failing in the live Host snapshot.
-#[cfg(test)]
-#[must_use]
-fn is_provider_configured(
-    provider: &ConfigurableProvider,
-    snapshot: &ModelsSettingsSnapshot,
-) -> bool {
-    let parsed_schemas = parse_namespace_schemas(&snapshot.settings);
-    is_provider_configured_with_schemas(provider, snapshot, &parsed_schemas)
 }
 
 /// Credential follow-up action determined before removing a dict-backed provider entry.
@@ -727,7 +716,7 @@ fn plan_provider_removal_credential(
     }
     let is_shared = snapshot.providers.iter().any(|other| {
         other.provider != provider.provider
-            && is_provider_configured_with_schemas(other, snapshot, parsed_schemas)
+            && is_provider_configured(other, snapshot)
             && provider_credential_refs_with_schemas(snapshot, other, parsed_schemas)
                 .iter()
                 .any(|other_ref| other_ref == &cred_ref)
@@ -759,7 +748,7 @@ fn provider_removal_hint(
             ProviderSourceKind::CatalogPreset,
             ProviderRemovalCredentialAction::EnvBacked(cred_ref),
         ) => format!(
-            "Remove this provider's settings overrides. It will remain active via environment variable {cred_ref}."
+            "Remove this provider entry and return it to the built-in catalog. Environment variable {cred_ref} is not modified."
         ),
         (_, ProviderRemovalCredentialAction::EnvBacked(cred_ref)) => format!(
             "Remove this provider entry from Host settings. Environment variable {cred_ref} is not modified."
@@ -768,7 +757,7 @@ fn provider_removal_hint(
             ProviderSourceKind::CatalogPreset,
             ProviderRemovalCredentialAction::SharedFileCredential(cred_ref),
         ) => format!(
-            "Remove this provider's settings overrides. Shared API key {cred_ref} will be kept, so this preset may stay active."
+            "Remove this provider entry and return it to the built-in catalog. Shared API key {cred_ref} will be kept."
         ),
         (_, ProviderRemovalCredentialAction::SharedFileCredential(cred_ref)) => format!(
             "Remove this provider entry from Host settings. Shared API key {cred_ref} will be kept."
@@ -777,7 +766,7 @@ fn provider_removal_hint(
             ProviderSourceKind::CatalogPreset,
             ProviderRemovalCredentialAction::ReadOnlyCredential(cred_ref),
         ) => format!(
-            "Remove this provider's settings overrides. Read-only credential {cred_ref} cannot be cleared here."
+            "Remove this provider entry and return it to the built-in catalog. Read-only credential {cred_ref} cannot be cleared here."
         ),
         (_, ProviderRemovalCredentialAction::ReadOnlyCredential(cred_ref)) => format!(
             "Remove this provider entry from Host settings. Read-only credential {cred_ref} cannot be cleared here."
@@ -797,35 +786,30 @@ fn provider_removal_banner(
     cred_action: &ProviderRemovalCredentialAction,
     unset_result: Option<Result<(), HostConfigError>>,
 ) -> PanelBanner {
+    let prefix = if is_catalog_preset {
+        "Provider returned to the built-in catalog"
+    } else {
+        "Provider removed"
+    };
     match cred_action {
         ProviderRemovalCredentialAction::UnsetFileCredential(_) => match unset_result {
-            Some(Ok(())) => PanelBanner::Success("Provider and saved API key removed.".to_owned()),
+            Some(Ok(())) => PanelBanner::Success(format!("{prefix}; saved API key cleared.")),
             Some(Err(error)) => PanelBanner::Error(format!(
-                "Provider settings removed, but clearing saved API key failed: {}",
+                "{prefix}, but clearing saved API key failed: {}",
                 friendly_config_error(&error)
             )),
-            None => PanelBanner::Success("Provider removed.".to_owned()),
+            None => PanelBanner::Success(format!("{prefix}.")),
         },
-        ProviderRemovalCredentialAction::EnvBacked(cred_ref) => {
-            if is_catalog_preset {
-                PanelBanner::Success(format!(
-                    "Provider settings removed; still active via environment variable {cred_ref}."
-                ))
-            } else {
-                PanelBanner::Success(format!(
-                    "Provider removed; environment variable {cred_ref} was not modified."
-                ))
-            }
+        ProviderRemovalCredentialAction::EnvBacked(cred_ref) => PanelBanner::Success(format!(
+            "{prefix}; environment variable {cred_ref} was not modified."
+        )),
+        ProviderRemovalCredentialAction::SharedFileCredential(cred_ref) => {
+            PanelBanner::Success(format!("{prefix}; shared API key {cred_ref} was kept."))
         }
-        ProviderRemovalCredentialAction::SharedFileCredential(cred_ref) => PanelBanner::Success(
-            format!("Provider settings removed; shared API key {cred_ref} was kept."),
-        ),
         ProviderRemovalCredentialAction::ReadOnlyCredential(cred_ref) => PanelBanner::Success(
-            format!("Provider settings removed; read-only credential {cred_ref} was kept."),
+            format!("{prefix}; read-only credential {cred_ref} was kept."),
         ),
-        ProviderRemovalCredentialAction::None => {
-            PanelBanner::Success("Provider removed.".to_owned())
-        }
+        ProviderRemovalCredentialAction::None => PanelBanner::Success(format!("{prefix}.")),
     }
 }
 
@@ -1714,12 +1698,7 @@ impl ModelsSettingsPanel {
             NavSection::Provider(provider_id) => {
                 let exists = self.snapshot.as_ref().is_some_and(|snap| {
                     snap.providers.iter().any(|provider| {
-                        provider.provider == provider_id
-                            && is_provider_configured_with_schemas(
-                                provider,
-                                snap,
-                                &self.parsed_schemas,
-                            )
+                        provider.provider == provider_id && is_provider_configured(provider, snap)
                     })
                 });
                 if exists {
@@ -1896,9 +1875,7 @@ impl ModelsSettingsPanel {
         let mut providers: Vec<&ConfigurableProvider> = snapshot
             .providers
             .iter()
-            .filter(|provider| {
-                is_provider_configured_with_schemas(provider, snapshot, &self.parsed_schemas)
-            })
+            .filter(|provider| is_provider_configured(provider, snapshot))
             .collect();
         providers.sort_by_key(|provider| {
             let status = self.provider_status(provider);
@@ -1940,7 +1917,7 @@ impl ModelsSettingsPanel {
             .providers
             .iter()
             .filter(|provider| {
-                !is_provider_configured_with_schemas(provider, snapshot, &self.parsed_schemas)
+                !is_provider_configured(provider, snapshot)
                     && is_provider_in_addable_dict(provider, &self.addable_targets)
             })
             .collect();
@@ -2373,7 +2350,7 @@ impl ModelsSettingsPanel {
                 snap.providers
                     .iter()
                     .find(|p| p.provider == id)
-                    .map(|p| is_provider_configured_with_schemas(p, snap, &self.parsed_schemas))
+                    .map(|p| is_provider_configured(p, snap))
             }) {
                 let message = if already_configured {
                     format!("Provider \"{id}\" already exists.")
@@ -4931,7 +4908,8 @@ impl ModelsSettingsPanel {
         let ref_name = draft
             .live_credential_ref(cx)
             .unwrap_or_else(|| derive_credential_ref(&draft.provider_id));
-        let cred_info = if draft.is_new {
+        let is_dormant_catalog_preset = draft.catalog_preset_id.is_some();
+        let cred_info = if draft.is_custom_new() {
             None
         } else {
             self.snapshot
@@ -4967,20 +4945,36 @@ impl ModelsSettingsPanel {
                             .test_support()
                             .text_size(tokens.projected.mono_font_size)
                             .text_color(tokens.projected.muted_foreground)
-                            .child(ref_name),
+                            .child(ref_name.clone()),
                     ),
             )
             .when(!show_input, |col| {
-                let source_label = match cred_info.and_then(|info| info.source.as_deref()) {
-                    Some("env") => "From environment",
-                    _ => "Saved in Host credentials",
+                let is_env = cred_info.and_then(|info| info.source.as_deref()) == Some("env");
+                let source_label = if is_dormant_catalog_preset {
+                    if is_env {
+                        format!(
+                            "Already available from environment ({ref_name}) — you can enable without re-entering a key, or override in Host credentials."
+                        )
+                    } else {
+                        format!(
+                            "Already saved in Host credentials ({ref_name}) — you can enable reusing it, or click Replace key to overwrite."
+                        )
+                    }
+                } else if is_env {
+                    "From environment".to_owned()
+                } else {
+                    "Saved in Host credentials".to_owned()
+                };
+                let replace_label = if is_dormant_catalog_preset && is_env {
+                    "Override key"
+                } else {
+                    "Replace key"
                 };
                 let masked = cred_info
                     .and_then(|info| info.masked.as_deref())
                     .filter(|s| !s.is_empty())
                     .unwrap_or("••••••••");
-                let can_clear = cred_writable
-                    && cred_info.and_then(|info| info.source.as_deref()) != Some("env");
+                let can_clear = !is_dormant_catalog_preset && cred_writable && !is_env;
                 col.child(
                     div()
                         .id("models-credential-summary")
@@ -4997,6 +4991,8 @@ impl ModelsSettingsPanel {
                         .gap_2()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -5021,7 +5017,7 @@ impl ModelsSettingsPanel {
                                 .child(
                                     Button::new("models-credential-replace")
                                         .small()
-                                        .label("Replace key")
+                                        .label(replace_label)
                                         .disabled(!cred_writable)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.clear_secret_draft(window, cx);
@@ -6324,7 +6320,8 @@ mod tests {
         collect_credential_refs, derive_credential_ref, discover_addable_dict_targets,
         filter_catalog_presets, is_provider_configured, is_provider_in_settings,
         is_removable_dict_entry, parse_and_validate_number, parse_namespace_schemas,
-        plan_provider_removal_credential, resolve_value_at_path, sheet_width_for_viewport,
+        plan_provider_removal_credential, provider_credential_refs_with_schemas,
+        resolve_value_at_path, sheet_width_for_viewport,
     };
 
     #[test]
@@ -6708,6 +6705,15 @@ mod tests {
             default_base_url: Some("https://api.anthropic.com".to_owned()),
             error: None,
         };
+        let dormant_deepseek_preset = ConfigurableProvider {
+            provider: "deepseek".to_owned(),
+            display_name: "DeepSeek".to_owned(),
+            settings_ns: "llm-pi-ai".to_owned(),
+            settings_path: vec!["providers".to_owned(), "deepseek".to_owned()],
+            declared: Some(false),
+            default_base_url: Some("https://api.deepseek.com".to_owned()),
+            error: None,
+        };
         let catalog_active_preset = ConfigurableProvider {
             provider: "google".to_owned(),
             display_name: "Google Gemini".to_owned(),
@@ -6746,6 +6752,15 @@ mod tests {
         };
 
         let mut credentials = HashMap::new();
+        credentials.insert(
+            "DEEPSEEK_API_KEY".to_owned(),
+            CredentialInfo {
+                configured: true,
+                source: Some("file".to_owned()),
+                writable: true,
+                masked: Some("sk-ds-••••".to_owned()),
+            },
+        );
         credentials.insert(
             "ANTHROPIC_API_KEY".to_owned(),
             CredentialInfo {
@@ -6801,6 +6816,7 @@ mod tests {
                 in_settings_preset.clone(),
                 custom_gateway.clone(),
                 env_backed_preset.clone(),
+                dormant_deepseek_preset.clone(),
                 catalog_active_preset.clone(),
                 failing_preset.clone(),
                 dormant_mistral.clone(),
@@ -6844,6 +6860,10 @@ mod tests {
             &snapshot.settings
         ));
         assert!(!is_provider_in_settings(
+            &dormant_deepseek_preset,
+            &snapshot.settings
+        ));
+        assert!(!is_provider_in_settings(
             &dormant_mistral,
             &snapshot.settings
         ));
@@ -6851,7 +6871,10 @@ mod tests {
         assert!(is_provider_configured(&singleton, &snapshot));
         assert!(is_provider_configured(&in_settings_preset, &snapshot));
         assert!(is_provider_configured(&custom_gateway, &snapshot));
-        assert!(is_provider_configured(&env_backed_preset, &snapshot));
+        // Dormant catalog presets must NOT be promoted solely by credential presence (env or
+        // shared file key such as `DEEPSEEK_API_KEY` configured for `deepseek-official`).
+        assert!(!is_provider_configured(&env_backed_preset, &snapshot));
+        assert!(!is_provider_configured(&dormant_deepseek_preset, &snapshot));
         assert!(is_provider_configured(&catalog_active_preset, &snapshot));
         assert!(is_provider_configured(&failing_preset, &snapshot));
         assert!(!is_provider_configured(&dormant_mistral, &snapshot));
@@ -6964,6 +6987,23 @@ mod tests {
             },
         );
 
+        let dormant_openai_schema = json!({
+            "type": "object",
+            "dict": {
+                "providers": {
+                    "type": "dict",
+                    "inner": {
+                        "type": "object",
+                        "dict": {
+                            "apiKeyEnv": {
+                                "type": "string",
+                                "meta": { "role": "credential-ref", "default": "OPENAI_API_KEY" }
+                            }
+                        }
+                    }
+                }
+            }
+        });
         let user_layer = json!({
             "providers": {
                 "openai": { "apiKeyEnv": "OPENAI_API_KEY" },
@@ -6978,18 +7018,40 @@ mod tests {
             settings: SettingsDescription {
                 writable: true,
                 has_document: true,
-                namespaces: vec![SettingsNamespaceView {
-                    ns: "llm-pi-ai".to_owned(),
-                    auto_generate: false,
-                    schema: dict_schema,
-                    value: user_layer.clone(),
-                    base: None,
-                    user: Some(user_layer),
-                    revision: 1,
-                }],
+                namespaces: vec![
+                    SettingsNamespaceView {
+                        ns: "llm-pi-ai".to_owned(),
+                        auto_generate: false,
+                        schema: dict_schema,
+                        value: user_layer.clone(),
+                        base: None,
+                        user: Some(user_layer),
+                        revision: 1,
+                    },
+                    SettingsNamespaceView {
+                        ns: "llm-openai-catalog".to_owned(),
+                        auto_generate: false,
+                        schema: dormant_openai_schema,
+                        value: json!({ "providers": {} }),
+                        base: None,
+                        user: Some(json!({ "providers": {} })),
+                        revision: 1,
+                    },
+                ],
             },
             providers: vec![
                 make_provider("openai", false),
+                // Dormant catalog preset sharing `OPENAI_API_KEY` via schema default; must NOT
+                // cause configured `openai` to be misclassified as `SharedFileCredential`.
+                ConfigurableProvider {
+                    provider: "openai-dormant".to_owned(),
+                    display_name: "openai-dormant".to_owned(),
+                    settings_ns: "llm-openai-catalog".to_owned(),
+                    settings_path: vec!["providers".to_owned(), "openai-dormant".to_owned()],
+                    declared: Some(false),
+                    default_base_url: None,
+                    error: None,
+                },
                 make_provider("anthropic", false),
                 make_provider("shared-a", true),
                 make_provider("shared-b", true),
@@ -7010,6 +7072,17 @@ mod tests {
             },
         };
         let schemas = parse_namespace_schemas(&snapshot.settings);
+
+        let dormant_openai = snapshot
+            .providers
+            .iter()
+            .find(|p| p.provider == "openai-dormant")
+            .expect("dormant preset");
+        assert!(!is_provider_configured(dormant_openai, &snapshot));
+        assert_eq!(
+            provider_credential_refs_with_schemas(&snapshot, dormant_openai, &schemas),
+            vec!["OPENAI_API_KEY".to_owned()]
+        );
 
         assert_eq!(
             plan_provider_removal_credential(&snapshot, "openai", &schemas),

@@ -2456,7 +2456,74 @@ fn models_settings_real_host_schema_crud_discovery_default_and_hot_refresh(
                 .try_find("models-nav-provider-deepseek-official")
                 .is_some()
         );
+        assert!(window.try_find("models-nav-provider-deepseek").is_none());
         assert!(window.try_find("models-nav-provider-openai").is_none());
+    });
+
+    // Save `DEEPSEEK_API_KEY` for `deepseek-official` and verify that only ONE DeepSeek
+    // (`deepseek-official`) appears in the left rail while `llm-pi-ai`'s `deepseek` preset
+    // remains dormant in `Built-in catalog`.
+    let deepseek_secret_input = panel.read_with(&cx, |panel, _| panel.secret_input());
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-deepseek-official", cx);
+        window.render_frame(cx);
+        deepseek_secret_input.update(cx, |input, cx| {
+            input.set_value("sk-deepseek-official-e2e-1234", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("models-settings-save", cx);
+    });
+    wait_for(
+        &mut cx,
+        "DEEPSEEK_API_KEY saved for deepseek-official and snapshot reloaded",
+        |cx| {
+            panel.read_with(cx, |panel, _| {
+                !panel.is_saving()
+                    && !panel.is_loading()
+                    && panel.snapshot().is_some_and(|snap| {
+                        snap.credentials
+                            .get("DEEPSEEK_API_KEY")
+                            .is_some_and(|info| {
+                                info.configured && info.source.as_deref() == Some("file")
+                            })
+                    })
+            })
+        },
+    );
+    render(&mut cx);
+    panel.read_with(&cx, |panel, _| {
+        let deepseek_cred = panel
+            .snapshot()
+            .and_then(|snap| snap.credentials.get("DEEPSEEK_API_KEY"))
+            .expect("DEEPSEEK_API_KEY credential info after saving");
+        assert!(deepseek_cred.configured);
+        assert_eq!(deepseek_cred.source.as_deref(), Some("file"));
+        let configured_ids = panel.configured_provider_ids();
+        let dormant_ids = panel.dormant_catalog_provider_ids();
+        let configured_deepseek: Vec<&String> = configured_ids
+            .iter()
+            .filter(|id| id.contains("deepseek"))
+            .collect();
+        assert_eq!(
+            configured_deepseek,
+            vec!["deepseek-official"],
+            "saving DEEPSEEK_API_KEY must NOT promote dormant llm-pi-ai/deepseek into the left rail: {configured_ids:?}"
+        );
+        assert!(
+            dormant_ids.iter().any(|id| id == "deepseek"),
+            "llm-pi-ai/deepseek must remain dormant in Built-in catalog: {dormant_ids:?}"
+        );
+    });
+    cx.update(|window, _| {
+        assert!(
+            window
+                .try_find("models-nav-provider-deepseek-official")
+                .is_some()
+        );
+        assert!(
+            window.try_find("models-nav-provider-deepseek").is_none(),
+            "duplicate llm-pi-ai/deepseek nav entry must not appear in the left rail"
+        );
     });
 
     // Enable a built-in catalog preset (`openai`) from `+ Add provider` -> `Built-in catalog`
