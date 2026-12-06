@@ -5299,7 +5299,8 @@ fn models_settings_secret_input_masking_debug_redaction_undo_hardening_and_wipes
     assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
     assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
 
-    // Path D: Closing via Escape wipes secret and resets masked == true.
+    // Path D: First Escape while replacing a key cancels replacement and wipes/re-masks the
+    // secret without closing the Sheet; a second Escape closes the Sheet.
     let secret_v4 = "sk-secret-escape-wipe-001122";
     cx.update(|window, cx| {
         window.click("models-credential-replace", cx);
@@ -5316,9 +5317,18 @@ fn models_settings_secret_input_masking_debug_redaction_undo_hardening_and_wipes
         window.press("escape", cx);
     });
     settle(&mut cx);
-    assert!(view.read_with(&cx, |view, _| view.models_settings_panel().is_none()));
+    assert!(
+        view.read_with(&cx, |view, _| view.models_settings_panel().is_some()),
+        "first Escape in Replace key mode must cancel replacement without closing the Sheet"
+    );
     assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
     assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-credential-summary").is_some());
+        window.press("escape", cx);
+    });
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.models_settings_panel().is_none()));
 
     // Path E: Explicit `close_models_settings` also wipes secret and resets masked == true.
     cx.update(|window, cx| {
@@ -7154,6 +7164,201 @@ fn models_settings_catalog_preset_preserves_multi_env_native_auth_on_enable(
             Some("Anthropic (Env)"),
             "multi-env catalog preset with companion env var set must render Env instead of Key missing"
         );
+    });
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // Exercises inline Save key, Replace+Escape two-step cancel, Replace+Enter, and Catalog+Enter.
+fn models_settings_secret_input_enter_and_inline_save_key_confirm_and_wipe(
+    cx: &mut TestAppContext,
+) {
+    let backend = models_settings_test_support::MockModelsBackend::new(
+        models_settings_test_support::sample_models_snapshot_with_catalog(true),
+    );
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    view.update(&mut cx, |view, _| {
+        view.set_models_settings_backend_for_test(Some(Rc::new(backend.clone())));
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+
+    let panel = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel open");
+    let secret_input = panel.read_with(&cx, |panel, _| panel.secret_input());
+
+    // 1. Existing provider without a saved key: inline `Save key` confirms & wipes the secret
+    //    without rewriting `cordis.patch.yml`.
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-alpha", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-credential-input").is_some());
+        assert_eq!(window.find("models-credential-save").disabled(), Some(true));
+        secret_input.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.insert("sk-alpha-inline-1111", window, cx);
+        });
+        window.render_frame(cx);
+        assert_ne!(window.find("models-credential-save").disabled(), Some(true));
+        window.click("models-credential-save", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        backend.state.borrow().saved_credentials.as_slice(),
+        &[(
+            "ALPHA_API_KEY".to_owned(),
+            "sk-alpha-inline-1111".to_owned()
+        )]
+    );
+    assert!(
+        backend.state.borrow().mutated_ops.is_empty()
+            && backend.state.borrow().updated_patches.is_empty(),
+        "inline Save key on an unmodified existing provider must only write credentials"
+    );
+    assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel
+            .banner_text_for_test()
+            .map(str::to_owned)),
+        Some("API key saved.".to_owned())
+    );
+    cx.update(|window, _| {
+        assert!(window.try_find("models-credential-summary").is_some());
+        assert!(window.try_find("models-credential-input").is_none());
+    });
+
+    // 2. Replace key + Escape exits replacement mode and wipes draft WITHOUT closing the Sheet;
+    //    a second Escape closes the Sheet and restores entry focus.
+    cx.update(|window, cx| {
+        window.click("models-credential-replace", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-credential-input").is_some());
+        assert!(window.try_find("models-credential-save").is_some());
+        assert!(
+            window
+                .try_find("models-credential-cancel-replace")
+                .is_some()
+        );
+        let focus = secret_input.focus_handle(cx);
+        window.focus(&focus, cx);
+        secret_input.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.insert("sk-alpha-aborted-2222", window, cx);
+        });
+        window.render_frame(cx);
+        window.press("escape", cx);
+    });
+    settle(&mut cx);
+    assert!(
+        view.read_with(&cx, |view, _| view.models_settings_panel().is_some()),
+        "first Escape in replace mode must keep Sheet open"
+    );
+    assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-credential-summary").is_some());
+        assert!(window.try_find("models-credential-input").is_none());
+        window.press("escape", cx);
+    });
+    settle(&mut cx);
+    assert!(
+        view.read_with(&cx, |view, _| view.models_settings_panel().is_none()),
+        "second Escape must close the Sheet"
+    );
+    cx.update(|window, _| {
+        assert_eq!(window.find("models-settings-entry").focused(), Some(true));
+    });
+
+    // Reopen Sheet for Enter confirmation checks.
+    cx.update(|window, cx| {
+        window.click("models-settings-entry", cx);
+    });
+    models_settings_test_support::settle_sheet(&mut cx);
+    let panel = view
+        .read_with(&cx, |view, _| view.models_settings_panel())
+        .expect("panel reopened");
+    let secret_input = panel.read_with(&cx, |panel, _| panel.secret_input());
+
+    // 3. Replace key + typing a new key + Enter saves the replacement key and wipes the input.
+    cx.update(|window, cx| {
+        window.click("models-nav-provider-alpha", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        window.click("models-credential-replace", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        let focus = secret_input.focus_handle(cx);
+        window.focus(&focus, cx);
+        secret_input.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.insert("sk-alpha-enter-3333", window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        backend.state.borrow().saved_credentials.last(),
+        Some(&("ALPHA_API_KEY".to_owned(), "sk-alpha-enter-3333".to_owned()))
+    );
+    assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
+    cx.update(|window, _| {
+        assert!(window.try_find("models-credential-summary").is_some());
+    });
+
+    // 4. Built-in catalog preset + typing an API key + Enter enables the provider and saves key.
+    cx.update(|window, cx| {
+        window.click("models-nav-add-provider", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        window.click("models-catalog-preset-openai", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.try_find("models-credential-enable").is_some());
+        let focus = secret_input.focus_handle(cx);
+        window.focus(&focus, cx);
+        secret_input.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.insert("sk-openai-enter-4444", window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        backend.state.borrow().saved_credentials.last(),
+        Some(&(
+            "OPENAI_API_KEY".to_owned(),
+            "sk-openai-enter-4444".to_owned()
+        ))
+    );
+    assert!(
+        panel
+            .read_with(&cx, |panel, _| panel.configured_provider_ids())
+            .iter()
+            .any(|id| id == "openai"),
+        "Enter in catalog preset secret input must enable the preset"
+    );
+    assert!(secret_input.read_with(&cx, |input, _| input.presentation().is_masked()));
+    assert!(secret_input.read_with(&cx, |input, _| input.value().is_empty()));
+    cx.update(|window, _| {
+        assert!(window.try_find("models-credential-summary").is_some());
     });
 }
 

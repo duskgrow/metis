@@ -12,8 +12,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, BoxShadow, Context, Entity, FocusHandle, Point, Render,
-    Subscription, Task, Window,
+    AnyElement, App, AppContext as _, BoxShadow, Context, Entity, FocusHandle, Focusable as _,
+    Point, Render, Subscription, Task, Window,
     base::{
         Button as BaseButton, Disableable as _, Selectable as _, StyledExt, TestSupportExt as _,
     },
@@ -49,6 +49,7 @@ pub(super) const SHEET_MIN_WIDTH: f32 = 320.;
 const NAV_RAIL_WIDTH: f32 = 224.;
 const NAV_ITEM_MIN_HEIGHT: f32 = 32.;
 const HIT_TARGET_MIN_HEIGHT: f32 = 24.;
+const CREDENTIAL_INPUT_MIN_WIDTH: f32 = 160.;
 const FOCUS_RING_BLUR: f32 = 0.;
 const FOCUS_RING_SPREAD: f32 = 2.;
 const SCHEMA_MAX_DEPTH: usize = 32;
@@ -1539,14 +1540,22 @@ impl ModelsSettingsPanel {
                 .masked(true)
                 .placeholder("Paste API key…")
         });
-        let secret_sub = cx.subscribe(&secret_input, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                if let Some(draft) = this.provider_draft.as_mut() {
-                    draft.field_errors.remove("__secret__");
+        let secret_sub = cx.subscribe_in(
+            &secret_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(draft) = this.provider_draft.as_mut() {
+                        draft.field_errors.remove("__secret__");
+                    }
+                    cx.notify();
                 }
-                cx.notify();
-            }
-        });
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.confirm_secret_input(window, cx);
+                }
+                _ => {}
+            },
+        );
         let catalog_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter presets by name, ID, or endpoint…")
         });
@@ -1921,6 +1930,66 @@ impl ModelsSettingsPanel {
         !self.secret_input.read(cx).value().trim().is_empty()
     }
 
+    fn is_live_credential_writable(&self, cx: &App) -> bool {
+        if self.is_read_only(cx) {
+            return false;
+        }
+        let Some(draft) = self.provider_draft.as_ref() else {
+            return false;
+        };
+        let Some(ref_name) = draft.live_credential_ref(cx) else {
+            return false;
+        };
+        if draft.is_custom_new() {
+            return true;
+        }
+        self.snapshot
+            .as_ref()
+            .and_then(|snap| snap.credentials.get(&ref_name))
+            .is_none_or(|info| info.writable)
+    }
+
+    fn is_focused_secret_replace(&self, window: &Window, cx: &App) -> bool {
+        self.provider_draft
+            .as_ref()
+            .is_some_and(|draft| draft.replacing_secret)
+            && self
+                .secret_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
+    fn has_non_secret_provider_changes(&self, cx: &App) -> bool {
+        self.provider_draft.as_ref().is_some_and(|draft| {
+            if draft.is_new {
+                let id_entered = draft
+                    .provider_id_input
+                    .as_ref()
+                    .is_some_and(|input| !input.read(cx).value().trim().is_empty());
+                if id_entered {
+                    return true;
+                }
+            }
+            if draft.models_dirty {
+                return true;
+            }
+            for (key, input) in &draft.text_inputs {
+                let current = input.read(cx).value().to_string();
+                let initial = draft
+                    .initial_text_values
+                    .get(key)
+                    .map_or("", String::as_str);
+                if current != initial {
+                    return true;
+                }
+            }
+            draft.bool_values != draft.initial_bool_values
+                || draft.choice_values != draft.initial_choice_values
+                || draft.multi_choice_values != draft.initial_multi_choice_values
+        })
+    }
+
     pub(super) fn has_unsaved_changes(&self, cx: &App) -> bool {
         let has_active_secret_draft = self.secret_draft_non_empty(cx)
             && self
@@ -1937,33 +2006,7 @@ impl ModelsSettingsPanel {
                 .is_some_and(DefaultModelDraft::is_dirty),
             NavSection::Issues => false,
             NavSection::Provider(_) | NavSection::AddProvider => {
-                self.provider_draft.as_ref().is_some_and(|draft| {
-                    if draft.is_new {
-                        let id_entered = draft
-                            .provider_id_input
-                            .as_ref()
-                            .is_some_and(|input| !input.read(cx).value().trim().is_empty());
-                        if id_entered {
-                            return true;
-                        }
-                    }
-                    if draft.models_dirty {
-                        return true;
-                    }
-                    for (key, input) in &draft.text_inputs {
-                        let current = input.read(cx).value().to_string();
-                        let initial = draft
-                            .initial_text_values
-                            .get(key)
-                            .map_or("", String::as_str);
-                        if current != initial {
-                            return true;
-                        }
-                    }
-                    draft.bool_values != draft.initial_bool_values
-                        || draft.choice_values != draft.initial_choice_values
-                        || draft.multi_choice_values != draft.initial_multi_choice_values
-                })
+                self.has_non_secret_provider_changes(cx)
             }
         }
     }
@@ -2915,7 +2958,15 @@ impl ModelsSettingsPanel {
                         return;
                     }
                     this.saving = false;
+                    let secret_was_focused = this
+                        .secret_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window);
                     this.clear_secret_draft(window, cx);
+                    if secret_was_focused {
+                        this.nav_focus.focus(window, cx);
+                    }
                     this.selected_catalog_preset_id = None;
                     this.catalog_filter_input.update(cx, |state, cx| {
                         state.set_value("", window, cx);
@@ -2929,6 +2980,92 @@ impl ModelsSettingsPanel {
                         "Changes saved.".to_owned()
                     }));
                     this.reload_snapshot(window, cx);
+                    cx.notify();
+                });
+            });
+        }));
+        cx.notify();
+    }
+
+    fn confirm_secret_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || self.is_read_only(cx) {
+            return;
+        }
+        let Some(is_new) = self.provider_draft.as_ref().map(|d| d.is_new) else {
+            return;
+        };
+        if is_new {
+            if self.secret_draft_non_empty(cx) && !self.is_live_credential_writable(cx) {
+                return;
+            }
+            self.save_provider_draft(window, cx);
+            return;
+        }
+        if !self.secret_draft_non_empty(cx) || !self.is_live_credential_writable(cx) {
+            return;
+        }
+        // When other provider fields (including an `apiKeyEnv` override) were edited alongside
+        // the key, save the full draft so settings and credential stay in sync; otherwise write
+        // only the credential without touching `cordis.patch.yml`.
+        if self.has_non_secret_provider_changes(cx) {
+            self.save_provider_draft(window, cx);
+        } else {
+            self.save_credential_only(window, cx);
+        }
+    }
+
+    fn save_credential_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || !self.is_live_credential_writable(cx) {
+            return;
+        }
+        let secret_text = self.secret_input.read(cx).value().trim().to_owned();
+        if secret_text.is_empty() {
+            return;
+        }
+        let Some(reference) = self
+            .provider_draft
+            .as_ref()
+            .and_then(|draft| draft.live_credential_ref(cx))
+        else {
+            return;
+        };
+        let settings_ns = self
+            .provider_draft
+            .as_ref()
+            .map_or_default(|d| d.settings_ns.clone());
+        self.saving = true;
+        self.cancel_discovery();
+        self.banner = None;
+        self.conflict = None;
+        let generation = self.next_active_generation();
+        let task = self.backend.set_credential(reference, secret_text, cx);
+        let window_handle = window.window_handle();
+        self.active_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.active_task_generation != generation {
+                        return;
+                    }
+                    this.saving = false;
+                    let secret_was_focused = this
+                        .secret_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window);
+                    this.clear_secret_draft(window, cx);
+                    match result {
+                        Ok(()) => {
+                            if secret_was_focused {
+                                this.nav_focus.focus(window, cx);
+                            }
+                            this.banner = Some(PanelBanner::Success("API key saved.".to_owned()));
+                            this.reload_snapshot(window, cx);
+                        }
+                        Err(error) => {
+                            this.handle_mutation_error(&settings_ns, &error);
+                        }
+                    }
                     cx.notify();
                 });
             });
@@ -5285,6 +5422,8 @@ impl ModelsSettingsPanel {
                                             if let Some(d) = this.provider_draft.as_mut() {
                                                 d.replacing_secret = true;
                                             }
+                                            let focus = this.secret_input.focus_handle(cx);
+                                            window.focus(&focus, cx);
                                             cx.notify();
                                         })),
                                 )
@@ -5304,6 +5443,10 @@ impl ModelsSettingsPanel {
                 )
             })
             .when(show_input, |col| {
+                let secret_non_empty = self.secret_draft_non_empty(cx);
+                let is_existing = !draft.is_new;
+                let is_catalog_new = draft.is_new && draft.catalog_preset_id.is_some();
+                let is_custom_new = draft.is_custom_new();
                 col.child(
                     // Intercept Undo/Redo in the capture phase so GPUI's InputState cannot
                     // replay previously typed or pasted API keys from its undo_manager.
@@ -5321,7 +5464,7 @@ impl ModelsSettingsPanel {
                             cx.stop_propagation();
                         })
                         .child(
-                            div().flex_1().min_w_0().child(
+                            div().flex_1().min_w(px(CREDENTIAL_INPUT_MIN_WIDTH)).child(
                                 Input::new(&self.secret_input)
                                     .id("models-credential-input")
                                     .aria_label("API key")
@@ -5330,14 +5473,61 @@ impl ModelsSettingsPanel {
                                     .disabled(!cred_writable),
                             ),
                         )
+                        .when(is_existing, |row| {
+                            row.child(
+                                Button::new("models-credential-save")
+                                    .small()
+                                    .primary()
+                                    .min_h(px(HIT_TARGET_MIN_HEIGHT))
+                                    .label(if self.saving { "Saving…" } else { "Save key" })
+                                    .disabled(!cred_writable || self.saving || !secret_non_empty)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_secret_input(window, cx);
+                                    })),
+                            )
+                        })
+                        .when(is_catalog_new, |row| {
+                            row.child(
+                                Button::new("models-credential-enable")
+                                    .small()
+                                    .primary()
+                                    .min_h(px(HIT_TARGET_MIN_HEIGHT))
+                                    .label(if self.saving {
+                                        "Enabling…"
+                                    } else {
+                                        "Enable provider"
+                                    })
+                                    .disabled(
+                                        read_only
+                                            || self.saving
+                                            || (secret_non_empty && !cred_writable),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_provider_draft(window, cx);
+                                    })),
+                            )
+                        })
+                        .when(is_custom_new, |row| {
+                            row.child(
+                                div()
+                                    .id("models-credential-custom-hint")
+                                    .test_support()
+                                    .text_size(tokens.metis.metadata_font_size)
+                                    .text_color(tokens.projected.muted_foreground)
+                                    .child("Press Enter or click Create provider below."),
+                            )
+                        })
                         .when(draft.replacing_secret, |row| {
                             row.child(
                                 Button::new("models-credential-cancel-replace")
                                     .small()
                                     .ghost()
+                                    .min_h(px(HIT_TARGET_MIN_HEIGHT))
                                     .label("Cancel")
+                                    .disabled(self.saving)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.clear_secret_draft(window, cx);
+                                        this.nav_focus.focus(window, cx);
                                     })),
                             )
                         }),
@@ -6029,6 +6219,60 @@ impl ModelsSettingsPanel {
 
         div().into_any_element()
     }
+
+    fn render_embedded_header(
+        tokens: &ResolvedTokens,
+        status_badge: &'static str,
+        on_close: CloseRequestCallback,
+    ) -> AnyElement {
+        div()
+            .id("models-settings-header")
+            .test_support()
+            .flex_none()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(tokens.metis.border_subtle)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_size(tokens.projected.font_size)
+                            .child("Models"),
+                    )
+                    .child(
+                        div()
+                            .id("models-settings-host-status")
+                            .test_support()
+                            .px_2()
+                            .py_1()
+                            .rounded(tokens.projected.radius)
+                            .bg(tokens.metis.code_surface)
+                            .text_size(tokens.metis.metadata_font_size)
+                            .text_color(tokens.metis.foreground_secondary)
+                            .child(status_badge),
+                    ),
+            )
+            .child(
+                Button::new("models-settings-close")
+                    .small()
+                    .ghost()
+                    .label("Close")
+                    .on_click(move |_, window, cx| {
+                        on_close(window, cx);
+                    }),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for ModelsSettingsPanel {
@@ -6048,6 +6292,7 @@ impl Render for ModelsSettingsPanel {
         let status_badge = self.status_badge_label(cx);
         let on_close = Rc::clone(&self.on_request_close);
         let on_close_escape = Rc::clone(&self.on_request_close);
+        let panel_for_escape = cx.entity().downgrade();
 
         div()
             .id("models-settings-panel")
@@ -6059,64 +6304,34 @@ impl Render for ModelsSettingsPanel {
             .overflow_hidden()
             .bg(tokens.projected.background)
             .text_color(tokens.projected.foreground)
-            // Close the Models Settings Sheet directly when Escape bubbles out of a
-            // focused text input. Use a plain callback (not cx.listener) so Workbench's
-            // close handler can wipe the secret draft without re-entrantly borrowing self.
+            // Escape inside a focused text input either cancels in-place key replacement
+            // (keeping the Sheet open) or closes the Sheet directly. Use a plain callback
+            // (not cx.listener) so Workbench's close handler can wipe the secret draft
+            // without re-entrantly borrowing self.
             .on_action(move |_: &InputEscape, window, cx| {
-                on_close_escape(window, cx);
+                let cancelled_replace = panel_for_escape.upgrade().is_some_and(|panel| {
+                    let should_cancel = panel.read(cx).is_focused_secret_replace(window, cx);
+                    if should_cancel {
+                        panel.update(cx, |this, cx| {
+                            this.clear_secret_draft(window, cx);
+                            this.nav_focus.focus(window, cx);
+                        });
+                    }
+                    should_cancel
+                });
+                if !cancelled_replace {
+                    on_close_escape(window, cx);
+                }
                 cx.stop_propagation();
             })
             // Optional top header bar (enabled when hosted standalone; disabled inside Sheet
             // where Sheet's built-in TitleBar renders the single title, status badge, and ×).
             .when(self.embed_header, |panel| {
-                panel.child(
-                    div()
-                        .id("models-settings-header")
-                        .test_support()
-                        .flex_none()
-                        .px_4()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(tokens.metis.border_subtle)
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .font_semibold()
-                                        .text_size(tokens.projected.font_size)
-                                        .child("Models"),
-                                )
-                                .child(
-                                    div()
-                                        .id("models-settings-host-status")
-                                        .test_support()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(tokens.projected.radius)
-                                        .bg(tokens.metis.code_surface)
-                                        .text_size(tokens.metis.metadata_font_size)
-                                        .text_color(tokens.metis.foreground_secondary)
-                                        .child(status_badge),
-                                ),
-                        )
-                        .child(
-                            Button::new("models-settings-close")
-                                .small()
-                                .ghost()
-                                .label("Close")
-                                .on_click(move |_, window, cx| {
-                                    on_close(window, cx);
-                                }),
-                        ),
-                )
+                panel.child(Self::render_embedded_header(
+                    &tokens,
+                    status_badge,
+                    on_close,
+                ))
             })
             // Outer split container: zero outer scroll; two sibling regions own their own scroll.
             .child(
