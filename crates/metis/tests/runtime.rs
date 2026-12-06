@@ -7880,7 +7880,10 @@ async fn await_real_job_start_and_identity(
             | TransportEvent::ModelCatalog(_)
             | TransportEvent::Host(_)
             | TransportEvent::StateObserved(_)
-            | TransportEvent::StateObserveStatus { .. } => {}
+            | TransportEvent::StateObserveStatus { .. }
+            | TransportEvent::ProjectionsSnapshot(_)
+            | TransportEvent::ProjectionUpdated(_)
+            | TransportEvent::ProjectionObserveStatus(_) => {}
             other => panic!("unexpected event during job start: {other:?}"),
         }
     }
@@ -7980,7 +7983,10 @@ async fn await_real_job_kill_settlement(
             TransportEvent::ModelCatalog(_)
             | TransportEvent::Host(_)
             | TransportEvent::StateObserved(_)
-            | TransportEvent::StateObserveStatus { .. } => {}
+            | TransportEvent::StateObserveStatus { .. }
+            | TransportEvent::ProjectionsSnapshot(_)
+            | TransportEvent::ProjectionUpdated(_)
+            | TransportEvent::ProjectionObserveStatus(_) => {}
             other => panic!("unexpected event during job kill: {other:?}"),
         }
     }
@@ -8026,7 +8032,10 @@ async fn await_real_job_follow_output(
             | TransportEvent::ModelCatalog(_)
             | TransportEvent::Host(_)
             | TransportEvent::StateObserved(_)
-            | TransportEvent::StateObserveStatus { .. } => {}
+            | TransportEvent::StateObserveStatus { .. }
+            | TransportEvent::ProjectionsSnapshot(_)
+            | TransportEvent::ProjectionUpdated(_)
+            | TransportEvent::ProjectionObserveStatus(_) => {}
             other => panic!("unexpected event while following job: {other:?}"),
         }
     }
@@ -8081,7 +8090,10 @@ async fn job_real_host_list_follow_kill_and_tool_call_identity() {
             TransportEvent::ModelCatalog(_)
             | TransportEvent::Host(_)
             | TransportEvent::StateObserved(_)
-            | TransportEvent::StateObserveStatus { .. } => {}
+            | TransportEvent::StateObserveStatus { .. }
+            | TransportEvent::ProjectionsSnapshot(_)
+            | TransportEvent::ProjectionUpdated(_)
+            | TransportEvent::ProjectionObserveStatus(_) => {}
             other => panic!("unexpected initial transport event: {other:?}"),
         }
     }
@@ -8125,7 +8137,10 @@ async fn job_real_host_list_follow_kill_and_tool_call_identity() {
             | TransportEvent::Host(_)
             | TransportEvent::ModelCatalog(_)
             | TransportEvent::StateObserved(_)
-            | TransportEvent::StateObserveStatus { .. } => {}
+            | TransportEvent::StateObserveStatus { .. }
+            | TransportEvent::ProjectionsSnapshot(_)
+            | TransportEvent::ProjectionUpdated(_)
+            | TransportEvent::ProjectionObserveStatus(_) => {}
             other => panic!("unexpected post-kill event: {other:?}"),
         }
     }

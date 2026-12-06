@@ -33,10 +33,11 @@ use crate::{
         CredentialInfo, DiscoveredModel, DshClient, DshClientConfig, DshStream, HostEvent,
         HostEvents, JobFollowFrame, JobFollowStream, JobKillOutcome, JobListFrame, JobListStream,
         JobView, ModelCatalog, ModelDiscoveryRequest, ModelSelection, Project, PromptMode,
-        QueueUpdateAction, SessionForkResult, SessionObserveStateStream, SessionSearchResult,
-        SessionStateSnapshot, SessionSummary, SettingsDescription, SettingsNamespaceView,
-        SettingsPathOp, TerminalErrorKind, TransportErrorDisposition, UserQuestionOutcome,
-        UserQuestionRequest,
+        QueueUpdateAction, SessionForkResult, SessionObserveProjectionsStream,
+        SessionObserveStateStream, SessionProjectionUpdate, SessionProjections,
+        SessionSearchResult, SessionStateSnapshot, SessionSummary, SettingsDescription,
+        SettingsNamespaceView, SettingsPathOp, TerminalErrorKind, TransportErrorDisposition,
+        UserQuestionOutcome, UserQuestionRequest,
     },
     headless::{HostMode, HostState},
     runtime::{
@@ -1155,6 +1156,17 @@ impl LocalProjectClient {
         })
     }
 
+    /// Read the current projection snapshot for `session_id` (`session/projections`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn session_projections(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionProjections>, HostConfigError> {
+        self.run_config_rpc("session/projections", None, None, async move |client| {
+            client.session_projections(session_id).await
+        })
+    }
+
     /// Rename one Session and wait for the Host to commit the title event (`session/rename`).
     /// This is blocking; graphical callers run it on a background executor.
     pub fn rename_session(&self, session_id: &str, title: &str) -> Result<(), HostConfigError> {
@@ -1344,6 +1356,18 @@ pub enum TransportCommand {
     KillJob { job_id: String },
 }
 
+/// Terminal or degraded status of the per-session projection observation loop.
+#[derive(Debug)]
+pub enum ProjectionObserveState {
+    /// The Host does not expose `session/observeProjections` or `session/projections`
+    /// (older or heterogeneous Host); `session/follow` continues unaffected.
+    Unsupported,
+    /// The observation stream ended cleanly or the Session was absent.
+    Ended,
+    /// Projection observation or baseline sync failed without interrupting `session/follow`.
+    Failed(ClientError),
+}
+
 /// Ordered transport notifications. Frames retain the Host JSON unchanged.
 #[derive(Debug)]
 pub enum TransportEvent {
@@ -1389,6 +1413,15 @@ pub enum TransportEvent {
     StateObserveStatus {
         error: Option<ClientError>,
     },
+    /// Authoritative projection snapshot synchronized via `session/projections`
+    /// immediately after `session/observeProjections` signaled `ready`.
+    ProjectionsSnapshot(SessionProjections),
+    /// Incremental projection change frame from `session/observeProjections`
+    /// strictly newer than the synchronized baseline (`seq > as_of_seq`).
+    ProjectionUpdated(SessionProjectionUpdate),
+    /// The per-session projection observation loop degraded or stopped without
+    /// interrupting `session/follow` or other commands.
+    ProjectionObserveStatus(ProjectionObserveState),
     /// Host acknowledgment from `session/selectModel` with the normalized selection.
     ModelSelected(ModelSelection),
     /// Host acknowledgment from `session/prompt`.
@@ -1846,12 +1879,30 @@ impl StateObserveStream for SessionObserveStateStream {
     }
 }
 
+trait ProjectionsObserveStream: Send + 'static {
+    fn next(
+        &mut self,
+    ) -> impl std::future::Future<Output = ClientResult<Option<SessionProjectionUpdate>>> + Send;
+    fn cancel(&mut self);
+}
+
+impl ProjectionsObserveStream for SessionObserveProjectionsStream {
+    async fn next(&mut self) -> ClientResult<Option<SessionProjectionUpdate>> {
+        SessionObserveProjectionsStream::next(self).await
+    }
+
+    fn cancel(&mut self) {
+        SessionObserveProjectionsStream::cancel(self);
+    }
+}
+
 /// The RPC surface the command worker needs; tests substitute a scripted
 /// implementation instead of standing up a fake Host.
 trait SessionCommands: Send + Sync + 'static {
     type JobList: JobListFrameStream;
     type JobFollow: JobFollowFrameStream;
     type StateStream: StateObserveStream;
+    type ProjectionsStream: ProjectionsObserveStream;
 
     fn model_catalog(&self)
     -> impl std::future::Future<Output = ClientResult<ModelCatalog>> + Send;
@@ -1869,6 +1920,14 @@ trait SessionCommands: Send + Sync + 'static {
         &self,
         session_id: &str,
     ) -> impl std::future::Future<Output = ClientResult<Self::StateStream>> + Send;
+    fn session_projections(
+        &self,
+        session_id: &str,
+    ) -> impl std::future::Future<Output = ClientResult<Option<SessionProjections>>> + Send;
+    fn observe_projections(
+        &self,
+        session_id: &str,
+    ) -> impl std::future::Future<Output = ClientResult<Self::ProjectionsStream>> + Send;
     fn kill_job(
         &self,
         session_id: &str,
@@ -1923,6 +1982,7 @@ impl SessionCommands for DshClient {
     type JobList = JobListStream;
     type JobFollow = JobFollowStream;
     type StateStream = SessionObserveStateStream;
+    type ProjectionsStream = SessionObserveProjectionsStream;
 
     async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
         DshClient::model_catalog(self).await
@@ -1943,6 +2003,20 @@ impl SessionCommands for DshClient {
 
     async fn observe_state(&self, session_id: &str) -> ClientResult<SessionObserveStateStream> {
         DshClient::observe_state(self, session_id).await
+    }
+
+    async fn session_projections(
+        &self,
+        session_id: &str,
+    ) -> ClientResult<Option<SessionProjections>> {
+        DshClient::session_projections(self, session_id).await
+    }
+
+    async fn observe_projections(
+        &self,
+        session_id: &str,
+    ) -> ClientResult<SessionObserveProjectionsStream> {
+        DshClient::observe_projections(self, session_id).await
     }
 
     async fn kill_job(&self, session_id: &str, job_id: &str) -> ClientResult<JobKillOutcome> {
@@ -2385,6 +2459,7 @@ async fn run_worker<C: SessionCommands>(
     let mut job_list_close = close.clone();
     let mut job_follow_close = close.clone();
     let mut state_observe_close = close.clone();
+    let mut projections_observe_close = close.clone();
     {
         let work = run_commands(&client, &session_id, commands, &outbox, &mut close);
         let catalog = run_catalog_loop(
@@ -2404,12 +2479,19 @@ async fn run_worker<C: SessionCommands>(
         );
         let state_observe =
             run_state_observe_loop(&client, &session_id, &outbox, &mut state_observe_close);
+        let projections_observe = run_projections_observe_loop(
+            &client,
+            &session_id,
+            &outbox,
+            &mut projections_observe_close,
+        );
         tokio::select! {
             () = work => {},
             () = catalog => {},
             () = job_list => {},
             () = job_follow => {},
             () = state_observe => {},
+            () = projections_observe => {},
         }
     }
     tokio::select! {
@@ -2483,6 +2565,126 @@ async fn run_state_observe_loop<C: SessionCommands>(
         return;
     }
     closed(close).await;
+}
+
+fn classify_projection_observe_error(
+    error: ClientError,
+    session_id: &str,
+) -> ProjectionObserveState {
+    if error.is_endpoint_unsupported() {
+        tracing::debug!(
+            %error,
+            session_id,
+            "Host does not support live Session projections; continuing with follow snapshot projections"
+        );
+        ProjectionObserveState::Unsupported
+    } else {
+        ProjectionObserveState::Failed(error)
+    }
+}
+
+async fn finish_projection_observe(
+    status: ProjectionObserveState,
+    outbox: &Outbox,
+    close: &mut watch::Receiver<bool>,
+) {
+    if outbox
+        .publish(TransportEvent::ProjectionObserveStatus(status), close)
+        .await
+        .is_ok()
+    {
+        closed(close).await;
+    }
+}
+
+/// Maintain per-session projection observation independently of `session/follow`.
+///
+/// Opens `session/observeProjections` first and waits for its `{ "type": "ready" }`
+/// confirmation before reading the `session/projections` baseline. That ordering
+/// guarantees no committed projection change can be lost between the `follow`
+/// snapshot and stream registration; any buffered update with `seq <= as_of_seq`
+/// is skipped so downstream consumers receive a strictly monotonic sequence.
+///
+/// Older or heterogeneous Hosts that do not expose these endpoints degrade cleanly
+/// to [`ProjectionObserveState::Unsupported`] without interrupting `session/follow`.
+async fn run_projections_observe_loop<C: SessionCommands>(
+    client: &C,
+    session_id: &str,
+    outbox: &Outbox,
+    close: &mut watch::Receiver<bool>,
+) {
+    let mut stream = match tokio::select! {
+        result = client.observe_projections(session_id) => result,
+        () = closed(close) => return,
+    } {
+        Ok(stream) => stream,
+        Err(error) => {
+            let status = classify_projection_observe_error(error, session_id);
+            finish_projection_observe(status, outbox, close).await;
+            return;
+        }
+    };
+
+    let baseline = match tokio::select! {
+        result = client.session_projections(session_id) => result,
+        () = closed(close) => {
+            stream.cancel();
+            return;
+        }
+    } {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            stream.cancel();
+            finish_projection_observe(ProjectionObserveState::Ended, outbox, close).await;
+            return;
+        }
+        Err(error) => {
+            stream.cancel();
+            let status = classify_projection_observe_error(error, session_id);
+            finish_projection_observe(status, outbox, close).await;
+            return;
+        }
+    };
+
+    let mut last_seq = baseline.as_of_seq();
+    if outbox
+        .publish(TransportEvent::ProjectionsSnapshot(baseline), close)
+        .await
+        .is_err()
+    {
+        stream.cancel();
+        return;
+    }
+
+    let end_status = loop {
+        let next = tokio::select! {
+            frame = stream.next() => frame,
+            () = closed(close) => {
+                stream.cancel();
+                return;
+            }
+        };
+        match next {
+            Ok(Some(update)) => {
+                if last_seq.is_some_and(|cursor| update.seq <= cursor) {
+                    continue;
+                }
+                last_seq = Some(update.seq);
+                if outbox
+                    .publish(TransportEvent::ProjectionUpdated(update), close)
+                    .await
+                    .is_err()
+                {
+                    stream.cancel();
+                    return;
+                }
+            }
+            Ok(None) => break ProjectionObserveState::Ended,
+            Err(error) => break classify_projection_observe_error(error, session_id),
+        }
+    };
+    stream.cancel();
+    finish_projection_observe(end_status, outbox, close).await;
 }
 
 /// Maintain the per-session `job/list` stream independently of `session/follow`.
@@ -3127,10 +3329,19 @@ mod tests {
         fn cancel(&mut self) {}
     }
 
+    struct PendingProjectionsObserve;
+    impl ProjectionsObserveStream for PendingProjectionsObserve {
+        async fn next(&mut self) -> ClientResult<Option<SessionProjectionUpdate>> {
+            std::future::pending().await
+        }
+        fn cancel(&mut self) {}
+    }
+
     impl SessionCommands for FakeCommands {
         type JobList = PendingJobList;
         type JobFollow = PendingJobFollow;
         type StateStream = PendingStateObserve;
+        type ProjectionsStream = PendingProjectionsObserve;
 
         async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
             std::future::pending().await
@@ -3150,6 +3361,20 @@ mod tests {
         }
 
         async fn observe_state(&self, _session_id: &str) -> ClientResult<PendingStateObserve> {
+            std::future::pending().await
+        }
+
+        async fn session_projections(
+            &self,
+            _session_id: &str,
+        ) -> ClientResult<Option<SessionProjections>> {
+            std::future::pending().await
+        }
+
+        async fn observe_projections(
+            &self,
+            _session_id: &str,
+        ) -> ClientResult<PendingProjectionsObserve> {
             std::future::pending().await
         }
 
@@ -4186,6 +4411,7 @@ mod tests {
         type JobList = PendingJobList;
         type JobFollow = PendingJobFollow;
         type StateStream = PendingStateObserve;
+        type ProjectionsStream = PendingProjectionsObserve;
 
         async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
             let call_index = {
@@ -4218,6 +4444,20 @@ mod tests {
         }
 
         async fn observe_state(&self, _session_id: &str) -> ClientResult<PendingStateObserve> {
+            std::future::pending().await
+        }
+
+        async fn session_projections(
+            &self,
+            _session_id: &str,
+        ) -> ClientResult<Option<SessionProjections>> {
+            std::future::pending().await
+        }
+
+        async fn observe_projections(
+            &self,
+            _session_id: &str,
+        ) -> ClientResult<PendingProjectionsObserve> {
             std::future::pending().await
         }
 
@@ -4791,6 +5031,7 @@ mod tests {
         type JobList = ScriptedJobListStream;
         type JobFollow = ScriptedJobFollowStream;
         type StateStream = PendingStateObserve;
+        type ProjectionsStream = PendingProjectionsObserve;
 
         async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
             std::future::pending().await
@@ -4830,6 +5071,20 @@ mod tests {
         }
 
         async fn observe_state(&self, _session_id: &str) -> ClientResult<PendingStateObserve> {
+            std::future::pending().await
+        }
+
+        async fn session_projections(
+            &self,
+            _session_id: &str,
+        ) -> ClientResult<Option<SessionProjections>> {
+            std::future::pending().await
+        }
+
+        async fn observe_projections(
+            &self,
+            _session_id: &str,
+        ) -> ClientResult<PendingProjectionsObserve> {
             std::future::pending().await
         }
 
@@ -5446,6 +5701,7 @@ mod tests {
         type JobList = PendingJobList;
         type JobFollow = PendingJobFollow;
         type StateStream = ScriptedStateStream;
+        type ProjectionsStream = PendingProjectionsObserve;
 
         async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
             std::future::pending().await
@@ -5480,6 +5736,20 @@ mod tests {
                 .take()
                 .unwrap_or_else(|| Err(ClientError::Protocol("no scripted state stream")));
             std::future::ready(result)
+        }
+
+        async fn session_projections(
+            &self,
+            _session_id: &str,
+        ) -> ClientResult<Option<SessionProjections>> {
+            std::future::pending().await
+        }
+
+        async fn observe_projections(
+            &self,
+            _session_id: &str,
+        ) -> ClientResult<PendingProjectionsObserve> {
+            std::future::pending().await
         }
 
         fn kill_job(
@@ -5801,5 +6071,449 @@ mod tests {
         ));
         let _ = close_tx.send(true);
         handle.await.expect("second worker finishes cleanly");
+    }
+
+    struct ScriptedProjectionsStream {
+        frames: VecDeque<ClientResult<Option<SessionProjectionUpdate>>>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ProjectionsObserveStream for ScriptedProjectionsStream {
+        async fn next(&mut self) -> ClientResult<Option<SessionProjectionUpdate>> {
+            match self.frames.pop_front() {
+                Some(frame) => frame,
+                None => std::future::pending().await,
+            }
+        }
+
+        fn cancel(&mut self) {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for ScriptedProjectionsStream {
+        fn drop(&mut self) {
+            // Mirror `SessionObserveProjectionsStream` -> `DshStream::drop` cancellation semantics.
+            self.cancel();
+        }
+    }
+
+    struct ProjectionsCommands {
+        state: Arc<Mutex<FakeState>>,
+        observe_result: Arc<Mutex<Option<ClientResult<ScriptedProjectionsStream>>>>,
+        baseline_result: Arc<Mutex<Option<ClientResult<Option<SessionProjections>>>>>,
+        baseline_gate: Option<Arc<tokio::sync::Notify>>,
+        baseline_started: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    impl SessionCommands for ProjectionsCommands {
+        type JobList = PendingJobList;
+        type JobFollow = PendingJobFollow;
+        type StateStream = PendingStateObserve;
+        type ProjectionsStream = ScriptedProjectionsStream;
+
+        async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
+            std::future::pending().await
+        }
+
+        async fn open_job_list(&self, _session_id: &str) -> ClientResult<PendingJobList> {
+            std::future::pending().await
+        }
+
+        async fn open_job_follow(
+            &self,
+            _session_id: Option<&str>,
+            _job_id: &str,
+            _from: Option<u64>,
+        ) -> ClientResult<PendingJobFollow> {
+            std::future::pending().await
+        }
+
+        async fn observe_state(&self, _session_id: &str) -> ClientResult<PendingStateObserve> {
+            std::future::pending().await
+        }
+
+        async fn session_projections(
+            &self,
+            session_id: &str,
+        ) -> ClientResult<Option<SessionProjections>> {
+            self.state
+                .lock()
+                .expect("state")
+                .calls
+                .push(format!("session-projections:{session_id}"));
+            if let Some(started) = &self.baseline_started {
+                started.notify_one();
+            }
+            if let Some(gate) = &self.baseline_gate {
+                gate.notified().await;
+            }
+            self.baseline_result
+                .lock()
+                .expect("baseline result")
+                .take()
+                .unwrap_or(Ok(None))
+        }
+
+        fn observe_projections(
+            &self,
+            session_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<ScriptedProjectionsStream>> + Send
+        {
+            self.state
+                .lock()
+                .expect("state")
+                .calls
+                .push(format!("observe-projections:{session_id}"));
+            let result = self
+                .observe_result
+                .lock()
+                .expect("observe projections result")
+                .take()
+                .unwrap_or_else(|| Err(ClientError::Protocol("no scripted projections stream")));
+            std::future::ready(result)
+        }
+
+        fn kill_job(
+            &self,
+            _session_id: &str,
+            _job_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<JobKillOutcome>> + Send {
+            std::future::ready(Ok(JobKillOutcome::Requested))
+        }
+
+        fn select_model(
+            &self,
+            _session_id: &str,
+            selection: &ModelSelection,
+        ) -> impl std::future::Future<Output = ClientResult<ModelSelection>> + Send {
+            std::future::ready(Ok(selection.clone()))
+        }
+
+        fn prompt(
+            &self,
+            _session_id: &str,
+            request_id: &str,
+            _text: &str,
+            mode: PromptMode,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            self.state
+                .lock()
+                .expect("state")
+                .calls
+                .push(format!("prompt:{request_id}:{}", mode.as_str()));
+            std::future::ready(Ok(()))
+        }
+
+        fn update_queue(
+            &self,
+            _session_id: &str,
+            _item_id: &str,
+            _action: QueueUpdateAction,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn answer(
+            &self,
+            _request: &ApprovalRequest,
+            _outcome: ApprovalOutcome,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn answer_user_question(
+            &self,
+            _request: &UserQuestionRequest,
+            _outcome: &UserQuestionOutcome,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn cancel(
+            &self,
+            _session_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn git_diff(
+            &self,
+            _project_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<String>> + Send {
+            std::future::ready(Ok(String::new()))
+        }
+
+        fn session_page(
+            &self,
+            _session_id: &str,
+            through_seq: i64,
+            _before_seq: Option<i64>,
+        ) -> impl std::future::Future<Output = ClientResult<Value>> + Send {
+            std::future::ready(Ok(
+                json!({ "cursor": through_seq, "hasMore": false, "records": [] }),
+            ))
+        }
+
+        fn close(self) -> impl std::future::Future<Output = ()> + Send {
+            self.state.lock().expect("state").closed = true;
+            std::future::ready(())
+        }
+    }
+
+    fn spawn_projections_worker(
+        commands: ProjectionsCommands,
+        event_capacity: usize,
+    ) -> (
+        mpsc::Sender<TransportCommand>,
+        mpsc::Receiver<TransportEvent>,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (command_sender, command_receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let (_refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (_job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
+        let (outbox, events, _wake) = outbox_channels(event_capacity);
+        let (close_sender, close) = watch::channel(false);
+        let worker = tokio::spawn(run_worker(
+            commands,
+            "session-proj-1".to_owned(),
+            command_receiver,
+            refresh_rx,
+            None,
+            job_follow_rx,
+            outbox,
+            close,
+        ));
+        (command_sender, events, close_sender, worker)
+    }
+
+    fn projection_update(seq: i64, key: &str, val: Value) -> SessionProjectionUpdate {
+        SessionProjectionUpdate {
+            seq,
+            changes: vec![crate::client::SessionProjectionChange {
+                key: key.to_owned(),
+                val,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn observe_projections_syncs_baseline_after_ready_dedups_stale_seqs_and_streams_updates()
+    {
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let baseline = SessionProjections::Sequenced(crate::client::SessionProjectionBaseline {
+            as_of_seq: 10,
+            values: HashMap::from([
+                (
+                    "tokenUsage".to_owned(),
+                    json!({ "uncachedInputTokens": 5, "outputTokens": 2, "cacheReadTokens": 0, "cacheWriteTokens": 0 }),
+                ),
+                ("permissions".to_owned(), json!({ "currentValue": "auto" })),
+            ]),
+        });
+        let update_11 = projection_update(
+            11,
+            "tokenUsage",
+            json!({ "uncachedInputTokens": 12, "outputTokens": 8, "cacheReadTokens": 0, "cacheWriteTokens": 0 }),
+        );
+        let update_13 = projection_update(13, "permissions", json!({ "currentValue": "custom" }));
+        let stream = ScriptedProjectionsStream {
+            frames: VecDeque::from([
+                // Buffered updates from the overlap window before/at baseline `as_of_seq = 10`
+                // must be dropped without reaching consumers.
+                Ok(Some(projection_update(9, "title", json!("stale-9")))),
+                Ok(Some(projection_update(10, "title", json!("stale-10")))),
+                Ok(Some(update_11.clone())),
+                // Duplicate / non-monotonic seqs must also be ignored.
+                Ok(Some(projection_update(11, "title", json!("dup-11")))),
+                Ok(Some(update_13.clone())),
+                Err(ClientError::Protocol("transient observeProjections error")),
+            ]),
+            cancelled: Arc::clone(&cancelled),
+        };
+        let commands = ProjectionsCommands {
+            state: Arc::clone(&state),
+            observe_result: Arc::new(Mutex::new(Some(Ok(stream)))),
+            baseline_result: Arc::new(Mutex::new(Some(Ok(Some(baseline.clone()))))),
+            baseline_gate: None,
+            baseline_started: None,
+        };
+        let (command_sender, mut events, close_sender, worker) =
+            spawn_projections_worker(commands, 16);
+
+        let first = recv_event(&mut events, "ProjectionsSnapshot").await;
+        assert!(matches!(first, TransportEvent::ProjectionsSnapshot(s) if s == baseline));
+        let second = recv_event(&mut events, "ProjectionUpdated seq 11").await;
+        assert!(matches!(second, TransportEvent::ProjectionUpdated(u) if u == update_11));
+        let third = recv_event(&mut events, "ProjectionUpdated seq 13").await;
+        assert!(matches!(third, TransportEvent::ProjectionUpdated(u) if u == update_13));
+        let fourth = recv_event(&mut events, "ProjectionObserveStatus failed").await;
+        assert!(matches!(
+            fourth,
+            TransportEvent::ProjectionObserveStatus(ProjectionObserveState::Failed(
+                ClientError::Protocol(_)
+            ))
+        ));
+        assert!(cancelled.load(Ordering::SeqCst));
+
+        // Verify subscribe-before-snapshot order: `observeProjections` opened before `session/projections`.
+        let calls = state.lock().expect("state").calls.clone();
+        assert_eq!(
+            &calls[..2],
+            &[
+                "observe-projections:session-proj-1".to_owned(),
+                "session-projections:session-proj-1".to_owned(),
+            ]
+        );
+
+        // Stream failure must remain isolated from unary commands on the same connection.
+        command_sender
+            .send(TransportCommand::Prompt {
+                request_id: "after-proj-err".to_owned(),
+                text: "still alive".to_owned(),
+                mode: PromptMode::Queue,
+            })
+            .await
+            .expect("send prompt after projection stream error");
+        let prompt_evt = recv_event(&mut events, "PromptAccepted after projection failure").await;
+        assert!(matches!(
+            prompt_evt,
+            TransportEvent::PromptAccepted { ref request_id } if request_id == "after-proj-err"
+        ));
+
+        let _ = close_sender.send(true);
+        worker.await.expect("worker finishes cleanly");
+        assert!(state.lock().expect("state").closed);
+    }
+
+    #[tokio::test]
+    async fn observe_projections_degrades_gracefully_on_unsupported_host_endpoints() {
+        // Case 1: older/heterogeneous Host rejects `session/observeProjections` as unsupported.
+        let state_1 = Arc::new(Mutex::new(FakeState::default()));
+        let commands_1 = ProjectionsCommands {
+            state: Arc::clone(&state_1),
+            observe_result: Arc::new(Mutex::new(Some(Err(ClientError::Remote {
+                code: "gateway/invocation-unavailable".to_owned(),
+                message: "unknown method session/observeProjections".to_owned(),
+                details: json!({}),
+            })))),
+            baseline_result: Arc::new(Mutex::new(None)),
+            baseline_gate: None,
+            baseline_started: None,
+        };
+        let (tx_1, mut rx_1, close_1, worker_1) = spawn_projections_worker(commands_1, 8);
+        let status_1 = recv_event(&mut rx_1, "Unsupported on observeProjections").await;
+        assert!(matches!(
+            status_1,
+            TransportEvent::ProjectionObserveStatus(ProjectionObserveState::Unsupported)
+        ));
+        tx_1.send(TransportCommand::Prompt {
+            request_id: "still-works-1".to_owned(),
+            text: "ok".to_owned(),
+            mode: PromptMode::Queue,
+        })
+        .await
+        .expect("send prompt after unsupported observeProjections");
+        assert!(matches!(
+            recv_event(&mut rx_1, "PromptAccepted 1").await,
+            TransportEvent::PromptAccepted { ref request_id } if request_id == "still-works-1"
+        ));
+        let _ = close_1.send(true);
+        worker_1.await.expect("worker 1 finishes cleanly");
+
+        // Case 2: `observeProjections` opens, but `session/projections` returns 404/unsupported.
+        let state_2 = Arc::new(Mutex::new(FakeState::default()));
+        let cancelled_2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream_2 = ScriptedProjectionsStream {
+            frames: VecDeque::new(),
+            cancelled: Arc::clone(&cancelled_2),
+        };
+        let commands_2 = ProjectionsCommands {
+            state: Arc::clone(&state_2),
+            observe_result: Arc::new(Mutex::new(Some(Ok(stream_2)))),
+            baseline_result: Arc::new(Mutex::new(Some(Err(ClientError::HttpStatus {
+                status: reqwest::StatusCode::NOT_FOUND,
+            })))),
+            baseline_gate: None,
+            baseline_started: None,
+        };
+        let (tx_2, mut rx_2, close_2, worker_2) = spawn_projections_worker(commands_2, 8);
+        let status_2 = recv_event(&mut rx_2, "Unsupported on session/projections").await;
+        assert!(matches!(
+            status_2,
+            TransportEvent::ProjectionObserveStatus(ProjectionObserveState::Unsupported)
+        ));
+        assert!(
+            cancelled_2.load(Ordering::SeqCst),
+            "open stream must be cancelled when baseline RPC is unsupported"
+        );
+        tx_2.send(TransportCommand::Prompt {
+            request_id: "still-works-2".to_owned(),
+            text: "ok".to_owned(),
+            mode: PromptMode::Queue,
+        })
+        .await
+        .expect("send prompt after unsupported session/projections");
+        assert!(matches!(
+            recv_event(&mut rx_2, "PromptAccepted 2").await,
+            TransportEvent::PromptAccepted { ref request_id } if request_id == "still-works-2"
+        ));
+        let _ = close_2.send(true);
+        worker_2.await.expect("worker 2 finishes cleanly");
+    }
+
+    #[tokio::test]
+    async fn observe_projections_cancels_stream_on_close_during_baseline_and_handles_null_session()
+    {
+        // Case 1: `session/projections` returns `null` (session absent) -> Ended + cancel stream.
+        let state_null = Arc::new(Mutex::new(FakeState::default()));
+        let cancelled_null = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream_null = ScriptedProjectionsStream {
+            frames: VecDeque::new(),
+            cancelled: Arc::clone(&cancelled_null),
+        };
+        let commands_null = ProjectionsCommands {
+            state: Arc::clone(&state_null),
+            observe_result: Arc::new(Mutex::new(Some(Ok(stream_null)))),
+            baseline_result: Arc::new(Mutex::new(Some(Ok(None)))),
+            baseline_gate: None,
+            baseline_started: None,
+        };
+        let (_tx_null, mut rx_null, close_null, worker_null) =
+            spawn_projections_worker(commands_null, 8);
+        assert!(matches!(
+            recv_event(&mut rx_null, "Ended on null baseline").await,
+            TransportEvent::ProjectionObserveStatus(ProjectionObserveState::Ended)
+        ));
+        assert!(cancelled_null.load(Ordering::SeqCst));
+        let _ = close_null.send(true);
+        worker_null.await.expect("null-baseline worker finishes");
+
+        // Case 2: close signal arrives while `session/projections` RPC is in flight -> cancels stream.
+        let state_close = Arc::new(Mutex::new(FakeState::default()));
+        let cancelled_close = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream_close = ScriptedProjectionsStream {
+            frames: VecDeque::new(),
+            cancelled: Arc::clone(&cancelled_close),
+        };
+        let baseline_started = Arc::new(tokio::sync::Notify::new());
+        let baseline_gate = Arc::new(tokio::sync::Notify::new());
+        let commands_close = ProjectionsCommands {
+            state: Arc::clone(&state_close),
+            observe_result: Arc::new(Mutex::new(Some(Ok(stream_close)))),
+            baseline_result: Arc::new(Mutex::new(None)),
+            baseline_gate: Some(Arc::clone(&baseline_gate)),
+            baseline_started: Some(Arc::clone(&baseline_started)),
+        };
+        let (_tx_close, _rx_close, close_tx, worker_close) =
+            spawn_projections_worker(commands_close, 8);
+        tokio::time::timeout(Duration::from_secs(2), baseline_started.notified())
+            .await
+            .expect("baseline RPC started");
+        let _ = close_tx.send(true);
+        worker_close.await.expect("worker exits promptly on close");
+        assert!(cancelled_close.load(Ordering::SeqCst));
     }
 }

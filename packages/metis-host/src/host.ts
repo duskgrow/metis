@@ -536,6 +536,10 @@ async function writeBuiltinBundle(
                 name: "@deepseek-ai/dsh-client-file-upload",
               },
               {
+                id: "session-stats",
+                name: "@deepseek-ai/dsh-session-stats",
+              },
+              {
                 id: "session-controller",
                 name: "@deepseek-ai/dsh-api-session-controller",
               },

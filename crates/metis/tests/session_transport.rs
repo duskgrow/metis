@@ -10,13 +10,20 @@ use std::{
 };
 
 use metis::{
-    client::{ApprovalOutcome, ApprovalRequest, ClientError, DshClientConfig, HostEvent},
+    client::{
+        ApprovalOutcome, ApprovalRequest, ClientError, DshClientConfig, HostEvent, ModelRoute,
+        ModelSelection, PromptMode, SessionProjections,
+    },
     runtime::DshSupervisor,
     session_transport::{
         LocalSession, LocalSessionConfig, SessionTransport, TransportCommand, TransportEvent,
     },
 };
-use support::{TestDirectory, approval_runtime_config, real_dsh_entrypoint, runtime_config};
+use serde_json::{Value, json};
+use support::{
+    TestDirectory, approval_runtime_config, fixture_runtime_config, real_dsh_entrypoint,
+    runtime_config,
+};
 use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -503,4 +510,326 @@ fn unreachable_host_reports_closed_instead_of_panicking() {
     }
     drop(events);
     transport.close_and_join();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // End-to-end real-Host projection RPC and stream scenario.
+fn real_host_projections_rpc_and_observe_stream_sync_baseline_and_updates() {
+    let directory = TestDirectory::new("projections-transport");
+    let local = LocalSession::start(
+        &DshSupervisor::system(),
+        &LocalSessionConfig {
+            runtime: fixture_runtime_config(&directory, "model-fixture.js"),
+            client: DshClientConfig::default(),
+            project_path: directory.path.clone(),
+            started_at: UNIX_EPOCH,
+        },
+    )
+    .expect("prepare local project Session with model fixture");
+    let session_id = local.session_id().to_owned();
+    let project_client = local.project_client();
+
+    // Direct `session/projections` RPC and `session/observeProjections` stream coverage.
+    let async_runtime = tokio::runtime::Runtime::new().expect("create async test runtime");
+    async_runtime.block_on(async {
+        let client = project_client
+            .connect_client()
+            .await
+            .expect("connect projection probe client");
+
+        let missing = client
+            .session_projections("missing-session-for-projections-test")
+            .await
+            .expect("query missing session projections");
+        assert_eq!(missing, None, "absent Session must return null -> None");
+
+        let mut direct_stream = client
+            .observe_projections(&session_id)
+            .await
+            .expect("open session/observeProjections and verify ready frame");
+        let initial = client
+            .session_projections(&session_id)
+            .await
+            .expect("query initial session projections")
+            .expect("live Session projections present");
+        let SessionProjections::Sequenced(initial_baseline) = initial else {
+            panic!("expected Sequenced projections for live Session, got {initial:?}");
+        };
+        assert!(initial_baseline.as_of_seq >= -1);
+
+        // Renaming the Session commits a durable title event and emits a live projection update.
+        client
+            .rename_session(&session_id, "Slice 1B Title")
+            .await
+            .expect("rename Session");
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for direct observeProjections title update"
+            );
+            let update = tokio::time::timeout(remaining, direct_stream.next())
+                .await
+                .expect("direct observeProjections next within deadline")
+                .expect("direct observeProjections frame ok")
+                .expect("direct observeProjections stream open");
+            if update.seq <= initial_baseline.as_of_seq {
+                continue;
+            }
+            if update
+                .changes
+                .iter()
+                .any(|change| change.key == "title" && change.val == json!("Slice 1B Title"))
+            {
+                break;
+            }
+        }
+        direct_stream.cancel();
+        client.close().await.expect("close probe client");
+    });
+
+    // End-to-end `SessionTransport` baseline sync (`ready` -> `session/projections`) and
+    // strictly monotonic incremental `ProjectionUpdated` events across a real turn.
+    let mut transport = local.spawn_transport();
+    let events = transport.take_events().expect("take transport events");
+    let mut fixture = TransportFixture {
+        _directory: directory,
+        local,
+        transport,
+        events,
+    };
+    expect_connected(&mut fixture);
+
+    let mut follow_as_of_seq: Option<i64> = None;
+    let mut synced_baseline = None;
+    let init_deadline = Instant::now() + WAIT;
+    while follow_as_of_seq.is_none() || synced_baseline.is_none() {
+        assert!(
+            Instant::now() < init_deadline,
+            "timed out waiting for follow snapshot and ProjectionsSnapshot"
+        );
+        match next_event(
+            &mut fixture.events,
+            fixture.transport.wake(),
+            "follow snapshot and synced projections baseline",
+        ) {
+            TransportEvent::FollowFrame(frame)
+                if frame.get("type").and_then(Value::as_str) == Some("snapshot") =>
+            {
+                follow_as_of_seq = frame
+                    .get("projections")
+                    .and_then(|p| p.get("asOfSeq"))
+                    .and_then(Value::as_i64);
+                assert!(
+                    follow_as_of_seq.is_some(),
+                    "follow snapshot must carry projections.asOfSeq: {frame}"
+                );
+            }
+            TransportEvent::ProjectionsSnapshot(SessionProjections::Sequenced(baseline)) => {
+                assert_eq!(
+                    baseline.values.get("title"),
+                    Some(&json!("Slice 1B Title")),
+                    "synced baseline must include previously committed title"
+                );
+                synced_baseline = Some(baseline);
+            }
+            TransportEvent::ProjectionObserveStatus(status) => {
+                panic!("unexpected projection observe status on real Host: {status:?}");
+            }
+            TransportEvent::Closed { reason } => {
+                panic!("transport closed during baseline sync: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    let follow_as_of_seq = follow_as_of_seq.expect("follow snapshot asOfSeq");
+    let synced_baseline = synced_baseline.expect("synced projections baseline");
+    assert!(
+        synced_baseline.as_of_seq >= follow_as_of_seq,
+        "synced baseline cursor ({}) must not lag follow snapshot ({follow_as_of_seq})",
+        synced_baseline.as_of_seq
+    );
+
+    // Select the fixture model and execute one turn so `modelSelection`, `sessionStats`,
+    // `tokenUsage`, `contextPressure`, and `contextBreakdown` projections emit live updates.
+    fixture
+        .transport
+        .select_model(ModelSelection {
+            route: ModelRoute {
+                provider: "metis-model-reasoning".to_owned(),
+                model: "metis-shared".to_owned(),
+            },
+            effort: Some("high".to_owned()),
+        })
+        .expect("enqueue SelectModel");
+    fixture
+        .transport
+        .prompt_with_mode(
+            "metis-projections-prompt-1".to_owned(),
+            "report token usage through projections".to_owned(),
+            PromptMode::Queue,
+        )
+        .expect("enqueue Prompt");
+
+    let mut last_seq = synced_baseline.as_of_seq;
+    let mut saw_model_selection = false;
+    let mut observed_session_stats: Option<Value> = None;
+    let mut observed_token_usage: Option<Value> = None;
+    let mut observed_context_pressure: Option<Value> = None;
+    let mut observed_context_breakdown: Option<Value> = None;
+    let update_deadline = Instant::now() + WAIT;
+    while !(saw_model_selection
+        && observed_session_stats.is_some()
+        && observed_token_usage.is_some()
+        && observed_context_pressure.is_some()
+        && observed_context_breakdown.is_some())
+    {
+        assert!(
+            Instant::now() < update_deadline,
+            "timed out waiting for projection updates (model={saw_model_selection}, sessionStats={observed_session_stats:?}, tokenUsage={observed_token_usage:?}, contextPressure={observed_context_pressure:?}, contextBreakdown={observed_context_breakdown:?})"
+        );
+        match next_event(
+            &mut fixture.events,
+            fixture.transport.wake(),
+            "live projection updates",
+        ) {
+            TransportEvent::ProjectionUpdated(update) => {
+                assert!(
+                    update.seq > last_seq,
+                    "projection updates must be strictly monotonic: got {} after {last_seq}",
+                    update.seq
+                );
+                last_seq = update.seq;
+                for change in update.changes {
+                    match change.key.as_str() {
+                        "modelSelection" => saw_model_selection = true,
+                        "sessionStats"
+                            if change.val.get("turns").and_then(Value::as_u64) == Some(1)
+                                && change.val.get("steps").and_then(Value::as_u64) == Some(1) =>
+                        {
+                            observed_session_stats = Some(change.val);
+                        }
+                        "tokenUsage"
+                            if change
+                                .val
+                                .get("uncachedInputTokens")
+                                .and_then(Value::as_u64)
+                                == Some(12)
+                                && change.val.get("outputTokens").and_then(Value::as_u64)
+                                    == Some(8) =>
+                        {
+                            observed_token_usage = Some(change.val);
+                        }
+                        "contextPressure"
+                            if change.val.get("contextWindow").and_then(Value::as_u64)
+                                == Some(128_000)
+                                && change.val.get("pressureTokens").and_then(Value::as_u64)
+                                    == Some(12) =>
+                        {
+                            observed_context_pressure = Some(change.val);
+                        }
+                        "contextBreakdown"
+                            if change
+                                .val
+                                .get("messageTokens")
+                                .and_then(Value::as_u64)
+                                .is_some_and(|tokens| tokens > 0) =>
+                        {
+                            observed_context_breakdown = Some(change.val);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TransportEvent::ProjectionObserveStatus(status) => {
+                panic!("projection observation ended unexpectedly: {status:?}");
+            }
+            TransportEvent::CommandFailed {
+                operation, error, ..
+            } => panic!("{operation} failed during projection test: {error}"),
+            TransportEvent::Closed { reason } => {
+                panic!("transport closed during projection test: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+
+    let after = fixture
+        .local
+        .project_client()
+        .session_projections(&session_id)
+        .expect("read post-turn session/projections via LocalProjectClient")
+        .expect("post-turn projections present");
+    let SessionProjections::Sequenced(after_baseline) = after else {
+        panic!("expected Sequenced post-turn projections, got {after:?}");
+    };
+    assert!(
+        after_baseline.as_of_seq >= last_seq,
+        "post-turn baseline cursor ({}) must cover last observed update ({last_seq})",
+        after_baseline.as_of_seq
+    );
+    let session_stats = after_baseline
+        .values
+        .get("sessionStats")
+        .expect("post-turn projections must include sessionStats");
+    assert_eq!(session_stats.get("turns").and_then(Value::as_u64), Some(1));
+    assert_eq!(session_stats.get("steps").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        session_stats.get("ttftSteps").and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        session_stats.get("decodeTokens").and_then(Value::as_u64),
+        Some(8)
+    );
+    for timing_key in ["llmMs", "toolMs", "ttftMs", "decodeMs"] {
+        assert!(
+            session_stats
+                .get(timing_key)
+                .and_then(Value::as_f64)
+                .is_some_and(|ms| ms.is_finite() && ms >= 0.0),
+            "expected finite non-negative {timing_key} in sessionStats: {session_stats}"
+        );
+    }
+    assert_eq!(
+        after_baseline.values.get("tokenUsage"),
+        observed_token_usage.as_ref()
+    );
+    assert_eq!(
+        after_baseline.values.get("contextPressure"),
+        observed_context_pressure.as_ref()
+    );
+    let context_breakdown = after_baseline
+        .values
+        .get("contextBreakdown")
+        .expect("post-turn projections must include contextBreakdown");
+    assert!(
+        context_breakdown
+            .get("systemTokens")
+            .and_then(Value::as_u64)
+            .is_some(),
+        "expected non-negative systemTokens in contextBreakdown: {context_breakdown}"
+    );
+    assert!(
+        context_breakdown
+            .get("toolsTokens")
+            .and_then(Value::as_u64)
+            .is_some(),
+        "expected non-negative toolsTokens in contextBreakdown: {context_breakdown}"
+    );
+    assert!(
+        context_breakdown
+            .get("messageTokens")
+            .and_then(Value::as_u64)
+            .is_some_and(|tokens| tokens > 0),
+        "expected positive messageTokens in contextBreakdown: {context_breakdown}"
+    );
+
+    drop(fixture.events);
+    fixture.transport.close_and_join();
+    fixture
+        .local
+        .shutdown()
+        .expect("stop projections test Host");
 }

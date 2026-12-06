@@ -1,5 +1,7 @@
 //! Independent Activity, Usage, and Context projections and their display math.
 
+use serde_json::{Map, Value};
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct StatsInput {
     pub(super) activity: Option<ActivityInput>,
@@ -41,6 +43,120 @@ pub(super) struct ContextBreakdown {
     pub(super) messages: i64,
 }
 
+/// Validated `contextPressure` fields required before exposing a Context domain.
+///
+/// Both `contextWindow` (> 0) and `projectedTokens` (>= 0) must be present in
+/// the Host payload; an omitted `projectedTokens` is never padded to zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ContextPressureInput {
+    pub(super) context_window: i64,
+    pub(super) projected_tokens: i64,
+}
+
+pub(super) fn parse_activity_projection(value: &Value) -> Option<ActivityInput> {
+    let object = value.as_object()?;
+    Some(ActivityInput {
+        turns: nonnegative_json_int(object, "turns")?,
+        steps: nonnegative_json_int(object, "steps")?,
+        llm_ms: nonnegative_json_number(object, "llmMs")?,
+        tool_ms: nonnegative_json_number(object, "toolMs")?,
+        ttft_ms: nonnegative_json_number(object, "ttftMs")?,
+        ttft_steps: nonnegative_json_int(object, "ttftSteps")?,
+        decode_ms: nonnegative_json_number(object, "decodeMs")?,
+        decode_tokens: nonnegative_json_number(object, "decodeTokens")?,
+    })
+}
+
+pub(super) fn parse_usage_projection(value: &Value) -> Option<UsageInput> {
+    let object = value.as_object()?;
+    Some(UsageInput {
+        uncached_input: nonnegative_json_int(object, "uncachedInputTokens")?,
+        cache_read: nonnegative_json_int(object, "cacheReadTokens")?,
+        cache_write: nonnegative_json_int(object, "cacheWriteTokens")?,
+        output: nonnegative_json_int(object, "outputTokens")?,
+    })
+}
+
+pub(super) fn parse_context_pressure_projection(value: &Value) -> Option<ContextPressureInput> {
+    let object = value.as_object()?;
+    let context_window =
+        nonnegative_json_int(object, "contextWindow").filter(|window| *window > 0)?;
+    let projected_tokens = nonnegative_json_int(object, "projectedTokens")?;
+    Some(ContextPressureInput {
+        context_window,
+        projected_tokens,
+    })
+}
+
+pub(super) fn parse_context_breakdown_projection(value: &Value) -> Option<ContextBreakdown> {
+    let object = value.as_object()?;
+    Some(ContextBreakdown {
+        system: nonnegative_json_int(object, "systemTokens")?,
+        tools: nonnegative_json_int(object, "toolsTokens")?,
+        messages: nonnegative_json_int(object, "messageTokens")?,
+    })
+}
+
+/// Combine independently updated `contextPressure` and `contextBreakdown` keys.
+///
+/// Breakdown is attached only when `contextPressure` provides both a positive
+/// `contextWindow` and an explicit `projectedTokens`; it is never exposed
+/// standalone when Context is unavailable.
+pub(super) fn combine_context_input(
+    pressure: Option<&ContextPressureInput>,
+    breakdown: Option<&ContextBreakdown>,
+) -> Option<ContextInput> {
+    let pressure = pressure?;
+    Some(ContextInput {
+        context_window: Some(pressure.context_window),
+        projected_tokens: pressure.projected_tokens,
+        breakdown: breakdown.cloned(),
+    })
+}
+
+/// Exact `f64` value `2^63` (`i64::MAX + 1`), used as a strict `<` upper bound
+/// so casting to `i64` cannot overflow.
+#[allow(clippy::cast_precision_loss)]
+const I64_EXCLUSIVE_UPPER_BOUND_F64: f64 = (1_u64 << 63) as f64;
+
+#[allow(clippy::cast_possible_truncation)]
+fn nonnegative_json_int(object: &Map<String, Value>, key: &str) -> Option<i64> {
+    let value = object.get(key)?;
+    if let Some(integer) = value.as_i64() {
+        return (integer >= 0).then_some(integer);
+    }
+    if let Some(unsigned) = value.as_u64() {
+        return i64::try_from(unsigned).ok();
+    }
+    let float = value.as_f64()?;
+    if float.is_finite()
+        && float >= 0.0
+        && float.fract() == 0.0
+        && float < I64_EXCLUSIVE_UPPER_BOUND_F64
+    {
+        Some(float as i64)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn nonnegative_json_number(object: &Map<String, Value>, key: &str) -> Option<i64> {
+    let value = object.get(key)?;
+    if let Some(integer) = value.as_i64() {
+        return (integer >= 0).then_some(integer);
+    }
+    if let Some(unsigned) = value.as_u64() {
+        return i64::try_from(unsigned).ok();
+    }
+    let float = value.as_f64()?;
+    if !float.is_finite() || float < 0.0 {
+        return None;
+    }
+    let rounded = float.round();
+    (rounded < I64_EXCLUSIVE_UPPER_BOUND_F64).then_some(rounded as i64)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct StatsProjection {
     pub(super) activity: Option<ActivityProjection>,
@@ -51,7 +167,7 @@ pub(super) struct StatsProjection {
 impl StatsProjection {
     pub(super) fn project(input: StatsInput) -> Self {
         Self {
-            activity: input.activity.map(ActivityProjection::project),
+            activity: input.activity.and_then(ActivityProjection::project),
             usage: input.usage.and_then(UsageProjection::project),
             context: input.context.and_then(ContextProjection::project),
         }
@@ -64,8 +180,10 @@ impl StatsProjection {
 
 /// Whole-Session execution activity.
 ///
-/// Negative inputs are clamped to zero. `avgTTFT = ttftMs / ttftSteps` only
-/// when `ttftSteps > 0`; `speed = decodeTokens / (decodeMs / 1000)` only when
+/// Negative inputs are clamped to zero. An all-zero input (such as a blank
+/// Session's initial `sessionStats`) hides Activity entirely instead of
+/// rendering `0 turns · 0 steps`. `avgTTFT = ttftMs / ttftSteps` only when
+/// `ttftSteps > 0`; `speed = decodeTokens / (decodeMs / 1000)` only when
 /// `decodeMs > 0`. A zero denominator produces no rate, never zero, NaN, or
 /// infinity.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,23 +198,38 @@ pub(super) struct ActivityProjection {
 
 #[allow(clippy::cast_precision_loss, clippy::needless_pass_by_value)]
 impl ActivityProjection {
-    fn project(input: ActivityInput) -> Self {
+    fn project(input: ActivityInput) -> Option<Self> {
+        let turns = nonnegative(input.turns);
+        let steps = nonnegative(input.steps);
+        let llm_ms = nonnegative(input.llm_ms);
+        let tool_ms = nonnegative(input.tool_ms);
         let ttft_ms = nonnegative(input.ttft_ms);
         let ttft_steps = nonnegative(input.ttft_steps);
         let decode_ms = nonnegative(input.decode_ms);
         let decode_tokens = nonnegative(input.decode_tokens);
+        if turns == 0
+            && steps == 0
+            && llm_ms == 0
+            && tool_ms == 0
+            && ttft_ms == 0
+            && ttft_steps == 0
+            && decode_ms == 0
+            && decode_tokens == 0
+        {
+            return None;
+        }
         let avg_ttft_ms = (ttft_steps > 0).then(|| ttft_ms as f64 / ttft_steps as f64);
         let decode_tokens_per_second =
             (decode_ms > 0).then(|| decode_tokens as f64 / (decode_ms as f64 / 1000.0));
 
-        Self {
-            turns: nonnegative(input.turns),
-            steps: nonnegative(input.steps),
-            llm_ms: nonnegative(input.llm_ms),
-            tool_ms: nonnegative(input.tool_ms),
+        Some(Self {
+            turns,
+            steps,
+            llm_ms,
+            tool_ms,
             avg_ttft_ms,
             decode_tokens_per_second,
-        }
+        })
     }
 
     pub(super) fn llm_duration(&self) -> String {
@@ -346,6 +479,8 @@ fn rounded_percentage_units(cache_read: u64, billed_input: u64, decimals: u32) -
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -359,7 +494,8 @@ mod tests {
             ttft_steps: 2,
             decode_ms: 2000,
             decode_tokens: 30,
-        });
+        })
+        .expect("nonzero activity stays visible");
 
         assert_eq!(activity.turns, 0);
         assert_eq!(activity.steps, 0);
@@ -372,6 +508,32 @@ mod tests {
     }
 
     #[test]
+    fn activity_hides_blank_all_zero_and_all_negative_inputs() {
+        assert_eq!(ActivityProjection::project(ActivityInput::default()), None);
+        assert_eq!(
+            ActivityProjection::project(ActivityInput {
+                turns: -1,
+                steps: -2,
+                llm_ms: -3,
+                tool_ms: -4,
+                ttft_ms: -5,
+                ttft_steps: -6,
+                decode_ms: -7,
+                decode_tokens: -8,
+            }),
+            None
+        );
+
+        let single_turn = ActivityProjection::project(ActivityInput {
+            turns: 1,
+            ..ActivityInput::default()
+        })
+        .expect("any positive activity figure keeps Activity visible");
+        assert_eq!(single_turn.turns, 1);
+        assert_eq!(single_turn.steps, 0);
+    }
+
+    #[test]
     fn activity_zero_denominators_hide_rates_instead_of_faking_zero() {
         let activity = ActivityProjection::project(ActivityInput {
             ttft_ms: 500,
@@ -379,7 +541,8 @@ mod tests {
             decode_ms: 0,
             decode_tokens: 100,
             ..ActivityInput::default()
-        });
+        })
+        .expect("nonzero timing/tokens keep Activity visible");
 
         assert_eq!(activity.avg_ttft_ms, None);
         assert_eq!(activity.average_ttft_duration(), None);
@@ -628,8 +791,22 @@ mod tests {
         let empty = StatsProjection::project(StatsInput::default());
         assert!(!empty.has_visible_domain());
 
-        let activity_only = StatsProjection::project(StatsInput {
+        let blank_zeros = StatsProjection::project(StatsInput {
             activity: Some(ActivityInput::default()),
+            usage: Some(UsageInput::default()),
+            context: Some(ContextInput::default()),
+        });
+        assert_eq!(blank_zeros.activity, None);
+        assert_eq!(blank_zeros.usage, None);
+        assert_eq!(blank_zeros.context, None);
+        assert!(!blank_zeros.has_visible_domain());
+
+        let activity_only = StatsProjection::project(StatsInput {
+            activity: Some(ActivityInput {
+                turns: 1,
+                steps: 2,
+                ..ActivityInput::default()
+            }),
             usage: Some(UsageInput::default()),
             context: Some(ContextInput::default()),
         });
@@ -649,5 +826,168 @@ mod tests {
         assert!(usage_only.usage.is_some());
         assert_eq!(usage_only.context, None);
         assert!(usage_only.has_visible_domain());
+
+        let context_only = StatsProjection::project(StatsInput {
+            context: Some(ContextInput {
+                context_window: Some(128_000),
+                projected_tokens: 32_000,
+                breakdown: None,
+            }),
+            ..StatsInput::default()
+        });
+        assert_eq!(context_only.activity, None);
+        assert_eq!(context_only.usage, None);
+        assert_eq!(context_only.context.as_ref().map(|c| c.percent), Some(25));
+        assert!(context_only.has_visible_domain());
+    }
+
+    #[test]
+    fn wire_parsers_hide_blank_and_missing_context_without_zero_padding() {
+        let blank_stats = StatsInput {
+            activity: parse_activity_projection(&json!({
+                "turns": 0,
+                "steps": 0,
+                "llmMs": 0,
+                "toolMs": 0,
+                "ttftMs": 0,
+                "ttftSteps": 0,
+                "decodeMs": 0,
+                "decodeTokens": 0,
+            })),
+            usage: parse_usage_projection(&json!({
+                "uncachedInputTokens": 0,
+                "outputTokens": 0,
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+            })),
+            context: combine_context_input(
+                parse_context_pressure_projection(&json!({})).as_ref(),
+                parse_context_breakdown_projection(&json!({
+                    "systemTokens": 0,
+                    "toolsTokens": 0,
+                    "messageTokens": 0,
+                }))
+                .as_ref(),
+            ),
+        };
+        assert!(!StatsProjection::project(blank_stats).has_visible_domain());
+
+        // Missing `projectedTokens` or missing/non-positive `contextWindow` hides Context
+        // even when `pressureTokens` and a nonzero `contextBreakdown` are present.
+        let breakdown = parse_context_breakdown_projection(&json!({
+            "systemTokens": 400,
+            "toolsTokens": 200,
+            "messageTokens": 1200,
+        }))
+        .expect("valid breakdown");
+        for missing_pressure in [
+            json!({}),
+            json!({ "contextWindow": 128_000 }),
+            json!({ "contextWindow": 128_000, "pressureTokens": 1000 }),
+            json!({ "contextWindow": 0, "projectedTokens": 1000 }),
+            json!({ "contextWindow": -1, "projectedTokens": 1000 }),
+            json!({ "projectedTokens": 1000 }),
+            json!({ "contextWindow": 128_000, "projectedTokens": -5 }),
+            json!({ "contextWindow": 128_000, "projectedTokens": "1000" }),
+            json!(null),
+        ] {
+            assert_eq!(
+                combine_context_input(
+                    parse_context_pressure_projection(&missing_pressure).as_ref(),
+                    Some(&breakdown),
+                ),
+                None,
+                "unexpected context for {missing_pressure}"
+            );
+        }
+
+        // Explicit `projectedTokens: 0` with a positive `contextWindow` is valid (0%, no segments).
+        let explicit_zero = combine_context_input(
+            parse_context_pressure_projection(&json!({
+                "contextWindow": 128_000,
+                "projectedTokens": 0,
+            }))
+            .as_ref(),
+            Some(&breakdown),
+        )
+        .expect("explicit zero projectedTokens is valid");
+        let projected_zero = ContextProjection::project(explicit_zero).expect("0% context");
+        assert_eq!(projected_zero.percent, 0);
+        assert_eq!(projected_zero.remaining_percent, 100);
+        assert_eq!(projected_zero.segments.len(), 0);
+    }
+
+    #[test]
+    fn wire_parsers_accept_independent_breakdown_and_reject_malformed_domains() {
+        let breakdown = parse_context_breakdown_projection(&json!({
+            "systemTokens": 400,
+            "toolsTokens": 200,
+            "messageTokens": 1200,
+        }))
+        .expect("valid breakdown");
+
+        // Breakdown sum does not need to equal `projectedTokens`.
+        let mismatched_context = combine_context_input(
+            parse_context_pressure_projection(&json!({
+                "contextWindow": 100_000,
+                "pressureTokens": 18_000,
+                "projectedTokens": 25_000,
+            }))
+            .as_ref(),
+            Some(&breakdown),
+        )
+        .expect("mismatched breakdown sum is valid");
+        let projected_mismatch =
+            ContextProjection::project(mismatched_context).expect("25% context");
+        assert_eq!(projected_mismatch.percent, 25);
+        assert_eq!(projected_mismatch.segments.len(), 3);
+
+        // Non-integer durations in `sessionStats` round cleanly; malformed payloads return None.
+        let activity = parse_activity_projection(&json!({
+            "turns": 3,
+            "steps": 5,
+            "llmMs": 1234.6,
+            "toolMs": 200.4,
+            "ttftMs": 500.0,
+            "ttftSteps": 2,
+            "decodeMs": 800.5,
+            "decodeTokens": 40,
+        }))
+        .expect("valid float durations");
+        assert_eq!(activity.llm_ms, 1235);
+        assert_eq!(activity.tool_ms, 200);
+        assert_eq!(activity.decode_ms, 801);
+
+        assert_eq!(parse_activity_projection(&json!({ "turns": 1 })), None);
+        assert_eq!(
+            parse_activity_projection(&json!({
+                "turns": -1,
+                "steps": 1,
+                "llmMs": 0,
+                "toolMs": 0,
+                "ttftMs": 0,
+                "ttftSteps": 0,
+                "decodeMs": 0,
+                "decodeTokens": 0,
+            })),
+            None
+        );
+        assert_eq!(
+            parse_usage_projection(&json!({ "uncachedInputTokens": 10 })),
+            None
+        );
+        assert_eq!(
+            parse_usage_projection(&json!({
+                "uncachedInputTokens": 10,
+                "outputTokens": -1,
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+            })),
+            None
+        );
+        assert_eq!(
+            parse_context_breakdown_projection(&json!({ "systemTokens": 10 })),
+            None
+        );
     }
 }

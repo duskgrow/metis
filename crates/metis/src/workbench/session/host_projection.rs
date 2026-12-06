@@ -12,8 +12,9 @@ use std::{
 use metis::{
     client::{
         ApprovalRequest, ClientError, ClientResult, HostEvent, JobChunk, JobFollowFrame,
-        JobKillOutcome, JobOutputMeta, JobStatus, JobView, ModelSelection, UserQuestionItem,
-        UserQuestionRequest, UserQuestionWait, parse_job_status, parse_model_selection,
+        JobKillOutcome, JobOutputMeta, JobStatus, JobView, ModelSelection, SessionProjectionUpdate,
+        SessionProjections, UserQuestionItem, UserQuestionRequest, UserQuestionWait,
+        parse_job_status, parse_model_selection,
     },
     journal::{JournalUpdate, SessionJournal},
 };
@@ -23,7 +24,10 @@ use super::{
     ActiveTurn, ApprovalState, ExecutionState, SessionKey, SessionPermissionPolicy,
     SessionProjection, SharedText, TimelineItem, ToolCallKey, ToolCallProjection, TurnSpan,
 };
-use crate::workbench::{history::ApprovalDecision, stats::StatsInput};
+use crate::workbench::{
+    history::ApprovalDecision,
+    stats::{self, ActivityInput, ContextBreakdown, ContextPressureInput, StatsInput, UsageInput},
+};
 
 const VISIBLE_ITEM_LIMIT: usize = 200;
 /// Hard ceiling on visible timeline items after explicit upward history paging
@@ -511,6 +515,142 @@ impl TrackedUserQuestion {
     }
 }
 
+/// Monotonic Host-projected Session values tracked independently of the visible
+/// timeline window so upward history paging never disturbs whole-log figures.
+///
+/// Key dispatching stays modular (`apply_key_value`) so additional projection
+/// keys (such as `"permissions"`) can plug in alongside the stats keys.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct HostProjectionState {
+    as_of_seq: Option<i64>,
+    activity: Option<ActivityInput>,
+    usage: Option<UsageInput>,
+    context_pressure: Option<ContextPressureInput>,
+    context_breakdown: Option<ContextBreakdown>,
+}
+
+impl HostProjectionState {
+    fn reset(&mut self) {
+        self.as_of_seq = None;
+        self.activity = None;
+        self.usage = None;
+        self.context_pressure = None;
+        self.context_breakdown = None;
+    }
+
+    fn stats_input(&self) -> StatsInput {
+        StatsInput {
+            activity: self.activity.clone(),
+            usage: self.usage.clone(),
+            context: stats::combine_context_input(
+                self.context_pressure.as_ref(),
+                self.context_breakdown.as_ref(),
+            ),
+        }
+    }
+
+    fn apply_key_value(&mut self, key: &str, value: &Value) {
+        match key {
+            "sessionStats" => {
+                self.activity = stats::parse_activity_projection(value);
+            }
+            "tokenUsage" => {
+                self.usage = stats::parse_usage_projection(value);
+            }
+            "contextPressure" => {
+                self.context_pressure = stats::parse_context_pressure_projection(value);
+            }
+            "contextBreakdown" => {
+                self.context_breakdown = stats::parse_context_breakdown_projection(value);
+            }
+            _ => {}
+        }
+    }
+
+    fn replace_values<'a, I>(&mut self, values: I)
+    where
+        I: IntoIterator<Item = (&'a String, &'a Value)>,
+    {
+        self.activity = None;
+        self.usage = None;
+        self.context_pressure = None;
+        self.context_breakdown = None;
+        for (key, value) in values {
+            self.apply_key_value(key, value);
+        }
+    }
+
+    /// Apply the optional `projections` block from a `session/follow` opening
+    /// snapshot without overwriting an already-applied baseline at the same or
+    /// newer sequence cursor.
+    fn apply_follow_snapshot(&mut self, frame: &Value) -> bool {
+        let Some(projections) = frame.get("projections").and_then(Value::as_object) else {
+            return false;
+        };
+        let Some(as_of_seq) = projections
+            .get("asOfSeq")
+            .and_then(Value::as_i64)
+            .filter(|seq| *seq >= -1)
+        else {
+            return false;
+        };
+        let Some(values) = projections.get("values").and_then(Value::as_object) else {
+            return false;
+        };
+        if self.as_of_seq.is_some_and(|current| as_of_seq <= current) {
+            return false;
+        }
+        let before = self.stats_input();
+        self.as_of_seq = Some(as_of_seq);
+        self.replace_values(values);
+        self.stats_input() != before
+    }
+
+    /// Apply an authoritative `session/projections` snapshot.
+    ///
+    /// Sequenced snapshots advance or refresh at `as_of_seq >= current` and
+    /// ignore stale snapshots strictly older than the applied cursor.
+    /// `MigrationRequired` hints only seed state when no sequenced cursor has
+    /// been established yet.
+    fn apply_projections_snapshot(&mut self, snapshot: &SessionProjections) -> bool {
+        let before = self.stats_input();
+        match snapshot {
+            SessionProjections::Sequenced(baseline) => {
+                if baseline.as_of_seq < -1
+                    || self
+                        .as_of_seq
+                        .is_some_and(|current| baseline.as_of_seq < current)
+                {
+                    return false;
+                }
+                self.as_of_seq = Some(baseline.as_of_seq);
+                self.replace_values(&baseline.values);
+            }
+            SessionProjections::MigrationRequired { values } => {
+                if self.as_of_seq.is_some() {
+                    return false;
+                }
+                self.replace_values(values);
+            }
+        }
+        self.stats_input() != before
+    }
+
+    /// Apply one incremental `session/observeProjections` frame strictly newer
+    /// than the applied cursor (`seq > as_of_seq`).
+    fn apply_projection_update(&mut self, update: &SessionProjectionUpdate) -> bool {
+        if update.seq < 0 || self.as_of_seq.is_some_and(|current| update.seq <= current) {
+            return false;
+        }
+        let before = self.stats_input();
+        self.as_of_seq = Some(update.seq);
+        for change in &update.changes {
+            self.apply_key_value(&change.key, &change.val);
+        }
+        self.stats_input() != before
+    }
+}
+
 /// One Session's bounded visible projection plus the approval and user-question
 /// requests answerable by the current `$events` generation.
 pub(super) struct HostSessionReducer {
@@ -518,6 +658,7 @@ pub(super) struct HostSessionReducer {
     client_id: String,
     journal: SessionJournal,
     state: ProjectionState,
+    projections: HostProjectionState,
     generation: u64,
     live_approvals: BTreeMap<String, ApprovalRequest>,
     approval_overflow: bool,
@@ -532,6 +673,7 @@ impl HostSessionReducer {
         Self {
             journal: SessionJournal::new(key.session_id.clone()),
             state: ProjectionState::new(title, ExecutionState::NotExecuted),
+            projections: HostProjectionState::default(),
             key,
             client_id: client_id.into(),
             generation,
@@ -583,6 +725,7 @@ impl HostSessionReducer {
                 self.journal = journal;
                 self.state = state;
                 self.live_approvals = live_approvals;
+                self.projections.apply_follow_snapshot(frame);
                 self.prune_settled_stopping_jobs();
             }
             JournalUpdate::Append(events) => {
@@ -784,11 +927,24 @@ impl HostSessionReducer {
         }
     }
 
+    /// Apply an authoritative `session/projections` baseline snapshot.
+    /// Returns `true` when the exposed stats projection changed.
+    pub(super) fn apply_projections_snapshot(&mut self, snapshot: &SessionProjections) -> bool {
+        self.projections.apply_projections_snapshot(snapshot)
+    }
+
+    /// Apply an incremental `session/observeProjections` frame.
+    /// Returns `true` when the exposed stats projection changed.
+    pub(super) fn apply_projection_update(&mut self, update: &SessionProjectionUpdate) -> bool {
+        self.projections.apply_projection_update(update)
+    }
+
     /// Switch the opaque client generation without treating a durable sequence
     /// number as approval relevance.
     pub(super) fn replace_generation(&mut self, generation: u64, client_id: impl Into<String>) {
         self.generation = generation;
         self.client_id = client_id.into();
+        self.projections.reset();
         self.live_approvals.clear();
         self.approval_overflow = false;
         self.user_question_overflow = false;
@@ -1375,7 +1531,7 @@ impl HostSessionReducer {
             initial_selection: self.state.selection.clone(),
             loading_models: false,
             prompt_pending: false,
-            stats: StatsInput::default(),
+            stats: self.projections.stats_input(),
             subagents: Vec::new(),
         }
     }
@@ -5095,5 +5251,274 @@ mod tests {
             reducer.jobs_projection().turn_checkpoints,
             BTreeMap::from([(1, 3), (2, 7)])
         );
+    }
+
+    fn sample_stats_values() -> std::collections::HashMap<String, Value> {
+        std::collections::HashMap::from([
+            (
+                "sessionStats".to_owned(),
+                json!({
+                    "turns": 1,
+                    "steps": 2,
+                    "llmMs": 1500,
+                    "toolMs": 250,
+                    "ttftMs": 400,
+                    "ttftSteps": 2,
+                    "decodeMs": 1000,
+                    "decodeTokens": 25,
+                }),
+            ),
+            (
+                "tokenUsage".to_owned(),
+                json!({
+                    "uncachedInputTokens": 100,
+                    "outputTokens": 50,
+                    "cacheReadTokens": 50,
+                    "cacheWriteTokens": 0,
+                }),
+            ),
+            (
+                "contextPressure".to_owned(),
+                json!({ "contextWindow": 128_000 }),
+            ),
+            (
+                "contextBreakdown".to_owned(),
+                json!({ "systemTokens": 200, "toolsTokens": 100, "messageTokens": 700 }),
+            ),
+            ("permissions".to_owned(), json!({ "currentValue": "auto" })),
+        ])
+    }
+
+    #[test]
+    fn stats_projections_hide_blank_follow_snapshot_and_sync_baseline() {
+        use metis::client::SessionProjectionBaseline;
+
+        use crate::workbench::stats::StatsProjection;
+
+        let mut reducer = reducer();
+        let mut blank_snapshot = snapshot(&[], -1, Some("Blank"), true, false);
+        blank_snapshot["projections"]["values"]["sessionStats"] = json!({
+            "turns": 0,
+            "steps": 0,
+            "llmMs": 0,
+            "toolMs": 0,
+            "ttftMs": 0,
+            "ttftSteps": 0,
+            "decodeMs": 0,
+            "decodeTokens": 0,
+        });
+        blank_snapshot["projections"]["values"]["tokenUsage"] = json!({
+            "uncachedInputTokens": 0,
+            "outputTokens": 0,
+            "cacheReadTokens": 0,
+            "cacheWriteTokens": 0,
+        });
+        blank_snapshot["projections"]["values"]["contextPressure"] = json!({});
+        blank_snapshot["projections"]["values"]["contextBreakdown"] = json!({
+            "systemTokens": 0,
+            "toolsTokens": 0,
+            "messageTokens": 0,
+        });
+        reducer.apply(&blank_snapshot).unwrap();
+        assert!(!StatsProjection::project(reducer.projection().stats).has_visible_domain());
+
+        // Sequenced baseline at seq 5 populates Activity + Usage while keeping Context hidden
+        // because `contextPressure` omitted `projectedTokens`.
+        let baseline_5 = SessionProjections::Sequenced(SessionProjectionBaseline {
+            as_of_seq: 5,
+            values: sample_stats_values(),
+        });
+        assert!(reducer.apply_projections_snapshot(&baseline_5));
+        let stats_5 = StatsProjection::project(reducer.projection().stats);
+        assert_eq!(
+            stats_5.activity.as_ref().map(|a| (a.turns, a.steps)),
+            Some((1, 2))
+        );
+        assert_eq!(stats_5.usage.as_ref().map(|u| u.total), Some(200));
+        assert_eq!(stats_5.context, None);
+    }
+
+    #[test]
+    fn stats_projections_enforce_seq_monotonicity_and_degrade_malformed_domains() {
+        use std::collections::HashMap;
+
+        use metis::client::{SessionProjectionBaseline, SessionProjectionChange};
+
+        use crate::workbench::stats::StatsProjection;
+
+        let mut reducer = reducer();
+        let baseline_5 = SessionProjections::Sequenced(SessionProjectionBaseline {
+            as_of_seq: 5,
+            values: sample_stats_values(),
+        });
+        assert!(reducer.apply_projections_snapshot(&baseline_5));
+
+        // Stale update (seq <= 5) is ignored; newer update (seq 6) pairs with cached breakdown.
+        assert!(!reducer.apply_projection_update(&SessionProjectionUpdate {
+            seq: 5,
+            changes: vec![SessionProjectionChange {
+                key: "tokenUsage".to_owned(),
+                val: json!({
+                    "uncachedInputTokens": 999,
+                    "outputTokens": 1,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 0,
+                }),
+            }],
+        }));
+        assert_eq!(
+            StatsProjection::project(reducer.projection().stats)
+                .usage
+                .map(|u| u.total),
+            Some(200)
+        );
+
+        assert!(reducer.apply_projection_update(&SessionProjectionUpdate {
+            seq: 6,
+            changes: vec![SessionProjectionChange {
+                key: "contextPressure".to_owned(),
+                val: json!({
+                    "contextWindow": 100_000,
+                    "pressureTokens": 20_000,
+                    "projectedTokens": 25_000,
+                }),
+            }],
+        }));
+        let ctx_6 = StatsProjection::project(reducer.projection().stats)
+            .context
+            .expect("context visible once projectedTokens lands");
+        assert_eq!(ctx_6.percent, 25);
+        assert_eq!(ctx_6.segments.len(), 3);
+
+        // Stale Sequenced snapshot (as_of_seq < 6) and MigrationRequired must not regress live state.
+        assert!(!reducer.apply_projections_snapshot(&baseline_5));
+        assert!(
+            !reducer.apply_projections_snapshot(&SessionProjections::MigrationRequired {
+                values: HashMap::from([(
+                    "tokenUsage".to_owned(),
+                    json!({
+                        "uncachedInputTokens": 1,
+                        "outputTokens": 1,
+                        "cacheReadTokens": 0,
+                        "cacheWriteTokens": 0,
+                    }),
+                )]),
+            })
+        );
+
+        // Malformed update degrades only that domain without crashing or affecting others.
+        assert!(reducer.apply_projection_update(&SessionProjectionUpdate {
+            seq: 7,
+            changes: vec![
+                SessionProjectionChange {
+                    key: "contextBreakdown".to_owned(),
+                    val: json!("corrupted"),
+                },
+                SessionProjectionChange {
+                    key: "unknownFutureKey".to_owned(),
+                    val: json!({ "anything": true }),
+                },
+            ],
+        }));
+        let stats_7 = StatsProjection::project(reducer.projection().stats);
+        assert_eq!(stats_7.activity.as_ref().map(|a| a.turns), Some(1));
+        assert_eq!(stats_7.usage.as_ref().map(|u| u.total), Some(200));
+        let ctx_7 = stats_7.context.expect("context falls back to unclassified");
+        assert_eq!(ctx_7.percent, 25);
+        assert_eq!(ctx_7.segments.len(), 1);
+    }
+
+    #[test]
+    fn stats_projections_survive_older_history_pagination_and_reset_on_reconnect() {
+        use std::collections::HashMap;
+
+        use metis::client::SessionProjectionBaseline;
+
+        let mut reducer = reducer();
+        let mut tail = snapshot(
+            &[
+                turn_start_at(6, 2),
+                user(7, "user-2", "second"),
+                assistant_at(8, 2, 1, "assistant-2", "reply 2"),
+            ],
+            8,
+            Some("Long"),
+            false,
+            true,
+        );
+        tail["projections"]["values"]["sessionStats"] = json!({
+            "turns": 12,
+            "steps": 30,
+            "llmMs": 90_000,
+            "toolMs": 12_000,
+            "ttftMs": 15_000,
+            "ttftSteps": 30,
+            "decodeMs": 60_000,
+            "decodeTokens": 3000,
+        });
+        tail["projections"]["values"]["tokenUsage"] = json!({
+            "uncachedInputTokens": 40_000,
+            "outputTokens": 10_000,
+            "cacheReadTokens": 50_000,
+            "cacheWriteTokens": 0,
+        });
+        reducer.apply(&tail).unwrap();
+        let before_page = reducer.projection().stats;
+        assert_eq!(before_page.activity.as_ref().map(|a| a.turns), Some(12));
+        assert_eq!(before_page.usage.as_ref().map(|u| u.output), Some(10_000));
+
+        // Prepending an older page must never overwrite or zero Host-projected whole-log stats.
+        reducer
+            .apply_older_page(&history_page(
+                &[
+                    turn_start_at(3, 1),
+                    user(4, "user-1", "first"),
+                    assistant_at(5, 1, 1, "assistant-1", "reply 1"),
+                ],
+                8,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(reducer.projection().stats, before_page);
+
+        // Reconnect (`replace_generation`) clears old stats and resets `as_of_seq` so a
+        // fresh session or lower cursor is accepted cleanly.
+        reducer.replace_generation(2, "client-b");
+        assert_eq!(reducer.projection().stats, StatsInput::default());
+
+        // MigrationRequired hints work before a sequenced cursor exists on the new generation,
+        // and a subsequent Sequenced baseline supersedes them.
+        assert!(
+            reducer.apply_projections_snapshot(&SessionProjections::MigrationRequired {
+                values: HashMap::from([(
+                    "tokenUsage".to_owned(),
+                    json!({
+                        "uncachedInputTokens": 5,
+                        "outputTokens": 3,
+                        "cacheReadTokens": 0,
+                        "cacheWriteTokens": 0,
+                    }),
+                )]),
+            })
+        );
+        assert_eq!(reducer.projection().stats.usage.map(|u| u.output), Some(3));
+
+        assert!(
+            reducer.apply_projections_snapshot(&SessionProjections::Sequenced(
+                SessionProjectionBaseline {
+                    as_of_seq: 1,
+                    values: HashMap::from([(
+                        "tokenUsage".to_owned(),
+                        json!({
+                            "uncachedInputTokens": 50,
+                            "outputTokens": 20,
+                            "cacheReadTokens": 0,
+                            "cacheWriteTokens": 0,
+                        }),
+                    )]),
+                }
+            ))
+        );
+        assert_eq!(reducer.projection().stats.usage.map(|u| u.output), Some(20));
     }
 }
