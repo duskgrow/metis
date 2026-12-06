@@ -679,6 +679,67 @@ impl HostSessionBridge {
         dismissed
     }
 
+    /// Validate `generation` and `client_id` fail-closed, mark the standalone
+    /// approval `Submitting`, and dispatch `TransportCommand::Answer`.
+    pub(super) fn answer_standalone_approval(
+        &mut self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        generation: u64,
+    ) -> EffectResult {
+        if self.link != LinkState::Online {
+            return EffectResult::Unavailable;
+        }
+        let Some(request) =
+            self.reducer
+                .begin_standalone_approval_submit(approval_id, decision, generation)
+        else {
+            return EffectResult::Unavailable;
+        };
+        let outcome = match decision {
+            ApprovalDecision::AllowOnce => ApprovalOutcome::AllowedOnce,
+            ApprovalDecision::Reject => ApprovalOutcome::Rejected,
+        };
+        match self
+            .commands
+            .try_send(TransportCommand::Answer { request, outcome })
+        {
+            Ok(()) => {
+                self.dirty = true;
+                EffectResult::Recorded
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.reducer
+                    .fail_standalone_approval(approval_id, &ClientError::CommandQueueFull);
+                self.dirty = true;
+                EffectResult::Unavailable
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.reducer
+                    .fail_standalone_approval(approval_id, &ClientError::ConnectionClosed);
+                self.dirty = true;
+                EffectResult::Unavailable
+            }
+        }
+    }
+
+    /// Dismiss one unanswerable standalone approval (terminal tracked or durable-only).
+    pub(super) fn dismiss_standalone_approval(&mut self, approval_id: &str) -> bool {
+        let dismissed = self.reducer.dismiss_standalone_approval(approval_id);
+        self.dirty |= dismissed;
+        dismissed
+    }
+
+    /// Carry undismissed standalone approvals and dismissed audit IDs from a
+    /// replaced bridge so reconnect keeps live entries `Offline` until
+    /// `TransportEvent::Connected` transitions them to `Stale`.
+    pub(super) fn carry_standalone_approvals_from(&mut self, previous: &mut Self) {
+        let carried = previous.reducer.take_carried_standalone_approvals();
+        if !carried.is_empty() {
+            self.reducer.carry_standalone_approvals(carried);
+        }
+    }
+
     /// Carry undismissed user questions from a replaced bridge so reconnect keeps
     /// them `Offline` until `TransportEvent::Connected` transitions them to `Stale`.
     pub(super) fn carry_user_questions_from(&mut self, previous: &mut Self) {
@@ -902,6 +963,11 @@ impl HostSessionBridge {
             TransportEvent::QueueUpdateFailed { item_id, error } => {
                 self.apply_queue_update_failed(item_id, &error);
             }
+            TransportEvent::ApprovalAnswered { event_id } => {
+                if self.reducer.complete_standalone_approval(&event_id) {
+                    self.dirty = true;
+                }
+            }
             TransportEvent::UserQuestionAnswered { event_id } => {
                 if self.reducer.complete_user_question(&event_id) {
                     self.dirty = true;
@@ -932,6 +998,7 @@ impl HostSessionBridge {
         self.older_page_error = None;
         self.permission.clear_in_flight();
         self.finish_unacknowledged_prompt();
+        self.reducer.mark_standalone_approvals_offline();
         self.reducer.mark_user_questions_offline();
         self.reducer.mark_jobs_offline();
         if matches!(self.catalog, CatalogState::Loading) {
@@ -1089,9 +1156,13 @@ impl HostSessionBridge {
         }
         if operation == "$events/result"
             && let Some(event_id) = request_id.as_deref()
-            && self.reducer.fail_user_question(event_id, error.to_string())
         {
-            self.dirty = true;
+            if self.reducer.fail_user_question(event_id, error.to_string()) {
+                self.dirty = true;
+            }
+            if self.reducer.fail_standalone_approval(event_id, error) {
+                self.dirty = true;
+            }
         }
         if operation == "job/kill"
             && let Some(job_id) = request_id.as_deref()
@@ -1145,6 +1216,7 @@ impl HostSessionBridge {
                 self.older_page_error = None;
                 self.permission.clear_in_flight();
                 self.finish_unacknowledged_prompt();
+                self.reducer.mark_standalone_approvals_offline();
                 self.reducer.mark_user_questions_offline();
                 self.reducer.mark_jobs_offline();
                 if matches!(self.catalog, CatalogState::Loading) {
@@ -1309,23 +1381,37 @@ impl HostSessionBridge {
     }
 
     pub(super) fn record(&mut self, intent: SessionIntent) -> EffectResult {
+        if let SessionIntent::DismissStandaloneApproval {
+            session,
+            approval_id,
+        } = intent
+        {
+            if session == self.session && self.dismiss_standalone_approval(&approval_id) {
+                return EffectResult::Recorded;
+            }
+            return EffectResult::Unavailable;
+        }
         if self.link != LinkState::Online {
             return EffectResult::Unavailable;
         }
-        let command = match intent {
+        self.record_online(intent)
+    }
+
+    fn record_online(&mut self, intent: SessionIntent) -> EffectResult {
+        match intent {
             SessionIntent::SelectModel {
                 session,
                 generation,
                 selection,
             } if session == self.session && generation == self.generation => {
-                return self.select_model(selection);
+                self.select_model(selection)
             }
             SessionIntent::SelectPermissionPreset {
                 session,
                 generation,
                 preset,
             } if session == self.session && generation == self.generation => {
-                return self.set_permission_preset(preset);
+                self.set_permission_preset(preset)
             }
             SessionIntent::Send {
                 session,
@@ -1338,7 +1424,7 @@ impl HostSessionBridge {
                 {
                     return EffectResult::Unavailable;
                 }
-                return self.prompt_with_mode(request_id, text, mode);
+                self.prompt_with_mode(request_id, text, mode)
             }
             SessionIntent::EditQueued {
                 session,
@@ -1346,40 +1432,45 @@ impl HostSessionBridge {
                 item_id,
                 text,
             } if session == self.session && generation == self.generation => {
-                return self.update_queue(item_id, QueueUpdateAction::Edit { text });
+                self.update_queue(item_id, QueueUpdateAction::Edit { text })
             }
             SessionIntent::RemoveQueued {
                 session,
                 generation,
                 item_id,
             } if session == self.session && generation == self.generation => {
-                return self.update_queue(item_id, QueueUpdateAction::Remove);
+                self.update_queue(item_id, QueueUpdateAction::Remove)
             }
             SessionIntent::SteerQueued {
                 session,
                 generation,
                 item_id,
             } if session == self.session && generation == self.generation => {
-                return self.update_queue(item_id, QueueUpdateAction::Steer);
+                self.update_queue(item_id, QueueUpdateAction::Steer)
             }
             SessionIntent::Cancel {
                 session,
                 generation,
             } if session == self.session && generation == self.generation => {
-                return self.record_cancel(Vec::new());
+                self.record_cancel(Vec::new())
             }
             SessionIntent::CancelAndClearQueue {
                 session,
                 generation,
                 item_ids,
             } if session == self.session && generation == self.generation => {
-                return self.record_cancel(item_ids);
+                self.record_cancel(item_ids)
+            }
+            SessionIntent::StandaloneApproval {
+                session,
+                approval_id,
+                decision,
+                generation,
+            } if session == self.session => {
+                self.answer_standalone_approval(&approval_id, decision, generation)
             }
             SessionIntent::GitDiff { request_id, origin } if origin == self.session => {
-                TransportCommand::GitDiff {
-                    request_id,
-                    project_id: self.session.worktree.project.project_id.clone(),
-                }
+                self.dispatch_git_diff(request_id)
             }
             SessionIntent::Approval {
                 call,
@@ -1389,21 +1480,24 @@ impl HostSessionBridge {
                 let Some(command) = self.approval_command(&call, decision, generation) else {
                     return EffectResult::Unavailable;
                 };
-                command
+                self.commands
+                    .try_send(command)
+                    .map_or(EffectResult::Unavailable, |()| EffectResult::Recorded)
             }
-            _ => return EffectResult::Unavailable,
-        };
-        let diff_request = match &command {
-            TransportCommand::GitDiff { request_id, .. } => Some(*request_id),
-            _ => None,
+            _ => EffectResult::Unavailable,
+        }
+    }
+
+    fn dispatch_git_diff(&mut self, request_id: u64) -> EffectResult {
+        let command = TransportCommand::GitDiff {
+            request_id,
+            project_id: self.session.worktree.project.project_id.clone(),
         };
         if self.commands.try_send(command).is_err() {
             return EffectResult::Unavailable;
         }
-        if let Some(request_id) = diff_request {
-            self.pending_git_diff = Some(request_id);
-            self.git_diff_result = None;
-        }
+        self.pending_git_diff = Some(request_id);
+        self.git_diff_result = None;
         EffectResult::Recorded
     }
 
@@ -4834,5 +4928,441 @@ mod tests {
         assert_eq!(settled.permission.current_value(), Some("read-only"));
         assert_eq!(settled.permission.pending_preset, None);
         assert_eq!(settled.permission.last_error, None);
+    }
+
+    fn live_standalone_approval_event(
+        client_id: &str,
+        event_id: &str,
+        tool_name: &str,
+        reason: &str,
+    ) -> HostEvent {
+        HostEvent::Approval(ApprovalRequest {
+            client_id: client_id.to_owned(),
+            event_id: event_id.to_owned(),
+            agent_id: "session-1".to_owned(),
+            request: json!({
+                "toolName": tool_name,
+                "reason": reason,
+                "displayReason": { "en": reason },
+            }),
+        })
+    }
+
+    fn standalone_asked_event(seq: i64, id: &str, tool_name: &str, reason: &str) -> Value {
+        event(
+            seq,
+            "approval/asked",
+            json!({
+                "id": id,
+                "toolName": tool_name,
+                "reason": reason,
+            }),
+        )
+    }
+
+    fn answer_standalone_intent(
+        fixture: &Fixture,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        generation: u64,
+    ) -> EffectResult {
+        send_intent(
+            fixture,
+            SessionIntent::StandaloneApproval {
+                session: session_key(),
+                approval_id: approval_id.to_owned(),
+                decision,
+                generation,
+            },
+        )
+    }
+
+    fn seed_live_standalone_approval(fixture: &Fixture) -> u64 {
+        connect(fixture);
+        send(
+            fixture,
+            TransportEvent::FollowFrame(snapshot(
+                &[standalone_asked_event(0, "ask-1", "mcp_admin", "Run query")],
+                0,
+            )),
+        );
+        send(
+            fixture,
+            TransportEvent::Host(live_standalone_approval_event(
+                "client-a",
+                "ev-1",
+                "mcp_admin",
+                "Run query",
+            )),
+        );
+        let pending = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("standalone approval projection");
+        assert!(pending.items.is_empty());
+        assert_eq!(pending.standalone_approvals.len(), 1);
+        assert_eq!(pending.standalone_approvals[0].approval_id, "ev-1");
+        assert_eq!(
+            pending.standalone_approvals[0].state,
+            super::super::StandaloneApprovalState::Pending
+        );
+        pending.generation
+    }
+
+    #[test]
+    fn standalone_approval_bridge_submits_correlates_failure_retries_and_settles_on_ack() {
+        use super::super::StandaloneApprovalState;
+
+        let mut fixture = fixture();
+        let generation = seed_live_standalone_approval(&fixture);
+
+        // Wrong generation fails closed; valid submit transitions to Submitting.
+        assert_eq!(
+            answer_standalone_intent(&fixture, "ev-1", ApprovalDecision::AllowOnce, 99),
+            EffectResult::Unavailable
+        );
+        assert_eq!(
+            answer_standalone_intent(&fixture, "ev-1", ApprovalDecision::AllowOnce, generation),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::Answer { ref request, outcome: ApprovalOutcome::AllowedOnce })
+                if request.event_id == "ev-1" && request.client_id == "client-a"
+        ));
+        let submitting = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("submitting projection");
+        assert_eq!(
+            submitting.standalone_approvals[0].state,
+            StandaloneApprovalState::Submitting {
+                decision: ApprovalDecision::AllowOnce,
+            }
+        );
+        assert_eq!(
+            answer_standalone_intent(&fixture, "ev-1", ApprovalDecision::AllowOnce, generation),
+            EffectResult::Unavailable
+        );
+
+        // Correlated `$events/result` timeout error populates `last_error` and allows retry.
+        send(
+            &fixture,
+            TransportEvent::CommandFailed {
+                operation: "$events/result",
+                error: ClientError::Timeout {
+                    operation: "$events/result",
+                    timeout: std::time::Duration::from_secs(5),
+                },
+                request_id: Some("ev-1".to_owned()),
+            },
+        );
+        let failed = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("failed standalone projection");
+        assert_eq!(
+            failed.standalone_approvals[0].state,
+            StandaloneApprovalState::Pending
+        );
+        assert!(failed.standalone_approvals[0].last_error.is_some());
+
+        // Retry with Reject, then settle on ApprovalAnswered + approval/decided.
+        assert_eq!(
+            answer_standalone_intent(&fixture, "ev-1", ApprovalDecision::Reject, generation),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::Answer { ref request, outcome: ApprovalOutcome::Rejected })
+                if request.event_id == "ev-1"
+        ));
+        send(
+            &fixture,
+            TransportEvent::ApprovalAnswered {
+                event_id: "ev-1".to_owned(),
+            },
+        );
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .poll()
+                .expect("acked projection")
+                .standalone_approvals,
+            []
+        );
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(json!({
+                "type": "event",
+                "event": event(
+                    1,
+                    "approval/decided",
+                    json!({ "id": "ask-1", "outcome": "rejected" }),
+                ),
+            })),
+        );
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .poll()
+                .expect("decided projection")
+                .standalone_approvals,
+            []
+        );
+    }
+
+    #[test]
+    fn standalone_approval_bridge_protocol_failure_marks_stale_with_last_error() {
+        use super::super::{StandaloneApprovalState, UnanswerableApprovalReason};
+
+        let mut fixture = fixture();
+        connect(&fixture);
+        send(
+            &fixture,
+            TransportEvent::Host(live_standalone_approval_event(
+                "client-a",
+                "ev-proto",
+                "mcp_admin",
+                "Second ask",
+            )),
+        );
+        let pending = fixture.bridge.borrow_mut().poll().expect("pending");
+        assert_eq!(
+            answer_standalone_intent(
+                &fixture,
+                "ev-proto",
+                ApprovalDecision::AllowOnce,
+                pending.generation
+            ),
+            EffectResult::Recorded
+        );
+        let _ = fixture.commands.try_recv();
+        send(
+            &fixture,
+            TransportEvent::CommandFailed {
+                operation: "$events/result",
+                error: ClientError::Protocol("approval belongs to a different event generation"),
+                request_id: Some("ev-proto".to_owned()),
+            },
+        );
+        let stale = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("protocol stale projection");
+        assert_eq!(
+            stale.standalone_approvals[0].state,
+            StandaloneApprovalState::Unanswerable {
+                reason: UnanswerableApprovalReason::Stale,
+            }
+        );
+        assert!(stale.standalone_approvals[0].last_error.is_some());
+    }
+
+    #[test]
+    fn standalone_approval_bridge_handles_queue_full_offline_carry_stale_and_dismiss() {
+        use super::super::{
+            StandaloneApprovalState, UnanswerableApprovalReason,
+            local_host::follow_bridge_from_previous,
+        };
+
+        let (commands_1, mut command_rx_1) = mpsc::channel(1);
+        let (event_tx_1, events_1) = mpsc::channel(8);
+        let mut bridge_1 =
+            HostSessionBridge::new(session_key(), "Project".to_owned(), 0, commands_1, events_1);
+        event_tx_1
+            .try_send(TransportEvent::Connected {
+                client_id: "client-1".to_owned(),
+            })
+            .unwrap();
+        event_tx_1
+            .try_send(TransportEvent::Host(live_standalone_approval_event(
+                "client-1",
+                "ev-1",
+                "bash",
+                "Run standalone",
+            )))
+            .unwrap();
+        let proj_1 = bridge_1.poll().expect("initial standalone projection");
+        assert_eq!(
+            proj_1.standalone_approvals[0].state,
+            StandaloneApprovalState::Pending
+        );
+
+        // Full command channel records `last_error` and stays retryable.
+        assert!(bridge_1.request_model_catalog_refresh());
+        assert_eq!(
+            bridge_1.answer_standalone_approval(
+                "ev-1",
+                ApprovalDecision::AllowOnce,
+                proj_1.generation
+            ),
+            EffectResult::Unavailable
+        );
+        let full_proj = bridge_1.poll().expect("queue full projection");
+        assert_eq!(
+            full_proj.standalone_approvals[0].state,
+            StandaloneApprovalState::Pending
+        );
+        assert!(full_proj.standalone_approvals[0].last_error.is_some());
+        let _ = command_rx_1.try_recv();
+
+        // Disconnect marks standalone approval Offline and replacement carries it to Stale.
+        event_tx_1
+            .try_send(TransportEvent::Closed { reason: None })
+            .unwrap();
+        let offline = bridge_1.poll().expect("offline projection");
+        assert_eq!(
+            offline.standalone_approvals[0].state,
+            StandaloneApprovalState::Unanswerable {
+                reason: UnanswerableApprovalReason::Offline,
+            }
+        );
+        let (commands_2, _command_rx_2) = mpsc::channel(4);
+        let (event_tx_2, events_2) = mpsc::channel(8);
+        let mut bridge_2 = follow_bridge_from_previous(
+            Some(&mut bridge_1),
+            session_key(),
+            "Project".to_owned(),
+            1,
+            commands_2,
+            events_2,
+        );
+        event_tx_2
+            .try_send(TransportEvent::Connected {
+                client_id: "client-2".to_owned(),
+            })
+            .unwrap();
+        let reconnected = bridge_2.poll().expect("reconnected projection");
+        assert_eq!(
+            reconnected.standalone_approvals[0].state,
+            StandaloneApprovalState::Unanswerable {
+                reason: UnanswerableApprovalReason::Stale,
+            }
+        );
+        assert_eq!(
+            bridge_2.answer_standalone_approval(
+                "ev-1",
+                ApprovalDecision::AllowOnce,
+                reconnected.generation
+            ),
+            EffectResult::Unavailable
+        );
+
+        // Dismiss via SessionIntent clears the stale entry even after closing.
+        event_tx_2
+            .try_send(TransportEvent::Closed { reason: None })
+            .unwrap();
+        let _ = bridge_2.poll();
+        assert_eq!(
+            bridge_2.record(SessionIntent::DismissStandaloneApproval {
+                session: session_key(),
+                approval_id: "ev-1".to_owned(),
+            }),
+            EffectResult::Recorded
+        );
+        assert_eq!(
+            bridge_2
+                .poll()
+                .expect("dismissed projection")
+                .standalone_approvals,
+            []
+        );
+    }
+
+    #[test]
+    fn standalone_approval_reconnect_window_dismiss_carried_and_cached_audit_without_resurrection()
+    {
+        use super::super::local_host::follow_bridge_from_previous;
+
+        let (commands_1, _command_rx_1) = mpsc::channel(4);
+        let (event_tx_1, events_1) = mpsc::channel(8);
+        let mut bridge_1 =
+            HostSessionBridge::new(session_key(), "Project".to_owned(), 0, commands_1, events_1);
+        event_tx_1
+            .try_send(TransportEvent::Connected {
+                client_id: "client-1".to_owned(),
+            })
+            .unwrap();
+        event_tx_1
+            .try_send(TransportEvent::FollowFrame(snapshot(
+                &[
+                    standalone_asked_event(0, "ask-hist", "bash", "History ask"),
+                    standalone_asked_event(1, "ask-live", "mcp_admin", "Live ask"),
+                ],
+                1,
+            )))
+            .unwrap();
+        event_tx_1
+            .try_send(TransportEvent::Host(live_standalone_approval_event(
+                "client-1",
+                "ev-live",
+                "mcp_admin",
+                "Live ask",
+            )))
+            .unwrap();
+        let initial = bridge_1.poll().expect("initial projection");
+        assert_eq!(initial.standalone_approvals.len(), 2);
+
+        // Disconnect bridge 1 and replace with bridge 2 before any snapshot arrives.
+        event_tx_1
+            .try_send(TransportEvent::Closed { reason: None })
+            .unwrap();
+        let _ = bridge_1.poll();
+
+        let (commands_2, _command_rx_2) = mpsc::channel(4);
+        let (event_tx_2, events_2) = mpsc::channel(8);
+        let mut bridge_2 = follow_bridge_from_previous(
+            Some(&mut bridge_1),
+            session_key(),
+            "Project".to_owned(),
+            1,
+            commands_2,
+            events_2,
+        );
+        assert!(!bridge_2.has_snapshot());
+
+        // Dismiss both the carried Offline entry and the cached `audit:ask-hist`
+        // during the pre-snapshot reconnect window.
+        assert_eq!(
+            bridge_2.record(SessionIntent::DismissStandaloneApproval {
+                session: session_key(),
+                approval_id: "ev-live".to_owned(),
+            }),
+            EffectResult::Recorded
+        );
+        assert_eq!(
+            bridge_2.record(SessionIntent::DismissStandaloneApproval {
+                session: session_key(),
+                approval_id: "audit:ask-hist".to_owned(),
+            }),
+            EffectResult::Recorded
+        );
+
+        // When reconnect completes and replays the unresolved durable audits,
+        // neither dismissed entry resurrects.
+        event_tx_2
+            .try_send(TransportEvent::Connected {
+                client_id: "client-2".to_owned(),
+            })
+            .unwrap();
+        event_tx_2
+            .try_send(TransportEvent::FollowFrame(snapshot(
+                &[
+                    standalone_asked_event(0, "ask-hist", "bash", "History ask"),
+                    standalone_asked_event(1, "ask-live", "mcp_admin", "Live ask"),
+                ],
+                1,
+            )))
+            .unwrap();
+        let reconnected = bridge_2.poll().expect("reconnected snapshot");
+        assert!(bridge_2.has_snapshot());
+        assert_eq!(reconnected.standalone_approvals, []);
     }
 }

@@ -6920,7 +6920,10 @@ fn models_settings_secret_input_enter_and_inline_save_key_confirm_and_wipe(
     });
 }
 
-fn label_text_in(window: &mut gpui_kit::Window, id: &'static str) -> Option<String> {
+fn label_text_in(
+    window: &mut gpui_kit::Window,
+    id: impl Into<gpui_kit::ElementId>,
+) -> Option<String> {
     let bounds = window.try_find(id)?.bounds();
     test_support::texts(window).into_iter().find_map(|item| {
         let b = item.bounds();
@@ -11146,6 +11149,448 @@ fn composer_permission_async_catalog_removing_auto_closes_dialog_without_stealin
         );
     });
     assert!(intents.borrow().is_empty());
+}
+
+fn standalone_approval_projection(
+    approval_id: &str,
+    generation: u64,
+    tool_name: &str,
+    reason: Option<&str>,
+    state: StandaloneApprovalState,
+    last_error: Option<&str>,
+) -> StandaloneApprovalProjection {
+    StandaloneApprovalProjection {
+        approval_id: approval_id.to_owned(),
+        live_event_id: state.is_active_blocking().then(|| approval_id.to_owned()),
+        generation,
+        tool_name: tool_name.into(),
+        reason: reason.map(Into::into),
+        state,
+        last_error: last_error.map(str::to_owned),
+    }
+}
+
+fn standalone_preview(approval: StandaloneApprovalProjection) -> WorkbenchProjection {
+    let mut projection = preview();
+    projection.sessions[0].generation = approval.generation.max(1);
+    Rc::make_mut(&mut projection.sessions[0].items)
+        .retain(|item| !matches!(item, TimelineItem::Tool(_)));
+    projection.sessions[0].standalone_approvals = vec![approval];
+    projection
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn standalone_approval_renders_without_tool_card_or_source_link_and_dispatches_intents(
+    cx: &mut TestAppContext,
+) {
+    let pending = standalone_approval_projection(
+        "ev-standalone-1",
+        3,
+        "mcp_deploy\n\tservice",
+        Some("Deploy\x1b staging release"),
+        StandaloneApprovalState::Pending,
+        Some("Host busy; try again"),
+    );
+    let (handle, view, intents) = open_preview(cx, standalone_preview(pending.clone()));
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        assert!(
+            window
+                .find("approval-dock-standalone-ev-standalone-1")
+                .visible()
+        );
+        assert_eq!(
+            label_text_in(window, "approval-tool-standalone-ev-standalone-1").as_deref(),
+            Some("mcp_deploy service")
+        );
+        assert_eq!(
+            label_text_in(window, "approval-reason-standalone-ev-standalone-1").as_deref(),
+            Some("Reason: Deploy staging release")
+        );
+        assert_eq!(
+            label_text_in(window, "approval-error-standalone-ev-standalone-1").as_deref(),
+            Some("Error: Host busy; try again")
+        );
+        assert!(
+            window
+                .try_find("approval-badge-standalone-ev-standalone-1")
+                .is_none()
+        );
+        assert!(window.try_find("approval-source-ev-standalone-1").is_none());
+        assert!(
+            window
+                .try_find("approval-source-standalone-ev-standalone-1")
+                .is_none()
+        );
+        assert!(
+            window
+                .try_find("approval-dismiss-standalone-ev-standalone-1")
+                .is_none()
+        );
+        assert!(
+            !test_support::texts(window)
+                .iter()
+                .any(|item| item.text().contains("View tool call")),
+            "standalone approval must never render View tool call"
+        );
+        assert!(
+            window.try_find("tool-call-ev-standalone-1").is_none()
+                && window.try_find("tool-call-call-1").is_none(),
+            "standalone approval must never fabricate a TimelineItem::Tool card"
+        );
+        assert_eq!(
+            window.find("composer-submit").label(),
+            Some("Queue"),
+            "blocking standalone approval must switch Composer primary action to Queue"
+        );
+        assert_ne!(
+            window
+                .find("approval-allow-standalone-ev-standalone-1")
+                .disabled(),
+            Some(true)
+        );
+        assert_ne!(
+            window
+                .find("approval-reject-standalone-ev-standalone-1")
+                .disabled(),
+            Some(true)
+        );
+
+        window.click("approval-allow-standalone-ev-standalone-1", cx);
+        window.click("approval-reject-standalone-ev-standalone-1", cx);
+    });
+    settle(&mut cx);
+
+    assert_eq!(
+        *intents.borrow(),
+        vec![
+            SessionIntent::StandaloneApproval {
+                session: session("one"),
+                approval_id: "ev-standalone-1".to_owned(),
+                decision: ApprovalDecision::AllowOnce,
+                generation: 3,
+            },
+            SessionIntent::StandaloneApproval {
+                session: session("one"),
+                approval_id: "ev-standalone-1".to_owned(),
+                decision: ApprovalDecision::Reject,
+                generation: 3,
+            },
+        ]
+    );
+    intents.borrow_mut().clear();
+
+    // Submitting disables Allow once / Reject and shows honest Submitting… feedback.
+    let mut submitting = pending.clone();
+    submitting.state = StandaloneApprovalState::Submitting {
+        decision: ApprovalDecision::AllowOnce,
+    };
+    submitting.last_error = None;
+    replace(&mut cx, &view, standalone_preview(submitting));
+    cx.update(|window, cx| {
+        assert_eq!(
+            window
+                .find("approval-allow-standalone-ev-standalone-1")
+                .disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            window
+                .find("approval-reject-standalone-ev-standalone-1")
+                .disabled(),
+            Some(true)
+        );
+        let notice = label_text_in(window, "approval-unavailable-standalone-ev-standalone-1")
+            .expect("submitting notice");
+        assert!(
+            notice.contains("Submitting…"),
+            "expected honest Submitting… feedback, got: {notice}"
+        );
+        window.click("approval-allow-standalone-ev-standalone-1", cx);
+        window.click("approval-reject-standalone-ev-standalone-1", cx);
+    });
+    settle(&mut cx);
+    assert!(intents.borrow().is_empty());
+
+    // Generation mismatch fails closed even if state is still Pending.
+    let mut mismatched = standalone_preview(pending);
+    mismatched.sessions[0].generation = 4;
+    replace(&mut cx, &view, mismatched);
+    cx.update(|window, cx| {
+        assert_eq!(
+            window
+                .find("approval-allow-standalone-ev-standalone-1")
+                .disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            window
+                .find("approval-reject-standalone-ev-standalone-1")
+                .disabled(),
+            Some(true)
+        );
+        window.click("approval-allow-standalone-ev-standalone-1", cx);
+    });
+    settle(&mut cx);
+    assert!(intents.borrow().is_empty());
+}
+
+#[gpui_kit::test]
+fn standalone_approval_unanswerable_states_disable_answering_show_reason_and_dismiss(
+    cx: &mut TestAppContext,
+) {
+    let cases = [
+        (
+            "ev-offline",
+            UnanswerableApprovalReason::Offline,
+            ConnectionState::Offline,
+            "Offline",
+            "offline",
+        ),
+        (
+            "ev-cancelled",
+            UnanswerableApprovalReason::Cancelled,
+            ConnectionState::Online,
+            "Cancelled",
+            "cancelled",
+        ),
+        (
+            "audit:ev-stale",
+            UnanswerableApprovalReason::Stale,
+            ConnectionState::Online,
+            "Stale",
+            "expired",
+        ),
+        (
+            "ev-capacity",
+            UnanswerableApprovalReason::CapacityExceeded,
+            ConnectionState::Online,
+            "Capacity limit",
+            "Too many pending approvals",
+        ),
+    ];
+
+    for (approval_id, reason, connection, expected_badge, expected_notice_fragment) in cases {
+        let approval = standalone_approval_projection(
+            approval_id,
+            if reason == UnanswerableApprovalReason::Stale {
+                0
+            } else {
+                2
+            },
+            "bash",
+            Some("Run deployment check"),
+            StandaloneApprovalState::Unanswerable { reason },
+            None,
+        );
+        let mut proj = standalone_preview(approval);
+        proj.sessions[0].connection = connection;
+        let (handle, _view, intents) = open_preview(cx, proj);
+        let mut cx = visual(handle, cx);
+        settle(&mut cx);
+
+        let dock_id = format!("approval-dock-standalone-{approval_id}");
+        let badge_id = format!("approval-badge-standalone-{approval_id}");
+        let notice_id = format!("approval-unavailable-standalone-{approval_id}");
+        let allow_id = format!("approval-allow-standalone-{approval_id}");
+        let reject_id = format!("approval-reject-standalone-{approval_id}");
+        let dismiss_id = format!("approval-dismiss-standalone-{approval_id}");
+
+        cx.update(|window, _| {
+            assert!(window.find(dock_id.clone()).visible());
+            assert_eq!(
+                label_text_in(window, badge_id.clone()).as_deref(),
+                Some(expected_badge)
+            );
+            let notice = label_text_in(window, notice_id.clone()).expect("unanswerable notice");
+            assert!(
+                notice.contains(expected_notice_fragment),
+                "{reason:?}: expected notice containing {expected_notice_fragment:?}, got {notice:?}"
+            );
+            assert!(
+                !test_support::texts(window)
+                    .iter()
+                    .any(|item| item.text().contains("View tool call")),
+                "{reason:?}: standalone dock must never render View tool call"
+            );
+            assert!(
+                window.try_find(allow_id.clone()).is_none()
+                    && window.try_find(reject_id.clone()).is_none(),
+                "{reason:?}: unanswerable standalone approval must not offer Allow once / Reject"
+            );
+            assert_ne!(window.find(dismiss_id.clone()).disabled(), Some(true));
+        });
+        assert!(
+            intents.borrow().is_empty(),
+            "{reason:?}: rendering unanswerable dock must not dispatch intents"
+        );
+
+        cx.update(|window, cx| window.click(dismiss_id.clone(), cx));
+        settle(&mut cx);
+        assert_eq!(
+            *intents.borrow(),
+            vec![SessionIntent::DismissStandaloneApproval {
+                session: session("one"),
+                approval_id: approval_id.to_owned(),
+            }]
+        );
+        cx.update(|window, _| {
+            assert!(
+                window.try_find(dock_id.clone()).is_none(),
+                "{reason:?}: Dismiss must clear the standalone approval dock"
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn standalone_approval_arrival_does_not_steal_focus_and_disappearance_restores_composer(
+    cx: &mut TestAppContext,
+) {
+    let mut base = preview();
+    Rc::make_mut(&mut base.sessions[0].items).retain(|item| !matches!(item, TimelineItem::Tool(_)));
+
+    let (handle, view, _) = open_preview(cx, base.clone());
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    set_draft(&mut cx, &view, "keep typing draft", 2..7);
+    let draft_input = input(&view, &cx);
+    let input_focus = view.read_with(&cx, |view, cx| {
+        view.composer
+            .as_ref()
+            .expect("Composer")
+            .read(cx)
+            .input_focus(cx)
+    });
+    cx.update(|window, _| {
+        assert!(input_focus.is_focused(window));
+    });
+
+    // Asynchronous arrival of a standalone approval must NOT steal focus (STA-06).
+    let pending = standalone_approval_projection(
+        "ev-focus-1",
+        1,
+        "bash",
+        Some("Verify focus non-stealing"),
+        StandaloneApprovalState::Pending,
+        None,
+    );
+    replace(&mut cx, &view, standalone_preview(pending));
+    cx.update(|window, _| {
+        assert!(window.find("approval-dock-standalone-ev-focus-1").visible());
+        assert!(
+            input_focus.is_focused(window),
+            "asynchronous standalone approval must not steal focus from Composer"
+        );
+    });
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "keep typing draft"
+    );
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.selected_range()),
+        2..7
+    );
+
+    // Tab backwards into the standalone approval buttons and confirm logical region tracking.
+    cx.update(|window, cx| {
+        for _ in 0..8 {
+            window.press("shift-tab", cx);
+            if window
+                .find("approval-allow-standalone-ev-focus-1")
+                .focused()
+                == Some(true)
+                || window
+                    .find("approval-reject-standalone-ev-focus-1")
+                    .focused()
+                    == Some(true)
+            {
+                break;
+            }
+        }
+        assert!(
+            window
+                .find("approval-allow-standalone-ev-focus-1")
+                .focused()
+                == Some(true)
+                || window
+                    .find("approval-reject-standalone-ev-focus-1")
+                    .focused()
+                    == Some(true),
+            "keyboard navigation must reach standalone approval buttons"
+        );
+    });
+    settle(&mut cx);
+    let saved = view.read_with(&cx, |view, _| {
+        view.controller.as_ref().unwrap().navigation.focus().clone()
+    });
+    assert_eq!(saved.region, Region::Approval);
+    assert_eq!(saved.item_id.as_deref(), Some("standalone:ev-focus-1"));
+
+    // Disappearing while focused must restore Composer input cleanly (no ToolSummary exists).
+    replace(&mut cx, &view, base.clone());
+    cx.update(|window, _| {
+        assert!(
+            window
+                .try_find("approval-dock-standalone-ev-focus-1")
+                .is_none()
+        );
+        assert!(
+            input_focus.is_focused(window),
+            "disappearing standalone approval must fall back cleanly to Composer input"
+        );
+    });
+
+    // Dismissing a focused Stale standalone approval via keyboard-reached Dismiss also restores Composer.
+    let stale = standalone_approval_projection(
+        "audit:ev-focus-stale",
+        0,
+        "bash",
+        Some("From prior session history"),
+        StandaloneApprovalState::Unanswerable {
+            reason: UnanswerableApprovalReason::Stale,
+        },
+        None,
+    );
+    replace(&mut cx, &view, standalone_preview(stale));
+    cx.update(|window, cx| {
+        for _ in 0..8 {
+            window.press("shift-tab", cx);
+            if window
+                .find("approval-dismiss-standalone-audit:ev-focus-stale")
+                .focused()
+                == Some(true)
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            window
+                .find("approval-dismiss-standalone-audit:ev-focus-stale")
+                .focused(),
+            Some(true),
+            "keyboard navigation must reach Dismiss button on unanswerable standalone approval"
+        );
+        window.click("approval-dismiss-standalone-audit:ev-focus-stale", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window
+                .try_find("approval-dock-standalone-audit:ev-focus-stale")
+                .is_none()
+        );
+        assert!(
+            input_focus.is_focused(window),
+            "dismissing focused standalone approval must restore Composer input focus"
+        );
+    });
 }
 
 #[path = "review_tests.rs"]

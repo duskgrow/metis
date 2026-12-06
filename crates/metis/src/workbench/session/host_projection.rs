@@ -22,7 +22,8 @@ use serde_json::Value;
 
 use super::{
     ActiveTurn, ApprovalState, ExecutionState, SessionKey, SessionPermissionState,
-    SessionProjection, SharedText, TimelineItem, ToolCallKey, ToolCallProjection, TurnSpan,
+    SessionProjection, SharedText, StandaloneApprovalProjection, StandaloneApprovalState,
+    TimelineItem, ToolCallKey, ToolCallProjection, TurnSpan, UnanswerableApprovalReason,
 };
 use crate::workbench::{
     history::ApprovalDecision,
@@ -34,6 +35,11 @@ const VISIBLE_ITEM_LIMIT: usize = 200;
 /// so repeated pagination stays bounded while never immediately evicting loaded pages.
 const MAX_VISIBLE_ITEM_LIMIT: usize = 2_000;
 const LIVE_APPROVAL_LIMIT: usize = 64;
+const STANDALONE_AUDIT_LIMIT: usize = 64;
+const STANDALONE_AUDIT_PREFIX: &str = "audit:";
+const MAX_STANDALONE_TOOL_NAME_BYTES: usize = 128;
+const MAX_STANDALONE_REASON_BYTES: usize = 512;
+const MAX_STANDALONE_ERROR_BYTES: usize = 512;
 const LIVE_USER_QUESTION_LIMIT: usize = 32;
 const JOB_HISTORY_LIMIT: usize = 256;
 pub(super) const JOB_OUTPUT_BUFFER_BYTES: usize = 128 * 1024;
@@ -515,6 +521,93 @@ impl TrackedUserQuestion {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrackedStandaloneLifecycle {
+    Active(StandaloneApprovalState),
+    /// Hidden placeholder after `$events/result` acknowledged the decision,
+    /// suppressing the matching durable `approval/asked` until `approval/decided`
+    /// arrives or the generation changes.
+    Decided,
+}
+
+struct TrackedStandaloneApproval {
+    approval_id: String,
+    /// Retained ONLY while live in the current generation; cleared on terminal
+    /// transitions so non-live entries can never be answered.
+    live_request: Option<ApprovalRequest>,
+    generation: u64,
+    tool_name: String,
+    reason: Option<SharedText>,
+    /// Sanitized raw `reason` field (matching `approval/asked.reason`) used only
+    /// for display deduplication against durable audits; never for answering.
+    raw_reason: Option<String>,
+    lifecycle: TrackedStandaloneLifecycle,
+    last_error: Option<String>,
+}
+
+impl TrackedStandaloneApproval {
+    fn projection(&self, state: StandaloneApprovalState) -> StandaloneApprovalProjection {
+        let live_event_id = state
+            .is_active_blocking()
+            .then(|| {
+                self.live_request
+                    .as_ref()
+                    .map(|request| request.event_id.clone())
+            })
+            .flatten();
+        StandaloneApprovalProjection {
+            approval_id: self.approval_id.clone(),
+            live_event_id,
+            generation: self.generation,
+            tool_name: Rc::from(self.tool_name.as_str()),
+            reason: self.reason.clone(),
+            state,
+            last_error: self.last_error.clone(),
+        }
+    }
+
+    fn is_active_blocking(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            TrackedStandaloneLifecycle::Active(state) if state.is_active_blocking()
+        )
+    }
+
+    fn is_dismissible(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            TrackedStandaloneLifecycle::Active(state) if state.is_dismissible()
+        )
+    }
+}
+
+struct CarriedUnresolvedStandaloneAudit {
+    id: String,
+    seq: i64,
+    tool_name: String,
+    raw_reason: Option<String>,
+}
+
+/// Undismissed standalone approvals, dismissed durable audit IDs, and pre-snapshot
+/// unresolved audit context carried across a bridge replacement so reconnect
+/// preserves `Offline` -> `Stale` transitions and pre-snapshot dismissals without
+/// resurrecting previously dismissed history entries.
+pub(super) struct CarriedStandaloneApprovals {
+    approvals: VecDeque<TrackedStandaloneApproval>,
+    dismissed_audits: VecDeque<String>,
+    unresolved_audits: Vec<CarriedUnresolvedStandaloneAudit>,
+    pending_dismissed_signatures: BTreeMap<(String, Option<String>), usize>,
+}
+
+impl CarriedStandaloneApprovals {
+    pub(super) fn is_empty(&self) -> bool {
+        self.approvals.is_empty()
+            && self.dismissed_audits.is_empty()
+            && self.unresolved_audits.is_empty()
+            && self.pending_dismissed_signatures.is_empty()
+    }
+}
+
 /// Monotonic Host-projected Session values tracked independently of the visible
 /// timeline window so upward history paging never disturbs whole-log figures.
 ///
@@ -671,6 +764,19 @@ pub(super) struct HostSessionReducer {
     projections: HostProjectionState,
     generation: u64,
     live_approvals: BTreeMap<String, ApprovalRequest>,
+    standalone_approvals: VecDeque<TrackedStandaloneApproval>,
+    dismissed_standalone_audits: VecDeque<String>,
+    /// True once at least one `JournalUpdate::Replace` snapshot has populated
+    /// `self.state.standalone_audits`.
+    has_applied_snapshot: bool,
+    /// Unresolved durable standalone audits carried from a replaced bridge until
+    /// the replacement receives its first snapshot, so pre-snapshot dismissals
+    /// record exact `asked_id`s instead of resurrecting on snapshot arrival.
+    carried_unresolved_standalone_audits: Vec<CarriedUnresolvedStandaloneAudit>,
+    /// Bounded `(tool_name, raw_reason)` suppression counts for carried entries
+    /// dismissed before a snapshot when no carried audit id was observed yet;
+    /// consumed once on the next `JournalUpdate::Replace`.
+    pending_dismissed_standalone_signatures: BTreeMap<(String, Option<String>), usize>,
     approval_overflow: bool,
     user_questions: VecDeque<TrackedUserQuestion>,
     user_question_overflow: bool,
@@ -688,6 +794,11 @@ impl HostSessionReducer {
             client_id: client_id.into(),
             generation,
             live_approvals: BTreeMap::new(),
+            standalone_approvals: VecDeque::new(),
+            dismissed_standalone_audits: VecDeque::new(),
+            has_applied_snapshot: false,
+            carried_unresolved_standalone_audits: Vec::new(),
+            pending_dismissed_standalone_signatures: BTreeMap::new(),
             approval_overflow: false,
             user_questions: VecDeque::new(),
             user_question_overflow: false,
@@ -735,6 +846,10 @@ impl HostSessionReducer {
                 self.journal = journal;
                 self.state = state;
                 self.live_approvals = live_approvals;
+                self.has_applied_snapshot = true;
+                self.carried_unresolved_standalone_audits.clear();
+                self.apply_pending_dismissed_standalone_signatures();
+                self.prune_decided_standalone_placeholders();
                 self.projections.apply_follow_snapshot(frame);
                 self.prune_settled_stopping_jobs();
             }
@@ -742,7 +857,9 @@ impl HostSessionReducer {
                 let events = parse_events(&events, &self.key)?;
                 self.journal = journal;
                 for event in events {
-                    self.state.apply(event, &mut self.live_approvals);
+                    if let Some(resolved) = self.state.apply(event, &mut self.live_approvals) {
+                        self.reconcile_standalone_approval_decided(&resolved);
+                    }
                 }
                 self.prune_settled_stopping_jobs();
             }
@@ -830,44 +947,10 @@ impl HostSessionReducer {
     }
 
     /// Merge the independent `$events` approval stream. A live request alone
-    /// does not create a durable pending audit card.
+    /// does not create a durable `TimelineItem::Tool` card.
     pub(super) fn apply_host_event(&mut self, event: HostEvent) -> ClientResult<bool> {
         match event {
-            HostEvent::Approval(request) => {
-                if request.client_id != self.client_id
-                    || request.agent_id != self.key.session_id
-                    || self.approval_overflow
-                    || request
-                        .request
-                        .get("callId")
-                        .and_then(Value::as_str)
-                        .is_none()
-                {
-                    return Ok(false);
-                }
-                let is_new = !self.live_approvals.contains_key(&request.event_id);
-                if is_new && self.live_approvals.len() >= LIVE_APPROVAL_LIMIT {
-                    self.live_approvals.clear();
-                    self.approval_overflow = true;
-                    self.recompute_approvals();
-                    return Err(ClientError::Protocol(
-                        "Live approval capacity exceeded; answerability disabled for this generation",
-                    ));
-                }
-                let call_id = request
-                    .request
-                    .get("callId")
-                    .and_then(Value::as_str)
-                    .expect("checked callId")
-                    .to_owned();
-                let changed = self
-                    .live_approvals
-                    .insert(request.event_id.clone(), request)
-                    .is_none();
-                self.state
-                    .recompute_approval(&call_id, &self.live_approvals);
-                Ok(changed)
-            }
+            HostEvent::Approval(request) => self.apply_host_approval_event(request),
             HostEvent::UserQuestion(request) => {
                 if request.client_id != self.client_id
                     || request.agent_id != self.key.session_id
@@ -901,34 +984,84 @@ impl HostSessionReducer {
                 });
                 Ok(true)
             }
-            HostEvent::Cancelled { event_id } => {
-                let mut changed = false;
-                if let Some(request) = self.live_approvals.remove(&event_id) {
-                    // `$events` delivers a request at most once within one client
-                    // generation, so cancellation needs no unbounded tombstones.
-                    if let Some(call_id) = request.request.get("callId").and_then(Value::as_str) {
-                        self.state.recompute_approval(call_id, &self.live_approvals);
-                    }
-                    changed = true;
-                }
-                if let Some(question) = self
-                    .user_questions
-                    .iter_mut()
-                    .find(|entry| entry.request.event_id == event_id)
-                    && !matches!(
-                        question.lifecycle,
-                        UserQuestionLifecycle::Cancelled | UserQuestionLifecycle::Stale
-                    )
-                {
-                    question.lifecycle = UserQuestionLifecycle::Cancelled;
-                    changed = true;
-                }
-                Ok(changed)
-            }
+            HostEvent::Cancelled { event_id } => Ok(self.apply_host_cancelled_event(&event_id)),
             HostEvent::Emit { .. }
             | HostEvent::PermissionPresetsCatalogChanged
             | HostEvent::Waterfall { .. } => Ok(false),
         }
+    }
+
+    fn apply_host_approval_event(&mut self, request: ApprovalRequest) -> ClientResult<bool> {
+        if request.client_id != self.client_id
+            || request.agent_id != self.key.session_id
+            || self.approval_overflow
+        {
+            return Ok(false);
+        }
+        let call_id = request
+            .request
+            .get("callId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        match call_id {
+            Some(call_id) => {
+                let is_new = !self.live_approvals.contains_key(&request.event_id);
+                if is_new && self.active_live_approval_count() >= LIVE_APPROVAL_LIMIT {
+                    self.fail_closed_approval_overflow(None);
+                    return Err(ClientError::Protocol(
+                        "Live approval capacity exceeded; answerability disabled for this generation",
+                    ));
+                }
+                let changed = self
+                    .live_approvals
+                    .insert(request.event_id.clone(), request)
+                    .is_none();
+                self.state
+                    .recompute_approval(&call_id, &self.live_approvals);
+                Ok(changed)
+            }
+            None => self.apply_live_standalone_approval(request),
+        }
+    }
+
+    fn apply_host_cancelled_event(&mut self, event_id: &str) -> bool {
+        let mut changed = false;
+        if let Some(request) = self.live_approvals.remove(event_id) {
+            // `$events` delivers a request at most once within one client
+            // generation, so cancellation needs no unbounded tombstones.
+            if let Some(call_id) = request.request.get("callId").and_then(Value::as_str) {
+                self.state.recompute_approval(call_id, &self.live_approvals);
+            }
+            changed = true;
+        }
+        if let Some(standalone) = self
+            .standalone_approvals
+            .iter_mut()
+            .find(|entry| entry.approval_id == event_id)
+        {
+            standalone.live_request = None;
+            if standalone.is_active_blocking() {
+                standalone.lifecycle =
+                    TrackedStandaloneLifecycle::Active(StandaloneApprovalState::Unanswerable {
+                        reason: UnanswerableApprovalReason::Cancelled,
+                    });
+                changed = true;
+            }
+        }
+        if let Some(question) = self
+            .user_questions
+            .iter_mut()
+            .find(|entry| entry.request.event_id == event_id)
+            && !matches!(
+                question.lifecycle,
+                UserQuestionLifecycle::Cancelled | UserQuestionLifecycle::Stale
+            )
+        {
+            question.lifecycle = UserQuestionLifecycle::Cancelled;
+            changed = true;
+        }
+        changed
     }
 
     fn recompute_approvals(&mut self) {
@@ -937,6 +1070,338 @@ impl HostSessionReducer {
             self.state
                 .recompute_approval(&call_id, &self.live_approvals);
         }
+    }
+
+    fn active_live_approval_count(&self) -> usize {
+        self.live_approvals.len()
+            + self
+                .standalone_approvals
+                .iter()
+                .filter(|entry| entry.is_active_blocking())
+                .count()
+    }
+
+    fn fail_closed_approval_overflow(&mut self, overflowing_standalone: Option<&ApprovalRequest>) {
+        self.live_approvals.clear();
+        self.approval_overflow = true;
+        self.recompute_approvals();
+        let mut marked_any_standalone = false;
+        for entry in &mut self.standalone_approvals {
+            if entry.is_active_blocking() {
+                entry.live_request = None;
+                entry.lifecycle =
+                    TrackedStandaloneLifecycle::Active(StandaloneApprovalState::Unanswerable {
+                        reason: UnanswerableApprovalReason::CapacityExceeded,
+                    });
+                marked_any_standalone = true;
+            }
+        }
+        if !marked_any_standalone && let Some(request) = overflowing_standalone {
+            if self.standalone_approvals.len() >= LIVE_APPROVAL_LIMIT {
+                self.standalone_approvals.pop_front();
+            }
+            self.standalone_approvals
+                .push_back(TrackedStandaloneApproval {
+                    approval_id: request.event_id.clone(),
+                    live_request: None,
+                    generation: self.generation,
+                    tool_name: extract_standalone_tool_name(&request.request),
+                    reason: extract_standalone_display_reason(&request.request).map(Into::into),
+                    raw_reason: extract_standalone_raw_reason(&request.request),
+                    lifecycle: TrackedStandaloneLifecycle::Active(
+                        StandaloneApprovalState::Unanswerable {
+                            reason: UnanswerableApprovalReason::CapacityExceeded,
+                        },
+                    ),
+                    last_error: None,
+                });
+        }
+    }
+
+    fn apply_live_standalone_approval(&mut self, request: ApprovalRequest) -> ClientResult<bool> {
+        if self
+            .standalone_approvals
+            .iter()
+            .any(|entry| entry.approval_id == request.event_id)
+        {
+            return Ok(false);
+        }
+        while self.standalone_approvals.len() >= LIVE_APPROVAL_LIMIT {
+            if let Some(index) = self
+                .standalone_approvals
+                .iter()
+                .position(|entry| matches!(entry.lifecycle, TrackedStandaloneLifecycle::Decided))
+                .or_else(|| {
+                    self.standalone_approvals
+                        .iter()
+                        .position(TrackedStandaloneApproval::is_dismissible)
+                })
+            {
+                self.standalone_approvals.remove(index);
+            } else {
+                break;
+            }
+        }
+        if self.active_live_approval_count() >= LIVE_APPROVAL_LIMIT {
+            self.fail_closed_approval_overflow(Some(&request));
+            return Err(ClientError::Protocol(
+                "Live approval capacity exceeded; answerability disabled for this generation",
+            ));
+        }
+        let tool_name = extract_standalone_tool_name(&request.request);
+        let reason = extract_standalone_display_reason(&request.request).map(Into::into);
+        let raw_reason = extract_standalone_raw_reason(&request.request);
+        self.standalone_approvals
+            .push_back(TrackedStandaloneApproval {
+                approval_id: request.event_id.clone(),
+                live_request: Some(request),
+                generation: self.generation,
+                tool_name,
+                reason,
+                raw_reason,
+                lifecycle: TrackedStandaloneLifecycle::Active(StandaloneApprovalState::Pending),
+                last_error: None,
+            });
+        Ok(true)
+    }
+
+    fn is_dismissed_standalone_audit(&self, audit_id: &str) -> bool {
+        self.dismissed_standalone_audits
+            .iter()
+            .any(|id| id == audit_id)
+    }
+
+    fn prune_decided_standalone_placeholders(&mut self) {
+        let mut unresolved_counts: BTreeMap<(String, Option<String>), usize> = BTreeMap::new();
+        for audit in self.state.standalone_audits.values() {
+            if audit.outcome.is_none() && !self.is_dismissed_standalone_audit(&audit.id) {
+                *unresolved_counts
+                    .entry((audit.tool_name.clone(), audit.raw_reason.clone()))
+                    .or_insert(0) += 1;
+            }
+        }
+        // Non-`Decided` tracked entries already cover matching unresolved audits;
+        // keep at most the remaining uncovered count as `Decided` placeholders.
+        for entry in &self.standalone_approvals {
+            if !matches!(entry.lifecycle, TrackedStandaloneLifecycle::Decided) {
+                let key = (entry.tool_name.clone(), entry.raw_reason.clone());
+                if let Some(count) = unresolved_counts.get_mut(&key) {
+                    *count = count.saturating_sub(1);
+                }
+            }
+        }
+        self.standalone_approvals.retain(|entry| {
+            if !matches!(entry.lifecycle, TrackedStandaloneLifecycle::Decided) {
+                return true;
+            }
+            let key = (entry.tool_name.clone(), entry.raw_reason.clone());
+            if let Some(count) = unresolved_counts.get_mut(&key)
+                && *count > 0
+            {
+                *count -= 1;
+                return true;
+            }
+            false
+        });
+    }
+
+    fn apply_pending_dismissed_standalone_signatures(&mut self) {
+        let pending = std::mem::take(&mut self.pending_dismissed_standalone_signatures);
+        for ((tool_name, raw_reason), suppress_count) in pending {
+            let tracked_covering = self
+                .standalone_approvals
+                .iter()
+                .filter(|entry| entry.tool_name == tool_name && entry.raw_reason == raw_reason)
+                .count();
+            let mut matching_audits: Vec<(String, i64)> = self
+                .state
+                .standalone_audits
+                .values()
+                .filter(|audit| {
+                    audit.outcome.is_none()
+                        && audit.tool_name == tool_name
+                        && audit.raw_reason == raw_reason
+                        && !self.is_dismissed_standalone_audit(&audit.id)
+                })
+                .map(|audit| (audit.id.clone(), audit.seq))
+                .collect();
+            let to_dismiss_count =
+                suppress_count.min(matching_audits.len().saturating_sub(tracked_covering));
+            if to_dismiss_count > 0 {
+                matching_audits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+                for (audit_id, _) in matching_audits.into_iter().take(to_dismiss_count) {
+                    self.record_dismissed_standalone_audit(audit_id);
+                }
+            }
+        }
+    }
+
+    fn record_pending_dismissed_signature(
+        &mut self,
+        tool_name: String,
+        raw_reason: Option<String>,
+        count: usize,
+    ) {
+        let total: usize = self.pending_dismissed_standalone_signatures.values().sum();
+        let add = count.min(LIVE_APPROVAL_LIMIT.saturating_sub(total));
+        if add > 0 {
+            *self
+                .pending_dismissed_standalone_signatures
+                .entry((tool_name, raw_reason))
+                .or_insert(0) += add;
+        }
+    }
+
+    fn reconcile_standalone_approval_decided(&mut self, resolved: &ResolvedStandaloneAudit) {
+        let matches_resolved = |entry: &TrackedStandaloneApproval| {
+            entry.tool_name == resolved.tool_name && entry.raw_reason == resolved.raw_reason
+        };
+        if let Some(index) = self.standalone_approvals.iter().position(|entry| {
+            matches!(entry.lifecycle, TrackedStandaloneLifecycle::Decided)
+                && matches_resolved(entry)
+        }) {
+            self.standalone_approvals.remove(index);
+            return;
+        }
+        let unresolved_durable = self
+            .state
+            .standalone_audits
+            .values()
+            .filter(|audit| {
+                audit.outcome.is_none()
+                    && audit.tool_name == resolved.tool_name
+                    && audit.raw_reason == resolved.raw_reason
+                    && !self.is_dismissed_standalone_audit(&audit.id)
+            })
+            .count();
+        let active_current_gen = self
+            .standalone_approvals
+            .iter()
+            .filter(|entry| {
+                entry.generation == self.generation
+                    && entry.is_active_blocking()
+                    && matches_resolved(entry)
+            })
+            .count();
+        match resolved.outcome.as_str() {
+            "allowed-once" | "rejected" => {
+                if unresolved_durable == active_current_gen {
+                    let non_active: Vec<usize> = self
+                        .standalone_approvals
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| entry.is_dismissible() && matches_resolved(entry))
+                        .map(|(index, _)| index)
+                        .collect();
+                    if non_active.len() == 1 {
+                        self.standalone_approvals.remove(non_active[0]);
+                        return;
+                    }
+                }
+                if unresolved_durable == 0 {
+                    let matching: Vec<usize> = self
+                        .standalone_approvals
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| matches_resolved(entry))
+                        .map(|(index, _)| index)
+                        .collect();
+                    if matching.len() == 1 {
+                        self.standalone_approvals.remove(matching[0]);
+                    }
+                }
+            }
+            outcome => {
+                let reason = if outcome == "cancelled" {
+                    UnanswerableApprovalReason::Cancelled
+                } else {
+                    UnanswerableApprovalReason::Stale
+                };
+                if unresolved_durable == 0 {
+                    let active: Vec<usize> = self
+                        .standalone_approvals
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| entry.is_active_blocking() && matches_resolved(entry))
+                        .map(|(index, _)| index)
+                        .collect();
+                    if active.len() == 1 {
+                        let entry = &mut self.standalone_approvals[active[0]];
+                        entry.live_request = None;
+                        entry.lifecycle = TrackedStandaloneLifecycle::Active(
+                            StandaloneApprovalState::Unanswerable { reason },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_dismissed_standalone_audit(&mut self, audit_id: String) {
+        if self
+            .dismissed_standalone_audits
+            .iter()
+            .any(|existing| existing == &audit_id)
+        {
+            return;
+        }
+        while self.dismissed_standalone_audits.len() >= STANDALONE_AUDIT_LIMIT * 2 {
+            self.dismissed_standalone_audits.pop_front();
+        }
+        self.dismissed_standalone_audits.push_back(audit_id);
+    }
+
+    fn projected_standalone_approvals(&self) -> Vec<StandaloneApprovalProjection> {
+        let mut covered_counts: BTreeMap<(&str, Option<&str>), usize> = BTreeMap::new();
+        let mut projected = Vec::with_capacity(self.standalone_approvals.len());
+        for entry in &self.standalone_approvals {
+            *covered_counts
+                .entry((entry.tool_name.as_str(), entry.raw_reason.as_deref()))
+                .or_insert(0) += 1;
+            if let TrackedStandaloneLifecycle::Active(state) = entry.lifecycle {
+                projected.push(entry.projection(state));
+            }
+        }
+        let mut unresolved: Vec<&StandaloneApprovalAudit> = self
+            .state
+            .standalone_audits
+            .values()
+            .filter(|audit| {
+                audit.outcome.is_none()
+                    && !self
+                        .dismissed_standalone_audits
+                        .iter()
+                        .any(|id| id == &audit.id)
+            })
+            .collect();
+        unresolved.sort_by(|a, b| b.seq.cmp(&a.seq).then_with(|| b.id.cmp(&a.id)));
+
+        let mut history_only = Vec::new();
+        for audit in unresolved {
+            let key = (audit.tool_name.as_str(), audit.raw_reason.as_deref());
+            if let Some(remaining) = covered_counts.get_mut(&key)
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                continue;
+            }
+            history_only.push(audit);
+        }
+        history_only.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+        for audit in history_only {
+            projected.push(StandaloneApprovalProjection {
+                approval_id: format!("{STANDALONE_AUDIT_PREFIX}{}", audit.id),
+                live_event_id: None,
+                generation: 0,
+                tool_name: Rc::from(audit.tool_name.as_str()),
+                reason: audit.reason.clone(),
+                state: StandaloneApprovalState::Unanswerable {
+                    reason: UnanswerableApprovalReason::Stale,
+                },
+                last_error: None,
+            });
+        }
+        projected
     }
 
     /// Apply an authoritative `session/projections` baseline snapshot.
@@ -981,6 +1446,26 @@ impl HostSessionReducer {
             output.active_follow_id = None;
             output.following = false;
         }
+        self.standalone_approvals
+            .retain(|entry| !matches!(entry.lifecycle, TrackedStandaloneLifecycle::Decided));
+        for entry in &mut self.standalone_approvals {
+            entry.live_request = None;
+            if matches!(
+                entry.lifecycle,
+                TrackedStandaloneLifecycle::Active(
+                    StandaloneApprovalState::Pending
+                        | StandaloneApprovalState::Submitting { .. }
+                        | StandaloneApprovalState::Unanswerable {
+                            reason: UnanswerableApprovalReason::Offline,
+                        }
+                )
+            ) {
+                entry.lifecycle =
+                    TrackedStandaloneLifecycle::Active(StandaloneApprovalState::Unanswerable {
+                        reason: UnanswerableApprovalReason::Stale,
+                    });
+            }
+        }
         for question in &mut self.user_questions {
             if !matches!(
                 question.lifecycle,
@@ -1001,10 +1486,305 @@ impl HostSessionReducer {
     pub(super) fn prompt_is_idle(&self) -> bool {
         self.state.execution.is_idle()
             && !self.has_pending_user_question()
+            && !self.has_blocking_standalone_approval()
             && !self.state.items.iter().any(|entry| matches!(
                 &entry.item,
                 TimelineItem::Tool(call) if matches!(call.approval, ApprovalState::Pending | ApprovalState::Submitting)
             ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_blocking_standalone_approval(&self) -> bool {
+        self.standalone_approvals
+            .iter()
+            .any(TrackedStandaloneApproval::is_active_blocking)
+    }
+
+    /// Validate `(approval_id, generation, client_id)` fail-closed and transition
+    /// a live `Pending` standalone approval to `Submitting` to prevent duplicate submits.
+    pub(super) fn begin_standalone_approval_submit(
+        &mut self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        generation: u64,
+    ) -> Option<ApprovalRequest> {
+        if generation != self.generation || self.approval_overflow {
+            return None;
+        }
+        let entry = self
+            .standalone_approvals
+            .iter_mut()
+            .find(|entry| entry.approval_id == approval_id)?;
+        if entry.generation != self.generation
+            || !matches!(
+                entry.lifecycle,
+                TrackedStandaloneLifecycle::Active(StandaloneApprovalState::Pending)
+            )
+        {
+            return None;
+        }
+        let request = entry.live_request.as_ref()?;
+        if request.client_id != self.client_id {
+            return None;
+        }
+        let cloned = request.clone();
+        entry.lifecycle =
+            TrackedStandaloneLifecycle::Active(StandaloneApprovalState::Submitting { decision });
+        entry.last_error = None;
+        Some(cloned)
+    }
+
+    /// Settle a standalone approval once `$events/result` succeeds. Keeps a hidden
+    /// placeholder only when an uncovered matching durable `approval/asked` is still
+    /// unresolved so it does not flash as `Stale` before `approval/decided` arrives.
+    pub(super) fn complete_standalone_approval(&mut self, event_id: &str) -> bool {
+        let Some(index) = self
+            .standalone_approvals
+            .iter()
+            .position(|entry| entry.approval_id == event_id)
+        else {
+            return false;
+        };
+        let tool_name = self.standalone_approvals[index].tool_name.clone();
+        let raw_reason = self.standalone_approvals[index].raw_reason.clone();
+        let unresolved_matching = self
+            .state
+            .standalone_audits
+            .values()
+            .filter(|audit| {
+                audit.outcome.is_none()
+                    && audit.tool_name == tool_name
+                    && audit.raw_reason == raw_reason
+                    && !self
+                        .dismissed_standalone_audits
+                        .iter()
+                        .any(|id| id == &audit.id)
+            })
+            .count();
+        let other_tracked_matching = self
+            .standalone_approvals
+            .iter()
+            .enumerate()
+            .filter(|(i, entry)| {
+                *i != index && entry.tool_name == tool_name && entry.raw_reason == raw_reason
+            })
+            .count();
+        if unresolved_matching > other_tracked_matching {
+            let entry = &mut self.standalone_approvals[index];
+            entry.live_request = None;
+            entry.lifecycle = TrackedStandaloneLifecycle::Decided;
+            entry.last_error = None;
+        } else {
+            self.standalone_approvals.remove(index);
+        }
+        true
+    }
+
+    /// Record a `$events/result` failure for an in-flight `Submitting` standalone
+    /// approval without overwriting already-settled terminal states.
+    pub(super) fn fail_standalone_approval(&mut self, event_id: &str, error: &ClientError) -> bool {
+        let Some(entry) = self
+            .standalone_approvals
+            .iter_mut()
+            .find(|entry| entry.approval_id == event_id)
+        else {
+            return false;
+        };
+        if !matches!(
+            entry.lifecycle,
+            TrackedStandaloneLifecycle::Active(StandaloneApprovalState::Submitting { .. })
+        ) {
+            return false;
+        }
+        let message = sanitize_plain_text(&error.to_string(), MAX_STANDALONE_ERROR_BYTES);
+        entry.last_error = (!message.is_empty()).then_some(message);
+        let stale = entry.generation != self.generation
+            || entry
+                .live_request
+                .as_ref()
+                .is_none_or(|request| request.client_id != self.client_id)
+            || matches!(error, ClientError::Protocol(_));
+        if stale {
+            entry.live_request = None;
+            entry.lifecycle =
+                TrackedStandaloneLifecycle::Active(StandaloneApprovalState::Unanswerable {
+                    reason: UnanswerableApprovalReason::Stale,
+                });
+        } else if matches!(
+            error,
+            ClientError::ConnectionClosed | ClientError::Transport { .. }
+        ) {
+            entry.live_request = None;
+            entry.lifecycle =
+                TrackedStandaloneLifecycle::Active(StandaloneApprovalState::Unanswerable {
+                    reason: UnanswerableApprovalReason::Offline,
+                });
+        } else {
+            entry.lifecycle = TrackedStandaloneLifecycle::Active(StandaloneApprovalState::Pending);
+        }
+        true
+    }
+
+    /// Mark live standalone approvals `Offline` on transport disconnect so they
+    /// remain visible with an explicit reason until reconnect turns them `Stale`.
+    pub(super) fn mark_standalone_approvals_offline(&mut self) -> bool {
+        let mut changed = false;
+        for entry in &mut self.standalone_approvals {
+            if entry.is_active_blocking() {
+                entry.live_request = None;
+                entry.lifecycle =
+                    TrackedStandaloneLifecycle::Active(StandaloneApprovalState::Unanswerable {
+                        reason: UnanswerableApprovalReason::Offline,
+                    });
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Extract undismissed standalone approvals, dismissed durable audit IDs, and
+    /// unresolved audit metadata for a replacement bridge, marking live entries
+    /// `Offline` until `replace_generation`.
+    pub(super) fn take_carried_standalone_approvals(&mut self) -> CarriedStandaloneApprovals {
+        self.mark_standalone_approvals_offline();
+        self.standalone_approvals
+            .retain(|entry| !matches!(entry.lifecycle, TrackedStandaloneLifecycle::Decided));
+        let dismissed_audits = std::mem::take(&mut self.dismissed_standalone_audits);
+        let unresolved_audits = if self.has_applied_snapshot {
+            let mut carried: Vec<CarriedUnresolvedStandaloneAudit> = self
+                .state
+                .standalone_audits
+                .values()
+                .filter(|audit| {
+                    audit.outcome.is_none() && !dismissed_audits.iter().any(|id| id == &audit.id)
+                })
+                .map(|audit| CarriedUnresolvedStandaloneAudit {
+                    id: audit.id.clone(),
+                    seq: audit.seq,
+                    tool_name: audit.tool_name.clone(),
+                    raw_reason: audit.raw_reason.clone(),
+                })
+                .collect();
+            carried.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+            carried
+        } else {
+            std::mem::take(&mut self.carried_unresolved_standalone_audits)
+                .into_iter()
+                .filter(|audit| !dismissed_audits.iter().any(|id| id == &audit.id))
+                .collect()
+        };
+        CarriedStandaloneApprovals {
+            approvals: std::mem::take(&mut self.standalone_approvals),
+            dismissed_audits,
+            unresolved_audits,
+            pending_dismissed_signatures: std::mem::take(
+                &mut self.pending_dismissed_standalone_signatures,
+            ),
+        }
+    }
+
+    /// Restore carried-over standalone approvals from a replaced bridge's reducer.
+    pub(super) fn carry_standalone_approvals(&mut self, carried: CarriedStandaloneApprovals) {
+        if !carried.approvals.is_empty() {
+            self.standalone_approvals.extend(carried.approvals);
+            self.mark_standalone_approvals_offline();
+        }
+        for audit_id in carried.dismissed_audits {
+            self.record_dismissed_standalone_audit(audit_id);
+        }
+        if !carried.unresolved_audits.is_empty() {
+            self.carried_unresolved_standalone_audits = carried.unresolved_audits;
+        }
+        for (signature, count) in carried.pending_dismissed_signatures {
+            self.record_pending_dismissed_signature(signature.0, signature.1, count);
+        }
+    }
+
+    /// Dismiss one unanswerable standalone approval (either a terminal tracked
+    /// entry or a durable history-only `audit:<asked_id>` record).
+    pub(super) fn dismiss_standalone_approval(&mut self, approval_id: &str) -> bool {
+        if let Some(index) = self
+            .standalone_approvals
+            .iter()
+            .position(|entry| entry.approval_id == approval_id && entry.is_dismissible())
+        {
+            let removed = self
+                .standalone_approvals
+                .remove(index)
+                .expect("checked dismissible standalone approval");
+            // Suppress the newest matching unresolved durable audit that this
+            // carried/cancelled entry was covering so dismissing it does not
+            // immediately expose a duplicate `audit:<asked_id>` card.
+            let remaining_covered = self
+                .standalone_approvals
+                .iter()
+                .filter(|entry| {
+                    entry.tool_name == removed.tool_name && entry.raw_reason == removed.raw_reason
+                })
+                .count();
+            let mut matching_audits: Vec<(String, i64)> = if self.has_applied_snapshot {
+                self.state
+                    .standalone_audits
+                    .values()
+                    .filter(|audit| {
+                        audit.outcome.is_none()
+                            && audit.tool_name == removed.tool_name
+                            && audit.raw_reason == removed.raw_reason
+                            && !self
+                                .dismissed_standalone_audits
+                                .iter()
+                                .any(|id| id == &audit.id)
+                    })
+                    .map(|audit| (audit.id.clone(), audit.seq))
+                    .collect()
+            } else {
+                self.carried_unresolved_standalone_audits
+                    .iter()
+                    .filter(|audit| {
+                        audit.tool_name == removed.tool_name
+                            && audit.raw_reason == removed.raw_reason
+                            && !self
+                                .dismissed_standalone_audits
+                                .iter()
+                                .any(|id| id == &audit.id)
+                    })
+                    .map(|audit| (audit.id.clone(), audit.seq))
+                    .collect()
+            };
+            if matching_audits.len() > remaining_covered {
+                matching_audits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+                let to_dismiss = matching_audits.swap_remove(0).0;
+                self.record_dismissed_standalone_audit(to_dismiss);
+            } else if !self.has_applied_snapshot {
+                self.record_pending_dismissed_signature(removed.tool_name, removed.raw_reason, 1);
+            }
+            return true;
+        }
+        if let Some(audit_id) = approval_id.strip_prefix(STANDALONE_AUDIT_PREFIX) {
+            if audit_id.is_empty() {
+                return false;
+            }
+            let already_dismissed = self
+                .dismissed_standalone_audits
+                .iter()
+                .any(|id| id == audit_id);
+            if already_dismissed {
+                return false;
+            }
+            let exists_unresolved = self
+                .state
+                .standalone_audits
+                .get(audit_id)
+                .is_some_and(|audit| audit.outcome.is_none());
+            // During the pre-snapshot reconnect window `state.standalone_audits`
+            // is empty while the UI still displays cached `audit:<id>` entries;
+            // record the dismissal so it succeeds cleanly and prevents resurrection.
+            if exists_unresolved || self.state.standalone_audits.is_empty() {
+                self.record_dismissed_standalone_audit(audit_id.to_owned());
+                return true;
+            }
+        }
+        false
     }
 
     /// True when at least one live blocking user question is awaiting an answer or retry.
@@ -1549,6 +2329,7 @@ impl HostSessionReducer {
                 number,
                 steps: self.state.max_step,
             }),
+            standalone_approvals: self.projected_standalone_approvals(),
             queue: Vec::new(),
             permission: SessionPermissionState::from_selection(
                 self.permission_selection().cloned(),
@@ -1593,6 +2374,8 @@ struct ProjectionState {
     tool_positions: BTreeMap<String, usize>,
     message_positions: BTreeMap<String, usize>,
     audits: BTreeMap<String, ApprovalAudit>,
+    standalone_audits: BTreeMap<String, StandaloneApprovalAudit>,
+    standalone_decided: BTreeMap<String, String>,
     results: BTreeMap<String, SourcedResult>,
     assistant_stream: Option<AssistantStream>,
     durable_jobs: BTreeMap<String, DurableJobRecord>,
@@ -1614,6 +2397,8 @@ impl ProjectionState {
             tool_positions: BTreeMap::new(),
             message_positions: BTreeMap::new(),
             audits: BTreeMap::new(),
+            standalone_audits: BTreeMap::new(),
+            standalone_decided: BTreeMap::new(),
             results: BTreeMap::new(),
             assistant_stream: None,
             durable_jobs: BTreeMap::new(),
@@ -1625,7 +2410,8 @@ impl ProjectionState {
         &mut self,
         event: DomainEvent,
         live_approvals: &mut BTreeMap<String, ApprovalRequest>,
-    ) {
+    ) -> Option<ResolvedStandaloneAudit> {
+        let mut resolved_standalone = None;
         match event {
             DomainEvent::Ignored => {}
             DomainEvent::Title(title) => self.title = title,
@@ -1702,23 +2488,113 @@ impl ProjectionState {
                     self.recompute_approval(&call_id, live_approvals);
                 }
             }
+            DomainEvent::StandaloneApprovalAsked {
+                seq,
+                id,
+                tool_name,
+                reason,
+            } => self.apply_standalone_approval_asked(seq, id, &tool_name, reason.as_deref()),
             DomainEvent::ApprovalDecided { id, outcome } => {
-                let call_id = self
-                    .audits
-                    .iter()
-                    .find(|(_, audit)| audit.id == id)
-                    .map(|(call_id, _)| call_id.clone());
-                if let Some(call_id) = call_id {
-                    if let Some(audit) = self.audits.get_mut(&call_id) {
-                        audit.outcome = Some(outcome);
-                    }
-                    self.recompute_approval(&call_id, live_approvals);
-                }
+                resolved_standalone = self.apply_approval_decided(id, outcome, live_approvals);
             }
             DomainEvent::JobRegistered(registered) => self.apply_job_registered(*registered),
             DomainEvent::JobSettled(settled) => self.apply_job_settled(*settled),
         }
         self.evict(live_approvals);
+        resolved_standalone
+    }
+
+    fn apply_standalone_approval_asked(
+        &mut self,
+        seq: i64,
+        id: String,
+        tool_name: &str,
+        reason: Option<&str>,
+    ) {
+        let sanitized_tool = sanitize_plain_text(tool_name, MAX_STANDALONE_TOOL_NAME_BYTES);
+        let tool_name = if sanitized_tool.is_empty() {
+            "Host approval".to_owned()
+        } else {
+            sanitized_tool
+        };
+        let sanitized_reason = reason
+            .map(|text| sanitize_plain_text(text, MAX_STANDALONE_REASON_BYTES))
+            .filter(|text| !text.is_empty());
+        let outcome = self.standalone_decided.get(&id).cloned();
+        self.standalone_audits.insert(
+            id.clone(),
+            StandaloneApprovalAudit {
+                id,
+                seq,
+                tool_name,
+                reason: sanitized_reason.as_deref().map(Into::into),
+                raw_reason: sanitized_reason,
+                outcome,
+            },
+        );
+        self.evict_standalone_audits();
+    }
+
+    fn apply_approval_decided(
+        &mut self,
+        id: String,
+        outcome: String,
+        live_approvals: &BTreeMap<String, ApprovalRequest>,
+    ) -> Option<ResolvedStandaloneAudit> {
+        let call_id = self
+            .audits
+            .iter()
+            .find(|(_, audit)| audit.id == id)
+            .map(|(call_id, _)| call_id.clone());
+        if let Some(call_id) = call_id {
+            if let Some(audit) = self.audits.get_mut(&call_id) {
+                audit.outcome = Some(outcome);
+            }
+            self.recompute_approval(&call_id, live_approvals);
+            return None;
+        }
+        if let Some(audit) = self.standalone_audits.get_mut(&id) {
+            let was_unresolved = audit.outcome.is_none();
+            audit.outcome = Some(outcome.clone());
+            return was_unresolved.then(|| ResolvedStandaloneAudit {
+                tool_name: audit.tool_name.clone(),
+                raw_reason: audit.raw_reason.clone(),
+                outcome,
+            });
+        }
+        self.record_standalone_decided(id, outcome);
+        None
+    }
+
+    fn record_standalone_decided(&mut self, id: String, outcome: String) {
+        self.standalone_decided.insert(id, outcome);
+        while self.standalone_decided.len() > STANDALONE_AUDIT_LIMIT * 2 {
+            let Some(oldest) = self.standalone_decided.keys().next().cloned() else {
+                break;
+            };
+            self.standalone_decided.remove(&oldest);
+        }
+    }
+
+    fn evict_standalone_audits(&mut self) {
+        while self.standalone_audits.len() > STANDALONE_AUDIT_LIMIT {
+            // Evict oldest decided audits first so unresolved records survive.
+            let victim = self
+                .standalone_audits
+                .iter()
+                .filter(|(_, audit)| audit.outcome.is_some())
+                .min_by_key(|(_, audit)| audit.seq)
+                .or_else(|| {
+                    self.standalone_audits
+                        .iter()
+                        .min_by_key(|(_, audit)| audit.seq)
+                })
+                .map(|(id, _)| id.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.standalone_audits.remove(&victim);
+        }
     }
 
     fn apply_job_registered(&mut self, event: JobRegisteredEvent) {
@@ -2308,6 +3184,25 @@ impl ProjectionState {
                 .or_insert(older_job);
         }
         self.evict_durable_jobs();
+        // Merge older standalone approval audits without overwriting newer decisions.
+        for (id, outcome) in older.standalone_decided {
+            if let Some(existing) = self.standalone_audits.get_mut(&id) {
+                if existing.outcome.is_none() {
+                    existing.outcome = Some(outcome);
+                }
+            } else if !self.standalone_decided.contains_key(&id) {
+                self.record_standalone_decided(id, outcome);
+            }
+        }
+        for (id, mut older_audit) in older.standalone_audits {
+            if let Some(outcome) = self.standalone_decided.get(&id)
+                && older_audit.outcome.is_none()
+            {
+                older_audit.outcome = Some(outcome.clone());
+            }
+            self.standalone_audits.entry(id).or_insert(older_audit);
+        }
+        self.evict_standalone_audits();
         for (turn, seq) in older.turn_checkpoints {
             self.turn_checkpoints.entry(turn).or_insert(seq);
         }
@@ -2443,6 +3338,22 @@ struct ApprovalAudit {
     ambiguous: bool,
 }
 
+#[derive(Clone)]
+struct StandaloneApprovalAudit {
+    id: String,
+    seq: i64,
+    tool_name: String,
+    reason: Option<SharedText>,
+    raw_reason: Option<String>,
+    outcome: Option<String>,
+}
+
+struct ResolvedStandaloneAudit {
+    tool_name: String,
+    raw_reason: Option<String>,
+    outcome: String,
+}
+
 #[derive(Clone, Copy)]
 struct StepContext {
     turn: Option<u32>,
@@ -2506,6 +3417,12 @@ enum DomainEvent {
         call_id: String,
         tool_name: String,
         reason: Option<SharedText>,
+    },
+    StandaloneApprovalAsked {
+        seq: i64,
+        id: String,
+        tool_name: String,
+        reason: Option<String>,
     },
     ApprovalDecided {
         id: String,
@@ -2726,26 +3643,7 @@ fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent>
             })
         }
         Some("tool/result") => parse_tool_result(event),
-        Some("approval/asked") => {
-            let data = event.get("data").ok_or(ClientError::Protocol(
-                "Approval request omitted its payload",
-            ))?;
-            let Some(call_id) = data.get("callId").and_then(Value::as_str) else {
-                return Ok(DomainEvent::Ignored);
-            };
-            Ok(DomainEvent::ApprovalAsked {
-                id: required_string(data, "id", "Approval request omitted its id")?.to_owned(),
-                call_id: call_id.to_owned(),
-                tool_name: required_string(
-                    data,
-                    "toolName",
-                    "Approval request omitted its tool name",
-                )?
-                .to_owned(),
-                reason: optional_string(data, "reason", "Approval reason was not text")?
-                    .map(Into::into),
-            })
-        }
+        Some("approval/asked") => parse_approval_asked(event),
         Some("approval/decided") => {
             let data = event.get("data").ok_or(ClientError::Protocol(
                 "Approval decision omitted its payload",
@@ -2759,6 +3657,32 @@ fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent>
         Some("job/registered") => parse_job_registered(event),
         Some("job/settled") => parse_job_settled(event),
         _ => Ok(DomainEvent::Ignored),
+    }
+}
+
+fn parse_approval_asked(event: &Value) -> ClientResult<DomainEvent> {
+    let data = event.get("data").ok_or(ClientError::Protocol(
+        "Approval request omitted its payload",
+    ))?;
+    let id = required_string(data, "id", "Approval request omitted its id")?.to_owned();
+    let tool_name =
+        required_string(data, "toolName", "Approval request omitted its tool name")?.to_owned();
+    let reason = optional_string(data, "reason", "Approval reason was not text")?;
+    let call_id = optional_string(data, "callId", "Approval callId was not text")?
+        .filter(|id| !id.is_empty());
+    match call_id {
+        Some(call_id) => Ok(DomainEvent::ApprovalAsked {
+            id,
+            call_id,
+            tool_name,
+            reason: reason.map(Into::into),
+        }),
+        None => Ok(DomainEvent::StandaloneApprovalAsked {
+            seq: event_seq(event)?,
+            id,
+            tool_name,
+            reason,
+        }),
     }
 }
 
@@ -2940,6 +3864,72 @@ fn live_request<'a>(
     });
     let request = candidates.next()?;
     candidates.next().is_none().then_some(request)
+}
+
+fn sanitize_plain_text(text: &str, max_bytes: usize) -> String {
+    let mut normalized = String::new();
+    for part in text.split(|ch: char| ch.is_whitespace() || ch.is_control()) {
+        if part.is_empty() {
+            continue;
+        }
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(part);
+    }
+    if normalized.len() <= max_bytes {
+        return normalized;
+    }
+    let mut boundary = max_bytes;
+    while !normalized.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    normalized.truncate(boundary);
+    normalized.push('…');
+    normalized
+}
+
+fn extract_standalone_tool_name(request: &Value) -> String {
+    request
+        .get("toolName")
+        .and_then(Value::as_str)
+        .map(|name| sanitize_plain_text(name, MAX_STANDALONE_TOOL_NAME_BYTES))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Host approval".to_owned())
+}
+
+fn extract_standalone_raw_reason(request: &Value) -> Option<String> {
+    request
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(|text| sanitize_plain_text(text, MAX_STANDALONE_REASON_BYTES))
+        .filter(|text| !text.is_empty())
+}
+
+fn extract_standalone_display_reason(request: &Value) -> Option<String> {
+    if let Some(display) = request.get("displayReason").and_then(Value::as_object) {
+        if let Some(en) = display
+            .get("en")
+            .and_then(Value::as_str)
+            .map(|text| sanitize_plain_text(text, MAX_STANDALONE_REASON_BYTES))
+            .filter(|text| !text.is_empty())
+        {
+            return Some(en);
+        }
+        let mut keys: Vec<&str> = display.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        for key in keys {
+            if let Some(text) = display
+                .get(key)
+                .and_then(Value::as_str)
+                .map(|text| sanitize_plain_text(text, MAX_STANDALONE_REASON_BYTES))
+                .filter(|text| !text.is_empty())
+            {
+                return Some(text);
+            }
+        }
+    }
+    extract_standalone_raw_reason(request)
 }
 
 fn surface_op(event: &Value) -> ClientResult<SurfaceOp> {
@@ -5777,6 +6767,718 @@ mod tests {
             Some(&PermissionSelection {
                 current_value: "auto".to_owned(),
             })
+        );
+    }
+
+    fn standalone_approval_asked(
+        seq: i64,
+        id: &str,
+        tool_name: &str,
+        reason: Option<&str>,
+    ) -> Value {
+        let mut data = json!({
+            "id": id,
+            "toolName": tool_name,
+        });
+        if let Some(reason) = reason {
+            data["reason"] = json!(reason);
+        }
+        event(seq, "approval/asked", data)
+    }
+
+    fn live_standalone_approval(
+        client_id: &str,
+        event_id: &str,
+        tool_name: &str,
+        reason: Option<&str>,
+        display_reason_en: Option<&str>,
+    ) -> HostEvent {
+        let mut request = json!({ "toolName": tool_name });
+        if let Some(reason) = reason {
+            request["reason"] = json!(reason);
+        }
+        if let Some(display) = display_reason_en {
+            request["displayReason"] = json!({ "en": display });
+        }
+        HostEvent::Approval(ApprovalRequest {
+            client_id: client_id.to_owned(),
+            event_id: event_id.to_owned(),
+            agent_id: "session-1".to_owned(),
+            request,
+        })
+    }
+
+    #[test]
+    fn standalone_live_approval_does_not_fabricate_tool_card_and_dedups_with_durable_asked() {
+        use super::super::ApprovalDockItem;
+
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(&[], -1, None, true, false))
+            .unwrap();
+        reducer.apply(&frame(turn_start(0))).unwrap();
+        reducer
+            .apply(&frame(user(1, "user-1", "run host check")))
+            .unwrap();
+
+        // Live turn: durable `approval/asked` without `callId` arrives before `$events`.
+        reducer
+            .apply(&frame(standalone_approval_asked(
+                2,
+                "ask-1",
+                "mcp_admin",
+                Some("Read host config"),
+            )))
+            .unwrap();
+        assert!(
+            reducer
+                .apply_host_event(live_standalone_approval(
+                    "client-a",
+                    "event-1",
+                    "mcp_admin\n\t\x07",
+                    Some("Read host config"),
+                    Some("Allow\treading\nhost\x07 config"),
+                ))
+                .unwrap()
+        );
+
+        let mut projection = reducer.projection();
+        projection.connection = super::super::ConnectionState::Online;
+        // Must NEVER fabricate a TimelineItem::Tool card.
+        assert_eq!(ids(&projection), ["user:user-1"]);
+        // Durable `approval/asked` + live `$events` must produce ONE entry, not two.
+        assert_eq!(projection.standalone_approvals.len(), 1);
+        let standalone = &projection.standalone_approvals[0];
+        assert_eq!(standalone.approval_id, "event-1");
+        assert_eq!(standalone.live_event_id.as_deref(), Some("event-1"));
+        assert_eq!(standalone.generation, 1);
+        assert_eq!(standalone.tool_name.as_ref(), "mcp_admin");
+        assert_eq!(
+            standalone.reason.as_deref(),
+            Some("Allow reading host config")
+        );
+        assert_eq!(standalone.state, StandaloneApprovalState::Pending);
+        assert_eq!(standalone.last_error, None);
+        assert!(matches!(
+            projection.decision_surface(),
+            Some(ApprovalDockItem::Standalone(ref item)) if item.approval_id == "event-1" && item.state.is_active_blocking()
+        ));
+        assert_eq!(
+            projection.active_turn_header().unwrap().status.as_ref(),
+            "Waiting for approval"
+        );
+        assert!(!reducer.prompt_is_idle());
+
+        // Wrong generation fails closed; current generation transitions to Submitting.
+        assert!(
+            reducer
+                .begin_standalone_approval_submit("event-1", ApprovalDecision::AllowOnce, 99)
+                .is_none()
+        );
+        let submitted = reducer
+            .begin_standalone_approval_submit("event-1", ApprovalDecision::AllowOnce, 1)
+            .expect("live standalone request");
+        assert_eq!(submitted.event_id, "event-1");
+        assert_eq!(submitted.client_id, "client-a");
+        // Duplicate submit while in-flight fails closed.
+        assert!(
+            reducer
+                .begin_standalone_approval_submit("event-1", ApprovalDecision::AllowOnce, 1)
+                .is_none()
+        );
+        let mut submitting_proj = reducer.projection();
+        submitting_proj.connection = super::super::ConnectionState::Online;
+        assert_eq!(
+            submitting_proj.standalone_approvals[0].state,
+            StandaloneApprovalState::Submitting {
+                decision: ApprovalDecision::AllowOnce,
+            }
+        );
+        assert_eq!(
+            submitting_proj
+                .active_turn_header()
+                .unwrap()
+                .status
+                .as_ref(),
+            "Submitting decision"
+        );
+
+        // `$events/result` ack hides the standalone entry immediately without flashing `audit:ask-1`.
+        assert!(reducer.complete_standalone_approval("event-1"));
+        assert_eq!(reducer.projection().standalone_approvals, []);
+
+        // Matching `approval/decided` clears the durable audit cleanly too.
+        reducer
+            .apply(&frame(approval_decided(3, "ask-1", "allowed-once")))
+            .unwrap();
+        assert_eq!(reducer.projection().standalone_approvals, []);
+        assert_eq!(ids(&reducer.projection()), ["user:user-1"]);
+    }
+
+    #[test]
+    fn standalone_live_before_durable_asked_deduplicates_cleanly() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(&[], -1, None, true, false))
+            .unwrap();
+        assert!(
+            reducer
+                .apply_host_event(live_standalone_approval(
+                    "client-a",
+                    "event-2",
+                    "bash",
+                    Some("Check disk"),
+                    None,
+                ))
+                .unwrap()
+        );
+        reducer
+            .apply(&frame(standalone_approval_asked(
+                0,
+                "ask-2",
+                "bash",
+                Some("Check disk"),
+            )))
+            .unwrap();
+        let reverse = reducer.projection();
+        assert_eq!(reverse.standalone_approvals.len(), 1);
+        assert_eq!(reverse.standalone_approvals[0].approval_id, "event-2");
+        assert_eq!(
+            reverse.standalone_approvals[0].state,
+            StandaloneApprovalState::Pending
+        );
+    }
+
+    #[test]
+    fn standalone_history_only_and_reconnect_become_stale_never_fuzzily_rearmed() {
+        let mut reducer = reducer();
+        // History-only unresolved durable `approval/asked` (no live `$events`).
+        reducer
+            .apply(&snapshot(
+                &[
+                    user(0, "user-1", "prompt"),
+                    standalone_approval_asked(1, "ask-hist", "bash", Some("Old escalation")),
+                ],
+                1,
+                None,
+                false,
+                false,
+            ))
+            .unwrap();
+
+        let history_proj = reducer.projection();
+        assert_eq!(ids(&history_proj), ["user:user-1"]);
+        assert_eq!(history_proj.standalone_approvals.len(), 1);
+        let hist = &history_proj.standalone_approvals[0];
+        assert_eq!(hist.approval_id, "audit:ask-hist");
+        assert_eq!(hist.live_event_id, None);
+        assert_eq!(hist.generation, 0);
+        assert_eq!(hist.tool_name.as_ref(), "bash");
+        assert_eq!(hist.reason.as_deref(), Some("Old escalation"));
+        assert_eq!(
+            hist.state,
+            StandaloneApprovalState::Unanswerable {
+                reason: UnanswerableApprovalReason::Stale,
+            }
+        );
+        assert!(
+            reducer
+                .begin_standalone_approval_submit("audit:ask-hist", ApprovalDecision::AllowOnce, 1)
+                .is_none(),
+            "durable history-only audit must never be answerable"
+        );
+        assert!(reducer.dismiss_standalone_approval("audit:ask-hist"));
+        assert_eq!(reducer.projection().standalone_approvals, []);
+
+        // Live approval in gen 1 becomes Stale on reconnect (gen 2) and never re-arms.
+        reducer
+            .apply(&frame(standalone_approval_asked(
+                2,
+                "ask-live",
+                "mcp_tool",
+                Some("Run query"),
+            )))
+            .unwrap();
+        assert!(
+            reducer
+                .apply_host_event(live_standalone_approval(
+                    "client-a",
+                    "event-1",
+                    "mcp_tool",
+                    Some("Run query"),
+                    None,
+                ))
+                .unwrap()
+        );
+        assert_eq!(reducer.projection().standalone_approvals.len(), 1);
+        assert_eq!(
+            reducer.projection().standalone_approvals[0].state,
+            StandaloneApprovalState::Pending
+        );
+
+        reducer.replace_generation(2, "client-b");
+        // Snapshot replay after reconnect still contains unresolved `ask-live`.
+        reducer
+            .apply(&snapshot(
+                &[
+                    user(0, "user-1", "prompt"),
+                    standalone_approval_asked(1, "ask-hist", "bash", Some("Old escalation")),
+                    standalone_approval_asked(2, "ask-live", "mcp_tool", Some("Run query")),
+                ],
+                2,
+                None,
+                false,
+                false,
+            ))
+            .unwrap();
+
+        let after_reconnect = reducer.projection();
+        // `ask-hist` stays dismissed; `event-1` is Stale and covers `ask-live` (no duplicate).
+        assert_eq!(after_reconnect.standalone_approvals.len(), 1);
+        let stale = &after_reconnect.standalone_approvals[0];
+        assert_eq!(stale.approval_id, "event-1");
+        assert_eq!(stale.live_event_id, None);
+        assert_eq!(
+            stale.state,
+            StandaloneApprovalState::Unanswerable {
+                reason: UnanswerableApprovalReason::Stale,
+            }
+        );
+        assert!(
+            reducer
+                .begin_standalone_approval_submit("event-1", ApprovalDecision::AllowOnce, 1)
+                .is_none()
+        );
+        assert!(
+            reducer
+                .begin_standalone_approval_submit("event-1", ApprovalDecision::AllowOnce, 2)
+                .is_none()
+        );
+
+        // Dismissing the stale carried entry also suppresses the matching durable `ask-live`.
+        assert!(reducer.dismiss_standalone_approval("event-1"));
+        assert_eq!(reducer.projection().standalone_approvals, []);
+    }
+
+    #[test]
+    fn standalone_approval_cancelled_offline_and_decided_transitions() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(&[], -1, None, true, false))
+            .unwrap();
+
+        // 1) Cancelled via HostEvent::Cancelled stays visible with explicit reason until Dismiss.
+        reducer
+            .apply(&frame(standalone_approval_asked(
+                0,
+                "ask-cancel",
+                "bash",
+                Some("Need approval"),
+            )))
+            .unwrap();
+        assert!(
+            reducer
+                .apply_host_event(live_standalone_approval(
+                    "client-a",
+                    "ev-cancel",
+                    "bash",
+                    Some("Need approval"),
+                    None,
+                ))
+                .unwrap()
+        );
+        assert!(
+            reducer
+                .apply_host_event(HostEvent::Cancelled {
+                    event_id: "ev-cancel".to_owned(),
+                })
+                .unwrap()
+        );
+        // Host also appends `approval/decided("cancelled")`; card remains dismissible.
+        reducer
+            .apply(&frame(approval_decided(1, "ask-cancel", "cancelled")))
+            .unwrap();
+        let cancelled = reducer.projection();
+        assert_eq!(cancelled.standalone_approvals.len(), 1);
+        assert_eq!(
+            cancelled.standalone_approvals[0].state,
+            StandaloneApprovalState::Unanswerable {
+                reason: UnanswerableApprovalReason::Cancelled,
+            }
+        );
+        assert_eq!(cancelled.standalone_approvals[0].live_event_id, None);
+        assert!(
+            reducer
+                .begin_standalone_approval_submit("ev-cancel", ApprovalDecision::AllowOnce, 1)
+                .is_none()
+        );
+        assert!(reducer.dismiss_standalone_approval("ev-cancel"));
+        assert_eq!(reducer.projection().standalone_approvals, []);
+
+        // 2) Durable `approval/decided("allowed-once")` clears matching live entries cleanly.
+        reducer
+            .apply(&frame(standalone_approval_asked(
+                2,
+                "ask-decided",
+                "mcp_write",
+                Some("Write record"),
+            )))
+            .unwrap();
+        assert!(
+            reducer
+                .apply_host_event(live_standalone_approval(
+                    "client-a",
+                    "ev-decided",
+                    "mcp_write",
+                    Some("Write record"),
+                    None,
+                ))
+                .unwrap()
+        );
+        assert_eq!(reducer.projection().standalone_approvals.len(), 1);
+        reducer
+            .apply(&frame(approval_decided(3, "ask-decided", "allowed-once")))
+            .unwrap();
+        assert_eq!(reducer.projection().standalone_approvals, []);
+
+        // 3) Offline marks live standalone approvals unanswerable with `Offline`.
+        assert!(
+            reducer
+                .apply_host_event(live_standalone_approval(
+                    "client-a",
+                    "ev-offline",
+                    "bash",
+                    Some("Offline check"),
+                    None,
+                ))
+                .unwrap()
+        );
+        assert!(reducer.mark_standalone_approvals_offline());
+        let offline = reducer.projection();
+        assert_eq!(offline.standalone_approvals.len(), 1);
+        assert_eq!(
+            offline.standalone_approvals[0].state,
+            StandaloneApprovalState::Unanswerable {
+                reason: UnanswerableApprovalReason::Offline,
+            }
+        );
+        assert_eq!(offline.standalone_approvals[0].live_event_id, None);
+        assert!(reducer.dismiss_standalone_approval("ev-offline"));
+    }
+
+    #[test]
+    fn standalone_approval_capacity_overflow_fails_closed_visibly() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(&[], -1, None, true, false))
+            .unwrap();
+        for index in 0..LIVE_APPROVAL_LIMIT {
+            assert!(
+                reducer
+                    .apply_host_event(live_standalone_approval(
+                        "client-a",
+                        &format!("ev-cap-{index}"),
+                        "bash",
+                        Some(&format!("req {index}")),
+                        None,
+                    ))
+                    .unwrap()
+            );
+        }
+        assert!(
+            reducer
+                .apply_host_event(live_standalone_approval(
+                    "client-a",
+                    "ev-cap-overflow",
+                    "bash",
+                    Some("overflow"),
+                    None,
+                ))
+                .is_err()
+        );
+        assert!(reducer.approval_overflow);
+        let overflowed = reducer.projection();
+        assert_eq!(overflowed.standalone_approvals.len(), LIVE_APPROVAL_LIMIT);
+        assert!(overflowed.standalone_approvals.iter().all(|item| {
+            item.live_event_id.is_none()
+                && item.state
+                    == StandaloneApprovalState::Unanswerable {
+                        reason: UnanswerableApprovalReason::CapacityExceeded,
+                    }
+        }));
+        assert!(
+            reducer
+                .begin_standalone_approval_submit("ev-cap-0", ApprovalDecision::AllowOnce, 1)
+                .is_none()
+        );
+        assert!(reducer.dismiss_standalone_approval("ev-cap-0"));
+    }
+
+    #[test]
+    fn standalone_approval_duplicate_signature_decided_before_ack_does_not_leak_placeholder() {
+        let mut reducer = reducer();
+        // Start with an earlier unresolved audit of the same signature that the user
+        // already dismissed, so it must never inflate unresolved counts.
+        reducer
+            .apply(&snapshot(
+                &[standalone_approval_asked(
+                    0,
+                    "ask-old",
+                    "bash",
+                    Some("Run check"),
+                )],
+                0,
+                None,
+                true,
+                false,
+            ))
+            .unwrap();
+        assert!(reducer.dismiss_standalone_approval("audit:ask-old"));
+        assert_eq!(reducer.projection().standalone_approvals, []);
+
+        // Two identical `(tool_name, raw_reason)` live standalone approvals arrive.
+        reducer
+            .apply(&frame(standalone_approval_asked(
+                1,
+                "ask-1",
+                "bash",
+                Some("Run check"),
+            )))
+            .unwrap();
+        assert!(
+            reducer
+                .apply_host_event(live_standalone_approval(
+                    "client-a",
+                    "ev-1",
+                    "bash",
+                    Some("Run check"),
+                    None,
+                ))
+                .unwrap()
+        );
+        reducer
+            .apply(&frame(standalone_approval_asked(
+                2,
+                "ask-2",
+                "bash",
+                Some("Run check"),
+            )))
+            .unwrap();
+        assert!(
+            reducer
+                .apply_host_event(live_standalone_approval(
+                    "client-a",
+                    "ev-2",
+                    "bash",
+                    Some("Run check"),
+                    None,
+                ))
+                .unwrap()
+        );
+        assert_eq!(reducer.projection().standalone_approvals.len(), 2);
+
+        // Submit `ev-1`, then `approval/decided(ask-1)` arrives BEFORE `ApprovalAnswered(ev-1)`.
+        assert!(
+            reducer
+                .begin_standalone_approval_submit("ev-1", ApprovalDecision::AllowOnce, 1)
+                .is_some()
+        );
+        reducer
+            .apply(&frame(approval_decided(3, "ask-1", "allowed-once")))
+            .unwrap();
+        assert!(reducer.complete_standalone_approval("ev-1"));
+
+        // `ev-1` must be removed outright (no leaked `Decided` placeholder), leaving
+        // only `ev-2` cleanly `Pending`.
+        assert_eq!(reducer.standalone_approvals.len(), 1);
+        assert_eq!(reducer.standalone_approvals[0].approval_id, "ev-2");
+        let after_first = reducer.projection();
+        assert_eq!(after_first.standalone_approvals.len(), 1);
+        assert_eq!(after_first.standalone_approvals[0].approval_id, "ev-2");
+        assert_eq!(
+            after_first.standalone_approvals[0].state,
+            StandaloneApprovalState::Pending
+        );
+
+        // Submit `ev-2`, complete before `approval/decided(ask-2)`, then settle `ask-2`.
+        assert!(
+            reducer
+                .begin_standalone_approval_submit("ev-2", ApprovalDecision::Reject, 1)
+                .is_some()
+        );
+        assert!(reducer.complete_standalone_approval("ev-2"));
+        assert_eq!(reducer.projection().standalone_approvals, []);
+        reducer
+            .apply(&frame(approval_decided(4, "ask-2", "rejected")))
+            .unwrap();
+        assert!(reducer.standalone_approvals.is_empty());
+        assert_eq!(reducer.projection().standalone_approvals, []);
+    }
+
+    #[test]
+    fn standalone_approval_snapshot_prunes_decided_placeholders_against_dismissed_and_live() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(
+                &[
+                    standalone_approval_asked(0, "ask-old", "bash", Some("Run check")),
+                    standalone_approval_asked(1, "ask-3", "bash", Some("Run check")),
+                ],
+                1,
+                None,
+                true,
+                false,
+            ))
+            .unwrap();
+        assert!(reducer.dismiss_standalone_approval("audit:ask-old"));
+        assert!(
+            reducer
+                .apply_host_event(live_standalone_approval(
+                    "client-a",
+                    "ev-3",
+                    "bash",
+                    Some("Run check"),
+                    None,
+                ))
+                .unwrap()
+        );
+        assert!(
+            reducer
+                .begin_standalone_approval_submit("ev-3", ApprovalDecision::AllowOnce, 1)
+                .is_some()
+        );
+        assert!(reducer.complete_standalone_approval("ev-3"));
+        assert_eq!(reducer.standalone_approvals.len(), 1);
+        assert!(
+            reducer
+                .apply_host_event(live_standalone_approval(
+                    "client-a",
+                    "ev-4",
+                    "bash",
+                    Some("Run check"),
+                    None,
+                ))
+                .unwrap()
+        );
+        reducer
+            .apply(&snapshot(
+                &[
+                    standalone_approval_asked(0, "ask-old", "bash", Some("Run check")),
+                    standalone_approval_asked(1, "ask-3", "bash", Some("Run check")),
+                ],
+                1,
+                None,
+                true,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(reducer.standalone_approvals.len(), 1);
+        assert_eq!(reducer.standalone_approvals[0].approval_id, "ev-4");
+    }
+
+    #[test]
+    fn standalone_approval_reconnect_window_dismiss_prevents_resurrection_and_clears_live_request()
+    {
+        let mut reducer_1 = reducer();
+        reducer_1
+            .apply(&snapshot(
+                &[
+                    standalone_approval_asked(0, "ask-hist", "bash", Some("History ask")),
+                    standalone_approval_asked(1, "ask-live", "mcp_admin", Some("Live ask")),
+                ],
+                1,
+                None,
+                true,
+                false,
+            ))
+            .unwrap();
+        assert!(
+            reducer_1
+                .apply_host_event(live_standalone_approval(
+                    "client-a",
+                    "ev-live",
+                    "mcp_admin",
+                    Some("Live ask"),
+                    None,
+                ))
+                .unwrap()
+        );
+        // Live standalone approval whose durable `approval/asked` had not yet arrived on bridge 1.
+        assert!(
+            reducer_1
+                .apply_host_event(live_standalone_approval(
+                    "client-a",
+                    "ev-no-audit",
+                    "mcp_sync",
+                    Some("Sync state"),
+                    None,
+                ))
+                .unwrap()
+        );
+        // Submitting + transport failure must clear `live_request` strictly.
+        assert!(
+            reducer_1
+                .begin_standalone_approval_submit("ev-no-audit", ApprovalDecision::AllowOnce, 1)
+                .is_some()
+        );
+        assert!(reducer_1.fail_standalone_approval("ev-no-audit", &ClientError::ConnectionClosed));
+        assert!(
+            reducer_1
+                .standalone_approvals
+                .iter()
+                .find(|entry| entry.approval_id == "ev-no-audit")
+                .is_some_and(|entry| entry.live_request.is_none())
+        );
+
+        let carried = reducer_1.take_carried_standalone_approvals();
+        assert!(
+            carried
+                .approvals
+                .iter()
+                .all(|entry| entry.live_request.is_none())
+        );
+
+        let mut reducer_2 = HostSessionReducer::new(session_key(), 2, "client-b");
+        reducer_2.carry_standalone_approvals(carried);
+
+        // Pre-snapshot reconnect window (`state.standalone_audits` is still empty):
+        // dismiss both carried Offline entries and the cached `audit:ask-hist`.
+        assert!(reducer_2.dismiss_standalone_approval("ev-live"));
+        assert!(reducer_2.dismiss_standalone_approval("ev-no-audit"));
+        assert!(reducer_2.dismiss_standalone_approval("audit:ask-hist"));
+        assert!(!reducer_2.dismiss_standalone_approval("audit:ask-hist"));
+
+        // Reconnect snapshot replays all three unresolved durable audits; none may resurrect.
+        reducer_2
+            .apply(&snapshot(
+                &[
+                    standalone_approval_asked(0, "ask-hist", "bash", Some("History ask")),
+                    standalone_approval_asked(1, "ask-live", "mcp_admin", Some("Live ask")),
+                    standalone_approval_asked(2, "ask-late", "mcp_sync", Some("Sync state")),
+                ],
+                2,
+                None,
+                false,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(reducer_2.projection().standalone_approvals, []);
+
+        // Pending signature suppression was consumed once on snapshot, so a later
+        // unrelated durable ask with the same signature is NOT suppressed.
+        reducer_2
+            .apply(&frame(standalone_approval_asked(
+                3,
+                "ask-future",
+                "mcp_sync",
+                Some("Sync state"),
+            )))
+            .unwrap();
+        let future = reducer_2.projection();
+        assert_eq!(future.standalone_approvals.len(), 1);
+        assert_eq!(
+            future.standalone_approvals[0].approval_id,
+            "audit:ask-future"
         );
     }
 }

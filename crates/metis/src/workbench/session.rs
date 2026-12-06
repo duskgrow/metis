@@ -42,7 +42,7 @@ use gpui_kit::{
 };
 
 use super::{
-    focus::{FocusIntent, FocusReducer, FocusScope, FocusTarget, FocusTopology},
+    focus::{ApprovalFocus, FocusIntent, FocusReducer, FocusScope, FocusTarget, FocusTopology},
     history::{
         ApprovalDecision, DIFF_ENTRY_ITEM_ID, FocusAnchor, MainView, NavigationSnapshot,
         NavigationState, Region,
@@ -253,6 +253,92 @@ pub(super) enum ApprovalState {
     Decided(ApprovalDecision),
     #[allow(dead_code)] // Supplied by Host projections.
     Stale,
+}
+
+/// Explicit reason why a standalone (callId-less) Host approval cannot be
+/// answered; surfaced so the dock never communicates unanswerability by gray alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum UnanswerableApprovalReason {
+    /// Connection is offline; answering is blocked and reconnect turns it stale.
+    Offline,
+    /// Host withdrew the live approval (`HostEvent::Cancelled`).
+    Cancelled,
+    /// Generation changed, session reconnected, or durable `approval/asked`
+    /// has no active live `$events` handle in this generation.
+    Stale,
+    /// Live approval tracking reached `LIVE_APPROVAL_LIMIT` and failed closed.
+    CapacityExceeded,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StandaloneApprovalState {
+    Pending,
+    Submitting { decision: ApprovalDecision },
+    Unanswerable { reason: UnanswerableApprovalReason },
+}
+
+impl StandaloneApprovalState {
+    pub(super) const fn is_answerable(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    /// True while the active turn is awaiting or submitting a live standalone approval.
+    pub(super) const fn is_active_blocking(self) -> bool {
+        matches!(self, Self::Pending | Self::Submitting { .. })
+    }
+
+    /// True when the entry is unanswerable and may be dismissed locally.
+    pub(super) const fn is_dismissible(self) -> bool {
+        matches!(self, Self::Unanswerable { .. })
+    }
+}
+
+/// Host approval without a `callId`, modeled independently so the Workbench
+/// never fabricates a `TimelineItem::Tool` card.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct StandaloneApprovalProjection {
+    /// Gateway `event_id` for live `$events` requests, or `audit:<asked_id>`
+    /// for durable history-only `approval/asked` records.
+    pub(super) approval_id: String,
+    /// Live `$events` correlation id ONLY while answerable/in-flight in the
+    /// current generation; `None` for durable-only, overflowed, or terminal entries.
+    #[allow(dead_code)] // Inspected by reducer/bridge tests and protocol assertions.
+    pub(super) live_event_id: Option<String>,
+    /// Live connection generation (`0` for durable history-only records).
+    pub(super) generation: u64,
+    pub(super) tool_name: SharedText,
+    pub(super) reason: Option<SharedText>,
+    pub(super) state: StandaloneApprovalState,
+    pub(super) last_error: Option<String>,
+}
+
+/// Unified unresolved approval item surfaced by `SessionProjection::decision_surface()`,
+/// keeping `ToolCallProjection` untouched while modeling standalone approvals cleanly.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum ApprovalDockItem {
+    ToolCall(ToolCallProjection),
+    Standalone(StandaloneApprovalProjection),
+}
+
+impl ApprovalDockItem {
+    pub(super) fn focus_target(&self) -> ApprovalFocus {
+        match self {
+            Self::ToolCall(call) => ApprovalFocus::ToolCall(call.key.call_id.clone()),
+            Self::Standalone(approval) => ApprovalFocus::Standalone(approval.approval_id.clone()),
+        }
+    }
+
+    /// Stable focus/region item id for `FocusTopology` and `FocusAnchor`.
+    pub(super) fn focus_item_id(&self) -> String {
+        self.focus_target().item_id()
+    }
+
+    pub(super) fn blocks_composer(&self) -> bool {
+        match self {
+            Self::ToolCall(_) => true,
+            Self::Standalone(approval) => approval.state.is_active_blocking(),
+        }
+    }
 }
 
 pub(super) type SharedText = Rc<str>;
@@ -546,6 +632,8 @@ pub(super) struct SessionProjection {
     /// Turn heading.
     pub(super) turns: Rc<Vec<TurnSpan>>,
     pub(super) active_turn: Option<ActiveTurn>,
+    /// Standalone (callId-less) Host approvals tracked independently of `items`.
+    pub(super) standalone_approvals: Vec<StandaloneApprovalProjection>,
     pub(super) queue: Vec<QueueItemProjection>,
     pub(super) permission: SessionPermissionState,
     pub(super) models: Rc<Vec<CatalogModel>>,
@@ -557,21 +645,40 @@ pub(super) struct SessionProjection {
 }
 
 impl SessionProjection {
-    /// The unresolved decision surface: pending, submitting, or expired. A
-    /// stale card stays visible so the dock can explain why it is disabled;
-    /// it also keeps dispatch blocked until the Host replaces the call.
-    pub(super) fn decision_surface(&self) -> Option<&ToolCallProjection> {
-        self.items.iter().find_map(|item| match item {
+    /// The unresolved decision surface: active tool-call or standalone approvals
+    /// first, then any stale/unanswerable approval so the dock can explain why it
+    /// is disabled or let the user dismiss it.
+    pub(super) fn decision_surface(&self) -> Option<ApprovalDockItem> {
+        if let Some(call) = self.items.iter().find_map(|item| match item {
             TimelineItem::Tool(call)
                 if matches!(
                     call.approval,
-                    ApprovalState::Pending | ApprovalState::Submitting | ApprovalState::Stale
+                    ApprovalState::Pending | ApprovalState::Submitting
                 ) =>
             {
                 Some(call)
             }
             _ => None,
-        })
+        }) {
+            return Some(ApprovalDockItem::ToolCall(call.clone()));
+        }
+        if let Some(standalone) = self
+            .standalone_approvals
+            .iter()
+            .find(|approval| approval.state.is_active_blocking())
+        {
+            return Some(ApprovalDockItem::Standalone(standalone.clone()));
+        }
+        if let Some(call) = self.items.iter().find_map(|item| match item {
+            TimelineItem::Tool(call) if matches!(call.approval, ApprovalState::Stale) => Some(call),
+            _ => None,
+        }) {
+            return Some(ApprovalDockItem::ToolCall(call.clone()));
+        }
+        self.standalone_approvals
+            .first()
+            .cloned()
+            .map(ApprovalDockItem::Standalone)
     }
 
     fn active_turn_items(&self) -> Option<&[TimelineItem]> {
@@ -615,6 +722,16 @@ impl SessionProjection {
                 ApprovalState::Submitting => "Submitting decision",
                 ApprovalState::Pending => "Waiting for approval",
                 _ => return None,
+            }
+        } else if let Some(standalone) = self
+            .standalone_approvals
+            .iter()
+            .find(|approval| approval.state.is_active_blocking())
+        {
+            match standalone.state {
+                StandaloneApprovalState::Submitting { .. } => "Submitting decision",
+                StandaloneApprovalState::Pending => "Waiting for approval",
+                StandaloneApprovalState::Unanswerable { .. } => return None,
             }
         } else if self.execution == ExecutionState::Running
             || self.active_turn_items().is_some_and(|items| {
@@ -712,6 +829,18 @@ pub(super) enum SessionIntent {
         decision: ApprovalDecision,
         generation: u64,
     },
+    /// Answer a live standalone (callId-less) Host approval via `$events/result`.
+    StandaloneApproval {
+        session: SessionKey,
+        approval_id: String,
+        decision: ApprovalDecision,
+        generation: u64,
+    },
+    /// Dismiss a terminal/unanswerable standalone Host approval locally.
+    DismissStandaloneApproval {
+        session: SessionKey,
+        approval_id: String,
+    },
     /// Request cancellation of the Session's active turn (`keepInbox: true`).
     /// `Recorded` only means the command was queued; the Host's `TurnEnd` owns
     /// the execution state.
@@ -806,9 +935,9 @@ impl MainViewController {
         let mut focus = FocusReducer::new(topology.clone());
         let initial_anchor = session.decision_surface().map_or_else(
             || navigation.focus().clone(),
-            |call| {
+            |item| {
                 FocusAnchor::new(MainView::Session(session.key.clone()), Region::Approval)
-                    .with_item(call.key.call_id.clone())
+                    .with_item(item.focus_item_id())
             },
         );
         let pending_focus = Some(focus.restore(topology, initial_anchor.clone()));
@@ -826,11 +955,8 @@ impl MainViewController {
         session: Option<&SessionProjection>,
         question: Option<&UserQuestionProjection>,
     ) -> FocusTopology {
-        let approval = session.and_then(|session| {
-            session
-                .decision_surface()
-                .map(|call| call.key.call_id.clone())
-        });
+        let approval =
+            session.and_then(|session| session.decision_surface().map(|item| item.focus_target()));
         let question_id = question.map(|question| question.event_id.clone());
         let has_queue = session.is_some_and(|session| !session.queue.is_empty());
         FocusTopology::new(view.clone(), approval, question_id, has_queue)
@@ -2301,6 +2427,59 @@ impl Workbench {
         }
     }
 
+    pub(super) fn sync_host_session_if_dirty(
+        &mut self,
+        session: &SessionKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.host.is_some() {
+            self.drain_session(session, window, cx);
+        }
+    }
+
+    pub(super) fn after_standalone_approval_dismissed(
+        &mut self,
+        session: &SessionKey,
+        approval_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.host.is_some() {
+            self.drain_session(session, window, cx);
+            let awaiting_snapshot = self.host.as_ref().is_some_and(|host| {
+                host.sessions
+                    .borrow()
+                    .get(session)
+                    .is_some_and(|active| !active.bridge.has_snapshot())
+            });
+            if !awaiting_snapshot {
+                return;
+            }
+        }
+        // In preview/test mode (no Host) or during a pre-snapshot reconnect window
+        // (where `drain_session` intentionally withholds un-snapshotted bridge
+        // projections), remove the dismissed card from the cached projection now
+        // so it leaves the dock immediately without waiting for snapshot arrival.
+        let mut updated = self.projection.clone();
+        let mut removed = false;
+        if let Some(proj) = updated
+            .sessions
+            .iter_mut()
+            .find(|item| &item.key == session)
+            && let Some(pos) = proj
+                .standalone_approvals
+                .iter()
+                .position(|entry| entry.approval_id == approval_id && entry.state.is_dismissible())
+        {
+            proj.standalone_approvals.remove(pos);
+            removed = true;
+        }
+        if removed {
+            self.replace_projection(updated, Some(session), window, cx);
+        }
+    }
+
     fn sync_user_question_view(
         &mut self,
         session: &SessionKey,
@@ -2828,7 +3007,9 @@ impl Workbench {
             let is_running = session.execution == ExecutionState::Running
                 || session.prompt_pending
                 || session.active_turn_header().is_some();
-            let has_approval = session.decision_surface().is_some();
+            let has_approval = session
+                .decision_surface()
+                .is_some_and(|item| item.blocks_composer());
             let has_question = self
                 .active_user_question_for(&session.key)
                 .is_some_and(|question| question.lifecycle.blocks_composer());
@@ -3863,6 +4044,13 @@ impl Workbench {
 
         let focus_header_after_close = self.close_stale_host_menu(&projection, window, cx);
         let previous_session = self.source_session().cloned();
+        let previous_approval = self
+            .current_projection()
+            .and_then(SessionProjection::decision_surface);
+        let approval_had_focus = self
+            .composer
+            .as_ref()
+            .is_some_and(|composer| composer.read(cx).approval_owns_focus(window, cx));
         let question_had_focus = self
             .composer
             .as_ref()
@@ -3968,11 +4156,24 @@ impl Workbench {
             } else {
                 let had_pending = controller.pending_focus.is_some();
                 self.apply_pending_focus(window, cx);
-                // If native focus was still inside a disappearing QuestionDock before the
-                // deferred focus-in notification landed, restore focus to Composer cleanly.
+                let standalone_approval_disappeared = match (
+                    previous_approval.as_ref(),
+                    self.current_projection()
+                        .and_then(SessionProjection::decision_surface),
+                ) {
+                    (
+                        Some(ApprovalDockItem::Standalone(prev)),
+                        Some(ApprovalDockItem::Standalone(curr)),
+                    ) => prev.approval_id != curr.approval_id,
+                    (Some(ApprovalDockItem::Standalone(_)), _) => true,
+                    _ => false,
+                };
+                // If native focus was still inside a disappearing QuestionDock or
+                // standalone ApprovalDock before deferred focus-in landed, restore
+                // focus to Composer cleanly.
                 if !had_pending
-                    && question_had_focus
-                    && self.current_user_question().is_none()
+                    && ((question_had_focus && self.current_user_question().is_none())
+                        || (approval_had_focus && standalone_approval_disappeared))
                     && let Some(composer) = &self.composer
                 {
                     composer.read(cx).input_focus(cx).focus(window, cx);
@@ -5110,5 +5311,293 @@ mod host_access_tests {
         // Tiny viewports must clamp at 0 instead of inflating upward past the visible Sheet body.
         assert!((super::sheet_body_height(200., 42., 0., 42.) - 116.).abs() < f32::EPSILON);
         assert!(super::sheet_body_height(80., 42., 16., 42.).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn standalone_approval_heading_differentiates_submitting_decisions_and_unanswerable_never_blocks_lru()
+     {
+        use super::{
+            ApprovalDecision, ApprovalDockItem, StandaloneApprovalProjection,
+            StandaloneApprovalState, UnanswerableApprovalReason, approval_dock,
+        };
+
+        assert_eq!(
+            approval_dock::standalone_heading(StandaloneApprovalState::Submitting {
+                decision: ApprovalDecision::AllowOnce,
+            }),
+            "Approval request · Allowing…"
+        );
+        assert_eq!(
+            approval_dock::standalone_heading(StandaloneApprovalState::Submitting {
+                decision: ApprovalDecision::Reject,
+            }),
+            "Approval request · Rejecting…"
+        );
+        let unanswerable = ApprovalDockItem::Standalone(StandaloneApprovalProjection {
+            approval_id: "audit:ask-stale".to_owned(),
+            live_event_id: None,
+            generation: 0,
+            tool_name: "bash".into(),
+            reason: None,
+            state: StandaloneApprovalState::Unanswerable {
+                reason: UnanswerableApprovalReason::Stale,
+            },
+            last_error: None,
+        });
+        assert!(!unanswerable.blocks_composer());
+        let pending = ApprovalDockItem::Standalone(StandaloneApprovalProjection {
+            approval_id: "ev-live".to_owned(),
+            live_event_id: Some("ev-live".to_owned()),
+            generation: 1,
+            tool_name: "bash".into(),
+            reason: None,
+            state: StandaloneApprovalState::Pending,
+            last_error: None,
+        });
+        assert!(pending.blocks_composer());
+    }
+
+    struct OfflineReconnectStandaloneFixture {
+        key: crate::workbench::identity::SessionKey,
+        snapshot_frame: serde_json::Value,
+        offline_session: super::SessionProjection,
+        bridge_2: std::rc::Rc<std::cell::RefCell<super::host_bridge::HostSessionBridge>>,
+        tx_2: tokio::sync::mpsc::Sender<metis::session_transport::TransportEvent>,
+        _command_rx_2: tokio::sync::mpsc::Receiver<metis::session_transport::TransportCommand>,
+    }
+
+    fn reconnect_standalone_snapshot(session_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "snapshot",
+            "header": {
+                "version": 4,
+                "id": session_id,
+                "createdAt": 0,
+                "cwd": "/workspace",
+                "isSeeded": false,
+            },
+            "cursor": 1,
+            "hasMore": false,
+            "records": [
+                {
+                    "type": "event",
+                    "event": {
+                        "seq": 0,
+                        "type": "approval/asked",
+                        "ts": 0,
+                        "data": { "id": "ask-hist", "toolName": "bash", "reason": "History ask" }
+                    }
+                },
+                {
+                    "type": "event",
+                    "event": {
+                        "seq": 1,
+                        "type": "approval/asked",
+                        "ts": 1,
+                        "data": { "id": "ask-live", "toolName": "mcp_admin", "reason": "Live ask" }
+                    }
+                }
+            ],
+            "projections": {
+                "asOfSeq": 1,
+                "values": {
+                    "title": "Reconnect session",
+                    "sessionListMetadata": { "blank": false, "lastPromptAt": null }
+                }
+            },
+            "assistantStream": { "revision": 0 }
+        })
+    }
+
+    fn seed_offline_standalone_reconnect_fixture() -> OfflineReconnectStandaloneFixture {
+        use std::{cell::RefCell, rc::Rc};
+
+        use metis::{
+            client::{ApprovalRequest, HostEvent},
+            session_transport::TransportEvent,
+        };
+        use serde_json::json;
+        use tokio::sync::mpsc;
+
+        use super::{
+            StandaloneApprovalState, UnanswerableApprovalReason, host_bridge::HostSessionBridge,
+            local_host::follow_bridge_from_previous,
+        };
+        use crate::workbench::identity::{ProjectKey, SessionKey, WorktreeKey};
+
+        let key = SessionKey {
+            worktree: WorktreeKey {
+                project: ProjectKey {
+                    host_id: "local".to_owned(),
+                    project_id: "proj-1".to_owned(),
+                },
+                worktree_id: "/workspace".to_owned(),
+            },
+            session_id: "session-reconnect-dismiss".to_owned(),
+        };
+        let snapshot_frame = reconnect_standalone_snapshot(&key.session_id);
+        let (commands_1, _rx_1) = mpsc::channel(4);
+        let (tx_1, events_1) = mpsc::channel(8);
+        let mut bridge_1 =
+            HostSessionBridge::new(key.clone(), "Project".to_owned(), 0, commands_1, events_1);
+        tx_1.try_send(TransportEvent::Connected {
+            client_id: "client-1".to_owned(),
+        })
+        .unwrap();
+        tx_1.try_send(TransportEvent::FollowFrame(snapshot_frame.clone()))
+            .unwrap();
+        tx_1.try_send(TransportEvent::Host(HostEvent::Approval(ApprovalRequest {
+            client_id: "client-1".to_owned(),
+            event_id: "ev-live".to_owned(),
+            agent_id: key.session_id.clone(),
+            request: json!({ "toolName": "mcp_admin", "reason": "Live ask" }),
+        })))
+        .unwrap();
+        let _ = bridge_1.poll().expect("online projection");
+        tx_1.try_send(TransportEvent::Closed { reason: None })
+            .unwrap();
+        let offline_session = bridge_1.poll().expect("offline cached projection");
+        assert_eq!(offline_session.standalone_approvals.len(), 2);
+        assert_eq!(
+            offline_session.standalone_approvals[0].state,
+            StandaloneApprovalState::Unanswerable {
+                reason: UnanswerableApprovalReason::Offline,
+            }
+        );
+
+        let (commands_2, command_rx_2) = mpsc::channel(4);
+        let (tx_2, events_2) = mpsc::channel(8);
+        let bridge_2 = Rc::new(RefCell::new(follow_bridge_from_previous(
+            Some(&mut bridge_1),
+            key.clone(),
+            "Project".to_owned(),
+            1,
+            commands_2,
+            events_2,
+        )));
+        assert!(!bridge_2.borrow().has_snapshot());
+
+        OfflineReconnectStandaloneFixture {
+            key,
+            snapshot_frame,
+            offline_session,
+            bridge_2,
+            tx_2,
+            _command_rx_2: command_rx_2,
+        }
+    }
+
+    fn settle_visual(cx: &mut gpui_kit::VisualTestContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn standalone_approval_reconnect_window_dismiss_clears_ui_immediately_and_survives_snapshot(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use gpui_kit::{
+            AppContext as _, Bounds, Point, VisualTestContext, WindowBounds, WindowOptions,
+            base::Root, px, size, test::TestWindowExt as _,
+        };
+        use metis::session_transport::TransportEvent;
+
+        use super::{ConnectionState, EffectHandler, Workbench, WorkbenchProjection};
+
+        let fixture = seed_offline_standalone_reconnect_fixture();
+        let effects_bridge = Rc::clone(&fixture.bridge_2);
+        let effects: EffectHandler = Rc::new(RefCell::new(move |intent| {
+            effects_bridge.borrow_mut().record(intent)
+        }));
+        let cached = WorkbenchProjection {
+            sessions: vec![fixture.offline_session],
+        };
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            let (window, view) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1200.), px(800.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let view = cx.new(|cx| Workbench::new(cached, &effects, 1.0, window, cx));
+                    view.update(cx, |this, cx| this.mount(window, cx));
+                    view
+                },
+            )
+            .expect("open reconnect dismiss test window");
+            (window.downcast::<Root>().expect("Base Root"), view)
+        });
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        settle_visual(&mut cx);
+
+        // Dismiss carried Offline entry and cached `audit:ask-hist` before snapshot.
+        cx.update(|window, cx| window.click("approval-dismiss-standalone-ev-live", cx));
+        settle_visual(&mut cx);
+        view.read_with(&cx, |view, _| {
+            let approvals = &view
+                .projection
+                .session(&fixture.key)
+                .unwrap()
+                .standalone_approvals;
+            assert_eq!(approvals.len(), 1);
+            assert_eq!(approvals[0].approval_id, "audit:ask-hist");
+        });
+
+        cx.update(|window, cx| window.click("approval-dismiss-standalone-audit:ask-hist", cx));
+        settle_visual(&mut cx);
+        view.read_with(&cx, |view, _| {
+            assert_eq!(
+                view.projection
+                    .session(&fixture.key)
+                    .unwrap()
+                    .standalone_approvals,
+                []
+            );
+        });
+
+        // Reconnect snapshot replays unresolved durable audits; neither may resurrect.
+        fixture
+            .tx_2
+            .try_send(TransportEvent::Connected {
+                client_id: "client-2".to_owned(),
+            })
+            .unwrap();
+        fixture
+            .tx_2
+            .try_send(TransportEvent::FollowFrame(fixture.snapshot_frame))
+            .unwrap();
+        let mut active_connection = ConnectionState::Offline;
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let mut bridge = fixture.bridge_2.borrow_mut();
+                view.drain_bridge_for_test(
+                    &fixture.key,
+                    &mut active_connection,
+                    &mut bridge,
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle_visual(&mut cx);
+        assert!(fixture.bridge_2.borrow().has_snapshot());
+        view.read_with(&cx, |view, _| {
+            let session = view.projection.session(&fixture.key).unwrap();
+            assert_eq!(session.connection, ConnectionState::Online);
+            assert_eq!(session.standalone_approvals, []);
+        });
     }
 }

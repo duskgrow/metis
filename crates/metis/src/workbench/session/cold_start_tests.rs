@@ -4845,3 +4845,133 @@ fn permission_presets_real_host_loads_catalog_switches_preset_and_syncs_projecti
         })
     });
 }
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn standalone_approval_real_host_workbench_dock_allow_and_reject(cx: &mut TestAppContext) {
+    use super::StandaloneApprovalState;
+
+    let directory = TestDirectory::new("standalone-approval-workbench");
+    let approval_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/metis-host/test/approval-fixture.js");
+    let config = model_fixture_config_with_plugins(
+        &directory,
+        "metis-model-reasoning",
+        "metis-shared",
+        &[("metis-approval-fixture", approval_fixture)],
+    );
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+
+    wait_for(&mut cx, "Host models ready for standalone approval", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.models.len() == 2)
+        })
+    });
+
+    let composer = view.read_with(&cx, |view, _| view.composer.clone().expect("Composer"));
+    let input = composer.read_with(&cx, super::composer::Composer::input_state);
+
+    for (turn_index, (prompt, button_prefix)) in [
+        (
+            "METIS_TEST_APPROVAL allow-once-check",
+            "approval-allow-standalone-",
+        ),
+        (
+            "METIS_TEST_APPROVAL reject-check",
+            "approval-reject-standalone-",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        render(&mut cx);
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.set_value(prompt, window, cx));
+        });
+        render(&mut cx);
+        cx.update(|window, cx| window.click("composer-submit", cx));
+
+        // 1. Wait for the live callId-less approval to project into ApprovalDock without
+        //    fabricating a ToolCall card or duplicating the durable `approval/asked` entry.
+        wait_for(&mut cx, "live standalone approval projected", |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection().is_some_and(|session| {
+                    session.standalone_approvals.len() == 1
+                        && session.standalone_approvals[0].state == StandaloneApprovalState::Pending
+                })
+            })
+        });
+
+        let approval_id = view.read_with(&cx, |view, _| {
+            let session = view.current_projection().expect("current Session");
+            assert_eq!(
+                session.standalone_approvals.len(),
+                1,
+                "turn {turn_index}: live standalone approval must not duplicate durable approval/asked"
+            );
+            assert!(
+                session
+                    .items
+                    .iter()
+                    .all(|item| !matches!(item, TimelineItem::Tool(_))),
+                "turn {turn_index}: standalone approval must never fabricate a TimelineItem::Tool card"
+            );
+            let approval = &session.standalone_approvals[0];
+            assert_eq!(approval.tool_name.as_ref(), "bash");
+            assert_eq!(
+                approval.reason.as_deref(),
+                Some("Metis integration test approval")
+            );
+            approval.approval_id.clone()
+        });
+
+        let dock_id = format!("approval-dock-standalone-{approval_id}");
+        let action_button_id = format!("{button_prefix}{approval_id}");
+
+        render(&mut cx);
+        cx.update(|window, cx| {
+            assert!(window.find(dock_id.clone()).visible());
+            assert!(
+                !test_support::texts(window)
+                    .iter()
+                    .any(|item| item.text().contains("View tool call")),
+                "turn {turn_index}: standalone ApprovalDock must not render View tool call"
+            );
+            assert_ne!(window.find(action_button_id.clone()).disabled(), Some(true));
+            window.click(action_button_id.clone(), cx);
+        });
+
+        // 2. Real Host resolves the approval, emits `approval/decided`, clears the dock,
+        //    and lets the turn settle instead of hanging.
+        let expected_resolutions = turn_index + 1;
+        wait_for(
+            &mut cx,
+            "real Host settles standalone approval and clears dock",
+            |cx| {
+                render(cx);
+                let dock_gone = cx.update(|window, _| window.try_find(dock_id.clone()).is_none());
+                let host_settled = view.read_with(cx, |view, _| {
+                    let resolved_count = view.host.as_ref().map_or(0, |host| {
+                        host.local
+                            .runtime()
+                            .output_snapshot()
+                            .matches("[metis-test] approval resolved")
+                            .count()
+                    });
+                    let projection_clean = view.current_projection().is_some_and(|session| {
+                        session.standalone_approvals.is_empty()
+                            && session.execution != ExecutionState::Running
+                            && session
+                                .items
+                                .iter()
+                                .all(|item| !matches!(item, TimelineItem::Tool(_)))
+                    });
+                    resolved_count >= expected_resolutions && projection_clean
+                });
+                dock_gone && host_settled
+            },
+        );
+    }
+}

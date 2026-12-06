@@ -539,7 +539,9 @@ impl ActiveHost {
                 | SessionIntent::RemoveQueued { session, .. }
                 | SessionIntent::SteerQueued { session, .. }
                 | SessionIntent::Cancel { session, .. }
-                | SessionIntent::CancelAndClearQueue { session, .. } => session,
+                | SessionIntent::CancelAndClearQueue { session, .. }
+                | SessionIntent::StandaloneApproval { session, .. }
+                | SessionIntent::DismissStandaloneApproval { session, .. } => session,
                 SessionIntent::Approval { call, .. } => &call.session,
                 SessionIntent::GitDiff { origin, .. } => origin,
             };
@@ -645,6 +647,7 @@ pub(super) fn follow_bridge_from_previous(
     let mut bridge =
         HostSessionBridge::new(key, project_title, previous_generation, commands, events);
     if let Some(previous) = previous {
+        bridge.carry_standalone_approvals_from(previous);
         bridge.carry_user_questions_from(previous);
         bridge.carry_job_outputs_from(previous);
     }

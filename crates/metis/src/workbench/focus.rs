@@ -2,20 +2,42 @@
 
 use super::history::{FocusAnchor, MainView, Region};
 
+pub(super) const STANDALONE_APPROVAL_FOCUS_PREFIX: &str = "standalone:";
+
+/// Distinguishes a Timeline-backed `ToolCall` approval (whose disappearance
+/// falls back to its `ToolSummary`) from a standalone `callId`-less approval
+/// (which has no `ToolSummary` and must fall back to `Region::Composer`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum ApprovalFocus {
+    ToolCall(String),
+    Standalone(String),
+}
+
+impl ApprovalFocus {
+    pub(super) fn item_id(&self) -> String {
+        match self {
+            Self::ToolCall(call_id) => call_id.clone(),
+            Self::Standalone(approval_id) => {
+                format!("{STANDALONE_APPROVAL_FOCUS_PREFIX}{approval_id}")
+            }
+        }
+    }
+}
+
 /// The Shell always has horizontal Navigation/Main siblings. `regions` are the
 /// ordered vertical siblings inside Main; item-level controls stay item IDs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct FocusTopology {
     view: MainView,
     regions: Vec<Region>,
-    approval: Option<String>,
+    approval: Option<ApprovalFocus>,
     question: Option<String>,
 }
 
 impl FocusTopology {
     pub(super) fn new(
         view: MainView,
-        approval: Option<String>,
+        approval: Option<ApprovalFocus>,
         question: Option<String>,
         has_queue: bool,
     ) -> Self {
@@ -155,7 +177,7 @@ impl FocusReducer {
         let next = match (movement, self.shell.region) {
             (FocusMove::Right, Region::Navigation) => self.last_active.clone().map_or_else(
                 || default_main_anchor(&self.topology),
-                |anchor| normalize_anchor(&self.topology, anchor),
+                |anchor| normalize_anchor(&self.topology, None, anchor),
             ),
             (FocusMove::Left | FocusMove::Up | FocusMove::Down, Region::Navigation)
             | (FocusMove::Right, _) => return FocusIntent::Noop,
@@ -169,20 +191,24 @@ impl FocusReducer {
     /// Rebuild after content or layout changes. Existing anchors survive when
     /// their region remains visible; content appearing alone never steals focus.
     pub(super) fn rebuild(&mut self, topology: FocusTopology) -> FocusIntent {
+        let previous_approval = self.topology.approval.clone();
         let previous = self.shell.clone();
         self.topology = topology;
-        self.shell = normalize_anchor(&self.topology, previous.clone());
+        self.shell = normalize_anchor(&self.topology, previous_approval.as_ref(), previous.clone());
         self.last_active = self
             .last_active
             .take()
-            .map(|anchor| normalize_anchor(&self.topology, anchor));
+            .map(|anchor| normalize_anchor(&self.topology, previous_approval.as_ref(), anchor));
         if self.last_navigation.view != self.topology.view {
             self.last_navigation = FocusAnchor::new(self.topology.view.clone(), Region::Navigation);
         }
         for overlay in &mut self.overlays {
             if overlay.trigger.scope == FocusScope::Shell {
-                overlay.trigger.anchor =
-                    normalize_anchor(&self.topology, overlay.trigger.anchor.clone());
+                overlay.trigger.anchor = normalize_anchor(
+                    &self.topology,
+                    previous_approval.as_ref(),
+                    overlay.trigger.anchor.clone(),
+                );
             }
         }
 
@@ -197,7 +223,7 @@ impl FocusReducer {
     pub(super) fn restore(&mut self, topology: FocusTopology, anchor: FocusAnchor) -> FocusIntent {
         self.topology = topology;
         self.overlays.clear();
-        let anchor = normalize_anchor(&self.topology, anchor);
+        let anchor = normalize_anchor(&self.topology, None, anchor);
         if self.last_navigation.view != self.topology.view {
             self.last_navigation = FocusAnchor::new(self.topology.view.clone(), Region::Navigation);
         }
@@ -205,7 +231,7 @@ impl FocusReducer {
             self.last_active
                 .take()
                 .filter(|last| last.view == self.topology.view)
-                .map(|last| normalize_anchor(&self.topology, last))
+                .map(|last| normalize_anchor(&self.topology, None, last))
         } else {
             Some(anchor.clone())
         };
@@ -270,9 +296,14 @@ impl FocusReducer {
         };
         let region = self.topology.regions[target];
         let item_id = match region {
-            Region::Approval => self.topology.approval.clone(),
+            Region::Approval => self.topology.approval.as_ref().map(ApprovalFocus::item_id),
             Region::Question => self.topology.question.clone(),
-            Region::Timeline if self.shell.region == Region::Approval => self.shell.item_id.clone(),
+            Region::Timeline if self.shell.region == Region::Approval => {
+                match self.topology.approval.as_ref() {
+                    Some(ApprovalFocus::ToolCall(_)) => self.shell.item_id.clone(),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         self.move_shell(FocusAnchor {
@@ -313,15 +344,20 @@ fn default_main_anchor(topology: &FocusTopology) -> FocusAnchor {
     match &topology.view {
         MainView::Session(_) => topology.approval.as_ref().map_or_else(
             || FocusAnchor::new(topology.view.clone(), Region::Composer),
-            |call_id| {
-                FocusAnchor::new(topology.view.clone(), Region::Approval).with_item(call_id.clone())
+            |approval| {
+                FocusAnchor::new(topology.view.clone(), Region::Approval)
+                    .with_item(approval.item_id())
             },
         ),
         MainView::Subagent { .. } => FocusAnchor::new(topology.view.clone(), Region::SourceHeader),
     }
 }
 
-fn normalize_anchor(topology: &FocusTopology, mut anchor: FocusAnchor) -> FocusAnchor {
+fn normalize_anchor(
+    topology: &FocusTopology,
+    previous_approval: Option<&ApprovalFocus>,
+    mut anchor: FocusAnchor,
+) -> FocusAnchor {
     if anchor.view != topology.view {
         return default_main_anchor(topology);
     }
@@ -332,14 +368,37 @@ fn normalize_anchor(topology: &FocusTopology, mut anchor: FocusAnchor) -> FocusA
     if matches!(topology.view, MainView::Session(_)) {
         match anchor.region {
             Region::Approval => {
-                if let Some(call_id) = &topology.approval
-                    && anchor
+                if let Some(current_approval) = &topology.approval {
+                    let current_id = current_approval.item_id();
+                    if anchor
                         .item_id
                         .as_ref()
-                        .is_none_or(|current| current == call_id)
-                {
-                    anchor.item_id = Some(call_id.clone());
-                    return anchor;
+                        .is_none_or(|current| current == &current_id)
+                    {
+                        anchor.item_id = Some(current_id);
+                        return anchor;
+                    }
+                }
+                let was_standalone = match previous_approval {
+                    Some(ApprovalFocus::Standalone(_))
+                        if anchor.item_id.is_none()
+                            || anchor.item_id.as_deref()
+                                == previous_approval.map(ApprovalFocus::item_id).as_deref() =>
+                    {
+                        true
+                    }
+                    Some(ApprovalFocus::ToolCall(call_id))
+                        if anchor.item_id.as_deref() == Some(call_id.as_str()) =>
+                    {
+                        false
+                    }
+                    _ => anchor
+                        .item_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with(STANDALONE_APPROVAL_FOCUS_PREFIX)),
+                };
+                if was_standalone {
+                    return FocusAnchor::new(topology.view.clone(), Region::Composer);
                 }
                 return FocusAnchor {
                     view: topology.view.clone(),
@@ -437,11 +496,19 @@ mod tests {
         assert_eq!(focus.reduce(FocusMove::Right), FocusIntent::Noop);
     }
 
+    fn tool_approval(id: &str) -> ApprovalFocus {
+        ApprovalFocus::ToolCall(id.to_owned())
+    }
+
+    fn standalone_approval(id: &str) -> ApprovalFocus {
+        ApprovalFocus::Standalone(id.to_owned())
+    }
+
     #[test]
     fn session_orders_approval_and_queue_and_uses_stable_tool_identity() {
         let topology = FocusTopology::new(
             session_view("session"),
-            Some("call-1".to_owned()),
+            Some(tool_approval("call-1")),
             None,
             true,
         );
@@ -555,7 +622,8 @@ mod tests {
         expect_focus(focus.reduce(FocusMove::Right));
         assert_shell(focus.shell_anchor(), Region::Composer, None);
 
-        let with_approval = FocusTopology::new(view.clone(), Some("call-1".to_owned()), None, true);
+        let with_approval =
+            FocusTopology::new(view.clone(), Some(tool_approval("call-1")), None, true);
         assert_eq!(focus.rebuild(with_approval.clone()), FocusIntent::Noop);
         assert_shell(focus.shell_anchor(), Region::Composer, None);
 
@@ -569,7 +637,7 @@ mod tests {
 
         let first_visit = FocusReducer::new(FocusTopology::new(
             view,
-            Some("call-2".to_owned()),
+            Some(tool_approval("call-2")),
             None,
             false,
         ));
@@ -579,7 +647,7 @@ mod tests {
     #[test]
     fn disappeared_approval_uses_tool_summary_and_queue_uses_composer() {
         let view = session_view("session");
-        let with_both = FocusTopology::new(view.clone(), Some("call-1".to_owned()), None, true);
+        let with_both = FocusTopology::new(view.clone(), Some(tool_approval("call-1")), None, true);
         let without_both = FocusTopology::new(view, None, None, false);
         let mut focus = FocusReducer::new(with_both.clone());
         expect_focus(focus.reduce(FocusMove::Right));
@@ -599,7 +667,7 @@ mod tests {
     fn hidden_last_active_is_repaired_before_navigation_returns_to_main() {
         let view = session_view("session");
         let with_approval =
-            FocusTopology::new(view.clone(), Some("call-1".to_owned()), None, false);
+            FocusTopology::new(view.clone(), Some(tool_approval("call-1")), None, false);
         let mut focus = FocusReducer::new(with_approval);
         expect_focus(focus.reduce(FocusMove::Right));
         expect_focus(focus.reduce(FocusMove::Left));
@@ -659,7 +727,7 @@ mod tests {
     fn rebuilding_under_overlay_preserves_scope_and_repairs_return_anchor() {
         let view = session_view("session");
         let with_approval =
-            FocusTopology::new(view.clone(), Some("call-1".to_owned()), None, false);
+            FocusTopology::new(view.clone(), Some(tool_approval("call-1")), None, false);
         let mut focus = FocusReducer::new(with_approval);
         expect_focus(focus.reduce(FocusMove::Right));
         expect_focus(focus.open_overlay("approval-actions", None));
@@ -720,7 +788,7 @@ mod tests {
         let base = FocusTopology::new(view.clone(), None, None, false);
         let with_both = FocusTopology::new(
             view.clone(),
-            Some("call-1".to_owned()),
+            Some(tool_approval("call-1")),
             Some("evt-1".to_owned()),
             true,
         );
@@ -760,5 +828,85 @@ mod tests {
         let target = expect_focus(focus.rebuild(base));
         assert_eq!(target.scope, FocusScope::Shell);
         assert_shell(&target.anchor, Region::Composer, None);
+    }
+
+    #[test]
+    fn standalone_approval_never_steals_focus_and_disappearance_restores_composer() {
+        let view = session_view("session");
+        let base = FocusTopology::new(view.clone(), None, None, false);
+        let with_standalone =
+            FocusTopology::new(view.clone(), Some(standalone_approval("ev-1")), None, false);
+        let with_next =
+            FocusTopology::new(view.clone(), Some(standalone_approval("ev-2")), None, false);
+
+        // Asynchronous arrival must never steal focus from Composer (STA-06).
+        let mut focus = FocusReducer::new(base.clone());
+        expect_focus(focus.reduce(FocusMove::Right));
+        assert_shell(focus.shell_anchor(), Region::Composer, None);
+        assert_eq!(focus.rebuild(with_standalone.clone()), FocusIntent::Noop);
+        assert_shell(focus.shell_anchor(), Region::Composer, None);
+
+        // Moving up reaches the standalone approval, and moving up again to Timeline
+        // does not carry a bogus standalone id into Timeline.
+        assert_shell(
+            &expect_focus(focus.reduce(FocusMove::Up)).anchor,
+            Region::Approval,
+            Some("standalone:ev-1"),
+        );
+        assert_shell(
+            &expect_focus(focus.reduce(FocusMove::Up)).anchor,
+            Region::Timeline,
+            None,
+        );
+        assert_shell(
+            &expect_focus(focus.reduce(FocusMove::Down)).anchor,
+            Region::Approval,
+            Some("standalone:ev-1"),
+        );
+
+        // Disappearing while focused restores Composer (not Timeline).
+        let target = expect_focus(focus.rebuild(base.clone()));
+        assert_eq!(target.scope, FocusScope::Shell);
+        assert_shell(&target.anchor, Region::Composer, None);
+
+        // Replacing ev-1 with ev-2 while ev-1 was focused also falls back to Composer.
+        let mut replacing = FocusReducer::new(with_standalone.clone());
+        expect_focus(replacing.reduce(FocusMove::Right));
+        assert_shell(
+            replacing.shell_anchor(),
+            Region::Approval,
+            Some("standalone:ev-1"),
+        );
+        let target = expect_focus(replacing.rebuild(with_next));
+        assert_shell(&target.anchor, Region::Composer, None);
+
+        // Hidden last_active and overlay return anchors repair to Composer too.
+        let mut under_overlay = FocusReducer::new(with_standalone);
+        expect_focus(under_overlay.reduce(FocusMove::Right));
+        expect_focus(under_overlay.open_overlay("approval-menu", None));
+        assert_eq!(under_overlay.rebuild(base), FocusIntent::Noop);
+        let restore = match under_overlay.escape() {
+            FocusIntent::CloseOverlay { restore, .. } => restore,
+            other => panic!("expected close intent, got {other:?}"),
+        };
+        assert_eq!(restore.scope, FocusScope::Shell);
+        assert_shell(&restore.anchor, Region::Composer, None);
+
+        // A tool call whose raw callId happens to start with "standalone:" still
+        // falls back to its ToolSummary in Timeline.
+        let tricky_call = FocusTopology::new(
+            view.clone(),
+            Some(tool_approval("standalone:tricky-call")),
+            None,
+            false,
+        );
+        let mut tricky = FocusReducer::new(tricky_call);
+        expect_focus(tricky.reduce(FocusMove::Right));
+        let target = expect_focus(tricky.rebuild(FocusTopology::new(view, None, None, false)));
+        assert_shell(
+            &target.anchor,
+            Region::Timeline,
+            Some("standalone:tricky-call"),
+        );
     }
 }

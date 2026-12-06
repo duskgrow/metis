@@ -152,6 +152,7 @@ pub(super) fn session_projection(id: &str) -> SessionProjection {
             number: 1,
             steps: 3,
         }),
+        standalone_approvals: Vec::new(),
         queue: Vec::new(),
         permission: permission_state("workspace-write"),
         models: models(),
