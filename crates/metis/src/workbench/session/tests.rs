@@ -10329,5 +10329,824 @@ fn explicit_queue_remove_transfers_focus_while_host_dequeue_does_not_steal_focus
     });
 }
 
+#[test]
+fn session_permission_state_handles_visibility_custom_unknown_switching_and_risk() {
+    use metis::client::{
+        PERMISSION_PRESET_AUTO, PERMISSION_PRESET_CUSTOM, PERMISSION_PRESET_DANGER_FULL_ACCESS,
+        PermissionSelection,
+    };
+
+    use super::{PermissionCatalogState, SessionPermissionState};
+    use crate::workbench::preview::permission_catalog;
+
+    // Missing `permissions` projection stays hidden even with a Ready catalog.
+    let missing_projection = SessionPermissionState {
+        selection: None,
+        catalog: PermissionCatalogState::Ready(permission_catalog()),
+        pending_preset: None,
+        last_error: None,
+    };
+    assert!(!missing_projection.is_visible());
+    assert!(!missing_projection.can_switch(ConnectionState::Online));
+    assert_eq!(missing_projection.display_name(), None);
+
+    // Unsupported catalog hides the control even when a selection exists.
+    let unsupported = SessionPermissionState {
+        selection: Some(PermissionSelection {
+            current_value: "workspace-write".to_owned(),
+        }),
+        catalog: PermissionCatalogState::Unsupported,
+        pending_preset: None,
+        last_error: None,
+    };
+    assert!(!unsupported.is_visible());
+    assert!(!unsupported.can_switch(ConnectionState::Online));
+
+    // Ready catalog resolves human names, descriptions, and online-only switching.
+    let ready = SessionPermissionState {
+        selection: Some(PermissionSelection {
+            current_value: "workspace-write".to_owned(),
+        }),
+        catalog: PermissionCatalogState::Ready(permission_catalog()),
+        pending_preset: None,
+        last_error: None,
+    };
+    assert!(ready.is_visible());
+    assert!(!ready.is_custom());
+    assert!(!ready.is_unknown_preset());
+    assert_eq!(ready.display_name().as_deref(), Some("Workspace Write"));
+    assert!(ready.description_for("workspace-write").is_some());
+    assert!(ready.can_switch(ConnectionState::Online));
+    assert!(!ready.can_switch(ConnectionState::Offline));
+
+    // Derived `custom` displays read-only while allowing switches to selectable presets.
+    let custom = SessionPermissionState {
+        selection: Some(PermissionSelection {
+            current_value: PERMISSION_PRESET_CUSTOM.to_owned(),
+        }),
+        ..ready.clone()
+    };
+    assert!(custom.is_visible());
+    assert!(custom.is_custom());
+    assert!(!custom.is_unknown_preset());
+    assert_eq!(custom.display_name().as_deref(), Some("Custom"));
+    assert!(!custom.is_selectable(PERMISSION_PRESET_CUSTOM));
+    assert!(custom.is_selectable("read-only"));
+    assert!(custom.can_switch(ConnectionState::Online));
+
+    // Unknown preset falls back gracefully to its raw key while staying switchable.
+    let unknown = SessionPermissionState {
+        selection: Some(PermissionSelection {
+            current_value: "team-future-preset".to_owned(),
+        }),
+        ..ready.clone()
+    };
+    assert!(unknown.is_visible());
+    assert!(!unknown.is_custom());
+    assert!(unknown.is_unknown_preset());
+    assert_eq!(
+        unknown.display_name().as_deref(),
+        Some("team-future-preset")
+    );
+    assert!(unknown.can_switch(ConnectionState::Online));
+
+    // In-flight switch disables duplicate switching while preserving current selection.
+    let switching = SessionPermissionState {
+        pending_preset: Some("read-only".to_owned()),
+        ..ready
+    };
+    assert!(switching.is_switching());
+    assert!(!switching.can_switch(ConnectionState::Online));
+
+    // High-risk confirmation boundary covers `danger-full-access` and live `auto` only.
+    assert!(SessionPermissionState::requires_confirmation(
+        PERMISSION_PRESET_DANGER_FULL_ACCESS
+    ));
+    assert!(SessionPermissionState::requires_confirmation(
+        PERMISSION_PRESET_AUTO
+    ));
+    assert!(!SessionPermissionState::requires_confirmation("read-only"));
+    assert!(!SessionPermissionState::requires_confirmation(
+        "workspace-write"
+    ));
+    assert!(!SessionPermissionState::requires_confirmation(
+        PERMISSION_PRESET_CUSTOM
+    ));
+}
+
+fn permission_preview_with_auto() -> WorkbenchProjection {
+    use metis::client::{PERMISSION_PRESET_AUTO, PermissionCatalog, PermissionPresetOption};
+
+    use super::PermissionCatalogState;
+
+    let mut initial = preview();
+    let base = crate::workbench::preview::permission_catalog();
+    let mut options = base.options.clone();
+    options.push(PermissionPresetOption {
+        value: PERMISSION_PRESET_AUTO.to_owned(),
+        name: "Auto".to_owned(),
+        description: Some("Model-reviewed automatic execution for this session.".to_owned()),
+    });
+    let catalog = Rc::new(PermissionCatalog {
+        default_options: base.default_options.clone(),
+        options,
+        default_preset: "workspace-write".to_owned(),
+    });
+    for sess in &mut initial.sessions {
+        sess.permission.catalog = PermissionCatalogState::Ready(Rc::clone(&catalog));
+    }
+    initial
+}
+
+#[gpui_kit::test]
+fn workbench_permission_request_and_high_risk_confirmation_flow(cx: &mut TestAppContext) {
+    use metis::client::{
+        PERMISSION_PRESET_AUTO, PERMISSION_PRESET_CUSTOM, PERMISSION_PRESET_DANGER_FULL_ACCESS,
+    };
+
+    let initial = permission_preview_with_auto();
+    let (handle, view, intents) = open_preview(cx, initial);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let key_one = session("one");
+    let request = |cx: &mut gpui_kit::VisualTestContext, preset: &str| {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.request_session_permission_preset(
+                    &key_one,
+                    preset.to_owned(),
+                    None,
+                    window,
+                    cx,
+                )
+            })
+        })
+    };
+
+    view.read_with(&cx, |view, _| {
+        let active = view
+            .active_session_projection()
+            .expect("active session projection");
+        assert_eq!(active.permission.current_value(), Some("workspace-write"));
+        assert_eq!(
+            active.permission.display_name().as_deref(),
+            Some("Workspace Write")
+        );
+    });
+
+    // Reserved `custom` is rejected synchronously without emitting an intent or dialog.
+    assert_eq!(
+        request(&mut cx, PERMISSION_PRESET_CUSTOM),
+        EffectResult::Unavailable
+    );
+    assert!(intents.borrow().is_empty());
+
+    // `danger-full-access` opens confirmation without dispatching; cancel aborts cleanly.
+    assert_eq!(
+        request(&mut cx, PERMISSION_PRESET_DANGER_FULL_ACCESS),
+        EffectResult::Recorded
+    );
+    assert!(intents.borrow().is_empty());
+    view.read_with(&cx, |view, _| {
+        let pending = view
+            .pending_permission_confirmation()
+            .expect("danger confirmation open");
+        assert_eq!(pending.preset, PERMISSION_PRESET_DANGER_FULL_ACCESS);
+        assert_eq!(pending.display_name, "Full Access");
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.cancel_pending_permission_confirmation(false, window, cx);
+        });
+    });
+    assert!(intents.borrow().is_empty());
+    view.read_with(&cx, |view, _| {
+        assert!(view.pending_permission_confirmation().is_none());
+    });
+
+    // Live `auto` also requires confirmation; confirming dispatches and marks switching pending.
+    assert_eq!(
+        request(&mut cx, PERMISSION_PRESET_AUTO),
+        EffectResult::Recorded
+    );
+    let confirmed = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.confirm_pending_permission_preset(window, cx)
+        })
+    });
+    assert_eq!(confirmed, EffectResult::Recorded);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::SelectPermissionPreset {
+            session: key_one.clone(),
+            generation: 1,
+            preset: PERMISSION_PRESET_AUTO.to_owned(),
+        }]
+    );
+    view.read_with(&cx, |view, _| {
+        assert!(view.pending_permission_confirmation().is_none());
+        let active = view.active_session_projection().expect("active projection");
+        assert_eq!(
+            active.permission.pending_preset.as_deref(),
+            Some(PERMISSION_PRESET_AUTO)
+        );
+    });
+
+    // Duplicate switch while pending is blocked (`STA-03`).
+    assert_eq!(request(&mut cx, "read-only"), EffectResult::Unavailable);
+}
+
+#[gpui_kit::test]
+fn workbench_permission_low_risk_dispatch_and_stale_confirmation_reconciliation(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::PERMISSION_PRESET_DANGER_FULL_ACCESS;
+
+    let initial = permission_preview_with_auto();
+    let (handle, view, intents) = open_preview(cx, initial.clone());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let key_one = session("one");
+    let key_two = session("two");
+
+    // Low-risk preset (`read-only`) dispatches directly without confirmation.
+    let safe_res = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.request_session_permission_preset(
+                &key_one,
+                "read-only".to_owned(),
+                None,
+                window,
+                cx,
+            )
+        })
+    });
+    assert_eq!(safe_res, EffectResult::Recorded);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::SelectPermissionPreset {
+            session: key_one.clone(),
+            generation: 1,
+            preset: "read-only".to_owned(),
+        }]
+    );
+    view.read_with(&cx, |view, _| {
+        assert!(view.pending_permission_confirmation().is_none());
+    });
+
+    // Switching Session or going Offline invalidates an open high-risk confirmation (fail-closed).
+    replace(&mut cx, &view, initial.clone());
+    let _ = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.request_session_permission_preset(
+                &key_one,
+                PERMISSION_PRESET_DANGER_FULL_ACCESS.to_owned(),
+                None,
+                window,
+                cx,
+            )
+        })
+    });
+    view.read_with(&cx, |view, _| {
+        assert!(view.pending_permission_confirmation().is_some());
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.open_session(key_two.clone(), window, cx);
+        });
+    });
+    view.read_with(&cx, |view, _| {
+        assert!(view.pending_permission_confirmation().is_none());
+    });
+
+    let _ = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.request_session_permission_preset(
+                &key_two,
+                PERMISSION_PRESET_DANGER_FULL_ACCESS.to_owned(),
+                None,
+                window,
+                cx,
+            )
+        })
+    });
+    let mut offline = initial;
+    for sess in &mut offline.sessions {
+        sess.connection = ConnectionState::Offline;
+    }
+    replace(&mut cx, &view, offline);
+    view.read_with(&cx, |view, _| {
+        assert!(view.pending_permission_confirmation().is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn composer_permission_selector_hidden_when_unsupported_or_missing_projection(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::PermissionSelection;
+
+    // 1. Missing `permissions` projection keeps the trigger hidden even with a Ready catalog.
+    let mut missing = permission_preview_with_auto();
+    missing.sessions[0].permission.selection = None;
+    let (handle, view, _) = open_preview(cx, missing);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("permission-preset").is_none(),
+            "permission trigger must stay hidden when permissions projection is absent"
+        );
+    });
+
+    // 2. Unsupported catalog hides the control even when a selection exists.
+    let mut unsupported = permission_preview_with_auto();
+    unsupported.sessions[0].permission.selection = Some(PermissionSelection {
+        current_value: "workspace-write".to_owned(),
+    });
+    unsupported.sessions[0].permission.catalog = PermissionCatalogState::Unsupported;
+    replace(&mut cx, &view, unsupported);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("permission-preset").is_none(),
+            "permission trigger must stay hidden when catalog is Unsupported"
+        );
+    });
+}
+
+fn pick_permission_menu_item(
+    cx: &mut VisualTestContext,
+    permission_focus: &FocusHandle,
+    index: usize,
+) {
+    cx.update(|window, cx| {
+        window.focus(permission_focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.within("popup-menu").click(index, cx);
+    });
+    settle(cx);
+}
+
+#[gpui_kit::test]
+fn composer_permission_selector_interactive_low_risk_dispatch(cx: &mut TestAppContext) {
+    use metis::client::PermissionSelection;
+
+    let initial = permission_preview_with_auto();
+    let (handle, view, intents) = open_preview(cx, initial.clone());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let key_one = session("one");
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("Composer");
+    let permission_focus = composer.read_with(&cx, super::composer::Composer::permission_focus);
+
+    // Trigger renders active preset, marks it checked, and ignores redundant click on active preset.
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.focus(&permission_focus, cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("permission-preset").label(),
+            Some("Permission preset: Workspace Write")
+        );
+        window.press("enter", cx);
+        let menu = window.within("popup-menu");
+        assert_eq!(menu.find(0usize).checked(), Some(false));
+        assert_eq!(menu.find(1usize).checked(), Some(true));
+        assert_eq!(menu.find(2usize).checked(), Some(false));
+        assert_eq!(menu.find(3usize).checked(), Some(false));
+        window.within("popup-menu").click(1usize, cx);
+    });
+    settle(&mut cx);
+    assert!(
+        intents.borrow().is_empty(),
+        "selecting the already-active preset must not dispatch a redundant RPC"
+    );
+
+    // Low-risk switch (`workspace-write` -> `read-only`) dispatches directly without Dialog.
+    pick_permission_menu_item(&mut cx, &permission_focus, 0usize);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::SelectPermissionPreset {
+            session: key_one,
+            generation: 1,
+            preset: "read-only".to_owned(),
+        }]
+    );
+    cx.update(|window, cx| {
+        assert!(!window.has_active_dialog(cx));
+    });
+
+    // Host projection confirmation refreshes trigger label live.
+    let mut after_read_only = initial;
+    after_read_only.sessions[0].permission.selection = Some(PermissionSelection {
+        current_value: "read-only".to_owned(),
+    });
+    replace(&mut cx, &view, after_read_only);
+    cx.update(|window, _| {
+        assert_eq!(
+            window.find("permission-preset").label(),
+            Some("Permission preset: Read Only")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn composer_permission_selector_high_risk_dialog_checkbox_cancel_escape_confirm_and_fail_closed(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::PERMISSION_PRESET_AUTO;
+
+    let initial = permission_preview_with_auto();
+    let (handle, view, intents) = open_preview(cx, initial.clone());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let key_one = session("one");
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("Composer");
+    let permission_focus = composer.read_with(&cx, super::composer::Composer::permission_focus);
+
+    cx.update(|window, _| window.activate_window());
+
+    // 1. `danger-full-access`: opens Dialog with unchecked gate; Cancel closes without dispatch and restores focus.
+    pick_permission_menu_item(&mut cx, &permission_focus, 2usize);
+    assert!(intents.borrow().is_empty());
+    cx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        assert!(window.try_find("permission-confirm-dialog").is_some());
+        assert_eq!(window.find("permission-confirm-ack").checked(), Some(false));
+        assert_eq!(
+            window.find("permission-confirm-submit").disabled(),
+            Some(true)
+        );
+        window.click("permission-confirm-submit", cx);
+        window.press("enter", cx);
+    });
+    settle(&mut cx);
+    assert!(intents.borrow().is_empty());
+    cx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.click("permission-confirm-ack", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("permission-confirm-ack").checked(), Some(true));
+        assert_ne!(
+            window.find("permission-confirm-submit").disabled(),
+            Some(true)
+        );
+        window.click("permission-confirm-cancel", cx);
+    });
+    settle(&mut cx);
+    assert!(intents.borrow().is_empty());
+    cx.update(|window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert!(permission_focus.is_focused(window));
+    });
+
+    // 2. Reopening resets checkbox to unchecked; Escape cancels cleanly and restores focus.
+    pick_permission_menu_item(&mut cx, &permission_focus, 2usize);
+    cx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        assert_eq!(window.find("permission-confirm-ack").checked(), Some(false));
+        assert_eq!(
+            window.find("permission-confirm-submit").disabled(),
+            Some(true)
+        );
+        window.press("escape", cx);
+    });
+    settle(&mut cx);
+    assert!(intents.borrow().is_empty());
+    cx.update(|window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert!(permission_focus.is_focused(window));
+    });
+
+    // 3. Dynamic `auto`: checkbox enables Confirm; confirming dispatches and restores focus.
+    pick_permission_menu_item(&mut cx, &permission_focus, 3usize);
+    cx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        assert_eq!(
+            window.find("permission-confirm-submit").label(),
+            Some("Enable Auto Review")
+        );
+        window.click("permission-confirm-ack", cx);
+        window.render_frame(cx);
+        window.click("permission-confirm-submit", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::SelectPermissionPreset {
+            session: key_one,
+            generation: 1,
+            preset: PERMISSION_PRESET_AUTO.to_owned(),
+        }]
+    );
+    cx.update(|window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert!(permission_focus.is_focused(window));
+    });
+
+    // 4. Fail-closed: going Offline while Dialog is open auto-closes it without dispatching.
+    replace(&mut cx, &view, initial.clone());
+    pick_permission_menu_item(&mut cx, &permission_focus, 2usize);
+    cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+    let mut offline = initial;
+    offline.sessions[0].connection = ConnectionState::Offline;
+    replace(&mut cx, &view, offline);
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(window.find("permission-preset").disabled(), Some(true));
+    });
+    assert_eq!(intents.borrow().len(), 1);
+}
+
+#[gpui_kit::test]
+fn composer_permission_selector_handles_custom_unknown_and_live_sync(cx: &mut TestAppContext) {
+    use metis::client::{
+        PERMISSION_PRESET_CUSTOM, PERMISSION_PRESET_DANGER_FULL_ACCESS, PermissionSelection,
+    };
+
+    let base = permission_preview_with_auto();
+    let key_one = session("one");
+
+    let mut custom_proj = base.clone();
+    custom_proj.sessions[0].permission.selection = Some(PermissionSelection {
+        current_value: PERMISSION_PRESET_CUSTOM.to_owned(),
+    });
+    let (handle, view, intents) = open_preview(cx, custom_proj);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("Composer");
+    let permission_focus = composer.read_with(&cx, super::composer::Composer::permission_focus);
+
+    // `custom` displays read-only, is NOT offered as a target, and allows switching to `workspace-write`.
+    cx.update(|window, cx| {
+        window.activate_window();
+        assert_ne!(window.find("permission-preset").disabled(), Some(true));
+        assert_eq!(
+            window.find("permission-preset").label(),
+            Some("Permission preset: Custom (read-only derived permissions)")
+        );
+        window.focus(&permission_focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let menu = window.within("popup-menu");
+        assert_eq!(
+            menu.find(0usize).label(),
+            Some("Custom permissions active (read-only). Select a preset to replace.")
+        );
+        assert_eq!(menu.find(2usize).checked(), Some(false));
+        assert_eq!(menu.find(3usize).checked(), Some(false));
+        assert!(menu.try_find(6usize).is_none());
+        window.within("popup-menu").click(3usize, cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::SelectPermissionPreset {
+            session: key_one,
+            generation: 1,
+            preset: "workspace-write".to_owned(),
+        }]
+    );
+
+    // Unknown preset displays raw fallback and stays switchable.
+    let mut unknown_proj = base.clone();
+    unknown_proj.sessions[0].permission.selection = Some(PermissionSelection {
+        current_value: "team-future-preset".to_owned(),
+    });
+    replace(&mut cx, &view, unknown_proj);
+    cx.update(|window, _| {
+        assert_ne!(window.find("permission-preset").disabled(), Some(true));
+        assert_eq!(
+            window.find("permission-preset").label(),
+            Some("Permission preset: team-future-preset")
+        );
+    });
+
+    // Cross-client projection update refreshes trigger label live without stealing input focus.
+    let input_focus = composer.read_with(&cx, super::composer::Composer::input_focus);
+    cx.update(|window, cx| {
+        window.focus(&input_focus, cx);
+        window.render_frame(cx);
+        assert!(input_focus.is_focused(window));
+    });
+    let mut synced = base;
+    synced.sessions[0].permission.selection = Some(PermissionSelection {
+        current_value: PERMISSION_PRESET_DANGER_FULL_ACCESS.to_owned(),
+    });
+    replace(&mut cx, &view, synced);
+    cx.update(|window, _| {
+        assert_eq!(
+            window.find("permission-preset").label(),
+            Some("Permission preset: Full Access")
+        );
+        assert!(input_focus.is_focused(window));
+    });
+}
+
+#[gpui_kit::test]
+fn composer_permission_selector_handles_loading_switching_offline_and_failed_retry(
+    cx: &mut TestAppContext,
+) {
+    use std::cell::Cell;
+
+    let base = permission_preview_with_auto();
+    let (handle, view, _) = open_preview(cx, base.clone());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("Composer");
+    let permission_focus = composer.read_with(&cx, super::composer::Composer::permission_focus);
+
+    // Loading catalog disables trigger while preserving current preset fallback.
+    let mut loading_proj = base.clone();
+    loading_proj.sessions[0].permission.catalog = PermissionCatalogState::Loading;
+    replace(&mut cx, &view, loading_proj);
+    cx.update(|window, _| {
+        assert_eq!(window.find("permission-preset").disabled(), Some(true));
+        assert_eq!(
+            window.find("permission-preset").label(),
+            Some("Permission preset: workspace-write, loading options")
+        );
+    });
+
+    // Switching (`pending_preset`) disables trigger and shows switching state.
+    let mut switching_proj = base.clone();
+    switching_proj.sessions[0].permission.pending_preset = Some("read-only".to_owned());
+    replace(&mut cx, &view, switching_proj);
+    cx.update(|window, _| {
+        assert_eq!(window.find("permission-preset").disabled(), Some(true));
+        assert_eq!(
+            window.find("permission-preset").label(),
+            Some("Permission preset: Workspace Write, switching")
+        );
+    });
+
+    // Offline disables trigger with honest offline hint.
+    let mut offline_proj = base.clone();
+    offline_proj.sessions[0].connection = ConnectionState::Offline;
+    replace(&mut cx, &view, offline_proj);
+    cx.update(|window, _| {
+        assert_eq!(window.find("permission-preset").disabled(), Some(true));
+        assert_eq!(
+            window.find("permission-preset").label(),
+            Some("Permission preset: Workspace Write, offline — reconnect to Host to change")
+        );
+    });
+
+    // Failed catalog shows bounded error + retry action without fabricating presets.
+    let retry_calls = Rc::new(Cell::new(0usize));
+    let retry_counter = Rc::clone(&retry_calls);
+    view.update(&mut cx, |view, _| {
+        view.set_permission_catalog_retry_for_test(Some(Rc::new(move || {
+            retry_counter.set(retry_counter.get() + 1);
+        })));
+    });
+    let mut failed_proj = base;
+    failed_proj.sessions[0].permission.catalog =
+        PermissionCatalogState::Failed("Host failed to load permission presets.".to_owned());
+    replace(&mut cx, &view, failed_proj);
+    cx.update(|window, cx| {
+        window.activate_window();
+        assert!(window.try_find("permission-preset-error").is_some());
+        assert!(window.try_find("permission-preset-retry").is_some());
+        assert_ne!(window.find("permission-preset").disabled(), Some(true));
+        window.click("permission-preset-retry", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(retry_calls.get(), 1);
+    cx.update(|window, cx| {
+        window.focus(&permission_focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let menu = window.within("popup-menu");
+        assert_eq!(menu.find(2usize).label(), Some("Retry loading permissions"));
+        assert!(menu.try_find(3usize).is_none());
+        window.within("popup-menu").click(2usize, cx);
+    });
+    settle(&mut cx);
+    assert_eq!(retry_calls.get(), 2);
+}
+
+#[gpui_kit::test]
+fn composer_permission_active_high_risk_preset_with_last_error_is_noop(cx: &mut TestAppContext) {
+    use metis::client::{PERMISSION_PRESET_DANGER_FULL_ACCESS, PermissionSelection};
+
+    let mut initial = permission_preview_with_auto();
+    initial.sessions[0].permission.selection = Some(PermissionSelection {
+        current_value: PERMISSION_PRESET_DANGER_FULL_ACCESS.to_owned(),
+    });
+    initial.sessions[0].permission.last_error =
+        Some("Switching permission preset timed out. Try again.".to_owned());
+
+    let (handle, view, intents) = open_preview(cx, initial);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("Composer");
+    let permission_focus = composer.read_with(&cx, super::composer::Composer::permission_focus);
+
+    cx.update(|window, _| {
+        window.activate_window();
+        assert!(window.try_find("permission-preset-error").is_some());
+        assert!(window.try_find("composer-feedback").is_none());
+    });
+
+    // Clicking the already-active high-risk preset while `last_error` is set must be a no-op
+    // rather than opening a deadlocked confirmation Dialog.
+    pick_permission_menu_item(&mut cx, &permission_focus, 2usize);
+    assert!(intents.borrow().is_empty());
+    view.read_with(&cx, |view, _| {
+        assert!(view.pending_permission_confirmation().is_none());
+    });
+    cx.update(|window, cx| {
+        assert!(!window.has_active_dialog(cx));
+    });
+}
+
+#[gpui_kit::test]
+fn composer_permission_async_catalog_removing_auto_closes_dialog_without_stealing_composer_focus(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::PERMISSION_PRESET_AUTO;
+
+    let initial = permission_preview_with_auto();
+    let (handle, view, intents) = open_preview(cx, initial.clone());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("Composer");
+    let permission_focus = composer.read_with(&cx, super::composer::Composer::permission_focus);
+    let input_focus = composer.read_with(&cx, super::composer::Composer::input_focus);
+
+    cx.update(|window, _| window.activate_window());
+
+    // Open confirmation Dialog for dynamic `auto`.
+    pick_permission_menu_item(&mut cx, &permission_focus, 3usize);
+    cx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+    });
+    view.read_with(&cx, |view, _| {
+        assert_eq!(
+            view.pending_permission_confirmation()
+                .map(|pending| pending.preset.as_str()),
+            Some(PERMISSION_PRESET_AUTO)
+        );
+    });
+
+    // Async Host catalog refresh removes `auto` (no `window` handle available at update site).
+    let without_auto = Rc::new(crate::workbench::preview::permission_catalog());
+    view.update(&mut cx, |view, cx| {
+        view.apply_permission_catalog_to_sessions(
+            &PermissionCatalogState::Ready(Rc::clone(&without_auto)),
+            cx,
+        );
+    });
+    settle(&mut cx);
+
+    view.read_with(&cx, |view, _| {
+        assert!(view.pending_permission_confirmation().is_none());
+    });
+    cx.update(|window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        window.focus(&input_focus, cx);
+        window.render_frame(cx);
+        assert!(input_focus.is_focused(window));
+    });
+
+    // Subsequent streaming `replace_projection` must NOT steal focus from Composer input.
+    let mut streaming = initial;
+    for sess in &mut streaming.sessions {
+        sess.permission.catalog = PermissionCatalogState::Ready(Rc::clone(&without_auto));
+    }
+    Rc::make_mut(&mut streaming.sessions[0].items).push(TimelineItem::Model {
+        id: "stream:permission-focus-check:1".to_owned(),
+        markdown: "Streaming reply chunk".into(),
+    });
+    replace(&mut cx, &view, streaming);
+    cx.update(|window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert!(
+            input_focus.is_focused(window),
+            "streaming projection must not steal Composer input focus after async Dialog close"
+        );
+    });
+    assert!(intents.borrow().is_empty());
+}
+
 #[path = "review_tests.rs"]
 mod review_tests;

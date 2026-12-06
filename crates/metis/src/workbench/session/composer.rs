@@ -8,6 +8,7 @@ use gpui_kit::{
     ScrollHandle, SharedString, Subscription, WeakEntity, Window,
     base::{Disableable as _, TestSupportExt as _},
     component::{
+        Icon, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{InputEvent, Textarea, TextareaState},
         label::Label,
@@ -19,15 +20,16 @@ use gpui_kit::{
 };
 
 use metis::client::{
-    CatalogModel, CatalogProviderFailure, ModelRoute, ModelSelection, PromptMode, QueuePlacement,
+    CatalogModel, CatalogProviderFailure, ModelRoute, ModelSelection, PERMISSION_PRESET_AUTO,
+    PERMISSION_PRESET_CUSTOM, PERMISSION_PRESET_DANGER_FULL_ACCESS, PromptMode, QueuePlacement,
     SessionQueuedItem, UserQuestionOutcome,
 };
 
 use super::{
     ApprovalDecision, ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
-    FocusAnchor, HostQueueSnapshot, MainView, Region, RequestNonceGenerator, SessionIntent,
-    SessionKey, SessionPermissionPolicy, SessionProjection, StatsInput, TimelineItem, ToolCallKey,
-    ToolCallProjection, Workbench, approval_dock,
+    FocusAnchor, HostQueueSnapshot, MainView, PermissionCatalogState, Region,
+    RequestNonceGenerator, SessionIntent, SessionKey, SessionPermissionState, SessionProjection,
+    StatsInput, TimelineItem, ToolCallKey, ToolCallProjection, Workbench, approval_dock,
     host_bridge::{PromptReceipt, QueueUpdateError},
     host_projection::{UserQuestionLifecycle, UserQuestionProjection},
     logical_id,
@@ -118,6 +120,7 @@ struct ComposerSession {
     queue_scroll: ScrollHandle,
     queue_focus: FocusHandle,
     menu_focus: FocusHandle,
+    permission_focus: FocusHandle,
     stats_focus: BTreeMap<StatsDomain, FocusHandle>,
     approval_focus: FocusHandle,
     question_focus: FocusHandle,
@@ -169,7 +172,7 @@ pub(super) struct Composer {
     execution: ExecutionState,
     approval: Option<ToolCallProjection>,
     user_question: Option<UserQuestionProjection>,
-    permission: SessionPermissionPolicy,
+    permission: SessionPermissionState,
     models: Rc<Vec<CatalogModel>>,
     catalog_failures: Rc<Vec<CatalogProviderFailure>>,
     initial_selection: Option<ModelSelection>,
@@ -204,7 +207,7 @@ impl Composer {
             execution: projection.execution,
             approval: projection.decision_surface().cloned(),
             user_question,
-            permission: projection.permission,
+            permission: projection.permission.clone(),
             models: Rc::clone(&projection.models),
             catalog_failures: Rc::default(),
             initial_selection: projection.initial_selection.clone(),
@@ -238,7 +241,7 @@ impl Composer {
         self.execution = projection.execution;
         self.approval = projection.decision_surface().cloned();
         self.user_question = user_question;
-        self.permission = projection.permission;
+        self.permission = projection.permission.clone();
         self.models.clone_from(&projection.models);
         self.initial_selection
             .clone_from(&projection.initial_selection);
@@ -254,6 +257,19 @@ impl Composer {
             self.sync_authoritative_state(projection, host_queue, window, cx);
         }
         self.sync_question_draft(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_permission_state(
+        &mut self,
+        session: &SessionKey,
+        permission: SessionPermissionState,
+        cx: &mut Context<Self>,
+    ) {
+        if &self.session != session || self.permission == permission {
+            return;
+        }
+        self.permission = permission;
         cx.notify();
     }
 
@@ -822,6 +838,7 @@ impl Composer {
                 queue_scroll: ScrollHandle::new(),
                 queue_focus,
                 menu_focus: cx.focus_handle(),
+                permission_focus: cx.focus_handle(),
                 stats_focus,
                 approval_focus,
                 question_focus,
@@ -871,6 +888,14 @@ impl Composer {
             .get(&self.session)
             .expect("current Composer state")
             .menu_focus
+            .clone()
+    }
+
+    pub(super) fn permission_focus(&self, _: &App) -> FocusHandle {
+        self.states
+            .get(&self.session)
+            .expect("current Composer state")
+            .permission_focus
             .clone()
     }
 
@@ -948,6 +973,7 @@ impl Composer {
         };
         state.input.read(cx).focus_handle(cx).is_focused(window)
             || state.menu_focus.is_focused(window)
+            || state.permission_focus.is_focused(window)
             || state.approval_focus.contains_focused(window, cx)
             || state.question_focus.contains_focused(window, cx)
             || state.queue_focus.is_focused(window)
@@ -2273,6 +2299,7 @@ impl Render for Composer {
             && !self.prompt_pending;
         let preferred = self.preferred_selection().cloned();
         let menu_focus = state.menu_focus.clone();
+        let permission_focus = state.permission_focus.clone();
         let queue_focus = state.queue_focus.clone();
         let stats_focus = state.stats_focus.clone();
         let open_stats = state.open_stats.clone();
@@ -2309,6 +2336,17 @@ impl Render for Composer {
         let menu_listener = window.listener_for(&parent, |this, open: &bool, window, cx| {
             this.model_menu_changed(*open, window, cx);
         });
+        let permission_menu_listener =
+            window.listener_for(&parent, |this, open: &bool, window, cx| {
+                this.permission_menu_changed(*open, window, cx);
+            });
+        let permission_error = self
+            .permission
+            .is_visible()
+            .then(|| self.permission.error_message().map(str::to_owned))
+            .flatten();
+        let permission_catalog_failed =
+            matches!(self.permission.catalog, PermissionCatalogState::Failed(_));
         let stats_projection = StatsProjection::project(self.stats.clone());
         let stats_dock = render_stats(
             &stats_projection,
@@ -2444,6 +2482,47 @@ impl Render for Composer {
                     });
                 }
             }))
+            .on_action(
+                cx.listener(|this, action: &SelectPermissionPreset, window, cx| {
+                    if action.session != this.session || action.generation != this.generation {
+                        return;
+                    }
+                    let parent = this.parent.clone();
+                    let session = action.session.clone();
+                    let preset = action.preset.clone();
+                    let return_focus = this.permission_focus(cx);
+                    // Defer via `window.defer` (no entity borrowed) so Workbench can sync the
+                    // updated `SessionPermissionState` back into Composer without re-entrancy.
+                    window.defer(cx, move |window, cx| {
+                        if let Some(parent) = parent.upgrade() {
+                            parent.update(cx, |workbench, cx| {
+                                let _ = workbench.request_session_permission_preset(
+                                    &session,
+                                    preset,
+                                    Some(return_focus),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    });
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &RetryPermissionCatalog, window, cx| {
+                    if action.session != this.session || action.generation != this.generation {
+                        return;
+                    }
+                    let parent = this.parent.clone();
+                    window.defer(cx, move |_, cx| {
+                        if let Some(parent) = parent.upgrade() {
+                            parent.update(cx, |workbench, cx| {
+                                workbench.retry_permission_catalog(cx);
+                            });
+                        }
+                    });
+                }),
+            )
             .children(approval_dock.map(|dock| approval_dock::render(&dock, cx)))
             .children(question_dock.map(|dock| question_dock::render(&dock, cx)))
             .child(
@@ -2495,6 +2574,56 @@ impl Render for Composer {
                                     })),
                             )
                     }))
+                    .children(permission_error.map(|error| {
+                        let bounded =
+                            truncate_utf8(&collapse_whitespace(&error), MAX_PERMISSION_ERROR_BYTES);
+                        div()
+                            .id("permission-preset-error")
+                            .test_support()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(tokens.metis.border_subtle)
+                            .bg(tokens.metis.code_surface)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_color(tokens.metis.status_info)
+                                    .child(Icon::new(IconName::TriangleAlert).xsmall())
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(tokens.metis.foreground_secondary)
+                                            .child(Label::new(bounded)),
+                                    ),
+                            )
+                            .children((permission_catalog_failed && online).then(|| {
+                                Button::new("permission-preset-retry")
+                                    .ghost()
+                                    .small()
+                                    .label("Retry loading permissions")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let parent = this.parent.clone();
+                                        window.defer(cx, move |_, cx| {
+                                            if let Some(parent) = parent.upgrade() {
+                                                parent.update(cx, |workbench, cx| {
+                                                    workbench.retry_permission_catalog(cx);
+                                                });
+                                            }
+                                        });
+                                    }))
+                            }))
+                    }))
                     .children(feedback.map(|feedback| {
                         div()
                             .id("composer-feedback")
@@ -2527,16 +2656,20 @@ impl Render for Composer {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(
-                                        div().text_color(tokens.metis.foreground_secondary).child(
-                                            Label::new(match self.permission {
-                                                SessionPermissionPolicy::AskEachTime => {
-                                                    "Ask each time"
-                                                }
+                                    .children(self.permission.is_visible().then(|| {
+                                        PermissionPresetControl {
+                                            permission: self.permission.clone(),
+                                            connection: self.connection,
+                                            session: self.session.clone(),
+                                            generation: self.generation,
+                                            focus: permission_focus,
+                                            tokens: tokens.clone(),
+                                            on_open_change: Rc::new(move |open, window, cx| {
+                                                permission_menu_listener(open, window, cx);
                                             }),
-                                        ),
-                                    )
-                                    .child(div().flex_1())
+                                        }
+                                    }))
+                                    .child(div().flex_1().min_w_0())
                                     .child(ModelEffortControl {
                                         models: Rc::clone(&self.models),
                                         failures: catalog_failures,
@@ -2599,9 +2732,322 @@ struct SelectEffort {
 #[action(namespace = metis_workbench, no_json)]
 struct OpenModelsSettings;
 
+#[derive(Clone, Debug, PartialEq, gpui_kit::Action)]
+#[action(namespace = metis_workbench, no_json)]
+struct SelectPermissionPreset {
+    session: SessionKey,
+    generation: u64,
+    preset: String,
+}
+
+#[derive(Clone, Debug, PartialEq, gpui_kit::Action)]
+#[action(namespace = metis_workbench, no_json)]
+struct RetryPermissionCatalog {
+    session: SessionKey,
+    generation: u64,
+}
+
 const MAX_MENU_FAILURE_ROWS: usize = 4;
 const MAX_MENU_FAILURE_PROVIDER_BYTES: usize = 24;
 const MAX_MENU_FAILURE_REASON_BYTES: usize = 56;
+const MAX_PERMISSION_ERROR_BYTES: usize = 120;
+const MAX_PERMISSION_MENU_ERROR_BYTES: usize = 64;
+const MAX_PERMISSION_TRIGGER_NAME_BYTES: usize = 24;
+const MAX_PERMISSION_NAME_BYTES: usize = 36;
+const MAX_PERMISSION_DESC_BYTES: usize = 72;
+const PERMISSION_TRIGGER_MAX_WIDTH: f32 = 220.;
+const PERMISSION_MENU_MAX_WIDTH: f32 = 340.;
+
+#[derive(gpui_kit::IntoElement)]
+struct PermissionPresetControl {
+    permission: SessionPermissionState,
+    connection: ConnectionState,
+    session: SessionKey,
+    generation: u64,
+    focus: FocusHandle,
+    tokens: ResolvedTokens,
+    on_open_change: OpenChangeHandler,
+}
+
+impl PermissionPresetControl {
+    fn is_risky_current(&self) -> bool {
+        self.permission
+            .current_value()
+            .is_some_and(SessionPermissionState::requires_confirmation)
+    }
+
+    fn sanitized_display_name(&self) -> String {
+        let collapsed = self
+            .permission
+            .display_name()
+            .map(|name| collapse_whitespace(&name))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Permissions".to_owned());
+        truncate_utf8(&collapsed, MAX_PERMISSION_TRIGGER_NAME_BYTES)
+    }
+
+    fn trigger_label(&self) -> String {
+        let base = self.sanitized_display_name();
+        if self.permission.is_switching() {
+            format!("{base} · Switching…")
+        } else if matches!(self.permission.catalog, PermissionCatalogState::Loading) {
+            format!("{base} · Loading…")
+        } else if self.connection != ConnectionState::Online {
+            format!("{base} · Offline")
+        } else if self.permission.is_custom() {
+            format!("{base} (Read-only)")
+        } else {
+            base
+        }
+    }
+
+    fn accessibility_name(&self) -> String {
+        let current = self.sanitized_display_name();
+        if self.permission.is_switching() {
+            format!("Permission preset: {current}, switching")
+        } else if matches!(self.permission.catalog, PermissionCatalogState::Loading) {
+            format!("Permission preset: {current}, loading options")
+        } else if self.connection != ConnectionState::Online {
+            format!("Permission preset: {current}, offline — reconnect to Host to change")
+        } else if self.permission.is_custom() {
+            "Permission preset: Custom (read-only derived permissions)".to_owned()
+        } else {
+            format!("Permission preset: {current}")
+        }
+    }
+
+    fn tooltip_hint(&self) -> Option<&'static str> {
+        if self.connection != ConnectionState::Online {
+            Some("Host offline — reconnect to change permission preset.")
+        } else if self.permission.is_switching() {
+            Some("Applying permission preset change…")
+        } else if matches!(self.permission.catalog, PermissionCatalogState::Loading) {
+            Some("Loading permission presets from Host…")
+        } else if self.permission.is_custom() {
+            Some("Custom permissions are active (read-only). Choose a preset to replace them.")
+        } else if matches!(self.permission.catalog, PermissionCatalogState::Failed(_)) {
+            Some("Permission presets failed to load. Open menu to retry.")
+        } else {
+            None
+        }
+    }
+}
+
+impl RenderOnce for PermissionPresetControl {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let label = self.trigger_label();
+        let a11y_label = self.accessibility_name();
+        let tooltip = self.tooltip_hint();
+        let is_risky = self.is_risky_current();
+        let is_loading = self.permission.is_switching()
+            || matches!(self.permission.catalog, PermissionCatalogState::Loading);
+        let online = self.connection == ConnectionState::Online;
+        let catalog_failed = matches!(self.permission.catalog, PermissionCatalogState::Failed(_));
+        let interactive = online
+            && !is_loading
+            && (self.permission.can_switch(self.connection) || catalog_failed);
+        let disabled = !interactive;
+
+        let status_icon = if is_risky && !is_loading {
+            Some(
+                Icon::new(IconName::TriangleAlert)
+                    .xsmall()
+                    .text_color(self.tokens.metis.status_info),
+            )
+        } else if catalog_failed && !is_loading {
+            Some(
+                Icon::new(IconName::CircleAlert)
+                    .xsmall()
+                    .text_color(self.tokens.metis.status_info),
+            )
+        } else {
+            None
+        };
+
+        let button = Button::new("permission-preset")
+            .ghost()
+            .label(label)
+            .accessibility_label(a11y_label)
+            .dropdown_caret(interactive)
+            .loading(is_loading)
+            .disabled(disabled)
+            .max_w(px(PERMISSION_TRIGGER_MAX_WIDTH))
+            .track_focus(&self.focus)
+            .when_some(status_icon, Button::icon)
+            .when_some(tooltip, Button::tooltip);
+
+        if disabled {
+            return button.into_any_element();
+        }
+
+        let permission = self.permission;
+        let session = self.session;
+        let generation = self.generation;
+        let action_context = self.focus.clone();
+        let on_open_change = self.on_open_change;
+        let tokens = self.tokens;
+
+        button
+            .dropdown_menu(move |menu, _, _| {
+                build_permission_menu(
+                    menu.action_context(action_context.clone())
+                        .max_w(px(PERMISSION_MENU_MAX_WIDTH)),
+                    &permission,
+                    &session,
+                    generation,
+                    &tokens,
+                )
+            })
+            .on_open_change(move |open, window, cx| on_open_change(open, window, cx))
+            .into_any_element()
+    }
+}
+
+fn render_permission_option_row(
+    name: String,
+    description: Option<String>,
+    risk_tag: Option<&'static str>,
+    risky: bool,
+    tokens: &ResolvedTokens,
+) -> impl IntoElement + use<> {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .py_0p5()
+        .gap_0p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .gap_1p5()
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_color(tokens.projected.foreground)
+                        .child(Label::new(name)),
+                )
+                .children(risky.then(|| {
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.metis.status_info)
+                        .child(Icon::new(IconName::TriangleAlert).xsmall())
+                        .children(risk_tag.map(Label::new))
+                })),
+        )
+        .children(description.map(|desc| {
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .text_size(tokens.metis.metadata_font_size)
+                .text_color(tokens.metis.foreground_secondary)
+                .child(Label::new(desc))
+        }))
+}
+
+fn build_permission_menu(
+    mut menu: PopupMenu,
+    permission: &SessionPermissionState,
+    session: &SessionKey,
+    generation: u64,
+    tokens: &ResolvedTokens,
+) -> PopupMenu {
+    let current = permission.current_value();
+    if permission.is_custom() {
+        menu = menu
+            .label("Custom permissions active (read-only). Select a preset to replace.")
+            .separator();
+    } else if permission.is_unknown_preset()
+        && let Some(raw) = current
+    {
+        let bounded = sanitize_single_line(raw, MAX_PERMISSION_NAME_BYTES);
+        menu = menu
+            .label(format!("Current preset: {bounded} (not in catalog)"))
+            .separator();
+    }
+
+    match &permission.catalog {
+        PermissionCatalogState::Ready(catalog) => {
+            let mut added_any = false;
+            for option in &catalog.options {
+                if option.value == PERMISSION_PRESET_CUSTOM {
+                    continue;
+                }
+                added_any = true;
+                let checked = current == Some(option.value.as_str());
+                let risky = SessionPermissionState::requires_confirmation(&option.value);
+                let name = {
+                    let sanitized = sanitize_single_line(&option.name, MAX_PERMISSION_NAME_BYTES);
+                    if sanitized.is_empty() {
+                        sanitize_single_line(&option.value, MAX_PERMISSION_NAME_BYTES)
+                    } else {
+                        sanitized
+                    }
+                };
+                let description = option
+                    .description
+                    .as_deref()
+                    .map(|desc| sanitize_single_line(desc, MAX_PERMISSION_DESC_BYTES))
+                    .filter(|desc| !desc.is_empty());
+                let risk_tag = match option.value.as_str() {
+                    PERMISSION_PRESET_DANGER_FULL_ACCESS => Some("No sandbox · confirm…"),
+                    PERMISSION_PRESET_AUTO => Some("Auto-approve · confirm…"),
+                    _ => None,
+                };
+                let tokens = tokens.clone();
+                let action = Box::new(SelectPermissionPreset {
+                    session: session.clone(),
+                    generation,
+                    preset: option.value.clone(),
+                });
+                menu = menu.menu_element_with_check(checked, action, move |_, _| {
+                    render_permission_option_row(
+                        name.clone(),
+                        description.clone(),
+                        risk_tag,
+                        risky,
+                        &tokens,
+                    )
+                });
+            }
+            if !added_any {
+                menu = menu.label("No permission presets available");
+            }
+        }
+        PermissionCatalogState::Failed(error) => {
+            let reason =
+                truncate_utf8(&collapse_whitespace(error), MAX_PERMISSION_MENU_ERROR_BYTES);
+            menu = menu
+                .label(format!("Permissions unavailable: {reason}"))
+                .separator()
+                .menu(
+                    "Retry loading permissions",
+                    Box::new(RetryPermissionCatalog {
+                        session: session.clone(),
+                        generation,
+                    }),
+                );
+        }
+        PermissionCatalogState::Loading => {
+            menu = menu.label("Loading permission presets…");
+        }
+        PermissionCatalogState::Unsupported => {}
+    }
+
+    if let Some(error) = permission.last_error.as_deref() {
+        let reason = truncate_utf8(&collapse_whitespace(error), MAX_PERMISSION_MENU_ERROR_BYTES);
+        menu = menu.separator().label(format!("Switch failed: {reason}"));
+    }
+
+    menu
+}
 
 #[derive(gpui_kit::IntoElement)]
 struct ModelEffortControl {
@@ -2900,6 +3346,10 @@ fn format_failure_menu_label(failure: &CatalogProviderFailure) -> String {
         MAX_MENU_FAILURE_REASON_BYTES,
     );
     format!("{provider}: {reason}")
+}
+
+pub(super) fn sanitize_single_line(text: &str, max_bytes: usize) -> String {
+    truncate_utf8(&collapse_whitespace(text), max_bytes)
 }
 
 fn collapse_whitespace(text: &str) -> String {

@@ -82,7 +82,7 @@ Harness 重启后的历史恢复与运行状态恢复范围，见[集成调研](
 - **仅当前用户可访问的本地状态**：`METIS_HOME/host.lock`、`METIS_HOME/host/connection.json`、`METIS_HOME/credentials.yaml` 与 `desktop.lock` 在 Unix 上限定为 `0600` 常规文件（对符号链接或放宽权限 fail-closed），在 Windows 上限定为仅当前用户可访问的 ACL。同一机器上的其他本地 OS 用户不能读取连接凭据或接入该 Host。
 - **项目目录边界**：Metis 的项目文件读写与 Git 读取限定在已打开的项目根目录内，拒绝路径穿越、绝对路径和逃逸项目根的符号链接。读取 Git 状态与补丁时不继承启动环境的 Git 覆盖项，并禁用文件监视器、外部 Diff 与内容过滤器。
 - **日志与诊断脱敏**：启动输出、标准错误、控制通道和客户端远程错误都会对认证 URL、启动令牌、Cookie、Bearer 头和 API Key 脱敏；`metis host` 标准输出只打印 `connection.json` 的路径。
-- **非沙箱声明**：上述边界隔离的是本地接入与 Metis 扩展接口，不是进程沙箱。Host 与智能体调用的本地工具进程仍以当前 OS 用户身份运行，拥有该用户的系统权限；只应打开并授权信任的目录与操作。
+- **沙箱边界**：Metis 本地扩展（`ProjectService`、`GitService` 等）与 `danger-full-access` 模式不提供进程沙箱，Host 及未受沙箱约束的本地工具进程仍以当前 OS 用户身份运行。智能体工具执行隔离由 `dsh-sandbox-local` 依据当前会话的 Host 权限预设尽力实施，且受限于主机操作系统与运行时条件；Metis 界面仅展示 Host 投影的策略预设，不代表操作系统沙箱运行时的实际健康状态，仍应只打开并授权信任的目录与操作。
 - **生命周期停止边界**：私有 Host 仅随其所属桌面退出而停止；常驻服务 Host 不随桌面关闭而停止，只由系统服务管理器或同一用户显式执行 `metis host stop` 停止。
 
 ## 网络功能

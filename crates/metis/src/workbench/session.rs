@@ -9,6 +9,7 @@ mod jobs_rail;
 mod local_host;
 mod models_settings;
 mod navigation;
+mod permission_dialog;
 mod question_dock;
 mod session_catalog;
 mod timeline;
@@ -52,19 +53,22 @@ use super::{
 };
 use composer::Composer;
 use diff_review::DiffReview;
-use host_bridge::{GitDiffResult, HistoryPaginationView};
+use host_bridge::{GitDiffResult, HistoryPaginationView, HostPermissionState};
 use host_projection::{JobOutputProjection, SessionJobsProjection, UserQuestionProjection};
 #[cfg(test)]
 use host_projection::{JobProjectionStatus, UserQuestionLifecycle};
 use jobs_rail::{JobsRailState, JobsReturnFocus};
+pub(super) use local_host::PermissionCatalogState;
 use local_host::{
     ActiveHost, ColdStartTarget, ProjectOpen, SessionRecoveryState, StartupRecoveryState,
 };
 use metis::{
     client::{
         CatalogModel, CatalogProviderFailure, DiscoveredModel, ModelCatalog, ModelDiscoveryRequest,
-        ModelRoute, ModelSelection, PromptMode, QueuePlacement, SessionQueuedItem,
-        SettingsNamespaceView, SettingsPathOp, UserQuestionOutcome,
+        ModelRoute, ModelSelection, PERMISSION_PRESET_AUTO, PERMISSION_PRESET_CUSTOM,
+        PERMISSION_PRESET_DANGER_FULL_ACCESS, PermissionPresetOption, PermissionSelection,
+        PromptMode, QueuePlacement, SessionQueuedItem, SettingsNamespaceView, SettingsPathOp,
+        UserQuestionOutcome, validate_permission_preset,
     },
     headless::HostMode,
     session_transport::{HostConfigError, LocalHostOwnership},
@@ -137,6 +141,8 @@ const STATUS_NOTICE_BYTES: usize = 4 * 1024;
 const JOBS_ENTRY_ITEM_ID: &str = "jobs-rail-entry";
 const MODELS_ENTRY_ITEM_ID: &str = "models-settings-entry";
 const MODELS_OVERLAY_ID: &str = "models-settings";
+const PERMISSION_MENU_OVERLAY_ID: &str = "permission-preset";
+const PERMISSION_CONFIRM_OVERLAY_ID: &str = "permission-confirm";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum ConnectionState {
@@ -325,10 +331,181 @@ pub(super) struct SubagentProjection {
     pub(super) continuable: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum SessionPermissionPolicy {
-    #[default]
-    AskEachTime,
+/// Host-projected permission preset state for one Session, combining the
+/// authoritative `permissions` projection, the Host-level
+/// `permissionPresets/catalog`, and in-flight `/permission <preset>` switch/error state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct SessionPermissionState {
+    /// Authoritative Host `permissions` projection for this Session.
+    /// `None` means the Host did not expose a `permissions` projection (or it
+    /// has not arrived yet / was malformed), so the selector stays hidden.
+    pub(super) selection: Option<PermissionSelection>,
+    /// Host-level `permissionPresets/catalog` state (`Loading`, `Ready`, `Unsupported`, `Failed`).
+    pub(super) catalog: PermissionCatalogState,
+    /// Target preset of an in-flight `/permission <preset>` switch awaiting Host confirmation.
+    pub(super) pending_preset: Option<String>,
+    /// Bounded user-facing error from the most recent failed switch attempt.
+    pub(super) last_error: Option<String>,
+}
+
+impl Default for SessionPermissionState {
+    fn default() -> Self {
+        Self {
+            selection: None,
+            catalog: PermissionCatalogState::Unsupported,
+            pending_preset: None,
+            last_error: None,
+        }
+    }
+}
+
+impl SessionPermissionState {
+    pub(super) fn from_selection(selection: Option<PermissionSelection>) -> Self {
+        Self {
+            selection,
+            catalog: PermissionCatalogState::Loading,
+            pending_preset: None,
+            last_error: None,
+        }
+    }
+
+    pub(in crate::workbench::session) fn from_host_state(
+        host: HostPermissionState,
+        catalog: PermissionCatalogState,
+    ) -> Self {
+        Self {
+            selection: host.selection,
+            catalog,
+            pending_preset: host.pending_preset,
+            last_error: host.last_error,
+        }
+    }
+
+    /// High-risk presets that weaken or bypass per-tool manual approval and
+    /// therefore require an explicit confirmation Dialog before switching.
+    pub(super) fn requires_confirmation(preset: &str) -> bool {
+        matches!(
+            preset,
+            PERMISSION_PRESET_DANGER_FULL_ACCESS | PERMISSION_PRESET_AUTO
+        )
+    }
+
+    pub(super) fn current_value(&self) -> Option<&str> {
+        self.selection
+            .as_ref()
+            .map(|selection| selection.current_value.as_str())
+    }
+
+    pub(super) fn is_custom(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(PermissionSelection::is_custom)
+    }
+
+    /// Visible only when the Session carries a Host `permissions` projection
+    /// and the Host has not reported `permissionPresets/catalog` as unsupported.
+    pub(super) fn is_visible(&self) -> bool {
+        self.selection.is_some() && !matches!(self.catalog, PermissionCatalogState::Unsupported)
+    }
+
+    pub(super) fn is_switching(&self) -> bool {
+        self.pending_preset.is_some()
+    }
+
+    /// True when the Host projects a non-`custom` preset that is absent from
+    /// the ready catalog (forward-compatible fallback display).
+    pub(super) fn is_unknown_preset(&self) -> bool {
+        let Some(current) = self.current_value() else {
+            return false;
+        };
+        if current == PERMISSION_PRESET_CUSTOM {
+            return false;
+        }
+        matches!(
+            &self.catalog,
+            PermissionCatalogState::Ready(catalog) if catalog.option(current).is_none()
+        )
+    }
+
+    pub(super) fn selectable_options(&self) -> &[PermissionPresetOption] {
+        match &self.catalog {
+            PermissionCatalogState::Ready(catalog) => &catalog.options,
+            PermissionCatalogState::Loading
+            | PermissionCatalogState::Unsupported
+            | PermissionCatalogState::Failed(_) => &[],
+        }
+    }
+
+    pub(super) fn is_selectable(&self, value: &str) -> bool {
+        match &self.catalog {
+            PermissionCatalogState::Ready(catalog) => catalog.is_selectable(value),
+            PermissionCatalogState::Loading
+            | PermissionCatalogState::Unsupported
+            | PermissionCatalogState::Failed(_) => false,
+        }
+    }
+
+    pub(super) fn display_name(&self) -> Option<String> {
+        self.current_value()
+            .map(|value| self.display_name_for(value))
+    }
+
+    pub(super) fn display_name_for(&self, value: &str) -> String {
+        if value == PERMISSION_PRESET_CUSTOM {
+            return "Custom".to_owned();
+        }
+        if let PermissionCatalogState::Ready(catalog) = &self.catalog
+            && let Some(option) = catalog.option(value)
+        {
+            return option.name.clone();
+        }
+        value.to_owned()
+    }
+
+    pub(super) fn description_for(&self, value: &str) -> Option<&str> {
+        match &self.catalog {
+            PermissionCatalogState::Ready(catalog) => catalog
+                .option(value)
+                .and_then(|option| option.description.as_deref()),
+            PermissionCatalogState::Loading
+            | PermissionCatalogState::Unsupported
+            | PermissionCatalogState::Failed(_) => None,
+        }
+    }
+
+    pub(super) fn can_switch(&self, connection: ConnectionState) -> bool {
+        connection == ConnectionState::Online
+            && self.is_visible()
+            && !self.is_switching()
+            && self
+                .selectable_options()
+                .iter()
+                .any(|option| option.value != PERMISSION_PRESET_CUSTOM)
+    }
+
+    pub(super) fn error_message(&self) -> Option<&str> {
+        if let Some(error) = self.last_error.as_deref() {
+            return Some(error);
+        }
+        match &self.catalog {
+            PermissionCatalogState::Failed(error) => Some(error.as_str()),
+            PermissionCatalogState::Loading
+            | PermissionCatalogState::Ready(_)
+            | PermissionCatalogState::Unsupported => None,
+        }
+    }
+}
+
+/// Pending high-risk permission preset switch awaiting explicit Dialog confirmation
+/// before dispatching `/permission <preset>` (`danger-full-access` and live `auto`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PendingPermissionConfirmation {
+    pub(super) session: SessionKey,
+    pub(super) generation: u64,
+    pub(super) preset: String,
+    pub(super) display_name: String,
+    pub(super) description: Option<String>,
+    pub(super) return_focus: Option<FocusHandle>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -370,7 +547,7 @@ pub(super) struct SessionProjection {
     pub(super) turns: Rc<Vec<TurnSpan>>,
     pub(super) active_turn: Option<ActiveTurn>,
     pub(super) queue: Vec<QueueItemProjection>,
-    pub(super) permission: SessionPermissionPolicy,
+    pub(super) permission: SessionPermissionState,
     pub(super) models: Rc<Vec<CatalogModel>>,
     pub(super) initial_selection: Option<ModelSelection>,
     pub(super) loading_models: bool,
@@ -495,6 +672,12 @@ pub(super) enum SessionIntent {
         session: SessionKey,
         generation: u64,
         selection: ModelSelection,
+    },
+    /// Switch the Session's active permission preset via `/permission <preset>`.
+    SelectPermissionPreset {
+        session: SessionKey,
+        generation: u64,
+        preset: String,
     },
     /// Submit a prompt directly to the Host via native `session/prompt`
     /// (`PromptMode::Queue` or `PromptMode::Steer`) with a caller-owned `request_id`.
@@ -840,6 +1023,88 @@ impl MainViewController {
         self.sync_topology(session, question);
     }
 
+    fn permission_menu_changed(
+        &mut self,
+        open: bool,
+        session: Option<&SessionProjection>,
+        question: Option<&UserQuestionProjection>,
+    ) {
+        let intent = if open {
+            let trigger =
+                FocusAnchor::new(self.navigation.current_view().clone(), Region::Composer)
+                    .with_item(PERMISSION_MENU_OVERLAY_ID);
+            self.note_focus(trigger, session, question);
+            self.focus.open_overlay(
+                PERMISSION_MENU_OVERLAY_ID,
+                Some(PERMISSION_MENU_OVERLAY_ID.to_owned()),
+            )
+        } else if matches!(
+            self.focus.current().scope,
+            FocusScope::Overlay(ref id) if id == PERMISSION_MENU_OVERLAY_ID
+        ) {
+            self.focus.escape()
+        } else {
+            FocusIntent::Noop
+        };
+        if intent != FocusIntent::Noop {
+            self.pending_focus = Some(intent);
+        }
+        self.sync_topology(session, question);
+    }
+
+    fn permission_confirm_changed(
+        &mut self,
+        open: bool,
+        trigger: Option<FocusAnchor>,
+        session: Option<&SessionProjection>,
+        question: Option<&UserQuestionProjection>,
+    ) {
+        let intent = if open {
+            while matches!(self.focus.current().scope, FocusScope::Overlay(ref id) if id != PERMISSION_CONFIRM_OVERLAY_ID)
+            {
+                let _ = self.focus.escape();
+            }
+            if let Some(anchor) = trigger {
+                self.note_focus(anchor, session, question);
+            }
+            if matches!(
+                self.focus.current().scope,
+                FocusScope::Overlay(ref id) if id == PERMISSION_CONFIRM_OVERLAY_ID
+            ) {
+                FocusIntent::Noop
+            } else {
+                self.focus.open_overlay(
+                    PERMISSION_CONFIRM_OVERLAY_ID,
+                    Some(PERMISSION_CONFIRM_OVERLAY_ID.to_owned()),
+                )
+            }
+        } else if matches!(
+            self.focus.current().scope,
+            FocusScope::Overlay(ref id) if id == PERMISSION_CONFIRM_OVERLAY_ID
+        ) {
+            self.focus.escape()
+        } else {
+            FocusIntent::Noop
+        };
+        if intent != FocusIntent::Noop {
+            self.pending_focus = Some(intent);
+        }
+        self.sync_topology(session, question);
+    }
+
+    fn has_pending_overlay_close(&self, overlay_id: &str) -> bool {
+        matches!(
+            &self.pending_focus,
+            Some(FocusIntent::CloseOverlay { overlay_id: id, .. }) if id == overlay_id
+        )
+    }
+
+    fn clear_pending_overlay_close(&mut self, overlay_id: &str) {
+        if self.has_pending_overlay_close(overlay_id) {
+            self.pending_focus = None;
+        }
+    }
+
     fn restore_current_focus(&mut self) {
         self.pending_focus = Some(FocusIntent::Focus(self.focus.current()));
     }
@@ -931,8 +1196,14 @@ pub(crate) struct Workbench {
     header_focus: FocusHandle,
     models_settings_panel: Option<Entity<ModelsSettingsPanel>>,
     models_settings_return_focus: Option<FocusHandle>,
+    pending_permission_confirmation: Option<PendingPermissionConfirmation>,
+    permission_confirm_acknowledged: bool,
+    permission_confirm_dialog_seq: u64,
+    active_permission_dialog_seq: Option<u64>,
     #[cfg(any(test, feature = "design-probe"))]
     models_settings_backend_override: Option<Rc<dyn ModelsSettingsBackend>>,
+    #[cfg(test)]
+    permission_catalog_retry_override: Option<Rc<dyn Fn()>>,
     #[cfg(test)]
     user_questions_override: BTreeMap<SessionKey, UserQuestionProjection>,
     #[cfg(test)]
@@ -1055,8 +1326,14 @@ impl Workbench {
             header_focus: cx.focus_handle(),
             models_settings_panel: None,
             models_settings_return_focus: None,
+            pending_permission_confirmation: None,
+            permission_confirm_acknowledged: false,
+            permission_confirm_dialog_seq: 0,
+            active_permission_dialog_seq: None,
             #[cfg(any(test, feature = "design-probe"))]
             models_settings_backend_override: None,
+            #[cfg(test)]
+            permission_catalog_retry_override: None,
             #[cfg(test)]
             user_questions_override: BTreeMap::new(),
             #[cfg(test)]
@@ -2111,6 +2388,376 @@ impl Workbench {
             .and_then(|key| self.projection.session(key))
     }
 
+    /// Current active Session projection with live Host permission state overlaid
+    /// when attached to an `ActiveHost` (or deterministic fixture state otherwise).
+    pub(super) fn active_session_projection(&self) -> Option<SessionProjection> {
+        let mut session = self.current_projection()?.clone();
+        self.overlay_live_permission(&mut session);
+        Some(session)
+    }
+
+    fn overlay_live_permission(&self, session: &mut SessionProjection) {
+        if let Some(host) = self.host.as_ref() {
+            session.permission = SessionPermissionState::from_host_state(
+                host.session_permission_state(&session.key),
+                host.permission_catalog_state(),
+            );
+        }
+    }
+
+    pub(super) fn sync_active_composer_permission(&self, cx: &mut Context<Self>) {
+        let (Some(session), Some(composer)) = (self.active_session_projection(), &self.composer)
+        else {
+            return;
+        };
+        composer.update(cx, |composer, cx| {
+            composer.set_permission_state(&session.key, session.permission, cx);
+        });
+    }
+
+    pub(super) fn sync_session_permission_from_host(
+        &mut self,
+        key: &SessionKey,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        let state = SessionPermissionState::from_host_state(
+            host.session_permission_state(key),
+            host.permission_catalog_state(),
+        );
+        if let Some(session) = self
+            .projection
+            .sessions
+            .iter_mut()
+            .find(|session| &session.key == key)
+        {
+            session.permission = state;
+        }
+        self.sync_active_composer_permission(cx);
+        if self.reconcile_pending_permission_confirmation() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn sync_permission_catalog_to_sessions(&mut self, cx: &mut Context<Self>) {
+        let catalog = self.permission_catalog_state();
+        self.apply_permission_catalog_to_sessions(&catalog, cx);
+    }
+
+    pub(in crate::workbench::session) fn apply_permission_catalog_to_sessions(
+        &mut self,
+        catalog: &PermissionCatalogState,
+        cx: &mut Context<Self>,
+    ) {
+        for session in &mut self.projection.sessions {
+            session.permission.catalog = catalog.clone();
+        }
+        self.sync_active_composer_permission(cx);
+        if self.reconcile_pending_permission_confirmation() {
+            cx.notify();
+        }
+    }
+
+    /// Pending high-risk permission switch awaiting explicit Dialog confirmation.
+    pub(super) fn pending_permission_confirmation(&self) -> Option<&PendingPermissionConfirmation> {
+        self.pending_permission_confirmation.as_ref()
+    }
+
+    pub(super) const fn permission_confirm_acknowledged(&self) -> bool {
+        self.permission_confirm_acknowledged
+    }
+
+    pub(super) const fn active_permission_dialog_seq(&self) -> Option<u64> {
+        self.active_permission_dialog_seq
+    }
+
+    pub(super) fn clear_active_permission_dialog_seq(&mut self, seq: u64) {
+        if self.active_permission_dialog_seq == Some(seq) {
+            self.active_permission_dialog_seq = None;
+        }
+    }
+
+    pub(super) fn set_permission_confirm_acknowledged(
+        &mut self,
+        seq: u64,
+        acknowledged: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_permission_dialog_seq != Some(seq)
+            || self.pending_permission_confirmation.is_none()
+        {
+            return;
+        }
+        self.permission_confirm_acknowledged = acknowledged;
+        window.refresh();
+        cx.notify();
+    }
+
+    fn is_pending_permission_valid(
+        session: &SessionProjection,
+        pending: &PendingPermissionConfirmation,
+    ) -> bool {
+        session.key == pending.session
+            && session.generation == pending.generation
+            && session.connection == ConnectionState::Online
+            && session.permission.is_visible()
+            && !session.permission.is_switching()
+            && session.permission.is_selectable(&pending.preset)
+            && session.permission.current_value() != Some(pending.preset.as_str())
+    }
+
+    pub(super) fn can_confirm_pending_permission(&self) -> bool {
+        let Some(pending) = self.pending_permission_confirmation.as_ref() else {
+            return false;
+        };
+        self.active_session_projection()
+            .is_some_and(|session| Self::is_pending_permission_valid(&session, pending))
+    }
+
+    fn open_permission_confirm_dialog(
+        &mut self,
+        return_focus: Option<&FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.permission_confirm_acknowledged = false;
+        self.permission_confirm_dialog_seq = self.permission_confirm_dialog_seq.wrapping_add(1);
+        let seq = self.permission_confirm_dialog_seq;
+        // Replace any superseded confirmation dialog before opening the new one so
+        // its `on_close` hook does not cancel the newly recorded pending state.
+        if self.active_permission_dialog_seq.take().is_some() && window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+        self.active_permission_dialog_seq = Some(seq);
+        if let Some(focus) = return_focus {
+            focus.focus(window, cx);
+        }
+        let workbench = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            permission_dialog::build_confirmation_dialog(dialog, workbench.clone(), seq, window, cx)
+        });
+    }
+
+    fn close_permission_confirm_dialog_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_permission_dialog_seq.take().is_some() && window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+    }
+
+    fn sync_permission_confirm_dialog_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_permission_confirmation.is_none() {
+            self.close_permission_confirm_dialog_window(window, cx);
+        }
+    }
+
+    pub(super) fn permission_menu_changed(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !open && self.pending_permission_confirmation.is_some() {
+            return;
+        }
+        let current = self.current_projection().cloned();
+        let question = self.current_user_question();
+        if let Some(controller) = &mut self.controller {
+            controller.permission_menu_changed(open, current.as_ref(), question.as_ref());
+        }
+        self.apply_pending_focus(window, cx);
+    }
+
+    /// UI entry point for selecting a permission preset from Composer.
+    ///
+    /// Low-risk presets dispatch immediately through `set_session_permission_preset`;
+    /// high-risk presets (`danger-full-access` and live `auto`) open a pending
+    /// confirmation Dialog without dispatching until explicitly confirmed.
+    pub(super) fn request_session_permission_preset(
+        &mut self,
+        key: &SessionKey,
+        preset: String,
+        return_focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
+        if validate_permission_preset(&preset).is_err() {
+            return EffectResult::Unavailable;
+        }
+        let Some(mut session) = self.projection.session(key).cloned() else {
+            return EffectResult::Unavailable;
+        };
+        self.overlay_live_permission(&mut session);
+        if session.connection != ConnectionState::Online
+            || !session.permission.is_visible()
+            || session.permission.is_switching()
+            || !session.permission.is_selectable(&preset)
+        {
+            return EffectResult::Unavailable;
+        }
+        if session.permission.current_value() == Some(preset.as_str()) {
+            return EffectResult::Recorded;
+        }
+        if SessionPermissionState::requires_confirmation(&preset) {
+            let display_name = session.permission.display_name_for(&preset);
+            let description = session
+                .permission
+                .description_for(&preset)
+                .map(str::to_owned);
+            let focus_for_dialog = return_focus.clone();
+            self.pending_permission_confirmation = Some(PendingPermissionConfirmation {
+                session: session.key.clone(),
+                generation: session.generation,
+                preset,
+                display_name,
+                description,
+                return_focus,
+            });
+            let current = self.current_projection().cloned();
+            let question = self.current_user_question();
+            let trigger = self.controller.as_ref().map(|controller| {
+                FocusAnchor::new(
+                    controller.navigation.current_view().clone(),
+                    Region::Composer,
+                )
+                .with_item(PERMISSION_MENU_OVERLAY_ID)
+            });
+            if let Some(controller) = &mut self.controller {
+                controller.permission_confirm_changed(
+                    true,
+                    trigger,
+                    current.as_ref(),
+                    question.as_ref(),
+                );
+            }
+            self.apply_pending_focus(window, cx);
+            self.open_permission_confirm_dialog(focus_for_dialog.as_ref(), window, cx);
+            cx.notify();
+            return EffectResult::Recorded;
+        }
+        self.clear_pending_permission_confirmation(false, window, cx);
+        self.set_session_permission_preset(key, preset, cx)
+    }
+
+    /// Confirm the pending high-risk permission preset switch and dispatch
+    /// `/permission <preset>` if the Session, generation, connection, and catalog
+    /// are still valid.
+    pub(super) fn confirm_pending_permission_preset(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
+        let Some(pending) = self.pending_permission_confirmation.take() else {
+            return EffectResult::Unavailable;
+        };
+        self.permission_confirm_acknowledged = false;
+        self.close_permission_confirm_dialog_window(window, cx);
+        let current = self.active_session_projection();
+        let question = self.current_user_question();
+        if let Some(controller) = &mut self.controller {
+            controller.permission_confirm_changed(false, None, current.as_ref(), question.as_ref());
+        }
+        if let Some(focus) = pending.return_focus.as_ref() {
+            focus.focus(window, cx);
+        } else {
+            self.apply_pending_focus(window, cx);
+        }
+        let still_valid = current
+            .as_ref()
+            .is_some_and(|session| Self::is_pending_permission_valid(session, &pending));
+        if !still_valid {
+            cx.notify();
+            return EffectResult::Unavailable;
+        }
+        self.set_session_permission_preset(&pending.session, pending.preset, cx)
+    }
+
+    /// Dismiss the pending high-risk confirmation Dialog without sending a command.
+    pub(super) fn cancel_pending_permission_confirmation(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_pending_permission_confirmation(restore_focus, window, cx);
+        cx.notify();
+    }
+
+    fn clear_pending_permission_confirmation(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.permission_confirm_acknowledged = false;
+        self.close_permission_confirm_dialog_window(window, cx);
+        let Some(pending) = self.pending_permission_confirmation.take() else {
+            return;
+        };
+        let current = self.current_projection().cloned();
+        let question = self.current_user_question();
+        if let Some(controller) = &mut self.controller {
+            controller.permission_confirm_changed(false, None, current.as_ref(), question.as_ref());
+        }
+        if restore_focus {
+            if let Some(focus) = pending.return_focus.as_ref() {
+                focus.focus(window, cx);
+            } else {
+                self.apply_pending_focus(window, cx);
+            }
+        }
+    }
+
+    /// Fail-closed cleanup when Session, generation, connection, or catalog state
+    /// invalidates an open high-risk permission confirmation Dialog.
+    fn reconcile_pending_permission_confirmation(&mut self) -> bool {
+        let Some(pending) = self.pending_permission_confirmation.as_ref() else {
+            return false;
+        };
+        let still_valid = self
+            .active_session_projection()
+            .is_some_and(|session| Self::is_pending_permission_valid(&session, pending));
+        if still_valid {
+            return false;
+        }
+        self.pending_permission_confirmation = None;
+        self.permission_confirm_acknowledged = false;
+        let current = self.current_projection().cloned();
+        let question = self.current_user_question();
+        if let Some(controller) = &mut self.controller {
+            controller.permission_confirm_changed(false, None, current.as_ref(), question.as_ref());
+        }
+        true
+    }
+
+    /// Retry fetching `permissionPresets/catalog` after a catalog load failure.
+    pub(super) fn retry_permission_catalog(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if let Some(handler) = self.permission_catalog_retry_override.as_ref() {
+            handler();
+            return;
+        }
+        self.refresh_permission_catalog(cx);
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn set_permission_catalog_retry_for_test(
+        &mut self,
+        handler: Option<Rc<dyn Fn()>>,
+    ) {
+        self.permission_catalog_retry_override = handler;
+    }
+
     #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
     pub(super) const fn host_access(&self) -> Option<HostAccessState> {
         self.host_access
@@ -2468,9 +3115,10 @@ impl Workbench {
     }
 
     fn open_session(&mut self, session: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(projection) = self.projection.session(&session).cloned() else {
+        let Some(mut projection) = self.projection.session(&session).cloned() else {
             return;
         };
+        self.overlay_live_permission(&mut projection);
         let question = self.active_user_question_for(&session);
         let Some(controller) = &mut self.controller else {
             return;
@@ -2478,6 +3126,8 @@ impl Workbench {
         if !controller.open_session(session, &projection, question.as_ref()) {
             return;
         }
+        let _ = self.reconcile_pending_permission_confirmation();
+        self.sync_permission_confirm_dialog_window(window, cx);
         self.active_session_lru.touch(&projection.key.session_id);
         self.replace_review_rail_source(&projection, cx);
         self.retarget_jobs_rail(&projection.key, cx);
@@ -2897,7 +3547,9 @@ impl Workbench {
             return;
         }
         self.cancel_project_auto_selection();
-        if let Some(projection) = self.current_projection().cloned() {
+        let _ = self.reconcile_pending_permission_confirmation();
+        self.sync_permission_confirm_dialog_window(window, cx);
+        if let Some(projection) = self.active_session_projection() {
             self.retarget_jobs_rail(&projection.key, cx);
             let question = self.active_user_question_for(&projection.key);
             let jobs = self.jobs_projection_for(&projection.key);
@@ -3279,6 +3931,8 @@ impl Workbench {
                 self.refresh_session_view(window, cx);
             }
         }
+        let _ = self.reconcile_pending_permission_confirmation();
+        self.sync_permission_confirm_dialog_window(window, cx);
         if navigation_changed {
             if empty {
                 self.navigation.update(cx, |navigation, cx| {
@@ -3368,7 +4022,7 @@ impl Workbench {
     }
 
     fn refresh_session_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(projection) = self.current_projection().cloned() else {
+        let Some(projection) = self.active_session_projection() else {
             return;
         };
         let question = self.active_user_question_for(&projection.key);
@@ -3412,6 +4066,17 @@ impl Workbench {
                 )
             }));
         }
+    }
+
+    fn shell_input_is_focused(&self, window: &Window, cx: &App) -> bool {
+        let composer_input = self
+            .composer
+            .as_ref()
+            .is_some_and(|composer| composer.read(cx).input_focus(cx).is_focused(window));
+        let nav = self.navigation.read(cx);
+        let nav_input = nav.project_path_focus(cx).is_focused(window)
+            || nav.search_focus(cx).is_focused(window);
+        composer_input || nav_input
     }
 
     pub(crate) fn mount(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3494,6 +4159,8 @@ impl Workbench {
                 let composer = composer.read(cx);
                 let handle = if target.anchor.item_id.as_deref() == Some("model-effort") {
                     composer.menu_focus(cx)
+                } else if target.anchor.item_id.as_deref() == Some(PERMISSION_MENU_OVERLAY_ID) {
+                    composer.permission_focus(cx)
                 } else {
                     composer.input_focus(cx)
                 };
@@ -3506,6 +4173,32 @@ impl Workbench {
 impl Render for Workbench {
     #[allow(clippy::too_many_lines)] // Stable shell geometry stays in one place.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let close_stale_permission_dialog = self.pending_permission_confirmation.is_none()
+            && self.active_permission_dialog_seq.take().is_some();
+        let has_stale_permission_focus = self.pending_permission_confirmation.is_none()
+            && self.controller.as_ref().is_some_and(|controller| {
+                controller.has_pending_overlay_close(PERMISSION_CONFIRM_OVERLAY_ID)
+            });
+        if close_stale_permission_dialog || has_stale_permission_focus {
+            cx.defer_in(window, move |this, window, cx| {
+                if this.pending_permission_confirmation.is_none()
+                    && this.active_permission_dialog_seq.is_none()
+                {
+                    let closed_dialog =
+                        if close_stale_permission_dialog && window.has_active_dialog(cx) {
+                            window.close_dialog(cx);
+                            true
+                        } else {
+                            false
+                        };
+                    if closed_dialog && !this.shell_input_is_focused(window, cx) {
+                        this.apply_pending_focus(window, cx);
+                    } else if let Some(controller) = &mut this.controller {
+                        controller.clear_pending_overlay_close(PERMISSION_CONFIRM_OVERLAY_ID);
+                    }
+                }
+            });
+        }
         let tokens = self.tokens();
         let mode = tokens.mode;
         // The header is a fixed shell row; scale it with the text it holds so
@@ -3611,6 +4304,7 @@ impl Render for Workbench {
                         || !on_session_view
                         || !this.has_companion_rail()
                         || this.models_settings_panel.is_some()
+                        || this.pending_permission_confirmation.is_some()
                     {
                         return;
                     }

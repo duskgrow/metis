@@ -115,7 +115,7 @@ Host 级模型与 Provider 配置以右侧一级双栏 `Sheet` 呈现，可由�
 
 审批是同一 tool call 的等待授权阶段，不是独立的工具类型或执行卡。需审批工具在待审批、决定和执行阶段始终保持同一 call 身份；普通工具与需审批工具复用同一 renderer 和 output 结构，审批操作只引用原 call。允许后，运行与结果仍在原 tool call 中呈现，完成后的可见正文与普通工具一致，不保留另一张审批卡或专用结果区；拒绝通过原 output 表达未执行和决定来源，不伪造正常命令输出。其他客户端作出的决定也沿用同一投影，不自动切换当前 Session 或滚动位置。
 
-`SessionPermissionPolicy::AskEachTime` 是当前 Session 的权限策略，要求特权 tool call 分别询问；`AllowOnce` 只授权一个有效 tool call，不修改 Session 策略、不持久化，也不扩展到后续调用。Offline 不改变 Session 策略。Permission 不是 preset 目录，两种作用域不能混淆。
+当前 Session 的权限预设由 Host 的 `permissions` 投影与 `permissionPresets/catalog` 共同驱动，涵盖内置预设（`read-only`、`workspace-write`、`danger-full-access`）、参数不匹配任何预设时派生的只读 `custom` 以及 Host 动态提供的 `auto`。该权限预设与 `agentPreset` 作用域分离，不能混淆；切换到削弱或绕过逐次审批的高风险预设（`danger-full-access` 或动态 `auto`）前，必须经居中 `Dialog` 显式风险确认。`AllowOnce` 只授权一个有效 tool call，不改写当前 Session 的权限预设、不持久化，也不扩展到后续调用；Offline 保留最后已知预设并禁止切换，不改变 Session 权限策略。
 
 断连、重连或离开页面不能改变已保存状态，也不能把未加载的历史显示成不存在。会话、任务、审批与设备本地状态的所有权见 [Metis 架构](architecture.md)；历史展示不得另建一份可漂移的正本。
 

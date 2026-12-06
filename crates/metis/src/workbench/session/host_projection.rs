@@ -21,7 +21,7 @@ use metis::{
 use serde_json::Value;
 
 use super::{
-    ActiveTurn, ApprovalState, ExecutionState, SessionKey, SessionPermissionPolicy,
+    ActiveTurn, ApprovalState, ExecutionState, SessionKey, SessionPermissionState,
     SessionProjection, SharedText, TimelineItem, ToolCallKey, ToolCallProjection, TurnSpan,
 };
 use crate::workbench::{
@@ -1550,7 +1550,9 @@ impl HostSessionReducer {
                 steps: self.state.max_step,
             }),
             queue: Vec::new(),
-            permission: SessionPermissionPolicy::AskEachTime,
+            permission: SessionPermissionState::from_selection(
+                self.permission_selection().cloned(),
+            ),
             models: Rc::default(),
             initial_selection: self.state.selection.clone(),
             loading_models: false,
@@ -5560,6 +5562,8 @@ mod tests {
         let bare = snapshot(&[], -1, Some("Bare"), true, false);
         reducer.apply(&bare).unwrap();
         assert_eq!(reducer.permission_selection(), None);
+        assert_eq!(reducer.projection().permission.selection, None);
+        assert!(!reducer.projection().permission.is_visible());
 
         // Sequenced baseline at the same cursor (`-1`) populates `"permissions"` and marks changed.
         let baseline = SessionProjections::Sequenced(SessionProjectionBaseline {
@@ -5575,6 +5579,10 @@ mod tests {
             Some(&PermissionSelection {
                 current_value: "workspace-write".to_owned(),
             })
+        );
+        assert_eq!(
+            reducer.projection().permission.current_value(),
+            Some("workspace-write")
         );
 
         // Incremental update at newer seq updates `"permissions"` even when stats do not change.
