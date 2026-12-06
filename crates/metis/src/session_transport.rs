@@ -32,12 +32,12 @@ use crate::{
         ApprovalOutcome, ApprovalRequest, ClientError, ClientResult, ConfigurableProvider,
         CredentialInfo, DiscoveredModel, DshClient, DshClientConfig, DshStream, HostEvent,
         HostEvents, JobFollowFrame, JobFollowStream, JobKillOutcome, JobListFrame, JobListStream,
-        JobView, ModelCatalog, ModelDiscoveryRequest, ModelSelection, Project, PromptMode,
-        QueueUpdateAction, SessionForkResult, SessionObserveProjectionsStream,
+        JobView, ModelCatalog, ModelDiscoveryRequest, ModelSelection, PermissionCatalog, Project,
+        PromptMode, QueueUpdateAction, SessionForkResult, SessionObserveProjectionsStream,
         SessionObserveStateStream, SessionProjectionUpdate, SessionProjections,
         SessionSearchResult, SessionStateSnapshot, SessionSummary, SettingsDescription,
         SettingsNamespaceView, SettingsPathOp, TerminalErrorKind, TransportErrorDisposition,
-        UserQuestionOutcome, UserQuestionRequest,
+        UserQuestionOutcome, UserQuestionRequest, validate_permission_preset,
     },
     headless::{HostMode, HostState},
     runtime::{
@@ -707,6 +707,12 @@ impl HostConfigError {
     pub const fn is_read_only(&self) -> bool {
         matches!(self, Self::ReadOnly { .. })
     }
+
+    /// Whether the Host does not expose or support the requested RPC endpoint.
+    #[must_use]
+    pub fn is_endpoint_unsupported(&self) -> bool {
+        matches!(self, Self::Client { source, .. } if source.is_endpoint_unsupported())
+    }
 }
 
 fn is_read_only_message(message: &str) -> bool {
@@ -1125,6 +1131,15 @@ impl LocalProjectClient {
         })
     }
 
+    /// Read the Host's current process-level permission preset catalog
+    /// (`permissionPresets/catalog`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn permission_presets_catalog(&self) -> Result<PermissionCatalog, HostConfigError> {
+        self.run_config_rpc("permissionPresets/catalog", None, None, async |client| {
+            client.permission_presets_catalog().await
+        })
+    }
+
     /// Connect a standalone [`DshClient`] against this Host's current auth endpoint.
     /// Intended for background sidebar stream workers (`workspace/follow`, `session/control`).
     pub async fn connect_client(&self) -> ClientResult<DshClient> {
@@ -1310,6 +1325,8 @@ pub enum TransportCommand {
     },
     /// Update the Session's shared model and optional reasoning effort via `session/selectModel`.
     SelectModel { selection: ModelSelection },
+    /// Switch the Session's active permission preset via `/permission <preset>` (`commands/execute`).
+    SetPermissionPreset { request_id: u64, preset: String },
     /// Mutate a still-pending Host queue item (`edit`, `remove`, or `steer`) via `session/updateQueue`.
     UpdateQueue {
         item_id: String,
@@ -1424,6 +1441,13 @@ pub enum TransportEvent {
     ProjectionObserveStatus(ProjectionObserveState),
     /// Host acknowledgment from `session/selectModel` with the normalized selection.
     ModelSelected(ModelSelection),
+    /// Completion of a `/permission <preset>` switch via `commands/execute`.
+    /// Authoritative current value arrives via the `permissions` Session projection.
+    PermissionPresetResult {
+        request_id: u64,
+        preset: String,
+        result: ClientResult<()>,
+    },
     /// Host acknowledgment from `session/prompt`.
     PromptAccepted {
         request_id: String,
@@ -1624,6 +1648,25 @@ impl SessionTransport {
     pub fn select_model(&self, selection: ModelSelection) -> ClientResult<()> {
         self.commands
             .try_send(TransportCommand::SelectModel { selection })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
+            })
+    }
+
+    /// Switch the Session's active permission preset via `/permission <preset>`.
+    ///
+    /// Validates `preset` before queuing so malformed or injection-shaped values
+    /// are rejected immediately without reaching the Host.
+    pub fn set_permission_preset(
+        &self,
+        request_id: u64,
+        preset: impl Into<String>,
+    ) -> ClientResult<()> {
+        let preset = preset.into();
+        validate_permission_preset(&preset)?;
+        self.commands
+            .try_send(TransportCommand::SetPermissionPreset { request_id, preset })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
                 mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
@@ -1938,6 +1981,11 @@ trait SessionCommands: Send + Sync + 'static {
         session_id: &str,
         selection: &ModelSelection,
     ) -> impl std::future::Future<Output = ClientResult<ModelSelection>> + Send;
+    fn set_permission_preset(
+        &self,
+        session_id: &str,
+        preset: &str,
+    ) -> impl std::future::Future<Output = ClientResult<()>> + Send;
     fn prompt(
         &self,
         session_id: &str,
@@ -2029,6 +2077,10 @@ impl SessionCommands for DshClient {
         selection: &ModelSelection,
     ) -> ClientResult<ModelSelection> {
         DshClient::select_model(self, session_id, selection).await
+    }
+
+    async fn set_permission_preset(&self, session_id: &str, preset: &str) -> ClientResult<()> {
+        DshClient::set_permission_preset(self, session_id, preset).await
     }
 
     async fn prompt(
@@ -2372,61 +2424,72 @@ fn route_pump_command(
             let Err(full) = rpc_sender.try_send(other) else {
                 return None;
             };
-            let error = ClientError::CommandQueueFull;
-            match full.into_inner() {
-                TransportCommand::Prompt { request_id, .. } => {
-                    Some(TransportEvent::CommandFailed {
-                        operation: "prompt submission",
-                        error,
-                        request_id: Some(request_id),
-                    })
-                }
-                TransportCommand::SelectModel { .. } => Some(TransportEvent::CommandFailed {
-                    operation: "session/selectModel",
-                    error,
-                    request_id: None,
-                }),
-                TransportCommand::UpdateQueue { item_id, .. } => {
-                    Some(TransportEvent::QueueUpdateFailed { item_id, error })
-                }
-                TransportCommand::Answer { .. } => Some(TransportEvent::CommandFailed {
-                    operation: "$events/result",
-                    error,
-                    request_id: None,
-                }),
-                TransportCommand::AnswerUserQuestion { request, .. } => {
-                    Some(TransportEvent::CommandFailed {
-                        operation: "$events/result",
-                        error,
-                        request_id: Some(request.event_id),
-                    })
-                }
-                TransportCommand::Cancel | TransportCommand::CancelAndClearQueue { .. } => {
-                    Some(TransportEvent::CommandFailed {
-                        operation: "session/cancel",
-                        error,
-                        request_id: None,
-                    })
-                }
-                TransportCommand::KillJob { job_id } => Some(TransportEvent::CommandFailed {
-                    operation: "job/kill",
-                    error,
-                    request_id: Some(job_id),
-                }),
-                TransportCommand::GitDiff { request_id, .. } => Some(TransportEvent::GitDiff {
-                    request_id,
-                    result: Err(error),
-                }),
-                TransportCommand::SessionPage { reply, .. } => {
-                    let _ = reply.send(Err(error));
-                    None
-                }
-                TransportCommand::RefreshModelCatalog
-                | TransportCommand::FollowJobOutput { .. }
-                | TransportCommand::UnfollowJobOutput { .. } => {
-                    unreachable!("watch-routed commands never enter rpc_sender")
-                }
-            }
+            overflow_event_for_command(full.into_inner(), ClientError::CommandQueueFull)
+        }
+    }
+}
+
+fn overflow_event_for_command(
+    command: TransportCommand,
+    error: ClientError,
+) -> Option<TransportEvent> {
+    match command {
+        TransportCommand::Prompt { request_id, .. } => Some(TransportEvent::CommandFailed {
+            operation: "prompt submission",
+            error,
+            request_id: Some(request_id),
+        }),
+        TransportCommand::SelectModel { .. } => Some(TransportEvent::CommandFailed {
+            operation: "session/selectModel",
+            error,
+            request_id: None,
+        }),
+        TransportCommand::SetPermissionPreset { request_id, preset } => {
+            Some(TransportEvent::PermissionPresetResult {
+                request_id,
+                preset,
+                result: Err(error),
+            })
+        }
+        TransportCommand::UpdateQueue { item_id, .. } => {
+            Some(TransportEvent::QueueUpdateFailed { item_id, error })
+        }
+        TransportCommand::Answer { .. } => Some(TransportEvent::CommandFailed {
+            operation: "$events/result",
+            error,
+            request_id: None,
+        }),
+        TransportCommand::AnswerUserQuestion { request, .. } => {
+            Some(TransportEvent::CommandFailed {
+                operation: "$events/result",
+                error,
+                request_id: Some(request.event_id),
+            })
+        }
+        TransportCommand::Cancel | TransportCommand::CancelAndClearQueue { .. } => {
+            Some(TransportEvent::CommandFailed {
+                operation: "session/cancel",
+                error,
+                request_id: None,
+            })
+        }
+        TransportCommand::KillJob { job_id } => Some(TransportEvent::CommandFailed {
+            operation: "job/kill",
+            error,
+            request_id: Some(job_id),
+        }),
+        TransportCommand::GitDiff { request_id, .. } => Some(TransportEvent::GitDiff {
+            request_id,
+            result: Err(error),
+        }),
+        TransportCommand::SessionPage { reply, .. } => {
+            let _ = reply.send(Err(error));
+            None
+        }
+        TransportCommand::RefreshModelCatalog
+        | TransportCommand::FollowJobOutput { .. }
+        | TransportCommand::UnfollowJobOutput { .. } => {
+            unreachable!("watch-routed commands never enter rpc_sender")
         }
     }
 }
@@ -3076,6 +3139,9 @@ async fn execute_command<C: SessionCommands>(
                 },
             })
         }
+        TransportCommand::SetPermissionPreset { request_id, preset } => {
+            Some(submit_permission_preset(client, session_id, request_id, preset).await)
+        }
         TransportCommand::UpdateQueue { item_id, action } => Some(
             match client.update_queue(session_id, &item_id, action).await {
                 Ok(()) => TransportEvent::QueueUpdated { item_id },
@@ -3148,6 +3214,23 @@ async fn execute_command<C: SessionCommands>(
         | TransportCommand::FollowJobOutput { .. }
         | TransportCommand::UnfollowJobOutput { .. }
         | TransportCommand::CancelAndClearQueue { .. } => None,
+    }
+}
+
+async fn submit_permission_preset<C: SessionCommands>(
+    client: &C,
+    session_id: &str,
+    request_id: u64,
+    preset: String,
+) -> TransportEvent {
+    let result = match validate_permission_preset(&preset) {
+        Ok(()) => client.set_permission_preset(session_id, &preset).await,
+        Err(error) => Err(error),
+    };
+    TransportEvent::PermissionPresetResult {
+        request_id,
+        preset,
+        result,
     }
 }
 
@@ -3401,6 +3484,28 @@ mod tests {
                 selection.route.provider, selection.route.model
             ));
             std::future::ready(Ok(selection.clone()))
+        }
+
+        fn set_permission_preset(
+            &self,
+            _session_id: &str,
+            preset: &str,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            self.state
+                .lock()
+                .expect("fake state")
+                .calls
+                .push(format!("set-permission-preset:{preset}"));
+            let result = if preset == "unknown-preset" {
+                Err(ClientError::Remote {
+                    code: "permission/rejected".to_owned(),
+                    message: "unknown preset \"unknown-preset\"".to_owned(),
+                    details: json!({ "preset": preset }),
+                })
+            } else {
+                Ok(())
+            };
+            std::future::ready(result)
         }
 
         fn prompt(
@@ -4477,6 +4582,14 @@ mod tests {
             std::future::ready(Ok(selection.clone()))
         }
 
+        fn set_permission_preset(
+            &self,
+            _session_id: &str,
+            _preset: &str,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
         fn prompt(
             &self,
             _session_id: &str,
@@ -5109,6 +5222,14 @@ mod tests {
             selection: &ModelSelection,
         ) -> impl std::future::Future<Output = ClientResult<ModelSelection>> + Send {
             std::future::ready(Ok(selection.clone()))
+        }
+
+        fn set_permission_preset(
+            &self,
+            _session_id: &str,
+            _preset: &str,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
         }
 
         fn prompt(
@@ -5773,6 +5894,14 @@ mod tests {
             std::future::ready(Ok(selection.clone()))
         }
 
+        fn set_permission_preset(
+            &self,
+            _session_id: &str,
+            _preset: &str,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
         fn prompt(
             &self,
             _session_id: &str,
@@ -6190,6 +6319,14 @@ mod tests {
             std::future::ready(Ok(selection.clone()))
         }
 
+        fn set_permission_preset(
+            &self,
+            _session_id: &str,
+            _preset: &str,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
         fn prompt(
             &self,
             _session_id: &str,
@@ -6515,5 +6652,135 @@ mod tests {
         let _ = close_tx.send(true);
         worker_close.await.expect("worker exits promptly on close");
         assert!(cancelled_close.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn set_permission_preset_validates_executes_and_reports_errors_and_overflow() {
+        let (commands, state) = FakeCommands::recording();
+        let (outbox, mut events, _wake) = outbox_channels(8);
+        let (command_sender, command_receiver) = mpsc::channel(8);
+        let (_refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (_job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
+        let (close_sender, close_receiver) = watch::channel(false);
+
+        let worker = tokio::spawn(run_worker(
+            commands,
+            "session-1".to_owned(),
+            command_receiver,
+            refresh_rx,
+            None,
+            job_follow_rx,
+            outbox,
+            close_receiver,
+        ));
+
+        command_sender
+            .send(TransportCommand::SetPermissionPreset {
+                request_id: 1,
+                preset: "read-only".to_owned(),
+            })
+            .await
+            .expect("send valid preset");
+        command_sender
+            .send(TransportCommand::SetPermissionPreset {
+                request_id: 2,
+                preset: "read-only\n/compact".to_owned(),
+            })
+            .await
+            .expect("send injection preset");
+        command_sender
+            .send(TransportCommand::SetPermissionPreset {
+                request_id: 3,
+                preset: "custom".to_owned(),
+            })
+            .await
+            .expect("send reserved custom preset");
+        command_sender
+            .send(TransportCommand::SetPermissionPreset {
+                request_id: 4,
+                preset: "unknown-preset".to_owned(),
+            })
+            .await
+            .expect("send Host-rejected preset");
+
+        let first = recv_event(&mut events, "valid permission preset result").await;
+        assert!(matches!(
+            first,
+            TransportEvent::PermissionPresetResult {
+                request_id: 1,
+                ref preset,
+                result: Ok(()),
+            } if preset == "read-only"
+        ));
+
+        let second = recv_event(&mut events, "injection rejection result").await;
+        assert!(matches!(
+            second,
+            TransportEvent::PermissionPresetResult {
+                request_id: 2,
+                ref preset,
+                result: Err(ClientError::Protocol(_)),
+            } if preset == "read-only\n/compact"
+        ));
+
+        let third = recv_event(&mut events, "custom rejection result").await;
+        assert!(matches!(
+            third,
+            TransportEvent::PermissionPresetResult {
+                request_id: 3,
+                ref preset,
+                result: Err(ClientError::Protocol(_)),
+            } if preset == "custom"
+        ));
+
+        let fourth = recv_event(&mut events, "Host-rejected preset result").await;
+        assert!(matches!(
+            fourth,
+            TransportEvent::PermissionPresetResult {
+                request_id: 4,
+                ref preset,
+                result: Err(ClientError::Remote { ref code, .. }),
+            } if preset == "unknown-preset" && code == "permission/rejected"
+        ));
+
+        // Invalid/malformed presets must never reach the RPC layer.
+        assert_eq!(
+            state.lock().expect("fake state").calls,
+            vec![
+                "set-permission-preset:read-only",
+                "set-permission-preset:unknown-preset",
+            ]
+        );
+
+        let _ = close_sender.send(true);
+        drop(command_sender);
+        worker.await.expect("worker finishes");
+    }
+
+    #[test]
+    fn set_permission_preset_overflow_correlates_preset() {
+        let (full_sender, _full_receiver) = mpsc::channel(1);
+        full_sender
+            .try_send(TransportCommand::Cancel)
+            .expect("fill bounded channel");
+        let (refresh_tx, _refresh_rx) = watch::channel(0u64);
+        let (job_follow_tx, _job_follow_rx) = watch::channel(JobFollowState::default());
+        let overflow = route_pump_command(
+            TransportCommand::SetPermissionPreset {
+                request_id: 7,
+                preset: "workspace-write".to_owned(),
+            },
+            &full_sender,
+            &refresh_tx,
+            &job_follow_tx,
+        );
+        assert!(matches!(
+            overflow,
+            Some(TransportEvent::PermissionPresetResult {
+                request_id: 7,
+                preset,
+                result: Err(ClientError::CommandQueueFull),
+            }) if preset == "workspace-write"
+        ));
     }
 }

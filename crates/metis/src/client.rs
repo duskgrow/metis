@@ -212,6 +212,7 @@ impl ClientError {
                     | "gateway/method-unavailable"
                     | "gateway/definition-unavailable"
                     | "session/projections-unavailable"
+                    | "permission/command-unavailable"
             ),
             _ => false,
         }
@@ -368,6 +369,135 @@ impl ModelCatalog {
     pub fn failed_providers(&self) -> usize {
         self.failures.len()
     }
+}
+
+/// Reserved derived-only permission state when effective sandbox/approval knobs
+/// match no available preset. Never a switch target.
+pub const PERMISSION_PRESET_CUSTOM: &str = "custom";
+/// Canonical identity of the live current-session Auto review permission preset.
+pub const PERMISSION_PRESET_AUTO: &str = "auto";
+/// Built-in unrestricted permission preset requiring explicit user risk confirmation.
+pub const PERMISSION_PRESET_DANGER_FULL_ACCESS: &str = "danger-full-access";
+
+const MAX_PERMISSION_PRESET_BYTES: usize = 128;
+
+/// One permission preset entry advertised by `permissionPresets/catalog`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionPresetOption {
+    /// Stable option value (configured preset key or live `auto`).
+    pub value: String,
+    /// Display label advertised by the Host (falls back to `value` when omitted).
+    pub name: String,
+    /// Optional one-sentence description configured on the Host.
+    pub description: Option<String>,
+}
+
+/// Process-level permission preset catalog returned by `permissionPresets/catalog`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionCatalog {
+    /// Every currently selectable preset in Host contribution order.
+    pub options: Vec<PermissionPresetOption>,
+    /// Configured presets eligible as defaults for future sessions.
+    pub default_options: Vec<PermissionPresetOption>,
+    /// Effective default preset when no explicit user setting is stored.
+    pub default_preset: String,
+}
+
+impl PermissionCatalog {
+    /// Look up one selectable preset option by its wire `value`.
+    #[must_use]
+    pub fn option(&self, value: &str) -> Option<&PermissionPresetOption> {
+        self.options.iter().find(|option| option.value == value)
+    }
+
+    /// Whether `value` is currently advertised as a switchable preset.
+    ///
+    /// Derived `custom` is always read-only and never selectable.
+    #[must_use]
+    pub fn is_selectable(&self, value: &str) -> bool {
+        value != PERMISSION_PRESET_CUSTOM && self.option(value).is_some()
+    }
+}
+
+/// Effective permission selection carried by the `permissions` Session projection.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionSelection {
+    /// Effective current value: a configured preset key, `auto`, or derived read-only `custom`.
+    pub current_value: String,
+}
+
+impl PermissionSelection {
+    /// Whether this selection is the derived read-only `custom` state.
+    #[must_use]
+    pub fn is_custom(&self) -> bool {
+        self.current_value == PERMISSION_PRESET_CUSTOM
+    }
+}
+
+/// Normalized handler result returned inside a matched `commands/execute` response.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommandExecuteOutcome {
+    Success {
+        text: Option<String>,
+        source_event_seq: Option<i64>,
+    },
+    Error {
+        text: String,
+    },
+}
+
+/// Response from the unary `commands/execute` RPC.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommandExecuteResponse {
+    /// The Host returned `undefined` / `null` because syntax or command name did not resolve.
+    NotMatched,
+    /// The command resolved and settled with its lifecycle pairing id and outcome.
+    Matched {
+        command_id: String,
+        result: CommandExecuteOutcome,
+    },
+}
+
+/// Validate a permission preset key before formatting `/permission <preset>`.
+///
+/// Requires a non-empty, length-bounded ASCII identifier starting with an ASCII
+/// alphanumeric character and containing only `[A-Za-z0-9._:-]`, and rejects
+/// the reserved derived-only `custom` value.
+pub fn validate_permission_preset(preset: &str) -> ClientResult<()> {
+    let bytes = preset.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_PERMISSION_PRESET_BYTES
+        || preset == PERMISSION_PRESET_CUSTOM
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(ClientError::Protocol("invalid permission preset name"));
+    }
+    Ok(())
+}
+
+/// Format the canonical `/permission <preset>` slash command after validating `preset`.
+pub fn permission_preset_command_line(preset: &str) -> ClientResult<String> {
+    validate_permission_preset(preset)?;
+    Ok(format!("/permission {preset}"))
+}
+
+/// Parse the `permissions` Session projection value (`{ "currentValue": string }`).
+pub fn parse_permission_selection(value: &Value) -> ClientResult<PermissionSelection> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "permissions projection value must be an object",
+    ))?;
+    let current_value = object
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or(ClientError::Protocol(
+            "permissions projection omitted currentValue",
+        ))?;
+    Ok(PermissionSelection { current_value })
 }
 
 /// Redacted status of one Host credential reference (`credentials/describe`).
@@ -785,6 +915,16 @@ impl SessionProjections {
             Self::MigrationRequired { values } => values,
         }
     }
+
+    /// Parse the `permissions` projection when the Host composes permission presets.
+    ///
+    /// Returns `Ok(None)` when the `permissions` key is absent (capability unavailable).
+    pub fn permission_selection(&self) -> ClientResult<Option<PermissionSelection>> {
+        self.values()
+            .get("permissions")
+            .map(parse_permission_selection)
+            .transpose()
+    }
 }
 
 /// One changed projection key/value entry inside a projection update.
@@ -936,6 +1076,9 @@ pub enum HostEvent {
         event: String,
         args: Value,
     },
+    /// Payload-free notification (`permission-presets/catalog-changed`) that the
+    /// Host's process-level permission preset catalog changed and should be re-read.
+    PermissionPresetsCatalogChanged,
     Approval(ApprovalRequest),
     UserQuestion(UserQuestionRequest),
     /// A non-approval, non-user-question waterfall, retained as raw JSON for the caller.
@@ -1486,6 +1629,50 @@ impl DshClient {
             &self.rpc("session/modelCatalog", json!({})).await?,
             &self.sensitive,
         )
+    }
+
+    /// Read the Host's process-level permission preset catalog (`permissionPresets/catalog`).
+    pub async fn permission_presets_catalog(&self) -> ClientResult<PermissionCatalog> {
+        parse_permission_catalog(&self.rpc("permissionPresets/catalog", json!({})).await?)
+    }
+
+    /// Execute one slash-command line against `session_id` via `commands/execute`.
+    pub async fn execute_command(
+        &self,
+        session_id: &str,
+        line: &str,
+    ) -> ClientResult<CommandExecuteResponse> {
+        let value = self
+            .rpc("commands/execute", execute_command_args(session_id, line))
+            .await?;
+        parse_command_execute_response(&value, &self.sensitive)
+    }
+
+    /// Switch the Session's active permission preset via `/permission <preset>`.
+    ///
+    /// Validates `preset` before dispatch and turns both unmatched commands and
+    /// handler-level error outcomes into explicit [`ClientError`] failures.
+    pub async fn set_permission_preset(&self, session_id: &str, preset: &str) -> ClientResult<()> {
+        let line = permission_preset_command_line(preset)?;
+        match self.execute_command(session_id, &line).await? {
+            CommandExecuteResponse::Matched {
+                result: CommandExecuteOutcome::Success { .. },
+                ..
+            } => Ok(()),
+            CommandExecuteResponse::Matched {
+                result: CommandExecuteOutcome::Error { text },
+                ..
+            } => Err(ClientError::Remote {
+                code: "permission/rejected".to_owned(),
+                message: text,
+                details: json!({ "preset": preset }),
+            }),
+            CommandExecuteResponse::NotMatched => Err(ClientError::Remote {
+                code: "permission/command-unavailable".to_owned(),
+                message: "the Host offers no /permission command".to_owned(),
+                details: json!({ "command": "permission" }),
+            }),
+        }
     }
 
     /// Describe one batch of Host credential references (masked metadata only).
@@ -2361,8 +2548,143 @@ fn remote_failure(value: &Value, sensitive: &Sensitive) -> ClientResult<ClientEr
 }
 
 const INVALID_MODEL_CATALOG: ClientError = ClientError::Protocol("invalid Host model catalog");
+const INVALID_PERMISSION_CATALOG: ClientError =
+    ClientError::Protocol("invalid Host permission preset catalog");
 const MAX_CATALOG_FAILURE_NAME_BYTES: usize = 128;
 const MAX_CATALOG_FAILURE_REASON_BYTES: usize = 256;
+
+fn parse_permission_catalog(value: &Value) -> ClientResult<PermissionCatalog> {
+    let object = value.as_object().ok_or(INVALID_PERMISSION_CATALOG)?;
+    let options = parse_permission_preset_options(object.get("options"))?;
+    let default_options = parse_permission_preset_options(object.get("defaultOptions"))?;
+    let default_preset = required_string_with_message(
+        value,
+        "defaultPreset",
+        "invalid Host permission preset catalog",
+    )?;
+    Ok(PermissionCatalog {
+        options,
+        default_options,
+        default_preset,
+    })
+}
+
+fn parse_permission_preset_options(
+    value: Option<&Value>,
+) -> ClientResult<Vec<PermissionPresetOption>> {
+    let entries = value
+        .and_then(Value::as_array)
+        .ok_or(INVALID_PERMISSION_CATALOG)?;
+    let mut seen = HashSet::with_capacity(entries.len());
+    let mut parsed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let object = entry.as_object().ok_or(INVALID_PERMISSION_CATALOG)?;
+        let preset_value =
+            required_string_with_message(entry, "value", "invalid Host permission preset catalog")?;
+        if !seen.insert(preset_value.clone()) {
+            return Err(INVALID_PERMISSION_CATALOG);
+        }
+        let name =
+            required_string_with_message(entry, "name", "invalid Host permission preset catalog")?;
+        let description = match object.get("description") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => {
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text.clone())
+                }
+            }
+            Some(_) => return Err(INVALID_PERMISSION_CATALOG),
+        };
+        parsed.push(PermissionPresetOption {
+            value: preset_value,
+            name,
+            description,
+        });
+    }
+    Ok(parsed)
+}
+
+fn execute_command_args(session_id: &str, line: &str) -> Value {
+    json!({
+        "agentId": session_id,
+        "line": line,
+        "submittedAttachments": [],
+    })
+}
+
+fn parse_command_execute_response(
+    value: &Value,
+    sensitive: &Sensitive,
+) -> ClientResult<CommandExecuteResponse> {
+    if value.is_null() {
+        return Ok(CommandExecuteResponse::NotMatched);
+    }
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "commands/execute response must be an object or null",
+    ))?;
+    let command_id = required_string_with_message(
+        value,
+        "commandId",
+        "commands/execute response omitted commandId",
+    )?;
+    let result_obj =
+        object
+            .get("result")
+            .and_then(Value::as_object)
+            .ok_or(ClientError::Protocol(
+                "commands/execute response omitted result",
+            ))?;
+    let kind = result_obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or(ClientError::Protocol(
+            "commands/execute response omitted result.kind",
+        ))?;
+    let result = match kind {
+        "success" => {
+            let text = match result_obj.get("text") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => Some(sensitive.redact(text)),
+                Some(_) => {
+                    return Err(ClientError::Protocol(
+                        "commands/execute success text must be a string",
+                    ));
+                }
+            };
+            let source_event_seq = match result_obj.get("sourceEventSeq") {
+                None | Some(Value::Null) => None,
+                Some(seq) => Some(seq.as_i64().filter(|value| *value >= 0).ok_or(
+                    ClientError::Protocol(
+                        "commands/execute sourceEventSeq must be a non-negative integer",
+                    ),
+                )?),
+            };
+            CommandExecuteOutcome::Success {
+                text,
+                source_event_seq,
+            }
+        }
+        "error" => {
+            let text = result_obj
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(|text| sensitive.redact(text))
+                .ok_or(ClientError::Protocol(
+                    "commands/execute error outcome omitted text",
+                ))?;
+            CommandExecuteOutcome::Error { text }
+        }
+        _ => {
+            return Err(ClientError::Protocol(
+                "commands/execute response had unknown result.kind",
+            ));
+        }
+    };
+    Ok(CommandExecuteResponse::Matched { command_id, result })
+}
 const DEFAULT_CATALOG_FAILURE_REASON: &str = "Failed to load models";
 
 #[cfg(test)]
@@ -3721,10 +4043,17 @@ fn parse_host_event(value: &Value, client_id: &str) -> ClientResult<HostEvent> {
         .and_then(Value::as_str)
         .ok_or(ClientError::Protocol("event frame omitted type"))?;
     match kind {
-        "emit" => Ok(HostEvent::Emit {
-            event: required_string(value, "event")?,
-            args: value.get("args").cloned().unwrap_or(Value::Null),
-        }),
+        "emit" => {
+            let event = required_string(value, "event")?;
+            if event == "permission-presets/catalog-changed" {
+                Ok(HostEvent::PermissionPresetsCatalogChanged)
+            } else {
+                Ok(HostEvent::Emit {
+                    event,
+                    args: value.get("args").cloned().unwrap_or(Value::Null),
+                })
+            }
+        }
         "waterfall" => {
             let event = required_string(value, "event")?;
             let event_id = required_string(value, "eventId")?;
@@ -7778,6 +8107,11 @@ mod tests {
                 message: "projections unavailable".into(),
                 details: json!({}),
             },
+            ClientError::Remote {
+                code: "permission/command-unavailable".into(),
+                message: "the Host offers no /permission command".into(),
+                details: json!({}),
+            },
         ] {
             assert!(
                 unsupported.is_endpoint_unsupported(),
@@ -7817,5 +8151,344 @@ mod tests {
                 "did not expect unsupported classification for {supported_or_other:?}"
             );
         }
+    }
+
+    #[test]
+    fn permission_catalog_parses_known_unknown_and_rejects_malformed() {
+        let catalog = parse_permission_catalog(&json!({
+            "options": [
+                { "value": "read-only", "name": "Read only", "description": "Read files only." },
+                { "value": "workspace-write", "name": "workspace-write" },
+                { "value": "danger-full-access", "name": "Full access", "description": "No prompts." },
+                { "value": "auto", "name": "Auto", "description": "Automated reviewer." },
+                { "value": "team-future-preset", "name": "Team preset", "extraField": true }
+            ],
+            "defaultOptions": [
+                { "value": "read-only", "name": "Read only", "description": "Read files only." },
+                { "value": "workspace-write", "name": "workspace-write" },
+                { "value": "danger-full-access", "name": "Full access", "description": "No prompts." }
+            ],
+            "defaultPreset": "workspace-write"
+        }))
+        .expect("parse permissionPresets/catalog");
+
+        assert_eq!(catalog.default_preset, "workspace-write");
+        assert_eq!(catalog.options.len(), 5);
+        assert_eq!(catalog.default_options.len(), 3);
+        assert_eq!(
+            catalog.option("read-only"),
+            Some(&PermissionPresetOption {
+                value: "read-only".into(),
+                name: "Read only".into(),
+                description: Some("Read files only.".into()),
+            })
+        );
+        assert_eq!(
+            catalog
+                .option("workspace-write")
+                .and_then(|o| o.description.as_deref()),
+            None
+        );
+        assert!(catalog.is_selectable("auto"));
+        assert!(catalog.is_selectable("team-future-preset"));
+        assert!(!catalog.is_selectable(PERMISSION_PRESET_CUSTOM));
+        assert!(!catalog.is_selectable("missing"));
+
+        for malformed in [
+            json!(null),
+            json!([]),
+            json!({ "options": [], "defaultOptions": [] }),
+            json!({ "options": [], "defaultOptions": [], "defaultPreset": "" }),
+            json!({ "options": "bad", "defaultOptions": [], "defaultPreset": "workspace-write" }),
+            json!({
+                "options": [{ "value": "", "name": "Empty" }],
+                "defaultOptions": [],
+                "defaultPreset": "workspace-write"
+            }),
+            json!({
+                "options": [{ "value": "read-only", "name": "" }],
+                "defaultOptions": [],
+                "defaultPreset": "workspace-write"
+            }),
+            json!({
+                "options": [{ "value": "read-only", "name": "Read only", "description": 42 }],
+                "defaultOptions": [],
+                "defaultPreset": "workspace-write"
+            }),
+            json!({
+                "options": [
+                    { "value": "read-only", "name": "Read only" },
+                    { "value": "read-only", "name": "Duplicate" }
+                ],
+                "defaultOptions": [],
+                "defaultPreset": "workspace-write"
+            }),
+        ] {
+            assert!(
+                matches!(
+                    parse_permission_catalog(&malformed),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for malformed permissionPresets/catalog: {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn permission_selection_parses_known_auto_custom_and_rejects_malformed() {
+        let workspace = parse_permission_selection(&json!({ "currentValue": "workspace-write" }))
+            .expect("parse workspace-write");
+        assert_eq!(workspace.current_value, "workspace-write");
+        assert!(!workspace.is_custom());
+
+        let auto =
+            parse_permission_selection(&json!({ "currentValue": "auto" })).expect("parse auto");
+        assert_eq!(auto.current_value, "auto");
+        assert!(!auto.is_custom());
+
+        let custom =
+            parse_permission_selection(&json!({ "currentValue": "custom" })).expect("parse custom");
+        assert_eq!(custom.current_value, "custom");
+        assert!(custom.is_custom());
+
+        let snapshot = parse_session_projections(&json!({
+            "kind": "sequenced",
+            "asOfSeq": 4,
+            "values": {
+                "permissions": { "currentValue": "read-only" }
+            }
+        }))
+        .expect("parse projections")
+        .expect("non-null projections");
+        assert_eq!(
+            snapshot.permission_selection().expect("read permissions"),
+            Some(PermissionSelection {
+                current_value: "read-only".into(),
+            })
+        );
+
+        let absent = parse_session_projections(&json!({
+            "kind": "sequenced",
+            "asOfSeq": 0,
+            "values": {}
+        }))
+        .expect("parse empty projections")
+        .expect("non-null projections");
+        assert_eq!(
+            absent.permission_selection().expect("absent permissions"),
+            None
+        );
+
+        for malformed in [
+            json!(null),
+            json!("workspace-write"),
+            json!({}),
+            json!({ "currentValue": "" }),
+            json!({ "currentValue": 123 }),
+        ] {
+            assert!(
+                matches!(
+                    parse_permission_selection(&malformed),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for malformed permissions projection: {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn execute_command_args_and_response_parse_matched_error_and_not_matched() {
+        assert_eq!(
+            execute_command_args("session-1", "/permission read-only"),
+            json!({
+                "agentId": "session-1",
+                "line": "/permission read-only",
+                "submittedAttachments": [],
+            })
+        );
+
+        let sensitive = Sensitive::new(&["secret-token"]);
+        assert_eq!(
+            parse_command_execute_response(&Value::Null, &sensitive)
+                .expect("parse null command execution"),
+            CommandExecuteResponse::NotMatched
+        );
+
+        let success = parse_command_execute_response(
+            &json!({
+                "commandId": "cmd-abc-1",
+                "result": {
+                    "kind": "success",
+                    "text": "preset read-only",
+                    "sourceEventSeq": 7
+                }
+            }),
+            &sensitive,
+        )
+        .expect("parse success command execution");
+        assert_eq!(
+            success,
+            CommandExecuteResponse::Matched {
+                command_id: "cmd-abc-1".into(),
+                result: CommandExecuteOutcome::Success {
+                    text: Some("preset read-only".into()),
+                    source_event_seq: Some(7),
+                },
+            }
+        );
+
+        let success_minimal = parse_command_execute_response(
+            &json!({
+                "commandId": "cmd-abc-2",
+                "result": { "kind": "success" }
+            }),
+            &sensitive,
+        )
+        .expect("parse minimal success");
+        assert_eq!(
+            success_minimal,
+            CommandExecuteResponse::Matched {
+                command_id: "cmd-abc-2".into(),
+                result: CommandExecuteOutcome::Success {
+                    text: None,
+                    source_event_seq: None,
+                },
+            }
+        );
+
+        let err_outcome = parse_command_execute_response(
+            &json!({
+                "commandId": "cmd-abc-3",
+                "result": {
+                    "kind": "error",
+                    "text": "unknown preset secret-token"
+                }
+            }),
+            &sensitive,
+        )
+        .expect("parse error command execution");
+        assert_eq!(
+            err_outcome,
+            CommandExecuteResponse::Matched {
+                command_id: "cmd-abc-3".into(),
+                result: CommandExecuteOutcome::Error {
+                    text: "unknown preset [redacted]".into(),
+                },
+            }
+        );
+
+        for malformed in [
+            json!("bad"),
+            json!({}),
+            json!({ "commandId": "", "result": { "kind": "success" } }),
+            json!({ "commandId": "cmd-1" }),
+            json!({ "commandId": "cmd-1", "result": { "kind": "other" } }),
+            json!({ "commandId": "cmd-1", "result": { "kind": "error", "text": "" } }),
+            json!({ "commandId": "cmd-1", "result": { "kind": "success", "sourceEventSeq": -1 } }),
+            json!({ "commandId": "cmd-1", "result": { "kind": "success", "text": 42 } }),
+        ] {
+            assert!(
+                matches!(
+                    parse_command_execute_response(&malformed, &sensitive),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for malformed commands/execute response: {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn permission_preset_validation_rejects_whitespace_control_custom_and_injection() {
+        for valid in [
+            "read-only",
+            "workspace-write",
+            "danger-full-access",
+            "auto",
+            "team_strict.v2",
+            "org:custom-1",
+        ] {
+            assert_eq!(
+                permission_preset_command_line(valid).expect("valid preset"),
+                format!("/permission {valid}")
+            );
+        }
+
+        let oversized = "a".repeat(MAX_PERMISSION_PRESET_BYTES + 1);
+        for invalid in [
+            "",
+            " ",
+            "read-only ",
+            " read-only",
+            "read-only /compact",
+            "read-only\n/compact",
+            "read-only\r\n/compact",
+            "read-only\tworkspace-write",
+            "read-only\0",
+            "read-only\x1b[31m",
+            "/compact",
+            "/permission read-only",
+            "read-only/compact",
+            "read-only\\compact",
+            "-read-only",
+            ".read-only",
+            "read-only\"extra\"",
+            "read-only'extra'",
+            "read-only;compact",
+            "\u{FEFF}read-only",
+            "read\u{202E}only",
+            PERMISSION_PRESET_CUSTOM,
+            oversized.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    permission_preset_command_line(invalid),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected rejection for invalid preset {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_event_parses_permission_presets_catalog_changed() {
+        assert_eq!(
+            parse_host_event(
+                &json!({
+                    "type": "emit",
+                    "event": "permission-presets/catalog-changed",
+                    "args": []
+                }),
+                "client-1"
+            )
+            .expect("parse permission-presets/catalog-changed"),
+            HostEvent::PermissionPresetsCatalogChanged
+        );
+        assert_eq!(
+            parse_host_event(
+                &json!({
+                    "type": "emit",
+                    "event": "permission-presets/catalog-changed"
+                }),
+                "client-1"
+            )
+            .expect("parse payload-free permission-presets/catalog-changed"),
+            HostEvent::PermissionPresetsCatalogChanged
+        );
+        // Other emit events remain generic HostEvent::Emit.
+        assert_eq!(
+            parse_host_event(
+                &json!({
+                    "type": "emit",
+                    "event": "commands/change",
+                    "args": []
+                }),
+                "client-1"
+            )
+            .expect("parse other emit"),
+            HostEvent::Emit {
+                event: "commands/change".into(),
+                args: json!([]),
+            }
+        );
     }
 }

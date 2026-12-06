@@ -12,9 +12,9 @@ use std::{
 use metis::{
     client::{
         ApprovalRequest, ClientError, ClientResult, HostEvent, JobChunk, JobFollowFrame,
-        JobKillOutcome, JobOutputMeta, JobStatus, JobView, ModelSelection, SessionProjectionUpdate,
-        SessionProjections, UserQuestionItem, UserQuestionRequest, UserQuestionWait,
-        parse_job_status, parse_model_selection,
+        JobKillOutcome, JobOutputMeta, JobStatus, JobView, ModelSelection, PermissionSelection,
+        SessionProjectionUpdate, SessionProjections, UserQuestionItem, UserQuestionRequest,
+        UserQuestionWait, parse_job_status, parse_model_selection, parse_permission_selection,
     },
     journal::{JournalUpdate, SessionJournal},
 };
@@ -527,6 +527,7 @@ struct HostProjectionState {
     usage: Option<UsageInput>,
     context_pressure: Option<ContextPressureInput>,
     context_breakdown: Option<ContextBreakdown>,
+    permission_preset: Option<PermissionSelection>,
 }
 
 impl HostProjectionState {
@@ -536,6 +537,7 @@ impl HostProjectionState {
         self.usage = None;
         self.context_pressure = None;
         self.context_breakdown = None;
+        self.permission_preset = None;
     }
 
     fn stats_input(&self) -> StatsInput {
@@ -547,6 +549,10 @@ impl HostProjectionState {
                 self.context_breakdown.as_ref(),
             ),
         }
+    }
+
+    fn observable_snapshot(&self) -> (StatsInput, Option<PermissionSelection>) {
+        (self.stats_input(), self.permission_preset.clone())
     }
 
     fn apply_key_value(&mut self, key: &str, value: &Value) {
@@ -563,6 +569,9 @@ impl HostProjectionState {
             "contextBreakdown" => {
                 self.context_breakdown = stats::parse_context_breakdown_projection(value);
             }
+            "permissions" => {
+                self.permission_preset = parse_permission_selection(value).ok();
+            }
             _ => {}
         }
     }
@@ -575,6 +584,7 @@ impl HostProjectionState {
         self.usage = None;
         self.context_pressure = None;
         self.context_breakdown = None;
+        self.permission_preset = None;
         for (key, value) in values {
             self.apply_key_value(key, value);
         }
@@ -600,10 +610,10 @@ impl HostProjectionState {
         if self.as_of_seq.is_some_and(|current| as_of_seq <= current) {
             return false;
         }
-        let before = self.stats_input();
+        let before = self.observable_snapshot();
         self.as_of_seq = Some(as_of_seq);
         self.replace_values(values);
-        self.stats_input() != before
+        self.observable_snapshot() != before
     }
 
     /// Apply an authoritative `session/projections` snapshot.
@@ -613,7 +623,7 @@ impl HostProjectionState {
     /// `MigrationRequired` hints only seed state when no sequenced cursor has
     /// been established yet.
     fn apply_projections_snapshot(&mut self, snapshot: &SessionProjections) -> bool {
-        let before = self.stats_input();
+        let before = self.observable_snapshot();
         match snapshot {
             SessionProjections::Sequenced(baseline) => {
                 if baseline.as_of_seq < -1
@@ -633,7 +643,7 @@ impl HostProjectionState {
                 self.replace_values(values);
             }
         }
-        self.stats_input() != before
+        self.observable_snapshot() != before
     }
 
     /// Apply one incremental `session/observeProjections` frame strictly newer
@@ -642,12 +652,12 @@ impl HostProjectionState {
         if update.seq < 0 || self.as_of_seq.is_some_and(|current| update.seq <= current) {
             return false;
         }
-        let before = self.stats_input();
+        let before = self.observable_snapshot();
         self.as_of_seq = Some(update.seq);
         for change in &update.changes {
             self.apply_key_value(&change.key, &change.val);
         }
-        self.stats_input() != before
+        self.observable_snapshot() != before
     }
 }
 
@@ -915,7 +925,9 @@ impl HostSessionReducer {
                 }
                 Ok(changed)
             }
-            HostEvent::Emit { .. } | HostEvent::Waterfall { .. } => Ok(false),
+            HostEvent::Emit { .. }
+            | HostEvent::PermissionPresetsCatalogChanged
+            | HostEvent::Waterfall { .. } => Ok(false),
         }
     }
 
@@ -928,15 +940,27 @@ impl HostSessionReducer {
     }
 
     /// Apply an authoritative `session/projections` baseline snapshot.
-    /// Returns `true` when the exposed stats projection changed.
+    /// Returns `true` when the exposed stats or permissions projection changed.
     pub(super) fn apply_projections_snapshot(&mut self, snapshot: &SessionProjections) -> bool {
         self.projections.apply_projections_snapshot(snapshot)
     }
 
     /// Apply an incremental `session/observeProjections` frame.
-    /// Returns `true` when the exposed stats projection changed.
+    /// Returns `true` when the exposed stats or permissions projection changed.
     pub(super) fn apply_projection_update(&mut self, update: &SessionProjectionUpdate) -> bool {
         self.projections.apply_projection_update(update)
+    }
+
+    /// Current Host-projected `permissions` selection, or `None` when the Host
+    /// did not mount permission presets (or the payload was malformed).
+    pub(super) fn permission_selection(&self) -> Option<&PermissionSelection> {
+        self.projections.permission_preset.as_ref()
+    }
+
+    /// Last applied projection sequence cursor, if any sequenced baseline or
+    /// incremental projection update has been accepted in this generation.
+    pub(super) fn projections_as_of_seq(&self) -> Option<i64> {
+        self.projections.as_of_seq
     }
 
     /// Switch the opaque client generation without treating a durable sequence
@@ -5520,5 +5544,231 @@ mod tests {
             ))
         );
         assert_eq!(reducer.projection().stats.usage.map(|u| u.output), Some(20));
+    }
+
+    #[test]
+    fn permission_projection_parses_follow_snapshot_baseline_updates_and_dedups_seq() {
+        use std::collections::HashMap;
+
+        use metis::client::{
+            PermissionSelection, SessionProjectionBaseline, SessionProjectionChange,
+        };
+
+        let mut reducer = reducer();
+
+        // Older/minimal Host snapshot without a `"permissions"` key leaves selection `None`.
+        let bare = snapshot(&[], -1, Some("Bare"), true, false);
+        reducer.apply(&bare).unwrap();
+        assert_eq!(reducer.permission_selection(), None);
+
+        // Sequenced baseline at the same cursor (`-1`) populates `"permissions"` and marks changed.
+        let baseline = SessionProjections::Sequenced(SessionProjectionBaseline {
+            as_of_seq: -1,
+            values: HashMap::from([(
+                "permissions".to_owned(),
+                json!({ "currentValue": "workspace-write" }),
+            )]),
+        });
+        assert!(reducer.apply_projections_snapshot(&baseline));
+        assert_eq!(
+            reducer.permission_selection(),
+            Some(&PermissionSelection {
+                current_value: "workspace-write".to_owned(),
+            })
+        );
+
+        // Incremental update at newer seq updates `"permissions"` even when stats do not change.
+        assert!(reducer.apply_projection_update(&SessionProjectionUpdate {
+            seq: 2,
+            changes: vec![SessionProjectionChange {
+                key: "permissions".to_owned(),
+                val: json!({ "currentValue": "read-only" }),
+            }],
+        }));
+        assert_eq!(
+            reducer.permission_selection(),
+            Some(&PermissionSelection {
+                current_value: "read-only".to_owned(),
+            })
+        );
+
+        // Duplicate / stale sequence updates and older baselines are ignored.
+        assert!(!reducer.apply_projection_update(&SessionProjectionUpdate {
+            seq: 2,
+            changes: vec![SessionProjectionChange {
+                key: "permissions".to_owned(),
+                val: json!({ "currentValue": "danger-full-access" }),
+            }],
+        }));
+        assert!(!reducer.apply_projections_snapshot(&baseline));
+        assert_eq!(
+            reducer.permission_selection(),
+            Some(&PermissionSelection {
+                current_value: "read-only".to_owned(),
+            })
+        );
+
+        // Updating another projection key (`tokenUsage`) preserves `"permissions"`.
+        assert!(reducer.apply_projection_update(&SessionProjectionUpdate {
+            seq: 3,
+            changes: vec![SessionProjectionChange {
+                key: "tokenUsage".to_owned(),
+                val: json!({
+                    "uncachedInputTokens": 10,
+                    "outputTokens": 5,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 0,
+                }),
+            }],
+        }));
+        assert_eq!(
+            reducer.permission_selection(),
+            Some(&PermissionSelection {
+                current_value: "read-only".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn permission_projection_preserves_builtin_auto_custom_unknown_and_degrades_malformed() {
+        use metis::client::{PermissionSelection, SessionProjectionChange};
+
+        let mut reducer = reducer();
+        let mut initial = snapshot(&[], -1, Some("Perm"), true, false);
+        initial["projections"]["values"]["permissions"] =
+            json!({ "currentValue": "workspace-write" });
+        reducer.apply(&initial).unwrap();
+        assert_eq!(
+            reducer.permission_selection(),
+            Some(&PermissionSelection {
+                current_value: "workspace-write".to_owned(),
+            })
+        );
+
+        let mut seq = 1i64;
+        for value in [
+            "read-only",
+            "danger-full-access",
+            "auto",
+            "custom",
+            "future-org-sandbox-v2",
+        ] {
+            assert!(reducer.apply_projection_update(&SessionProjectionUpdate {
+                seq,
+                changes: vec![SessionProjectionChange {
+                    key: "permissions".to_owned(),
+                    val: json!({ "currentValue": value }),
+                }],
+            }));
+            let selection = reducer
+                .permission_selection()
+                .expect("valid permission selection preserved");
+            assert_eq!(selection.current_value, value);
+            assert_eq!(selection.is_custom(), value == "custom");
+            seq += 1;
+        }
+
+        // Malformed values degrade cleanly to `None` without failing the session.
+        for malformed in [
+            json!("corrupted"),
+            json!({}),
+            json!({ "currentValue": "" }),
+            json!({ "currentValue": 42 }),
+            json!(null),
+        ] {
+            let _ = reducer.apply_projection_update(&SessionProjectionUpdate {
+                seq,
+                changes: vec![SessionProjectionChange {
+                    key: "permissions".to_owned(),
+                    val: malformed,
+                }],
+            });
+            assert_eq!(reducer.permission_selection(), None);
+            seq += 1;
+        }
+    }
+
+    #[test]
+    fn permission_projection_survives_older_history_pagination_and_resets_on_new_generation() {
+        use std::collections::HashMap;
+
+        use metis::client::{PermissionSelection, SessionProjectionBaseline};
+
+        let mut reducer = reducer();
+        let mut tail = snapshot(
+            &[
+                turn_start_at(6, 2),
+                user(7, "user-2", "second"),
+                assistant_at(8, 2, 1, "assistant-2", "reply 2"),
+            ],
+            8,
+            Some("Paged"),
+            false,
+            true,
+        );
+        tail["projections"]["values"]["permissions"] =
+            json!({ "currentValue": "danger-full-access" });
+        reducer.apply(&tail).unwrap();
+        assert_eq!(
+            reducer.permission_selection(),
+            Some(&PermissionSelection {
+                current_value: "danger-full-access".to_owned(),
+            })
+        );
+
+        // Upward history pagination must never clear or overwrite `"permissions"`.
+        reducer
+            .apply_older_page(&history_page(
+                &[
+                    turn_start_at(3, 1),
+                    user(4, "user-1", "first"),
+                    assistant_at(5, 1, 1, "assistant-1", "reply 1"),
+                ],
+                8,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(
+            reducer.permission_selection(),
+            Some(&PermissionSelection {
+                current_value: "danger-full-access".to_owned(),
+            })
+        );
+
+        // Reconnect / new generation resets `"permissions"` and `as_of_seq` cleanly.
+        reducer.replace_generation(2, "client-b");
+        assert_eq!(reducer.permission_selection(), None);
+
+        assert!(
+            reducer.apply_projections_snapshot(&SessionProjections::MigrationRequired {
+                values: HashMap::from([(
+                    "permissions".to_owned(),
+                    json!({ "currentValue": "custom" }),
+                )]),
+            })
+        );
+        assert!(
+            reducer
+                .permission_selection()
+                .is_some_and(PermissionSelection::is_custom)
+        );
+
+        assert!(
+            reducer.apply_projections_snapshot(&SessionProjections::Sequenced(
+                SessionProjectionBaseline {
+                    as_of_seq: 1,
+                    values: HashMap::from([(
+                        "permissions".to_owned(),
+                        json!({ "currentValue": "auto" }),
+                    )]),
+                }
+            ))
+        );
+        assert_eq!(
+            reducer.permission_selection(),
+            Some(&PermissionSelection {
+                current_value: "auto".to_owned(),
+            })
+        );
     }
 }
