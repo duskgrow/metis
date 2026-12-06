@@ -5859,12 +5859,11 @@ fn host_history_private_restart_and_service_handoff_preserve_sessions_and_histor
             .await
             .expect("rename first session");
         client
-            .prompt_with_selection(
-                &session_a,
-                "handoff-prompt-a",
-                "first-session-durable-turn",
-                &model_fixture_selection(),
-            )
+            .select_model(&session_a, &model_fixture_selection())
+            .await
+            .expect("select model for first session");
+        client
+            .prompt(&session_a, "handoff-prompt-a", "first-session-durable-turn")
             .await
             .expect("prompt first session");
         let settled_a = client
@@ -5883,11 +5882,14 @@ fn host_history_private_restart_and_service_handoff_preserve_sessions_and_histor
             .await
             .expect("rename second session");
         client
-            .prompt_with_selection(
+            .select_model(&session_b, &model_fixture_selection())
+            .await
+            .expect("select model for second session");
+        client
+            .prompt(
                 &session_b,
                 "handoff-prompt-b",
                 "second-session-durable-turn",
-                &model_fixture_selection(),
             )
             .await
             .expect("prompt second session");
@@ -6424,10 +6426,17 @@ fn host_history_desktop_reattach_restores_live_stream_and_pending_approval() {
         let (_client_id, _snapshot, mut events_1) = open_transport_snapshot(&mut transport_1).await;
         transport_1
             .commands()
+            .send(TransportCommand::SelectModel {
+                selection: model_fixture_selection(),
+            })
+            .await
+            .expect("select model for held streaming prompt");
+        transport_1
+            .commands()
             .send(TransportCommand::Prompt {
                 request_id: "reattach-live-stream-req".to_owned(),
                 text: "METIS_MODEL_HOLD reattach-live-marker".to_owned(),
-                selection: Some(model_fixture_selection()),
+                mode: metis::client::PromptMode::Queue,
             })
             .await
             .expect("send held streaming prompt");
@@ -6522,7 +6531,7 @@ fn host_history_desktop_reattach_restores_live_stream_and_pending_approval() {
             .send(TransportCommand::Prompt {
                 request_id: "reattach-pending-approval-req".to_owned(),
                 text: "METIS_TEST_APPROVAL_CANCEL".to_owned(),
-                selection: None,
+                mode: metis::client::PromptMode::Queue,
             })
             .await
             .expect("send pending approval prompt");
@@ -6707,14 +6716,13 @@ fn host_history_pagination_across_host_restart() {
         )
         .await
         .expect("connect to seed pagination history");
+        client
+            .select_model(&session_id, &model_fixture_selection())
+            .await
+            .expect("select model for pagination history");
         for (index, marker) in markers.iter().enumerate() {
             client
-                .prompt_with_selection(
-                    &session_id,
-                    &format!("pagination-req-{index}"),
-                    marker,
-                    &model_fixture_selection(),
-                )
+                .prompt(&session_id, &format!("pagination-req-{index}"), marker)
                 .await
                 .expect("send pagination turn");
             let settled = client
@@ -6935,12 +6943,11 @@ fn host_history_distinct_metis_homes_isolate_same_project() {
             .await
             .expect("rename session A1");
         client_a
-            .prompt_with_selection(
-                &primary_session_a,
-                "iso-a",
-                "ISOLATED_MARKER_HOME_A",
-                &model_fixture_selection(),
-            )
+            .select_model(&primary_session_a, &model_fixture_selection())
+            .await
+            .expect("select model Host A");
+        client_a
+            .prompt(&primary_session_a, "iso-a", "ISOLATED_MARKER_HOME_A")
             .await
             .expect("prompt Host A");
         assert_eq!(
@@ -6960,12 +6967,11 @@ fn host_history_distinct_metis_homes_isolate_same_project() {
             .await
             .expect("rename session B1");
         client_b
-            .prompt_with_selection(
-                &primary_session_b,
-                "iso-b",
-                "ISOLATED_MARKER_HOME_B",
-                &model_fixture_selection(),
-            )
+            .select_model(&primary_session_b, &model_fixture_selection())
+            .await
+            .expect("select model Host B");
+        client_b
+            .prompt(&primary_session_b, "iso-b", "ISOLATED_MARKER_HOME_B")
             .await
             .expect("prompt Host B");
         assert_eq!(
@@ -7699,7 +7705,7 @@ async fn enqueue_fixture_prompt(transport: &SessionTransport, request_id: &str, 
         .send(TransportCommand::Prompt {
             request_id: request_id.to_owned(),
             text: text.to_owned(),
-            selection: None,
+            mode: metis::client::PromptMode::Queue,
         })
         .await
         .expect("enqueue fixture prompt");
@@ -7872,7 +7878,9 @@ async fn await_real_job_start_and_identity(
             }
             TransportEvent::PromptAccepted { .. }
             | TransportEvent::ModelCatalog(_)
-            | TransportEvent::Host(_) => {}
+            | TransportEvent::Host(_)
+            | TransportEvent::StateObserved(_)
+            | TransportEvent::StateObserveStatus { .. } => {}
             other => panic!("unexpected event during job start: {other:?}"),
         }
     }
@@ -7969,7 +7977,10 @@ async fn await_real_job_kill_settlement(
                     }
                 }
             }
-            TransportEvent::ModelCatalog(_) | TransportEvent::Host(_) => {}
+            TransportEvent::ModelCatalog(_)
+            | TransportEvent::Host(_)
+            | TransportEvent::StateObserved(_)
+            | TransportEvent::StateObserveStatus { .. } => {}
             other => panic!("unexpected event during job kill: {other:?}"),
         }
     }
@@ -8013,7 +8024,9 @@ async fn await_real_job_follow_output(
             TransportEvent::FollowFrame(_)
             | TransportEvent::JobList { .. }
             | TransportEvent::ModelCatalog(_)
-            | TransportEvent::Host(_) => {}
+            | TransportEvent::Host(_)
+            | TransportEvent::StateObserved(_)
+            | TransportEvent::StateObserveStatus { .. } => {}
             other => panic!("unexpected event while following job: {other:?}"),
         }
     }
@@ -8065,7 +8078,10 @@ async fn job_real_host_list_follow_kill_and_tool_call_identity() {
                     saw_snapshot = true;
                 }
             }
-            TransportEvent::ModelCatalog(_) | TransportEvent::Host(_) => {}
+            TransportEvent::ModelCatalog(_)
+            | TransportEvent::Host(_)
+            | TransportEvent::StateObserved(_)
+            | TransportEvent::StateObserveStatus { .. } => {}
             other => panic!("unexpected initial transport event: {other:?}"),
         }
     }
@@ -8107,7 +8123,9 @@ async fn job_real_host_list_follow_kill_and_tool_call_identity() {
             TransportEvent::FollowFrame(_)
             | TransportEvent::JobList { .. }
             | TransportEvent::Host(_)
-            | TransportEvent::ModelCatalog(_) => {}
+            | TransportEvent::ModelCatalog(_)
+            | TransportEvent::StateObserved(_)
+            | TransportEvent::StateObserveStatus { .. } => {}
             other => panic!("unexpected post-kill event: {other:?}"),
         }
     }

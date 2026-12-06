@@ -30,7 +30,9 @@ use tokio::sync::mpsc;
 
 use super::{
     ConnectionState, ExecutionState, HostAccessState, SessionKey, TimelineItem, Workbench,
-    host_bridge::HostSessionBridge, local_host::COLD_START_RESULTS,
+    WorkbenchProjection,
+    host_bridge::{HistoryPaginationView, HostSessionBridge},
+    local_host::{COLD_START_RESULTS, SessionRecoveryState},
 };
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -298,16 +300,14 @@ fn real_host_cold_start_projects_notices_and_cleans_up_on_window_close(cx: &mut 
 
     let (key, watchdog, host_process) = view.read_with(&cx, |view, _| {
         let host = view.host.as_ref().expect("active local Host");
+        let runtime = host.local.runtime();
         (
             view.current_projection()
                 .expect("current Session")
                 .key
                 .clone(),
-            host.local.runtime().id(),
-            host.local
-                .runtime()
-                .host_process_id()
-                .expect("running Node Host PID"),
+            runtime.id(),
+            runtime.host_process_id().expect("running Node Host PID"),
         )
     });
     let transport_thread = cx.update(|_, cx| {
@@ -1041,6 +1041,30 @@ fn failed_project_open_preserves_the_path_and_current_session(cx: &mut TestAppCo
     }));
 }
 
+fn select_model_effort_from_menu(
+    cx: &mut VisualTestContext,
+    model_focus: &gpui_kit::FocusHandle,
+    down_presses: usize,
+    click_index: usize,
+    assert_submenu: impl FnOnce(&mut gpui_kit::Window),
+) {
+    render(cx);
+    cx.update(|window, cx| {
+        window.focus(model_focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let mut menu = window.within("popup-menu");
+        for _ in 0..down_presses {
+            menu.press("down", cx);
+        }
+        menu.press("enter", cx);
+        window.render_frame(cx);
+        assert_submenu(window);
+        window.within("submenu").click(click_index, cx);
+    });
+    render(cx);
+}
+
 #[gpui_kit::test]
 fn real_host_composer_sends_and_dispatches_locally_queued_text(cx: &mut TestAppContext) {
     let directory = TestDirectory::new("model-selection");
@@ -1057,24 +1081,15 @@ fn real_host_composer_sends_and_dispatches_locally_queued_text(cx: &mut TestAppC
     let input = composer.read_with(&cx, super::composer::Composer::input_state);
     let model_focus = composer.read_with(&cx, super::composer::Composer::menu_focus);
     render(&mut cx);
-    cx.update(|window, cx| {
+    cx.update(|window, _| {
         assert_eq!(
             window.find("model-effort").label(),
             Some("Metis Shared · Metis Reasoning + Low")
         );
-        window.focus(&model_focus, cx);
-        window.render_frame(cx);
-        window.press("enter", cx);
-        let mut menu = window.within("popup-menu");
-        menu.press("down", cx);
-        menu.press("down", cx);
-        menu.press("enter", cx);
-        window.render_frame(cx);
-        let mut submenu = window.within("submenu");
-        assert_eq!(submenu.find(0usize).checked(), Some(true));
-        submenu.click(1usize, cx);
     });
-    render(&mut cx);
+    select_model_effort_from_menu(&mut cx, &model_focus, 2, 1, |window| {
+        assert_eq!(window.within("submenu").find(0usize).checked(), Some(true));
+    });
     cx.update(|window, cx| {
         assert_eq!(
             window.find("model-effort").label(),
@@ -1095,23 +1110,13 @@ fn real_host_composer_sends_and_dispatches_locally_queued_text(cx: &mut TestAppC
             }))
     });
 
-    render(&mut cx);
-    cx.update(|window, cx| {
-        window.focus(&model_focus, cx);
-        window.render_frame(cx);
-        window.press("enter", cx);
-        let mut menu = window.within("popup-menu");
-        menu.press("down", cx);
-        menu.press("enter", cx);
-        window.render_frame(cx);
-        let mut submenu = window.within("submenu");
+    select_model_effort_from_menu(&mut cx, &model_focus, 1, 4, |window| {
+        let submenu = window.within("submenu");
         assert_eq!(submenu.find(0usize).label(), Some("Metis Reasoning"));
         assert_eq!(submenu.find(1usize).checked(), Some(true));
         assert_eq!(submenu.find(3usize).label(), Some("Metis Plain"));
         assert_eq!(submenu.find(4usize).checked(), Some(false));
-        submenu.click(4usize, cx);
     });
-    render(&mut cx);
     cx.update(|window, cx| {
         assert_eq!(
             window.find("model-effort").label(),
@@ -1126,9 +1131,19 @@ fn real_host_composer_sends_and_dispatches_locally_queued_text(cx: &mut TestAppC
         assert_eq!(window.find("composer-submit").label(), Some("Queue"));
         window.click("composer-submit", cx);
     });
+    wait_for(
+        &mut cx,
+        "Host-owned queue item rendered via observeState",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection()
+                    .is_some_and(|session| session.queue.len() == 1)
+            })
+        },
+    );
     render(&mut cx);
     cx.update(|window, _| assert!(window.try_find("session-queue").is_some()));
-    assert_host_inbox_empty(&view, &cx);
+    assert_host_inbox_contains(&view, &cx, "第二条，进入本地队列");
 
     fs::write(directory.path.join("metis-test-model.release"), "").expect("release held turn");
     wait_for(&mut cx, "the direct and queued model replies", |cx| {
@@ -1377,7 +1392,11 @@ fn assert_fixture_replies(view: &Entity<Workbench>, cx: &VisualTestContext) {
     });
 }
 
-fn assert_host_inbox_empty(view: &Entity<Workbench>, cx: &VisualTestContext) {
+fn assert_host_inbox_contains(
+    view: &Entity<Workbench>,
+    cx: &VisualTestContext,
+    expected_text: &str,
+) {
     let (url, id) = view.read_with(cx, |view, _| {
         let host = view.host.as_ref().expect("private Host");
         (
@@ -1395,7 +1414,14 @@ fn assert_host_inbox_empty(view: &Entity<Workbench>, cx: &VisualTestContext) {
             .expect("test observer");
         let state = client.state(&id).await.expect("read Host inbox");
         assert_eq!(state["running"], true);
-        assert_eq!(state["queue"], json!([]));
+        let queue = state["queue"].as_array().expect("Host queue array");
+        assert_eq!(queue.len(), 1, "expected one Host queued item: {queue:?}");
+        assert_eq!(queue[0]["content"][0]["text"], expected_text);
+        let rpc_id = queue[0]["rpcId"].as_str().expect("client-tagged rpcId");
+        assert!(
+            rpc_id.starts_with("metis:"),
+            "expected metis:<deviceId>:<seq> tag, got {rpc_id}"
+        );
         client.close().await.expect("close observer");
     });
 }
@@ -3229,6 +3255,1453 @@ fn jobs_rail_real_host_workbench_live_output_stop_and_tool_call_identity(cx: &mu
                     })
                 });
                 status_killed && header_idle && stop_removed && has_closing_line
+            })
+        },
+    );
+}
+
+fn write_private_connection_json(home: &Path, value: &serde_json::Value) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fs::create_dir_all(home).expect("create Host home");
+    let path = home.join(metis::headless::CONNECTION_FILE_NAME);
+    fs::write(
+        &path,
+        serde_json::to_vec(value).expect("serialize connection fixture"),
+    )
+    .expect("write connection.json");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600 connection.json");
+}
+
+fn hold_private_host_lock(state_root: &Path) -> fs::File {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    fs::create_dir_all(state_root).expect("create state root");
+    let path = state_root.join(metis::headless::HOST_LOCK_FILE_NAME);
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .expect("open host.lock");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod 0600 host.lock");
+    file.try_lock().expect("acquire host.lock");
+    file
+}
+
+fn inject_closed_bridge(
+    cx: &mut VisualTestContext,
+    view: &Entity<Workbench>,
+    key: &SessionKey,
+    reason: Option<metis::client::ClientError>,
+) {
+    let (project_title, generation) = view.read_with(cx, |view, _| {
+        let session = view.projection.session(key).expect("cached Session");
+        (session.project_title.clone(), session.generation)
+    });
+    cx.update(|window, cx| {
+        let (command_sender, _command_receiver) = mpsc::channel(4);
+        let (event_sender, event_receiver) = mpsc::channel(4);
+        event_sender
+            .try_send(TransportEvent::Connected {
+                client_id: "scripted-close".to_owned(),
+            })
+            .expect("queue Connected");
+        event_sender
+            .try_send(TransportEvent::FollowFrame(json!({
+                "type": "snapshot",
+                "header": {
+                    "version": 4,
+                    "id": key.session_id,
+                    "createdAt": 0,
+                    "cwd": key.worktree.worktree_id,
+                    "isSeeded": false,
+                },
+                "cursor": -1,
+                "hasMore": false,
+                "records": [],
+                "projections": {
+                    "asOfSeq": -1,
+                    "values": {
+                        "title": "Scripted Session",
+                        "sessionListMetadata": { "blank": false, "lastPromptAt": null },
+                    },
+                },
+                "assistantStream": { "revision": 0 },
+            })))
+            .expect("queue snapshot");
+        event_sender
+            .try_send(TransportEvent::Closed { reason })
+            .expect("queue Closed");
+        view.update(cx, |view, cx| {
+            let bridge = HostSessionBridge::new(
+                key.clone(),
+                project_title,
+                generation,
+                command_sender,
+                event_receiver,
+            );
+            view.host
+                .as_ref()
+                .expect("active Host")
+                .sessions
+                .borrow_mut()
+                .get_mut(key)
+                .expect("active Session")
+                .replace_bridge_for_test(bridge);
+            view.drain_session(key, window, cx);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn rediscover_host_close_rediscovers_host_and_updates_ownership(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("rediscover-ownership");
+    let config = cold_start_config(&directory);
+    let home = config.runtime.home.clone();
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "initial online private Host Session", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.connection == ConnectionState::Online)
+        })
+    });
+    render(&mut cx);
+    assert_host_access(
+        &view,
+        &mut cx,
+        HostAccessState::Connected(HostMode::Private),
+        "Connected · Host mode: private",
+    );
+
+    let key = current_key(&view, &cx);
+    let (auth_url, initial_revision) = view.read_with(&cx, |view, _| {
+        let host = view.host.as_ref().expect("active Host");
+        (
+            host.local.runtime().auth_url().to_owned(),
+            host.local.endpoint_revision(),
+        )
+    });
+    assert_eq!(initial_revision, 0);
+
+    // Simulate connection.json rotating to a service-mode Host while keeping a reachable endpoint.
+    let mut published: serde_json::Value = serde_json::from_slice(
+        &fs::read(home.join(metis::headless::CONNECTION_FILE_NAME))
+            .expect("read published connection.json"),
+    )
+    .expect("parse published connection.json");
+    published["authUrl"] = json!(auth_url);
+    published["mode"] = json!("service");
+    write_private_connection_json(&home, &published);
+
+    inject_closed_bridge(
+        &mut cx,
+        &view,
+        &key,
+        Some(metis::client::ClientError::Transport {
+            operation: "authentication",
+        }),
+    );
+
+    wait_for(
+        &mut cx,
+        "rediscovery updates HostAccessState to service mode and reconnects Online",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                let host = view.host.as_ref().expect("active Host");
+                host.local.endpoint_revision() > initial_revision
+                    && view.host_access == Some(HostAccessState::Connected(HostMode::Service))
+                    && view.session_recovery_for(&key).is_none()
+                    && view.current_projection().is_some_and(|session| {
+                        session.key == key && session.connection == ConnectionState::Online
+                    })
+            })
+        },
+    );
+    render(&mut cx);
+    assert_host_access(
+        &view,
+        &mut cx,
+        HostAccessState::Connected(HostMode::Service),
+        "Connected · Host mode: service",
+    );
+    cx.update(|window, _| {
+        assert!(window.try_find("session-recovery-banner").is_none());
+    });
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn terminal_close_and_incompatible_rediscovery_stop_auto_reconnect_and_survive_session_switch(
+    cx: &mut TestAppContext,
+) {
+    let directory = TestDirectory::new("terminal-recovery");
+    let home = directory.path.join("state").join("host");
+    let (mut cx, view, first, second) = open_two_online_sessions(cx, &directory);
+    let second_gen_before = view.read_with(&cx, |view, _| {
+        view.projection
+            .session(&second)
+            .expect("second Session")
+            .generation
+    });
+
+    // 1. Terminal close (`session/not-found`) must stop auto-reconnect and expose attribution.
+    inject_closed_bridge(
+        &mut cx,
+        &view,
+        &second,
+        Some(metis::client::ClientError::Remote {
+            code: "session/not-found".to_owned(),
+            message: "disposed".to_owned(),
+            details: json!({}),
+        }),
+    );
+    render(&mut cx);
+    view.read_with(&cx, |view, _| {
+        let host = view.host.as_ref().expect("active Host");
+        let sessions = host.sessions.borrow();
+        let active = sessions.get(&second).expect("second ActiveSession");
+        assert!(
+            active.reconnect.is_none(),
+            "terminal close must not schedule automatic reconnect"
+        );
+        assert!(
+            active
+                .recovery
+                .as_ref()
+                .is_some_and(SessionRecoveryState::is_terminal),
+            "expected terminal recovery state, got {:?}",
+            active.recovery
+        );
+    });
+
+    // Advance well past reconnect backoff to verify no auto-reconnect occurs.
+    for _ in 0..20 {
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+    }
+    view.read_with(&cx, |view, _| {
+        let host = view.host.as_ref().expect("active Host");
+        assert!(host.sessions.borrow()[&second].reconnect.is_none());
+        assert_eq!(
+            view.projection
+                .session(&second)
+                .expect("second Session")
+                .connection,
+            ConnectionState::Offline
+        );
+        assert_eq!(
+            view.projection
+                .session(&second)
+                .expect("second Session")
+                .generation,
+            second_gen_before + 1
+        );
+    });
+    render(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("session-recovery-banner").visible());
+        assert_eq!(
+            window.find("session-recovery-action").label(),
+            Some("Reconnect")
+        );
+        let texts = test_support::texts(window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.text().contains("Session offline · Reconnect required")),
+            "missing terminal status label: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.text().contains("no longer available")),
+            "missing terminal attribution: {texts:?}"
+        );
+    });
+
+    // 2. Switching to another Session and back must preserve the failure attribution and action.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.open_session(first.clone(), window, cx));
+    });
+    render(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("session-recovery-banner").is_none());
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.open_session(second.clone(), window, cx));
+    });
+    render(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("session-recovery-banner").visible());
+        assert_eq!(
+            window.find("session-recovery-action").label(),
+            Some("Reconnect")
+        );
+        let texts = test_support::texts(window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.text().contains("no longer available")),
+            "attribution lost after session switch: {texts:?}"
+        );
+    });
+
+    // 3. Clicking manual Reconnect initiates rediscovery + fresh follow and recovers Online.
+    cx.update(|window, cx| window.click("session-recovery-action", cx));
+    wait_for(&mut cx, "manual Reconnect restores second Session", |cx| {
+        view.read_with(cx, |view, _| {
+            view.session_recovery_for(&second).is_none()
+                && view
+                    .projection
+                    .session(&second)
+                    .is_some_and(|session| session.connection == ConnectionState::Online)
+        })
+    });
+
+    // 4. RediscoverHost encountering UnsupportedHostProtocol stops auto-retry with actionable attribution.
+    let valid_connection = fs::read(home.join(metis::headless::CONNECTION_FILE_NAME))
+        .expect("backup valid connection.json");
+    let mut incompatible: serde_json::Value =
+        serde_json::from_slice(&valid_connection).expect("parse connection.json");
+    incompatible["mode"] = json!("service");
+    incompatible["protocol"] = json!(99);
+    write_private_connection_json(&home, &incompatible);
+
+    inject_closed_bridge(
+        &mut cx,
+        &view,
+        &second,
+        Some(metis::client::ClientError::Transport {
+            operation: "authentication",
+        }),
+    );
+    wait_for(
+        &mut cx,
+        "incompatible protocol during rediscovery transitions to Terminal",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                let host = view.host.as_ref().expect("active Host");
+                let sessions = host.sessions.borrow();
+                let active = sessions.get(&second).expect("second ActiveSession");
+                active.reconnect.is_none()
+                    && active
+                        .recovery
+                        .as_ref()
+                        .is_some_and(SessionRecoveryState::is_terminal)
+            })
+        },
+    );
+    render(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("session-recovery-banner").visible());
+        assert_eq!(
+            window.find("session-recovery-action").label(),
+            Some("Reconnect")
+        );
+        let texts = test_support::texts(window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.text().contains("incompatible service Host")),
+            "missing incompatible Host attribution: {texts:?}"
+        );
+    });
+
+    // Restore valid connection.json and click Reconnect -> recovers Online.
+    let restored: serde_json::Value =
+        serde_json::from_slice(&valid_connection).expect("parse backed-up connection.json");
+    write_private_connection_json(&home, &restored);
+    cx.update(|window, cx| window.click("session-recovery-action", cx));
+    wait_for(
+        &mut cx,
+        "manual Reconnect recovers after incompatible Host is fixed",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.session_recovery_for(&second).is_none()
+                    && view
+                        .projection
+                        .session(&second)
+                        .is_some_and(|session| session.connection == ConnectionState::Online)
+            })
+        },
+    );
+}
+
+#[gpui_kit::test]
+fn manual_retry_now_cancels_backoff_and_reconnects_immediately(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("manual-retry-now");
+    let (handle, view) = open_cold_start(cx, cold_start_config(&directory));
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "initial online Session", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.connection == ConnectionState::Online)
+        })
+    });
+    let key = current_key(&view, &cx);
+    let composer = view.read_with(&cx, |view, _| view.composer.clone().expect("Composer"));
+    let draft = composer.read_with(&cx, super::composer::Composer::input_state);
+    cx.update(|window, cx| {
+        draft.update(cx, |draft, cx| {
+            draft.set_value("Keep draft across manual retry", window, cx);
+        });
+    });
+
+    inject_closed_bridge(&mut cx, &view, &key, None);
+    render(&mut cx);
+    view.read_with(&cx, |view, _| {
+        assert!(matches!(
+            view.session_recovery_for(&key),
+            Some(SessionRecoveryState::Reconnecting {
+                in_flight: false,
+                ..
+            })
+        ));
+    });
+    cx.update(|window, _| {
+        assert!(window.find("session-recovery-banner").visible());
+        assert_eq!(
+            window.find("session-recovery-action").label(),
+            Some("Retry now")
+        );
+    });
+
+    // Click Retry now immediately without waiting for the 250ms backoff timer.
+    cx.update(|window, cx| window.click("session-recovery-action", cx));
+    wait_for(&mut cx, "manual Retry now restores Online Session", |cx| {
+        view.read_with(cx, |view, _| {
+            view.session_recovery_for(&key).is_none()
+                && view.current_projection().is_some_and(|session| {
+                    session.key == key && session.connection == ConnectionState::Online
+                })
+        })
+    });
+    assert_eq!(
+        draft.read_with(&cx, |draft, _| draft.value()),
+        "Keep draft across manual retry"
+    );
+    render(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("session-recovery-banner").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn cold_start_failure_exposes_retry_and_recovers_on_manual_retry(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("cold-start-manual-retry");
+    let config = cold_start_config(&directory);
+    let home = config.runtime.home.clone();
+    let state_root = home.parent().expect("state root").to_owned();
+
+    // Stage an incompatible service Host lock + connection.json so initial cold start fails immediately.
+    let lock = hold_private_host_lock(&state_root);
+    write_private_connection_json(
+        &home,
+        &json!({
+            "webUrl": "http://127.0.0.1:1234/",
+            "authUrl": "http://127.0.0.1:1234/connect?token=bad",
+            "controlAddress": "127.0.0.1:12345",
+            "protocol": 99,
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": 4242,
+            "instance": 1,
+            "mode": "service",
+            "startedAt": 1234,
+        }),
+    );
+
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "cold-start incompatible protocol failure", |cx| {
+        view.read_with(cx, |view, _| {
+            view.host_access == Some(HostAccessState::Offline(None))
+                && view.startup_recovery.is_some()
+        })
+    });
+    render(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("startup-recovery-status").visible());
+        assert_eq!(
+            window.find("startup-recovery-action").label(),
+            Some("Reconnect")
+        );
+        let texts = test_support::texts(window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.text().contains("incompatible service Host")),
+            "missing cold-start attribution: {texts:?}"
+        );
+    });
+
+    // Clear the incompatible Host so manual Retry can start a healthy private Host.
+    drop(lock);
+    let _ = fs::remove_file(home.join(metis::headless::CONNECTION_FILE_NAME));
+
+    cx.update(|window, cx| window.click("startup-recovery-action", cx));
+    wait_for(
+        &mut cx,
+        "manual cold-start retry boots Host and loads initial Session",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.host_access == Some(HostAccessState::Connected(HostMode::Private))
+                    && view.startup_recovery.is_none()
+                    && view
+                        .current_projection()
+                        .is_some_and(|session| session.connection == ConnectionState::Online)
+            })
+        },
+    );
+    render(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("startup-recovery-action").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn initial_session_snapshot_failure_exposes_retry_and_recovers_on_manual_retry(
+    cx: &mut TestAppContext,
+) {
+    let directory = TestDirectory::new("initial-session-retry");
+    let (handle, view) = open_cold_start(cx, cold_start_config(&directory));
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "real Host attached", |cx| {
+        view.read_with(cx, |view, _| view.current_projection().is_some())
+    });
+    let (key, project_title) = view.read_with(&cx, |view, _| {
+        let session = view.current_projection().expect("initial Session");
+        (session.key.clone(), session.project_title.clone())
+    });
+
+    // Simulate the initial Session closing before its first snapshot lands.
+    cx.update(|window, cx| {
+        let (command_sender, _command_receiver) = mpsc::channel(4);
+        let (event_sender, event_receiver) = mpsc::channel(4);
+        event_sender
+            .try_send(TransportEvent::Closed {
+                reason: Some(metis::client::ClientError::ConnectionClosed),
+            })
+            .expect("queue initial close");
+        view.update(cx, |view, cx| {
+            view.replace_projection(WorkbenchProjection::default(), None, window, cx);
+            let bridge = HostSessionBridge::new(
+                key.clone(),
+                project_title,
+                0,
+                command_sender,
+                event_receiver,
+            );
+            view.host
+                .as_ref()
+                .expect("active Host")
+                .sessions
+                .borrow_mut()
+                .get_mut(&key)
+                .expect("active Session")
+                .replace_bridge_for_test(bridge);
+            view.drain_session(&key, window, cx);
+        });
+    });
+
+    render(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("startup-recovery-status").visible());
+        assert_eq!(
+            window.find("startup-recovery-action").label(),
+            Some("Retry")
+        );
+        let texts = test_support::texts(window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.text().contains("Local Host Session failed")),
+            "missing initial-session failure attribution: {texts:?}"
+        );
+    });
+
+    cx.update(|window, cx| window.click("startup-recovery-action", cx));
+    wait_for(
+        &mut cx,
+        "manual Retry reloads the initial Session snapshot",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.startup_recovery.is_none()
+                    && view.current_projection().is_some_and(|session| {
+                        session.key == key && session.connection == ConnectionState::Online
+                    })
+            })
+        },
+    );
+    render(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("startup-recovery-action").is_none());
+    });
+}
+
+fn install_tail_snapshot_bridge_for_test(
+    cx: &mut VisualTestContext,
+    view: &Entity<Workbench>,
+    key: &SessionKey,
+    project_title: String,
+    generation: u64,
+    full_cursor: i64,
+    tail_records: &[serde_json::Value],
+) -> mpsc::Sender<TransportEvent> {
+    let (command_sender, _command_receiver) = mpsc::channel(4);
+    let (event_sender, event_receiver) = mpsc::channel(4);
+    event_sender
+        .try_send(TransportEvent::Connected {
+            client_id: "tail-window".to_owned(),
+        })
+        .expect("queue Connected");
+    event_sender
+        .try_send(TransportEvent::FollowFrame(json!({
+            "type": "snapshot",
+            "header": {
+                "version": 4,
+                "id": key.session_id,
+                "createdAt": 0,
+                "cwd": key.worktree.worktree_id,
+                "isSeeded": false,
+            },
+            "cursor": full_cursor,
+            "hasMore": true,
+            "records": tail_records,
+            "projections": {
+                "asOfSeq": full_cursor,
+                "values": {
+                    "title": "Paginated Session",
+                    "sessionListMetadata": { "blank": false, "lastPromptAt": null },
+                },
+            },
+            "assistantStream": { "revision": 0 },
+        })))
+        .expect("queue tail snapshot");
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let bridge = HostSessionBridge::new(
+                key.clone(),
+                project_title,
+                generation,
+                command_sender,
+                event_receiver,
+            );
+            view.host
+                .as_ref()
+                .expect("active Host")
+                .sessions
+                .borrow_mut()
+                .get_mut(key)
+                .expect("active Session")
+                .replace_bridge_for_test(bridge);
+            view.drain_session(key, window, cx);
+        });
+    });
+    event_sender
+}
+
+fn read_full_session_page_records(
+    cx: &VisualTestContext,
+    view: &Entity<Workbench>,
+    key: &SessionKey,
+) -> (String, u64, i64, Vec<serde_json::Value>, Vec<String>) {
+    let (project_title, generation, full_cursor, full_page_rx) = view.read_with(cx, |view, _| {
+        let session = view.projection.session(key).expect("active projection");
+        let host = view.host.as_ref().expect("active host");
+        let sessions = host.sessions.borrow();
+        let active = sessions.get(key).expect("active session");
+        let seq_cursor = active.bridge.cursor().expect("durable cursor");
+        let rx = active
+            .transport
+            .request_page(seq_cursor, None)
+            .expect("read full page from real host");
+        (
+            session.project_title.clone(),
+            session.generation,
+            seq_cursor,
+            rx,
+        )
+    });
+    let full_page = full_page_rx
+        .blocking_recv()
+        .expect("page reply")
+        .expect("real host page succeeds");
+    let records = full_page["records"]
+        .as_array()
+        .expect("page records")
+        .clone();
+    assert!(records.len() >= 4, "expected at least 4 durable records");
+    let full_item_ids = view.read_with(cx, |view, _| {
+        view.current_projection()
+            .expect("full projection")
+            .items
+            .iter()
+            .map(TimelineItem::stable_id)
+            .collect()
+    });
+    (
+        project_title,
+        generation,
+        full_cursor,
+        records,
+        full_item_ids,
+    )
+}
+
+#[gpui_kit::test]
+fn load_older_history_real_host_prepends_older_page_and_deduplicates_concurrent_requests(
+    cx: &mut TestAppContext,
+) {
+    let directory = TestDirectory::new("load-older-history");
+    let config = model_fixture_config(&directory);
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "the Host model catalog", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| !session.models.is_empty())
+        })
+    });
+
+    // Run two real durable turns so the Host journal holds multiple distinct turns/items.
+    let composer = view.read_with(&cx, |view, _| view.composer.clone().expect("Composer"));
+    let input = composer.read_with(&cx, super::composer::Composer::input_state);
+    for (prompt, expected_items) in [("first older turn", 2usize), ("second tail turn", 4usize)] {
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.set_value(prompt, window, cx));
+        });
+        render(&mut cx);
+        cx.update(|window, cx| window.click("composer-submit", cx));
+        wait_for(&mut cx, prompt, |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection().is_some_and(|session| {
+                    session.execution == ExecutionState::Succeeded
+                        && session.items.len() >= expected_items
+                })
+            })
+        });
+    }
+
+    let key = current_key(&view, &cx);
+    let (project_title, generation, full_cursor, records, full_item_ids) =
+        read_full_session_page_records(&cx, &view, &key);
+    let split = records.len() / 2;
+
+    // Replace the bridge with a tail-only snapshot (`hasMore: true`) backed by the
+    // real SessionTransport so `load_older_history` fetches the real older half.
+    // Keep `_event_sender` alive for the duration of the test so `bridge.poll()`
+    // does not observe `TryRecvError::Disconnected` as a transport close.
+    let _event_sender = install_tail_snapshot_bridge_for_test(
+        &mut cx,
+        &view,
+        &key,
+        project_title,
+        generation,
+        full_cursor,
+        &records[split..],
+    );
+
+    let tail_count = view.read_with(&cx, |view, _| {
+        assert_eq!(
+            view.history_pagination_for(&key),
+            HistoryPaginationView {
+                can_load_older: true,
+                loading_older: false,
+                reached_visible_limit: false,
+                older_error: None,
+            }
+        );
+        view.current_projection()
+            .expect("tail projection")
+            .items
+            .len()
+    });
+    assert!(tail_count < full_item_ids.len());
+
+    // Trigger async load_older_history and verify concurrent trigger deduplicates (STA-03).
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            assert!(
+                view.load_older_history(&key, window, cx),
+                "first load_older_history starts request"
+            );
+            assert!(
+                view.history_pagination_for(&key).loading_older,
+                "in-flight load_older_history marks loading_older immediately"
+            );
+            assert!(
+                !view.load_older_history(&key, window, cx),
+                "concurrent duplicate load_older_history must be ignored"
+            );
+        });
+    });
+
+    // Wait for the real Host `session/page` reply to prepend all older items.
+    wait_for(
+        &mut cx,
+        "older durable history page prepended from real Host",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                let pagination = view.history_pagination_for(&key);
+                !pagination.loading_older
+                    && !pagination.can_load_older
+                    && view
+                        .current_projection()
+                        .is_some_and(|session| session.items.len() == full_item_ids.len())
+            })
+        },
+    );
+    let restored_ids: Vec<String> = view.read_with(&cx, |view, _| {
+        assert_eq!(
+            view.history_pagination_for(&key),
+            HistoryPaginationView::default()
+        );
+        view.current_projection()
+            .expect("restored projection")
+            .items
+            .iter()
+            .map(TimelineItem::stable_id)
+            .collect()
+    });
+    assert_eq!(restored_ids, full_item_ids);
+}
+
+fn find_catalog_entry(
+    view: &Workbench,
+    session_id: &str,
+) -> Option<super::session_catalog::CatalogSessionEntry> {
+    view.visible_catalog_groups()
+        .into_iter()
+        .flat_map(|group| group.sessions.into_iter())
+        .find(|entry| entry.session_id == session_id)
+}
+
+fn send_single_fixture_turn(
+    cx: &mut VisualTestContext,
+    view: &Entity<Workbench>,
+    prompt: &str,
+    min_items: usize,
+) {
+    let composer = view.read_with(cx, |view, _| view.composer.clone().expect("Composer"));
+    let input = composer.read_with(cx, super::composer::Composer::input_state);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| input.set_value(prompt, window, cx));
+    });
+    render(cx);
+    cx.update(|window, cx| window.click("composer-submit", cx));
+    wait_for(cx, prompt, |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection().is_some_and(|session| {
+                session.execution == ExecutionState::Succeeded && session.items.len() >= min_items
+            })
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn catalog_real_host_streams_list_workspace_control_and_dual_layer_search(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("catalog-streams-search");
+    let config = model_fixture_config(&directory);
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "initial session and Host model catalog", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| !session.models.is_empty())
+        })
+    });
+
+    let (workspace_id, initial_session_id, client) = view.read_with(&cx, |view, _| {
+        let host = view.host.as_ref().expect("active Host");
+        (
+            host.local.project().project_id.clone(),
+            host.local.session_id().to_owned(),
+            host.client(),
+        )
+    });
+
+    // Wait for `session/list` + `workspace/follow` background streams to populate the catalog.
+    wait_for(&mut cx, "workspace/follow baseline in catalog", |cx| {
+        view.read_with(cx, |view, _| {
+            view.visible_catalog_groups().iter().any(|group| {
+                group.workspace_id.as_deref() == Some(workspace_id.as_str())
+                    && group
+                        .sessions
+                        .iter()
+                        .any(|entry| entry.session_id == initial_session_id && entry.is_attached)
+            })
+        })
+    });
+
+    // Run one turn with a distinctive phrase so full-text `session/search` can match it.
+    send_single_fixture_turn(&mut cx, &view, "orchid-nebula-catalog-marker", 2);
+
+    // Rename on the real Host and assert `session/control` propagates the live title.
+    client
+        .rename_session(&initial_session_id, "Catalog Live Title")
+        .expect("real host rename_session");
+    wait_for(&mut cx, "session/control live title update", |cx| {
+        view.read_with(cx, |view, _| {
+            find_catalog_entry(view, &initial_session_id)
+                .is_some_and(|entry| entry.title == "Catalog Live Title")
+        })
+    });
+
+    // Query full-text content that is NOT in the title and wait for the `session/search` overlay.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_catalog_query("orchid-nebula-catalog-marker".to_owned(), cx);
+        });
+    });
+    wait_for(&mut cx, "session/search full-text overlay hit", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(150));
+        view.read_with(cx, |view, _| {
+            let overlay = view.catalog_search_overlay();
+            !overlay.loading
+                && overlay.error.is_none()
+                && overlay.hits.contains_key(&initial_session_id)
+        })
+    });
+    view.read_with(&cx, |view, _| {
+        let entry =
+            find_catalog_entry(view, &initial_session_id).expect("search hit visible in catalog");
+        assert!(
+            entry.search_snippet.is_some(),
+            "full-text overlay hit should carry a snippet"
+        );
+    });
+
+    // Clearing the query resets both filter and overlay immediately.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_catalog_query(String::new(), cx);
+        });
+    });
+    view.read_with(&cx, |view, _| {
+        assert_eq!(view.catalog_filter().query, "");
+        assert!(view.catalog_search_overlay().hits.is_empty());
+        assert!(!view.catalog_search_overlay().loading);
+    });
+}
+
+fn attach_cold_sessions_to_cap(
+    cx: &mut VisualTestContext,
+    view: &Entity<Workbench>,
+    workspace_id: &str,
+    cold_ids: &[String],
+) {
+    for cold_id in cold_ids {
+        let target = cold_id.clone();
+        let ws = workspace_id.to_owned();
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.open_or_attach_catalog_session(target, Some(ws), cx);
+            });
+        });
+        wait_for(cx, "cold session attached and selected", |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection()
+                    .is_some_and(|session| session.key.session_id == *cold_id)
+            })
+        });
+    }
+    view.read_with(cx, |view, _| {
+        let attached = view
+            .host
+            .as_ref()
+            .expect("active Host")
+            .sessions
+            .borrow()
+            .len();
+        assert_eq!(
+            attached,
+            super::session_catalog::DEFAULT_MAX_ACTIVE_SESSIONS
+        );
+    });
+}
+
+fn assert_lru_cap_blocks_when_all_protected(
+    cx: &mut VisualTestContext,
+    view: &Entity<Workbench>,
+    workspace_id: &str,
+    overflow_id: &str,
+) {
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            for session in &mut view.projection.sessions {
+                session.execution = ExecutionState::Running;
+            }
+            view.open_or_attach_catalog_session(
+                overflow_id.to_owned(),
+                Some(workspace_id.to_owned()),
+                cx,
+            );
+        });
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.host
+                .as_ref()
+                .expect("active Host")
+                .sessions
+                .borrow()
+                .len(),
+            super::session_catalog::DEFAULT_MAX_ACTIVE_SESSIONS
+        );
+        let notice = view
+            .catalog_notice()
+            .expect("cap notice when all 16 protected");
+        assert!(
+            notice.contains("16"),
+            "cap notice should mention the 16-session limit, got: {notice}"
+        );
+        assert!(
+            find_catalog_entry(view, overflow_id).is_some_and(|entry| !entry.is_attached),
+            "17th session must remain cold when all 16 are protected"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn catalog_real_host_cold_attach_and_lru_eviction_protects_active_and_selected_sessions(
+    cx: &mut TestAppContext,
+) {
+    let directory = TestDirectory::new("catalog-cold-attach-lru");
+    let config = model_fixture_config(&directory);
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "initial session and Host model catalog", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| !session.models.is_empty())
+        })
+    });
+
+    let (workspace_id, initial_session_id, client) = view.read_with(&cx, |view, _| {
+        let host = view.host.as_ref().expect("active Host");
+        (
+            host.local.project().project_id.clone(),
+            host.local.session_id().to_owned(),
+            host.client(),
+        )
+    });
+
+    // Finish one turn so we can fork distinct durable historical sessions directly on Host.
+    send_single_fixture_turn(&mut cx, &view, "seed session for cold attach", 2);
+
+    // Create 16 additional cold sessions directly on the real Host (total 17 sessions in workspace).
+    let mut cold_ids = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let forked = client
+            .fork_session(&initial_session_id, None, None)
+            .expect("real host fork_session");
+        cold_ids.push(forked.session_id);
+    }
+
+    // Wait for workspace/follow to announce all 16 cold sessions as unattached.
+    wait_for(&mut cx, "cold sessions visible in SessionCatalog", |cx| {
+        view.read_with(cx, |view, _| {
+            cold_ids
+                .iter()
+                .all(|id| find_catalog_entry(view, id).is_some_and(|entry| !entry.is_attached))
+        })
+    });
+
+    // Attach the first 15 cold sessions on demand so active_sessions reaches the 16-session cap.
+    attach_cold_sessions_to_cap(&mut cx, &view, &workspace_id, &cold_ids[..15]);
+
+    // Case A: When all 16 attached sessions are protected (running/selected), opening the 17th
+    // cold session refuses eviction and surfaces an actionable cap notice.
+    let overflow_id = cold_ids[15].clone();
+    assert_lru_cap_blocks_when_all_protected(&mut cx, &view, &workspace_id, &overflow_id);
+
+    // Case B: Keep `initial_session_id` (oldest LRU) protected as Running, make `cold_ids[0]`
+    // (second oldest) idle/unprotected, and open the 17th session: `cold_ids[0]` must be evicted
+    // (returning to cold in SessionCatalog) while `initial_session_id` stays attached.
+    let expected_victim = cold_ids[0].clone();
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            for session in &mut view.projection.sessions {
+                session.execution = if session.key.session_id == initial_session_id {
+                    ExecutionState::Running
+                } else {
+                    ExecutionState::Succeeded
+                };
+            }
+            view.open_or_attach_catalog_session(
+                overflow_id.clone(),
+                Some(workspace_id.clone()),
+                cx,
+            );
+        });
+    });
+    wait_for(
+        &mut cx,
+        "17th cold session attached after LRU eviction",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection()
+                    .is_some_and(|session| session.key.session_id == overflow_id)
+            })
+        },
+    );
+    view.read_with(&cx, |view, _| {
+        let host = view.host.as_ref().expect("active Host");
+        assert_eq!(
+            host.sessions.borrow().len(),
+            super::session_catalog::DEFAULT_MAX_ACTIVE_SESSIONS
+        );
+        assert!(
+            find_catalog_entry(view, &initial_session_id).is_some_and(|entry| entry.is_attached),
+            "protected oldest running session must NOT be evicted"
+        );
+        assert!(
+            find_catalog_entry(view, &expected_victim).is_some_and(|entry| !entry.is_attached),
+            "oldest unprotected LRU session must be evicted back to cold in SessionCatalog"
+        );
+        assert!(
+            find_catalog_entry(view, &overflow_id).is_some_and(|entry| entry.is_attached),
+            "newly opened 17th session must now be attached"
+        );
+    });
+}
+
+fn assert_catalog_pin_and_archive_roundtrip(
+    cx: &mut VisualTestContext,
+    view: &Entity<Workbench>,
+    workspace_id: &str,
+    session_id: &str,
+) {
+    // 1. Pin and Unpin with real Host fact receipts.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.toggle_pin_catalog_session(session_id.to_owned(), cx);
+        });
+    });
+    wait_for(cx, "pinned Host fact receipt", |cx| {
+        view.read_with(cx, |view, _| {
+            view.catalog_notice() == Some("Pinned session.")
+                && find_catalog_entry(view, session_id).is_some_and(|entry| entry.pinned)
+        })
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.toggle_pin_catalog_session(session_id.to_owned(), cx);
+        });
+    });
+    wait_for(cx, "unpinned Host fact receipt", |cx| {
+        view.read_with(cx, |view, _| {
+            view.catalog_notice() == Some("Unpinned session.")
+                && find_catalog_entry(view, session_id).is_some_and(|entry| !entry.pinned)
+        })
+    });
+
+    // 2. Archive, reveal via archived toggle, and Unarchive with real Host fact receipts.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.archive_catalog_session(session_id.to_owned(), false, cx);
+        });
+    });
+    wait_for(cx, "archived Host fact receipt", |cx| {
+        view.read_with(cx, |view, _| {
+            view.catalog_notice() == Some("Archived session.")
+                && find_catalog_entry(view, session_id).is_none()
+                && view.visible_catalog_groups().iter().any(|group| {
+                    group.workspace_id.as_deref() == Some(workspace_id) && group.archived_count >= 1
+                })
+        })
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.toggle_catalog_archived(cx);
+        });
+    });
+    view.read_with(cx, |view, _| {
+        assert!(view.catalog_filter().include_archived);
+        assert!(find_catalog_entry(view, session_id).is_some_and(|entry| entry.archived));
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.unarchive_catalog_session(session_id.to_owned(), cx);
+        });
+    });
+    wait_for(cx, "restored Host fact receipt", |cx| {
+        view.read_with(cx, |view, _| {
+            view.catalog_notice() == Some("Restored session.")
+                && find_catalog_entry(view, session_id).is_some_and(|entry| !entry.archived)
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn catalog_real_host_archive_unarchive_pin_and_fork_emit_fact_receipts(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("catalog-rpc-receipts");
+    let config = model_fixture_config(&directory);
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "initial session and Host model catalog", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| !session.models.is_empty())
+        })
+    });
+
+    let (workspace_id, session_id) = view.read_with(&cx, |view, _| {
+        let host = view.host.as_ref().expect("active Host");
+        (
+            host.local.project().project_id.clone(),
+            host.local.session_id().to_owned(),
+        )
+    });
+    wait_for(&mut cx, "initial session visible in catalog", |cx| {
+        view.read_with(cx, |view, _| {
+            find_catalog_entry(view, &session_id).is_some()
+        })
+    });
+
+    // Run one turn so `session/fork` has a completed-turn prefix to fork from.
+    send_single_fixture_turn(&mut cx, &view, "durable turn before fork", 2);
+    assert_catalog_pin_and_archive_roundtrip(&mut cx, &view, &workspace_id, &session_id);
+
+    // 3. Fork with real Host fact receipt, catalog update, and auto-attach/selection.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.fork_catalog_session(session_id.clone(), None, cx);
+        });
+    });
+    wait_for(&mut cx, "forked Host fact receipt and selection", |cx| {
+        view.read_with(cx, |view, _| {
+            view.catalog_notice() == Some("Forked session.")
+                && view
+                    .current_projection()
+                    .is_some_and(|session| session.key.session_id != session_id)
+                && view.visible_catalog_groups().iter().any(|group| {
+                    group.sessions.iter().any(|entry| {
+                        entry.session_id != session_id
+                            && entry.parent_session_id.as_deref() == Some(session_id.as_str())
+                            && entry.is_attached
+                    })
+                })
+        })
+    });
+
+    // 4. Create a new session in the workspace and confirm Host fact receipt + attachment.
+    let forked_id = current_key(&view, &cx).session_id;
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.create_workspace_session(workspace_id.clone(), cx);
+        });
+    });
+    wait_for(&mut cx, "created workspace session fact receipt", |cx| {
+        view.read_with(cx, |view, _| {
+            view.catalog_notice() == Some("Created session.")
+                && view.current_projection().is_some_and(|session| {
+                    session.key.session_id != session_id && session.key.session_id != forked_id
+                })
+        })
+    });
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // End-to-end real Host test for sidebar catalog UI controls and timeline checkpoint fork.
+fn catalog_ui_real_host_sidebar_actions_and_timeline_checkpoint_fork(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new("catalog-ui-e2e");
+    let config = model_fixture_config(&directory);
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "initial session and Host model catalog", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| !session.models.is_empty())
+        })
+    });
+
+    let (workspace_id, session_id) = view.read_with(&cx, |view, _| {
+        let host = view.host.as_ref().expect("active Host");
+        (
+            host.local.project().project_id.clone(),
+            host.local.session_id().to_owned(),
+        )
+    });
+    wait_for(&mut cx, "workspace baseline visible in sidebar", |cx| {
+        view.read_with(cx, |view, _| {
+            view.visible_catalog_groups().iter().any(|group| {
+                group.workspace_id.as_deref() == Some(workspace_id.as_str())
+                    && group
+                        .sessions
+                        .iter()
+                        .any(|entry| entry.session_id == session_id)
+            })
+        })
+    });
+
+    // Complete Turn 1 so Host emits a durable `turn/end` checkpoint and Timeline renders "Fork from here".
+    send_single_fixture_turn(&mut cx, &view, "checkpoint-fork-ui-marker", 2);
+    render(&mut cx);
+
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.find("turn-checkpoint-fork-1").label(),
+            Some("Fork from here")
+        );
+        window.click("turn-checkpoint-fork-1", cx);
+    });
+    wait_for(
+        &mut cx,
+        "timeline checkpoint fork switches to forked session",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.catalog_notice() == Some("Forked session.")
+                    && view
+                        .current_projection()
+                        .is_some_and(|session| session.key.session_id != session_id)
+            })
+        },
+    );
+    render(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.find("session-catalog-notice").visible());
+        window.click("session-catalog-notice-dismiss", cx);
+    });
+    render(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("session-catalog-notice").is_none());
+    });
+
+    // Search via sidebar input and confirm real Host `session/search` snippet renders.
+    let search_input = view.read_with(&cx, |view, cx| view.navigation.read(cx).search_input(cx));
+    cx.update(|window, cx| {
+        search_input.update(cx, |input, cx| {
+            input.set_value("checkpoint-fork-ui-marker", window, cx);
+        });
+    });
+    wait_for(&mut cx, "real Host search overlay snippet", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(150));
+        view.read_with(cx, |view, _| {
+            let overlay = view.catalog_search_overlay();
+            !overlay.loading && overlay.error.is_none() && overlay.hits.contains_key(&session_id)
+        })
+    });
+    render(&mut cx);
+    cx.update(|window, cx| {
+        assert!(
+            window
+                .find(format!("session-snippet-{session_id}"))
+                .visible()
+        );
+        window.click("session-search-clear", cx);
+    });
+    render(&mut cx);
+
+    // Exercise sidebar Pin and workspace New session buttons against the real Host.
+    let active_id = current_key(&view, &cx).session_id;
+    cx.update(|window, cx| {
+        window.click(format!("session-action-pin-{active_id}"), cx);
+    });
+    wait_for(&mut cx, "sidebar pin button updates Host state", |cx| {
+        view.read_with(cx, |view, _| {
+            view.catalog_notice() == Some("Pinned session.")
+                && find_catalog_entry(view, &active_id).is_some_and(|entry| entry.pinned)
+        })
+    });
+
+    cx.update(|window, cx| {
+        window.click(format!("workspace-new-session-{workspace_id}"), cx);
+    });
+    wait_for(
+        &mut cx,
+        "workspace New session button creates and opens session",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.catalog_notice() == Some("Created session.")
+                    && view
+                        .current_projection()
+                        .is_some_and(|session| session.key.session_id != active_id)
+            })
+        },
+    );
+}
+
+#[gpui_kit::test]
+fn catalog_worker_rediscovers_host_with_zero_attached_sessions_and_refreshes_access(
+    cx: &mut TestAppContext,
+) {
+    let directory = TestDirectory::new("catalog-rediscover-zero-sessions");
+    let config = cold_start_config(&directory);
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "initial session and catalog baseline", |cx| {
+        view.read_with(cx, |view, _| {
+            view.host.as_ref().is_some_and(|host| {
+                let session_id = host.local.session_id();
+                find_catalog_entry(view, session_id).is_some()
+            })
+        })
+    });
+
+    let (workspace_id, initial_revision, watchdog, host_process, client) =
+        view.read_with(&cx, |view, _| {
+            let host = view.host.as_ref().expect("active Host");
+            let runtime = host.local.runtime();
+            (
+                host.local.project().project_id.clone(),
+                host.local.endpoint_revision(),
+                runtime.id(),
+                runtime.host_process_id().expect("running Node Host PID"),
+                host.client(),
+            )
+        });
+    assert_eq!(initial_revision, 0);
+
+    // Detach every active session so only CatalogWorker can observe the Host failure
+    // and trigger rediscovery.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            let host = view.host.as_ref().expect("active Host");
+            host.sessions.borrow_mut().clear();
+            view.host_access = Some(HostAccessState::Offline(Some(HostMode::Private)));
+            cx.notify();
+        });
+    });
+
+    for pid in [host_process, watchdog] {
+        let pid = i32::try_from(pid).expect("Host PID fits in i32");
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+
+    wait_for(
+        &mut cx,
+        "CatalogWorker rediscovers restarted Host and refreshes HostAccessState",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                let host = view.host.as_ref().expect("active Host");
+                host.sessions.borrow().is_empty()
+                    && host.local.endpoint_revision() > initial_revision
+                    && view.host_access == Some(HostAccessState::Connected(HostMode::Private))
+            })
+        },
+    );
+
+    let created_id = client
+        .create_session(&workspace_id)
+        .expect("create session on rediscovered Host");
+    wait_for(
+        &mut cx,
+        "CatalogWorker streams new session from rediscovered Host",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                find_catalog_entry(view, &created_id).is_some()
             })
         },
     );

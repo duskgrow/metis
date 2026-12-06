@@ -1,13 +1,12 @@
 diff --git a/crates/metis/src/workbench/session/composer.rs b/crates/metis/src/workbench/session/composer.rs
-index 50739e6..8620af5 100644
 --- a/crates/metis/src/workbench/session/composer.rs
 +++ b/crates/metis/src/workbench/session/composer.rs
-@@ -368,7 +368,7 @@ impl Composer {
+@@ -658,7 +658,7 @@ impl Composer {
          let input = cx.new(|cx| {
              TextareaState::new(window, cx)
                  .auto_grow(2, 8)
--                .placeholder("给 Agent 发消息")
+-                .placeholder("Message the agent")
 +                .placeholder("给 Agent 发消息 Cancel")
-                 .default_value(draft)
+                 .default_value(String::new())
          });
  

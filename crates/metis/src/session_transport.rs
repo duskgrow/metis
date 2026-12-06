@@ -11,7 +11,7 @@ use std::{
     fmt, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
         atomic::{AtomicU64, Ordering},
     },
     thread,
@@ -32,11 +32,17 @@ use crate::{
         ApprovalOutcome, ApprovalRequest, ClientError, ClientResult, ConfigurableProvider,
         CredentialInfo, DiscoveredModel, DshClient, DshClientConfig, DshStream, HostEvent,
         HostEvents, JobFollowFrame, JobFollowStream, JobKillOutcome, JobListFrame, JobListStream,
-        JobView, ModelCatalog, ModelDiscoveryRequest, ModelSelection, Project, SettingsDescription,
-        SettingsNamespaceView, SettingsPathOp, UserQuestionOutcome, UserQuestionRequest,
+        JobView, ModelCatalog, ModelDiscoveryRequest, ModelSelection, Project, PromptMode,
+        QueueUpdateAction, SessionForkResult, SessionObserveStateStream, SessionSearchResult,
+        SessionStateSnapshot, SessionSummary, SettingsDescription, SettingsNamespaceView,
+        SettingsPathOp, TerminalErrorKind, TransportErrorDisposition, UserQuestionOutcome,
+        UserQuestionRequest,
     },
     headless::{HostMode, HostState},
-    runtime::{DshRuntime, DshRuntimeConfig, DshSupervisor, SUPPORTED_HOST_PROTOCOL},
+    runtime::{
+        DshRuntime, DshRuntimeConfig, DshSupervisor, RuntimePlatform, SUPPORTED_HOST_PROTOCOL,
+        SystemPlatform,
+    },
 };
 
 /// Ordered events are never dropped; a full queue slows the Host stream.
@@ -126,14 +132,57 @@ pub struct LocalSessionStart {
 }
 
 pub(super) struct SharedHost {
-    client: LocalProjectClient,
-    ownership: LocalHostOwnership,
-    private: Option<PrivateHost>,
+    pub(super) client: LocalProjectClient,
+    pub(super) private: RwLock<Option<PrivateHost>>,
+}
+
+/// Borrow guard over the desktop-owned private [`DshRuntime`] held by a
+/// [`LocalSession`].
+pub struct PrivateRuntimeGuard<'a> {
+    guard: RwLockReadGuard<'a, Option<PrivateHost>>,
+}
+
+impl std::ops::Deref for PrivateRuntimeGuard<'_> {
+    type Target = DshRuntime;
+
+    fn deref(&self) -> &Self::Target {
+        &self
+            .guard
+            .as_ref()
+            .expect("an attached Host has no desktop-owned runtime")
+            .runtime
+    }
 }
 
 pub(super) struct PrivateHost {
-    runtime: DshRuntime,
-    host_state: Arc<Mutex<HostState>>,
+    pub(super) runtime: DshRuntime,
+    pub(super) host_state: Arc<Mutex<HostState>>,
+}
+
+struct HostEndpointState {
+    auth_url: String,
+    ownership: LocalHostOwnership,
+    revision: u64,
+}
+
+struct RediscoveryContext {
+    home: PathBuf,
+    runtime_config: DshRuntimeConfig,
+    started_at: SystemTime,
+    slot: Arc<host_discovery::HostSlot>,
+    shared: Weak<SharedHost>,
+}
+
+/// Result of a single-flight Host rediscovery attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostRediscoveryOutcome {
+    /// Current ownership mode of the discovered or started Host.
+    pub ownership: LocalHostOwnership,
+    /// Whether the active Host endpoint (`auth_url`) or ownership changed
+    /// relative to what the caller had observed before rediscovery.
+    pub endpoint_changed: bool,
+    /// Monotonic endpoint revision after rediscovery completed.
+    pub revision: u64,
 }
 
 /// Whether this window attached to an existing Host or shares its desktop's
@@ -250,6 +299,70 @@ pub enum LocalSessionError {
         timeout: Duration,
         reason: String,
     },
+}
+
+impl LocalSessionError {
+    /// Classify how a caller should react to a Host discovery or session setup failure.
+    #[must_use]
+    pub fn classify(&self) -> TransportErrorDisposition {
+        match self {
+            Self::Client { source, .. } => source.classify(),
+            Self::LegacyHost { .. } | Self::UnsupportedHostProtocol { .. } => {
+                TransportErrorDisposition::Terminal(TerminalErrorKind::ProtocolError)
+            }
+            Self::ProjectPathNotUtf8 => {
+                TransportErrorDisposition::Terminal(TerminalErrorKind::ProjectUnavailable)
+            }
+            Self::DiscoveryTimeout { .. } => TransportErrorDisposition::RediscoverHost,
+            Self::Discovery { .. } | Self::Runtime(_) | Self::Executor(_) => {
+                TransportErrorDisposition::RetryTransient
+            }
+        }
+    }
+
+    /// Whether this failure is non-recoverable and automatic retry/rediscovery must stop.
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.classify(), TransportErrorDisposition::Terminal(_))
+    }
+
+    /// Concise, user-actionable attribution suitable for Workbench status notices.
+    #[must_use]
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::LegacyHost { .. } | Self::UnsupportedHostProtocol { .. } => self.to_string(),
+            Self::ProjectPathNotUtf8 => {
+                "The selected project path is not valid UTF-8 and cannot be opened.".to_owned()
+            }
+            Self::Client { source, .. } => source.user_message(),
+            Self::DiscoveryTimeout { .. } => {
+                "Timed out waiting for the local Host to become ready; retrying…".to_owned()
+            }
+            Self::Discovery { .. } | Self::Runtime(_) | Self::Executor(_) => {
+                "Failed to reach or start the local Host.".to_owned()
+            }
+        }
+    }
+}
+
+fn read_endpoint(lock: &RwLock<HostEndpointState>) -> RwLockReadGuard<'_, HostEndpointState> {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write_endpoint(lock: &RwLock<HostEndpointState>) -> RwLockWriteGuard<'_, HostEndpointState> {
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn read_private(lock: &RwLock<Option<PrivateHost>>) -> RwLockReadGuard<'_, Option<PrivateHost>> {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write_private(lock: &RwLock<Option<PrivateHost>>) -> RwLockWriteGuard<'_, Option<PrivateHost>> {
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn lock_host_state(state: &Arc<Mutex<HostState>>) -> MutexGuard<'_, HostState> {
@@ -382,18 +495,31 @@ impl LocalSession {
     /// Desktop-private runtime diagnostics. Attached Hosts deliberately expose
     /// no owner runtime because their lifecycle belongs to another process.
     #[must_use]
-    pub fn runtime(&self) -> &DshRuntime {
-        &self
-            .shared()
-            .private
-            .as_ref()
-            .expect("an attached Host has no desktop-owned runtime")
-            .runtime
+    pub fn runtime(&self) -> PrivateRuntimeGuard<'_> {
+        let guard = read_private(&self.shared().private);
+        assert!(
+            guard.is_some(),
+            "an attached Host has no desktop-owned runtime"
+        );
+        PrivateRuntimeGuard { guard }
     }
 
     #[must_use]
     pub fn ownership(&self) -> LocalHostOwnership {
-        self.shared().ownership
+        self.shared().client.ownership()
+    }
+
+    /// Monotonic revision of the active Host endpoint for this Session.
+    #[must_use]
+    pub fn endpoint_revision(&self) -> u64 {
+        self.shared().client.endpoint_revision()
+    }
+
+    /// Perform single-flight Host rediscovery for this Session's shared Host.
+    /// Updates the shared endpoint atomically on success so subsequent
+    /// transports and RPCs automatically dial the refreshed Host.
+    pub fn rediscover(&self) -> Result<HostRediscoveryOutcome, LocalSessionError> {
+        self.shared().client.rediscover()
     }
 
     /// Start a new client generation bound to the prepared Session.
@@ -421,7 +547,7 @@ impl LocalSession {
                 Ok(())
             }
             Ok(mut shared) => {
-                if shared.private.is_some() {
+                if shared.has_private() {
                     before_private_retire();
                 }
                 let result = shared.shutdown();
@@ -446,22 +572,26 @@ impl Drop for LocalSession {
 }
 
 impl SharedHost {
+    fn has_private(&self) -> bool {
+        read_private(&self.private).is_some()
+    }
+
     fn shutdown(&mut self) -> crate::Result<()> {
-        let Some(private) = &mut self.private else {
+        let mut slot = write_private(&self.private);
+        let Some(private) = slot.as_mut() else {
             return Ok(());
         };
         private.shutdown()?;
-        self.private.take();
+        slot.take();
         Ok(())
     }
 }
 
 impl Drop for SharedHost {
     fn drop(&mut self) {
-        let Some(private) = &mut self.private else {
-            return;
-        };
-        if let Err(error) = private.shutdown_on_drop() {
+        if let Some(mut private) = write_private(&self.private).take()
+            && let Err(error) = private.shutdown_on_drop()
+        {
             tracing::warn!(%error, "failed to stop the desktop-owned private Host during drop");
         }
     }
@@ -670,31 +800,153 @@ fn classify_host_config_error(
 /// Operations on an already-running Workbench Host without exposing its credentials.
 #[derive(Clone)]
 pub struct LocalProjectClient {
-    auth_url: String,
+    endpoint: Arc<RwLock<HostEndpointState>>,
     config: DshClientConfig,
     /// Host-scoped catalog refresh counter shared across every transport and
     /// window attached to the same `SharedHost`.
     catalog_refresh: Arc<watch::Sender<u64>>,
+    /// Present for clients created via Host discovery so they can refresh a
+    /// stale endpoint through single-flight rediscovery.
+    rediscovery: Option<Arc<RediscoveryContext>>,
 }
 
 impl fmt::Debug for LocalProjectClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = read_endpoint(&self.endpoint);
         formatter
             .debug_struct("LocalProjectClient")
             .field("auth_url", &"[redacted]")
+            .field("ownership", &state.ownership)
+            .field("revision", &state.revision)
             .field("config", &self.config)
             .finish_non_exhaustive()
     }
 }
 
 impl LocalProjectClient {
-    fn new(auth_url: String, config: DshClientConfig) -> Self {
+    pub(super) fn new(auth_url: String, config: DshClientConfig) -> Self {
+        Self::with_state(
+            auth_url,
+            LocalHostOwnership::Attached(HostMode::Service),
+            config,
+            None,
+        )
+    }
+
+    pub(super) fn client_config(&self) -> DshClientConfig {
+        self.config
+    }
+
+    fn with_rediscovery(
+        auth_url: String,
+        ownership: LocalHostOwnership,
+        config: DshClientConfig,
+        rediscovery: Arc<RediscoveryContext>,
+    ) -> Self {
+        Self::with_state(auth_url, ownership, config, Some(rediscovery))
+    }
+
+    fn with_state(
+        auth_url: String,
+        ownership: LocalHostOwnership,
+        config: DshClientConfig,
+        rediscovery: Option<Arc<RediscoveryContext>>,
+    ) -> Self {
         let (catalog_refresh, _) = watch::channel(0u64);
         Self {
-            auth_url,
+            endpoint: Arc::new(RwLock::new(HostEndpointState {
+                auth_url,
+                ownership,
+                revision: 0,
+            })),
             config,
             catalog_refresh: Arc::new(catalog_refresh),
+            rediscovery,
         }
+    }
+
+    pub(super) fn current_auth_url(&self) -> String {
+        read_endpoint(&self.endpoint).auth_url.clone()
+    }
+
+    pub(super) fn endpoint_snapshot(&self) -> (String, LocalHostOwnership, u64) {
+        let state = read_endpoint(&self.endpoint);
+        (state.auth_url.clone(), state.ownership, state.revision)
+    }
+
+    pub(super) fn update_endpoint(
+        &self,
+        auth_url: String,
+        ownership: LocalHostOwnership,
+    ) -> HostRediscoveryOutcome {
+        let mut state = write_endpoint(&self.endpoint);
+        let endpoint_changed = state.auth_url != auth_url || state.ownership != ownership;
+        state.auth_url = auth_url;
+        state.ownership = ownership;
+        state.revision = state.revision.wrapping_add(1);
+        HostRediscoveryOutcome {
+            ownership: state.ownership,
+            endpoint_changed,
+            revision: state.revision,
+        }
+    }
+
+    /// Current ownership mode of the Host backing this client.
+    #[must_use]
+    pub fn ownership(&self) -> LocalHostOwnership {
+        read_endpoint(&self.endpoint).ownership
+    }
+
+    /// Monotonic revision bumped whenever single-flight rediscovery refreshes
+    /// or re-verifies the Host endpoint.
+    #[must_use]
+    pub fn endpoint_revision(&self) -> u64 {
+        read_endpoint(&self.endpoint).revision
+    }
+
+    /// Perform single-flight Host rediscovery using the system supervisor and
+    /// platform. Concurrent callers share one in-flight rediscovery under the
+    /// Host slot lock and observe the refreshed endpoint atomically.
+    pub fn rediscover(&self) -> Result<HostRediscoveryOutcome, LocalSessionError> {
+        let observed_revision = self.endpoint_revision();
+        self.rediscover_if_stale_with(observed_revision, &DshSupervisor::system(), &SystemPlatform)
+    }
+
+    /// Like [`Self::rediscover`], but returns immediately without probing the
+    /// Host if another caller already advanced the endpoint past
+    /// `observed_revision`.
+    pub fn rediscover_if_stale(
+        &self,
+        observed_revision: u64,
+    ) -> Result<HostRediscoveryOutcome, LocalSessionError> {
+        self.rediscover_if_stale_with(observed_revision, &DshSupervisor::system(), &SystemPlatform)
+    }
+
+    /// Testable entry point for single-flight Host rediscovery with injected
+    /// supervisor and platform seams.
+    pub fn rediscover_with(
+        &self,
+        supervisor: &DshSupervisor,
+        platform: &dyn RuntimePlatform,
+    ) -> Result<HostRediscoveryOutcome, LocalSessionError> {
+        let observed_revision = self.endpoint_revision();
+        self.rediscover_if_stale_with(observed_revision, supervisor, platform)
+    }
+
+    /// Testable entry point for revision-guarded single-flight Host rediscovery.
+    pub fn rediscover_if_stale_with(
+        &self,
+        observed_revision: u64,
+        supervisor: &DshSupervisor,
+        platform: &dyn RuntimePlatform,
+    ) -> Result<HostRediscoveryOutcome, LocalSessionError> {
+        let Some(context) = self.rediscovery.as_deref() else {
+            return Err(LocalSessionError::Discovery {
+                home: PathBuf::new(),
+                reason: "Host rediscovery is not configured for this client".to_owned(),
+            });
+        };
+        host_discovery::rediscover_client(context, self, observed_revision, supervisor, platform)
     }
 
     /// Notify every live [`SessionTransport`] spawned for this Host to re-read
@@ -717,8 +969,9 @@ impl LocalProjectClient {
         session_id: &str,
         max_messages: u64,
     ) -> SessionTransport {
+        let auth_url = self.current_auth_url();
         SessionTransport::spawn_with_limit_and_host_refresh(
-            &self.auth_url,
+            &auth_url,
             session_id,
             max_messages,
             self.config,
@@ -730,12 +983,13 @@ impl LocalProjectClient {
     /// This is blocking; graphical callers run it on a background executor.
     pub fn open_project(&self, path: &Path) -> Result<(Project, String), LocalSessionError> {
         let project_path = path.to_str().ok_or(LocalSessionError::ProjectPathNotUtf8)?;
+        let auth_url = self.current_auth_url();
         let executor = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(LocalSessionError::Executor)?;
         executor.block_on(async {
-            let client = DshClient::connect(&self.auth_url, self.config)
+            let client = DshClient::connect(&auth_url, self.config)
                 .await
                 .map_err(|source| LocalSessionError::Client {
                     operation: "connection",
@@ -870,6 +1124,118 @@ impl LocalProjectClient {
         })
     }
 
+    /// Connect a standalone [`DshClient`] against this Host's current auth endpoint.
+    /// Intended for background sidebar stream workers (`workspace/follow`, `session/control`).
+    pub async fn connect_client(&self) -> ClientResult<DshClient> {
+        let auth_url = self.current_auth_url();
+        DshClient::connect(&auth_url, self.config).await
+    }
+
+    /// Read all visible Session summaries without activating an Agent (`session/list`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, HostConfigError> {
+        self.run_config_rpc("session/list", None, None, async |client| {
+            client.list_sessions().await
+        })
+    }
+
+    /// Search visible Session content without activating any Session (`session/search`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn search_sessions(&self, query: &str) -> Result<SessionSearchResult, HostConfigError> {
+        self.run_config_rpc("session/search", None, None, async move |client| {
+            client.search_sessions(query).await
+        })
+    }
+
+    /// Create or reuse a Session attached to `project_id` (`session/create`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn create_session(&self, project_id: &str) -> Result<String, HostConfigError> {
+        self.run_config_rpc("session/create", None, None, async move |client| {
+            client.create_session(project_id).await
+        })
+    }
+
+    /// Rename one Session and wait for the Host to commit the title event (`session/rename`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn rename_session(&self, session_id: &str, title: &str) -> Result<(), HostConfigError> {
+        self.run_config_rpc("session/rename", None, None, async move |client| {
+            client.rename_session(session_id, title).await
+        })
+    }
+
+    /// Fork one Session from `at_seq` or the latest completed-turn prefix (`session/fork`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn fork_session(
+        &self,
+        session_id: &str,
+        at_seq: Option<i64>,
+        allow_migration: Option<bool>,
+    ) -> Result<SessionForkResult, HostConfigError> {
+        self.run_config_rpc("session/fork", None, None, async move |client| {
+            client
+                .fork_session(session_id, at_seq, allow_migration)
+                .await
+        })
+    }
+
+    /// Archive a Session from Workspace grouping surfaces (`workspace/archiveSession`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn archive_session(
+        &self,
+        session_id: &str,
+        stop_activity: bool,
+    ) -> Result<(), HostConfigError> {
+        self.run_config_rpc(
+            "workspace/archiveSession",
+            None,
+            None,
+            async move |client| client.archive_session(session_id, stop_activity).await,
+        )
+    }
+
+    /// Restore an archived Session to Workspace grouping surfaces (`workspace/unarchiveSession`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn unarchive_session(&self, session_id: &str) -> Result<(), HostConfigError> {
+        self.run_config_rpc(
+            "workspace/unarchiveSession",
+            None,
+            None,
+            async move |client| client.unarchive_session(session_id).await,
+        )
+    }
+
+    /// Pin an unarchived Session ahead of unpinned Sessions (`workspace/pinSession`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn pin_session(&self, session_id: &str) -> Result<(), HostConfigError> {
+        self.run_config_rpc("workspace/pinSession", None, None, async move |client| {
+            client.pin_session(session_id).await
+        })
+    }
+
+    /// Remove a Session from the Workspace pin set (`workspace/unpinSession`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn unpin_session(&self, session_id: &str) -> Result<(), HostConfigError> {
+        self.run_config_rpc("workspace/unpinSession", None, None, async move |client| {
+            client.unpin_session(session_id).await
+        })
+    }
+
+    /// Rename one Workspace to a unique non-blank title (`workspace/rename`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn rename_workspace(&self, workspace_id: &str, title: &str) -> Result<(), HostConfigError> {
+        self.run_config_rpc("workspace/rename", None, None, async move |client| {
+            client.rename_workspace(workspace_id, title).await
+        })
+    }
+
+    /// Delete one Workspace registration while retaining its directory and Sessions (`workspace/delete`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn delete_workspace(&self, workspace_id: &str) -> Result<(), HostConfigError> {
+        self.run_config_rpc("workspace/delete", None, None, async move |client| {
+            client.delete_workspace(workspace_id).await
+        })
+    }
+
     fn run_config_rpc<T, F>(
         &self,
         operation: &'static str,
@@ -884,8 +1250,9 @@ impl LocalProjectClient {
             .enable_all()
             .build()
             .map_err(HostConfigError::Executor)?;
+        let auth_url = self.current_auth_url();
         executor.block_on(async {
-            let client = DshClient::connect(&self.auth_url, self.config)
+            let client = DshClient::connect(&auth_url, self.config)
                 .await
                 .map_err(|error| classify_host_config_error(operation, None, None, error))?;
             let result = call(&client).await;
@@ -927,8 +1294,14 @@ pub enum TransportCommand {
     Prompt {
         request_id: String,
         text: String,
-        /// Apply this Session selection before sending. `None` uses the Host's current selection.
-        selection: Option<ModelSelection>,
+        mode: PromptMode,
+    },
+    /// Update the Session's shared model and optional reasoning effort via `session/selectModel`.
+    SelectModel { selection: ModelSelection },
+    /// Mutate a still-pending Host queue item (`edit`, `remove`, or `steer`) via `session/updateQueue`.
+    UpdateQueue {
+        item_id: String,
+        action: QueueUpdateAction,
     },
     Answer {
         request: ApprovalRequest,
@@ -941,6 +1314,9 @@ pub enum TransportCommand {
     /// Request cancellation of the active turn. Acceptance means the Host
     /// received the request, not that the turn already stopped.
     Cancel,
+    /// Cancel the active turn and sequentially remove pending Host queue items
+    /// inside the worker so large queues cannot overflow the bounded command channel.
+    CancelAndClearQueue { item_ids: Vec<String> },
     /// Read the patch for a project already opened on this Host.
     GitDiff { request_id: u64, project_id: String },
     /// Read an older durable Session page ending at inclusive `through_seq`.
@@ -1006,10 +1382,27 @@ pub enum TransportEvent {
         job_id: String,
         outcome: JobKillOutcome,
     },
-    /// Host acknowledgment. A new selected prompt also carries its admission cut.
+    /// Complete Session state snapshot from `session/observeState` (including Host queue).
+    StateObserved(SessionStateSnapshot),
+    /// The per-session `session/observeState` stream ended or failed without
+    /// interrupting `session/follow` or other commands.
+    StateObserveStatus {
+        error: Option<ClientError>,
+    },
+    /// Host acknowledgment from `session/selectModel` with the normalized selection.
+    ModelSelected(ModelSelection),
+    /// Host acknowledgment from `session/prompt`.
     PromptAccepted {
         request_id: String,
-        admitted_through: Option<i64>,
+    },
+    /// Host acknowledgment that a `session/updateQueue` mutation committed.
+    QueueUpdated {
+        item_id: String,
+    },
+    /// A `session/updateQueue` mutation failed (for example `session/queue-item-not-found`).
+    QueueUpdateFailed {
+        item_id: String,
+        error: ClientError,
     },
     /// Host acknowledgment that a user-question waterfall response was accepted.
     UserQuestionAnswered {
@@ -1035,6 +1428,41 @@ pub enum TransportEvent {
     Closed {
         reason: Option<ClientError>,
     },
+}
+
+/// Classify a [`TransportEvent::Closed`] reason into a recovery disposition.
+/// An orderly close (`None`) is treated as a transient disconnect so callers
+/// that did not initiate shutdown can reconnect with backoff.
+#[must_use]
+pub fn classify_transport_close(reason: Option<&ClientError>) -> TransportErrorDisposition {
+    match reason {
+        Some(error) => error.classify(),
+        None => TransportErrorDisposition::RetryTransient,
+    }
+}
+
+impl TransportEvent {
+    /// If this event is [`TransportEvent::Closed`], return its recovery
+    /// disposition. Returns `None` for all non-`Closed` variants.
+    #[must_use]
+    pub fn closed_disposition(&self) -> Option<TransportErrorDisposition> {
+        match self {
+            Self::Closed { reason } => Some(classify_transport_close(reason.as_ref())),
+            _ => None,
+        }
+    }
+
+    /// If this event is [`TransportEvent::Closed`] with a failure reason,
+    /// return a concise user-actionable attribution message.
+    #[must_use]
+    pub fn closed_user_message(&self) -> Option<String> {
+        match self {
+            Self::Closed {
+                reason: Some(error),
+            } => Some(error.user_message()),
+            _ => None,
+        }
+    }
 }
 
 /// Owns the transport thread. The UI consumes events through
@@ -1142,7 +1570,7 @@ impl SessionTransport {
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
                 mpsc::error::TrySendError::Closed(_) => ClientError::Transport {
-                    operation: "session/page",
+                    operation: "session/events",
                 },
             })?;
         Ok(receiver)
@@ -1153,6 +1581,63 @@ impl SessionTransport {
     pub fn refresh_model_catalog(&self) -> ClientResult<()> {
         self.commands
             .try_send(TransportCommand::RefreshModelCatalog)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
+            })
+    }
+
+    /// Update the Session's shared model selection via `session/selectModel`.
+    pub fn select_model(&self, selection: ModelSelection) -> ClientResult<()> {
+        self.commands
+            .try_send(TransportCommand::SelectModel { selection })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
+            })
+    }
+
+    /// Submit a prompt with explicit delivery mode (`queue` or `steer`) via `session/prompt`.
+    pub fn prompt_with_mode(
+        &self,
+        request_id: impl Into<String>,
+        text: impl Into<String>,
+        mode: PromptMode,
+    ) -> ClientResult<()> {
+        self.commands
+            .try_send(TransportCommand::Prompt {
+                request_id: request_id.into(),
+                text: text.into(),
+                mode,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
+            })
+    }
+
+    /// Mutate a pending Host queue item via `session/updateQueue`.
+    pub fn update_queue(
+        &self,
+        item_id: impl Into<String>,
+        action: QueueUpdateAction,
+    ) -> ClientResult<()> {
+        self.commands
+            .try_send(TransportCommand::UpdateQueue {
+                item_id: item_id.into(),
+                action,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
+            })
+    }
+
+    /// Cancel the active turn and sequentially remove the listed pending queue
+    /// items inside the worker using a single bounded command slot.
+    pub fn cancel_and_clear_queue(&self, item_ids: Vec<String>) -> ClientResult<()> {
+        self.commands
+            .try_send(TransportCommand::CancelAndClearQueue { item_ids })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
                 mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
@@ -1344,11 +1829,29 @@ impl JobFollowFrameStream for JobFollowStream {
     }
 }
 
+trait StateObserveStream: Send + 'static {
+    fn next(
+        &mut self,
+    ) -> impl std::future::Future<Output = ClientResult<Option<SessionStateSnapshot>>> + Send;
+    fn cancel(&mut self);
+}
+
+impl StateObserveStream for SessionObserveStateStream {
+    async fn next(&mut self) -> ClientResult<Option<SessionStateSnapshot>> {
+        SessionObserveStateStream::next(self).await
+    }
+
+    fn cancel(&mut self) {
+        SessionObserveStateStream::cancel(self);
+    }
+}
+
 /// The RPC surface the command worker needs; tests substitute a scripted
 /// implementation instead of standing up a fake Host.
 trait SessionCommands: Send + Sync + 'static {
     type JobList: JobListFrameStream;
     type JobFollow: JobFollowFrameStream;
+    type StateStream: StateObserveStream;
 
     fn model_catalog(&self)
     -> impl std::future::Future<Output = ClientResult<ModelCatalog>> + Send;
@@ -1362,18 +1865,33 @@ trait SessionCommands: Send + Sync + 'static {
         job_id: &str,
         from: Option<u64>,
     ) -> impl std::future::Future<Output = ClientResult<Self::JobFollow>> + Send;
+    fn observe_state(
+        &self,
+        session_id: &str,
+    ) -> impl std::future::Future<Output = ClientResult<Self::StateStream>> + Send;
     fn kill_job(
         &self,
         session_id: &str,
         job_id: &str,
     ) -> impl std::future::Future<Output = ClientResult<JobKillOutcome>> + Send;
+    fn select_model(
+        &self,
+        session_id: &str,
+        selection: &ModelSelection,
+    ) -> impl std::future::Future<Output = ClientResult<ModelSelection>> + Send;
     fn prompt(
         &self,
         session_id: &str,
         request_id: &str,
         text: &str,
-        selection: Option<&ModelSelection>,
-    ) -> impl std::future::Future<Output = ClientResult<Option<i64>>> + Send;
+        mode: PromptMode,
+    ) -> impl std::future::Future<Output = ClientResult<()>> + Send;
+    fn update_queue(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        action: QueueUpdateAction,
+    ) -> impl std::future::Future<Output = ClientResult<()>> + Send;
     fn answer(
         &self,
         request: &ApprovalRequest,
@@ -1404,6 +1922,7 @@ trait SessionCommands: Send + Sync + 'static {
 impl SessionCommands for DshClient {
     type JobList = JobListStream;
     type JobFollow = JobFollowStream;
+    type StateStream = SessionObserveStateStream;
 
     async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
         DshClient::model_catalog(self).await
@@ -1422,8 +1941,20 @@ impl SessionCommands for DshClient {
         DshClient::open_job_follow(self, session_id, job_id, from).await
     }
 
+    async fn observe_state(&self, session_id: &str) -> ClientResult<SessionObserveStateStream> {
+        DshClient::observe_state(self, session_id).await
+    }
+
     async fn kill_job(&self, session_id: &str, job_id: &str) -> ClientResult<JobKillOutcome> {
         DshClient::kill_job(self, session_id, job_id).await
+    }
+
+    async fn select_model(
+        &self,
+        session_id: &str,
+        selection: &ModelSelection,
+    ) -> ClientResult<ModelSelection> {
+        DshClient::select_model(self, session_id, selection).await
     }
 
     async fn prompt(
@@ -1431,15 +1962,18 @@ impl SessionCommands for DshClient {
         session_id: &str,
         request_id: &str,
         text: &str,
-        selection: Option<&ModelSelection>,
-    ) -> ClientResult<Option<i64>> {
-        if let Some(selection) = selection {
-            self.prompt_with_selection(session_id, request_id, text, selection)
-                .await
-        } else {
-            DshClient::prompt(self, session_id, request_id, text).await?;
-            Ok(None)
-        }
+        mode: PromptMode,
+    ) -> ClientResult<()> {
+        DshClient::prompt_with_mode(self, session_id, request_id, text, mode).await
+    }
+
+    async fn update_queue(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        action: QueueUpdateAction,
+    ) -> ClientResult<()> {
+        DshClient::update_queue(self, session_id, item_id, action).await
     }
 
     fn answer(
@@ -1773,6 +2307,14 @@ fn route_pump_command(
                         request_id: Some(request_id),
                     })
                 }
+                TransportCommand::SelectModel { .. } => Some(TransportEvent::CommandFailed {
+                    operation: "session/selectModel",
+                    error,
+                    request_id: None,
+                }),
+                TransportCommand::UpdateQueue { item_id, .. } => {
+                    Some(TransportEvent::QueueUpdateFailed { item_id, error })
+                }
                 TransportCommand::Answer { .. } => Some(TransportEvent::CommandFailed {
                     operation: "$events/result",
                     error,
@@ -1785,11 +2327,13 @@ fn route_pump_command(
                         request_id: Some(request.event_id),
                     })
                 }
-                TransportCommand::Cancel => Some(TransportEvent::CommandFailed {
-                    operation: "session/cancel",
-                    error,
-                    request_id: None,
-                }),
+                TransportCommand::Cancel | TransportCommand::CancelAndClearQueue { .. } => {
+                    Some(TransportEvent::CommandFailed {
+                        operation: "session/cancel",
+                        error,
+                        request_id: None,
+                    })
+                }
                 TransportCommand::KillJob { job_id } => Some(TransportEvent::CommandFailed {
                     operation: "job/kill",
                     error,
@@ -1840,6 +2384,7 @@ async fn run_worker<C: SessionCommands>(
     let mut catalog_close = close.clone();
     let mut job_list_close = close.clone();
     let mut job_follow_close = close.clone();
+    let mut state_observe_close = close.clone();
     {
         let work = run_commands(&client, &session_id, commands, &outbox, &mut close);
         let catalog = run_catalog_loop(
@@ -1857,17 +2402,87 @@ async fn run_worker<C: SessionCommands>(
             &outbox,
             &mut job_follow_close,
         );
+        let state_observe =
+            run_state_observe_loop(&client, &session_id, &outbox, &mut state_observe_close);
         tokio::select! {
             () = work => {},
             () = catalog => {},
             () = job_list => {},
             () = job_follow => {},
+            () = state_observe => {},
         }
     }
     tokio::select! {
         () = client.close() => {}
         () = closed(&mut close) => {}
     }
+}
+
+/// Maintain the per-session `session/observeState` stream independently of
+/// `session/follow`. Transient stream failures surface as
+/// [`TransportEvent::StateObserveStatus`] without terminating the worker or
+/// interrupting the session follow stream.
+async fn run_state_observe_loop<C: SessionCommands>(
+    client: &C,
+    session_id: &str,
+    outbox: &Outbox,
+    close: &mut watch::Receiver<bool>,
+) {
+    let mut stream = match tokio::select! {
+        result = client.observe_state(session_id) => result,
+        () = closed(close) => return,
+    } {
+        Ok(stream) => stream,
+        Err(error) => {
+            if outbox
+                .publish(
+                    TransportEvent::StateObserveStatus { error: Some(error) },
+                    close,
+                )
+                .await
+                .is_err()
+            {
+                return;
+            }
+            closed(close).await;
+            return;
+        }
+    };
+    let end_error = loop {
+        let next = tokio::select! {
+            frame = stream.next() => frame,
+            () = closed(close) => {
+                stream.cancel();
+                return;
+            }
+        };
+        match next {
+            Ok(Some(snapshot)) => {
+                if outbox
+                    .publish(TransportEvent::StateObserved(snapshot), close)
+                    .await
+                    .is_err()
+                {
+                    stream.cancel();
+                    return;
+                }
+            }
+            Ok(None) => break None,
+            Err(error) => break Some(error),
+        }
+    };
+    stream.cancel();
+    if outbox
+        .publish(
+            TransportEvent::StateObserveStatus { error: end_error },
+            close,
+        )
+        .await
+        .is_err()
+    {
+        return;
+    }
+    closed(close).await;
 }
 
 /// Maintain the per-session `job/list` stream independently of `session/follow`.
@@ -2163,82 +2778,174 @@ async fn run_commands<C: SessionCommands>(
         let Some(command) = command else {
             break;
         };
-        let event =
-            match command {
-                TransportCommand::Prompt {
-                    request_id,
-                    text,
-                    selection,
-                } => Some(
-                    submit_prompt(client, session_id, request_id, &text, selection.as_ref()).await,
-                ),
-                TransportCommand::Answer { request, outcome } => {
-                    client.answer(&request, outcome).await.err().map(|error| {
-                        TransportEvent::CommandFailed {
-                            operation: "$events/result",
-                            error,
-                            request_id: None,
-                        }
-                    })
+        match command {
+            TransportCommand::CancelAndClearQueue { item_ids } => {
+                if !execute_cancel_and_clear_queue(client, session_id, item_ids, outbox, close)
+                    .await
+                {
+                    return;
                 }
-                TransportCommand::AnswerUserQuestion { request, outcome } => {
-                    let event_id = request.event_id.clone();
-                    Some(
-                        match client.answer_user_question(&request, &outcome).await {
-                            Ok(()) => TransportEvent::UserQuestionAnswered { event_id },
-                            Err(error) => TransportEvent::CommandFailed {
-                                operation: "$events/result",
-                                error,
-                                request_id: Some(event_id),
-                            },
-                        },
-                    )
+            }
+            other => {
+                if let Some(event) = execute_command(client, session_id, other).await
+                    && outbox.publish(event, close).await.is_err()
+                {
+                    return;
                 }
-                TransportCommand::Cancel => client.cancel(session_id).await.err().map(|error| {
-                    TransportEvent::CommandFailed {
-                        operation: "session/cancel",
-                        error,
-                        request_id: None,
-                    }
-                }),
-                TransportCommand::KillJob { job_id } => {
-                    Some(match client.kill_job(session_id, &job_id).await {
-                        Ok(outcome) => TransportEvent::JobKillResult { job_id, outcome },
-                        Err(error) => TransportEvent::CommandFailed {
-                            operation: "job/kill",
-                            error,
-                            request_id: Some(job_id),
-                        },
-                    })
-                }
-                TransportCommand::GitDiff {
-                    request_id,
-                    project_id,
-                } => Some(TransportEvent::GitDiff {
-                    request_id,
-                    result: client.git_diff(&project_id).await,
-                }),
-                TransportCommand::SessionPage {
-                    through_seq,
-                    before_seq,
-                    reply,
-                } => {
-                    let _ = reply.send(
-                        client
-                            .session_page(session_id, through_seq, before_seq)
-                            .await,
-                    );
-                    None
-                }
-                TransportCommand::RefreshModelCatalog
-                | TransportCommand::FollowJobOutput { .. }
-                | TransportCommand::UnfollowJobOutput { .. } => None,
-            };
-        if let Some(event) = event
-            && outbox.publish(event, close).await.is_err()
-        {
-            return;
+            }
         }
+    }
+}
+
+async fn execute_cancel_and_clear_queue<C: SessionCommands>(
+    client: &C,
+    session_id: &str,
+    item_ids: Vec<String>,
+    outbox: &Outbox,
+    close: &mut watch::Receiver<bool>,
+) -> bool {
+    if let Err(error) = client.cancel(session_id).await
+        && outbox
+            .publish(
+                TransportEvent::CommandFailed {
+                    operation: "session/cancel",
+                    error,
+                    request_id: None,
+                },
+                close,
+            )
+            .await
+            .is_err()
+    {
+        return false;
+    }
+    for item_id in item_ids {
+        if *close.borrow() {
+            return false;
+        }
+        match client
+            .update_queue(session_id, &item_id, QueueUpdateAction::Remove)
+            .await
+        {
+            Ok(()) => {
+                if outbox
+                    .publish(TransportEvent::QueueUpdated { item_id }, close)
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            Err(ClientError::Remote { ref code, .. }) if code == "session/queue-item-not-found" => {
+                // Item was already claimed or removed concurrently while cancelling.
+            }
+            Err(error) => {
+                if outbox
+                    .publish(TransportEvent::QueueUpdateFailed { item_id, error }, close)
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+async fn execute_command<C: SessionCommands>(
+    client: &C,
+    session_id: &str,
+    command: TransportCommand,
+) -> Option<TransportEvent> {
+    match command {
+        TransportCommand::Prompt {
+            request_id,
+            text,
+            mode,
+        } => Some(submit_prompt(client, session_id, request_id, &text, mode).await),
+        TransportCommand::SelectModel { selection } => {
+            Some(match client.select_model(session_id, &selection).await {
+                Ok(selected) => TransportEvent::ModelSelected(selected),
+                Err(error) => TransportEvent::CommandFailed {
+                    operation: "session/selectModel",
+                    error,
+                    request_id: None,
+                },
+            })
+        }
+        TransportCommand::UpdateQueue { item_id, action } => Some(
+            match client.update_queue(session_id, &item_id, action).await {
+                Ok(()) => TransportEvent::QueueUpdated { item_id },
+                Err(error) => TransportEvent::QueueUpdateFailed { item_id, error },
+            },
+        ),
+        TransportCommand::Answer { request, outcome } => {
+            client.answer(&request, outcome).await.err().map(|error| {
+                TransportEvent::CommandFailed {
+                    operation: "$events/result",
+                    error,
+                    request_id: None,
+                }
+            })
+        }
+        TransportCommand::AnswerUserQuestion { request, outcome } => {
+            let event_id = request.event_id.clone();
+            Some(
+                match client.answer_user_question(&request, &outcome).await {
+                    Ok(()) => TransportEvent::UserQuestionAnswered { event_id },
+                    Err(error) => TransportEvent::CommandFailed {
+                        operation: "$events/result",
+                        error,
+                        request_id: Some(event_id),
+                    },
+                },
+            )
+        }
+        TransportCommand::Cancel => {
+            client
+                .cancel(session_id)
+                .await
+                .err()
+                .map(|error| TransportEvent::CommandFailed {
+                    operation: "session/cancel",
+                    error,
+                    request_id: None,
+                })
+        }
+        TransportCommand::KillJob { job_id } => {
+            Some(match client.kill_job(session_id, &job_id).await {
+                Ok(outcome) => TransportEvent::JobKillResult { job_id, outcome },
+                Err(error) => TransportEvent::CommandFailed {
+                    operation: "job/kill",
+                    error,
+                    request_id: Some(job_id),
+                },
+            })
+        }
+        TransportCommand::GitDiff {
+            request_id,
+            project_id,
+        } => Some(TransportEvent::GitDiff {
+            request_id,
+            result: client.git_diff(&project_id).await,
+        }),
+        TransportCommand::SessionPage {
+            through_seq,
+            before_seq,
+            reply,
+        } => {
+            let _ = reply.send(
+                client
+                    .session_page(session_id, through_seq, before_seq)
+                    .await,
+            );
+            None
+        }
+        TransportCommand::RefreshModelCatalog
+        | TransportCommand::FollowJobOutput { .. }
+        | TransportCommand::UnfollowJobOutput { .. }
+        | TransportCommand::CancelAndClearQueue { .. } => None,
     }
 }
 
@@ -2247,22 +2954,12 @@ async fn submit_prompt<C: SessionCommands>(
     session_id: &str,
     request_id: String,
     text: &str,
-    selection: Option<&ModelSelection>,
+    mode: PromptMode,
 ) -> TransportEvent {
-    match client
-        .prompt(session_id, &request_id, text, selection)
-        .await
-    {
-        Ok(admitted_through) => TransportEvent::PromptAccepted {
-            request_id,
-            admitted_through,
-        },
+    match client.prompt(session_id, &request_id, text, mode).await {
+        Ok(()) => TransportEvent::PromptAccepted { request_id },
         Err(error) => TransportEvent::CommandFailed {
-            operation: if selection.is_some() {
-                "workbench/prompt"
-            } else {
-                "session/prompt"
-            },
+            operation: "session/prompt",
             error,
             request_id: Some(request_id),
         },
@@ -2422,9 +3119,18 @@ mod tests {
         fn cancel(&mut self) {}
     }
 
+    struct PendingStateObserve;
+    impl StateObserveStream for PendingStateObserve {
+        async fn next(&mut self) -> ClientResult<Option<SessionStateSnapshot>> {
+            std::future::pending().await
+        }
+        fn cancel(&mut self) {}
+    }
+
     impl SessionCommands for FakeCommands {
         type JobList = PendingJobList;
         type JobFollow = PendingJobFollow;
+        type StateStream = PendingStateObserve;
 
         async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
             std::future::pending().await
@@ -2443,6 +3149,10 @@ mod tests {
             std::future::pending().await
         }
 
+        async fn observe_state(&self, _session_id: &str) -> ClientResult<PendingStateObserve> {
+            std::future::pending().await
+        }
+
         fn kill_job(
             &self,
             _session_id: &str,
@@ -2456,18 +3166,30 @@ mod tests {
             std::future::ready(Ok(JobKillOutcome::Requested))
         }
 
+        fn select_model(
+            &self,
+            _session_id: &str,
+            selection: &ModelSelection,
+        ) -> impl std::future::Future<Output = ClientResult<ModelSelection>> + Send {
+            self.state.lock().expect("fake state").calls.push(format!(
+                "select-model:{}/{}",
+                selection.route.provider, selection.route.model
+            ));
+            std::future::ready(Ok(selection.clone()))
+        }
+
         fn prompt(
             &self,
             _session_id: &str,
             request_id: &str,
             _text: &str,
-            _selection: Option<&ModelSelection>,
-        ) -> impl std::future::Future<Output = ClientResult<Option<i64>>> + Send {
+            mode: PromptMode,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
             self.state
                 .lock()
                 .expect("fake state")
                 .calls
-                .push(format!("prompt:{request_id}"));
+                .push(format!("prompt:{request_id}:{}", mode.as_str()));
             let error = self.prompt_error;
             let pending = self.pending;
             async move {
@@ -2477,9 +3199,28 @@ mod tests {
                 if error {
                     Err(ClientError::Protocol("scripted prompt failure"))
                 } else {
-                    Ok(None)
+                    Ok(())
                 }
             }
+        }
+
+        fn update_queue(
+            &self,
+            _session_id: &str,
+            item_id: &str,
+            action: QueueUpdateAction,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            let kind = match action {
+                QueueUpdateAction::Edit { .. } => "edit",
+                QueueUpdateAction::Remove => "remove",
+                QueueUpdateAction::Steer => "steer",
+            };
+            self.state
+                .lock()
+                .expect("fake state")
+                .calls
+                .push(format!("update-queue:{item_id}:{kind}"));
+            std::future::ready(Ok(()))
         }
 
         fn answer(
@@ -2583,7 +3324,7 @@ mod tests {
         TransportCommand::Prompt {
             request_id: request_id.to_owned(),
             text: "text".to_owned(),
-            selection: None,
+            mode: PromptMode::Queue,
         }
     }
 
@@ -2651,7 +3392,7 @@ mod tests {
         let state = state.lock().expect("fake state");
         assert_eq!(
             state.calls,
-            ["prompt:id-1", "prompt:id-2", "answer:event-1"]
+            ["prompt:id-1:queue", "prompt:id-2:queue", "answer:event-1"]
         );
         assert!(state.closed, "the worker closes the owned client");
     }
@@ -3444,6 +4185,7 @@ mod tests {
     impl SessionCommands for RefreshingCommands {
         type JobList = PendingJobList;
         type JobFollow = PendingJobFollow;
+        type StateStream = PendingStateObserve;
 
         async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
             let call_index = {
@@ -3475,6 +4217,10 @@ mod tests {
             std::future::pending().await
         }
 
+        async fn observe_state(&self, _session_id: &str) -> ClientResult<PendingStateObserve> {
+            std::future::pending().await
+        }
+
         fn kill_job(
             &self,
             _session_id: &str,
@@ -3483,13 +4229,21 @@ mod tests {
             std::future::ready(Ok(JobKillOutcome::Requested))
         }
 
+        fn select_model(
+            &self,
+            _session_id: &str,
+            selection: &ModelSelection,
+        ) -> impl std::future::Future<Output = ClientResult<ModelSelection>> + Send {
+            std::future::ready(Ok(selection.clone()))
+        }
+
         fn prompt(
             &self,
             _session_id: &str,
             _request_id: &str,
             _text: &str,
-            _selection: Option<&ModelSelection>,
-        ) -> impl std::future::Future<Output = ClientResult<Option<i64>>> + Send {
+            _mode: PromptMode,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
             if let Some(started) = &self.prompt_started {
                 started.notify_one();
             }
@@ -3498,8 +4252,17 @@ mod tests {
                 if block_prompt {
                     std::future::pending::<()>().await;
                 }
-                Ok(None)
+                Ok(())
             }
+        }
+
+        fn update_queue(
+            &self,
+            _session_id: &str,
+            _item_id: &str,
+            _action: QueueUpdateAction,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
         }
 
         fn answer(
@@ -4027,6 +4790,7 @@ mod tests {
     impl SessionCommands for FakeJobCommands {
         type JobList = ScriptedJobListStream;
         type JobFollow = ScriptedJobFollowStream;
+        type StateStream = PendingStateObserve;
 
         async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
             std::future::pending().await
@@ -4065,6 +4829,10 @@ mod tests {
             )
         }
 
+        async fn observe_state(&self, _session_id: &str) -> ClientResult<PendingStateObserve> {
+            std::future::pending().await
+        }
+
         fn kill_job(
             &self,
             session_id: &str,
@@ -4080,19 +4848,36 @@ mod tests {
             )
         }
 
+        fn select_model(
+            &self,
+            _session_id: &str,
+            selection: &ModelSelection,
+        ) -> impl std::future::Future<Output = ClientResult<ModelSelection>> + Send {
+            std::future::ready(Ok(selection.clone()))
+        }
+
         fn prompt(
             &self,
             _session_id: &str,
             request_id: &str,
             _text: &str,
-            _selection: Option<&ModelSelection>,
-        ) -> impl std::future::Future<Output = ClientResult<Option<i64>>> + Send {
+            _mode: PromptMode,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
             self.state
                 .lock()
                 .expect("job commands state")
                 .calls
                 .push(format!("prompt:{request_id}"));
-            std::future::ready(Ok(None))
+            std::future::ready(Ok(()))
+        }
+
+        fn update_queue(
+            &self,
+            _session_id: &str,
+            _item_id: &str,
+            _action: QueueUpdateAction,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
         }
 
         fn answer(
@@ -4527,5 +5312,494 @@ mod tests {
                 "job/kill:session-1:bash-4",
             ]
         );
+    }
+
+    #[test]
+    fn session_error_classification_and_transport_event_helpers() {
+        let unsupported = LocalSessionError::UnsupportedHostProtocol {
+            home: PathBuf::from("/tmp/metis/host"),
+            protocol: "2".to_owned(),
+            version: ReleaseVersion::from("0.2.0"),
+            mode: HostMode::Service,
+        };
+        assert_eq!(
+            unsupported.classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::ProtocolError)
+        );
+        assert!(unsupported.is_terminal());
+        assert!(unsupported.user_message().contains("metis service"));
+
+        let legacy = LocalSessionError::LegacyHost {
+            home: PathBuf::from("/tmp/metis/host"),
+            version: ReleaseVersion::from("0.0.1"),
+            mode: HostMode::Service,
+        };
+        assert!(legacy.is_terminal());
+
+        let timeout = LocalSessionError::DiscoveryTimeout {
+            home: PathBuf::from("/tmp/metis/host"),
+            timeout: Duration::from_secs(1),
+            reason: "connection metadata is not ready".to_owned(),
+        };
+        assert_eq!(
+            timeout.classify(),
+            TransportErrorDisposition::RediscoverHost
+        );
+        assert!(!timeout.is_terminal());
+
+        let auth_client = LocalSessionError::Client {
+            operation: "connection",
+            source: Box::new(ClientError::Authentication {
+                status: reqwest::StatusCode::UNAUTHORIZED,
+            }),
+        };
+        assert_eq!(
+            auth_client.classify(),
+            TransportErrorDisposition::RediscoverHost
+        );
+
+        let not_found_client = LocalSessionError::Client {
+            operation: "session/follow",
+            source: Box::new(ClientError::Remote {
+                code: "session/not-found".to_owned(),
+                message: "session missing".to_owned(),
+                details: json!({}),
+            }),
+        };
+        assert_eq!(
+            not_found_client.classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::SessionNotFound)
+        );
+        assert!(not_found_client.is_terminal());
+
+        let clean_close = TransportEvent::Closed { reason: None };
+        assert_eq!(
+            clean_close.closed_disposition(),
+            Some(TransportErrorDisposition::RetryTransient)
+        );
+        assert_eq!(clean_close.closed_user_message(), None);
+
+        let auth_close = TransportEvent::Closed {
+            reason: Some(ClientError::Authentication {
+                status: reqwest::StatusCode::UNAUTHORIZED,
+            }),
+        };
+        assert_eq!(
+            auth_close.closed_disposition(),
+            Some(TransportErrorDisposition::RediscoverHost)
+        );
+        assert!(
+            auth_close
+                .closed_user_message()
+                .expect("user message")
+                .contains("rediscovering")
+        );
+
+        let terminal_close = TransportEvent::Closed {
+            reason: Some(ClientError::Protocol("bad frame secret")),
+        };
+        assert_eq!(
+            terminal_close.closed_disposition(),
+            Some(TransportErrorDisposition::Terminal(
+                TerminalErrorKind::ProtocolError
+            ))
+        );
+        assert!(
+            !terminal_close
+                .closed_user_message()
+                .expect("user message")
+                .contains("bad frame secret")
+        );
+
+        let connected = TransportEvent::Connected {
+            client_id: "c1".to_owned(),
+        };
+        assert_eq!(connected.closed_disposition(), None);
+        assert_eq!(connected.closed_user_message(), None);
+    }
+
+    struct ScriptedStateStream {
+        frames: VecDeque<ClientResult<Option<SessionStateSnapshot>>>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl StateObserveStream for ScriptedStateStream {
+        async fn next(&mut self) -> ClientResult<Option<SessionStateSnapshot>> {
+            match self.frames.pop_front() {
+                Some(frame) => frame,
+                None => std::future::pending().await,
+            }
+        }
+
+        fn cancel(&mut self) {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct StateCommands {
+        state: Arc<Mutex<FakeState>>,
+        observe_result: Arc<Mutex<Option<ClientResult<ScriptedStateStream>>>>,
+        update_queue_error: Option<ClientError>,
+    }
+
+    impl SessionCommands for StateCommands {
+        type JobList = PendingJobList;
+        type JobFollow = PendingJobFollow;
+        type StateStream = ScriptedStateStream;
+
+        async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
+            std::future::pending().await
+        }
+
+        async fn open_job_list(&self, _session_id: &str) -> ClientResult<PendingJobList> {
+            std::future::pending().await
+        }
+
+        async fn open_job_follow(
+            &self,
+            _session_id: Option<&str>,
+            _job_id: &str,
+            _from: Option<u64>,
+        ) -> ClientResult<PendingJobFollow> {
+            std::future::pending().await
+        }
+
+        fn observe_state(
+            &self,
+            session_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<ScriptedStateStream>> + Send {
+            self.state
+                .lock()
+                .expect("state")
+                .calls
+                .push(format!("observe-state:{session_id}"));
+            let result = self
+                .observe_result
+                .lock()
+                .expect("observe result")
+                .take()
+                .unwrap_or_else(|| Err(ClientError::Protocol("no scripted state stream")));
+            std::future::ready(result)
+        }
+
+        fn kill_job(
+            &self,
+            _session_id: &str,
+            _job_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<JobKillOutcome>> + Send {
+            std::future::ready(Ok(JobKillOutcome::Requested))
+        }
+
+        fn select_model(
+            &self,
+            _session_id: &str,
+            selection: &ModelSelection,
+        ) -> impl std::future::Future<Output = ClientResult<ModelSelection>> + Send {
+            self.state
+                .lock()
+                .expect("state")
+                .calls
+                .push(format!("select-model:{}", selection.route.model));
+            std::future::ready(Ok(selection.clone()))
+        }
+
+        fn prompt(
+            &self,
+            _session_id: &str,
+            request_id: &str,
+            _text: &str,
+            mode: PromptMode,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            self.state
+                .lock()
+                .expect("state")
+                .calls
+                .push(format!("prompt:{request_id}:{}", mode.as_str()));
+            std::future::ready(Ok(()))
+        }
+
+        fn update_queue(
+            &self,
+            _session_id: &str,
+            item_id: &str,
+            _action: QueueUpdateAction,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            self.state
+                .lock()
+                .expect("state")
+                .calls
+                .push(format!("update-queue:{item_id}"));
+            let error = self.update_queue_error.as_ref().map(|err| match err {
+                ClientError::Remote {
+                    code,
+                    message,
+                    details,
+                } => ClientError::Remote {
+                    code: code.clone(),
+                    message: message.clone(),
+                    details: details.clone(),
+                },
+                _ => ClientError::Protocol("scripted queue error"),
+            });
+            std::future::ready(match error {
+                Some(err) => Err(err),
+                None => Ok(()),
+            })
+        }
+
+        fn answer(
+            &self,
+            _request: &ApprovalRequest,
+            _outcome: ApprovalOutcome,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn answer_user_question(
+            &self,
+            _request: &UserQuestionRequest,
+            _outcome: &UserQuestionOutcome,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn cancel(
+            &self,
+            session_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            self.state
+                .lock()
+                .expect("state")
+                .calls
+                .push(format!("cancel:{session_id}"));
+            std::future::ready(Ok(()))
+        }
+
+        fn git_diff(
+            &self,
+            _project_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<String>> + Send {
+            std::future::ready(Ok(String::new()))
+        }
+
+        fn session_page(
+            &self,
+            _session_id: &str,
+            through_seq: i64,
+            _before_seq: Option<i64>,
+        ) -> impl std::future::Future<Output = ClientResult<Value>> + Send {
+            std::future::ready(Ok(
+                json!({ "cursor": through_seq, "hasMore": false, "records": [] }),
+            ))
+        }
+
+        fn close(self) -> impl std::future::Future<Output = ()> + Send {
+            self.state.lock().expect("state").closed = true;
+            std::future::ready(())
+        }
+    }
+
+    async fn recv_event(
+        events: &mut mpsc::Receiver<TransportEvent>,
+        label: &str,
+    ) -> TransportEvent {
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect(label)
+            .expect("event channel open")
+    }
+
+    fn spawn_state_worker(
+        commands: StateCommands,
+        event_capacity: usize,
+    ) -> (
+        mpsc::Sender<TransportCommand>,
+        mpsc::Receiver<TransportEvent>,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (command_sender, command_receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let (_refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (_job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
+        let (outbox, events, _wake) = outbox_channels(event_capacity);
+        let (close_sender, close) = watch::channel(false);
+        let worker = tokio::spawn(run_worker(
+            commands,
+            "session-1".to_owned(),
+            command_receiver,
+            refresh_rx,
+            None,
+            job_follow_rx,
+            outbox,
+            close,
+        ));
+        (command_sender, events, close_sender, worker)
+    }
+
+    #[tokio::test]
+    async fn observe_state_streams_snapshots_and_isolates_errors_while_commands_continue() {
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let snapshot = SessionStateSnapshot {
+            cursor: 3,
+            active: true,
+            running: false,
+            queue: Some(vec![crate::client::SessionQueuedItem {
+                id: "item-1".to_owned(),
+                placement: crate::client::QueuePlacement::Queued,
+                rpc_id: Some("metis:dev:1".to_owned()),
+                content: vec![json!({ "type": "text", "text": "queued prompt" })],
+            }]),
+            pending_input: Vec::new(),
+        };
+        let stream = ScriptedStateStream {
+            frames: VecDeque::from([
+                Ok(Some(snapshot.clone())),
+                Err(ClientError::Protocol("transient observeState failure")),
+            ]),
+            cancelled: Arc::clone(&cancelled),
+        };
+        let commands = StateCommands {
+            state: Arc::clone(&state),
+            observe_result: Arc::new(Mutex::new(Some(Ok(stream)))),
+            update_queue_error: Some(ClientError::Remote {
+                code: "session/queue-item-not-found".to_owned(),
+                message: "queued item is no longer pending".to_owned(),
+                details: json!({ "itemId": "item-1" }),
+            }),
+        };
+        let (command_sender, mut events, close_sender, worker) = spawn_state_worker(commands, 8);
+
+        let first = recv_event(&mut events, "first observeState event").await;
+        assert!(matches!(first, TransportEvent::StateObserved(s) if s == snapshot));
+        let second = recv_event(&mut events, "observeState status event").await;
+        assert!(matches!(
+            second,
+            TransportEvent::StateObserveStatus {
+                error: Some(ClientError::Protocol(_))
+            }
+        ));
+        assert!(cancelled.load(Ordering::SeqCst));
+
+        // Even after observeState fails, select_model, steer prompt, and update_queue still work.
+        let selection = ModelSelection {
+            route: crate::client::ModelRoute {
+                provider: "deepseek-official".to_owned(),
+                model: "deepseek-reasoner".to_owned(),
+            },
+            effort: Some("high".to_owned()),
+        };
+        command_sender
+            .send(TransportCommand::SelectModel {
+                selection: selection.clone(),
+            })
+            .await
+            .expect("send select_model");
+        command_sender
+            .send(TransportCommand::Prompt {
+                request_id: "steer-1".to_owned(),
+                text: "pivot".to_owned(),
+                mode: PromptMode::Steer,
+            })
+            .await
+            .expect("send steer prompt");
+        command_sender
+            .send(TransportCommand::UpdateQueue {
+                item_id: "item-1".to_owned(),
+                action: QueueUpdateAction::Edit {
+                    text: "edited".to_owned(),
+                },
+            })
+            .await
+            .expect("send update_queue");
+
+        let selected_evt = recv_event(&mut events, "ModelSelected").await;
+        assert!(matches!(selected_evt, TransportEvent::ModelSelected(s) if s == selection));
+        let prompt_evt = recv_event(&mut events, "PromptAccepted").await;
+        assert!(matches!(
+            prompt_evt,
+            TransportEvent::PromptAccepted { ref request_id } if request_id == "steer-1"
+        ));
+        let queue_evt = recv_event(&mut events, "QueueUpdateFailed").await;
+        assert!(matches!(
+            queue_evt,
+            TransportEvent::QueueUpdateFailed {
+                ref item_id,
+                error: ClientError::Remote { ref code, .. }
+            } if item_id == "item-1" && code == "session/queue-item-not-found"
+        ));
+
+        let _ = close_sender.send(true);
+        worker.await.expect("worker finishes cleanly");
+        assert!(state.lock().expect("state").closed);
+    }
+
+    #[tokio::test]
+    async fn cancel_and_clear_queue_runs_sequentially_for_large_queues_and_ignores_not_found() {
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let commands = StateCommands {
+            state: Arc::clone(&state),
+            observe_result: Arc::new(Mutex::new(None)),
+            update_queue_error: None,
+        };
+        let (command_sender, mut events, close_sender, worker) = spawn_state_worker(commands, 32);
+        let _ = recv_event(&mut events, "observeState initial failure").await;
+
+        let item_ids: Vec<String> = (0..20).map(|idx| format!("queued-{idx}")).collect();
+        command_sender
+            .try_send(TransportCommand::CancelAndClearQueue {
+                item_ids: item_ids.clone(),
+            })
+            .expect("single CancelAndClearQueue command fits in bounded queue");
+
+        let mut updated = Vec::new();
+        for _ in 0..item_ids.len() {
+            match recv_event(&mut events, "QueueUpdated").await {
+                TransportEvent::QueueUpdated { item_id } => updated.push(item_id),
+                other => panic!("expected QueueUpdated, got {other:?}"),
+            }
+        }
+        assert_eq!(updated, item_ids);
+
+        let calls = state.lock().expect("state").calls.clone();
+        assert_eq!(calls[1], "cancel:session-1");
+        assert_eq!(calls[2], "update-queue:queued-0");
+        assert_eq!(calls[21], "update-queue:queued-19");
+
+        let _ = close_sender.send(true);
+        worker.await.expect("worker finishes cleanly");
+
+        // Verify `session/queue-item-not-found` is silently tolerated without emitting failures.
+        let missing_state = Arc::new(Mutex::new(FakeState::default()));
+        let missing_commands = StateCommands {
+            state: Arc::clone(&missing_state),
+            observe_result: Arc::new(Mutex::new(None)),
+            update_queue_error: Some(ClientError::Remote {
+                code: "session/queue-item-not-found".to_owned(),
+                message: "already removed".to_owned(),
+                details: json!({}),
+            }),
+        };
+        let (tx, mut rx, close_tx, handle) = spawn_state_worker(missing_commands, 8);
+        let _ = recv_event(&mut rx, "observeState initial failure").await;
+        tx.send(TransportCommand::CancelAndClearQueue {
+            item_ids: vec!["gone-1".to_owned(), "gone-2".to_owned()],
+        })
+        .await
+        .expect("send CancelAndClearQueue");
+        tx.send(TransportCommand::Prompt {
+            request_id: "after-clear".to_owned(),
+            text: "ok".to_owned(),
+            mode: PromptMode::Queue,
+        })
+        .await
+        .expect("send follow-up prompt");
+        let evt = recv_event(&mut rx, "PromptAccepted after ignored not-found").await;
+        assert!(matches!(
+            evt,
+            TransportEvent::PromptAccepted { ref request_id } if request_id == "after-clear"
+        ));
+        let _ = close_tx.send(true);
+        handle.await.expect("second worker finishes cleanly");
     }
 }

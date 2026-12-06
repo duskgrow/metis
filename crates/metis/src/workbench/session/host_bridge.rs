@@ -7,14 +7,16 @@ use std::{collections::VecDeque, rc::Rc};
 use metis::{
     client::{
         ApprovalOutcome, CatalogModel, CatalogProviderFailure, ClientError, ClientResult,
-        HostEvent, ModelCatalog, ModelSelection, UserQuestionOutcome,
+        HostEvent, ModelCatalog, ModelSelection, PromptMode, QueueUpdateAction, SessionQueuedItem,
+        SessionStateSnapshot, TerminalErrorKind, TransportErrorDisposition, UserQuestionOutcome,
     },
     session_transport::{TransportCommand, TransportEvent},
 };
 use tokio::sync::mpsc;
 
 use super::{
-    ConnectionState, EffectResult, SessionIntent, SessionKey, SessionProjection,
+    ConnectionState, EffectResult, QueueItemProjection, SessionIntent, SessionKey,
+    SessionProjection,
     host_projection::{
         HostSessionReducer, JobOutputProjection, SessionJobsProjection, UserQuestionProjection,
     },
@@ -38,9 +40,53 @@ pub(super) struct PromptReceipt {
     pub(super) accepted: bool,
 }
 
+/// Structured failure from `session/updateQueue` so Composer UI can recover
+/// edited drafts when the item was claimed or removed (`session/queue-item-not-found`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct QueueUpdateError {
+    pub(super) session: SessionKey,
+    pub(super) item_id: String,
+    pub(super) remote_code: Option<String>,
+    pub(super) message: String,
+}
+
+impl QueueUpdateError {
+    pub(super) fn is_item_not_found(&self) -> bool {
+        self.remote_code.as_deref() == Some("session/queue-item-not-found")
+    }
+}
+
+/// UI-facing upward-history pagination state derived from `HostSessionReducer`
+/// and the bridge's in-flight request/error tracking.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct HistoryPaginationView {
+    pub(super) can_load_older: bool,
+    pub(super) loading_older: bool,
+    pub(super) reached_visible_limit: bool,
+    pub(super) older_error: Option<String>,
+}
+
+impl HistoryPaginationView {
+    pub(super) fn is_visible(&self) -> bool {
+        self.can_load_older
+            || self.loading_older
+            || self.older_error.is_some()
+            || self.reached_visible_limit
+    }
+}
+
+/// Correlates an asynchronous `session/page` request with the bridge generation
+/// and single-flight slot that started it so stale replies are discarded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct OlderPageTicket {
+    pub(super) generation: u64,
+    pub(super) request_id: u64,
+    pub(super) through_seq: i64,
+    pub(super) before_seq: i64,
+}
+
 struct PendingPrompt {
     request_id: String,
-    admitted_through: Option<i64>,
 }
 
 #[derive(Default)]
@@ -51,6 +97,10 @@ enum CatalogState {
     Ready {
         models: Rc<Vec<CatalogModel>>,
         default_selection: Option<ModelSelection>,
+        /// Set only when the Host's configured `catalog.default` is unavailable and
+        /// the client fell back to another catalog model; materialized on first prompt
+        /// if the Session still has no Host `modelSelection`.
+        fallback_selection: Option<ModelSelection>,
         failures: Rc<Vec<CatalogProviderFailure>>,
     },
 }
@@ -70,11 +120,15 @@ pub(super) struct HostSessionBridge {
     commands: mpsc::Sender<TransportCommand>,
     events: mpsc::Receiver<TransportEvent>,
     link: LinkState,
+    close_disposition: Option<TransportErrorDisposition>,
+    close_message: Option<String>,
     generation: u64,
-    prompt_counter: u64,
     follow_counter: u64,
     pending_prompt: Option<PendingPrompt>,
     prompt_receipt: Option<PromptReceipt>,
+    observed_state: Option<SessionStateSnapshot>,
+    observed_queue: Vec<SessionQueuedItem>,
+    queue_update_error: Option<QueueUpdateError>,
     catalog: CatalogState,
     has_snapshot: bool,
 
@@ -83,6 +137,9 @@ pub(super) struct HostSessionBridge {
     cancel_failed: bool,
     pending_git_diff: Option<u64>,
     git_diff_result: Option<GitDiffResult>,
+    older_page_counter: u64,
+    pending_older_page: Option<OlderPageTicket>,
+    older_page_error: Option<String>,
 }
 
 impl HostSessionBridge {
@@ -100,11 +157,15 @@ impl HostSessionBridge {
             commands,
             events,
             link: LinkState::Connecting,
+            close_disposition: None,
+            close_message: None,
             generation: previous_generation,
-            prompt_counter: 0,
             follow_counter: 0,
             pending_prompt: None,
             prompt_receipt: None,
+            observed_state: None,
+            observed_queue: Vec::new(),
+            queue_update_error: None,
             catalog: CatalogState::Unavailable,
             has_snapshot: false,
 
@@ -113,6 +174,9 @@ impl HostSessionBridge {
             cancel_failed: false,
             pending_git_diff: None,
             git_diff_result: None,
+            older_page_counter: 0,
+            pending_older_page: None,
+            older_page_error: None,
         }
     }
 
@@ -156,6 +220,16 @@ impl HostSessionBridge {
         session.project_title.clone_from(&self.project_title);
         session.loading_models = matches!(self.catalog, CatalogState::Loading);
         session.prompt_pending = self.pending_prompt.is_some();
+        if self.observed_state.is_some() {
+            session.queue = self
+                .observed_queue
+                .iter()
+                .map(|item| QueueItemProjection {
+                    id: item.id.clone(),
+                    text: item.text(),
+                })
+                .collect();
+        }
         Some(session)
     }
 
@@ -204,6 +278,22 @@ impl HostSessionBridge {
         );
     }
 
+    pub(super) fn note_terminal_error(&mut self, message: String) {
+        self.push_notice(message);
+    }
+
+    pub(super) fn close_disposition(&self) -> Option<TransportErrorDisposition> {
+        self.close_disposition
+    }
+
+    pub(super) fn close_message(&self) -> Option<&str> {
+        self.close_message.as_deref()
+    }
+
+    pub(super) fn project_title(&self) -> &str {
+        &self.project_title
+    }
+
     /// Reports that the last stop request failed, so the UI can re-enable Stop.
     pub(super) fn take_cancel_failed(&mut self) -> bool {
         std::mem::take(&mut self.cancel_failed)
@@ -217,12 +307,212 @@ impl HostSessionBridge {
         self.prompt_receipt.take()
     }
 
+    /// Take the latest `session/updateQueue` failure, including `session/queue-item-not-found`
+    /// classification for Composer draft recovery.
+    pub(super) fn take_queue_update_error(&mut self) -> Option<QueueUpdateError> {
+        self.queue_update_error.take()
+    }
+
+    /// Latest Host-observed queue items from `session/observeState`.
+    pub(super) fn host_queue(&self) -> &[SessionQueuedItem] {
+        &self.observed_queue
+    }
+
+    /// True when the Host reports an active, non-running Agent with pending inbox
+    /// items (e.g. after `session/cancel` with `keepInbox: true` or recovery).
+    pub(super) fn host_queue_paused(&self) -> bool {
+        self.observed_state
+            .as_ref()
+            .is_some_and(|state| state.active && !state.running && !self.observed_queue.is_empty())
+    }
+
+    /// Latest complete passive Session state snapshot from `session/observeState`.
+    pub(super) fn observed_state(&self) -> Option<&SessionStateSnapshot> {
+        self.observed_state.as_ref()
+    }
+
+    /// Update the Session's shared model selection via `session/selectModel`.
+    pub(super) fn select_model(&mut self, selection: ModelSelection) -> EffectResult {
+        if self.link != LinkState::Online || !self.has_snapshot {
+            return EffectResult::Unavailable;
+        }
+        let CatalogState::Ready { models, .. } = &self.catalog else {
+            return EffectResult::Unavailable;
+        };
+        if !models.iter().any(|model| model.supports(&selection)) {
+            return EffectResult::Unavailable;
+        }
+        if self
+            .commands
+            .try_send(TransportCommand::SelectModel { selection })
+            .is_err()
+        {
+            return EffectResult::Unavailable;
+        }
+        if let CatalogState::Ready {
+            fallback_selection, ..
+        } = &mut self.catalog
+        {
+            *fallback_selection = None;
+        }
+        EffectResult::Recorded
+    }
+
+    /// Submit a prompt directly via native `session/prompt` with explicit `mode`
+    /// (`Queue` or `Steer`) and caller-owned `request_id`.
+    pub(super) fn prompt_with_mode(
+        &mut self,
+        request_id: String,
+        text: String,
+        mode: PromptMode,
+    ) -> EffectResult {
+        if self.link != LinkState::Online
+            || !self.has_snapshot
+            || self.pending_prompt.is_some()
+            || text.trim().is_empty()
+            || request_id.trim().is_empty()
+        {
+            return EffectResult::Unavailable;
+        }
+        // If the Session has no authoritative Host modelSelection and the Host's
+        // configured default is unavailable, materialize the displayed fallback
+        // model on the Host right before submitting the prompt.
+        let fallback_to_apply = if self.reducer.projection().initial_selection.is_none()
+            && let CatalogState::Ready {
+                fallback_selection: Some(fallback),
+                ..
+            } = &self.catalog
+        {
+            Some(fallback.clone())
+        } else {
+            None
+        };
+        if let Some(selection) = fallback_to_apply {
+            if self
+                .commands
+                .try_send(TransportCommand::SelectModel { selection })
+                .is_err()
+            {
+                return EffectResult::Unavailable;
+            }
+            if let CatalogState::Ready {
+                fallback_selection, ..
+            } = &mut self.catalog
+            {
+                *fallback_selection = None;
+            }
+        }
+        if self
+            .commands
+            .try_send(TransportCommand::Prompt {
+                request_id: request_id.clone(),
+                text,
+                mode,
+            })
+            .is_err()
+        {
+            return EffectResult::Unavailable;
+        }
+        self.pending_prompt = Some(PendingPrompt { request_id });
+        self.dirty = true;
+        EffectResult::PromptSubmitted
+    }
+
+    /// Mutate a pending Host queue item (`Edit`, `Remove`, or `Steer`) via `session/updateQueue`.
+    pub(super) fn update_queue(
+        &mut self,
+        item_id: String,
+        action: QueueUpdateAction,
+    ) -> EffectResult {
+        if self.link != LinkState::Online || !self.has_snapshot || item_id.trim().is_empty() {
+            return EffectResult::Unavailable;
+        }
+        if let QueueUpdateAction::Edit { text } = &action
+            && text.trim().is_empty()
+        {
+            return EffectResult::Unavailable;
+        }
+        self.commands
+            .try_send(TransportCommand::UpdateQueue { item_id, action })
+            .map_or(EffectResult::Unavailable, |()| EffectResult::Recorded)
+    }
+
     pub(super) fn has_snapshot(&self) -> bool {
         self.has_snapshot
     }
 
     pub(super) fn has_terminated(&self) -> bool {
         self.link == LinkState::Terminated
+    }
+
+    /// Snapshot of upward-history pagination state for Timeline UI rendering.
+    pub(super) fn history_pagination(&self) -> HistoryPaginationView {
+        let state = self.reducer.pagination_state();
+        let online_ready = self.link == LinkState::Online && self.has_snapshot;
+        let loading_older = self.pending_older_page.is_some();
+        let reached_visible_limit =
+            self.has_snapshot && state.reached_visible_limit && state.has_more;
+        let can_load_older =
+            online_ready && !loading_older && self.reducer.next_page_request().is_some();
+        HistoryPaginationView {
+            can_load_older,
+            loading_older,
+            reached_visible_limit,
+            older_error: self.older_page_error.clone(),
+        }
+    }
+
+    /// Reserve the single in-flight older-page slot (`STA-03`) and return the
+    /// `(through_seq, before_seq)` request parameters when eligible.
+    pub(super) fn begin_older_page_request(&mut self) -> Option<OlderPageTicket> {
+        if self.link != LinkState::Online || !self.has_snapshot || self.pending_older_page.is_some()
+        {
+            return None;
+        }
+        let (through_seq, before_seq) = self.reducer.next_page_request()?;
+        self.older_page_counter = self.older_page_counter.wrapping_add(1);
+        let ticket = OlderPageTicket {
+            generation: self.generation,
+            request_id: self.older_page_counter,
+            through_seq,
+            before_seq,
+        };
+        self.pending_older_page = Some(ticket);
+        self.older_page_error = None;
+        self.dirty = true;
+        Some(ticket)
+    }
+
+    /// Apply or discard one completed `session/page` reply. Returns `true` when
+    /// the reply matched the active generation/ticket and updated bridge state.
+    pub(super) fn finish_older_page_request(
+        &mut self,
+        ticket: OlderPageTicket,
+        result: ClientResult<serde_json::Value>,
+    ) -> bool {
+        if self.link != LinkState::Online
+            || !self.has_snapshot
+            || self.generation != ticket.generation
+            || self.pending_older_page != Some(ticket)
+        {
+            return false;
+        }
+        self.pending_older_page = None;
+        match result {
+            Ok(page) => match self.reducer.apply_older_page(&page) {
+                Ok(_) => {
+                    self.older_page_error = None;
+                }
+                Err(error) => {
+                    self.older_page_error = Some(older_page_error_copy(&error));
+                }
+            },
+            Err(error) => {
+                self.older_page_error = Some(older_page_error_copy(&error));
+            }
+        }
+        self.dirty = true;
+        true
     }
 
     /// Return the current visible user question (live blocking or undismissed terminal card).
@@ -413,19 +703,28 @@ impl HostSessionBridge {
         self.reducer.cursor()
     }
 
+    fn apply_connected(&mut self, client_id: String) {
+        self.pending_git_diff = None;
+        self.git_diff_result = None;
+        self.pending_older_page = None;
+        self.older_page_error = None;
+        self.observed_state = None;
+        self.observed_queue.clear();
+        self.queue_update_error = None;
+        self.finish_unacknowledged_prompt();
+        self.catalog = CatalogState::Loading;
+        self.has_snapshot = false;
+        self.close_disposition = None;
+        self.close_message = None;
+        self.generation += 1;
+        self.reducer.replace_generation(self.generation, client_id);
+        self.link = LinkState::Online;
+        self.dirty = true;
+    }
+
     fn apply(&mut self, event: TransportEvent) {
         match event {
-            TransportEvent::Connected { client_id } => {
-                self.pending_git_diff = None;
-                self.git_diff_result = None;
-                self.finish_unacknowledged_prompt();
-                self.catalog = CatalogState::Loading;
-                self.has_snapshot = false;
-                self.generation += 1;
-                self.reducer.replace_generation(self.generation, client_id);
-                self.link = LinkState::Online;
-                self.dirty = true;
-            }
+            TransportEvent::Connected { client_id } => self.apply_connected(client_id),
             TransportEvent::FollowFrame(frame) => self.apply_follow_frame(&frame),
             TransportEvent::Host(event) => {
                 if self.link != LinkState::Online {
@@ -458,27 +757,47 @@ impl HostSessionBridge {
             | TransportEvent::JobFollowFrame { .. }
             | TransportEvent::JobFollowEnded { .. }
             | TransportEvent::JobKillResult { .. } => self.apply_job_event(event),
-            TransportEvent::PromptAccepted {
-                request_id,
-                admitted_through,
-            } => {
-                if let Some(prompt) = &mut self.pending_prompt
-                    && prompt.request_id == request_id
+            TransportEvent::StateObserved(snapshot) => {
+                if self.link != LinkState::Online {
+                    return;
+                }
+                self.observed_queue = snapshot.queue.clone().unwrap_or_default();
+                self.observed_state = Some(snapshot);
+                self.dirty = true;
+            }
+            TransportEvent::StateObserveStatus { error } => {
+                if self.link != LinkState::Online {
+                    return;
+                }
+                if let Some(error) = error {
+                    self.push_notice(format!("Host Session state observation stopped: {error}"));
+                }
+                self.dirty = true;
+            }
+            TransportEvent::ModelSelected(_) => {
+                // Authoritative modelSelection arrives via `session/follow` projection updates.
+                self.dirty = true;
+            }
+            TransportEvent::PromptAccepted { request_id } => {
+                if self
+                    .pending_prompt
+                    .as_ref()
+                    .is_some_and(|prompt| prompt.request_id == request_id)
                 {
+                    self.pending_prompt = None;
                     self.prompt_receipt = Some(PromptReceipt {
                         session: self.session.clone(),
                         request_id,
                         accepted: true,
                     });
-                    prompt.admitted_through = admitted_through;
-                    if admitted_through.is_none() {
-                        // The Host recognized a retry without admitting new work.
-                        self.pending_prompt = None;
-                    } else {
-                        self.release_completed_prompt();
-                    }
                     self.dirty = true;
                 }
+            }
+            TransportEvent::QueueUpdated { .. } => {
+                self.dirty = true;
+            }
+            TransportEvent::QueueUpdateFailed { item_id, error } => {
+                self.apply_queue_update_failed(item_id, &error);
             }
             TransportEvent::UserQuestionAnswered { event_id } => {
                 if self.reducer.complete_user_question(&event_id) {
@@ -496,21 +815,51 @@ impl HostSessionBridge {
                     self.git_diff_result = Some(GitDiffResult { request_id, result });
                 }
             }
-            TransportEvent::Closed { reason } => {
-                self.pending_git_diff = None;
-                self.finish_unacknowledged_prompt();
-                self.reducer.mark_user_questions_offline();
-                self.reducer.mark_jobs_offline();
-                if matches!(self.catalog, CatalogState::Loading) {
-                    self.catalog = CatalogState::Unavailable;
-                }
-                self.link = LinkState::Terminated;
-                self.dirty = true;
-                if let Some(error) = reason {
-                    self.push_notice(format!("Host connection closed: {error}"));
-                }
+            event @ TransportEvent::Closed { .. } => {
+                self.apply_closed(&event);
             }
         }
+    }
+
+    fn apply_closed(&mut self, event: &TransportEvent) {
+        let disposition = event.closed_disposition();
+        let user_message = event.closed_user_message();
+        self.pending_git_diff = None;
+        self.pending_older_page = None;
+        self.older_page_error = None;
+        self.finish_unacknowledged_prompt();
+        self.reducer.mark_user_questions_offline();
+        self.reducer.mark_jobs_offline();
+        if matches!(self.catalog, CatalogState::Loading) {
+            self.catalog = CatalogState::Unavailable;
+        }
+        self.link = LinkState::Terminated;
+        self.close_disposition = disposition;
+        self.close_message.clone_from(&user_message);
+        self.dirty = true;
+        if let Some(message) = user_message {
+            self.push_notice(message);
+        }
+    }
+
+    fn apply_queue_update_failed(&mut self, item_id: String, error: &ClientError) {
+        let remote_code = match error {
+            ClientError::Remote { code, .. } => Some(code.clone()),
+            _ => None,
+        };
+        let is_not_found = remote_code.as_deref() == Some("session/queue-item-not-found");
+        self.queue_update_error = Some(QueueUpdateError {
+            session: self.session.clone(),
+            item_id,
+            remote_code,
+            message: error.to_string(),
+        });
+        if !is_not_found {
+            self.push_notice(format!(
+                "Could not update queued message on the Host: {error}"
+            ));
+        }
+        self.dirty = true;
     }
 
     fn apply_job_event(&mut self, event: TransportEvent) {
@@ -603,12 +952,25 @@ impl HostSessionBridge {
         self.dirty = true;
         match self.reducer.apply(frame) {
             Ok(()) => {
-                self.has_snapshot |= frame["type"] == "snapshot";
-                self.release_completed_prompt();
+                if frame["type"] == "snapshot" {
+                    self.has_snapshot = true;
+                    // A fresh snapshot resets the journal pagination anchor.
+                    self.pending_older_page = None;
+                    self.older_page_error = None;
+                }
             }
             Err(error) => {
                 self.link = LinkState::Terminated;
+                self.close_disposition = Some(TransportErrorDisposition::Terminal(
+                    TerminalErrorKind::ProtocolError,
+                ));
+                self.close_message = Some(
+                    "The Host sent an invalid Session history frame; automatic reconnect was stopped."
+                        .to_owned(),
+                );
                 self.pending_git_diff = None;
+                self.pending_older_page = None;
+                self.older_page_error = None;
                 self.finish_unacknowledged_prompt();
                 self.reducer.mark_user_questions_offline();
                 self.reducer.mark_jobs_offline();
@@ -635,10 +997,12 @@ impl HostSessionBridge {
                             .to_owned(),
                     );
                 }
-                let default_selection = resolve_catalog_default(&catalog);
+                let (default_selection, used_fallback) = resolve_catalog_default(&catalog);
+                let fallback_selection = used_fallback.then(|| default_selection.clone()).flatten();
                 self.catalog = CatalogState::Ready {
                     models: Rc::new(catalog.models),
                     default_selection,
+                    fallback_selection,
                     failures: Rc::new(catalog.failures),
                 };
             }
@@ -650,9 +1014,7 @@ impl HostSessionBridge {
     }
 
     fn finish_unacknowledged_prompt(&mut self) {
-        if let Some(prompt) = self.pending_prompt.take()
-            && prompt.admitted_through.is_none()
-        {
+        if let Some(prompt) = self.pending_prompt.take() {
             self.prompt_receipt = Some(PromptReceipt {
                 session: self.session.clone(),
                 request_id: prompt.request_id,
@@ -661,17 +1023,29 @@ impl HostSessionBridge {
         }
     }
 
-    fn release_completed_prompt(&mut self) {
-        // A short turn can finish before the RPC receipt reaches the UI. Compare
-        // its journal position to the cut sampled by the Host at admission.
-        let admission = self
-            .pending_prompt
-            .as_ref()
-            .and_then(|prompt| prompt.admitted_through);
-        if let Some(cut) = admission
-            && self.reducer.turn_end_seq().is_some_and(|seq| seq > cut)
-        {
-            self.pending_prompt = None;
+    fn record_cancel(&mut self, item_ids: Vec<String>) -> EffectResult {
+        let item_ids: Vec<String> = item_ids
+            .into_iter()
+            .filter(|item_id| !item_id.trim().is_empty())
+            .collect();
+        let command = if item_ids.is_empty() {
+            TransportCommand::Cancel
+        } else {
+            TransportCommand::CancelAndClearQueue { item_ids }
+        };
+        let is_clear_queue = matches!(command, TransportCommand::CancelAndClearQueue { .. });
+        match self.commands.try_send(command) {
+            Ok(()) => EffectResult::Recorded,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if is_clear_queue {
+                    self.push_notice(
+                        "Could not stop the active turn and clear queued messages because the Host command queue is busy. Try again."
+                            .to_owned(),
+                    );
+                }
+                EffectResult::Unavailable
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => EffectResult::Unavailable,
         }
     }
 
@@ -680,47 +1054,66 @@ impl HostSessionBridge {
             return EffectResult::Unavailable;
         }
         let command = match intent {
-            // A queued item is a client-local record: the Composer owns the
-            // queue and the Host learns about the prompt only when a later
-            // step dispatches it as a Send.
-            SessionIntent::Queue { session, .. } => {
-                if session != self.session {
-                    return EffectResult::Unavailable;
-                }
-                return EffectResult::Recorded;
+            SessionIntent::SelectModel {
+                session,
+                generation,
+                selection,
+            } if session == self.session && generation == self.generation => {
+                return self.select_model(selection);
             }
             SessionIntent::Send {
                 session,
                 generation,
+                request_id,
                 text,
-                selection,
-                retry_id,
-            } => {
-                if session != self.session || generation != self.generation {
+                mode,
+            } if session == self.session && generation == self.generation => {
+                if !matches!(self.catalog, CatalogState::Ready { ref models, .. } if !models.is_empty())
+                {
                     return EffectResult::Unavailable;
                 }
-                return self.record_prompt(text, selection, retry_id);
+                return self.prompt_with_mode(request_id, text, mode);
             }
-            SessionIntent::GitDiff { request_id, origin } => {
-                if origin != self.session {
-                    return EffectResult::Unavailable;
-                }
-                TransportCommand::GitDiff {
-                    request_id,
-                    project_id: self.session.worktree.project.project_id.clone(),
-                }
+            SessionIntent::EditQueued {
+                session,
+                generation,
+                item_id,
+                text,
+            } if session == self.session && generation == self.generation => {
+                return self.update_queue(item_id, QueueUpdateAction::Edit { text });
+            }
+            SessionIntent::RemoveQueued {
+                session,
+                generation,
+                item_id,
+            } if session == self.session && generation == self.generation => {
+                return self.update_queue(item_id, QueueUpdateAction::Remove);
+            }
+            SessionIntent::SteerQueued {
+                session,
+                generation,
+                item_id,
+            } if session == self.session && generation == self.generation => {
+                return self.update_queue(item_id, QueueUpdateAction::Steer);
             }
             SessionIntent::Cancel {
                 session,
                 generation,
-            } => {
-                if session != self.session || generation != self.generation {
-                    return EffectResult::Unavailable;
+            } if session == self.session && generation == self.generation => {
+                return self.record_cancel(Vec::new());
+            }
+            SessionIntent::CancelAndClearQueue {
+                session,
+                generation,
+                item_ids,
+            } if session == self.session && generation == self.generation => {
+                return self.record_cancel(item_ids);
+            }
+            SessionIntent::GitDiff { request_id, origin } if origin == self.session => {
+                TransportCommand::GitDiff {
+                    request_id,
+                    project_id: self.session.worktree.project.project_id.clone(),
                 }
-                return self
-                    .commands
-                    .try_send(TransportCommand::Cancel)
-                    .map_or(EffectResult::Unavailable, |()| EffectResult::Recorded);
             }
             SessionIntent::Approval {
                 call,
@@ -739,6 +1132,7 @@ impl HostSessionBridge {
                     },
                 }
             }
+            _ => return EffectResult::Unavailable,
         };
         let diff_request = match &command {
             TransportCommand::GitDiff { request_id, .. } => Some(*request_id),
@@ -752,50 +1146,6 @@ impl HostSessionBridge {
             self.git_diff_result = None;
         }
         EffectResult::Recorded
-    }
-
-    fn record_prompt(
-        &mut self,
-        text: String,
-        selection: ModelSelection,
-        retry_id: Option<String>,
-    ) -> EffectResult {
-        let CatalogState::Ready { models, .. } = &self.catalog else {
-            return EffectResult::Unavailable;
-        };
-        if !self.has_snapshot
-            || self.pending_prompt.is_some()
-            || !self.reducer.prompt_is_idle()
-            || !models.iter().any(|model| model.supports(&selection))
-            || text.trim().is_empty()
-        {
-            return EffectResult::Unavailable;
-        }
-        let request_id = retry_id.unwrap_or_else(|| {
-            self.prompt_counter += 1;
-            format!(
-                "metis-prompt-{}-{}",
-                self.reducer.client_id(),
-                self.prompt_counter
-            )
-        });
-        if self
-            .commands
-            .try_send(TransportCommand::Prompt {
-                request_id: request_id.clone(),
-                text,
-                selection: Some(selection),
-            })
-            .is_err()
-        {
-            return EffectResult::Unavailable;
-        }
-        self.pending_prompt = Some(PendingPrompt {
-            request_id,
-            admitted_through: None,
-        });
-        self.dirty = true;
-        EffectResult::PromptSubmitted
     }
 
     fn push_notice(&mut self, mut notice: String) {
@@ -817,20 +1167,49 @@ impl HostSessionBridge {
     }
 }
 
-fn resolve_catalog_default(catalog: &ModelCatalog) -> Option<ModelSelection> {
+fn older_page_error_copy(error: &ClientError) -> String {
+    match error {
+        ClientError::CommandQueueFull => {
+            "Session is busy with other requests. Retry to load older messages.".to_owned()
+        }
+        ClientError::Timeout { .. } => {
+            "Loading older messages timed out. Retry to try again.".to_owned()
+        }
+        ClientError::ConnectionClosed | ClientError::Transport { .. } => {
+            "Connection to the Host was interrupted. Retry once reconnected.".to_owned()
+        }
+        ClientError::ResponseTooLarge { .. } => {
+            "Older history page exceeded the size limit. Retry or inspect the session on the Host."
+                .to_owned()
+        }
+        ClientError::Protocol(_)
+        | ClientError::Remote { .. }
+        | ClientError::HttpStatus { .. }
+        | ClientError::Authentication { .. }
+        | ClientError::InvalidAuthUrl
+        | ClientError::MissingCookie
+        | ClientError::StreamOverflow => {
+            "Could not load older messages from the Host. Retry to try again.".to_owned()
+        }
+    }
+}
+
+fn resolve_catalog_default(catalog: &ModelCatalog) -> (Option<ModelSelection>, bool) {
     if catalog
         .models
         .iter()
         .any(|model| model.supports(&catalog.default))
     {
-        return Some(catalog.default.clone());
+        return (Some(catalog.default.clone()), false);
     }
-    catalog
+    let fallback = catalog
         .models
         .iter()
         .find(|model| model.route == catalog.default.route)
         .or_else(|| catalog.models.first())
-        .map(CatalogModel::default_selection)
+        .map(CatalogModel::default_selection);
+    let used_fallback = fallback.is_some();
+    (fallback, used_fallback)
 }
 
 fn format_catalog_failures_notice(failures: &[CatalogProviderFailure]) -> String {
@@ -992,14 +1371,30 @@ mod tests {
     }
 
     fn send_prompt(fixture: &Fixture, generation: u64, text: &str) -> EffectResult {
+        send_prompt_with_id(
+            fixture,
+            generation,
+            "metis:dev-1:1",
+            text,
+            PromptMode::Queue,
+        )
+    }
+
+    fn send_prompt_with_id(
+        fixture: &Fixture,
+        generation: u64,
+        request_id: &str,
+        text: &str,
+        mode: PromptMode,
+    ) -> EffectResult {
         send_intent(
             fixture,
             SessionIntent::Send {
                 session: session_key(),
                 generation,
+                request_id: request_id.to_owned(),
                 text: text.to_owned(),
-                selection: selection(Some("high")),
-                retry_id: None,
+                mode,
             },
         )
     }
@@ -1199,16 +1594,27 @@ mod tests {
         assert_eq!(result.result.expect("successful patch"), "current patch");
     }
 
+    fn assert_queue_update_command(
+        fixture: &mut Fixture,
+        expected_id: &str,
+        expected_action: &QueueUpdateAction,
+    ) {
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::UpdateQueue { ref item_id, ref action })
+                if item_id == expected_id && action == expected_action
+        ));
+    }
+
     #[test]
-    fn queue_intent_records_locally_without_a_prompt() {
+    fn queue_mutation_and_model_intents_dispatch_to_host_transport() {
         let mut fixture = fixture();
         assert_eq!(
             send_intent(
                 &fixture,
-                SessionIntent::Queue {
+                SessionIntent::SelectModel {
                     session: session_key(),
-                    item_id: "offline-queue".to_owned(),
-                    text: "offline text".to_owned(),
+                    generation: 1,
                     selection: selection(None),
                 }
             ),
@@ -1216,27 +1622,141 @@ mod tests {
         );
 
         connect(&fixture);
+        offer_models(&fixture);
+        send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
         fixture.bridge.borrow_mut().poll();
 
         assert_eq!(
             send_intent(
                 &fixture,
-                SessionIntent::Queue {
+                SessionIntent::SelectModel {
                     session: session_key(),
-                    item_id: "queue-1".to_owned(),
-                    text: "queued text".to_owned(),
+                    generation: 1,
                     selection: selection(Some("high")),
                 }
             ),
             EffectResult::Recorded
         );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::SelectModel { selection: chosen }) if chosen == selection(Some("high"))
+        ));
+
+        assert_eq!(
+            send_intent(
+                &fixture,
+                SessionIntent::EditQueued {
+                    session: session_key(),
+                    generation: 1,
+                    item_id: "q-1".to_owned(),
+                    text: "edited text".to_owned(),
+                }
+            ),
+            EffectResult::Recorded
+        );
+        assert_queue_update_command(
+            &mut fixture,
+            "q-1",
+            &QueueUpdateAction::Edit {
+                text: "edited text".to_owned(),
+            },
+        );
+
+        assert_eq!(
+            send_intent(
+                &fixture,
+                SessionIntent::SteerQueued {
+                    session: session_key(),
+                    generation: 1,
+                    item_id: "q-1".to_owned(),
+                }
+            ),
+            EffectResult::Recorded
+        );
+        assert_queue_update_command(&mut fixture, "q-1", &QueueUpdateAction::Steer);
+
+        assert_eq!(
+            send_intent(
+                &fixture,
+                SessionIntent::RemoveQueued {
+                    session: session_key(),
+                    generation: 1,
+                    item_id: "q-1".to_owned(),
+                }
+            ),
+            EffectResult::Recorded
+        );
+        assert_queue_update_command(&mut fixture, "q-1", &QueueUpdateAction::Remove);
+
+        assert_eq!(
+            send_intent(
+                &fixture,
+                SessionIntent::CancelAndClearQueue {
+                    session: session_key(),
+                    generation: 1,
+                    item_ids: vec!["q-2".to_owned(), "q-3".to_owned()],
+                }
+            ),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::CancelAndClearQueue { ref item_ids })
+                if item_ids == &["q-2".to_owned(), "q-3".to_owned()]
+        ));
         assert!(fixture.commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancel_and_clear_queue_records_notice_when_command_queue_fills() {
+        let (commands, mut command_rx) = mpsc::channel(1);
+        let (event_tx, events) = mpsc::channel(4);
+        let mut bridge =
+            HostSessionBridge::new(session_key(), "Project".to_owned(), 0, commands, events);
+        event_tx
+            .try_send(TransportEvent::Connected {
+                client_id: "client-1".to_owned(),
+            })
+            .expect("queue connected");
+        event_tx
+            .try_send(TransportEvent::FollowFrame(snapshot(&[], -1)))
+            .expect("queue snapshot");
+        let _ = bridge.poll();
+
+        let item_ids: Vec<String> = (1..=20).map(|idx| format!("q-{idx}")).collect();
+        assert_eq!(
+            bridge.record(SessionIntent::CancelAndClearQueue {
+                session: session_key(),
+                generation: 1,
+                item_ids: item_ids.clone(),
+            }),
+            EffectResult::Recorded
+        );
+        // Second call while the single-slot command channel is full records an actionable notice.
+        assert_eq!(
+            bridge.record(SessionIntent::CancelAndClearQueue {
+                session: session_key(),
+                generation: 1,
+                item_ids: vec!["q-overflow".to_owned()],
+            }),
+            EffectResult::Unavailable
+        );
+        assert!(matches!(
+            command_rx.try_recv(),
+            Ok(TransportCommand::CancelAndClearQueue { item_ids: sent }) if sent == item_ids
+        ));
+        assert!(command_rx.try_recv().is_err());
+        let notices = bridge.take_notices();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("command queue is busy"));
     }
 
     #[test]
     fn queue_and_send_reject_a_foreign_session() {
         let mut fixture = fixture();
         connect(&fixture);
+        offer_models(&fixture);
+        send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
         fixture.bridge.borrow_mut().poll();
 
         let foreign = SessionKey::new(
@@ -1244,18 +1764,33 @@ mod tests {
             "other-session",
         );
         for intent in [
+            SessionIntent::SelectModel {
+                session: foreign.clone(),
+                generation: 1,
+                selection: selection(None),
+            },
             SessionIntent::Send {
                 session: foreign.clone(),
                 generation: 1,
+                request_id: "metis:dev-1:1".to_owned(),
                 text: "send text".to_owned(),
-                selection: selection(None),
-                retry_id: None,
+                mode: PromptMode::Queue,
             },
-            SessionIntent::Queue {
+            SessionIntent::EditQueued {
+                session: foreign.clone(),
+                generation: 1,
+                item_id: "q-1".to_owned(),
+                text: "edited".to_owned(),
+            },
+            SessionIntent::RemoveQueued {
+                session: foreign.clone(),
+                generation: 1,
+                item_id: "q-1".to_owned(),
+            },
+            SessionIntent::SteerQueued {
                 session: foreign,
-                item_id: "queue-1".to_owned(),
-                text: "queued text".to_owned(),
-                selection: selection(None),
+                generation: 1,
+                item_id: "q-1".to_owned(),
             },
         ] {
             assert_eq!(send_intent(&fixture, intent), EffectResult::Unavailable);
@@ -1264,7 +1799,7 @@ mod tests {
     }
 
     #[test]
-    fn send_requires_snapshot_and_catalog_and_serializes_model_selection() {
+    fn send_requires_snapshot_and_catalog_and_allows_running_host_queue_or_steer() {
         let mut fixture = fixture();
         connect(&fixture);
         offer_models(&fixture);
@@ -1282,34 +1817,35 @@ mod tests {
             EffectResult::Unavailable
         );
         assert_eq!(
-            send_prompt(&fixture, 1, "first text"),
+            send_prompt_with_id(
+                &fixture,
+                1,
+                "metis:dev-1:1",
+                "first text",
+                PromptMode::Queue
+            ),
             EffectResult::PromptSubmitted
         );
+        // Send no longer bundles SelectModel; model selection goes through SessionIntent::SelectModel.
         let request_id = match fixture.commands.try_recv().unwrap() {
             TransportCommand::Prompt {
                 request_id,
                 text,
-                selection: chosen,
+                mode,
             } => {
                 assert_eq!(text, "first text");
-                assert_eq!(chosen, Some(selection(Some("high"))));
-                assert_eq!(request_id, "metis-prompt-client-a-1");
+                assert_eq!(mode, PromptMode::Queue);
+                assert_eq!(request_id, "metis:dev-1:1");
                 request_id
             }
-            other => panic!("expected prompt command, got {other:?}"),
+            other => panic!("expected prompt command without bundled select_model, got {other:?}"),
         };
         assert_eq!(
             send_prompt(&fixture, 1, "during submission"),
             EffectResult::Unavailable
         );
-        send(
-            &fixture,
-            TransportEvent::PromptAccepted {
-                request_id,
-                admitted_through: Some(0),
-            },
-        );
-        assert!(fixture.bridge.borrow_mut().poll().unwrap().prompt_pending);
+        send(&fixture, TransportEvent::PromptAccepted { request_id });
+        assert!(!fixture.bridge.borrow_mut().poll().unwrap().prompt_pending);
         assert!(
             fixture
                 .bridge
@@ -1318,31 +1854,33 @@ mod tests {
                 .unwrap()
                 .accepted
         );
-        assert_eq!(
-            send_prompt(&fixture, 1, "before turn end"),
-            EffectResult::Unavailable
-        );
 
+        // Native d-sh allows queuing and steering directly while a turn is running.
         send(
             &fixture,
             TransportEvent::FollowFrame(
                 json!({ "type": "event", "event": event(0, "turn/start", json!({ "turn": 1 })) }),
             ),
         );
-        send(
-            &fixture,
-            TransportEvent::FollowFrame(
-                json!({ "type": "event", "event": event(1, "turn/end", json!({ "turn": 1, "reason": {"kind": "completed"} })) }),
-            ),
-        );
-        assert!(!fixture.bridge.borrow_mut().poll().unwrap().prompt_pending);
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
         assert_eq!(
-            send_prompt(&fixture, 1, "second text"),
+            send_prompt_with_id(
+                &fixture,
+                1,
+                "metis:dev-1:2",
+                "while turn is running",
+                PromptMode::Steer
+            ),
             EffectResult::PromptSubmitted
         );
-        assert!(
-            matches!(fixture.commands.try_recv(), Ok(TransportCommand::Prompt { request_id, .. }) if request_id == "metis-prompt-client-a-2")
-        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::Prompt {
+                ref request_id,
+                ref text,
+                mode: PromptMode::Steer,
+            }) if request_id == "metis:dev-1:2" && text == "while turn is running"
+        ));
     }
 
     #[test]
@@ -1542,19 +2080,37 @@ mod tests {
         assert_eq!(
             send_intent(
                 &fixture,
+                SessionIntent::SelectModel {
+                    session: session_key(),
+                    generation: 1,
+                    selection: expected.clone(),
+                }
+            ),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::SelectModel { selection: chosen }) if chosen == expected
+        ));
+        assert_eq!(
+            send_intent(
+                &fixture,
                 SessionIntent::Send {
                     session: session_key(),
                     generation: 1,
+                    request_id: "metis:dev-1:1".to_owned(),
                     text: "hello fallback".to_owned(),
-                    selection: expected.clone(),
-                    retry_id: None,
+                    mode: PromptMode::Queue,
                 }
             ),
             EffectResult::PromptSubmitted
         );
         assert!(matches!(
             fixture.commands.try_recv(),
-            Ok(TransportCommand::Prompt { selection: Some(chosen), .. }) if chosen == expected
+            Ok(TransportCommand::Prompt {
+                mode: PromptMode::Queue,
+                ..
+            })
         ));
     }
 
@@ -1585,12 +2141,10 @@ mod tests {
         assert_eq!(
             send_intent(
                 &fixture,
-                SessionIntent::Send {
+                SessionIntent::SelectModel {
                     session: session_key(),
                     generation: 1,
-                    text: "should stay blocked".to_owned(),
                     selection: explicit,
-                    retry_id: None,
                 }
             ),
             EffectResult::Unavailable
@@ -1687,15 +2241,13 @@ mod tests {
         };
         let alpha_route = route("provider-alpha");
         let beta_route = route("provider-beta");
-        let send_prompt = |text: &str, selection: ModelSelection| {
+        let select_model = |selection: ModelSelection| {
             send_intent(
                 &fixture,
-                SessionIntent::Send {
+                SessionIntent::SelectModel {
                     session: session_key(),
                     generation: 1,
-                    text: text.to_owned(),
                     selection,
-                    retry_id: None,
                 },
             )
         };
@@ -1720,22 +2272,36 @@ mod tests {
             route: beta_route,
             effort: Some("low".to_owned()),
         };
-        assert_eq!(
-            send_prompt("invalid beta effort", invalid_beta),
-            EffectResult::Unavailable
-        );
+        assert_eq!(select_model(invalid_beta), EffectResult::Unavailable);
         let alpha_selection = ModelSelection {
             route: alpha_route,
             effort: Some("low".to_owned()),
         };
         assert_eq!(
-            send_prompt("alpha route", alpha_selection.clone()),
+            select_model(alpha_selection.clone()),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::SelectModel { selection: chosen })
+                if chosen == alpha_selection
+        ));
+        assert_eq!(
+            send_prompt_with_id(
+                &fixture,
+                1,
+                "metis:dev-1:1",
+                "alpha route",
+                PromptMode::Queue
+            ),
             EffectResult::PromptSubmitted
         );
         assert!(matches!(
             fixture.commands.try_recv(),
-            Ok(TransportCommand::Prompt { selection: Some(chosen), .. })
-                if chosen == alpha_selection
+            Ok(TransportCommand::Prompt {
+                mode: PromptMode::Queue,
+                ..
+            })
         ));
 
         send(
@@ -1762,6 +2328,47 @@ mod tests {
         fixture.bridge.borrow_mut().poll();
         assert!(!fixture.bridge.borrow().catalog_ready());
         assert!(fixture.bridge.borrow().catalog_failures().is_empty());
+    }
+
+    fn assert_refreshed_catalog_accepts_model_and_prompt(
+        fixture: &mut Fixture,
+        refreshed_selection: &ModelSelection,
+    ) {
+        assert_eq!(
+            send_intent(
+                fixture,
+                SessionIntent::SelectModel {
+                    session: session_key(),
+                    generation: 1,
+                    selection: refreshed_selection.clone(),
+                },
+            ),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::SelectModel { selection: chosen }) if &chosen == refreshed_selection
+        ));
+        assert_eq!(
+            send_intent(
+                fixture,
+                SessionIntent::Send {
+                    session: session_key(),
+                    generation: 1,
+                    request_id: "metis:dev-1:1".to_owned(),
+                    text: "hello refreshed model".to_owned(),
+                    mode: PromptMode::Queue,
+                },
+            ),
+            EffectResult::PromptSubmitted
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::Prompt {
+                mode: PromptMode::Queue,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1847,27 +2454,7 @@ mod tests {
             fixture.bridge.borrow_mut().take_notices(),
             Vec::<String>::new()
         );
-
-        assert_eq!(
-            send_intent(
-                &fixture,
-                SessionIntent::Send {
-                    session: session_key(),
-                    generation: 1,
-                    text: "hello refreshed model".to_owned(),
-                    selection: refreshed_selection.clone(),
-                    retry_id: None,
-                },
-            ),
-            EffectResult::PromptSubmitted
-        );
-        assert!(matches!(
-            fixture.commands.try_recv(),
-            Ok(TransportCommand::Prompt {
-                selection: Some(chosen),
-                ..
-            }) if chosen == refreshed_selection
-        ));
+        assert_refreshed_catalog_accepts_model_and_prompt(&mut fixture, &refreshed_selection);
     }
 
     #[test]
@@ -1937,10 +2524,6 @@ mod tests {
         );
         assert!(fixture.bridge.borrow_mut().poll().is_some());
         assert!(fixture.bridge.borrow().has_pending_user_question());
-        assert_eq!(
-            send_prompt(&fixture, 1, "blocked by pending question"),
-            EffectResult::Unavailable
-        );
 
         let answer = UserQuestionOutcome::Answered {
             answers: vec![UserQuestionAnswer {
@@ -2548,5 +3131,556 @@ mod tests {
         assert!(resumed.following);
         assert_eq!(resumed.text(), "before\nafter\n");
         assert_eq!(resumed.next_offset, 13);
+    }
+
+    #[test]
+    fn closed_transport_tracks_disposition_and_user_message() {
+        // Orderly close -> RetryTransient with no spurious user message.
+        let clean = fixture();
+        connect(&clean);
+        clean.bridge.borrow_mut().poll();
+        send(&clean, TransportEvent::Closed { reason: None });
+        let _ = clean.bridge.borrow_mut().poll();
+        assert!(clean.bridge.borrow().has_terminated());
+        assert_eq!(
+            clean.bridge.borrow().close_disposition(),
+            Some(TransportErrorDisposition::RetryTransient)
+        );
+        assert_eq!(clean.bridge.borrow().close_message(), None);
+
+        // Auth rejection -> RediscoverHost with user-readable attribution.
+        let rediscover = fixture();
+        connect(&rediscover);
+        rediscover.bridge.borrow_mut().poll();
+        send(
+            &rediscover,
+            TransportEvent::Closed {
+                reason: Some(ClientError::Transport {
+                    operation: "authentication",
+                }),
+            },
+        );
+        let _ = rediscover.bridge.borrow_mut().poll();
+        assert_eq!(
+            rediscover.bridge.borrow().close_disposition(),
+            Some(TransportErrorDisposition::RediscoverHost)
+        );
+        assert!(
+            rediscover
+                .bridge
+                .borrow()
+                .close_message()
+                .is_some_and(|msg| msg.contains("rediscovering"))
+        );
+
+        // Terminal session/not-found -> Terminal(SessionNotFound), cleared on Connected.
+        let terminal = fixture();
+        connect(&terminal);
+        terminal.bridge.borrow_mut().poll();
+        send(
+            &terminal,
+            TransportEvent::Closed {
+                reason: Some(ClientError::Remote {
+                    code: "session/not-found".to_owned(),
+                    message: "disposed".to_owned(),
+                    details: json!({}),
+                }),
+            },
+        );
+        let _ = terminal.bridge.borrow_mut().poll();
+        assert_eq!(
+            terminal.bridge.borrow().close_disposition(),
+            Some(TransportErrorDisposition::Terminal(
+                TerminalErrorKind::SessionNotFound
+            ))
+        );
+        assert!(
+            terminal
+                .bridge
+                .borrow()
+                .close_message()
+                .is_some_and(|msg| msg.contains("no longer available"))
+        );
+        connect(&terminal);
+        let _ = terminal.bridge.borrow_mut().poll();
+        assert_eq!(terminal.bridge.borrow().close_disposition(), None);
+        assert_eq!(terminal.bridge.borrow().close_message(), None);
+    }
+
+    #[test]
+    fn rejected_follow_frame_records_terminal_protocol_disposition() {
+        let fixture = fixture();
+        connect(&fixture);
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(json!({ "type": "unknown" })),
+        );
+        let _ = fixture.bridge.borrow_mut().poll();
+        assert!(fixture.bridge.borrow().has_terminated());
+        assert_eq!(
+            fixture.bridge.borrow().close_disposition(),
+            Some(TransportErrorDisposition::Terminal(
+                TerminalErrorKind::ProtocolError
+            ))
+        );
+        assert!(
+            fixture
+                .bridge
+                .borrow()
+                .close_message()
+                .is_some_and(|msg| msg.contains("automatic reconnect was stopped"))
+        );
+    }
+
+    fn user_message(seq: i64, id: &str, text: &str) -> Value {
+        let mut event = event(
+            seq,
+            "user/message",
+            json!({
+                "id": id,
+                "role": "user",
+                "content": [{ "type": "text", "text": text }],
+                "source": { "kind": "user" },
+            }),
+        );
+        event["surfaceOp"] = json!("append");
+        event
+    }
+
+    fn snapshot_with_has_more(events: &[Value], seq_cursor: i64, has_more: bool) -> Value {
+        json!({
+            "type": "snapshot",
+            "header": {
+                "version": 4,
+                "id": "session-1",
+                "createdAt": 0,
+                "cwd": "/workspace",
+                "isSeeded": false,
+            },
+            "cursor": seq_cursor,
+            "hasMore": has_more,
+            "records": events
+                .iter()
+                .map(|event| json!({ "type": "event", "event": event }))
+                .collect::<Vec<_>>(),
+            "projections": {
+                "asOfSeq": seq_cursor,
+                "values": {
+                    "title": "Host session",
+                    "sessionListMetadata": { "blank": false, "lastPromptAt": null },
+                },
+            },
+            "assistantStream": { "revision": 0 },
+        })
+    }
+
+    fn history_page(events: &[Value], seq_cursor: i64, has_more: bool) -> Value {
+        json!({
+            "cursor": seq_cursor,
+            "hasMore": has_more,
+            "records": events
+                .iter()
+                .map(|event| json!({ "type": "event", "event": event }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    fn assert_older_page_timeout_and_retry(fixture: &Fixture, ticket: OlderPageTicket) {
+        assert!(fixture.bridge.borrow_mut().finish_older_page_request(
+            ticket,
+            Err(ClientError::Timeout {
+                operation: "session/page",
+                timeout: std::time::Duration::from_secs(5),
+            }),
+        ));
+        let errored = fixture.bridge.borrow().history_pagination();
+        assert!(errored.can_load_older);
+        assert!(!errored.loading_older);
+        assert!(
+            errored
+                .older_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("timed out") && msg.contains("Retry"))
+        );
+    }
+
+    fn assert_older_page_prepend_sequence(fixture: &Fixture, retry_ticket: OlderPageTicket) {
+        assert!(fixture.bridge.borrow_mut().finish_older_page_request(
+            retry_ticket,
+            Ok(history_page(
+                &[
+                    user_message(2, "u-2", "second"),
+                    user_message(3, "u-3", "third"),
+                ],
+                5,
+                true,
+            )),
+        ));
+        assert_eq!(
+            poll_stable_item_ids(fixture, "page 1 projection"),
+            ["user:u-2", "user:u-3", "user:u-4", "user:u-5"]
+        );
+        assert!(fixture.bridge.borrow().history_pagination().can_load_older);
+
+        let final_ticket = fixture
+            .bridge
+            .borrow_mut()
+            .begin_older_page_request()
+            .expect("final page ticket");
+        assert_eq!((final_ticket.through_seq, final_ticket.before_seq), (5, 2));
+        assert!(fixture.bridge.borrow_mut().finish_older_page_request(
+            final_ticket,
+            Ok(history_page(
+                &[
+                    user_message(0, "u-0", "zero"),
+                    user_message(1, "u-1", "first"),
+                ],
+                5,
+                false,
+            )),
+        ));
+        assert_eq!(
+            poll_stable_item_ids(fixture, "page 2 projection"),
+            [
+                "user:u-0", "user:u-1", "user:u-2", "user:u-3", "user:u-4", "user:u-5"
+            ]
+        );
+        assert_eq!(
+            fixture.bridge.borrow().history_pagination(),
+            HistoryPaginationView::default()
+        );
+    }
+
+    fn poll_stable_item_ids(fixture: &Fixture, label: &str) -> Vec<String> {
+        fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect(label)
+            .items
+            .iter()
+            .map(TimelineItem::stable_id)
+            .collect()
+    }
+
+    #[test]
+    fn history_pagination_view_tracks_can_load_loading_error_retry_and_exhaustion() {
+        let fixture = fixture();
+        connect(&fixture);
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(snapshot_with_has_more(
+                &[
+                    user_message(4, "u-4", "fourth"),
+                    user_message(5, "u-5", "fifth"),
+                ],
+                5,
+                true,
+            )),
+        );
+        let initial = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("initial snapshot");
+        assert_eq!(initial.items.len(), 2);
+        assert_eq!(
+            fixture.bridge.borrow().history_pagination(),
+            HistoryPaginationView {
+                can_load_older: true,
+                loading_older: false,
+                reached_visible_limit: false,
+                older_error: None,
+            }
+        );
+
+        let ticket = fixture
+            .bridge
+            .borrow_mut()
+            .begin_older_page_request()
+            .expect("first page ticket");
+        assert_eq!((ticket.through_seq, ticket.before_seq), (5, 4));
+        assert_eq!(
+            fixture.bridge.borrow().history_pagination(),
+            HistoryPaginationView {
+                can_load_older: false,
+                loading_older: true,
+                reached_visible_limit: false,
+                older_error: None,
+            }
+        );
+        // STA-03: duplicate concurrent request is rejected while in flight.
+        assert_eq!(fixture.bridge.borrow_mut().begin_older_page_request(), None);
+        assert_older_page_timeout_and_retry(&fixture, ticket);
+        let retry_ticket = fixture
+            .bridge
+            .borrow_mut()
+            .begin_older_page_request()
+            .expect("retry page ticket");
+        assert_ne!(retry_ticket.request_id, ticket.request_id);
+        assert_eq!(
+            fixture.bridge.borrow().history_pagination().older_error,
+            None
+        );
+        // Late reply for the previous ticket is discarded.
+        assert!(!fixture.bridge.borrow_mut().finish_older_page_request(
+            ticket,
+            Ok(history_page(&[user_message(3, "u-3", "third")], 5, true)),
+        ));
+
+        // Page 1 prepends seq 2..=3, then final page exhausts older history.
+        assert_older_page_prepend_sequence(&fixture, retry_ticket);
+    }
+
+    #[test]
+    fn history_pagination_discards_stale_reply_after_reconnect_or_close_and_clears_error() {
+        let fixture = fixture();
+        connect(&fixture);
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(snapshot_with_has_more(
+                &[user_message(5, "u-5", "fifth")],
+                5,
+                true,
+            )),
+        );
+        let _ = fixture.bridge.borrow_mut().poll();
+
+        let old_ticket = fixture
+            .bridge
+            .borrow_mut()
+            .begin_older_page_request()
+            .expect("gen 1 ticket");
+        assert!(fixture.bridge.borrow().history_pagination().loading_older);
+
+        // Reconnect bumps generation and clears in-flight pagination state.
+        connect(&fixture);
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(snapshot_with_has_more(
+                &[user_message(6, "u-6", "sixth")],
+                6,
+                true,
+            )),
+        );
+        let _ = fixture.bridge.borrow_mut().poll();
+        let after_reconnect = fixture.bridge.borrow().history_pagination();
+        assert!(after_reconnect.can_load_older);
+        assert!(!after_reconnect.loading_older);
+        assert_eq!(after_reconnect.older_error, None);
+
+        // Stale reply from generation 1 must be ignored.
+        assert!(!fixture.bridge.borrow_mut().finish_older_page_request(
+            old_ticket,
+            Ok(history_page(&[user_message(4, "u-4", "fourth")], 5, false)),
+        ));
+
+        // Error state is cleared on Closed and late replies are ignored offline.
+        let gen2_ticket = fixture
+            .bridge
+            .borrow_mut()
+            .begin_older_page_request()
+            .expect("gen 2 ticket");
+        assert!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .finish_older_page_request(gen2_ticket, Err(ClientError::CommandQueueFull))
+        );
+        assert!(
+            fixture
+                .bridge
+                .borrow()
+                .history_pagination()
+                .older_error
+                .is_some()
+        );
+
+        send(&fixture, TransportEvent::Closed { reason: None });
+        let _ = fixture.bridge.borrow_mut().poll();
+        assert_eq!(
+            fixture.bridge.borrow().history_pagination(),
+            HistoryPaginationView::default()
+        );
+        assert_eq!(fixture.bridge.borrow_mut().begin_older_page_request(), None);
+        assert!(!fixture.bridge.borrow_mut().finish_older_page_request(
+            gen2_ticket,
+            Ok(history_page(&[user_message(5, "u-5", "fifth")], 6, false)),
+        ));
+    }
+
+    #[test]
+    fn history_pagination_reports_reached_visible_limit_at_cap() {
+        let fixture = fixture();
+        connect(&fixture);
+        let mut cursor_end = 10_i64;
+        let initial_events = (0..200_i64)
+            .map(|offset| {
+                let seq = 1801 + offset;
+                cursor_end = seq;
+                user_message(seq, &format!("u-{seq}"), "msg")
+            })
+            .collect::<Vec<_>>();
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(snapshot_with_has_more(&initial_events, cursor_end, true)),
+        );
+        let _ = fixture.bridge.borrow_mut().poll();
+
+        // Prepend 1800 older messages in chunks to hit MAX_VISIBLE_ITEM_LIMIT (2000)
+        // while `hasMore` stays true.
+        for chunk in (0..9).rev() {
+            let start = chunk * 200 + 1;
+            let end = start + 200;
+            let events = (start..end)
+                .map(|seq| user_message(seq, &format!("u-{seq}"), "older"))
+                .collect::<Vec<_>>();
+            let ticket = fixture
+                .bridge
+                .borrow_mut()
+                .begin_older_page_request()
+                .expect("chunk ticket");
+            assert!(fixture.bridge.borrow_mut().finish_older_page_request(
+                ticket,
+                Ok(history_page(&events, cursor_end, true)),
+            ));
+        }
+
+        let projection = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("capped projection");
+        assert_eq!(projection.items.len(), 2_000);
+        assert_eq!(
+            fixture.bridge.borrow().history_pagination(),
+            HistoryPaginationView {
+                can_load_older: false,
+                loading_older: false,
+                reached_visible_limit: true,
+                older_error: None,
+            }
+        );
+        assert_eq!(fixture.bridge.borrow_mut().begin_older_page_request(), None);
+    }
+
+    fn assert_bridge_direct_queue_and_model_commands(fixture: &mut Fixture) {
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .select_model(selection(Some("high"))),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::SelectModel { selection: chosen })
+                if chosen == selection(Some("high"))
+        ));
+
+        assert_eq!(
+            fixture.bridge.borrow_mut().prompt_with_mode(
+                "metis:dev-1:req-2".to_owned(),
+                "steer me".to_owned(),
+                PromptMode::Steer,
+            ),
+            EffectResult::PromptSubmitted
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::Prompt {
+                ref request_id,
+                ref text,
+                mode: PromptMode::Steer,
+            }) if request_id == "metis:dev-1:req-2" && text == "steer me"
+        ));
+
+        assert_eq!(
+            fixture.bridge.borrow_mut().update_queue(
+                "q-1".to_owned(),
+                QueueUpdateAction::Edit {
+                    text: "revised".to_owned(),
+                },
+            ),
+            EffectResult::Recorded
+        );
+        assert_queue_update_command(
+            fixture,
+            "q-1",
+            &QueueUpdateAction::Edit {
+                text: "revised".to_owned(),
+            },
+        );
+    }
+
+    #[test]
+    fn host_queue_state_paused_detection_and_queue_update_error_hook() {
+        let mut fixture = fixture();
+        connect(&fixture);
+        offer_models(&fixture);
+        send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
+        let _ = fixture.bridge.borrow_mut().poll();
+
+        assert_eq!(fixture.bridge.borrow().host_queue(), []);
+        assert!(!fixture.bridge.borrow().host_queue_paused());
+
+        let queued_item = SessionQueuedItem {
+            id: "q-1".to_owned(),
+            placement: metis::client::QueuePlacement::Queued,
+            rpc_id: Some("metis:dev-1:req-1".to_owned()),
+            content: vec![json!({ "type": "text", "text": "follow-up prompt" })],
+        };
+        send(
+            &fixture,
+            TransportEvent::StateObserved(SessionStateSnapshot {
+                cursor: 5,
+                active: true,
+                running: false,
+                queue: Some(vec![queued_item.clone()]),
+                pending_input: Vec::new(),
+            }),
+        );
+        let projection = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("state observed projection");
+        assert_eq!(fixture.bridge.borrow().host_queue(), &[queued_item]);
+        assert!(fixture.bridge.borrow().host_queue_paused());
+        assert_eq!(
+            projection.queue,
+            vec![QueueItemProjection {
+                id: "q-1".to_owned(),
+                text: "follow-up prompt".to_owned(),
+            }]
+        );
+        assert_bridge_direct_queue_and_model_commands(&mut fixture);
+
+        send(
+            &fixture,
+            TransportEvent::QueueUpdateFailed {
+                item_id: "q-1".to_owned(),
+                error: ClientError::Remote {
+                    code: "session/queue-item-not-found".to_owned(),
+                    message: "queued item is no longer pending".to_owned(),
+                    details: json!({ "itemId": "q-1" }),
+                },
+            },
+        );
+        let _ = fixture.bridge.borrow_mut().poll();
+        let error = fixture
+            .bridge
+            .borrow_mut()
+            .take_queue_update_error()
+            .expect("queue update error");
+        assert_eq!(error.item_id, "q-1");
+        assert!(error.is_item_not_found());
+        assert!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .take_queue_update_error()
+                .is_none()
+        );
     }
 }

@@ -8,9 +8,9 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, InteractiveElement as _,
     ListOffset, Pixels, Render, RenderOnce, Role, StatefulInteractiveElement as _, StyleRefinement,
     Subscription, WeakEntity, Window,
-    base::TestSupportExt as _,
+    base::{Disableable as _, TestSupportExt as _},
     component::{
-        button::Button,
+        button::{Button, ButtonVariants as _},
         label::Label,
         message_scroller::{MessageScroller, MessageScrollerState},
         text::TextViewState,
@@ -22,7 +22,8 @@ use gpui_kit::{
 
 use super::{
     ActiveTurnHeader, ConnectionState, FocusAnchor, MainView, Region, ResolvedTokens, SessionKey,
-    SessionProjection, TimelineItem, ToolCallProjection, Workbench,
+    SessionProjection, TimelineItem, ToolCallProjection, TurnSpan, Workbench,
+    host_bridge::HistoryPaginationView,
     host_projection::{JobSummary, SessionJobsProjection},
     session_id,
     tool_call::{self, ToolCardContext, ToolJobAction, ToolToggleHandler},
@@ -30,16 +31,23 @@ use super::{
 use crate::workbench::markdown::{AgentMarkdown, LinkConfirmation};
 
 const JUMP_BUTTON_OFFSET: f32 = 12.;
+const PAGINATION_BUTTON_MIN_HEIGHT: f32 = 24.;
+const TOP_LOAD_THRESHOLD: f32 = 0.;
 
 /// One virtual-list row. Completed Turns stay item-per-row so long histories
 /// keep their virtualization; the active Turn is one bounded card row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum TimelineRow {
+    HistoryPagination(HistoryPaginationView),
     Item {
         index: usize,
     },
     TurnHeader {
         number: u32,
+    },
+    TurnCheckpoint {
+        number: u32,
+        checkpoint_seq: i64,
     },
     ActiveTurn {
         start: usize,
@@ -48,14 +56,38 @@ enum TimelineRow {
     },
 }
 
-fn timeline_rows(projection: &SessionProjection, items: &[TimelineItem]) -> Vec<TimelineRow> {
+#[cfg(test)]
+fn timeline_rows(
+    projection: &SessionProjection,
+    items: &[TimelineItem],
+    pagination: &HistoryPaginationView,
+) -> Vec<TimelineRow> {
     let header = projection.active_turn_header();
-    let active_number = header.as_ref().map(|header| header.number);
-    let first_span_number = projection.turns.first().map(|span| span.number);
+    timeline_rows_with_checkpoints(
+        &projection.turns,
+        header.as_ref(),
+        items,
+        pagination,
+        &BTreeMap::new(),
+    )
+}
+
+fn timeline_rows_with_checkpoints(
+    turns: &[TurnSpan],
+    header: Option<&ActiveTurnHeader>,
+    items: &[TimelineItem],
+    pagination: &HistoryPaginationView,
+    turn_checkpoints: &BTreeMap<u32, i64>,
+) -> Vec<TimelineRow> {
+    let active_number = header.map(|header| header.number);
+    let first_span_number = turns.first().map(|span| span.number);
     let mut rows = Vec::new();
+    if pagination.is_visible() {
+        rows.push(TimelineRow::HistoryPagination(pagination.clone()));
+    }
     let mut cursor = 0;
     let mut active_rendered = false;
-    for span in projection.turns.iter() {
+    for span in turns {
         let start = span.start.min(items.len());
         while cursor < start {
             rows.push(TimelineRow::Item { index: cursor });
@@ -67,7 +99,7 @@ fn timeline_rows(projection: &SessionProjection, items: &[TimelineItem]) -> Vec<
             rows.push(TimelineRow::ActiveTurn {
                 start,
                 len: end.saturating_sub(start),
-                header: header.clone().expect("active header for its Turn"),
+                header: header.cloned().expect("active header for its Turn"),
             });
             cursor = end;
             continue;
@@ -83,6 +115,12 @@ fn timeline_rows(projection: &SessionProjection, items: &[TimelineItem]) -> Vec<
             rows.push(TimelineRow::Item { index: cursor });
             cursor += 1;
         }
+        if let Some(&checkpoint_seq) = turn_checkpoints.get(&span.number) {
+            rows.push(TimelineRow::TurnCheckpoint {
+                number: span.number,
+                checkpoint_seq,
+            });
+        }
     }
     while cursor < items.len() {
         rows.push(TimelineRow::Item { index: cursor });
@@ -92,7 +130,7 @@ fn timeline_rows(projection: &SessionProjection, items: &[TimelineItem]) -> Vec<
         rows.push(TimelineRow::ActiveTurn {
             start: items.len(),
             len: 0,
-            header,
+            header: header.clone(),
         });
     }
     rows
@@ -118,6 +156,7 @@ fn same_row_identity(
     items: &[TimelineItem],
 ) -> bool {
     match (previous, current) {
+        (TimelineRow::HistoryPagination(_), TimelineRow::HistoryPagination(_)) => true,
         (TimelineRow::Item { index: previous }, TimelineRow::Item { index: current }) => {
             match (previous_items.get(*previous), items.get(*current)) {
                 (Some(previous), Some(current)) => same_item_identity(previous, current),
@@ -127,6 +166,14 @@ fn same_row_identity(
         (
             TimelineRow::TurnHeader { number: previous },
             TimelineRow::TurnHeader { number: current },
+        )
+        | (
+            TimelineRow::TurnCheckpoint {
+                number: previous, ..
+            },
+            TimelineRow::TurnCheckpoint {
+                number: current, ..
+            },
         ) => previous == current,
         (
             TimelineRow::ActiveTurn {
@@ -140,6 +187,101 @@ fn same_row_identity(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScrollAnchorPlan {
+    /// Row identities did not change (only row content or pagination copy changed).
+    Unchanged,
+    /// Keep `old_anchor_ix` mapped to `new_anchor_ix` via two-sided splice so its
+    /// stable row identity and intra-row pixel offset survive verbatim.
+    PreserveExactRow {
+        old_anchor_ix: usize,
+        new_anchor_ix: usize,
+    },
+    /// The previous scroll top was on a non-content row (such as `HistoryPagination`)
+    /// or a row that disappeared; replace rows and scroll to the surviving content row.
+    JumpToRow { new_anchor_ix: usize },
+    /// Following the tail or no surviving anchor row exists.
+    Reset,
+}
+
+fn plan_scroll_anchor(
+    following_tail: bool,
+    anchor_ix: usize,
+    old_count: usize,
+    previous_rows: &[TimelineRow],
+    previous_items: &[TimelineItem],
+    new_rows: &[TimelineRow],
+    new_items: &[TimelineItem],
+) -> ScrollAnchorPlan {
+    let identities_stable = old_count == new_rows.len()
+        && previous_rows.len() == new_rows.len()
+        && previous_rows
+            .iter()
+            .zip(new_rows.iter())
+            .all(|(previous, current)| {
+                same_row_identity(previous, previous_items, current, new_items)
+            });
+    if identities_stable {
+        return ScrollAnchorPlan::Unchanged;
+    }
+    if following_tail || old_count == 0 || previous_rows.is_empty() || new_rows.is_empty() {
+        return ScrollAnchorPlan::Reset;
+    }
+    let Some(anchored_row) = previous_rows.get(anchor_ix) else {
+        return ScrollAnchorPlan::Reset;
+    };
+    if matches!(anchored_row, TimelineRow::HistoryPagination(_)) {
+        // When the viewport is parked on the top pagination row, resolve the
+        // first surviving content row below it so prepending older messages
+        // keeps the reader anchored to what they were reading.
+        for (old_content_ix, previous) in previous_rows.iter().enumerate().skip(anchor_ix + 1) {
+            if matches!(previous, TimelineRow::HistoryPagination(_)) {
+                continue;
+            }
+            if let Some(new_content_ix) = new_rows
+                .iter()
+                .position(|current| same_row_identity(previous, previous_items, current, new_items))
+            {
+                let pagination_stays_in_place =
+                    matches!(new_rows.first(), Some(TimelineRow::HistoryPagination(_)))
+                        && old_content_ix == new_content_ix;
+                if pagination_stays_in_place && anchor_ix < old_count {
+                    return ScrollAnchorPlan::PreserveExactRow {
+                        old_anchor_ix: anchor_ix,
+                        new_anchor_ix: 0,
+                    };
+                }
+                return ScrollAnchorPlan::JumpToRow {
+                    new_anchor_ix: new_content_ix,
+                };
+            }
+        }
+        return ScrollAnchorPlan::Reset;
+    }
+    if anchor_ix < old_count
+        && let Some(new_anchor_ix) = new_rows
+            .iter()
+            .position(|current| same_row_identity(anchored_row, previous_items, current, new_items))
+    {
+        return ScrollAnchorPlan::PreserveExactRow {
+            old_anchor_ix: anchor_ix,
+            new_anchor_ix,
+        };
+    }
+    for previous in previous_rows.iter().skip(anchor_ix + 1) {
+        if matches!(previous, TimelineRow::HistoryPagination(_)) {
+            continue;
+        }
+        if let Some(new_anchor_ix) = new_rows
+            .iter()
+            .position(|current| same_row_identity(previous, previous_items, current, new_items))
+        {
+            return ScrollAnchorPlan::JumpToRow { new_anchor_ix };
+        }
+    }
+    ScrollAnchorPlan::Reset
+}
+
 fn sync_scroller(
     state: &TimelineSession,
     previous_rows: &[TimelineRow],
@@ -147,66 +289,81 @@ fn sync_scroller(
     items: &[TimelineItem],
     cx: &mut Context<SessionTimeline>,
 ) {
-    let old_count = state.scroller.read(cx).item_count();
+    let (old_count, anchor, following_tail) = state.scroller.read_with(cx, |scroller, _| {
+        (
+            scroller.item_count(),
+            scroller.logical_scroll_top(),
+            scroller.is_following_tail(),
+        )
+    });
     let new_count = state.rows.len();
-    let identities_stable = old_count == new_count
-        && previous_rows
-            .iter()
-            .zip(state.rows.iter())
-            .all(|(previous, current)| same_row_identity(previous, previous_items, current, items));
-    if identities_stable {
-        let mut changed = previous_rows
-            .iter()
-            .zip(state.rows.iter())
-            .enumerate()
-            .filter(|(_, (previous, current))| previous != current)
-            .map(|(index, _)| index)
-            .collect::<BTreeSet<_>>();
-        if previous_items.len() == items.len() {
-            for index in previous_items
+    match plan_scroll_anchor(
+        following_tail,
+        anchor.item_ix,
+        old_count,
+        previous_rows,
+        previous_items,
+        &state.rows,
+        items,
+    ) {
+        ScrollAnchorPlan::Unchanged => {
+            let mut changed = previous_rows
                 .iter()
-                .zip(items.iter())
+                .zip(state.rows.iter())
                 .enumerate()
                 .filter(|(_, (previous, current))| previous != current)
                 .map(|(index, _)| index)
-            {
-                if let Some(row) = row_for_item(&state.rows, index) {
-                    changed.insert(row);
+                .collect::<BTreeSet<_>>();
+            if previous_items.len() == items.len() {
+                for index in previous_items
+                    .iter()
+                    .zip(items.iter())
+                    .enumerate()
+                    .filter(|(_, (previous, current))| previous != current)
+                    .map(|(index, _)| index)
+                {
+                    if let Some(row) = row_for_item(&state.rows, index) {
+                        changed.insert(row);
+                    }
                 }
             }
+            for row in changed {
+                state.scroller.update(cx, |scroller, cx| {
+                    scroller.remeasure_items(row..row + 1, cx);
+                });
+            }
         }
-        for row in changed {
+        ScrollAnchorPlan::PreserveExactRow {
+            old_anchor_ix,
+            new_anchor_ix,
+        } => {
             state.scroller.update(cx, |scroller, cx| {
-                scroller.remeasure_items(row..row + 1, cx);
-            });
-        }
-    } else {
-        let (anchor, following_tail) = state.scroller.read_with(cx, |scroller, _| {
-            (scroller.logical_scroll_top(), scroller.is_following_tail())
-        });
-        let relocated_anchor = if following_tail {
-            None
-        } else {
-            previous_rows.get(anchor.item_ix).and_then(|previous| {
-                state
-                    .rows
-                    .iter()
-                    .position(|current| same_row_identity(previous, previous_items, current, items))
-            })
-        };
-        state.scroller.update(cx, |scroller, cx| {
-            if let Some(new_anchor) = relocated_anchor {
                 // Keep the surviving anchor itself out of both splices so its
                 // stable row identity and intra-row offset survive any rebuild.
-                let old_after = old_count - anchor.item_ix - 1;
-                let new_after = new_count - new_anchor - 1;
-                scroller.splice(0..anchor.item_ix, new_anchor, cx);
-                scroller.splice(new_anchor + 1..new_anchor + 1 + old_after, new_after, cx);
-            } else {
+                let old_after = old_count - old_anchor_ix - 1;
+                let new_after = new_count - new_anchor_ix - 1;
+                scroller.splice(0..old_anchor_ix, new_anchor_ix, cx);
+                scroller.splice(
+                    new_anchor_ix + 1..new_anchor_ix + 1 + old_after,
+                    new_after,
+                    cx,
+                );
+                scroller.remeasure_items(0..new_count, cx);
+            });
+        }
+        ScrollAnchorPlan::JumpToRow { new_anchor_ix } => {
+            state.scroller.update(cx, |scroller, cx| {
                 scroller.splice(0..old_count, new_count, cx);
-            }
-            scroller.remeasure_items(0..new_count, cx);
-        });
+                scroller.remeasure_items(0..new_count, cx);
+                scroller.scroll_to_item(new_anchor_ix, cx);
+            });
+        }
+        ScrollAnchorPlan::Reset => {
+            state.scroller.update(cx, |scroller, cx| {
+                scroller.splice(0..old_count, new_count, cx);
+                scroller.remeasure_items(0..new_count, cx);
+            });
+        }
     }
 }
 
@@ -214,7 +371,9 @@ fn row_for_item(rows: &[TimelineRow], item: usize) -> Option<usize> {
     rows.iter().position(|row| match row {
         TimelineRow::Item { index } => *index == item,
         TimelineRow::ActiveTurn { start, len, .. } => item >= *start && item < start + len,
-        TimelineRow::TurnHeader { .. } => false,
+        TimelineRow::HistoryPagination(_)
+        | TimelineRow::TurnHeader { .. }
+        | TimelineRow::TurnCheckpoint { .. } => false,
     })
 }
 
@@ -222,14 +381,21 @@ fn item_at_row(rows: &[TimelineRow], row: usize) -> Option<usize> {
     match rows.get(row)? {
         TimelineRow::Item { index } => Some(*index),
         TimelineRow::ActiveTurn { start, len, .. } if *len > 0 => Some(*start),
-        TimelineRow::TurnHeader { .. } | TimelineRow::ActiveTurn { .. } => None,
+        TimelineRow::HistoryPagination(_)
+        | TimelineRow::TurnHeader { .. }
+        | TimelineRow::TurnCheckpoint { .. }
+        | TimelineRow::ActiveTurn { .. } => None,
     }
 }
 
 struct TimelineSession {
     items: Rc<Vec<TimelineItem>>,
+    turns: Rc<Vec<TurnSpan>>,
+    active_turn_header: Option<ActiveTurnHeader>,
     connection: ConnectionState,
     jobs: Rc<SessionJobsProjection>,
+    pagination: HistoryPaginationView,
+    auto_load_dispatched_for: Option<(usize, Option<String>)>,
     scroller: Entity<MessageScrollerState>,
     markdown: BTreeMap<String, Entity<TextViewState>>,
     item_ids: Vec<String>,
@@ -255,6 +421,7 @@ pub(super) struct SessionTimeline {
 impl SessionTimeline {
     pub(super) fn new(
         projection: &SessionProjection,
+        pagination: HistoryPaginationView,
         parent: WeakEntity<Workbench>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -268,11 +435,16 @@ impl SessionTimeline {
             #[cfg(test)]
             markdown_set_text_calls: 0,
         };
-        this.set_session(projection, cx);
+        this.set_session(projection, pagination, cx);
         this
     }
 
-    pub(super) fn set_session(&mut self, projection: &SessionProjection, cx: &mut Context<Self>) {
+    pub(super) fn set_session(
+        &mut self,
+        projection: &SessionProjection,
+        pagination: HistoryPaginationView,
+        cx: &mut Context<Self>,
+    ) {
         self.session = projection.key.clone();
         self.items = Rc::clone(&projection.items);
         self.pending_link
@@ -284,7 +456,23 @@ impl SessionTimeline {
             return;
         };
         state.connection = projection.connection;
-        let rows = Rc::new(timeline_rows(projection, &self.items));
+        state.pagination = pagination;
+        state.turns = Rc::clone(&projection.turns);
+        state.active_turn_header = projection.active_turn_header();
+        let window_sig = (
+            self.items.len(),
+            self.items.first().map(TimelineItem::stable_id),
+        );
+        if state.auto_load_dispatched_for.as_ref() != Some(&window_sig) {
+            state.auto_load_dispatched_for = None;
+        }
+        let rows = Rc::new(timeline_rows_with_checkpoints(
+            &state.turns,
+            state.active_turn_header.as_ref(),
+            &self.items,
+            &state.pagination,
+            &state.jobs.turn_checkpoints,
+        ));
         let previous_rows = std::mem::replace(&mut state.rows, rows);
         let previous_items = std::mem::replace(&mut state.items, Rc::clone(&projection.items));
         let previous_markdown = previous_items
@@ -363,8 +551,12 @@ impl SessionTimeline {
             key,
             TimelineSession {
                 items: Rc::new(Vec::new()),
+                turns: Rc::default(),
+                active_turn_header: None,
                 connection: projection.connection,
                 jobs: Rc::new(SessionJobsProjection::default()),
+                pagination: HistoryPaginationView::default(),
+                auto_load_dispatched_for: None,
                 scroller,
                 markdown: BTreeMap::new(),
                 item_ids: Vec::new(),
@@ -392,6 +584,7 @@ impl SessionTimeline {
         }
         let previous = Rc::clone(&state.jobs);
         let offline_changed = previous.offline != jobs.offline;
+        let checkpoints_changed = previous.turn_checkpoints != jobs.turn_checkpoints;
         let mut changed_rows = BTreeSet::new();
         for (index, item) in state.items.iter().enumerate() {
             if let TimelineItem::Tool(call) = item {
@@ -406,11 +599,55 @@ impl SessionTimeline {
             }
         }
         state.jobs = Rc::new(jobs);
-        for row in changed_rows {
-            state.scroller.update(cx, |scroller, cx| {
-                scroller.remeasure_items(row..row + 1, cx);
-            });
+        if checkpoints_changed {
+            let next_rows = Rc::new(timeline_rows_with_checkpoints(
+                &state.turns,
+                state.active_turn_header.as_ref(),
+                &state.items,
+                &state.pagination,
+                &state.jobs.turn_checkpoints,
+            ));
+            let previous_rows = std::mem::replace(&mut state.rows, next_rows);
+            let items = Rc::clone(&state.items);
+            sync_scroller(state, &previous_rows, &items, &items, cx);
+        } else {
+            for row in changed_rows {
+                state.scroller.update(cx, |scroller, cx| {
+                    scroller.remeasure_items(row..row + 1, cx);
+                });
+            }
         }
+        if &self.session == session {
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_pagination(
+        &mut self,
+        session: &SessionKey,
+        pagination: HistoryPaginationView,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.states.get_mut(session) else {
+            return;
+        };
+        if state.pagination == pagination {
+            return;
+        }
+        state.pagination = pagination;
+        let mut next_rows = state
+            .rows
+            .iter()
+            .filter(|row| !matches!(row, TimelineRow::HistoryPagination(_)))
+            .cloned()
+            .collect::<Vec<_>>();
+        if state.pagination.is_visible() {
+            next_rows.insert(0, TimelineRow::HistoryPagination(state.pagination.clone()));
+        }
+        let previous_rows = std::mem::replace(&mut state.rows, Rc::new(next_rows));
+        let items = Rc::clone(&state.items);
+        sync_scroller(state, &previous_rows, &items, &items, cx);
         if &self.session == session {
             cx.notify();
         }
@@ -633,14 +870,72 @@ impl SessionTimeline {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn maybe_trigger_auto_load_older(
+    state: &mut TimelineSession,
+    at_top: bool,
+    show_jump: bool,
+    following_tail: bool,
+    parent: &WeakEntity<Workbench>,
+    session: &SessionKey,
+    window: &mut Window,
+    cx: &mut Context<SessionTimeline>,
+) {
+    if !at_top && !state.pagination.loading_older {
+        state.auto_load_dispatched_for = None;
+    } else if at_top
+        && show_jump
+        && !following_tail
+        && state.pagination.can_load_older
+        && !state.pagination.loading_older
+        && state.pagination.older_error.is_none()
+    {
+        let window_sig = (
+            state.items.len(),
+            state.items.first().map(TimelineItem::stable_id),
+        );
+        if state.auto_load_dispatched_for.as_ref() != Some(&window_sig) {
+            state.auto_load_dispatched_for = Some(window_sig);
+            let auto_parent = parent.clone();
+            let auto_session = session.clone();
+            window.defer(cx, move |window, cx| {
+                if let Some(workbench) = auto_parent.upgrade() {
+                    workbench.update(cx, |workbench, cx| {
+                        workbench.load_older_history(&auto_session, window, cx);
+                    });
+                }
+            });
+        }
+    }
+}
+
 impl Render for SessionTimeline {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let parent = self.parent.upgrade().expect("timeline owner is alive");
         let tokens = parent.read(cx).theme.resolved().clone();
-        let Some(state) = self.states.get(&self.session) else {
+        let Some(state) = self.states.get_mut(&self.session) else {
             return div();
         };
         let scroller = state.scroller.clone();
+        let (logical_top, show_jump, following_tail) = scroller.read_with(cx, |scroller, _| {
+            (
+                scroller.logical_scroll_top(),
+                scroller.is_scrolled_up(),
+                scroller.is_following_tail(),
+            )
+        });
+        let at_top =
+            logical_top.item_ix == 0 && logical_top.offset_in_item <= px(TOP_LOAD_THRESHOLD);
+        maybe_trigger_auto_load_older(
+            state,
+            at_top,
+            show_jump,
+            following_tail,
+            &self.parent,
+            &self.session,
+            window,
+            cx,
+        );
         let items = Rc::clone(&self.items);
         let rows = Rc::clone(&state.rows);
         let markdown = state.markdown.clone();
@@ -652,16 +947,15 @@ impl Render for SessionTimeline {
         let jobs = Rc::clone(&state.jobs);
         let entity = cx.entity().clone();
         let parent_weak = self.parent.clone();
+        let session_key = self.session.clone();
         let pending_link = Arc::clone(&self.pending_link);
-        let show_jump = scroller.read(cx).is_scrolled_up();
         let timeline = MessageScroller::new(
             format!("session-timeline:{}", session_id(&self.session)),
             scroller,
             move |index, window, cx| {
-                let rows = &rows;
-                let row = rows[index].clone();
                 render_row(
-                    row,
+                    rows[index].clone(),
+                    &session_key,
                     &items,
                     &entity,
                     &parent_weak,
@@ -693,21 +987,7 @@ impl Render for SessionTimeline {
             .size_full()
             .track_focus(&self.focus)
             .child(timeline)
-            .when(show_jump, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .bottom(px(JUMP_BUTTON_OFFSET))
-                        .right(px(JUMP_BUTTON_OFFSET))
-                        .child(
-                            Button::new("jump-to-latest")
-                                .label("Jump to latest")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.jump_to_latest(window, cx);
-                                })),
-                        ),
-                )
-            })
+            .when(show_jump, |this| this.child(jump_to_latest_button(cx)))
             .children(pending.map(|target| {
                 LinkConfirmation::new(target).on_close(move |window, _| {
                     close_link
@@ -720,9 +1000,24 @@ impl Render for SessionTimeline {
     }
 }
 
+fn jump_to_latest_button(cx: &mut Context<SessionTimeline>) -> impl IntoElement {
+    div()
+        .absolute()
+        .bottom(px(JUMP_BUTTON_OFFSET))
+        .right(px(JUMP_BUTTON_OFFSET))
+        .child(
+            Button::new("jump-to-latest")
+                .label("Jump to latest")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.jump_to_latest(window, cx);
+                })),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_row(
     row: TimelineRow,
+    session: &SessionKey,
     items: &[TimelineItem],
     entity: &Entity<SessionTimeline>,
     parent: &WeakEntity<Workbench>,
@@ -739,6 +1034,9 @@ fn render_row(
     cx: &mut App,
 ) -> gpui_kit::AnyElement {
     match row {
+        TimelineRow::HistoryPagination(pagination) => {
+            render_history_pagination(&pagination, session, parent, tokens)
+        }
         TimelineRow::Item { index } => div()
             .w_full()
             .px_3()
@@ -759,6 +1057,10 @@ fn render_row(
             ))
             .into_any_element(),
         TimelineRow::TurnHeader { number } => render_turn_header(number, tokens),
+        TimelineRow::TurnCheckpoint {
+            number,
+            checkpoint_seq,
+        } => render_turn_checkpoint(number, checkpoint_seq, session, connection, parent, tokens),
         TimelineRow::ActiveTurn { start, len, header } => render_active_turn(
             start,
             len,
@@ -779,6 +1081,89 @@ fn render_row(
             cx,
         ),
     }
+}
+
+fn render_history_pagination(
+    pagination: &HistoryPaginationView,
+    session: &SessionKey,
+    parent: &WeakEntity<Workbench>,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let mut row = div()
+        .id("timeline-history-pagination")
+        .test_support()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .px_3()
+        .py_2();
+    if pagination.loading_older {
+        row = row.child(
+            div()
+                .id("timeline-loading-older")
+                .test_support()
+                .text_size(tokens.metis.metadata_font_size)
+                .text_color(tokens.metis.foreground_secondary)
+                .child(Label::new("Loading older messages…")),
+        );
+    } else if let Some(error) = &pagination.older_error {
+        let retry_parent = parent.clone();
+        let retry_session = session.clone();
+        let can_retry = pagination.can_load_older;
+        row = row
+            .child(
+                div()
+                    .id("timeline-older-error")
+                    .test_support()
+                    .text_size(tokens.metis.metadata_font_size)
+                    .text_color(tokens.metis.status_info)
+                    .child(Label::new(error.clone())),
+            )
+            .child(
+                Button::new("timeline-retry-older")
+                    .label("Retry")
+                    .min_h(px(PAGINATION_BUTTON_MIN_HEIGHT))
+                    .disabled(!can_retry)
+                    .on_click(move |_, window, cx| {
+                        if let Some(workbench) = retry_parent.upgrade() {
+                            workbench.update(cx, |workbench, cx| {
+                                workbench.load_older_history(&retry_session, window, cx);
+                            });
+                        }
+                    }),
+            );
+    } else if pagination.reached_visible_limit {
+        row = row.child(
+            div()
+                .id("timeline-older-limit")
+                .test_support()
+                .text_size(tokens.metis.metadata_font_size)
+                .text_color(tokens.metis.foreground_secondary)
+                .child(Label::new(
+                    "Older messages are hidden above the visible limit",
+                )),
+        );
+    } else if pagination.can_load_older {
+        let load_parent = parent.clone();
+        let load_session = session.clone();
+        row = row.child(
+            Button::new("timeline-load-older")
+                .ghost()
+                .label("Load older messages")
+                .min_h(px(PAGINATION_BUTTON_MIN_HEIGHT))
+                .on_click(move |_, window, cx| {
+                    if let Some(workbench) = load_parent.upgrade() {
+                        workbench.update(cx, |workbench, cx| {
+                            workbench.load_older_history(&load_session, window, cx);
+                        });
+                    }
+                }),
+        );
+    }
+    row.into_any_element()
 }
 
 fn render_turn_header(number: u32, tokens: &ResolvedTokens) -> gpui_kit::AnyElement {
@@ -811,6 +1196,53 @@ fn render_turn_header(number: u32, tokens: &ResolvedTokens) -> gpui_kit::AnyElem
                 .flex_1()
                 .border_t_1()
                 .border_color(tokens.metis.border_subtle),
+        )
+        .into_any_element()
+}
+
+fn render_turn_checkpoint(
+    number: u32,
+    checkpoint_seq: i64,
+    session: &SessionKey,
+    connection: ConnectionState,
+    parent: &WeakEntity<Workbench>,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let fork_parent = parent.clone();
+    let fork_session_id = session.session_id.clone();
+    let online = connection == ConnectionState::Online;
+    div()
+        .id(format!("turn-checkpoint-{number}"))
+        .test_support()
+        .w_full()
+        .px_3()
+        .pt_1()
+        .pb_2()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap_2()
+        .child(
+            Button::new(format!("turn-checkpoint-fork-{number}"))
+                .ghost()
+                .label("Fork from here")
+                .min_h(px(PAGINATION_BUTTON_MIN_HEIGHT))
+                .min_w(px(PAGINATION_BUTTON_MIN_HEIGHT))
+                .disabled(!online)
+                .when(!online, |button| {
+                    button.text_color(tokens.metis.foreground_secondary)
+                })
+                .on_click(move |_, _, cx| {
+                    if let Some(workbench) = fork_parent.upgrade() {
+                        workbench.update(cx, |workbench, cx| {
+                            workbench.dispatch_catalog_fork(
+                                fork_session_id.clone(),
+                                Some(checkpoint_seq),
+                                cx,
+                            );
+                        });
+                    }
+                }),
         )
         .into_any_element()
 }
@@ -1069,5 +1501,444 @@ impl RenderOnce for ToolCallView {
             on_stop_job: self.on_stop_job,
         };
         tool_call::render(&card)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use gpui_kit::{
+        TestAppContext, VisualTestContext, base::test_support, test::TestWindowExt as _,
+    };
+
+    use super::*;
+    use crate::workbench::{
+        preview::{open_preview, preview},
+        session::TurnSpan,
+    };
+
+    const TEST_SCROLL_DELTA: f32 = 20.;
+
+    fn user_item(id: &str, text: &str) -> TimelineItem {
+        TimelineItem::User {
+            id: id.to_owned(),
+            text: text.into(),
+        }
+    }
+
+    fn settle(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn build_two_turn_prepend_fixtures() -> (SessionProjection, SessionProjection) {
+        let mut before = preview().sessions.remove(0);
+        before.active_turn = None;
+        before.items = Rc::new(vec![
+            user_item("u-20", "turn 2 start"),
+            user_item("u-21", "turn 2 second"),
+        ]);
+        before.turns = Rc::new(vec![TurnSpan {
+            number: 2,
+            start: 0,
+            len: 2,
+        }]);
+
+        let mut after = before.clone();
+        after.items = Rc::new(vec![
+            user_item("u-10", "turn 1 first"),
+            user_item("u-11", "turn 1 second"),
+            user_item("u-19", "turn 2 earlier"),
+            user_item("u-20", "turn 2 start"),
+            user_item("u-21", "turn 2 second"),
+        ]);
+        after.turns = Rc::new(vec![
+            TurnSpan {
+                number: 1,
+                start: 0,
+                len: 2,
+            },
+            TurnSpan {
+                number: 2,
+                start: 2,
+                len: 3,
+            },
+        ]);
+        (before, after)
+    }
+
+    #[test]
+    fn scroll_anchor_preserves_item_identity_across_prepend_with_turn_header_and_pagination_changes()
+     {
+        // Start with a window anchored at Turn 2 (no Turn 1 loaded yet) and an idle
+        // pagination header at row 0.
+        let (before_projection, after_projection) = build_two_turn_prepend_fixtures();
+        let before_pagination = HistoryPaginationView {
+            can_load_older: true,
+            ..HistoryPaginationView::default()
+        };
+        let before_rows = timeline_rows(
+            &before_projection,
+            &before_projection.items,
+            &before_pagination,
+        );
+        // [HistoryPagination, TurnHeader(2), Item(u-20), Item(u-21)]
+        assert_eq!(before_rows.len(), 4);
+        assert!(matches!(before_rows[0], TimelineRow::HistoryPagination(_)));
+        assert_eq!(before_rows[1], TimelineRow::TurnHeader { number: 2 });
+        assert_eq!(before_rows[2], TimelineRow::Item { index: 0 });
+
+        // Prepend Turn 1 (2 items, no TurnHeader for Turn 1) plus 1 earlier item
+        // in Turn 2, and exhaust older history (removing HistoryPagination).
+        // Inserted items = 3, but row count delta = +2 (3 items added, 1 pagination row removed).
+        let after_pagination = HistoryPaginationView::default();
+        let after_rows = timeline_rows(
+            &after_projection,
+            &after_projection.items,
+            &after_pagination,
+        );
+        // [Item(u-10), Item(u-11), TurnHeader(2), Item(u-19), Item(u-20), Item(u-21)]
+        assert_eq!(after_rows.len(), 6);
+
+        // Case 1: Reader anchored on `u-20` (old row 2) moves to new row 4 via
+        // `PreserveExactRow`, even though inserted_items (3) != row delta (2).
+        assert_eq!(
+            plan_scroll_anchor(
+                false,
+                2,
+                before_rows.len(),
+                &before_rows,
+                &before_projection.items,
+                &after_rows,
+                &after_projection.items,
+            ),
+            ScrollAnchorPlan::PreserveExactRow {
+                old_anchor_ix: 2,
+                new_anchor_ix: 4,
+            }
+        );
+        assert_eq!(
+            item_at_row(&after_rows, 4).map(|idx| after_projection.items[idx].stable_id()),
+            Some("user:u-20".to_owned())
+        );
+
+        // Case 2: Reader scrolled all the way to the top pagination row (row 0)
+        // stays anchored to the first surviving content row (`TurnHeader(2)` -> row 2)
+        // instead of jumping to the newly prepended top item at row 0.
+        assert_eq!(
+            plan_scroll_anchor(
+                false,
+                0,
+                before_rows.len(),
+                &before_rows,
+                &before_projection.items,
+                &after_rows,
+                &after_projection.items,
+            ),
+            ScrollAnchorPlan::JumpToRow { new_anchor_ix: 2 }
+        );
+
+        // Case 3: Appending a live item at the tail while parked at row 0 keeps
+        // the pagination row in place without pushing the reader down.
+        let mut appended = before_projection.clone();
+        Rc::make_mut(&mut appended.items).push(user_item("u-22", "live tail"));
+        Rc::make_mut(&mut appended.turns)[0].len = 3;
+        let appended_rows = timeline_rows(&appended, &appended.items, &before_pagination);
+        assert_eq!(
+            plan_scroll_anchor(
+                false,
+                0,
+                before_rows.len(),
+                &before_rows,
+                &before_projection.items,
+                &appended_rows,
+                &appended.items,
+            ),
+            ScrollAnchorPlan::PreserveExactRow {
+                old_anchor_ix: 0,
+                new_anchor_ix: 0,
+            }
+        );
+
+        // Case 4: Reader following the tail keeps tail-follow Reset semantics.
+        assert_eq!(
+            plan_scroll_anchor(
+                true,
+                2,
+                before_rows.len(),
+                &before_rows,
+                &before_projection.items,
+                &after_rows,
+                &after_projection.items,
+            ),
+            ScrollAnchorPlan::Reset
+        );
+    }
+
+    fn set_pagination_and_settle(
+        cx: &mut VisualTestContext,
+        view: &Entity<Workbench>,
+        session_key: &SessionKey,
+        pagination: HistoryPaginationView,
+    ) {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.set_history_pagination_for_test(session_key, pagination, cx);
+            });
+        });
+        settle(cx);
+    }
+
+    fn assert_pagination_states_render_and_retry(
+        cx: &mut VisualTestContext,
+        view: &Entity<Workbench>,
+        session_key: &SessionKey,
+        load_calls: &Cell<usize>,
+    ) {
+        // Loading state shows non-clickable indicator and hides the action button (STA-03).
+        set_pagination_and_settle(
+            cx,
+            view,
+            session_key,
+            HistoryPaginationView {
+                can_load_older: false,
+                loading_older: true,
+                reached_visible_limit: false,
+                older_error: None,
+            },
+        );
+        cx.update(|window, _| {
+            assert!(window.find("timeline-loading-older").visible());
+            assert!(window.try_find("timeline-load-older").is_none());
+            let texts = test_support::texts(window);
+            assert!(texts.iter().any(|t| t.text() == "Loading older messages…"));
+        });
+
+        // Error state shows actionable message + Retry button (COPY-03).
+        set_pagination_and_settle(
+            cx,
+            view,
+            session_key,
+            HistoryPaginationView {
+                can_load_older: true,
+                loading_older: false,
+                reached_visible_limit: false,
+                older_error: Some(
+                    "Loading older messages timed out. Retry to try again.".to_owned(),
+                ),
+            },
+        );
+        let calls_before_retry = load_calls.get();
+        cx.update(|window, cx| {
+            assert!(window.find("timeline-older-error").visible());
+            assert!(window.find("timeline-retry-older").visible());
+            window.click("timeline-retry-older", cx);
+        });
+        settle(cx);
+        assert_eq!(load_calls.get(), calls_before_retry + 1);
+
+        // Visible-limit state renders the non-interactive notice.
+        set_pagination_and_settle(
+            cx,
+            view,
+            session_key,
+            HistoryPaginationView {
+                can_load_older: false,
+                loading_older: false,
+                reached_visible_limit: true,
+                older_error: None,
+            },
+        );
+        cx.update(|window, _| {
+            assert!(window.find("timeline-older-limit").visible());
+            let texts = test_support::texts(window);
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.text() == "Older messages are hidden above the visible limit")
+            );
+        });
+    }
+
+    fn prepend_turn_one_projection(
+        initial: &super::super::WorkbenchProjection,
+    ) -> super::super::WorkbenchProjection {
+        let mut prepended = initial.clone();
+        let mut combined = (10..20)
+            .map(|index| user_item(&format!("u-{index}"), &format!("older {index}")))
+            .collect::<Vec<_>>();
+        combined.extend(prepended.sessions[0].items.iter().cloned());
+        prepended.sessions[0].items = Rc::new(combined);
+        prepended.sessions[0].turns = Rc::new(vec![
+            TurnSpan {
+                number: 1,
+                start: 0,
+                len: 10,
+            },
+            TurnSpan {
+                number: 2,
+                start: 10,
+                len: 24,
+            },
+        ]);
+        prepended
+    }
+
+    fn assert_scroll_anchor_survives_prepend(
+        cx: &mut VisualTestContext,
+        view: &Entity<Workbench>,
+        timeline: &Entity<SessionTimeline>,
+        timeline_scroller: &Entity<gpui_kit::component::message_scroller::MessageScrollerState>,
+        session_key: &SessionKey,
+        initial: &super::super::WorkbenchProjection,
+    ) {
+        set_pagination_and_settle(
+            cx,
+            view,
+            session_key,
+            HistoryPaginationView {
+                can_load_older: true,
+                ..HistoryPaginationView::default()
+            },
+        );
+        timeline_scroller.update(cx, |scroller, cx| {
+            assert!(scroller.scroll_to_item(12, cx));
+        });
+        cx.update(|window, cx| {
+            window.scroll(
+                "session-timeline-content",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                    px(TOP_LOAD_THRESHOLD),
+                    px(TEST_SCROLL_DELTA),
+                )),
+                cx,
+            );
+        });
+        settle(cx);
+        let before = timeline_scroller.read_with(cx, |scroller, _| scroller.logical_scroll_top());
+        let anchored_id = timeline.read_with(cx, |timeline, _| {
+            let state = timeline.states.get(session_key).expect("timeline state");
+            item_at_row(&state.rows, before.item_ix)
+                .map(|index| state.items[index].stable_id())
+                .expect("anchored item id")
+        });
+        assert!(before.offset_in_item > px(TOP_LOAD_THRESHOLD));
+
+        let prepended = prepend_turn_one_projection(initial);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                // Exhaust pagination simultaneously with prepending Turn 1.
+                view.history_pagination_override
+                    .insert(session_key.clone(), HistoryPaginationView::default());
+                view.replace_projection(prepended, Some(session_key), window, cx);
+            });
+        });
+        settle(cx);
+
+        let after = timeline_scroller.read_with(cx, |scroller, _| scroller.logical_scroll_top());
+        let after_id = timeline.read_with(cx, |timeline, _| {
+            let state = timeline.states.get(session_key).expect("timeline state");
+            item_at_row(&state.rows, after.item_ix)
+                .map(|index| state.items[index].stable_id())
+                .expect("relocated anchored item id")
+        });
+        // 10 items inserted, 1 HistoryPagination row removed -> net row shift is +9.
+        assert_eq!(after.item_ix, before.item_ix + 9);
+        assert_eq!(after.offset_in_item, before.offset_in_item);
+        assert_eq!(after_id, anchored_id);
+    }
+
+    #[gpui_kit::test]
+    fn timeline_pagination_controls_render_all_states_and_preserve_scroll_anchor_on_prepend(
+        cx: &mut TestAppContext,
+    ) {
+        let mut initial = preview();
+        let session_key = initial.sessions[0].key.clone();
+        initial.sessions[0].active_turn = None;
+        let items = (20..44)
+            .map(|index| user_item(&format!("u-{index}"), &format!("message {index}")))
+            .collect::<Vec<_>>();
+        initial.sessions[0].items = Rc::new(items);
+        initial.sessions[0].turns = Rc::new(vec![TurnSpan {
+            number: 2,
+            start: 0,
+            len: 24,
+        }]);
+
+        let (handle, view, _) = open_preview(cx, initial.clone());
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        let load_calls = Rc::new(Cell::new(0usize));
+        let load_calls_cb = Rc::clone(&load_calls);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.set_load_older_handler_for_test(Rc::new(move |_| {
+                    load_calls_cb.set(load_calls_cb.get() + 1);
+                    true
+                }));
+                view.set_history_pagination_for_test(
+                    &session_key,
+                    HistoryPaginationView {
+                        can_load_older: true,
+                        ..HistoryPaginationView::default()
+                    },
+                    cx,
+                );
+            });
+        });
+        settle(&mut cx);
+
+        // Initial snapshot anchored at the bottom must not auto-trigger loading.
+        assert_eq!(load_calls.get(), 0);
+
+        // Preserve Composer draft selection while triggering Load older messages (STA-06).
+        let composer = view
+            .read_with(&cx, |view, _| view.composer.clone())
+            .expect("Composer");
+        let input = composer.read_with(&cx, super::super::composer::Composer::input_state);
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.set_value("keep selection", window, cx);
+                input.set_selected_range(2..6, cx);
+            });
+        });
+        settle(&mut cx);
+
+        // Scroll to the top so the pagination row is visible, then inspect & click.
+        let timeline = view
+            .read_with(&cx, |view, _| view.timeline.clone())
+            .expect("Timeline");
+        let timeline_scroller = timeline.read_with(&cx, SessionTimeline::scroller_state);
+        timeline_scroller.update(&mut cx, |scroller, cx| {
+            assert!(scroller.scroll_to_item(0, cx));
+        });
+        settle(&mut cx);
+        // Auto-load fired once on reaching top while scrolled up; clicking button also works.
+        let calls_after_scroll_top = load_calls.get();
+        assert_eq!(calls_after_scroll_top, 1);
+        cx.update(|window, cx| {
+            assert!(window.find("timeline-load-older").visible());
+            window.click("timeline-load-older", cx);
+        });
+        settle(&mut cx);
+        assert_eq!(load_calls.get(), calls_after_scroll_top + 1);
+        assert_eq!(
+            input.read_with(&cx, |input, _| input.selected_range()),
+            2..6
+        );
+
+        assert_pagination_states_render_and_retry(&mut cx, &view, &session_key, &load_calls);
+        assert_scroll_anchor_survives_prepend(
+            &mut cx,
+            &view,
+            &timeline,
+            &timeline_scroller,
+            &session_key,
+            &initial,
+        );
     }
 }

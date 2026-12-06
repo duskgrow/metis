@@ -1,12 +1,11 @@
 diff --git a/crates/metis/src/workbench/session/navigation.rs b/crates/metis/src/workbench/session/navigation.rs
-index 8a9ffce..5ac3af8 100644
 --- a/crates/metis/src/workbench/session/navigation.rs
 +++ b/crates/metis/src/workbench/session/navigation.rs
-@@ -425,6 +425,7 @@ impl Render for SessionNavigation {
+@@ -932,6 +932,7 @@ impl Render for SessionNavigation {
                  .pl(indentation)
                  .when(selected, |item| {
                      item.bg(row_tokens.projected.selection)
 +                        .border_l_2()
                          .text_color(row_tokens.projected.foreground)
                  })
-                 .child(
+                 .child(row_content);

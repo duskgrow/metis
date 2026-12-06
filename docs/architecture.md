@@ -33,7 +33,7 @@ flowchart TD
 
 扩展 dsh 直接承担主机服务。Metis 的私有 Node.js Host 通过 dsh 公开的 profile 启动入口装配 Harness、认证、客户端通信和 Metis 扩展，不承载 Web 前端。Harness 负责智能体会话、任务、审批、事件和历史；Metis 扩展负责项目文件、Git 操作以及主机、项目与会话之间的映射。工作台使用 Rust，统一管理这些组件的版本与启动。
 
-工作台从 Harness 读取可用模型和 Effort，在设备上保留每个 Session 的选择、草稿和本地队列。提示词交给 Host 接收时携带当前选择。Host 通过 Harness 的 inbox 和执行事件绑定路由，接收回执与执行结果分别由各自的接口确认。参见 [ADR 0013](decisions/0013-bind-workbench-prompts-to-model-selection.md)。
+工作台直接复用 Harness 原生的 Session 级模型选择与 Host 托管提示词队列：从 Harness 读取模型目录并通过 `session/selectModel` 更新 Session 共享模型与 Effort，通过 `session/prompt`（`queue` / `steer`）、`session/updateQueue` 与 `session/observeState` 提交、编辑、移除和观察待执行提示词；设备仅保留本地未提交草稿与编辑基线。参见 [ADR 0023](decisions/0023-adopt-shared-session-model-and-host-queue.md)。
 
 同一个 `METIS_HOME` 同时只有一个 Host。同一 OS 用户在规范化后的同一状态根上只运行一个桌面实例；再次启动只在现有桌面新增窗口，不同状态根使用独立的桌面进程。所有窗口共享当前 Host，每个已接入的 Session 独立订阅事件并保有自己的连接状态。
 

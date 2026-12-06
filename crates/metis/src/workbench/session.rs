@@ -10,14 +10,23 @@ mod local_host;
 mod models_settings;
 mod navigation;
 mod question_dock;
+mod session_catalog;
 mod timeline;
 mod tool_call;
 
-use std::{cell::RefCell, collections::BTreeMap, fmt::Write as _, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashSet, hash_map::RandomState},
+    fmt::Write as _,
+    fs,
+    hash::{BuildHasher as _, Hasher as _},
+    path::Path,
+    rc::Rc,
+};
 
 use gpui_kit::{
-    App, AppContext as _, Context, Decorations, Entity, FocusHandle, Render, ScrollHandle,
-    SharedString, Subscription, Task, WeakEntity, Window,
+    AnyWindowHandle, App, AppContext as _, Context, Decorations, Entity, FocusHandle, Render,
+    ScrollHandle, SharedString, Subscription, Task, WeakEntity, Window,
     base::{Disableable as _, StyledExt as _, TestSupportExt as _},
     component::{
         Placement, ThemeMode, WindowExt as _,
@@ -43,16 +52,19 @@ use super::{
 };
 use composer::Composer;
 use diff_review::DiffReview;
-use host_bridge::GitDiffResult;
+use host_bridge::{GitDiffResult, HistoryPaginationView};
 use host_projection::{JobOutputProjection, SessionJobsProjection, UserQuestionProjection};
 #[cfg(test)]
 use host_projection::{JobProjectionStatus, UserQuestionLifecycle};
 use jobs_rail::{JobsRailState, JobsReturnFocus};
-use local_host::{ActiveHost, ProjectOpen};
+use local_host::{
+    ActiveHost, ColdStartTarget, ProjectOpen, SessionRecoveryState, StartupRecoveryState,
+};
 use metis::{
     client::{
         CatalogModel, CatalogProviderFailure, DiscoveredModel, ModelCatalog, ModelDiscoveryRequest,
-        ModelRoute, ModelSelection, SettingsNamespaceView, SettingsPathOp, UserQuestionOutcome,
+        ModelRoute, ModelSelection, PromptMode, QueuePlacement, SessionQueuedItem,
+        SettingsNamespaceView, SettingsPathOp, UserQuestionOutcome,
     },
     headless::HostMode,
     session_transport::{HostConfigError, LocalHostOwnership},
@@ -62,6 +74,10 @@ use models_settings::{
     ModelsSettingsSnapshot, TokensProvider, collect_credential_refs, sheet_width_for_viewport,
 };
 use navigation::SessionNavigation;
+use session_catalog::{
+    ActiveSessionLru, CatalogFilter, CatalogWorkspaceGroup, DEFAULT_MAX_ACTIVE_SESSIONS,
+    SessionCatalog, SessionSearchOverlay,
+};
 use timeline::SessionTimeline;
 
 const SIDEBAR_WIDTH: f32 = 268.;
@@ -144,6 +160,17 @@ impl HostAccessState {
             LocalHostOwnership::DesktopPrivate => HostMode::Private,
         };
         Self::Connected(mode)
+    }
+
+    fn with_ownership(ownership: LocalHostOwnership, connection: ConnectionState) -> Self {
+        let mode = match ownership {
+            LocalHostOwnership::Attached(mode) => mode,
+            LocalHostOwnership::DesktopPrivate => HostMode::Private,
+        };
+        match connection {
+            ConnectionState::Online => Self::Connected(mode),
+            ConnectionState::Offline => Self::Offline(Some(mode)),
+        }
     }
 
     fn with_connection(self, connection: ConnectionState) -> Self {
@@ -260,6 +287,35 @@ impl TimelineItem {
 pub(super) struct QueueItemProjection {
     pub(super) id: String,
     pub(super) text: String,
+}
+
+/// Host-observed queue metadata carried alongside `SessionProjection.queue` so
+/// Composer can display placement (`Queued` vs `Steering`), origin tagging
+/// (`metis:<deviceId>:` vs other devices), and paused-queue status without
+/// changing `SessionProjection` fixture layouts outside `session/`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct HostQueueSnapshot {
+    pub(super) observed: bool,
+    pub(super) items: Vec<SessionQueuedItem>,
+    pub(super) paused: bool,
+}
+
+impl HostQueueSnapshot {
+    pub(super) fn from_projection_queue(queue: &[QueueItemProjection]) -> Self {
+        Self {
+            observed: false,
+            items: queue
+                .iter()
+                .map(|item| SessionQueuedItem {
+                    id: item.id.clone(),
+                    placement: QueuePlacement::Queued,
+                    rpc_id: None,
+                    content: vec![serde_json::json!({ "type": "text", "text": item.text })],
+                })
+                .collect(),
+            paused: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -433,32 +489,58 @@ pub(super) enum SessionIntent {
         request_id: u64,
         origin: SessionKey,
     },
+    /// Update the Session's shared model and optional reasoning effort via
+    /// `session/selectModel` (ADR 0023).
+    SelectModel {
+        session: SessionKey,
+        generation: u64,
+        selection: ModelSelection,
+    },
+    /// Submit a prompt directly to the Host via native `session/prompt`
+    /// (`PromptMode::Queue` or `PromptMode::Steer`) with a caller-owned `request_id`.
     Send {
         session: SessionKey,
         generation: u64,
+        request_id: String,
         text: String,
-        selection: ModelSelection,
-        retry_id: Option<String>,
+        mode: PromptMode,
     },
-    /// Recorded client-locally: the Composer owns the queue, so this intent
-    /// sends no Host command and `Recorded` does not mean the Host accepted
-    /// the prompt. Dispatch later re-uses `Send`.
-    Queue {
+    /// Edit a still-pending Host queue item via `session/updateQueue`.
+    EditQueued {
         session: SessionKey,
+        generation: u64,
         item_id: String,
         text: String,
-        selection: ModelSelection,
+    },
+    /// Remove a still-pending Host queue item via `session/updateQueue`.
+    RemoveQueued {
+        session: SessionKey,
+        generation: u64,
+        item_id: String,
+    },
+    /// Promote a `Queued` Host queue item to `Steering` via `session/updateQueue`.
+    SteerQueued {
+        session: SessionKey,
+        generation: u64,
+        item_id: String,
     },
     Approval {
         call: ToolCallKey,
         decision: ApprovalDecision,
         generation: u64,
     },
-    /// Request cancellation of the Session's active turn. `Recorded` only
-    /// means the command was queued; the Host's `TurnEnd` owns the execution state.
+    /// Request cancellation of the Session's active turn (`keepInbox: true`).
+    /// `Recorded` only means the command was queued; the Host's `TurnEnd` owns
+    /// the execution state.
     Cancel {
         session: SessionKey,
         generation: u64,
+    },
+    /// Stop the active turn and remove every listed pending Host queue item.
+    CancelAndClearQueue {
+        session: SessionKey,
+        generation: u64,
+        item_ids: Vec<String>,
     },
 }
 
@@ -488,6 +570,38 @@ pub(in crate::workbench::session) enum TestJobCommand {
 #[cfg(test)]
 pub(in crate::workbench::session) type TestJobCommandHandler =
     Rc<RefCell<dyn FnMut(TestJobCommand) -> EffectResult>>;
+
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::workbench::session) enum TestCatalogAction {
+    SetQuery(String),
+    ToggleArchived,
+    OpenOrAttach {
+        session_id: String,
+        workspace_id: Option<String>,
+    },
+    CreateSession {
+        workspace_id: String,
+    },
+    Archive {
+        session_id: String,
+        stop_activity: bool,
+    },
+    Unarchive {
+        session_id: String,
+    },
+    TogglePin {
+        session_id: String,
+    },
+    Fork {
+        session_id: String,
+        at_seq: Option<i64>,
+    },
+}
+
+#[cfg(test)]
+pub(in crate::workbench::session) type TestCatalogActionHandler =
+    Rc<RefCell<dyn FnMut(TestCatalogAction) -> bool>>;
 
 /// Owns only local navigation and focus. It never stores or rolls back Host
 /// facts; the current projection is supplied separately to each native view.
@@ -829,12 +943,38 @@ pub(crate) struct Workbench {
     job_outputs_override: BTreeMap<(SessionKey, String), JobOutputProjection>,
     #[cfg(test)]
     job_command_handler_override: Option<TestJobCommandHandler>,
+    #[cfg(test)]
+    history_pagination_override: BTreeMap<SessionKey, HistoryPaginationView>,
+    #[cfg(test)]
+    load_older_handler_override: Option<Rc<dyn Fn(SessionKey) -> bool>>,
+    #[cfg(test)]
+    host_queue_override: BTreeMap<SessionKey, HostQueueSnapshot>,
+    #[cfg(test)]
+    catalog_action_handler_override: Option<TestCatalogActionHandler>,
+    /// Per-installation client device prefix used to tag `requestId` values
+    /// (`metis:<deviceId>:<uuid>` per ADR 0023 Guardrail 5).
+    device_id: String,
+    /// Injected nonce generator for `requestId` suffixes; shared across
+    /// `Composer` instances so LRU pruning never resets or repeats IDs.
+    request_nonce: RequestNonceGenerator,
     effects: EffectHandler,
     host: Option<ActiveHost>,
+    cold_start: Option<ColdStartTarget>,
+    cold_start_attempt: u64,
+    startup_recovery: Option<StartupRecoveryState>,
+    startup_retry_in_flight: bool,
     /// Deterministic previews have no Host attach and keep Session-only status.
     host_access: Option<HostAccessState>,
     project_open: ProjectOpen,
     status_notice: Option<SharedString>,
+    window_handle: AnyWindowHandle,
+    session_catalog: SessionCatalog,
+    catalog_filter: CatalogFilter,
+    active_session_lru: ActiveSessionLru,
+    catalog_notice: Option<String>,
+    catalog_search_task: Option<Task<()>>,
+    catalog_search_generation: u64,
+    pending_catalog_select: Option<String>,
     /// Sessions whose stop request was queued for the shown generation. The
     /// Host's `TurnEnd` (or a failed command) clears the entry.
     stopping: BTreeMap<SessionKey, u64>,
@@ -843,6 +983,7 @@ pub(crate) struct Workbench {
 }
 
 impl Workbench {
+    #[allow(clippy::too_many_lines)] // Single-pass initialization of Workbench entities, focus handles, and catalog state.
     pub(super) fn new(
         projection: WorkbenchProjection,
         effects: &EffectHandler,
@@ -870,11 +1011,33 @@ impl Workbench {
             )
         });
         let parent = cx.weak_entity();
-        let timeline = first.map(|session| cx.new(|cx| SessionTimeline::new(session, parent, cx)));
+        let timeline = first.map(|session| {
+            cx.new(|cx| SessionTimeline::new(session, HistoryPaginationView::default(), parent, cx))
+        });
+        let device_id = default_device_id();
+        let request_nonce = default_request_nonce_generator();
         let parent = cx.weak_entity();
         let composer = first.map(|session| {
-            cx.new(|cx| Composer::new(session, None, parent, Rc::clone(effects), window, cx))
+            let queue = HostQueueSnapshot::from_projection_queue(&session.queue);
+            cx.new(|cx| {
+                Composer::new(
+                    session,
+                    None,
+                    &queue,
+                    device_id.clone(),
+                    Rc::clone(&request_nonce),
+                    parent,
+                    Rc::clone(effects),
+                    window,
+                    cx,
+                )
+            })
         });
+        let window_handle = window.window_handle();
+        let mut active_session_lru = ActiveSessionLru::new(DEFAULT_MAX_ACTIVE_SESSIONS);
+        for session in &projection.sessions {
+            active_session_lru.touch(&session.key.session_id);
+        }
         Self {
             theme,
             projection,
@@ -904,11 +1067,33 @@ impl Workbench {
             job_outputs_override: BTreeMap::new(),
             #[cfg(test)]
             job_command_handler_override: None,
+            #[cfg(test)]
+            history_pagination_override: BTreeMap::new(),
+            #[cfg(test)]
+            load_older_handler_override: None,
+            #[cfg(test)]
+            host_queue_override: BTreeMap::new(),
+            #[cfg(test)]
+            catalog_action_handler_override: None,
+            device_id,
+            request_nonce,
             effects: Rc::clone(effects),
             host: None,
+            cold_start: None,
+            cold_start_attempt: 0,
+            startup_recovery: None,
+            startup_retry_in_flight: false,
             host_access: None,
             project_open: ProjectOpen::default(),
             status_notice: None,
+            window_handle,
+            session_catalog: SessionCatalog::new(Some("local".to_owned())),
+            catalog_filter: CatalogFilter::default(),
+            active_session_lru,
+            catalog_notice: None,
+            catalog_search_task: None,
+            catalog_search_generation: 0,
+            pending_catalog_select: None,
             stopping: BTreeMap::new(),
             quit_subscription: None,
             close_subscription: None,
@@ -967,13 +1152,16 @@ impl Workbench {
         &self,
         timeline: Option<Entity<SessionTimeline>>,
         composer: Option<Entity<Composer>>,
+        recovery: Option<(&SessionKey, SessionRecoveryState)>,
         current_jobs: Option<(&SessionKey, &SessionJobsProjection)>,
         tokens: &ResolvedTokens,
         header_height: f32,
         layout: ShellLayout,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let chat = Self::session_chat_content(timeline, composer);
+        let recovery_banner =
+            recovery.map(|(key, state)| Self::session_recovery_banner(key, &state, tokens, cx));
+        let chat = Self::session_chat_content(recovery_banner, timeline, composer);
         let rail = self
             .review_rail
             .as_ref()
@@ -1029,10 +1217,77 @@ impl Workbench {
             .into_any_element()
     }
 
+    fn session_recovery_banner(
+        key: &SessionKey,
+        state: &SessionRecoveryState,
+        tokens: &ResolvedTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let retry_key = key.clone();
+        let busy = state.is_busy();
+        let status_label = state.status_label();
+        let action_label = state.action_label();
+        let message = state.message().clone();
+        div()
+            .id("session-recovery-region")
+            .test_support()
+            .flex_shrink_0()
+            .flex()
+            .justify_center()
+            .bg(tokens.metis.code_surface)
+            .border_b_1()
+            .border_color(tokens.metis.border_subtle)
+            .child(
+                div()
+                    .id("session-recovery-banner")
+                    .test_support()
+                    .w_full()
+                    .max_w(px(SESSION_CONTENT_WIDTH))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(tokens.metis.metadata_font_size)
+                                    .text_color(tokens.metis.status_info)
+                                    .child(Label::new(status_label)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(tokens.metis.metadata_font_size)
+                                    .text_color(tokens.metis.foreground_secondary)
+                                    .child(Label::new(message)),
+                            ),
+                    )
+                    .child(
+                        div().flex_shrink_0().child(
+                            Button::new("session-recovery-action")
+                                .label(action_label)
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.retry_session_recovery(&retry_key, window, cx);
+                                })),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// The chat column shared by the product and the design shell. The
     /// Timeline owns the active Turn card so focus and scroll identities stay
     /// stable while the Turn moves between the card and the document flow.
     fn session_chat_content(
+        recovery_banner: Option<gpui_kit::AnyElement>,
         timeline: Option<Entity<SessionTimeline>>,
         composer: Option<Entity<Composer>>,
     ) -> gpui_kit::AnyElement {
@@ -1075,6 +1330,7 @@ impl Workbench {
             .flex()
             .flex_col()
             .size_full()
+            .children(recovery_banner)
             .children(timeline_region)
             .children(composer_region)
             .into_any_element()
@@ -1227,6 +1483,54 @@ impl Workbench {
                     .and_then(|sessions| Some(sessions.get(session)?.bridge.jobs_projection()))
             })
             .unwrap_or_default()
+    }
+
+    pub(in crate::workbench::session) fn history_pagination_for(
+        &self,
+        session: &SessionKey,
+    ) -> HistoryPaginationView {
+        #[cfg(test)]
+        if self.host.is_none() {
+            return self
+                .history_pagination_override
+                .get(session)
+                .cloned()
+                .unwrap_or_default();
+        }
+        self.host
+            .as_ref()
+            .and_then(|host| {
+                host.sessions
+                    .try_borrow()
+                    .ok()
+                    .and_then(|sessions| Some(sessions.get(session)?.bridge.history_pagination()))
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn set_history_pagination_for_test(
+        &mut self,
+        session: &SessionKey,
+        pagination: HistoryPaginationView,
+        cx: &mut Context<Self>,
+    ) {
+        self.history_pagination_override
+            .insert(session.clone(), pagination.clone());
+        if let Some(timeline) = &self.timeline {
+            timeline.update(cx, |timeline, cx| {
+                timeline.set_pagination(session, pagination, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn set_load_older_handler_for_test(
+        &mut self,
+        handler: Rc<dyn Fn(SessionKey) -> bool>,
+    ) {
+        self.load_older_handler_override = Some(handler);
     }
 
     fn job_output_for(&self, session: &SessionKey, job_id: &str) -> Option<JobOutputProjection> {
@@ -1812,6 +2116,233 @@ impl Workbench {
         self.host_access
     }
 
+    pub(in crate::workbench::session) fn visible_catalog_groups(
+        &self,
+    ) -> Vec<CatalogWorkspaceGroup> {
+        let attached = self.attached_session_ids();
+        self.session_catalog
+            .visible_workspaces_and_sessions(&self.catalog_filter, &attached)
+    }
+
+    pub(in crate::workbench::session) const fn catalog_filter(&self) -> &CatalogFilter {
+        &self.catalog_filter
+    }
+
+    pub(in crate::workbench::session) fn catalog_search_overlay(&self) -> &SessionSearchOverlay {
+        self.session_catalog.search_overlay()
+    }
+
+    pub(in crate::workbench::session) fn catalog_notice(&self) -> Option<&str> {
+        self.catalog_notice.as_deref()
+    }
+
+    pub(super) fn is_catalog_session_archived(&self, session_id: &str) -> bool {
+        self.session_catalog.is_archived(session_id)
+    }
+
+    pub(super) fn set_catalog_host_filter(
+        &mut self,
+        host_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.catalog_filter.host_id == host_id {
+            return;
+        }
+        self.catalog_filter.host_id = host_id;
+        cx.notify();
+    }
+
+    pub(super) fn clear_catalog_notice(&mut self, cx: &mut Context<Self>) {
+        self.set_catalog_notice(None, cx);
+    }
+
+    fn attached_session_ids(&self) -> HashSet<String> {
+        if let Some(host) = self.host.as_ref() {
+            host.sessions
+                .borrow()
+                .keys()
+                .map(|key| key.session_id.clone())
+                .collect()
+        } else {
+            self.projection
+                .sessions
+                .iter()
+                .map(|session| session.key.session_id.clone())
+                .collect()
+        }
+    }
+
+    fn protected_active_session_ids(&self) -> HashSet<String> {
+        let mut protected = HashSet::new();
+        if let Some(current) = self.source_session() {
+            protected.insert(current.session_id.clone());
+        }
+        for session in &self.projection.sessions {
+            let is_running = session.execution == ExecutionState::Running
+                || session.prompt_pending
+                || session.active_turn_header().is_some();
+            let has_approval = session.decision_surface().is_some();
+            let has_question = self
+                .active_user_question_for(&session.key)
+                .is_some_and(|question| question.lifecycle.blocks_composer());
+            if is_running || has_approval || has_question {
+                protected.insert(session.key.session_id.clone());
+            }
+        }
+        protected
+    }
+
+    fn set_catalog_notice(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
+        self.catalog_notice = notice;
+        self.navigation.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    fn intercept_catalog_action_for_test(&self, action: TestCatalogAction) -> bool {
+        self.catalog_action_handler_override
+            .as_ref()
+            .is_some_and(|handler| (handler.borrow_mut())(action))
+    }
+
+    pub(super) fn dispatch_catalog_query(&mut self, query: String, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.intercept_catalog_action_for_test(TestCatalogAction::SetQuery(query.clone())) {
+            self.catalog_filter.query = query;
+            self.navigation.update(cx, |_, cx| cx.notify());
+            cx.notify();
+            return;
+        }
+        self.set_catalog_query(query, cx);
+    }
+
+    pub(super) fn dispatch_catalog_toggle_archived(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.intercept_catalog_action_for_test(TestCatalogAction::ToggleArchived) {
+            self.toggle_catalog_archived(cx);
+            return;
+        }
+        self.toggle_catalog_archived(cx);
+    }
+
+    pub(super) fn dispatch_catalog_open_session(
+        &mut self,
+        session_id: String,
+        workspace_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        if self.intercept_catalog_action_for_test(TestCatalogAction::OpenOrAttach {
+            session_id: session_id.clone(),
+            workspace_id: workspace_id.clone(),
+        }) {
+            return;
+        }
+        self.open_or_attach_catalog_session(session_id, workspace_id, cx);
+    }
+
+    pub(super) fn dispatch_catalog_create_session(
+        &mut self,
+        workspace_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        if self.intercept_catalog_action_for_test(TestCatalogAction::CreateSession {
+            workspace_id: workspace_id.clone(),
+        }) {
+            return;
+        }
+        self.create_workspace_session(workspace_id, cx);
+    }
+
+    pub(super) fn dispatch_catalog_archive_session(
+        &mut self,
+        session_id: String,
+        stop_activity: bool,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        if self.intercept_catalog_action_for_test(TestCatalogAction::Archive {
+            session_id: session_id.clone(),
+            stop_activity,
+        }) {
+            return;
+        }
+        self.archive_catalog_session(session_id, stop_activity, cx);
+    }
+
+    pub(super) fn dispatch_catalog_unarchive_session(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        if self.intercept_catalog_action_for_test(TestCatalogAction::Unarchive {
+            session_id: session_id.clone(),
+        }) {
+            return;
+        }
+        self.unarchive_catalog_session(session_id, cx);
+    }
+
+    pub(super) fn dispatch_catalog_toggle_pin(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        if self.intercept_catalog_action_for_test(TestCatalogAction::TogglePin {
+            session_id: session_id.clone(),
+        }) {
+            return;
+        }
+        self.toggle_pin_catalog_session(session_id, cx);
+    }
+
+    pub(super) fn dispatch_catalog_fork(
+        &mut self,
+        session_id: String,
+        at_seq: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        if self.intercept_catalog_action_for_test(TestCatalogAction::Fork {
+            session_id: session_id.clone(),
+            at_seq,
+        }) {
+            return;
+        }
+        self.fork_catalog_session(session_id, at_seq, cx);
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn update_catalog_for_test(
+        &mut self,
+        mutate: impl FnOnce(&mut SessionCatalog),
+        cx: &mut Context<Self>,
+    ) {
+        mutate(&mut self.session_catalog);
+        self.navigation.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn set_catalog_notice_for_test(
+        &mut self,
+        notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_catalog_notice(notice, cx);
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn set_catalog_action_handler_for_test(
+        &mut self,
+        handler: Option<TestCatalogActionHandler>,
+    ) {
+        self.catalog_action_handler_override = handler;
+    }
+
     pub(super) fn set_theme(
         &mut self,
         mode: ThemeMode,
@@ -1868,6 +2399,74 @@ impl Workbench {
         }
     }
 
+    fn host_queue_snapshot_for(&self, session: &SessionProjection) -> HostQueueSnapshot {
+        #[cfg(test)]
+        if self.host.is_none()
+            && let Some(override_snapshot) = self.host_queue_override.get(&session.key)
+        {
+            return override_snapshot.clone();
+        }
+        if self.host.is_some() {
+            let observed = self
+                .host
+                .as_ref()
+                .and_then(|host| {
+                    host.sessions.try_borrow().ok().and_then(|sessions| {
+                        Some(
+                            sessions
+                                .get(&session.key)?
+                                .bridge
+                                .observed_state()
+                                .is_some(),
+                        )
+                    })
+                })
+                .unwrap_or(false);
+            if observed {
+                return HostQueueSnapshot {
+                    observed: true,
+                    items: self.host_queue_for(&session.key),
+                    paused: self.host_queue_paused_for(&session.key),
+                };
+            }
+        }
+        HostQueueSnapshot::from_projection_queue(&session.queue)
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn set_host_queue_for_test(
+        &mut self,
+        session: &SessionKey,
+        snapshot: HostQueueSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(proj) = self
+            .projection
+            .sessions
+            .iter_mut()
+            .find(|proj| &proj.key == session)
+        {
+            proj.queue = snapshot
+                .items
+                .iter()
+                .map(|item| QueueItemProjection {
+                    id: item.id.clone(),
+                    text: item.text(),
+                })
+                .collect();
+        }
+        self.host_queue_override.insert(session.clone(), snapshot);
+        let current = self.current_projection().cloned();
+        let question = self.current_user_question();
+        if let Some(controller) = &mut self.controller {
+            controller.sync_topology(current.as_ref(), question.as_ref());
+        }
+        self.refresh_session_view(window, cx);
+        self.apply_pending_focus(window, cx);
+        cx.notify();
+    }
+
     fn open_session(&mut self, session: SessionKey, window: &mut Window, cx: &mut Context<Self>) {
         let Some(projection) = self.projection.session(&session).cloned() else {
             return;
@@ -1879,6 +2478,7 @@ impl Workbench {
         if !controller.open_session(session, &projection, question.as_ref()) {
             return;
         }
+        self.active_session_lru.touch(&projection.key.session_id);
         self.replace_review_rail_source(&projection, cx);
         self.retarget_jobs_rail(&projection.key, cx);
         self.cancel_project_auto_selection();
@@ -1886,16 +2486,18 @@ impl Workbench {
             navigation.select_session(&self.projection, &projection.key, cx);
         });
         let jobs = self.jobs_projection_for(&projection.key);
+        let pagination = self.history_pagination_for(&projection.key);
+        let host_queue = self.host_queue_snapshot_for(&projection);
         self.reconcile_expanded_job_for_projection(&projection.key, &jobs, cx);
         if let Some(timeline) = &self.timeline {
             timeline.update(cx, |timeline, cx| {
-                timeline.set_session(&projection, cx);
+                timeline.set_session(&projection, pagination, cx);
                 timeline.set_jobs(&projection.key, jobs, cx);
             });
         }
         if let Some(composer) = &self.composer {
             composer.update(cx, |composer, cx| {
-                composer.set_session(&projection, question, window, cx);
+                composer.set_session(&projection, question, &host_queue, window, cx);
             });
         }
         self.show_current_host_notices(cx);
@@ -2185,6 +2787,7 @@ impl Workbench {
         {
             return;
         }
+        let has_queue = !self.host_queue_snapshot_for(&session).items.is_empty();
         let generation = session.generation;
         let result = (self.effects.borrow_mut())(SessionIntent::Cancel {
             session: session.key.clone(),
@@ -2193,6 +2796,75 @@ impl Workbench {
         match result {
             EffectResult::Recorded | EffectResult::PromptSubmitted => {
                 self.stopping.insert(session.key, generation);
+                if has_queue && let Some(composer) = &self.composer {
+                    composer.update(cx, |composer, cx| {
+                        composer.show_notices(
+                            &["Stopping current turn; queued messages will stay paused until you continue or clear them.".to_owned()],
+                            cx,
+                        );
+                    });
+                }
+                cx.notify();
+            }
+            EffectResult::Unavailable => {
+                if let Some(composer) = &self.composer {
+                    composer.update(cx, |composer, cx| {
+                        composer.show_notices(
+                            &["Stop was not sent; the Host connection is unavailable.".to_owned()],
+                            cx,
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    fn stop_active_turn_and_clear_queue(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.current_projection().cloned() else {
+            return;
+        };
+        if session.connection != ConnectionState::Online
+            || session.execution != ExecutionState::Running
+            || self.stopping.contains_key(&session.key)
+        {
+            return;
+        }
+        let queue_items = self.host_queue_snapshot_for(&session).items;
+        let item_ids: Vec<String> = queue_items
+            .iter()
+            .filter(|item| item.placement == QueuePlacement::Steering)
+            .chain(
+                queue_items
+                    .iter()
+                    .filter(|item| item.placement != QueuePlacement::Steering),
+            )
+            .map(|item| item.id.clone())
+            .collect();
+        let generation = session.generation;
+        let intent = if item_ids.is_empty() {
+            SessionIntent::Cancel {
+                session: session.key.clone(),
+                generation,
+            }
+        } else {
+            SessionIntent::CancelAndClearQueue {
+                session: session.key.clone(),
+                generation,
+                item_ids: item_ids.clone(),
+            }
+        };
+        let result = (self.effects.borrow_mut())(intent);
+        match result {
+            EffectResult::Recorded | EffectResult::PromptSubmitted => {
+                if !item_ids.is_empty()
+                    && let Some(composer) = &self.composer
+                {
+                    composer.update(cx, |composer, _| {
+                        composer.mark_queue_items_removing(&session.key, &item_ids);
+                    });
+                }
+                self.stopping.insert(session.key, generation);
+                self.show_current_host_notices(cx);
                 cx.notify();
             }
             EffectResult::Unavailable => {
@@ -2229,16 +2901,18 @@ impl Workbench {
             self.retarget_jobs_rail(&projection.key, cx);
             let question = self.active_user_question_for(&projection.key);
             let jobs = self.jobs_projection_for(&projection.key);
+            let pagination = self.history_pagination_for(&projection.key);
+            let host_queue = self.host_queue_snapshot_for(&projection);
             self.reconcile_expanded_job_for_projection(&projection.key, &jobs, cx);
             if let Some(timeline) = &self.timeline {
                 timeline.update(cx, |timeline, cx| {
-                    timeline.set_session(&projection, cx);
+                    timeline.set_session(&projection, pagination, cx);
                     timeline.set_jobs(&projection.key, jobs, cx);
                 });
             }
             if let Some(composer) = &self.composer {
                 composer.update(cx, |composer, cx| {
-                    composer.set_session(&projection, question, window, cx);
+                    composer.set_session(&projection, question, &host_queue, window, cx);
                 });
             }
         }
@@ -2494,69 +3168,6 @@ impl Workbench {
         }
     }
 
-    fn queue_item_changed(&mut self, session: &SessionKey, item_id: &str, text: String) {
-        let Some(item) = self
-            .projection
-            .sessions
-            .iter_mut()
-            .find(|projection| &projection.key == session)
-            .and_then(|projection| projection.queue.iter_mut().find(|item| item.id == item_id))
-        else {
-            return;
-        };
-        item.text = text;
-    }
-
-    fn replace_queue(
-        &mut self,
-        session: SessionKey,
-        queue: Vec<QueueItemProjection>,
-        removed_item: Option<String>,
-        focus_item: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // A removed Cancel button is not guaranteed to emit another focus event.
-        // Seed its row anchor so removing the last row can fall back to Composer.
-        if let Some(item_id) = removed_item {
-            let current = self.current_projection().cloned();
-            let question = self.current_user_question();
-            if let Some(controller) = &mut self.controller {
-                controller.note_focus(
-                    FocusAnchor::new(MainView::Session(session.clone()), Region::Queue)
-                        .with_item(item_id),
-                    current.as_ref(),
-                    question.as_ref(),
-                );
-            }
-        }
-        let Some(projection) = self
-            .projection
-            .sessions
-            .iter_mut()
-            .find(|projection| projection.key == session)
-        else {
-            return;
-        };
-        projection.queue = queue;
-        let current = self.current_projection().cloned();
-        let question = self.current_user_question();
-        if let Some(controller) = &mut self.controller {
-            if let Some(item_id) = focus_item {
-                controller.note_focus(
-                    FocusAnchor::new(MainView::Session(session), Region::Queue).with_item(item_id),
-                    current.as_ref(),
-                    question.as_ref(),
-                );
-                controller.restore_current_focus();
-            } else {
-                controller.sync_topology(current.as_ref(), question.as_ref());
-            }
-        }
-        self.apply_pending_focus(window, cx);
-        cx.notify();
-    }
-
     fn sync_diff_connection(&mut self, cx: &mut Context<Self>) {
         let Some(source) = self.review_rail.as_ref().map(|rail| rail.source.clone()) else {
             return;
@@ -2587,28 +3198,17 @@ impl Workbench {
         }
     }
 
-    /// Replace Host facts while preserving native per-Session UI state. A
-    /// refresh can retry the visible Queue even if the Host facts are unchanged;
-    /// an update from a background Session must not trigger that retry.
+    /// Replace Host facts while preserving native per-Session UI state.
     #[allow(clippy::too_many_lines)] // Keeps projection replacement, topology sync, and focus restoration atomic.
     fn replace_projection(
         &mut self,
-        mut projection: WorkbenchProjection,
+        projection: WorkbenchProjection,
         updated_session: Option<&SessionKey>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use std::collections::BTreeSet;
 
-        if let Some(composer) = &self.composer {
-            composer.read_with(cx, |composer, cx| {
-                for session in &mut projection.sessions {
-                    if updated_session.is_none_or(|key| key == &session.key) {
-                        composer.apply_local_queue(session, cx);
-                    }
-                }
-            });
-        }
         let focus_header_after_close = self.close_stale_host_menu(&projection, window, cx);
         let previous_session = self.source_session().cloned();
         let question_had_focus = self
@@ -2701,11 +3301,12 @@ impl Workbench {
         }
         self.sync_diff_connection(cx);
         if let Some(controller) = &mut self.controller {
-            if self
-                .navigation
-                .read(cx)
-                .project_path_focus(cx)
-                .is_focused(window)
+            let navigation_input_focused = {
+                let nav = self.navigation.read(cx);
+                nav.project_path_focus(cx).is_focused(window)
+                    || nav.search_focus(cx).is_focused(window)
+            };
+            if navigation_input_focused
                 && previous_session.as_ref()
                     == Some(controller.navigation.current_view().source_session())
             {
@@ -2772,15 +3373,17 @@ impl Workbench {
         };
         let question = self.active_user_question_for(&projection.key);
         let jobs = self.jobs_projection_for(&projection.key);
+        let pagination = self.history_pagination_for(&projection.key);
+        let host_queue = self.host_queue_snapshot_for(&projection);
         self.reconcile_expanded_job_for_projection(&projection.key, &jobs, cx);
         if let Some(timeline) = &self.timeline {
             timeline.update(cx, |timeline, cx| {
-                timeline.set_session(&projection, cx);
+                timeline.set_session(&projection, pagination, cx);
                 timeline.set_jobs(&projection.key, jobs, cx);
             });
         } else {
             let parent = cx.weak_entity();
-            let timeline = cx.new(|cx| SessionTimeline::new(&projection, parent, cx));
+            let timeline = cx.new(|cx| SessionTimeline::new(&projection, pagination, parent, cx));
             timeline.update(cx, |timeline, cx| {
                 timeline.set_jobs(&projection.key, jobs, cx);
             });
@@ -2788,14 +3391,26 @@ impl Workbench {
         }
         if let Some(composer) = &self.composer {
             composer.update(cx, |composer, cx| {
-                composer.set_session(&projection, question, window, cx);
+                composer.set_session(&projection, question, &host_queue, window, cx);
             });
         } else {
             let parent = cx.weak_entity();
             let effects = Rc::clone(&self.effects);
-            self.composer = Some(
-                cx.new(|cx| Composer::new(&projection, question, parent, effects, window, cx)),
-            );
+            let device_id = self.device_id.clone();
+            let request_nonce = Rc::clone(&self.request_nonce);
+            self.composer = Some(cx.new(|cx| {
+                Composer::new(
+                    &projection,
+                    question,
+                    &host_queue,
+                    device_id,
+                    request_nonce,
+                    parent,
+                    effects,
+                    window,
+                    cx,
+                )
+            }));
         }
     }
 
@@ -2920,6 +3535,12 @@ impl Render for Workbench {
             session.connection == ConnectionState::Online
                 && session.execution == ExecutionState::Running
         });
+        let has_current_queue = current
+            .as_ref()
+            .is_some_and(|session| !self.host_queue_snapshot_for(session).items.is_empty());
+        let current_recovery = current
+            .as_ref()
+            .and_then(|session| self.session_recovery_for(&session.key));
         let current_session_jobs = current
             .as_ref()
             .map(|session| self.jobs_projection_for(&session.key));
@@ -3117,6 +3738,18 @@ impl Render for Workbench {
                                                                 },
                                                             )),
                                                     )
+                                                    .when(has_current_queue, |row| {
+                                                        row.child(
+                                                            Button::new("session-stop-clear-queue")
+                                                                .label("Stop & clear queue")
+                                                                .disabled(stopping)
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.stop_active_turn_and_clear_queue(cx);
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
                                                 },
                                             )
                                             .child(
@@ -3168,6 +3801,10 @@ impl Render for Workbench {
                             self.composer.clone(),
                             current
                                 .as_ref()
+                                .zip(current_recovery)
+                                .map(|(session, recovery)| (&session.key, recovery)),
+                            current
+                                .as_ref()
                                 .zip(current_session_jobs.as_ref())
                                 .map(|(session, jobs)| (&session.key, jobs)),
                             &tokens,
@@ -3203,18 +3840,171 @@ impl Render for Workbench {
                                 .right_0()
                                 .top(px(header_height))
                                 .bottom_0()
+                                .flex()
+                                .flex_col()
                                 .items_center()
                                 .justify_center()
+                                .gap_3()
                                 .p_8()
-                                .child(div().text_color(tokens.metis.foreground_secondary).child(
-                                    self.status_notice.clone().unwrap_or_else(|| {
-                                        SharedString::new_static("No Session is available.")
-                                    }),
-                                ))
+                                .children(self.startup_recovery.as_ref().map(|recovery| {
+                                    div()
+                                        .id("startup-recovery-status")
+                                        .test_support()
+                                        .text_size(tokens.metis.metadata_font_size)
+                                        .text_color(tokens.metis.status_info)
+                                        .child(Label::new(recovery.status_label()))
+                                }))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(SESSION_CONTENT_WIDTH))
+                                        .text_color(tokens.metis.foreground_secondary)
+                                        .child(Label::new(
+                                            self.status_notice
+                                                .clone()
+                                                .or_else(|| {
+                                                    self.startup_recovery
+                                                        .as_ref()
+                                                        .map(|recovery| recovery.message.clone())
+                                                })
+                                                .unwrap_or_else(|| {
+                                                    SharedString::new_static(
+                                                        "No Session is available.",
+                                                    )
+                                                }),
+                                        )),
+                                )
+                                .children(self.startup_recovery.as_ref().map(|recovery| {
+                                    let busy = self.host_access == Some(HostAccessState::Starting)
+                                        || self.startup_retry_in_flight;
+                                    let label = if busy {
+                                        "Reconnecting…"
+                                    } else {
+                                        recovery.action_label()
+                                    };
+                                    Button::new("startup-recovery-action")
+                                        .label(label)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.retry_startup_recovery(window, cx);
+                                        }))
+                                }))
                                 .into_any_element(),
                         ),
                     }),
             )
+    }
+}
+
+pub(super) type RequestNonceGenerator = Rc<dyn Fn() -> String>;
+
+/// Generates an RFC 4122 `UUIDv4` string from OS-seeded `RandomState` entropy
+/// mixed with a caller-owned monotonic salt so concurrent or rapid calls never collide.
+#[cfg_attr(test, allow(dead_code))]
+fn generate_uuid_v4(salt: u64) -> String {
+    let mut high_hasher = RandomState::new().build_hasher();
+    high_hasher.write_u64(salt);
+    let mut high = high_hasher.finish().to_be_bytes();
+
+    let mut low_hasher = RandomState::new().build_hasher();
+    low_hasher.write_u64(salt.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut low = low_hasher.finish().to_be_bytes();
+
+    // RFC 4122 version 4 (0100xxxx) and variant (10xxxxxx).
+    high[6] = (high[6] & 0x0f) | 0x40;
+    low[0] = (low[0] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        high[0],
+        high[1],
+        high[2],
+        high[3],
+        high[4],
+        high[5],
+        high[6],
+        high[7],
+        low[0],
+        low[1],
+        low[2],
+        low[3],
+        low[4],
+        low[5],
+        low[6],
+        low[7],
+    )
+}
+
+fn is_valid_device_id(candidate: &str) -> bool {
+    !candidate.is_empty()
+        && candidate.len() <= 64
+        && candidate
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Reads the persisted per-installation `device-id` file under `metis_home`,
+/// creating it on first run with `generate()` if missing or invalid.
+fn load_or_create_device_id(metis_home: &Path, generate: impl FnOnce() -> String) -> String {
+    let path = metis_home.join("device-id");
+    if let Ok(existing) = fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if is_valid_device_id(trimmed) {
+            return trimmed.to_owned();
+        }
+    }
+    let fresh = generate();
+    if fs::create_dir_all(metis_home).is_ok() {
+        let _ = fs::write(&path, format!("{fresh}\n"));
+    }
+    fresh
+}
+
+#[cfg(not(test))]
+fn resolve_metis_home() -> Option<std::path::PathBuf> {
+    match std::env::var_os("METIS_HOME") {
+        Some(value) if !value.is_empty() => Some(std::path::PathBuf::from(value)),
+        _ => std::env::home_dir().map(|home| home.join(".metis")),
+    }
+}
+
+/// Per-installation client device identifier for `metis:<deviceId>:<uuid>`
+/// request tagging (ADR 0023 Guardrail 5). Tests stay deterministic with
+/// `"test-device"` and can override per-Composer via `Composer::set_device_id_for_test`.
+fn default_device_id() -> String {
+    #[cfg(test)]
+    {
+        "test-device".to_owned()
+    }
+    #[cfg(not(test))]
+    {
+        resolve_metis_home().map_or_else(
+            || generate_uuid_v4(0),
+            |home| load_or_create_device_id(&home, || generate_uuid_v4(0)),
+        )
+    }
+}
+
+/// Nonce generator for `requestId` suffixes. Production mints unique `UUIDv4`
+/// values that survive restarts and 16-session LRU pruning; tests inject a
+/// Workbench-scoped monotonic counter so assertions stay deterministic while
+/// still never repeating IDs across `Composer::prune`.
+fn default_request_nonce_generator() -> RequestNonceGenerator {
+    let seq = Cell::new(0_u64);
+    #[cfg(test)]
+    {
+        Rc::new(move || {
+            let next = seq.get().wrapping_add(1);
+            seq.set(next);
+            next.to_string()
+        })
+    }
+    #[cfg(not(test))]
+    {
+        Rc::new(move || {
+            let next = seq.get().wrapping_add(1);
+            seq.set(next);
+            generate_uuid_v4(next)
+        })
     }
 }
 

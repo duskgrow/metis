@@ -19,21 +19,35 @@ use gpui_kit::{
 };
 
 use metis::client::{
-    CatalogModel, CatalogProviderFailure, ModelRoute, ModelSelection, UserQuestionOutcome,
+    CatalogModel, CatalogProviderFailure, ModelRoute, ModelSelection, PromptMode, QueuePlacement,
+    SessionQueuedItem, UserQuestionOutcome,
 };
 
 use super::{
     ApprovalDecision, ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
-    FocusAnchor, MainView, QueueItemProjection, Region, SessionIntent, SessionKey,
-    SessionPermissionPolicy, SessionProjection, StatsInput, ToolCallKey, ToolCallProjection,
-    Workbench, approval_dock,
-    host_bridge::PromptReceipt,
+    FocusAnchor, HostQueueSnapshot, MainView, Region, RequestNonceGenerator, SessionIntent,
+    SessionKey, SessionPermissionPolicy, SessionProjection, StatsInput, TimelineItem, ToolCallKey,
+    ToolCallProjection, Workbench, approval_dock,
+    host_bridge::{PromptReceipt, QueueUpdateError},
     host_projection::{UserQuestionLifecycle, UserQuestionProjection},
     logical_id,
     question_dock::{self, QuestionDraftState},
     session_id,
 };
-use crate::workbench::stats::{ContextSegmentKind, StatsProjection};
+use crate::workbench::{
+    stats::{ContextSegmentKind, StatsProjection},
+    theme::ResolvedTokens,
+};
+
+/// Upper bound for the independent Queue scroll region (ADR 0017) so long
+/// Host queues scroll on their own while the Composer input card stays pinned.
+const QUEUE_LIST_MAX_HEIGHT: f32 = 168.;
+/// Minimum Queue scroll height when viewports or docks tighten the Composer budget.
+const QUEUE_LIST_MIN_HEIGHT: f32 = 72.;
+/// Reserved vertical budget for the pinned Composer input card + feedback row.
+const COMPOSER_CARD_RESERVE_HEIGHT: f32 = 136.;
+/// Cap tracked acknowledged submits per Session so long sessions stay bounded.
+const ACKNOWLEDGED_SUBMIT_LIMIT: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum StatsDomain {
@@ -42,48 +56,103 @@ enum StatsDomain {
     Context,
 }
 
-struct QueueItemState {
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingSubmit {
+    request_id: String,
+    text: String,
+    mode: PromptMode,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AcknowledgedSubmit {
+    request_id: String,
+    text: String,
+    mode: PromptMode,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LostSubmitNotice {
+    text: String,
+    mode: PromptMode,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PendingQueueRemovalFocus {
+    /// Focus the first surviving row in preference order (adjacent next, then
+    /// previous), falling back to the Composer main input when the queue empties.
+    PreferItems(Vec<String>),
+    /// Focus the Composer main input once cleared items leave the queue.
+    ComposerInput,
+}
+
+struct HostQueueRowState {
     id: String,
+    placement: QueuePlacement,
+    rpc_id: Option<String>,
+    host_text: String,
+    /// Baseline captured when local editing diverges from Host text (ADR 0023 Guardrail 2).
+    edit_baseline: Option<String>,
+    /// Set when `session/observeState` changes `host_text` while local edits are unsaved.
+    remote_conflict: bool,
+    /// Pending `session/updateQueue(Edit)` text awaiting Host confirmation or failure recovery.
+    pending_edit_text: Option<String>,
+    /// Set after an explicit local `Remove` / `Clear queue` so Host dropping the row
+    /// does not falsely restore intentionally deleted text into the draft.
+    removing: bool,
     input: Entity<TextareaState>,
-    retry: Option<QueueRetry>,
     _input_subscription: Subscription,
 }
 
-struct QueueRetry {
-    text: String,
-    request_id: String,
-}
-
-#[derive(Default)]
-enum QueueDispatch {
-    #[default]
-    Ready,
-    /// The preview recorded an intent without a live transport receipt.
-    Recorded,
-    Submitting {
-        text: String,
-    },
-    Paused {
-        text: String,
-        request_id: String,
-    },
+impl HostQueueRowState {
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.edit_baseline.is_some()
+            && self.input.read(cx).value().as_ref() != self.host_text.as_str()
+    }
 }
 
 struct ComposerSession {
     input: Entity<TextareaState>,
-    queue: Vec<QueueItemState>,
-    dispatch: QueueDispatch,
-    body_scroll: ScrollHandle,
+    queue: Vec<HostQueueRowState>,
+    queue_observed: bool,
+    queue_paused: bool,
+    queue_scroll: ScrollHandle,
     queue_focus: FocusHandle,
     menu_focus: FocusHandle,
     stats_focus: BTreeMap<StatsDomain, FocusHandle>,
     approval_focus: FocusHandle,
     question_focus: FocusHandle,
     question_draft: Option<QuestionDraftState>,
-    local_selection: Option<ModelSelection>,
-    submitted_draft: Option<String>,
-    draft_retry_id: Option<String>,
-    next_queue_id: u64,
+    /// Authoritative Session model selection from Host projection; updated optimistically
+    /// only after a `SelectModel` intent succeeds until the next projection confirms it.
+    session_selection: Option<ModelSelection>,
+    /// Last `modelSelection` value received from the Host projection so unrelated streaming
+    /// updates do not flicker-overwrite a newly selected model before `model/selection` lands.
+    last_host_selection: Option<ModelSelection>,
+    /// Unacknowledged in-flight submit; reused on transport retry only when no
+    /// `PromptAccepted` receipt arrived (ADR 0023 Guardrail 4).
+    pending_submit: Option<PendingSubmit>,
+    /// Unconfirmed failed submit eligible for transport retry with the same `request_id`
+    /// while the user has not edited the draft text.
+    retryable_submit: Option<PendingSubmit>,
+    /// Submits that received `PromptAccepted` on a prior connection generation and have
+    /// not yet been confirmed in the transcript; used to detect graceful-shutdown loss
+    /// on reconnect and offer a resend that mints a brand-new `request_id`.
+    acknowledged_submits: Vec<AcknowledgedSubmit>,
+    /// Recovered prompt whose acknowledged Host queue entry vanished across reconnect
+    /// without reaching the transcript; resending MUST allocate a new `request_id`.
+    lost_submit: Option<LostSubmitNotice>,
+    /// Queue item ids whose unsaved edits were already recovered into the draft when
+    /// `observeState` dropped them, so a subsequent `session/queue-item-not-found` error
+    /// preserves the draft-restored feedback notice.
+    recently_recovered_queue_ids: BTreeSet<String>,
+    last_generation: u64,
+    /// Set on reconnect (`generation` advanced) until the first `observeState` snapshot
+    /// arrives so Guardrail 4 can audit acknowledged submits even when `observeState`
+    /// lands after the initial `$events` snapshot.
+    pending_reconnect_audit: bool,
+    /// Intended focus destination recorded on explicit local queue removal/clear;
+    /// applied only when a row marked `removing == true` disappears in `observeState`.
+    pending_removal_focus: Option<PendingQueueRemovalFocus>,
     open_stats: BTreeSet<StatsDomain>,
     _input_subscription: Subscription,
     _queue_focus_subscription: Subscription,
@@ -107,6 +176,8 @@ pub(super) struct Composer {
     loading_models: bool,
     prompt_pending: bool,
     stats: StatsInput,
+    device_id: String,
+    request_nonce: RequestNonceGenerator,
     states: BTreeMap<SessionKey, ComposerSession>,
     feedback: Option<SharedString>,
     parent: WeakEntity<Workbench>,
@@ -114,9 +185,13 @@ pub(super) struct Composer {
 }
 
 impl Composer {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         projection: &SessionProjection,
         user_question: Option<UserQuestionProjection>,
+        host_queue: &HostQueueSnapshot,
+        device_id: String,
+        request_nonce: RequestNonceGenerator,
         parent: WeakEntity<Workbench>,
         effects: EffectHandler,
         window: &mut Window,
@@ -136,12 +211,14 @@ impl Composer {
             loading_models: projection.loading_models,
             prompt_pending: projection.prompt_pending,
             stats: projection.stats.clone(),
+            device_id,
+            request_nonce,
             states: BTreeMap::new(),
             feedback: None,
             parent,
             effects,
         };
-        this.ensure_state(projection, window, cx);
+        this.ensure_state(projection, host_queue, window, cx);
         this.sync_question_draft(window, cx);
         this
     }
@@ -150,13 +227,11 @@ impl Composer {
         &mut self,
         projection: &SessionProjection,
         user_question: Option<UserQuestionProjection>,
+        host_queue: &HostQueueSnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Only a Session whose Composer state already exists may drain, which
-        // keeps construction and the first sight of a Session side-effect free.
-        // A switch back to a known idle Session still hands its Queue head over.
-        let dispatchable_session = self.states.contains_key(&projection.key);
+        let switched = self.session != projection.key;
         self.session = projection.key.clone();
         self.connection = projection.connection;
         self.generation = projection.generation;
@@ -170,13 +245,298 @@ impl Composer {
         self.loading_models = projection.loading_models;
         self.prompt_pending = projection.prompt_pending;
         self.stats = projection.stats.clone();
-        self.feedback = None;
-        self.ensure_state(projection, window, cx);
-        self.sync_question_draft(window, cx);
-        if dispatchable_session {
-            self.drain_queue(false, window, cx);
+        if switched {
+            self.feedback = None;
         }
+        let existed = self.states.contains_key(&projection.key);
+        self.ensure_state(projection, host_queue, window, cx);
+        if existed {
+            self.sync_authoritative_state(projection, host_queue, window, cx);
+        }
+        self.sync_question_draft(window, cx);
         cx.notify();
+    }
+
+    /// Synchronize authoritative Session `modelSelection`, Host queue rows,
+    /// concurrent edit conflict detection (Guardrail 2), and reconnect loss
+    /// detection (Guardrail 4) without stealing focus (`STA-06`).
+    fn sync_authoritative_state(
+        &mut self,
+        projection: &SessionProjection,
+        host_queue: &HostQueueSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut recovered_drafts: Vec<String> = Vec::new();
+        let mut feedback_notice: Option<SharedString> = None;
+
+        if let Some(state) = self.states.get_mut(&projection.key) {
+            let reconnected = projection.connection == ConnectionState::Online
+                && projection.generation > state.last_generation;
+            if projection.connection == ConnectionState::Online {
+                state.last_generation = projection.generation;
+            }
+            if reconnected {
+                state.pending_reconnect_audit = true;
+            }
+
+            // Authoritative Session modelSelection sync (Guardrail 1): adopt any change
+            // pushed by Host (including remote switches or fresh reconnect snapshots)
+            // without reverting an in-flight local selection on unrelated stream chunks.
+            if projection.initial_selection != state.last_host_selection
+                || (reconnected && projection.initial_selection.is_some())
+            {
+                state
+                    .last_host_selection
+                    .clone_from(&projection.initial_selection);
+                if projection.initial_selection.is_some() || self.models.is_empty() {
+                    state
+                        .session_selection
+                        .clone_from(&projection.initial_selection);
+                }
+            } else if self.models.is_empty() {
+                state.session_selection = None;
+            }
+
+            state.queue_observed = host_queue.observed;
+            state.queue_paused = host_queue.paused;
+
+            // Prune acknowledged submits that have landed in the transcript or are still in the Host queue.
+            let queue_rpc_ids: BTreeSet<&str> = host_queue
+                .items
+                .iter()
+                .filter_map(|item| item.rpc_id.as_deref())
+                .collect();
+            let transcript_user_texts: Vec<&str> = projection
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    TimelineItem::User { text, .. } => Some(text.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            state
+                .acknowledged_submits
+                .retain(|acked| !transcript_user_texts.contains(&acked.text.as_str()));
+
+            // Guardrail 4: on reconnect with an observed Host queue snapshot, any
+            // acknowledged submit missing from BOTH the Host queue and the transcript
+            // was dropped (e.g. graceful Host shutdown). Offer a resend that allocates
+            // a brand-new `request_id` (never reusing the canceled `rpcId`).
+            if state.pending_reconnect_audit && host_queue.observed {
+                state.pending_reconnect_audit = false;
+                if let Some(pos) = state.acknowledged_submits.iter().position(|acked| {
+                    !queue_rpc_ids.contains(acked.request_id.as_str())
+                        && !transcript_user_texts.contains(&acked.text.as_str())
+                }) {
+                    let lost = state.acknowledged_submits.remove(pos);
+                    state.lost_submit = Some(LostSubmitNotice {
+                        text: lost.text,
+                        mode: lost.mode,
+                    });
+                    feedback_notice = Some(SharedString::new_static(
+                        "A previously queued message was canceled while disconnected. Resend it with a new request.",
+                    ));
+                }
+            }
+
+            let is_current_session = self.session == projection.key;
+            let (conflict_detected, removed_drafts) = Self::reconcile_queue_rows(
+                &projection.key,
+                is_current_session,
+                state,
+                &host_queue.items,
+                &self.parent,
+                window,
+                cx,
+            );
+            recovered_drafts.extend(removed_drafts);
+            if conflict_detected {
+                feedback_notice = Some(SharedString::new_static(
+                    "A queued message changed on another client while you were editing it. Keep your edit or discard it.",
+                ));
+            }
+        }
+
+        if !recovered_drafts.is_empty() {
+            for text in &recovered_drafts {
+                self.recover_text_into_draft(&projection.key, text, window, cx);
+            }
+            feedback_notice = Some(SharedString::new_static(
+                "That queued message was claimed or removed before your edit saved. Your text was restored to the draft.",
+            ));
+        }
+
+        if let Some(notice) = feedback_notice {
+            self.feedback = Some(notice);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_queue_rows(
+        session: &SessionKey,
+        is_current_session: bool,
+        state: &mut ComposerSession,
+        items: &[SessionQueuedItem],
+        parent: &WeakEntity<Workbench>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (bool, Vec<String>) {
+        let mut previous_by_id: HashMap<String, HostQueueRowState> = state
+            .queue
+            .drain(..)
+            .map(|row| (row.id.clone(), row))
+            .collect();
+
+        let mut next_rows = Vec::with_capacity(items.len());
+        let mut conflict_detected = false;
+        for item in items {
+            let remote_text = item.text();
+            if let Some(mut existing) = previous_by_id.remove(&item.id) {
+                existing.placement = item.placement;
+                existing.rpc_id.clone_from(&item.rpc_id);
+                if existing.host_text != remote_text {
+                    let current_local = existing.input.read(cx).value().to_string();
+                    if existing.pending_edit_text.as_deref() == Some(remote_text.as_str())
+                        || current_local == remote_text
+                    {
+                        existing.host_text = remote_text;
+                        existing.edit_baseline = None;
+                        existing.remote_conflict = false;
+                        existing.pending_edit_text = None;
+                    } else if existing.edit_baseline.is_some()
+                        && current_local != existing.host_text
+                    {
+                        // Guardrail 2: Remote edit collided with unsaved local edits;
+                        // keep user's text untouched and flag conflict.
+                        existing.host_text = remote_text;
+                        existing.remote_conflict = true;
+                        existing.pending_edit_text = None;
+                        conflict_detected = true;
+                    } else {
+                        existing.host_text.clone_from(&remote_text);
+                        existing.edit_baseline = None;
+                        existing.remote_conflict = false;
+                        existing.pending_edit_text = None;
+                        existing.input.update(cx, |input, cx| {
+                            input.set_value(remote_text, window, cx);
+                        });
+                    }
+                }
+                next_rows.push(existing);
+            } else {
+                next_rows.push(Self::new_queue_row(
+                    session,
+                    item,
+                    parent.clone(),
+                    window,
+                    cx,
+                ));
+            }
+        }
+
+        let mut recovered_drafts = Vec::new();
+        let mut any_explicitly_removed = false;
+        for (removed_id, mut removed) in previous_by_id {
+            if removed.removing {
+                any_explicitly_removed = true;
+                continue;
+            }
+            let unsaved = removed.pending_edit_text.take().or_else(|| {
+                removed
+                    .is_dirty(cx)
+                    .then(|| removed.input.read(cx).value().to_string())
+            });
+            if let Some(text) = unsaved
+                && !text.trim().is_empty()
+            {
+                state.recently_recovered_queue_ids.insert(removed_id);
+                recovered_drafts.push(text);
+            }
+        }
+
+        state.queue = next_rows;
+        if any_explicitly_removed {
+            Self::apply_pending_removal_focus(
+                session,
+                is_current_session,
+                state,
+                parent,
+                window,
+                cx,
+            );
+        }
+        (conflict_detected, recovered_drafts)
+    }
+
+    fn apply_pending_removal_focus(
+        session: &SessionKey,
+        is_current_session: bool,
+        state: &mut ComposerSession,
+        parent: &WeakEntity<Workbench>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = state.pending_removal_focus.as_ref() else {
+            return;
+        };
+        if !is_current_session {
+            state.pending_removal_focus = None;
+            return;
+        }
+        match target {
+            PendingQueueRemovalFocus::PreferItems(preferred) => {
+                let next_row = preferred
+                    .iter()
+                    .find_map(|id| {
+                        state
+                            .queue
+                            .iter()
+                            .find(|row| row.id == *id && !row.removing)
+                    })
+                    .or_else(|| state.queue.iter().find(|row| !row.removing));
+                if let Some(row) = next_row {
+                    let row_id = row.id.clone();
+                    let focus = row.input.read(cx).focus_handle(cx);
+                    focus.focus(window, cx);
+                    state.pending_removal_focus = None;
+                    let anchor =
+                        FocusAnchor::new(MainView::Session(session.clone()), Region::Queue)
+                            .with_item(row_id);
+                    Self::defer_note_focus(parent, anchor, cx);
+                } else if state.queue.is_empty() {
+                    let focus = state.input.read(cx).focus_handle(cx);
+                    focus.focus(window, cx);
+                    state.pending_removal_focus = None;
+                    let anchor =
+                        FocusAnchor::new(MainView::Session(session.clone()), Region::Composer);
+                    Self::defer_note_focus(parent, anchor, cx);
+                }
+            }
+            PendingQueueRemovalFocus::ComposerInput => {
+                if state.queue.is_empty() || state.queue.iter().all(|row| !row.removing) {
+                    let focus = state.input.read(cx).focus_handle(cx);
+                    focus.focus(window, cx);
+                    state.pending_removal_focus = None;
+                    let anchor =
+                        FocusAnchor::new(MainView::Session(session.clone()), Region::Composer);
+                    Self::defer_note_focus(parent, anchor, cx);
+                }
+            }
+        }
+    }
+
+    fn defer_note_focus(
+        parent: &WeakEntity<Workbench>,
+        anchor: FocusAnchor,
+        cx: &mut Context<Self>,
+    ) {
+        let parent = parent.clone();
+        cx.defer(move |cx| {
+            if let Some(parent) = parent.upgrade() {
+                parent.update(cx, |parent, cx| parent.note_focus(anchor, cx));
+            }
+        });
     }
 
     pub(super) fn set_user_question(
@@ -221,138 +581,38 @@ impl Composer {
             .is_some_and(|question| question.lifecycle.blocks_composer())
     }
 
-    fn can_dispatch(&self) -> bool {
-        self.connection == ConnectionState::Online
-            && self.approval.is_none()
-            && !self.has_blocking_question()
-            && self.execution.is_idle()
-            && !self.prompt_pending
-    }
-
-    /// Hold one Queue head until the Host acknowledges its admission. After a
-    /// failed handoff, wait for the user so later idle events cannot replay it.
-    fn drain_queue(&mut self, retry: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(state) = self.states.get_mut(&self.session) else {
-            return;
-        };
-        if (self.connection != ConnectionState::Online || !self.execution.is_idle())
-            && matches!(state.dispatch, QueueDispatch::Recorded)
-        {
-            state.dispatch = QueueDispatch::Ready;
-        }
-        if !self.can_dispatch() {
-            return;
-        }
-        let Some(head) = self
-            .queue_head(cx)
-            .filter(|head| !head.text.trim().is_empty())
-        else {
-            return;
-        };
-        let dispatch = &self.states[&self.session].dispatch;
-        let retry_id = match dispatch {
-            QueueDispatch::Ready => head.retry_id,
-            QueueDispatch::Paused { text, request_id } if retry => {
-                (*text == head.text).then(|| request_id.clone())
-            }
-            _ => return,
-        };
-        let Some(selection) = self.current_selection() else {
-            return;
-        };
-        let result = (self.effects.borrow_mut())(SessionIntent::Send {
-            session: self.session.clone(),
-            generation: self.generation,
-            text: head.text.clone(),
-            selection: selection.clone(),
-            retry_id,
-        });
-        let session = self.session.clone();
-        match result {
-            EffectResult::PromptSubmitted => {
-                self.prompt_pending = true;
-                if let Some(state) = self.states.get_mut(&session) {
-                    state.dispatch = QueueDispatch::Submitting { text: head.text };
-                }
-                cx.notify();
-            }
-            EffectResult::Recorded => {
-                self.remove_dispatched_item(&session, &head.id, window, cx);
-                if let Some(state) = self.states.get_mut(&session) {
-                    state.dispatch = QueueDispatch::Recorded;
-                }
-            }
-            // Unavailable also covers a bounded transport channel that was
-            // full, not only a missing connection: the row stays queued and the
-            // next projection retries it. The replacement that delivered this
-            // projection may still write a Host notice afterwards, so only fill
-            // an empty notice slot.
-            EffectResult::Unavailable => {
-                let this = cx.weak_entity();
-                window.defer(cx, move |_, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.feedback.is_some() {
-                            return;
-                        }
-                        this.feedback = Some(
-                            "The queued message was not submitted to the Host; it stays in the Queue."
-                                .into(),
-                        );
-                        cx.notify();
-                    });
-                });
-            }
-        }
-    }
-
-    fn queue_head(&self, cx: &App) -> Option<QueueHead> {
-        let head = self.states.get(&self.session)?.queue.first()?;
-        let text = head.input.read(cx).value().to_string();
-        Some(QueueHead {
-            id: head.id.clone(),
-            retry_id: head
-                .retry
-                .as_ref()
-                .filter(|retry| retry.text == text)
-                .map(|retry| retry.request_id.clone()),
-            text,
-        })
-    }
-
-    fn new_queue_item(
+    fn new_queue_row(
         session: &SessionKey,
-        item: &QueueItemProjection,
+        item: &SessionQueuedItem,
         parent: WeakEntity<Workbench>,
-        retry_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> QueueItemState {
+    ) -> HostQueueRowState {
+        let text = item.text();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 4)
                 .placeholder("Queued message")
-                .default_value(item.text.clone())
+                .default_value(text.clone())
         });
-        let changed_input = input.clone();
         let changed_session = session.clone();
         let changed_item_id = item.id.clone();
-        let changed_parent = parent.clone();
         let focused_session = session.clone();
         let focused_item_id = item.id.clone();
-        let subscription = cx.subscribe(&input, move |_, _, event, cx| match event {
+        let subscription = cx.subscribe(&input, move |this, input, event, cx| match event {
             InputEvent::Change => {
-                let input = changed_input.clone();
-                let session = changed_session.clone();
-                let item_id = changed_item_id.clone();
-                let parent = changed_parent.clone();
-                cx.defer(move |cx| {
-                    let text = input.read(cx).value().to_string();
-                    if let Some(parent) = parent.upgrade() {
-                        parent.update(cx, |parent, _| {
-                            parent.queue_item_changed(&session, &item_id, text);
-                        });
+                let current_text = input.read(cx).value().to_string();
+                if let Some(state) = this.states.get_mut(&changed_session)
+                    && let Some(row) = state.queue.iter_mut().find(|row| row.id == changed_item_id)
+                {
+                    row.removing = false;
+                    if current_text == row.host_text {
+                        row.edit_baseline = None;
+                        row.remote_conflict = false;
+                    } else if row.edit_baseline.is_none() {
+                        row.edit_baseline = Some(row.host_text.clone());
                     }
-                });
+                }
                 cx.notify();
             }
             InputEvent::Blur => cx.notify(),
@@ -369,13 +629,16 @@ impl Composer {
             }
             InputEvent::PressEnter { .. } => {}
         });
-        QueueItemState {
+        HostQueueRowState {
             id: item.id.clone(),
+            placement: item.placement,
+            rpc_id: item.rpc_id.clone(),
+            host_text: text,
+            edit_baseline: None,
+            remote_conflict: false,
+            pending_edit_text: None,
+            removing: false,
             input,
-            retry: retry_id.map(|request_id| QueueRetry {
-                text: item.text.clone(),
-                request_id,
-            }),
             _input_subscription: subscription,
         }
     }
@@ -485,6 +748,7 @@ impl Composer {
     fn ensure_state(
         &mut self,
         projection: &SessionProjection,
+        host_queue: &HostQueueSnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -492,20 +756,27 @@ impl Composer {
             return;
         }
         let key = projection.key.clone();
-        let draft = String::new();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
-                .placeholder("给 Agent 发消息")
-                .default_value(draft)
+                .placeholder("Message the agent")
+                .default_value(String::new())
         });
 
         let subscription_key = key.clone();
-        let input_subscription = cx.subscribe(&input, move |this, _, event, cx| match event {
+        let input_subscription = cx.subscribe(&input, move |this, input, event, cx| match event {
             InputEvent::Change => {
+                let current_text = input.read(cx).value().to_string();
                 if let Some(state) = this.states.get_mut(&subscription_key) {
-                    state.submitted_draft = None;
-                    state.draft_retry_id = None;
+                    // Modifying the draft invalidates transport-retry reuse so a new
+                    // prompt text always receives a fresh `request_id` (Guardrail 4).
+                    if state
+                        .retryable_submit
+                        .as_ref()
+                        .is_some_and(|retry| retry.text != current_text)
+                    {
+                        state.retryable_submit = None;
+                    }
                 }
                 cx.notify();
             }
@@ -536,29 +807,35 @@ impl Composer {
         .into_iter()
         .map(|domain| (domain, cx.focus_handle()))
         .collect();
-        let queue = projection
-            .queue
+        let queue = host_queue
+            .items
             .iter()
-            .map(|item| Self::new_queue_item(&key, item, self.parent.clone(), None, window, cx))
+            .map(|item| Self::new_queue_row(&key, item, self.parent.clone(), window, cx))
             .collect();
-        let next_queue_id = next_queue_id(&key, &projection.queue);
         self.states.insert(
             key,
             ComposerSession {
                 input,
                 queue,
-                dispatch: QueueDispatch::Ready,
-                body_scroll: ScrollHandle::new(),
+                queue_observed: host_queue.observed,
+                queue_paused: host_queue.paused,
+                queue_scroll: ScrollHandle::new(),
                 queue_focus,
                 menu_focus: cx.focus_handle(),
                 stats_focus,
                 approval_focus,
                 question_focus,
                 question_draft: None,
-                local_selection: None,
-                submitted_draft: None,
-                draft_retry_id: None,
-                next_queue_id,
+                session_selection: projection.initial_selection.clone(),
+                last_host_selection: projection.initial_selection.clone(),
+                pending_submit: None,
+                retryable_submit: None,
+                acknowledged_submits: Vec::new(),
+                lost_submit: None,
+                recently_recovered_queue_ids: BTreeSet::new(),
+                last_generation: projection.generation,
+                pending_reconnect_audit: false,
+                pending_removal_focus: None,
                 open_stats: BTreeSet::new(),
                 _input_subscription: input_subscription,
                 _queue_focus_subscription: queue_focus_subscription,
@@ -578,10 +855,15 @@ impl Composer {
     }
 
     #[cfg(test)]
-    pub(super) fn body_scroll(&self) -> Option<&ScrollHandle> {
+    pub(super) fn queue_scroll(&self) -> Option<&ScrollHandle> {
         self.states
             .get(&self.session)
-            .map(|state| &state.body_scroll)
+            .map(|state| &state.queue_scroll)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_device_id_for_test(&mut self, device_id: impl Into<String>) {
+        self.device_id = device_id.into();
     }
 
     pub(super) fn menu_focus(&self, _: &App) -> FocusHandle {
@@ -679,104 +961,6 @@ impl Composer {
                 .any(|item| item.input.read(cx).focus_handle(cx).is_focused(window))
     }
 
-    fn queue_snapshot(&self, session: &SessionKey, cx: &App) -> Option<Vec<QueueItemProjection>> {
-        self.states.get(session).map(|state| {
-            state
-                .queue
-                .iter()
-                .map(|item| QueueItemProjection {
-                    id: item.id.clone(),
-                    text: item.input.read(cx).value().to_string(),
-                })
-                .collect()
-        })
-    }
-
-    // Queue contents are client-local; a Host snapshot cannot replace them.
-    pub(super) fn apply_local_queue(&self, session: &mut SessionProjection, cx: &App) {
-        if let Some(queue) = self.queue_snapshot(&session.key, cx) {
-            session.queue = queue;
-        }
-    }
-
-    fn schedule_queue_sync(
-        &self,
-        session: &SessionKey,
-        removed_item: Option<String>,
-        focus_item: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(queue) = self.queue_snapshot(session, cx) else {
-            return;
-        };
-        let session = session.clone();
-        let parent = self.parent.clone();
-        window.defer(cx, move |window, cx| {
-            if let Some(parent) = parent.upgrade() {
-                parent.update(cx, |parent, cx| {
-                    parent.replace_queue(session, queue, removed_item, focus_item, window, cx);
-                });
-            }
-        });
-    }
-
-    fn cancel_queue_item(&mut self, item_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(state) = self.states.get_mut(&self.session) else {
-            return;
-        };
-        let Some(index) = state.queue.iter().position(|item| item.id == item_id) else {
-            return;
-        };
-        if index == 0 && matches!(state.dispatch, QueueDispatch::Submitting { .. }) {
-            return;
-        }
-        let resume = index == 0 && matches!(state.dispatch, QueueDispatch::Paused { .. });
-        if resume {
-            state.dispatch = QueueDispatch::Ready;
-        }
-        state.queue.remove(index);
-        let focus_item = state
-            .queue
-            .get(index)
-            .or_else(|| state.queue.last())
-            .map(|item| item.id.clone());
-        // Cancel is a user action on the focused row, so focus lands on the row
-        // that takes its place, seeded from the removed anchor.
-        self.schedule_queue_sync(
-            &self.session,
-            Some(item_id.to_owned()),
-            focus_item,
-            window,
-            cx,
-        );
-        if resume {
-            self.drain_queue(false, window, cx);
-        }
-        cx.notify();
-    }
-
-    /// A dispatched row leaves the Queue without any focus restoration: the
-    /// Host-driven update that delivered the projection must not take keyboard
-    /// focus from the Composer draft.
-    fn remove_dispatched_item(
-        &mut self,
-        session: &SessionKey,
-        item_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(state) = self.states.get_mut(session) else {
-            return;
-        };
-        let Some(index) = state.queue.iter().position(|item| item.id == item_id) else {
-            return;
-        };
-        state.queue.remove(index);
-        self.schedule_queue_sync(session, None, None, window, cx);
-        cx.notify();
-    }
-
     #[cfg(test)]
     pub(super) fn queue_input(&self, item_id: &str, _: &App) -> Option<Entity<TextareaState>> {
         self.states
@@ -786,10 +970,33 @@ impl Composer {
             .find_map(|item| (item.id == item_id).then(|| item.input.clone()))
     }
 
+    /// Guardrail 5: classify a Host queue item's `rpcId` into `ThisDevice`,
+    /// `OtherDevice`, or `Unknown` (when Host omitted `rpcId`).
+    fn origin_for(&self, rpc_id: Option<&str>) -> QueueItemOrigin {
+        let Some(rpc_id) = rpc_id else {
+            return QueueItemOrigin::Unknown;
+        };
+        let prefix = self.device_request_prefix();
+        if rpc_id.starts_with(&prefix) {
+            QueueItemOrigin::ThisDevice
+        } else {
+            QueueItemOrigin::OtherDevice
+        }
+    }
+
+    fn device_request_prefix(&self) -> String {
+        format!("metis:{}:", self.device_id)
+    }
+
+    fn mint_request_id(&mut self) -> String {
+        let nonce = (self.request_nonce)();
+        format!("metis:{}:{nonce}", self.device_id)
+    }
+
     fn preferred_selection(&self) -> Option<&ModelSelection> {
         self.states
             .get(&self.session)?
-            .local_selection
+            .session_selection
             .as_ref()
             .or(self.initial_selection.as_ref())
     }
@@ -799,42 +1006,449 @@ impl Composer {
             .filter(|selection| self.models.iter().any(|model| model.supports(selection)))
     }
 
+    fn recover_text_into_draft(
+        &mut self,
+        session: &SessionKey,
+        recovered: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.states.get_mut(session) else {
+            return;
+        };
+        let input = state.input.clone();
+        let existing = input.read(cx).value().to_string();
+        let combined = if existing.trim().is_empty() {
+            recovered.to_owned()
+        } else if existing.contains(recovered) {
+            existing
+        } else {
+            format!("{existing}\n\n{recovered}")
+        };
+        state.retryable_submit = None;
+        input.update(cx, |input, cx| input.set_value(combined, window, cx));
+    }
+
     pub(super) fn settle_prompt(
         &mut self,
-        receipt: PromptReceipt,
+        receipt: &PromptReceipt,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(state) = self.states.get_mut(&receipt.session) else {
             return;
         };
-        if matches!(state.dispatch, QueueDispatch::Submitting { .. }) {
-            let QueueDispatch::Submitting { text } = std::mem::take(&mut state.dispatch) else {
-                unreachable!("matched a submitting Queue")
-            };
-            if receipt.accepted {
-                if let Some(item) = state.queue.first() {
-                    let id = item.id.clone();
-                    self.remove_dispatched_item(&receipt.session, &id, window, cx);
+        if let Some(pending) = state.pending_submit.take() {
+            if pending.request_id == receipt.request_id {
+                self.prompt_pending = false;
+                if receipt.accepted {
+                    state.retryable_submit = None;
+                    if state.input.read(cx).value().as_ref() == pending.text {
+                        state
+                            .input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                    }
+                    state.acknowledged_submits.push(AcknowledgedSubmit {
+                        request_id: pending.request_id,
+                        text: pending.text,
+                        mode: pending.mode,
+                    });
+                    if state.acknowledged_submits.len() > ACKNOWLEDGED_SUBMIT_LIMIT {
+                        state.acknowledged_submits.remove(0);
+                    }
+                    if self.session == receipt.session {
+                        self.feedback = None;
+                    }
+                } else {
+                    // Guardrail 4: unconfirmed transport failure keeps the same `request_id`
+                    // eligible for retry until the user edits the text. If the text is not
+                    // in the draft (e.g. a failed resend of a lost prompt), restore the
+                    // resend banner so the message cannot be lost.
+                    if state.input.read(cx).value().as_ref() == pending.text {
+                        state.retryable_submit = Some(pending);
+                    } else {
+                        state.lost_submit = Some(LostSubmitNotice {
+                            text: pending.text,
+                            mode: pending.mode,
+                        });
+                    }
+                    if self.session == receipt.session {
+                        self.feedback = Some(SharedString::new_static(
+                            "The message could not be confirmed by the Host. Retry to resend without duplicating.",
+                        ));
+                    }
                 }
             } else {
-                state.dispatch = QueueDispatch::Paused {
-                    text,
-                    request_id: receipt.request_id,
-                };
-            }
-        } else if let Some(text) = state.submitted_draft.take()
-            && state.input.read(cx).value().as_ref() == text
-        {
-            if receipt.accepted {
-                state.draft_retry_id = None;
-                state
-                    .input
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-            } else {
-                state.draft_retry_id = Some(receipt.request_id);
+                // Unrelated receipt: preserve active pending submit.
+                state.pending_submit = Some(pending);
             }
         }
+        cx.notify();
+    }
+
+    /// Guardrail 2: handle structured `session/updateQueue` failures. When the Host
+    /// reports `session/queue-item-not-found`, recover the unsaved edited text into
+    /// the Composer draft with an actionable notice (`COPY-03`).
+    pub(super) fn handle_queue_update_error(
+        &mut self,
+        error: &QueueUpdateError,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut recovered: Option<String> = None;
+        let mut already_recovered = false;
+        if let Some(state) = self.states.get_mut(&error.session) {
+            already_recovered = state.recently_recovered_queue_ids.remove(&error.item_id);
+            if let Some(row) = state.queue.iter_mut().find(|row| row.id == error.item_id) {
+                if error.is_item_not_found() {
+                    recovered = row.pending_edit_text.take().or_else(|| {
+                        row.is_dirty(cx)
+                            .then(|| row.input.read(cx).value().to_string())
+                    });
+                    row.edit_baseline = None;
+                    row.remote_conflict = false;
+                } else {
+                    row.pending_edit_text = None;
+                    row.removing = false;
+                }
+            }
+            if !state.queue.iter().any(|row| row.removing) {
+                state.pending_removal_focus = None;
+            }
+        }
+        if error.is_item_not_found() {
+            if let Some(text) = recovered.filter(|text| !text.trim().is_empty()) {
+                self.recover_text_into_draft(&error.session, &text, window, cx);
+                if self.session == error.session {
+                    self.feedback = Some(SharedString::new_static(
+                        "That queued message was claimed or removed before your edit saved. Your text was restored to the draft.",
+                    ));
+                }
+            } else if !already_recovered && self.session == error.session {
+                self.feedback = Some(SharedString::new_static(
+                    "That queued message was already claimed or removed on the Host.",
+                ));
+            }
+        } else if self.session == error.session {
+            self.feedback = Some(
+                format!(
+                    "Could not update queued message on the Host: {}. Try again when online.",
+                    error.message
+                )
+                .into(),
+            );
+        }
+        cx.notify();
+    }
+
+    fn save_queue_edit(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Online {
+            self.feedback = Some(SharedString::new_static(
+                "Offline: queued edits cannot be saved until reconnected.",
+            ));
+            cx.notify();
+            return;
+        }
+        let Some(state) = self.states.get_mut(&self.session) else {
+            return;
+        };
+        let Some(row) = state.queue.iter_mut().find(|row| row.id == item_id) else {
+            return;
+        };
+        let text = row.input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            self.feedback = Some(SharedString::new_static(
+                "Queued messages cannot be empty. Remove the item or add text before saving.",
+            ));
+            cx.notify();
+            return;
+        }
+        let result = (self.effects.borrow_mut())(SessionIntent::EditQueued {
+            session: self.session.clone(),
+            generation: self.generation,
+            item_id: item_id.to_owned(),
+            text: text.clone(),
+        });
+        match result {
+            EffectResult::Recorded | EffectResult::PromptSubmitted => {
+                row.pending_edit_text = Some(text);
+                row.remote_conflict = false;
+                self.feedback = None;
+            }
+            EffectResult::Unavailable => {
+                self.feedback = Some(SharedString::new_static(
+                    "Could not save queued edit because the Host is unavailable. Your edit is preserved.",
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    fn discard_queue_edit(&mut self, item_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.states.get_mut(&self.session) else {
+            return;
+        };
+        let Some(row) = state.queue.iter_mut().find(|row| row.id == item_id) else {
+            return;
+        };
+        let latest = row.host_text.clone();
+        row.edit_baseline = None;
+        row.remote_conflict = false;
+        row.pending_edit_text = None;
+        row.input
+            .update(cx, |input, cx| input.set_value(latest, window, cx));
+        self.feedback = None;
+        cx.notify();
+    }
+
+    pub(super) fn mark_queue_items_removing(&mut self, session: &SessionKey, item_ids: &[String]) {
+        let Some(state) = self.states.get_mut(session) else {
+            return;
+        };
+        for row in &mut state.queue {
+            if item_ids.iter().any(|id| id == &row.id) {
+                row.removing = true;
+            }
+        }
+    }
+
+    fn queue_focus_target_for_remove(
+        &self,
+        item_id: &str,
+        window: &Window,
+        cx: &App,
+    ) -> Option<PendingQueueRemovalFocus> {
+        let state = self.states.get(&self.session)?;
+        let index = state.queue.iter().position(|row| row.id == item_id)?;
+        let target_row_focused = state.queue[index]
+            .input
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx);
+        let other_row_focused = state.queue.iter().any(|row| {
+            row.id != item_id
+                && !row.removing
+                && row
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+        });
+        let queue_region_focused = state.queue_focus.contains_focused(window, cx);
+        let anchored_in_queue = self.parent.upgrade().is_some_and(|parent| {
+            parent
+                .read(cx)
+                .controller
+                .as_ref()
+                .is_some_and(|controller| controller.navigation.focus().region == Region::Queue)
+        });
+        let should_transfer = target_row_focused
+            || (queue_region_focused && !other_row_focused)
+            || (window.focused(cx).is_none() && anchored_in_queue);
+        if !should_transfer {
+            return None;
+        }
+        // Prefer the next surviving row, then previous rows in reverse order;
+        // if no surviving rows remain, focus falls back to the Composer input.
+        let mut preferred = Vec::with_capacity(state.queue.len().saturating_sub(1));
+        for row in state.queue.iter().skip(index + 1) {
+            if !row.removing {
+                preferred.push(row.id.clone());
+            }
+        }
+        for row in state.queue.iter().take(index).rev() {
+            if !row.removing {
+                preferred.push(row.id.clone());
+            }
+        }
+        Some(PendingQueueRemovalFocus::PreferItems(preferred))
+    }
+
+    fn remove_queue_item(&mut self, item_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Online {
+            self.feedback = Some(SharedString::new_static(
+                "Offline: queued items cannot be removed until reconnected.",
+            ));
+            cx.notify();
+            return;
+        }
+        let next_focus = self.queue_focus_target_for_remove(item_id, window, cx);
+        let result = (self.effects.borrow_mut())(SessionIntent::RemoveQueued {
+            session: self.session.clone(),
+            generation: self.generation,
+            item_id: item_id.to_owned(),
+        });
+        if result == EffectResult::Unavailable {
+            self.feedback = Some(SharedString::new_static(
+                "Could not remove queued message because the Host is unavailable.",
+            ));
+        } else {
+            if let Some(state) = self.states.get_mut(&self.session)
+                && let Some(row) = state.queue.iter_mut().find(|row| row.id == item_id)
+            {
+                row.removing = true;
+                if let Some(target) = next_focus {
+                    state.pending_removal_focus = Some(target);
+                }
+            }
+            self.feedback = None;
+        }
+        cx.notify();
+    }
+
+    fn steer_queue_item(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Online || self.execution != ExecutionState::Running {
+            return;
+        }
+        let eligible = self.states.get(&self.session).is_some_and(|state| {
+            state
+                .queue
+                .iter()
+                .any(|row| row.id == item_id && row.placement == QueuePlacement::Queued)
+        });
+        if !eligible {
+            return;
+        }
+        let result = (self.effects.borrow_mut())(SessionIntent::SteerQueued {
+            session: self.session.clone(),
+            generation: self.generation,
+            item_id: item_id.to_owned(),
+        });
+        if result == EffectResult::Unavailable {
+            self.feedback = Some(SharedString::new_static(
+                "Could not steer queued message because the Host is unavailable.",
+            ));
+        } else {
+            self.feedback = None;
+        }
+        cx.notify();
+    }
+
+    fn clear_host_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Online {
+            self.feedback = Some(SharedString::new_static(
+                "Offline: queued items cannot be cleared until reconnected.",
+            ));
+            cx.notify();
+            return;
+        }
+        let queue_owned_focus = self.states.get(&self.session).is_some_and(|state| {
+            state.queue_focus.contains_focused(window, cx)
+                || (window.focused(cx).is_none()
+                    && self.parent.upgrade().is_some_and(|parent| {
+                        parent
+                            .read(cx)
+                            .controller
+                            .as_ref()
+                            .is_some_and(|controller| {
+                                controller.navigation.focus().region == Region::Queue
+                            })
+                    }))
+        });
+        let item_ids: Vec<String> = self.states.get(&self.session).map_or_default(|state| {
+            // Prioritize residual Steering items first before regular Queued/Context items
+            // (ADR 0023 Guardrail 3).
+            state
+                .queue
+                .iter()
+                .filter(|row| row.placement == QueuePlacement::Steering)
+                .chain(
+                    state
+                        .queue
+                        .iter()
+                        .filter(|row| row.placement != QueuePlacement::Steering),
+                )
+                .map(|row| row.id.clone())
+                .collect()
+        });
+        if item_ids.is_empty() {
+            return;
+        }
+        let mut any_failed = false;
+        let mut any_marked = false;
+        for item_id in item_ids {
+            let result = (self.effects.borrow_mut())(SessionIntent::RemoveQueued {
+                session: self.session.clone(),
+                generation: self.generation,
+                item_id: item_id.clone(),
+            });
+            if result == EffectResult::Unavailable {
+                any_failed = true;
+            } else if let Some(state) = self.states.get_mut(&self.session)
+                && let Some(row) = state.queue.iter_mut().find(|row| row.id == item_id)
+            {
+                row.removing = true;
+                any_marked = true;
+            }
+        }
+        if queue_owned_focus
+            && any_marked
+            && let Some(state) = self.states.get_mut(&self.session)
+        {
+            state.pending_removal_focus = Some(PendingQueueRemovalFocus::ComposerInput);
+        }
+        self.feedback = if any_failed {
+            Some(SharedString::new_static(
+                "Some queued messages could not be cleared because the Host is unavailable.",
+            ))
+        } else {
+            None
+        };
+        cx.notify();
+    }
+
+    fn resend_lost_submit(&mut self, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Online || self.prompt_pending {
+            return;
+        }
+        let Some(lost) = self
+            .states
+            .get_mut(&self.session)
+            .and_then(|state| state.lost_submit.take())
+        else {
+            return;
+        };
+        // Guardrail 4: ALWAYS mint a brand-new `request_id` when resending a canceled item.
+        let request_id = self.mint_request_id();
+        let result = (self.effects.borrow_mut())(SessionIntent::Send {
+            session: self.session.clone(),
+            generation: self.generation,
+            request_id: request_id.clone(),
+            text: lost.text.clone(),
+            mode: lost.mode,
+        });
+        match result {
+            EffectResult::PromptSubmitted => {
+                self.prompt_pending = true;
+                if let Some(state) = self.states.get_mut(&self.session) {
+                    state.pending_submit = Some(PendingSubmit {
+                        request_id,
+                        text: lost.text,
+                        mode: lost.mode,
+                    });
+                }
+                self.feedback = Some(SharedString::new_static("Resending message to the Host…"));
+            }
+            EffectResult::Recorded => {
+                self.feedback = None;
+            }
+            EffectResult::Unavailable => {
+                if let Some(state) = self.states.get_mut(&self.session) {
+                    state.lost_submit = Some(lost);
+                }
+                self.feedback = Some(SharedString::new_static(
+                    "Could not resend message because the Host is unavailable.",
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    fn dismiss_lost_submit(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.states.get_mut(&self.session) {
+            state.lost_submit = None;
+        }
+        self.feedback = None;
         cx.notify();
     }
 
@@ -869,7 +1483,7 @@ impl Composer {
         self.states.len()
     }
 
-    fn select_model(&mut self, route: &ModelRoute, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_model(&mut self, route: &ModelRoute, cx: &mut Context<Self>) {
         let Some(model) = self.models.iter().find(|model| &model.route == route) else {
             return;
         };
@@ -878,33 +1492,58 @@ impl Composer {
                 route: route.clone(),
                 effort: model.default_effort.clone(),
             },
-            window,
             cx,
         );
     }
 
-    fn select_effort(
-        &mut self,
-        selection: &ModelSelection,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn select_effort(&mut self, selection: &ModelSelection, cx: &mut Context<Self>) {
         if self
             .preferred_selection()
             .is_some_and(|current| current.route == selection.route)
             && self.models.iter().any(|model| model.supports(selection))
         {
-            self.choose(selection.clone(), window, cx);
+            self.choose(selection.clone(), cx);
         }
     }
 
-    fn choose(&mut self, selection: ModelSelection, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(state) = self.states.get_mut(&self.session) {
-            state.local_selection = Some(selection);
-            self.feedback = None;
-            self.drain_queue(false, window, cx);
+    fn choose(&mut self, selection: ModelSelection, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Online {
+            self.feedback = Some(SharedString::new_static(
+                "Offline: model selection cannot be changed until reconnected.",
+            ));
             cx.notify();
+            return;
         }
+        let result = (self.effects.borrow_mut())(SessionIntent::SelectModel {
+            session: self.session.clone(),
+            generation: self.generation,
+            selection: selection.clone(),
+        });
+        let queue_non_empty = self
+            .states
+            .get(&self.session)
+            .is_some_and(|state| !state.queue.is_empty());
+        match result {
+            EffectResult::Recorded | EffectResult::PromptSubmitted => {
+                if let Some(state) = self.states.get_mut(&self.session) {
+                    state.session_selection = Some(selection);
+                }
+                // Guardrail 1: make cross-step / queued shared model impact explicit.
+                self.feedback = if self.execution == ExecutionState::Running || queue_non_empty {
+                    Some(SharedString::new_static(
+                        "Model updated for the session; upcoming steps and queued messages will use it.",
+                    ))
+                } else {
+                    None
+                };
+            }
+            EffectResult::Unavailable => {
+                self.feedback = Some(SharedString::new_static(
+                    "Could not update the session model because the Host is unavailable.",
+                ));
+            }
+        }
+        cx.notify();
     }
 
     fn toggle_stats(&mut self, domain: StatsDomain, open: bool, cx: &mut Context<Self>) {
@@ -1259,31 +1898,24 @@ impl Composer {
         cx.notify();
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selection = self.current_selection().cloned();
-        let Some(state) = self.states.get_mut(&self.session) else {
+    fn submit_with_mode(&mut self, mode: PromptMode, cx: &mut Context<Self>) {
+        let selection_valid = self.current_selection().is_some();
+        let Some(state) = self.states.get(&self.session) else {
             return;
         };
-        let input = state.input.clone();
-        let text = input.read(cx).value().to_string();
-        let decision_pending = self.approval.is_some()
-            || self
-                .user_question
-                .as_ref()
-                .is_some_and(|question| question.lifecycle.blocks_composer());
+        let text = state.input.read(cx).value().to_string();
+        let decision_pending = self.approval.is_some() || self.has_blocking_question();
         let action = primary_action(
             self.connection,
             self.execution,
             decision_pending,
-            selection.is_some(),
+            selection_valid,
             &text,
         );
-        if state.submitted_draft.is_some()
-            || (action == Some(ComposerAction::Send) && self.prompt_pending)
-        {
+        if state.pending_submit.is_some() || self.prompt_pending {
             return;
         }
-        let Some(action) = action else {
+        if action.is_none() {
             self.feedback = Some(if self.connection == ConnectionState::Offline {
                 "Offline: Send and Queue are unavailable; the draft is preserved.".into()
             } else if text.trim().is_empty() {
@@ -1295,76 +1927,317 @@ impl Composer {
             });
             cx.notify();
             return;
-        };
-        let selection = selection.expect("primary action requires a valid model");
-        let queued_retry_id = state.draft_retry_id.clone();
-        let (intent, queued_item) = match action {
-            ComposerAction::Send => (
-                SessionIntent::Send {
-                    session: self.session.clone(),
-                    generation: self.generation,
-                    text: text.clone(),
-                    selection,
-                    retry_id: state.draft_retry_id.clone(),
-                },
-                None,
-            ),
-            ComposerAction::Queue => {
-                let id = allocate_queue_id(&self.session, state);
-                let item = QueueItemProjection {
-                    id,
-                    text: text.clone(),
-                };
-                (
-                    SessionIntent::Queue {
-                        item_id: item.id.clone(),
-                        session: self.session.clone(),
-                        text: item.text.clone(),
-                        selection,
-                    },
-                    Some(item),
-                )
-            }
-        };
-        let result = (self.effects.borrow_mut())(intent);
-        if result == EffectResult::PromptSubmitted {
-            self.prompt_pending = true;
-            state.submitted_draft = Some(text);
         }
-        if result == EffectResult::Recorded
-            && let Some(item) = queued_item
-        {
-            state.draft_retry_id = None;
-            input.update(cx, |input, cx| input.set_value("", window, cx));
-            let retry_id = queued_retry_id;
-            let item = Self::new_queue_item(
-                &self.session,
-                &item,
-                self.parent.clone(),
-                retry_id,
-                window,
-                cx,
-            );
-            if let Some(state) = self.states.get_mut(&self.session) {
-                state.queue.push(item);
-            }
-            self.schedule_queue_sync(&self.session, None, None, window, cx);
-        }
-        self.feedback = Some(match result {
-            EffectResult::Recorded => {
-                "Intent recorded locally; no Host acceptance or execution is claimed.".into()
-            }
-            EffectResult::PromptSubmitted => "Submitting to the Host…".into(),
-            EffectResult::Unavailable => {
-                "The prompt was not submitted; the draft is preserved.".into()
-            }
+        // Guardrail 4: reuse `request_id` ONLY when retrying an unconfirmed transport
+        // failure with identical text and mode; otherwise mint a fresh `metis:<deviceId>:<seq>`.
+        let reused_id = self
+            .states
+            .get(&self.session)
+            .and_then(|state| state.retryable_submit.as_ref())
+            .filter(|retry| retry.text == text && retry.mode == mode)
+            .map(|retry| retry.request_id.clone());
+        let request_id = reused_id.unwrap_or_else(|| self.mint_request_id());
+        let result = (self.effects.borrow_mut())(SessionIntent::Send {
+            session: self.session.clone(),
+            generation: self.generation,
+            request_id: request_id.clone(),
+            text: text.clone(),
+            mode,
         });
+        match result {
+            EffectResult::PromptSubmitted => {
+                self.prompt_pending = true;
+                if let Some(state) = self.states.get_mut(&self.session) {
+                    state.pending_submit = Some(PendingSubmit {
+                        request_id,
+                        text,
+                        mode,
+                    });
+                }
+                self.feedback = Some("Submitting to the Host…".into());
+            }
+            EffectResult::Recorded => {
+                self.feedback = Some(
+                    "Intent recorded locally; no Host acceptance or execution is claimed.".into(),
+                );
+            }
+            EffectResult::Unavailable => {
+                self.feedback =
+                    Some("The prompt was not submitted; the draft is preserved.".into());
+            }
+        }
         cx.notify();
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        self.submit_with_mode(PromptMode::Queue, cx);
+    }
+
+    fn steer_draft(&mut self, cx: &mut Context<Self>) {
+        if self.execution != ExecutionState::Running {
+            return;
+        }
+        self.submit_with_mode(PromptMode::Steer, cx);
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QueueItemOrigin {
+    ThisDevice,
+    OtherDevice,
+    Unknown,
+}
+
+impl QueueItemOrigin {
+    const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::ThisDevice => Some("This device"),
+            Self::OtherDevice => Some("Other device"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+struct QueueRowView {
+    id: String,
+    placement: QueuePlacement,
+    origin: QueueItemOrigin,
+    dirty: bool,
+    remote_conflict: bool,
+    saving: bool,
+    input: Entity<TextareaState>,
+}
+
+struct QueueRegionProps {
+    rows: Vec<QueueRowView>,
+    paused: bool,
+    online: bool,
+    running: bool,
+    max_height: f32,
+    scroll: ScrollHandle,
+    focus: FocusHandle,
+    tokens: ResolvedTokens,
+}
+
+/// Independent Queue scroll region (ADR 0017 / LAY-01: single `overflow_y_scroll`
+/// owner in its own helper function, separate from the pinned Composer input card).
+fn render_queue_region(
+    props: QueueRegionProps,
+    cx: &mut Context<Composer>,
+) -> gpui_kit::AnyElement {
+    let QueueRegionProps {
+        rows,
+        paused,
+        online,
+        running,
+        max_height,
+        scroll,
+        focus,
+        tokens,
+    } = props;
+    let queue_len = rows.len();
+
+    div()
+        .id("session-queue")
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .track_focus(&focus)
+        .child(
+            div()
+                .id("session-queue-header")
+                .test_support()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Label::new(format!("Queue · {queue_len}")))
+                        .children(paused.then(|| {
+                            div()
+                                .id("queue-paused-status")
+                                .test_support()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(tokens.metis.border_subtle)
+                                .bg(tokens.metis.code_surface)
+                                .text_color(tokens.metis.status_info)
+                                .child(Label::new("Queue paused"))
+                        })),
+                )
+                .children(paused.then(|| {
+                    Button::new("queue-clear-all")
+                        .label("Clear queue")
+                        .disabled(!online)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_host_queue(window, cx);
+                        }))
+                })),
+        )
+        .children(paused.then(|| {
+            div()
+                .id("queue-paused-notice")
+                .test_support()
+                .text_color(tokens.metis.foreground_secondary)
+                .child(Label::new(
+                    "Queue is paused after stopping. Send a new message to continue, or clear queued items.",
+                ))
+        }))
+        .child(
+            div()
+                .id("session-queue-list")
+                .test_support()
+                .max_h(px(max_height))
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(
+                    rows.iter()
+                        .map(|row| render_queue_row(row, online, running, &tokens, cx)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_queue_row_badges(
+    row: &QueueRowView,
+    tokens: &ResolvedTokens,
+) -> Option<gpui_kit::AnyElement> {
+    let placement_tag = match row.placement {
+        QueuePlacement::Steering => Some("Steering"),
+        QueuePlacement::Context => Some("Context"),
+        QueuePlacement::Queued => None,
+    };
+    let origin_tag = row.origin.label();
+    if placement_tag.is_none() && origin_tag.is_none() && !row.remote_conflict {
+        return None;
+    }
+    let row_id = &row.id;
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_color(tokens.metis.foreground_secondary)
+            .children(placement_tag.map(|tag| {
+                div()
+                    .id(format!("queue-placement:{row_id}"))
+                    .test_support()
+                    .text_color(tokens.metis.status_info)
+                    .child(Label::new(tag))
+            }))
+            .children(origin_tag.map(|tag| {
+                div()
+                    .id(format!("queue-origin:{row_id}"))
+                    .test_support()
+                    .child(Label::new(tag))
+            }))
+            .children(row.remote_conflict.then(|| {
+                div()
+                    .id(format!("queue-conflict:{row_id}"))
+                    .test_support()
+                    .text_color(tokens.metis.status_info)
+                    .child(Label::new("Changed remotely"))
+            }))
+            .into_any_element(),
+    )
+}
+
+fn render_queue_row(
+    row: &QueueRowView,
+    online: bool,
+    running: bool,
+    tokens: &ResolvedTokens,
+    cx: &mut Context<Composer>,
+) -> gpui_kit::AnyElement {
+    let row_id = row.id.clone();
+    let save_id = row.id.clone();
+    let discard_id = row.id.clone();
+    let steer_id = row.id.clone();
+    let remove_id = row.id.clone();
+    let show_steer = running && row.placement == QueuePlacement::Queued;
+    div()
+        .id(format!("queue-item:{row_id}"))
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_1p5()
+        .rounded_md()
+        .border_1()
+        .border_color(tokens.projected.border)
+        .bg(tokens.metis.code_surface)
+        .children(render_queue_row_badges(row, tokens))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id(format!("queue-editor:{row_id}"))
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            Textarea::new(&row.input)
+                                .w_full()
+                                .bordered(false)
+                                .disabled(!online || row.saving),
+                        ),
+                )
+                .children(row.saving.then(|| Label::new("Saving…")))
+                .children((row.dirty || row.remote_conflict).then(|| {
+                    Button::new(format!("queue-save:{row_id}"))
+                        .label(if row.remote_conflict {
+                            "Overwrite edit"
+                        } else {
+                            "Save edit"
+                        })
+                        .disabled(!online || row.saving)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_queue_edit(&save_id, cx);
+                        }))
+                }))
+                .children((row.dirty || row.remote_conflict).then(|| {
+                    Button::new(format!("queue-discard:{row_id}"))
+                        .label("Discard edit")
+                        .disabled(row.saving)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.discard_queue_edit(&discard_id, window, cx);
+                        }))
+                }))
+                .children(show_steer.then(|| {
+                    Button::new(format!("queue-steer:{row_id}"))
+                        .label("Steer now")
+                        .disabled(!online || row.saving)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.steer_queue_item(&steer_id, cx);
+                        }))
+                }))
+                .child(
+                    Button::new(format!("queue-remove:{row_id}"))
+                        .label("Remove")
+                        .disabled(!online || row.saving)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.remove_queue_item(&remove_id, window, cx);
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
 impl Render for Composer {
-    #[allow(clippy::too_many_lines)] // The single native Composer row stays together.
+    #[allow(clippy::too_many_lines)] // The single native Composer surface stays together.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self
             .parent
@@ -1378,7 +2251,7 @@ impl Render for Composer {
             return div().into_any_element();
         };
         let input = state.input.clone();
-        let body_scroll = state.body_scroll.clone();
+        let queue_scroll = state.queue_scroll.clone();
         let draft = input.read(cx).value().to_string();
         let selection = self.current_selection();
         let decision_pending = self.approval.is_some() || self.has_blocking_question();
@@ -1390,14 +2263,23 @@ impl Render for Composer {
             selection.is_some(),
             &draft,
         );
-        let submit_disabled = action.is_none()
-            || state.submitted_draft.is_some()
-            || (action_kind == ComposerAction::Send && self.prompt_pending);
+        let submit_disabled =
+            action.is_none() || state.pending_submit.is_some() || self.prompt_pending;
+        let can_steer_draft = self.execution == ExecutionState::Running
+            && self.connection == ConnectionState::Online
+            && selection.is_some()
+            && !draft.trim().is_empty()
+            && state.pending_submit.is_none()
+            && !self.prompt_pending;
         let preferred = self.preferred_selection().cloned();
         let menu_focus = state.menu_focus.clone();
         let queue_focus = state.queue_focus.clone();
         let stats_focus = state.stats_focus.clone();
         let open_stats = state.open_stats.clone();
+        let queue_paused = state.queue_paused;
+        let lost_submit = state.lost_submit.clone();
+        let online = self.connection == ConnectionState::Online;
+        let running = self.execution == ExecutionState::Running;
         let parent = self.parent.upgrade().expect("composer owner is alive");
         let (host_catalog_ready, catalog_failures) = match parent.read(cx).host.as_ref() {
             Some(host) => host
@@ -1415,14 +2297,15 @@ impl Render for Composer {
                 .unwrap_or_else(|| (false, Rc::clone(&self.catalog_failures))),
             None => (true, Rc::clone(&self.catalog_failures)),
         };
-        let catalog_available = self.connection == ConnectionState::Online
-            && !self.loading_models
-            && host_catalog_ready;
+        let catalog_available = online && !self.loading_models && host_catalog_ready;
+        let coexist_docks = self.approval.is_some() && self.user_question.is_some();
         let (body_cap, question_body_cap) = parent.read(cx).composer_layout_caps(
             window.viewport_size().height.into(),
             self.approval.is_some(),
             self.user_question.is_some(),
         );
+        let queue_max_height = (body_cap - COMPOSER_CARD_RESERVE_HEIGHT)
+            .clamp(QUEUE_LIST_MIN_HEIGHT, QUEUE_LIST_MAX_HEIGHT);
         let menu_listener = window.listener_for(&parent, |this, open: &bool, window, cx| {
             this.model_menu_changed(*open, window, cx);
         });
@@ -1434,22 +2317,37 @@ impl Render for Composer {
             &open_stats,
             &cx.weak_entity(),
         );
-        let queue = state
+        let queue_rows: Vec<QueueRowView> = state
             .queue
             .iter()
-            .map(|item| (item.id.clone(), item.input.clone()))
-            .collect::<Vec<_>>();
-        let queue_len = queue.len();
-        let queue_submitting = matches!(state.dispatch, QueueDispatch::Submitting { .. });
-        let queue_paused = matches!(state.dispatch, QueueDispatch::Paused { .. });
-        let queue_can_retry = self.can_dispatch()
-            && selection.is_some()
-            && queue
-                .first()
-                .is_some_and(|(_, input)| !input.read(cx).value().trim().is_empty());
+            .map(|row| QueueRowView {
+                id: row.id.clone(),
+                placement: row.placement,
+                origin: self.origin_for(row.rpc_id.as_deref()),
+                dirty: row.is_dirty(cx),
+                remote_conflict: row.remote_conflict,
+                saving: row.pending_edit_text.is_some(),
+                input: row.input.clone(),
+            })
+            .collect();
+        let queue_region = (!queue_rows.is_empty()).then(|| {
+            render_queue_region(
+                QueueRegionProps {
+                    rows: queue_rows,
+                    paused: queue_paused,
+                    online,
+                    running,
+                    max_height: queue_max_height,
+                    scroll: queue_scroll,
+                    focus: queue_focus,
+                    tokens: tokens.clone(),
+                },
+                cx,
+            )
+        });
         let feedback = self.feedback.clone();
         let approval_dock = self.approval.clone().map(|call| {
-            let can_approve = self.connection == ConnectionState::Online
+            let can_approve = online
                 && call.key.session == self.session
                 && matches!(call.approval, ApprovalState::Pending);
             approval_dock::DockContext {
@@ -1459,7 +2357,7 @@ impl Render for Composer {
                     call.approval,
                     can_approve,
                 ),
-                show_source: self.connection == ConnectionState::Online
+                show_source: online
                     && matches!(call.approval, ApprovalState::Pending | ApprovalState::Stale),
                 call,
                 generation: self.generation,
@@ -1528,14 +2426,14 @@ impl Render for Composer {
             .py_2()
             .text_color(tokens.projected.foreground)
             .text_size(tokens.metis.metadata_font_size)
-            .on_action(cx.listener(|this, action: &SelectModel, window, cx| {
+            .on_action(cx.listener(|this, action: &SelectModel, _, cx| {
                 if action.session == this.session && action.generation == this.generation {
-                    this.select_model(&action.route, window, cx);
+                    this.select_model(&action.route, cx);
                 }
             }))
-            .on_action(cx.listener(|this, action: &SelectEffort, window, cx| {
+            .on_action(cx.listener(|this, action: &SelectEffort, _, cx| {
                 if action.session == this.session && action.generation == this.generation {
-                    this.select_effort(&action.selection, window, cx);
+                    this.select_effort(&action.selection, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenModelsSettings, window, cx| {
@@ -1552,148 +2450,126 @@ impl Render for Composer {
                 div()
                     .id("session-composer-body-region")
                     .test_support()
-                    .child(
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(coexist_docks, |body| {
+                        body.max_h(px(body_cap)).overflow_hidden()
+                    })
+                    .children(queue_region)
+                    .children(lost_submit.map(|_| {
                         div()
-                            .id("session-composer-body")
+                            .id("composer-lost-submit-banner")
                             .test_support()
-                            .max_h(px(body_cap))
-                            .overflow_y_scroll()
-                            .track_scroll(&body_scroll)
-                            .flex_col()
+                            .flex()
+                            .items_center()
+                            .justify_between()
                             .gap_2()
-                            .children((!queue.is_empty()).then(|| {
-                                div()
-                                    .id("session-queue")
-                                    .test_support()
-                                    .flex_col()
-                                    .gap_2()
-                                    .track_focus(&queue_focus)
-                                    .child(Label::new(format!("Queue · {queue_len}")))
-                                    .children(queue.into_iter().enumerate().map(
-                                        |(index, (item_id, input))| {
-                                            let submitting = index == 0 && queue_submitting;
-                                            let paused = index == 0 && queue_paused;
-                                            let cancel_id = item_id.clone();
-                                            div()
-                                                .id(format!("queue-item:{item_id}"))
-                                                .test_support()
-                                                .flex()
-                                                .items_start()
-                                                .gap_2()
-                                                .p_1()
-                                                .rounded_md()
-                                                .border_1()
-                                                .border_color(tokens.projected.border)
-                                                .bg(tokens.metis.code_surface)
-                                                .child(
-                                                    div()
-                                                        .id(format!("queue-editor:{item_id}"))
-                                                        .test_support()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .child(
-                                                            Textarea::new(&input)
-                                                                .w_full()
-                                                                .bordered(false)
-                                                                .disabled(submitting),
-                                                        ),
-                                                )
-                                                .children(
-                                                    submitting.then(|| Label::new("Submitting…")),
-                                                )
-                                                .children(paused.then(|| {
-                                                    Button::new("queue-retry")
-                                                        .label("Retry")
-                                                        .disabled(!queue_can_retry)
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.drain_queue(true, window, cx);
-                                                            },
-                                                        ))
-                                                }))
-                                                .child(
-                                                    Button::new(format!("queue-cancel:{item_id}"))
-                                                        .label("Cancel")
-                                                        .disabled(submitting)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.cancel_queue_item(
-                                                                    &cancel_id, window, cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                        },
-                                    ))
-                            }))
-                            .children(feedback.map(|feedback| {
-                                div()
-                                    .id("composer-feedback")
-                                    .test_support()
-                                    .text_color(tokens.metis.foreground_secondary)
-                                    .child(Label::new(feedback))
-                            }))
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(tokens.metis.border_subtle)
+                            .bg(tokens.metis.code_surface)
                             .child(
                                 div()
-                                    .id("composer-card")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(tokens.metis.foreground_secondary)
+                                    .child(Label::new(
+                                        "Queued message canceled during disconnect.",
+                                    )),
+                            )
+                            .child(
+                                Button::new("composer-resend-lost")
+                                    .label("Resend message")
+                                    .disabled(!online || self.prompt_pending)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.resend_lost_submit(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("composer-dismiss-lost")
+                                    .label("Dismiss")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_lost_submit(cx);
+                                    })),
+                            )
+                    }))
+                    .children(feedback.map(|feedback| {
+                        div()
+                            .id("composer-feedback")
+                            .test_support()
+                            .text_color(tokens.metis.foreground_secondary)
+                            .child(Label::new(feedback))
+                    }))
+                    .child(
+                        div()
+                            .id("composer-card")
+                            .test_support()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(tokens.projected.border)
+                            .bg(tokens.projected.popover)
+                            .child(
+                                div()
+                                    .id("composer-editor")
                                     .test_support()
-                                    .flex_col()
-                                    .gap_1()
-                                    .p_2()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(tokens.projected.border)
-                                    .bg(tokens.projected.popover)
+                                    .child(Textarea::new(&input).w_full().bordered(false)),
+                            )
+                            .child(
+                                div()
+                                    .id("composer-toolbar")
+                                    .test_support()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
                                     .child(
-                                        div()
-                                            .id("composer-editor")
-                                            .test_support()
-                                            .child(Textarea::new(&input).w_full().bordered(false)),
+                                        div().text_color(tokens.metis.foreground_secondary).child(
+                                            Label::new(match self.permission {
+                                                SessionPermissionPolicy::AskEachTime => {
+                                                    "Ask each time"
+                                                }
+                                            }),
+                                        ),
                                     )
+                                    .child(div().flex_1())
+                                    .child(ModelEffortControl {
+                                        models: Rc::clone(&self.models),
+                                        failures: catalog_failures,
+                                        preferred,
+                                        loading: self.loading_models,
+                                        catalog_available,
+                                        session: self.session.clone(),
+                                        generation: self.generation,
+                                        focus: menu_focus,
+                                        on_open_change: Rc::new(move |open, window, cx| {
+                                            menu_listener(open, window, cx);
+                                        }),
+                                    })
+                                    .children(running.then(|| {
+                                        Button::new("composer-steer")
+                                            .ghost()
+                                            .label("Steer")
+                                            .disabled(!can_steer_draft)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.steer_draft(cx);
+                                            }))
+                                    }))
                                     .child(
-                                        div()
-                                            .id("composer-toolbar")
-                                            .test_support()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_color(tokens.metis.foreground_secondary)
-                                                    .child(Label::new(match self.permission {
-                                                        SessionPermissionPolicy::AskEachTime => {
-                                                            "Ask each time"
-                                                        }
-                                                    })),
-                                            )
-                                            .child(div().flex_1())
-                                            .child(ModelEffortControl {
-                                                models: Rc::clone(&self.models),
-                                                failures: catalog_failures,
-                                                preferred,
-                                                loading: self.loading_models,
-                                                catalog_available,
-                                                session: self.session.clone(),
-                                                generation: self.generation,
-                                                focus: menu_focus,
-                                                on_open_change: Rc::new(move |open, window, cx| {
-                                                    menu_listener(open, window, cx);
-                                                }),
+                                        Button::new("composer-submit")
+                                            .ghost()
+                                            .label(match action_kind {
+                                                ComposerAction::Send => "Send",
+                                                ComposerAction::Queue => "Queue",
                                             })
-                                            .child(
-                                                Button::new("composer-submit")
-                                                    .ghost()
-                                                    .label(match action_kind {
-                                                        ComposerAction::Send => "Send",
-                                                        ComposerAction::Queue => "Queue",
-                                                    })
-                                                    .disabled(submit_disabled)
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.submit(window, cx);
-                                                        },
-                                                    )),
-                                            ),
+                                            .disabled(submit_disabled)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.submit(cx);
+                                            })),
                                     ),
                             ),
                     ),
@@ -2172,34 +3048,6 @@ fn stats_disclosure(
             .update(cx, |composer, cx| composer.toggle_stats(domain, open, cx))
             .expect("composer owner is alive");
     })
-}
-
-struct QueueHead {
-    id: String,
-    retry_id: Option<String>,
-    text: String,
-}
-
-fn next_queue_id(session: &SessionKey, queue: &[QueueItemProjection]) -> u64 {
-    let prefix = format!("{}:queue-intent:", session_id(session));
-    queue
-        .iter()
-        .filter_map(|item| {
-            item.id
-                .strip_prefix(&prefix)
-                .and_then(|suffix| suffix.parse::<u64>().ok())
-        })
-        .max()
-        .unwrap_or_default()
-}
-
-fn allocate_queue_id(session: &SessionKey, state: &mut ComposerSession) -> String {
-    state.next_queue_id += 1;
-    format!(
-        "{}:queue-intent:{}",
-        session_id(session),
-        state.next_queue_id
-    )
 }
 
 pub(super) fn action_kind(execution: ExecutionState, approval_pending: bool) -> ComposerAction {
