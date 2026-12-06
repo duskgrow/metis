@@ -26,10 +26,38 @@ use super::{
 use crate::workbench::{history::ApprovalDecision, stats::StatsInput};
 
 const VISIBLE_ITEM_LIMIT: usize = 200;
+/// Hard ceiling on visible timeline items after explicit upward history paging
+/// so repeated pagination stays bounded while never immediately evicting loaded pages.
+const MAX_VISIBLE_ITEM_LIMIT: usize = 2_000;
 const LIVE_APPROVAL_LIMIT: usize = 64;
 const LIVE_USER_QUESTION_LIMIT: usize = 32;
 const JOB_HISTORY_LIMIT: usize = 256;
 pub(super) const JOB_OUTPUT_BUFFER_BYTES: usize = 128 * 1024;
+
+/// Summary returned after prepending one older `session/page` into the projection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Consumed by HostSessionBridge and timeline scroll-anchor logic.
+pub(super) struct PrependedPageSummary {
+    /// Number of durable events accepted from the page.
+    pub(super) event_count: usize,
+    /// Number of visible `TimelineItem`s inserted before the previous window.
+    pub(super) inserted_items: usize,
+    /// Updated oldest sequence covered by the visible projection, if any.
+    pub(super) window_start: Option<i64>,
+    /// Whether older durable history still remains above the visible projection.
+    pub(super) has_more: bool,
+}
+
+/// Snapshot of upward-history pagination state exposed by `HostSessionReducer`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Consumed by HostSessionBridge and SessionTimeline.
+pub(super) struct HistoryPaginationState {
+    pub(super) has_more: bool,
+    pub(super) window_start: Option<i64>,
+    pub(super) through_seq: Option<i64>,
+    pub(super) visible_item_limit: usize,
+    pub(super) reached_visible_limit: bool,
+}
 
 /// Cause of a durable `job/settled` record (`@deepseek-ai/dsh-jobs/types`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -147,6 +175,9 @@ pub(super) struct SessionJobsProjection {
     pub(super) job_list_synced: bool,
     pub(super) job_list_error: Option<String>,
     pub(super) offline: bool,
+    /// Durable `turn/end` sequence numbers by completed turn number, used by
+    /// Timeline checkpoint fork actions (`session/fork` `atSeq`).
+    pub(super) turn_checkpoints: BTreeMap<u32, i64>,
 }
 
 #[allow(dead_code)] // Consumed by Jobs Rail and ToolCall lookup callers.
@@ -566,6 +597,85 @@ impl HostSessionReducer {
         Ok(())
     }
 
+    /// Prepend one older `session/page` result ahead of the current visible window.
+    ///
+    /// Validation is atomic: a malformed or mismatched page leaves `journal`,
+    /// `state`, and live approvals/questions untouched. Existing live items,
+    /// streaming state, active turn/execution state, pending approvals, and
+    /// user questions remain intact.
+    #[allow(dead_code)] // Consumed by HostSessionBridge upward history pagination.
+    pub(super) fn apply_older_page(&mut self, page: &Value) -> ClientResult<PrependedPageSummary> {
+        let mut journal = self.journal.clone();
+        let events = journal.prepend_page(page)?;
+        let event_count = events.len();
+        let parsed = parse_events(&events, &self.key)?;
+        let mut older = ProjectionState::new(self.state.title.clone(), ExecutionState::NotExecuted);
+        // Older pages are bounded by the page itself; never evict within the
+        // page before merging it into the current projection.
+        older.visible_item_limit = usize::MAX;
+        let mut empty_live = BTreeMap::new();
+        for event in parsed {
+            older.apply(event, &mut empty_live);
+        }
+
+        let inserted_items = self.state.prepend_older_state(older, &self.live_approvals);
+        self.journal = journal;
+        self.prune_settled_stopping_jobs();
+
+        Ok(PrependedPageSummary {
+            event_count,
+            inserted_items,
+            window_start: self.visible_window_start(),
+            has_more: self.has_older_history(),
+        })
+    }
+
+    /// True when older durable history exists before the current visible window
+    /// (either reported by the journal or evicted locally during live streaming).
+    #[allow(dead_code)] // Consumed by HostSessionBridge and SessionTimeline.
+    pub(super) fn has_older_history(&self) -> bool {
+        self.journal.has_more() || self.state.evicted_older_history
+    }
+
+    /// Parameters `(through_seq, before_seq)` for the next `session/page`
+    /// request, or `None` when no older durable history can be loaded.
+    ///
+    /// Note: if live streaming previously evicted items locally while the
+    /// journal itself had `has_more == false`, `has_older_history()` stays true
+    /// while `next_page_request()` returns `None` until the journal supports
+    /// re-fetching evicted sequences or a reconnect snapshot resets the window.
+    #[allow(dead_code)] // Consumed by HostSessionBridge to call SessionTransport::request_page.
+    pub(super) fn next_page_request(&self) -> Option<(i64, i64)> {
+        if self.state.items.len() >= MAX_VISIBLE_ITEM_LIMIT {
+            return None;
+        }
+        self.journal.next_page_request()
+    }
+
+    /// Snapshot of current upward-history pagination state for UI/bridge wiring.
+    #[allow(dead_code)] // Consumed by HostSessionBridge and SessionTimeline.
+    pub(super) fn pagination_state(&self) -> HistoryPaginationState {
+        HistoryPaginationState {
+            has_more: self.has_older_history(),
+            window_start: self.visible_window_start(),
+            through_seq: self.journal.pagination_through_seq(),
+            visible_item_limit: self.state.visible_item_limit,
+            reached_visible_limit: self.state.items.len() >= MAX_VISIBLE_ITEM_LIMIT,
+        }
+    }
+
+    fn visible_window_start(&self) -> Option<i64> {
+        if self.state.evicted_older_history {
+            self.state
+                .items
+                .first()
+                .map(|entry| entry.seq)
+                .or_else(|| self.journal.window_start())
+        } else {
+            self.journal.window_start()
+        }
+    }
+
     /// Merge the independent `$events` approval stream. A live request alone
     /// does not create a durable pending audit card.
     pub(super) fn apply_host_event(&mut self, event: HostEvent) -> ClientResult<bool> {
@@ -702,21 +812,12 @@ impl HostSessionReducer {
         self.recompute_approvals();
     }
 
-    /// Opaque id of the current `$events` generation; the bridge derives
-    /// caller-owned prompt request ids from it.
-    pub(super) fn client_id(&self) -> &str {
-        &self.client_id
-    }
-
     #[cfg(all(test, unix))]
     pub(super) fn cursor(&self) -> Option<i64> {
         self.journal.cursor()
     }
 
-    pub(super) fn turn_end_seq(&self) -> Option<i64> {
-        self.state.turn_end_seq
-    }
-
+    #[cfg(test)]
     pub(super) fn prompt_is_idle(&self) -> bool {
         self.state.execution.is_idle()
             && !self.has_pending_user_question()
@@ -727,6 +828,7 @@ impl HostSessionReducer {
     }
 
     /// True when at least one live blocking user question is awaiting an answer or retry.
+    #[cfg(test)]
     pub(super) fn has_pending_user_question(&self) -> bool {
         self.user_questions
             .iter()
@@ -1227,7 +1329,14 @@ impl HostSessionReducer {
             job_list_synced: self.jobs.list_synced,
             job_list_error: self.jobs.list_error.clone(),
             offline: self.jobs.offline,
+            turn_checkpoints: self.state.turn_checkpoints.clone(),
         }
+    }
+
+    /// Durable `turn/end` checkpoint sequence numbers keyed by completed turn number.
+    #[cfg(test)]
+    pub(super) fn turn_checkpoints(&self) -> &BTreeMap<u32, i64> {
+        &self.state.turn_checkpoints
     }
 
     /// Return the bounded output tail projection for a followed job, if active/retained.
@@ -1292,18 +1401,20 @@ impl HostSessionReducer {
 struct ProjectionState {
     title: String,
     execution: ExecutionState,
-    turn_end_seq: Option<i64>,
     current_turn: Option<u32>,
     max_step: u32,
     last_ended_turn: Option<u32>,
     selection: Option<ModelSelection>,
     items: Vec<SourcedItem>,
+    visible_item_limit: usize,
+    evicted_older_history: bool,
     tool_positions: BTreeMap<String, usize>,
     message_positions: BTreeMap<String, usize>,
     audits: BTreeMap<String, ApprovalAudit>,
     results: BTreeMap<String, SourcedResult>,
     assistant_stream: Option<AssistantStream>,
     durable_jobs: BTreeMap<String, DurableJobRecord>,
+    turn_checkpoints: BTreeMap<u32, i64>,
 }
 
 impl ProjectionState {
@@ -1311,18 +1422,20 @@ impl ProjectionState {
         Self {
             title,
             execution,
-            turn_end_seq: None,
             current_turn: None,
             max_step: 0,
             last_ended_turn: None,
             selection: None,
             items: Vec::new(),
+            visible_item_limit: VISIBLE_ITEM_LIMIT,
+            evicted_older_history: false,
             tool_positions: BTreeMap::new(),
             message_positions: BTreeMap::new(),
             audits: BTreeMap::new(),
             results: BTreeMap::new(),
             assistant_stream: None,
             durable_jobs: BTreeMap::new(),
+            turn_checkpoints: BTreeMap::new(),
         }
     }
 
@@ -1341,13 +1454,15 @@ impl ProjectionState {
                 }
             }
             DomainEvent::TurnEnd {
+                seq,
                 turn,
                 execution,
-                seq,
             } => {
+                if seq >= 0 {
+                    self.turn_checkpoints.insert(turn, seq);
+                }
                 if self.end_turn(turn) {
                     self.execution = execution;
-                    self.turn_end_seq = Some(seq);
                 }
             }
             DomainEvent::Step { turn, step } => self.note_step(turn, step),
@@ -1933,13 +2048,14 @@ impl ProjectionState {
     }
 
     fn evict(&mut self, live_approvals: &mut BTreeMap<String, ApprovalRequest>) {
-        if self.items.len() <= VISIBLE_ITEM_LIMIT {
+        if self.items.len() <= self.visible_item_limit {
             return;
         }
         let removed = self
             .items
-            .drain(..self.items.len() - VISIBLE_ITEM_LIMIT)
+            .drain(..self.items.len() - self.visible_item_limit)
             .collect::<Vec<_>>();
+        self.evicted_older_history = true;
         for entry in removed {
             let TimelineItem::Tool(call) = entry.item else {
                 continue;
@@ -1952,6 +2068,97 @@ impl ProjectionState {
             });
         }
         self.rebuild_indexes();
+    }
+
+    /// Merge a projected older page before the current visible items without
+    /// disturbing active turn/execution state, live streaming, or newer items.
+    fn prepend_older_state(
+        &mut self,
+        older: Self,
+        live_approvals: &BTreeMap<String, ApprovalRequest>,
+    ) -> usize {
+        let mut older_items = Vec::with_capacity(older.items.len());
+        let mut new_call_ids = Vec::new();
+        for mut entry in older.items {
+            match &mut entry.item {
+                TimelineItem::Tool(call) => {
+                    let call_id = call.key.call_id.clone();
+                    if self.tool_positions.contains_key(&call_id) {
+                        continue;
+                    }
+                    // If a result or approval audit for this tool call landed in
+                    // the newer window before the tool/call itself was paged in,
+                    // preserve the newer result/audit state.
+                    if let Some(audit) = older.audits.get(&call_id) {
+                        self.audits
+                            .entry(call_id.clone())
+                            .or_insert_with(|| audit.clone());
+                    }
+                    if let Some(result) = older.results.get(&call_id) {
+                        self.results
+                            .entry(call_id.clone())
+                            .or_insert(SourcedResult { seq: result.seq });
+                    }
+                    new_call_ids.push(call_id);
+                    older_items.push(entry);
+                }
+                item => {
+                    if self.message_positions.contains_key(&item.stable_id()) {
+                        continue;
+                    }
+                    older_items.push(entry);
+                }
+            }
+        }
+
+        // Merge older durable job records without overwriting newer entries.
+        for (job_id, older_job) in older.durable_jobs {
+            self.durable_jobs
+                .entry(job_id)
+                .and_modify(|existing| {
+                    if existing.owner.is_none() {
+                        existing.owner.clone_from(&older_job.owner);
+                    }
+                    if existing.tool_call.is_none() {
+                        existing.tool_call.clone_from(&older_job.tool_call);
+                    }
+                })
+                .or_insert(older_job);
+        }
+        self.evict_durable_jobs();
+        for (turn, seq) in older.turn_checkpoints {
+            self.turn_checkpoints.entry(turn).or_insert(seq);
+        }
+
+        let mut inserted = older_items.len();
+        if inserted > 0 {
+            let new_total = self.items.len().saturating_add(inserted);
+            // Expand the window budget to accommodate explicitly requested
+            // history up to `MAX_VISIBLE_ITEM_LIMIT`.
+            self.visible_item_limit = self
+                .visible_item_limit
+                .max(new_total)
+                .min(MAX_VISIBLE_ITEM_LIMIT);
+            older_items.append(&mut self.items);
+            self.items = older_items;
+            if self.items.len() > self.visible_item_limit {
+                let overflow = self.items.len() - self.visible_item_limit;
+                inserted = inserted.saturating_sub(overflow);
+                let removed = self.items.drain(..overflow).collect::<Vec<_>>();
+                self.evicted_older_history = true;
+                for entry in removed {
+                    if let TimelineItem::Tool(call) = entry.item {
+                        self.audits.remove(&call.key.call_id);
+                        self.results.remove(&call.key.call_id);
+                    }
+                }
+            }
+            self.rebuild_indexes();
+            for call_id in new_call_ids {
+                self.recompute_approval(&call_id, live_approvals);
+            }
+        }
+        inserted
     }
 
     fn rebuild_indexes(&mut self) {
@@ -2074,9 +2281,9 @@ enum DomainEvent {
         turn: u32,
     },
     TurnEnd {
+        seq: i64,
         turn: u32,
         execution: ExecutionState,
-        seq: i64,
     },
     /// A step boundary or non-Assistant message; counted for the active Turn
     /// header but not rendered.
@@ -2482,9 +2689,10 @@ fn parse_turn_end(event: &Value) -> ClientResult<DomainEvent> {
         .pointer("/data/reason/kind")
         .and_then(Value::as_str)
         .ok_or(ClientError::Protocol("Turn end omitted its reason"))?;
+    let seq = event_seq(event)?;
     Ok(DomainEvent::TurnEnd {
+        seq,
         turn: required_event_turn(event, "Turn end omitted its turn")?,
-        seq: event_seq(event)?,
         execution: match kind {
             "completed" => ExecutionState::Succeeded,
             "error" => ExecutionState::Failed,
@@ -4618,5 +4826,274 @@ mod tests {
         assert_eq!(resumed.text(), "hello\nworld\n");
         assert_eq!(resumed.buffered_bytes, 12);
         assert_eq!(resumed.next_offset, 12);
+    }
+
+    fn history_page(events: &[Value], cursor: i64, has_more: bool) -> Value {
+        json!({
+            "cursor": cursor,
+            "hasMore": has_more,
+            "records": events
+                .iter()
+                .map(|event| json!({ "type": "event", "event": event }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    fn assert_full_three_turn_projection(reducer: &mut HostSessionReducer) {
+        let projection = reducer.projection();
+        assert_eq!(
+            ids(&projection),
+            [
+                "user:user-1",
+                "model:assistant-1",
+                "user:user-2",
+                "model:assistant-2",
+                "user:user-3",
+                "model:assistant-3",
+                "tool:call-live",
+            ]
+        );
+        assert_eq!(
+            projection.turns.as_slice(),
+            &[
+                TurnSpan {
+                    number: 1,
+                    start: 0,
+                    len: 2,
+                },
+                TurnSpan {
+                    number: 2,
+                    start: 2,
+                    len: 2,
+                },
+                TurnSpan {
+                    number: 3,
+                    start: 4,
+                    len: 3,
+                },
+            ]
+        );
+        // Active turn, pending live approval, and user question stay intact.
+        assert_eq!(
+            projection.active_turn,
+            Some(ActiveTurn {
+                number: 3,
+                steps: 1,
+            })
+        );
+        assert_eq!(
+            tool(&projection, "call-live").approval,
+            ApprovalState::Pending
+        );
+        assert!(reducer.has_pending_user_question());
+    }
+
+    #[test]
+    fn older_history_pagination_prepends_pages_after_live_events_and_advances_before_seq() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(
+                &[
+                    turn_start_at(6, 3),
+                    user(7, "user-3", "third"),
+                    assistant_at(8, 3, 1, "assistant-3", "reply 3"),
+                ],
+                8,
+                Some("Long session"),
+                false,
+                true,
+            ))
+            .unwrap();
+
+        assert!(reducer.has_older_history());
+        assert_eq!(reducer.next_page_request(), Some((8, 6)));
+
+        // Live events advance the cursor, start a tool call with a live
+        // approval, and open a pending user question before the older page lands.
+        reducer
+            .apply(&frame(tool_call_at(9, 3, 1, "call-live")))
+            .unwrap();
+        reducer
+            .apply(&frame(approval_asked(10, "approval-live", "call-live")))
+            .unwrap();
+        reducer
+            .apply_host_event(live_approval("client-a", "evt-live", "call-live"))
+            .unwrap();
+        reducer
+            .apply_host_event(live_user_question("client-a", "q-live"))
+            .unwrap();
+        assert_eq!(reducer.next_page_request(), Some((8, 6)));
+
+        // Page 1 (turn 2, seqs 3..=5) arrives anchored at snapshot cutoff 8.
+        let summary_1 = reducer
+            .apply_older_page(&history_page(
+                &[
+                    turn_start_at(3, 2),
+                    user(4, "user-2", "second"),
+                    assistant_at(5, 2, 1, "assistant-2", "reply 2"),
+                ],
+                8,
+                true,
+            ))
+            .unwrap();
+        assert_eq!(
+            summary_1,
+            PrependedPageSummary {
+                event_count: 3,
+                inserted_items: 2,
+                window_start: Some(3),
+                has_more: true,
+            }
+        );
+        assert_eq!(reducer.next_page_request(), Some((8, 3)));
+
+        // Page 2 (turn 1, seqs 0..=2) completes the history.
+        let summary_2 = reducer
+            .apply_older_page(&history_page(
+                &[
+                    turn_start_at(0, 1),
+                    user(1, "user-1", "first"),
+                    assistant_at(2, 1, 1, "assistant-1", "reply 1"),
+                ],
+                8,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(
+            summary_2,
+            PrependedPageSummary {
+                event_count: 3,
+                inserted_items: 2,
+                window_start: Some(0),
+                has_more: false,
+            }
+        );
+        assert!(!reducer.has_older_history());
+        assert_eq!(reducer.next_page_request(), None);
+        assert_full_three_turn_projection(&mut reducer);
+    }
+
+    #[test]
+    fn prepended_older_items_expand_visible_window_instead_of_immediately_evicting() {
+        let mut reducer = reducer();
+        // Start with a snapshot containing VISIBLE_ITEM_LIMIT items at seqs 50..250.
+        let tail_events = (50..250_i64)
+            .map(|seq| user(seq, &format!("user-{seq}"), "tail"))
+            .collect::<Vec<_>>();
+        reducer
+            .apply(&snapshot(&tail_events, 249, None, false, true))
+            .unwrap();
+        assert_eq!(reducer.projection().items.len(), VISIBLE_ITEM_LIMIT);
+        assert_eq!(reducer.next_page_request(), Some((249, 50)));
+
+        // Prepend 50 older items (seqs 0..50); none of them should be evicted.
+        let older_events = (0..50_i64)
+            .map(|seq| user(seq, &format!("user-{seq}"), "older"))
+            .collect::<Vec<_>>();
+        let summary = reducer
+            .apply_older_page(&history_page(&older_events, 249, false))
+            .unwrap();
+        assert_eq!(summary.inserted_items, 50);
+        assert_eq!(summary.window_start, Some(0));
+        assert!(!summary.has_more);
+
+        let projection = reducer.projection();
+        assert_eq!(projection.items.len(), VISIBLE_ITEM_LIMIT + 50);
+        assert_eq!(ids(&projection).first().unwrap(), "user:user-0");
+        assert_eq!(ids(&projection).last().unwrap(), "user:user-249");
+        assert_eq!(
+            reducer.pagination_state().visible_item_limit,
+            VISIBLE_ITEM_LIMIT + 50
+        );
+
+        // Live streaming after expansion still honors the expanded budget and
+        // marks `has_older_history()` once eviction occurs.
+        reducer
+            .apply(&frame(user(250, "user-250", "live")))
+            .unwrap();
+        assert_eq!(reducer.projection().items.len(), VISIBLE_ITEM_LIMIT + 50);
+        assert_eq!(ids(&reducer.projection()).first().unwrap(), "user:user-1");
+        assert!(reducer.has_older_history());
+    }
+
+    #[test]
+    fn malformed_older_page_is_atomic_and_leaves_projection_unchanged() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(
+                &[user(2, "user-2", "tail")],
+                2,
+                None,
+                false,
+                true,
+            ))
+            .unwrap();
+        let before = reducer.projection();
+
+        // Malformed payload in older page fails cleanly without advancing journal.
+        let mut bad_user = user(1, "user-1", "bad");
+        bad_user["data"]["content"][0]["text"] = json!(123);
+        assert!(
+            reducer
+                .apply_older_page(&history_page(&[bad_user], 2, true))
+                .is_err()
+        );
+        assert_eq!(reducer.projection(), before);
+        assert_eq!(reducer.next_page_request(), Some((2, 2)));
+
+        // Non-contiguous page also fails atomically.
+        assert!(
+            reducer
+                .apply_older_page(&history_page(&[user(0, "user-0", "gap")], 2, false))
+                .is_err()
+        );
+        assert_eq!(reducer.projection(), before);
+        assert_eq!(reducer.next_page_request(), Some((2, 2)));
+    }
+
+    #[test]
+    fn turn_checkpoints_track_durable_turn_end_seqs_across_live_and_older_pages() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(
+                &[
+                    turn_start_at(4, 2),
+                    user(5, "user-2", "second"),
+                    assistant_at(6, 2, 1, "assistant-2", "reply 2"),
+                    turn_end_at(7, 2, "completed"),
+                    turn_start_at(8, 3),
+                    user(9, "user-3", "third"),
+                ],
+                9,
+                None,
+                false,
+                true,
+            ))
+            .unwrap();
+
+        assert_eq!(reducer.turn_checkpoints().get(&2), Some(&7));
+        assert_eq!(reducer.turn_checkpoints().get(&3), None);
+        assert_eq!(reducer.jobs_projection().turn_checkpoints.get(&2), Some(&7));
+
+        reducer
+            .apply_older_page(&history_page(
+                &[
+                    turn_start_at(0, 1),
+                    user(1, "user-1", "first"),
+                    assistant_at(2, 1, 1, "assistant-1", "reply 1"),
+                    turn_end_at(3, 1, "completed"),
+                ],
+                9,
+                false,
+            ))
+            .unwrap();
+
+        assert_eq!(reducer.turn_checkpoints().get(&1), Some(&3));
+        assert_eq!(reducer.turn_checkpoints().get(&2), Some(&7));
+        assert_eq!(reducer.turn_checkpoints().get(&3), None);
+        assert_eq!(
+            reducer.jobs_projection().turn_checkpoints,
+            BTreeMap::from([(1, 3), (2, 7)])
+        );
     }
 }

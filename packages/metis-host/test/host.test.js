@@ -492,24 +492,19 @@ test(
 );
 
 test(
-  "workbench prompts validate selection, bind it durably, and deduplicate settled retries",
+  "native session model selection persists across turns and host queue streams, mutates, steers, and deduplicates",
   {
-    timeout: 30_000,
+    timeout: 45_000,
   },
   async (t) => {
     const host = await launch(t, { modelFixture: true });
     const { webUrl, authUrl } = await waitReady(host);
-    const connect = await fetch(authUrl, {
-      redirect: "manual",
-      signal: AbortSignal.timeout(10_000),
-    });
-    assert.equal(connect.status, 302);
-    const setCookie = connect.headers.get("set-cookie");
-    assert.ok(setCookie);
-    const cookie = setCookie.split(";", 1)[0];
+    const cookie = await authenticate(authUrl);
 
+    const projectDir = join(host.stateRoot, "queue-project");
+    await mkdir(projectDir, { recursive: true });
     const opened = await postRpc(webUrl, cookie, "project/open", {
-      path: host.home,
+      path: projectDir,
     });
     assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
     const created = await postRpc(webUrl, cookie, "session/create", {
@@ -517,116 +512,267 @@ test(
     });
     assert.equal(created.result.ok, true, JSON.stringify(created.result));
     const sessionId = created.result.value.sessionId;
-    const state = async () => {
-      const response = await postRpc(webUrl, cookie, "session/state", {
-        sessionId,
-      });
-      assert.equal(
-        response.result.ok,
-        true,
-        JSON.stringify(response.result),
-      );
-      return response.result.value;
-    };
-    const initialState = await state();
 
-    const invalid = await postRpc(webUrl, cookie, "workbench/prompt", {
+    // 1. session/selectModel persists model + effort across turns and exposes it via projections.
+    const selected = await postRpc(webUrl, cookie, "session/selectModel", {
       sessionId,
-      requestId: "invalid-effort",
-      text: "must not be admitted",
-      provider: "metis-model-reasoning",
-      model: "metis-shared",
-      reasoningEffort: "unsupported",
-    });
-    assert.equal(invalid.result.ok, false);
-    assert.equal(invalid.result.error.code, "session/model-unavailable");
-    const afterInvalid = await state();
-    assert.equal(afterInvalid.running, false);
-    assert.equal(afterInvalid.cursor, initialState.cursor);
-    assert.deepEqual(afterInvalid.queue, initialState.queue);
-
-    const requestId = "fixture-route-effort";
-    const accepted = await postRpc(webUrl, cookie, "workbench/prompt", {
-      sessionId,
-      requestId,
-      text: "Verify the selected fixture route and effort.",
       provider: "metis-model-reasoning",
       model: "metis-shared",
       reasoningEffort: "high",
     });
-    assert.equal(accepted.result.ok, true, JSON.stringify(accepted.result));
-    assert.equal(accepted.result.value.accepted, true);
-    assert.ok(Number.isSafeInteger(accepted.result.value.admittedThrough));
+    assert.equal(selected.result.ok, true, JSON.stringify(selected.result));
+    assert.deepEqual(selected.result.value.selected, {
+      provider: "metis-model-reasoning",
+      model: "metis-shared",
+      reasoningEffort: "high",
+    });
 
-    const deadline = Date.now() + 10_000;
-    let settledState;
-    while (Date.now() < deadline) {
-      settledState = await state();
-      if (
-        !settledState.running
-        && settledState.cursor > accepted.result.value.admittedThrough
-      ) {
-        break;
+    const projectionsBefore = await postRpc(webUrl, cookie, "session/projections", {
+      sessionId,
+    });
+    assert.equal(projectionsBefore.result.ok, true, JSON.stringify(projectionsBefore.result));
+    assert.equal(projectionsBefore.result.value?.kind, "sequenced");
+    assert.deepEqual(projectionsBefore.result.value.values.modelSelection?.next, {
+      provider: "metis-model-reasoning",
+      model: "metis-shared",
+      reasoningEffort: "high",
+    });
+
+    // Subscribe to session/observeState to verify live queue streaming.
+    const mux = await openRemoteMuxConnection(webUrl, cookie);
+    t.after(() => mux.close());
+    mux.openStream("obs-state-1", "session/observeState", {
+      request: { sessionId },
+    });
+
+    const observedStates = [];
+    let observedCursor = 0;
+    const waitForObservedState = async (predicate, label) => {
+      while (observedCursor < observedStates.length) {
+        const item = observedStates[observedCursor];
+        observedCursor += 1;
+        if (predicate(item)) return item;
       }
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const remaining = Math.max(100, deadline - Date.now());
+        const frame = await mux.nextFrame(remaining);
+        if (frame?.type === "item" && frame.streamId === "obs-state-1") {
+          observedStates.push(frame.value);
+          observedCursor = observedStates.length;
+          if (predicate(frame.value)) return frame.value;
+        }
+      }
+      throw new Error(
+        `timed out waiting for observeState (${label}); saw=${JSON.stringify(observedStates)} logs:\n${host.logs()}`,
+      );
+    };
+
+    const initialObserved = await waitForObservedState(
+      (state) => state.running === false,
+      "initial idle state",
+    );
+    assert.equal(initialObserved.running, false);
+
+    // 2. Start a held turn so queued and steered prompts remain pending in the Host inbox.
+    const holdReqId = "metis:test-device:hold-1";
+    const heldAccepted = await postRpc(webUrl, cookie, "session/prompt", {
+      sessionId,
+      requestId: holdReqId,
+      mode: "queue",
+      content: [{ type: "text", text: "Turn 1 METIS_MODEL_HOLD" }],
+    });
+    assert.equal(heldAccepted.result.ok, true, JSON.stringify(heldAccepted.result));
+    assert.deepEqual(heldAccepted.result.value, { accepted: true });
+
+    await waitForObservedState((state) => state.running === true, "held turn running");
+
+    // 3. Queue two prompts and one steer prompt, verifying requestId idempotency and live observeState updates.
+    const queuedKeepId = "metis:test-device:queued-keep";
+    const queuedRemoveId = "metis:test-device:queued-remove";
+    const steerReqId = "metis:test-device:steer-1";
+
+    for (
+      const [requestId, mode, text] of [
+        [queuedKeepId, "queue", "Original queued text"],
+        [queuedRemoveId, "queue", "Queued item to remove"],
+        [steerReqId, "steer", "Steer note for current turn"],
+      ]
+    ) {
+      const res = await postRpc(webUrl, cookie, "session/prompt", {
+        sessionId,
+        requestId,
+        mode,
+        content: [{ type: "text", text }],
+      });
+      assert.equal(res.result.ok, true, JSON.stringify(res.result));
+      assert.deepEqual(res.result.value, { accepted: true });
     }
-    assert.ok(
-      settledState
-        && !settledState.running
-        && settledState.cursor > accepted.result.value.admittedThrough,
-      `prompt did not settle: ${JSON.stringify(settledState)}`,
+
+    // Duplicate queue and steer submissions with the same requestId must be idempotent.
+    const dupQueue = await postRpc(webUrl, cookie, "session/prompt", {
+      sessionId,
+      requestId: queuedKeepId,
+      mode: "queue",
+      content: [{ type: "text", text: "Original queued text" }],
+    });
+    assert.equal(dupQueue.result.ok, true, JSON.stringify(dupQueue.result));
+    assert.deepEqual(dupQueue.result.value, { accepted: true });
+
+    const dupSteer = await postRpc(webUrl, cookie, "session/prompt", {
+      sessionId,
+      requestId: steerReqId,
+      mode: "steer",
+      content: [{ type: "text", text: "Steer note for current turn" }],
+    });
+    assert.equal(dupSteer.result.ok, true, JSON.stringify(dupSteer.result));
+    assert.deepEqual(dupSteer.result.value, { accepted: true });
+
+    const populated = await waitForObservedState(
+      (state) =>
+        Array.isArray(state.queue)
+        && state.queue.some((item) => item.rpcId === queuedKeepId)
+        && state.queue.some((item) => item.rpcId === queuedRemoveId)
+        && state.queue.some((item) => item.rpcId === steerReqId),
+      "three pending items in observeState",
+    );
+    assert.equal(
+      populated.queue.filter((item) => item.rpcId === queuedKeepId).length,
+      1,
+      "duplicate queued requestId must not enqueue a second item",
+    );
+    assert.equal(
+      populated.queue.filter((item) => item.rpcId === steerReqId).length,
+      1,
+      "duplicate steer requestId must not enqueue a second item",
+    );
+    const keepItem = populated.queue.find((item) => item.rpcId === queuedKeepId);
+    const removeItem = populated.queue.find((item) => item.rpcId === queuedRemoveId);
+    const steerItem = populated.queue.find((item) => item.rpcId === steerReqId);
+    assert.equal(keepItem.placement, "queued");
+    assert.equal(removeItem.placement, "queued");
+    assert.equal(steerItem.placement, "steering");
+
+    // 4. session/updateQueue edits and removes pending items and streams updates via observeState.
+    const edited = await postRpc(webUrl, cookie, "session/updateQueue", {
+      sessionId,
+      itemId: keepItem.id,
+      action: {
+        kind: "edit",
+        content: [{ type: "text", text: "Edited queued text" }],
+      },
+    });
+    assert.equal(edited.result.ok, true, JSON.stringify(edited.result));
+    assert.deepEqual(edited.result.value, { accepted: true });
+
+    await waitForObservedState(
+      (state) =>
+        Array.isArray(state.queue)
+        && state.queue.some(
+          (item) =>
+            item.id === keepItem.id
+            && item.content.some(
+              (part) => part.type === "text" && part.text === "Edited queued text",
+            ),
+        ),
+      "edited queue item reflected in observeState",
     );
 
+    const removed = await postRpc(webUrl, cookie, "session/updateQueue", {
+      sessionId,
+      itemId: removeItem.id,
+      action: { kind: "remove" },
+    });
+    assert.equal(removed.result.ok, true, JSON.stringify(removed.result));
+    assert.deepEqual(removed.result.value, { accepted: true });
+
+    const afterRemove = await waitForObservedState(
+      (state) =>
+        Array.isArray(state.queue)
+        && !state.queue.some((item) => item.id === removeItem.id),
+      "removed queue item disappeared from observeState",
+    );
+    assert.equal(afterRemove.queue.some((item) => item.id === keepItem.id), true);
+
+    // Release the held turn and wait for all pending items to settle.
+    await writeFile(join(projectDir, "metis-test-model.release"), "go\n");
+
+    const settled = await waitForObservedState(
+      (state) =>
+        state.running === false
+        && Array.isArray(state.queue)
+        && state.queue.length === 0
+        && state.cursor > afterRemove.cursor,
+      "all queued and steered turns settled",
+    );
+
+    // 5. Verify both turns ran with the persisted model + effort and reflected edited/removed items.
     const page = await postRpc(webUrl, cookie, "session/page", {
       address: { kind: "session", sessionId },
-      throughSeq: settledState.cursor,
+      throughSeq: settled.cursor,
     });
     assert.equal(page.result.ok, true, JSON.stringify(page.result));
     const events = page.result.value.records.map((record) => record.event);
-    const selection = events.find(
-      (event) => event.type === "model/selection",
-    );
-    assert.ok(
-      selection,
-      "durable Session page should contain the selected model",
-    );
-    assert.equal(selection.data.provider, "metis-model-reasoning");
-    assert.equal(selection.data.model, "metis-shared");
-    assert.equal(selection.data.reasoningEffort, "high");
     const assistantMessages = events.filter(
       (event) => event.type === "assistant/message",
     );
-    assert.equal(assistantMessages.length, 1);
-    assert.equal(
-      assistantMessages[0].data.message.source.provider,
-      "metis-model-reasoning",
+    assert.ok(
+      assistantMessages.length >= 2,
+      `expected at least 2 assistant messages across held/steered and queued turns, got ${assistantMessages.length}`,
     );
-    assert.equal(
-      assistantMessages[0].data.message.source.model,
-      "metis-shared",
-    );
-    const output = assistantMessages[0].data.message.content
-      .filter((part) => part.type === "text")
-      .map((part) => part.text)
-      .join("\n");
-    assert.match(output, /Effort: `high`/u);
+    for (const message of assistantMessages) {
+      assert.equal(message.data.message.source.provider, "metis-model-reasoning");
+      assert.equal(message.data.message.source.model, "metis-shared");
+      const text = message.data.message.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("\n");
+      assert.match(text, /Effort: `high`/u);
+    }
 
-    const retry = await postRpc(webUrl, cookie, "workbench/prompt", {
+    const allAssistantText = assistantMessages
+      .map((message) =>
+        message.data.message.content
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n")
+      )
+      .join("\n---\n");
+    assert.match(allAssistantText, /Edited queued text/u);
+    assert.doesNotMatch(allAssistantText, /Queued item to remove/u);
+    assert.match(allAssistantText, /Steer note for current turn/u);
+
+    const projectionsAfter = await postRpc(webUrl, cookie, "session/projections", {
       sessionId,
-      requestId,
-      text: "Verify the selected fixture route and effort.",
+    });
+    assert.equal(projectionsAfter.result.ok, true, JSON.stringify(projectionsAfter.result));
+    assert.equal(projectionsAfter.result.value?.kind, "sequenced");
+    assert.deepEqual(projectionsAfter.result.value.values.modelSelection?.lastUsed, {
       provider: "metis-model-reasoning",
       model: "metis-shared",
       reasoningEffort: "high",
     });
-    assert.equal(retry.result.ok, true, JSON.stringify(retry.result));
-    assert.deepEqual(retry.result.value, { accepted: true });
-    const afterRetry = await state();
+
+    // Settled requestId retry must remain idempotent and append no new turn.
+    const settledRetry = await postRpc(webUrl, cookie, "session/prompt", {
+      sessionId,
+      requestId: queuedKeepId,
+      mode: "queue",
+      content: [{ type: "text", text: "Edited queued text" }],
+    });
+    assert.equal(settledRetry.result.ok, true, JSON.stringify(settledRetry.result));
+    assert.deepEqual(settledRetry.result.value, { accepted: true });
+    const stateAfterRetry = await postRpc(webUrl, cookie, "session/state", {
+      sessionId,
+    });
+    assert.equal(stateAfterRetry.result.ok, true);
     assert.equal(
-      afterRetry.cursor,
-      settledState.cursor,
+      stateAfterRetry.result.value.cursor,
+      settled.cursor,
       "settled retry must not append a second turn",
     );
+
+    mux.cancelStream("obs-state-1");
   },
 );
 
@@ -3066,6 +3212,332 @@ test(
 
     mux.cancelStream("job-list-1");
     mux.close();
+    host.child.stdin.write("METIS_SHUTDOWN\n");
+    const status = await host.exited;
+    assert.equal(status.code, 0);
+  },
+);
+
+test(
+  "builtin bundle mounts workspace-controller exposing authenticated workspace/follow, archiveSession, unarchiveSession, pinSession, and unpinSession",
+  { timeout: 60_000 },
+  async (t) => {
+    const host = await launch(t);
+    const { webUrl, authUrl } = await waitReady(host);
+    const cookie = await authenticate(authUrl);
+
+    const builtinPatchPath = join(
+      host.home,
+      "host-profile",
+      "node_modules",
+      "@metis",
+      "host-builtin",
+      "cordis.patch.yml",
+    );
+    const builtinPatch = JSON.parse(await readFile(builtinPatchPath, "utf8"));
+    const insertEntry = builtinPatch.find((entry) => Array.isArray(entry.insert));
+    assert.ok(insertEntry, "builtin bundle should contain insert list");
+    assert.deepEqual(
+      insertEntry.insert.find((entry) => entry.id === "workspace-controller"),
+      {
+        id: "workspace-controller",
+        name: "@deepseek-ai/dsh-api-workspace-controller",
+      },
+    );
+
+    // Unauthenticated workspace/* RPCs and remote.mux upgrades must be rejected with 401.
+    for (
+      const method of [
+        "workspace/archiveSession",
+        "workspace/unarchiveSession",
+        "workspace/pinSession",
+        "workspace/unpinSession",
+      ]
+    ) {
+      const unauth = await requestRpc(webUrl, undefined, method, {
+        sessionId: "sess-unauth",
+      });
+      assert.equal(
+        unauth.response.status,
+        401,
+        `unauthenticated ${method} must be rejected`,
+      );
+    }
+    await assertWebSocketRejected(webUrl, null);
+
+    const projectDir = await mkdtemp(join(tmpdir(), "metis-host-workspace-"));
+    t.after(() => rm(projectDir, { recursive: true, force: true }));
+    const opened = await postRpc(webUrl, cookie, "project/open", {
+      path: projectDir,
+    });
+    assert.equal(opened.result.ok, true);
+    const workspaceId = opened.result.value.projectId;
+    const created = await postRpc(webUrl, cookie, "session/create", {
+      workspaceId,
+    });
+    assert.equal(created.result.ok, true);
+    const sessionId = created.result.value.sessionId;
+
+    const mux = await openRemoteMuxConnection(webUrl, cookie);
+    t.after(() => mux.close());
+    mux.openStream("ws-follow-1", "workspace/follow", {});
+
+    const baseline = await mux.nextFrame(5_000);
+    assert.equal(baseline.type, "item");
+    assert.equal(baseline.streamId, "ws-follow-1");
+    assert.equal(baseline.value.type, "baseline");
+    assert.ok(
+      baseline.value.value.items.some(
+        (item) =>
+          item.workspaceId === workspaceId
+          && item.sessionIds.includes(sessionId),
+      ),
+      "workspace/follow baseline should include opened workspace and created session",
+    );
+    assert.deepEqual(baseline.value.value.archivedSessionIds, []);
+    assert.deepEqual(baseline.value.value.pinnedSessionIds, []);
+
+    const nextFollowValue = async (expectedType) => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const frame = await mux.nextFrame(5_000);
+        if (
+          frame?.type === "item"
+          && frame.streamId === "ws-follow-1"
+          && frame.value.type === expectedType
+        ) {
+          return frame.value;
+        }
+      }
+      throw new Error(
+        `timed out waiting for workspace/follow ${expectedType} frame; logs:\n${host.logs()}`,
+      );
+    };
+
+    const pinned = await postRpc(webUrl, cookie, "workspace/pinSession", {
+      sessionId,
+    });
+    assert.equal(pinned.result.ok, true);
+    assert.deepEqual(pinned.result.value, { pinnedSessionIds: [sessionId] });
+    const pinnedEvent = await nextFollowValue("pinned");
+    assert.deepEqual(pinnedEvent.pinnedSessionIds, [sessionId]);
+
+    const unpinned = await postRpc(webUrl, cookie, "workspace/unpinSession", {
+      sessionId,
+    });
+    assert.equal(unpinned.result.ok, true);
+    assert.deepEqual(unpinned.result.value, { pinnedSessionIds: [] });
+    const unpinnedEvent = await nextFollowValue("pinned");
+    assert.deepEqual(unpinnedEvent.pinnedSessionIds, []);
+
+    const archived = await postRpc(webUrl, cookie, "workspace/archiveSession", {
+      sessionId,
+    });
+    assert.equal(archived.result.ok, true);
+    assert.deepEqual(archived.result.value, { archivedSessionIds: [sessionId] });
+    const archivedEvent = await nextFollowValue("archived");
+    assert.deepEqual(archivedEvent.archivedSessionIds, [sessionId]);
+
+    const unarchived = await postRpc(
+      webUrl,
+      cookie,
+      "workspace/unarchiveSession",
+      { sessionId },
+    );
+    assert.equal(unarchived.result.ok, true);
+    assert.deepEqual(unarchived.result.value, { archivedSessionIds: [] });
+    const unarchivedEvent = await nextFollowValue("archived");
+    assert.deepEqual(unarchivedEvent.archivedSessionIds, []);
+
+    mux.cancelStream("ws-follow-1");
+    mux.close();
+    host.child.stdin.write("METIS_SHUTDOWN\n");
+    const status = await host.exited;
+    assert.equal(status.code, 0);
+  },
+);
+
+test(
+  "session-query-sqlite lazily creates cache/session-search.sqlite on first session/search and survives Host restart",
+  { timeout: 60_000 },
+  async (t) => {
+    const stateRoot = await mkdtemp(join(tmpdir(), "metis-host-search-"));
+    t.after(() => rm(stateRoot, { recursive: true, force: true }));
+    const projectDir = await mkdtemp(join(tmpdir(), "metis-host-search-proj-"));
+    t.after(() => rm(projectDir, { recursive: true, force: true }));
+
+    const first = await launch(t, { stateRoot, modelFixture: true });
+    const { webUrl, authUrl } = await waitReady(first);
+    const cookie = await authenticate(authUrl);
+
+    const sqlitePath = join(
+      await realpath(first.home),
+      "cache",
+      "session-search.sqlite",
+    );
+
+    const builtinPatchPath = join(
+      first.home,
+      "host-profile",
+      "node_modules",
+      "@metis",
+      "host-builtin",
+      "cordis.patch.yml",
+    );
+    const builtinPatch = JSON.parse(await readFile(builtinPatchPath, "utf8"));
+    assert.deepEqual(
+      builtinPatch.find((entry) => entry.id === "session-query-sqlite"),
+      {
+        id: "session-query-sqlite",
+        config: {
+          path: sqlitePath,
+          openAt: "first-search",
+        },
+      },
+    );
+
+    // Before any session/search call, SQLite must not have been opened/created.
+    await assert.rejects(() => stat(sqlitePath), { code: "ENOENT" });
+
+    const opened = await postRpc(webUrl, cookie, "project/open", {
+      path: projectDir,
+    });
+    assert.equal(opened.result.ok, true);
+    const created = await postRpc(webUrl, cookie, "session/create", {
+      workspaceId: opened.result.value.projectId,
+    });
+    assert.equal(created.result.ok, true);
+    const sessionId = created.result.value.sessionId;
+
+    const token = "metis_lazy_sqlite_needle_9471";
+    const prompt = await postRpc(webUrl, cookie, "session/prompt", {
+      requestId: "search-host-test-1",
+      sessionId,
+      mode: "queue",
+      content: [{ type: "text", text: `Please remember ${token}` }],
+    });
+    assert.equal(prompt.result.ok, true);
+
+    const deadline = Date.now() + 15_000;
+    let settled = false;
+    while (!settled && Date.now() < deadline) {
+      const state = await postRpc(webUrl, cookie, "session/state", {
+        sessionId,
+      });
+      assert.equal(state.result.ok, true);
+      if (!state.result.value.running && state.result.value.cursor > 1) {
+        const page = await postRpc(webUrl, cookie, "session/page", {
+          address: { kind: "session", sessionId },
+          throughSeq: state.result.value.cursor,
+        });
+        assert.equal(page.result.ok, true);
+        if (
+          page.result.value.records.some(
+            (record) => record.event.type === "assistant/message",
+          )
+        ) {
+          settled = true;
+          break;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(settled, true, `prompt should settle before search; logs:\n${first.logs()}`);
+
+    // Creating a session and running a turn still must not create the SQLite file.
+    await assert.rejects(() => stat(sqlitePath), { code: "ENOENT" });
+
+    // First session/search lazily creates the SQLite database and finds the message.
+    const firstSearch = await postRpc(webUrl, cookie, "session/search", {
+      query: token,
+    });
+    assert.equal(firstSearch.result.ok, true, JSON.stringify(firstSearch.result));
+    const dbStat = await stat(sqlitePath);
+    assert.equal(dbStat.isFile(), true);
+    assert.equal(firstSearch.result.value.hasMore, false);
+    const hit = firstSearch.result.value.items.find(
+      (item) => item.sessionId === sessionId,
+    );
+    assert.ok(hit, `expected search hit for ${sessionId}: ${JSON.stringify(firstSearch.result.value)}`);
+    assert.ok(
+      hit.snippet.includes(token),
+      `expected snippet to include needle: ${JSON.stringify(hit)}`,
+    );
+
+    first.child.stdin.write("METIS_SHUTDOWN\n");
+    const firstStatus = await first.exited;
+    assert.equal(firstStatus.code, 0);
+
+    // Restart Host against the same stateRoot and verify session/search still finds the persisted message.
+    const second = await launch(t, { stateRoot, modelFixture: true });
+    const restarted = await waitReady(second);
+    const secondCookie = await authenticate(restarted.authUrl);
+
+    const afterRestart = await postRpc(
+      restarted.webUrl,
+      secondCookie,
+      "session/search",
+      { query: token },
+    );
+    assert.equal(
+      afterRestart.result.ok,
+      true,
+      JSON.stringify(afterRestart.result),
+    );
+    const restartedHit = afterRestart.result.value.items.find(
+      (item) => item.sessionId === sessionId,
+    );
+    assert.ok(
+      restartedHit,
+      `expected search hit after Host restart: ${JSON.stringify(afterRestart.result.value)}`,
+    );
+    assert.ok(
+      restartedHit.snippet.includes(token),
+      `expected restarted snippet to include needle: ${JSON.stringify(restartedHit)}`,
+    );
+
+    second.child.stdin.write("METIS_SHUTDOWN\n");
+    const secondStatus = await second.exited;
+    assert.equal(secondStatus.code, 0);
+  },
+);
+
+test(
+  "directoryPicker/list and directoryPicker/createDirectory are unavailable on Metis Host even with valid auth",
+  { timeout: 30_000 },
+  async (t) => {
+    const host = await launch(t);
+    const { webUrl, authUrl } = await waitReady(host);
+    const cookie = await authenticate(authUrl);
+
+    const probeDir = await mkdtemp(join(tmpdir(), "metis-dir-picker-neg-"));
+    t.after(() => rm(probeDir, { recursive: true, force: true }));
+    const createdSubdir = join(probeDir, "should-not-exist");
+
+    for (
+      const { method, args } of [
+        { method: "directoryPicker/list", args: { path: probeDir } },
+        {
+          method: "directoryPicker/createDirectory",
+          args: { path: probeDir, name: "should-not-exist" },
+        },
+      ]
+    ) {
+      const envelope = await postRpcArgs(webUrl, cookie, method, args);
+      assert.equal(
+        envelope.result.ok,
+        false,
+        `${method} must be rejected on Metis Host`,
+      );
+      assert.equal(
+        envelope.result.error.code,
+        "gateway/service-unavailable",
+        `${method} must fail with gateway/service-unavailable: ${JSON.stringify(envelope.result)}`,
+      );
+    }
+
+    await assert.rejects(() => stat(createdSubdir), { code: "ENOENT" });
+
     host.child.stdin.write("METIS_SHUTDOWN\n");
     const status = await host.exited;
     assert.equal(status.code, 0);

@@ -1,14 +1,14 @@
 diff --git a/crates/metis/src/workbench/session.rs b/crates/metis/src/workbench/session.rs
 --- a/crates/metis/src/workbench/session.rs
 +++ b/crates/metis/src/workbench/session.rs
-@@ -746,6 +746,10 @@ impl Workbench {
+@@ -1152,6 +1152,10 @@ impl Workbench {
      ) -> gpui_kit::AnyElement {
+         let recovery_banner =
+             recovery.map(|(key, state)| Self::session_recovery_banner(key, &state, tokens, cx));
 +        let timeline = timeline.filter(|_| {
 +            self.current_projection()
 +                .is_none_or(|session| session.execution != ExecutionState::Running)
 +        });
-         let chat = Self::session_chat_content(timeline, composer);
+         let chat = Self::session_chat_content(recovery_banner, timeline, composer);
          let rail = self
              .review_rail
-             .as_ref()
-             .map(|_| self.review_rail(tokens, layout.rail_width, cx));

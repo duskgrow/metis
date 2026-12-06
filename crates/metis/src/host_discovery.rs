@@ -14,7 +14,7 @@ use std::{
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, Weak,
+        Arc, Mutex, MutexGuard, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -25,19 +25,20 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::{
-    LocalHostOwnership, LocalProjectClient, LocalSession, LocalSessionConfig, LocalSessionError,
-    LocalSessionStart, PrivateHost, ReleaseVersion, SharedHost, lock_host_state, stop_failed_start,
+    HostRediscoveryOutcome, LocalHostOwnership, LocalProjectClient, LocalSession,
+    LocalSessionConfig, LocalSessionError, LocalSessionStart, PrivateHost, RediscoveryContext,
+    ReleaseVersion, SharedHost, lock_host_state, stop_failed_start, write_private,
 };
 use crate::{
     Error,
-    client::{ClientError, DshClient, Project},
+    client::{ClientError, DshClient, DshClientConfig, Project, TransportErrorDisposition},
     headless::{
         ConnectionReadError as PublishedConnectionError, HOST_LOCK_FILE_NAME, HostMode, HostState,
         MAX_CONNECTION_BYTES, open_existing_private_lock_file, open_existing_private_readonly_file,
         open_private_lock_file, read_connection_bytes, read_connection_document,
         secure_private_path,
     },
-    runtime::{DshSupervisor, RuntimePlatform, SystemPlatform},
+    runtime::{DshRuntimeConfig, DshSupervisor, RuntimePlatform, SystemPlatform},
 };
 
 const DISCOVERY_MIN_DELAY: Duration = Duration::from_millis(25);
@@ -63,6 +64,13 @@ pub(super) struct HostSlot {
 }
 
 impl HostSlot {
+    pub(super) fn new() -> Self {
+        Self {
+            operation: Mutex::new(()),
+            shared: Mutex::new(Weak::new()),
+        }
+    }
+
     pub(super) fn operation(&self) -> MutexGuard<'_, ()> {
         lock(&self.operation)
     }
@@ -78,12 +86,7 @@ impl LocalHostRegistry {
     fn slot(&self, home: &Path) -> Arc<HostSlot> {
         lock(&self.slots)
             .entry(home.to_owned())
-            .or_insert_with(|| {
-                Arc::new(HostSlot {
-                    operation: Mutex::new(()),
-                    shared: Mutex::new(Weak::new()),
-                })
-            })
+            .or_insert_with(|| Arc::new(HostSlot::new()))
             .clone()
     }
 }
@@ -124,30 +127,72 @@ pub(super) fn start_prepared(
     let _operation = start.slot.operation();
     start.armed = false;
     if let Some(shared) = start.reserved.take() {
-        let (project, session_id) = shared.client.open_project(&config.project_path)?;
-        return Ok(LocalSession::from_shared(
+        return open_project_on_shared(
+            supervisor,
+            platform,
+            config,
+            &start.home,
+            &start.slot,
             shared,
-            start.slot.clone(),
-            project,
-            session_id,
-        ));
+        );
     }
     if let Some(shared) = lock(&start.slot.shared).upgrade() {
-        let (project, session_id) = shared.client.open_project(&config.project_path)?;
-        return Ok(LocalSession::from_shared(
+        return open_project_on_shared(
+            supervisor,
+            platform,
+            config,
+            &start.home,
+            &start.slot,
             shared,
-            start.slot.clone(),
-            project,
-            session_id,
-        ));
+        );
     }
 
-    let (shared, project, session_id) =
-        discover(supervisor, platform, config, &start.home, project_path)?;
+    let (shared, project, session_id) = discover(
+        supervisor,
+        platform,
+        config,
+        &start.home,
+        project_path,
+        &start.slot,
+    )?;
     *lock(&start.slot.shared) = Arc::downgrade(&shared);
     Ok(LocalSession::from_shared(
         shared,
         start.slot.clone(),
+        project,
+        session_id,
+    ))
+}
+
+/// Reuse a live cached `SharedHost`, refreshing its endpoint in place if the
+/// Host rotated credentials or died since the cached handle was installed.
+fn open_project_on_shared(
+    supervisor: &DshSupervisor,
+    platform: &dyn RuntimePlatform,
+    config: &LocalSessionConfig,
+    home: &Path,
+    slot: &Arc<HostSlot>,
+    shared: Arc<SharedHost>,
+) -> Result<LocalSession, LocalSessionError> {
+    let (project, session_id) = match shared.client.open_project(&config.project_path) {
+        Ok(opened) => opened,
+        Err(error) if error.classify() == TransportErrorDisposition::RediscoverHost => {
+            rediscover_shared_locked(
+                supervisor,
+                platform,
+                &shared,
+                home,
+                &config.runtime,
+                config.client,
+                config.started_at,
+            )?;
+            shared.client.open_project(&config.project_path)?
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(LocalSession::from_shared(
+        shared,
+        Arc::clone(slot),
         project,
         session_id,
     ))
@@ -170,6 +215,7 @@ fn discover(
     config: &LocalSessionConfig,
     home: &Path,
     project_path: &str,
+    slot: &Arc<HostSlot>,
 ) -> Result<(Arc<SharedHost>, Project, String), LocalSessionError> {
     let timeout = config.runtime.startup_timeout;
     let started = platform.now();
@@ -190,11 +236,13 @@ fn discover(
         let connection = ConnectionSnapshot::read(home);
         let ownership = host_lock(home)?;
         match (ownership, connection) {
-            (HostLock::Held, Ok(snapshot)) => match attach(config, home, project_path, &snapshot) {
-                Ok(shared) => return Ok(shared),
-                Err(AttachFailure::Retry(reason)) => last_reason = reason,
-                Err(AttachFailure::Session(error)) => return Err(error),
-            },
+            (HostLock::Held, Ok(snapshot)) => {
+                match attach(config, home, project_path, &snapshot, slot) {
+                    Ok(shared) => return Ok(shared),
+                    Err(AttachFailure::Retry(reason)) => last_reason = reason,
+                    Err(AttachFailure::Session(error)) => return Err(error),
+                }
+            }
             (HostLock::Held, Err(ConnectionReadError::Incompatible { error, published })) => {
                 // Do not attribute a stale incompatibility to a successor Host.
                 if published_connection_is_current(home, &published) {
@@ -203,7 +251,7 @@ fn discover(
                 "connection metadata or lock changed during compatibility check"
                     .clone_into(&mut last_reason);
             }
-            (HostLock::Free, _) => match start_private(supervisor, config) {
+            (HostLock::Free, _) => match start_private(supervisor, config, home, slot) {
                 Ok(shared) => return Ok(shared),
                 Err(PrivateFailure::Competed) => {
                     "another Host acquired the lock during private fallback"
@@ -222,6 +270,270 @@ fn discover(
         platform.sleep(delay.min(deadline - now));
         delay = (delay * 2).min(DISCOVERY_MAX_DELAY);
     }
+}
+
+/// Single-flight Host rediscovery entry point for [`LocalProjectClient`].
+/// Concurrent callers serialize on `context.slot.operation()` and coalesce
+/// whenever an earlier caller already advanced the endpoint revision.
+pub(super) fn rediscover_client(
+    context: &RediscoveryContext,
+    client: &LocalProjectClient,
+    observed_revision: u64,
+    supervisor: &DshSupervisor,
+    platform: &dyn RuntimePlatform,
+) -> Result<HostRediscoveryOutcome, LocalSessionError> {
+    let (observed_url, observed_ownership, current_revision) = client.endpoint_snapshot();
+    if current_revision != observed_revision {
+        return Ok(HostRediscoveryOutcome {
+            ownership: observed_ownership,
+            endpoint_changed: true,
+            revision: current_revision,
+        });
+    }
+
+    // Lock ordering: `_operation` MUST outlive any temporary strong `Arc<SharedHost>`
+    // upgraded from `context.shared` so `LocalSession::shutdown`'s `Arc::try_unwrap`
+    // never races a rediscovery guard.
+    let _operation = context.slot.operation();
+    let (latest_url, latest_ownership, latest_revision) = client.endpoint_snapshot();
+    if latest_revision != observed_revision {
+        return Ok(HostRediscoveryOutcome {
+            ownership: latest_ownership,
+            endpoint_changed: latest_url != observed_url || latest_ownership != observed_ownership,
+            revision: latest_revision,
+        });
+    }
+
+    let Some(shared) = context.shared.upgrade() else {
+        return Err(LocalSessionError::Discovery {
+            home: context.home.clone(),
+            reason: "local Host owner has already been closed".to_owned(),
+        });
+    };
+
+    rediscover_shared_locked(
+        supervisor,
+        platform,
+        &shared,
+        &context.home,
+        &context.runtime_config,
+        client.client_config(),
+        context.started_at,
+    )
+}
+
+/// Perform Host rediscovery while holding the per-slot operation lock, updating
+/// `shared.client`'s active endpoint and `shared.private` atomically.
+fn rediscover_shared_locked(
+    supervisor: &DshSupervisor,
+    platform: &dyn RuntimePlatform,
+    shared: &SharedHost,
+    home: &Path,
+    runtime_config: &DshRuntimeConfig,
+    client_config: DshClientConfig,
+    started_at: std::time::SystemTime,
+) -> Result<HostRediscoveryOutcome, LocalSessionError> {
+    let timeout = runtime_config.startup_timeout;
+    let started = platform.now();
+    let deadline = started + timeout;
+    let mut delay = DISCOVERY_MIN_DELAY;
+    let mut last_reason = "connection metadata is not ready".to_owned();
+    loop {
+        if platform.now() >= deadline {
+            return Err(LocalSessionError::DiscoveryTimeout {
+                home: home.to_owned(),
+                timeout,
+                reason: last_reason,
+            });
+        }
+
+        let connection = ConnectionSnapshot::read(home);
+        let ownership = host_lock(home)?;
+        match (ownership, connection) {
+            (HostLock::Held, Ok(snapshot)) => {
+                match verify_attach_snapshot(client_config, home, &snapshot) {
+                    Ok(()) => {
+                        return Ok(shared.client.update_endpoint(
+                            snapshot.auth_url,
+                            LocalHostOwnership::Attached(snapshot.mode),
+                        ));
+                    }
+                    Err(reason) => last_reason = reason,
+                }
+            }
+            (HostLock::Held, Err(ConnectionReadError::Incompatible { error, published })) => {
+                // ADR 0021: an incompatible running Host is immediately terminal;
+                // never retry as transient and never stop or replace a service Host.
+                if published_connection_is_current(home, &published) {
+                    return Err(error);
+                }
+                "connection metadata or lock changed during compatibility check"
+                    .clone_into(&mut last_reason);
+            }
+            (HostLock::Free, _) => {
+                reap_dead_private(shared)?;
+                match start_private_runtime(supervisor, runtime_config, client_config, started_at) {
+                    Ok((auth_url, private_host)) => {
+                        let replaced = write_private(&shared.private).replace(private_host);
+                        if let Some(mut previous) = replaced
+                            && let Err(error) = previous.shutdown()
+                        {
+                            tracing::warn!(
+                                %error,
+                                "failed to shut down superseded private Host during rediscovery"
+                            );
+                        }
+                        return Ok(shared
+                            .client
+                            .update_endpoint(auth_url, LocalHostOwnership::DesktopPrivate));
+                    }
+                    Err(PrivateFailure::Competed) => {
+                        "another Host acquired the lock during private fallback"
+                            .clone_into(&mut last_reason);
+                        continue;
+                    }
+                    Err(PrivateFailure::Session(error)) => return Err(error),
+                }
+            }
+            (HostLock::Held, Err(ConnectionReadError::Retry(reason))) => last_reason = reason,
+        }
+
+        let now = platform.now();
+        if now >= deadline {
+            continue;
+        }
+        platform.sleep(delay.min(deadline - now));
+        delay = (delay * 2).min(DISCOVERY_MAX_DELAY);
+    }
+}
+
+fn reap_dead_private(shared: &SharedHost) -> Result<(), LocalSessionError> {
+    let mut slot = write_private(&shared.private);
+    let exited = match slot.as_mut() {
+        Some(private) => match private.runtime.try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(error) => return Err(LocalSessionError::Runtime(Box::new(error))),
+        },
+        None => false,
+    };
+    if exited
+        && let Some(mut dead) = slot.take()
+        && let Err(error) = dead.shutdown()
+    {
+        *slot = Some(dead);
+        return Err(LocalSessionError::Runtime(Box::new(error)));
+    }
+    Ok(())
+}
+
+fn verify_attach_snapshot(
+    client_config: DshClientConfig,
+    home: &Path,
+    snapshot: &ConnectionSnapshot,
+) -> Result<(), String> {
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot create attach executor: {error}"))?;
+    executor.block_on(async {
+        let connected = DshClient::connect(&snapshot.auth_url, client_config)
+            .await
+            .map_err(|error| format!("authentication failed: {error}"))?;
+        let current = snapshot.is_current(home);
+        let _ = connected.close().await;
+        if !current {
+            return Err("connection metadata or lock changed during authentication".to_owned());
+        }
+        Ok(())
+    })
+}
+
+fn start_private_runtime(
+    supervisor: &DshSupervisor,
+    runtime_config: &DshRuntimeConfig,
+    client_config: DshClientConfig,
+    started_at: std::time::SystemTime,
+) -> Result<(String, PrivateHost), PrivateFailure> {
+    let state = match HostState::acquire(&runtime_config.home) {
+        Ok(state) => state,
+        Err(Error::RuntimeAlreadyRunning { .. }) => return Err(PrivateFailure::Competed),
+        Err(error) => {
+            return Err(PrivateFailure::Session(LocalSessionError::Runtime(
+                Box::new(error),
+            )));
+        }
+    };
+    let host_state = Arc::new(Mutex::new(state));
+    let mut launch_config = runtime_config.clone();
+    lock_host_state(&host_state)
+        .home()
+        .clone_into(&mut launch_config.home);
+    let mut runtime = match supervisor.start_detailed(&launch_config) {
+        Ok(runtime) => runtime,
+        Err(failure) => {
+            let cleanup_failed = failure.cleanup_failed();
+            let error = failure.into_error();
+            let mut state = lock_host_state(&host_state);
+            if cleanup_failed {
+                state.retain_failed_cleanup();
+            } else {
+                let _ = state.retire_and_release();
+            }
+            return Err(PrivateFailure::Session(LocalSessionError::Runtime(
+                Box::new(error),
+            )));
+        }
+    };
+    if let Err(error) =
+        lock_host_state(&host_state).publish(&runtime, HostMode::Private, started_at)
+    {
+        stop_failed_start(&mut runtime, &host_state);
+        return Err(PrivateFailure::Session(LocalSessionError::Runtime(
+            Box::new(error),
+        )));
+    }
+    let auth_url = runtime.auth_url().to_owned();
+    let executor = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(executor) => executor,
+        Err(error) => {
+            stop_failed_start(&mut runtime, &host_state);
+            return Err(PrivateFailure::Session(LocalSessionError::Executor(error)));
+        }
+    };
+    let verified = executor.block_on(async {
+        let connected = DshClient::connect(&auth_url, client_config).await?;
+        let _ = connected.close().await;
+        Ok::<(), ClientError>(())
+    });
+    if let Err(source) = verified {
+        stop_failed_start(&mut runtime, &host_state);
+        return Err(PrivateFailure::Session(LocalSessionError::Client {
+            operation: "connection",
+            source: Box::new(source),
+        }));
+    }
+    runtime.subscribe_cleanup({
+        let state = Arc::clone(&host_state);
+        move || {
+            let mut state = lock_host_state(&state);
+            if state.should_monitor()
+                && let Err(error) = state.retire_and_release()
+            {
+                tracing::warn!(%error, "failed to retire a cleaned private Host");
+            }
+        }
+    });
+    Ok((
+        auth_url,
+        PrivateHost {
+            runtime,
+            host_state,
+        },
+    ))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -340,11 +652,37 @@ enum AttachFailure {
     Session(LocalSessionError),
 }
 
+fn build_shared_host(
+    home: &Path,
+    config: &LocalSessionConfig,
+    slot: &Arc<HostSlot>,
+    auth_url: String,
+    ownership: LocalHostOwnership,
+    private: Option<PrivateHost>,
+) -> Arc<SharedHost> {
+    Arc::new_cyclic(|weak| {
+        let rediscovery = Arc::new(RediscoveryContext {
+            home: home.to_owned(),
+            runtime_config: config.runtime.clone(),
+            started_at: config.started_at,
+            slot: Arc::clone(slot),
+            shared: weak.clone(),
+        });
+        let client =
+            LocalProjectClient::with_rediscovery(auth_url, ownership, config.client, rediscovery);
+        SharedHost {
+            client,
+            private: RwLock::new(private),
+        }
+    })
+}
+
 fn attach(
     config: &LocalSessionConfig,
     home: &Path,
     project_path: &str,
     snapshot: &ConnectionSnapshot,
+    slot: &Arc<HostSlot>,
 ) -> Result<(Arc<SharedHost>, Project, String), AttachFailure> {
     let executor = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -356,7 +694,6 @@ fn attach(
         mode,
         published: _,
     } = &snapshot;
-    let client = LocalProjectClient::new(auth_url.clone(), client_config);
     let opened = executor.block_on(async {
         let connected = DshClient::connect(auth_url, client_config)
             .await
@@ -384,11 +721,14 @@ fn attach(
         Ok(opened)
     })?;
     let (project, session_id) = opened;
-    let shared = Arc::new(SharedHost {
-        client,
-        ownership: LocalHostOwnership::Attached(*mode),
-        private: None,
-    });
+    let shared = build_shared_host(
+        home,
+        config,
+        slot,
+        auth_url.clone(),
+        LocalHostOwnership::Attached(*mode),
+        None,
+    );
     Ok((shared, project, session_id))
 }
 
@@ -414,6 +754,8 @@ enum PrivateFailure {
 fn start_private(
     supervisor: &DshSupervisor,
     config: &LocalSessionConfig,
+    home: &Path,
+    slot: &Arc<HostSlot>,
 ) -> Result<(Arc<SharedHost>, Project, String), PrivateFailure> {
     let state = match HostState::acquire(&config.runtime.home) {
         Ok(state) => state,
@@ -453,8 +795,9 @@ fn start_private(
             Box::new(error),
         )));
     }
-    let client = LocalProjectClient::new(runtime.auth_url().to_owned(), config.client);
-    let (project, session_id) = match client.open_project(&config.project_path) {
+    let auth_url = runtime.auth_url().to_owned();
+    let probe_client = LocalProjectClient::new(auth_url.clone(), config.client);
+    let (project, session_id) = match probe_client.open_project(&config.project_path) {
         Ok(opened) => opened,
         Err(error) => {
             stop_failed_start(&mut runtime, &host_state);
@@ -472,14 +815,17 @@ fn start_private(
             }
         }
     });
-    let shared = Arc::new(SharedHost {
-        client,
-        ownership: LocalHostOwnership::DesktopPrivate,
-        private: Some(PrivateHost {
+    let shared = build_shared_host(
+        home,
+        config,
+        slot,
+        auth_url,
+        LocalHostOwnership::DesktopPrivate,
+        Some(PrivateHost {
             runtime,
             host_state,
         }),
-    });
+    );
     Ok((shared, project, session_id))
 }
 
@@ -1237,12 +1583,14 @@ mod tests {
         home: &Path,
     ) -> Result<(Arc<SharedHost>, Project, String), LocalSessionError> {
         let config = discovery_config(home, Duration::from_millis(60));
+        let slot = Arc::new(HostSlot::new());
         discover(
             &DshSupervisor::system(),
             &SystemPlatform,
             &config,
             home,
             home.to_str().expect("UTF-8 Host home"),
+            &slot,
         )
     }
 
@@ -1601,12 +1949,14 @@ mod tests {
         config.runtime.metis_executable = directory.0.join("missing-metis");
         config.runtime.node_executable = directory.0.join("missing-node");
 
+        let slot = Arc::new(HostSlot::new());
         let outcome = discover(
             &DshSupervisor::system(),
             &SystemPlatform,
             &config,
             &home,
             home.to_str().expect("UTF-8 Host home"),
+            &slot,
         );
         match outcome {
             Err(LocalSessionError::Runtime(_)) => {}
@@ -2299,5 +2649,363 @@ mod tests {
             host_lock(&host_home),
             Err(LocalSessionError::Discovery { .. })
         ));
+    }
+
+    async fn handle_stub_ws_mux(mut stream: tokio::net::TcpStream, head: &str) {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio::io::AsyncWriteExt as _;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let ws_key = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_owned())
+            })
+            .unwrap_or_default();
+        let accept =
+            tokio_tungstenite::tungstenite::handshake::derive_accept_key(ws_key.as_bytes());
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        if stream.write_all(response.as_bytes()).await.is_err() {
+            return;
+        }
+        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            stream,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if frame.get("type").and_then(Value::as_str) == Some("open")
+                && let Some(stream_id) = frame.get("streamId").and_then(Value::as_str)
+            {
+                let ready = json!({
+                    "type": "item",
+                    "streamId": stream_id,
+                    "value": { "type": "ready", "clientId": "stub-rediscover-1" }
+                });
+                let _ = ws.send(Message::Text(ready.to_string().into())).await;
+            }
+        }
+    }
+
+    async fn handle_stub_attach_connection(
+        mut stream: tokio::net::TcpStream,
+        expected_token: String,
+        connect_hits: Arc<AtomicU64>,
+        project_path: String,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                }
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let request_line = head.lines().next().unwrap_or_default().to_owned();
+        if request_line.starts_with("GET /connect") {
+            connect_hits.fetch_add(1, Ordering::AcqRel);
+            let valid = request_line.contains(&format!("token={expected_token}"));
+            let response = if valid {
+                "HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: dsh_session=stub-ok; Path=/; HttpOnly\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            let _ = stream.write_all(response.as_bytes()).await;
+            return;
+        }
+        if request_line.starts_with("GET /api/remote.mux ") {
+            handle_stub_ws_mux(stream, &head).await;
+            return;
+        }
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let Ok(envelope) =
+            serde_json::from_slice::<Value>(&buf[header_end..header_end + content_length])
+        else {
+            return;
+        };
+        let rpc_id = envelope["rpcId"].as_str().unwrap_or_default();
+        let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+        let result = if path == "/api/project/open" {
+            json!({
+                "ok": true,
+                "value": {
+                    "projectId": "proj-refreshed",
+                    "path": project_path,
+                    "title": "Refreshed Project",
+                    "recentSessionIds": ["sess-refreshed"],
+                    "hasMoreSessions": false
+                }
+            })
+        } else {
+            json!({
+                "ok": false,
+                "error": { "code": "gateway/not-found", "message": path, "details": {} }
+            })
+        };
+        let body = json!({
+            "type": "server-response",
+            "rpcId": rpc_id,
+            "result": result,
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+    }
+
+    async fn spawn_stub_attach_host(
+        expected_token: String,
+        connect_hits: Arc<AtomicU64>,
+        project_path: String,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub attach host");
+        let addr = listener.local_addr().expect("stub attach host addr");
+        let auth_url = format!("http://{addr}/connect?token={expected_token}");
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_stub_attach_connection(
+                    stream,
+                    expected_token.clone(),
+                    Arc::clone(&connect_hits),
+                    project_path.clone(),
+                ));
+            }
+        });
+        (auth_url, handle)
+    }
+
+    fn connection_json_for(auth_url: &str, mode: &str, protocol: u32) -> Value {
+        json!({
+            "webUrl": "http://127.0.0.1:1234/",
+            "authUrl": auth_url,
+            "controlAddress": "127.0.0.1:12345",
+            "protocol": protocol,
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": 4242,
+            "instance": 42,
+            "mode": mode,
+            "startedAt": 1234,
+        })
+    }
+
+    #[test]
+    fn rediscovery_updates_client_endpoint_and_coalesces_concurrent_callers() {
+        let directory = TestDirectory::new("rediscover-service-rotate");
+        let root = directory.0.join("state");
+        let home = root.join("host");
+        fs::create_dir_all(&home).expect("create Host home");
+        let _lock = hold_host_lock(&root);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("stub host runtime");
+        let connect_hits = Arc::new(AtomicU64::new(0));
+        let (new_auth_url, server_handle) = rt.block_on(spawn_stub_attach_host(
+            "rotated-token-2".to_owned(),
+            Arc::clone(&connect_hits),
+            home.to_string_lossy().into_owned(),
+        ));
+        write_connection(&home, &connection_json_for(&new_auth_url, "service", 1));
+
+        let config = discovery_config(&home, Duration::from_secs(2));
+        let slot = Arc::new(HostSlot::new());
+        let shared = build_shared_host(
+            &home,
+            &config,
+            &slot,
+            "http://127.0.0.1:1/connect?token=stale-token-1".to_owned(),
+            LocalHostOwnership::Attached(HostMode::Service),
+            None,
+        );
+        let client = shared.client.clone();
+        assert_eq!(client.endpoint_revision(), 0);
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let client = client.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let observed = client.endpoint_revision();
+                barrier.wait();
+                client.rediscover_if_stale(observed)
+            }));
+        }
+        let outcomes: Vec<HostRediscoveryOutcome> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread join").expect("rediscovery ok"))
+            .collect();
+
+        for outcome in &outcomes {
+            assert_eq!(
+                outcome.ownership,
+                LocalHostOwnership::Attached(HostMode::Service)
+            );
+            assert!(outcome.endpoint_changed);
+            assert_eq!(outcome.revision, 1);
+        }
+        assert_eq!(client.current_auth_url(), new_auth_url);
+        assert_eq!(client.endpoint_revision(), 1);
+        assert_eq!(
+            connect_hits.load(Ordering::Acquire),
+            1,
+            "concurrent rediscovery callers must coalesce into one auth probe"
+        );
+
+        // Stale caller arriving after rediscovery finishes returns immediately without dialing.
+        let fast = client
+            .rediscover_if_stale(0)
+            .expect("stale revision short-circuits");
+        assert_eq!(fast.revision, 1);
+        assert!(fast.endpoint_changed);
+        assert_eq!(connect_hits.load(Ordering::Acquire), 1);
+
+        // Unary RPCs now transparently use the refreshed endpoint.
+        let (project, session_id) = client
+            .open_project(&home)
+            .expect("open_project uses refreshed auth_url");
+        assert_eq!(project.project_id, "proj-refreshed");
+        assert_eq!(session_id, "sess-refreshed");
+
+        server_handle.abort();
+    }
+
+    #[test]
+    fn rediscovery_rejects_incompatible_service_protocol_without_falling_back() {
+        let directory = TestDirectory::new("rediscover-incompatible-protocol");
+        let root = directory.0.join("state");
+        let home = root.join("host");
+        fs::create_dir_all(&home).expect("create Host home");
+        let _lock = hold_host_lock(&root);
+
+        write_connection(
+            &home,
+            &connection_json_for("http://127.0.0.1:9999/connect?token=new", "service", 99),
+        );
+
+        // Long startup_timeout proves incompatible protocol fails immediately
+        // instead of retrying as transient until deadline.
+        let mut config = discovery_config(&home, Duration::from_secs(30));
+        config.runtime.metis_executable = directory.0.join("missing-metis");
+        config.runtime.node_executable = directory.0.join("missing-node");
+        let slot = Arc::new(HostSlot::new());
+        let shared = build_shared_host(
+            &home,
+            &config,
+            &slot,
+            "http://127.0.0.1:1/connect?token=old".to_owned(),
+            LocalHostOwnership::Attached(HostMode::Service),
+            None,
+        );
+
+        let started = std::time::Instant::now();
+        let error = shared
+            .client
+            .rediscover()
+            .expect_err("incompatible protocol must fail immediately");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "incompatible protocol must not retry until startup_timeout: {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(
+            error,
+            LocalSessionError::UnsupportedHostProtocol {
+                ref protocol,
+                mode: HostMode::Service,
+                ..
+            } if protocol == "99"
+        ));
+        assert!(error.is_terminal());
+        // Endpoint and revision stay unchanged on failure.
+        assert_eq!(shared.client.endpoint_revision(), 0);
+        assert_eq!(
+            shared.client.current_auth_url(),
+            "http://127.0.0.1:1/connect?token=old"
+        );
+    }
+
+    #[test]
+    fn start_prepared_refreshes_stale_cached_shared_host_when_service_rotates() {
+        let directory = TestDirectory::new("start-prepared-refresh");
+        let root = directory.0.join("state");
+        let home = root.join("host");
+        fs::create_dir_all(&home).expect("create Host home");
+        let _lock = hold_host_lock(&root);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("stub host runtime");
+        let connect_hits = Arc::new(AtomicU64::new(0));
+        let canonical = canonical_home(&home).expect("canonical home");
+        let (new_auth_url, server_handle) = rt.block_on(spawn_stub_attach_host(
+            "fresh-service-token".to_owned(),
+            Arc::clone(&connect_hits),
+            canonical.to_string_lossy().into_owned(),
+        ));
+        write_connection(&home, &connection_json_for(&new_auth_url, "service", 1));
+
+        let registry = LocalHostRegistry::default();
+        let slot = registry.slot(&canonical);
+        let config = discovery_config(&canonical, Duration::from_secs(2));
+        // Seed registry with a cached SharedHost pointing to a dead port.
+        let cached = build_shared_host(
+            &canonical,
+            &config,
+            &slot,
+            "http://127.0.0.1:1/connect?token=dead-service-token".to_owned(),
+            LocalHostOwnership::Attached(HostMode::Service),
+            None,
+        );
+        *lock(&slot.shared) = Arc::downgrade(&cached);
+
+        let prepared = prepare(&config, &registry).expect("prepare shared start");
+        let session = start_prepared(&DshSupervisor::system(), &SystemPlatform, &config, prepared)
+            .expect("start_prepared refreshes stale cached SharedHost");
+        assert_eq!(session.project().project_id, "proj-refreshed");
+        assert_eq!(session.session_id(), "sess-refreshed");
+        assert_eq!(session.endpoint_revision(), 1);
+        assert_eq!(cached.client.current_auth_url(), new_auth_url);
+
+        drop(session);
+        drop(cached);
+        server_handle.abort();
     }
 }

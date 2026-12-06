@@ -1,6 +1,6 @@
 # 0013. 在 Host 领取提示词时绑定模型选择
 
-- 状态：提议
+- 状态：已取代（见 [ADR 0023](0023-adopt-shared-session-model-and-host-queue.md)）
 - 日期：2026-11-27
 
 ## 背景

@@ -99,16 +99,16 @@ Worktree Diff 已从 Session Header 接入右侧 review rail：打开/关闭、`
 - `SessionPermissionPolicy::AskEachTime` 和 `AllowOnce` 必须映射到体验正本指定的 Session 与 `ToolCallKey` 作用域，原生视图不得另存一份授权正本；提交前校验 Session/call 归属、当前 Host/Event 代际和审批有效性，旧回答在断连、重连、被取代或其他客户端已决定后不得继续提交。
 - Offline/Cached、Stale、Unknown 和 Not replayed 按体验正本投影为不同事实；Host 未确认执行结果时保持 `Execution: Unknown`，不由连接或本地重放行为推断执行结果。
 
-纯 Host 适配器以完整校验后的快照和连续事件原子更新投影；重连快照只重建一次，live append 增量应用，保留的 Timeline 窗口有界。Assistant 瞬态帧按 attemptId 和连续 index 折叠为当前 Turn 的稳定文本项，opening baseline 恢复未结算前缀；durable settlement 替换瞬态项，abandoned 清除。增量和结算更新保留用户的阅读锚点。持久 `approval/asked` 与当前 `$events` 代际的唯一匹配请求同时存在时才允许回答；取消、决定、断代、实时候选歧义或容量溢出均失败关闭。由于 `$events.event_id` 不是 durable approval ID，同一 ToolCall 多个 durable 审批代际的未决请求保持 Stale，不按 `callId` 猜测请求的新旧；已确认决定仍按 outcome 投影。`cancelled`/`unavailable` 不映射成用户拒绝，`TOOL_NOT_STARTED`/`TOOL_OUTCOME_UNKNOWN` 也不映射成执行失败。无 `callId` 的 Host 审批、历史分页与淘汰后恢复、统计和 Host Queue 尚未形成产品投影。
+纯 Host 适配器以完整校验后的快照和连续事件原子更新投影；重连快照只重建一次，live append 增量应用，保留的 Timeline 窗口有界。Assistant 瞬态帧按 attemptId 和连续 index 折叠为当前 Turn 的稳定文本项，opening baseline 恢复未结算前缀；durable settlement 替换瞬态项，abandoned 清除。增量和结算更新保留用户的阅读锚点。持久 `approval/asked` 与当前 `$events` 代际的唯一匹配请求同时存在时才允许回答；取消、决定、断代、实时候选歧义或容量溢出均失败关闭。由于 `$events.event_id` 不是 durable approval ID，同一 ToolCall 多个 durable 审批代际的未决请求保持 Stale，不按 `callId` 猜测请求的新旧；已确认决定仍按 outcome 投影。`cancelled`/`unavailable` 不映射成用户拒绝，`TOOL_NOT_STARTED`/`TOOL_OUTCOME_UNKNOWN` 也不映射成执行失败。Host 队列由 `session/observeState` 实时驱动；Timeline 已支持经由 `session/events` 向上加载历史并保持阅读滚动锚点，无 `callId` 的 Host 审批与统计（Usage/Context/Activity）尚未形成完整产品投影。
 
 ### 5.3 Composer 原生连续状态
 
-- 每个 Session 的原生 Textarea 和 MessageScroller 持有草稿、选区和滚动位置。Send 在收到 Host 接收回执后清除本次提交的草稿，保留等待期间新编辑的内容。Queue 在本地保存文本后清除草稿。Send 和 Queue 的可用性遵循体验正本。
-- 队列的文本和顺序由设备上的原生 Queue editor 持有，跨快照保留。稳定条目标识用于定位、取消和焦点恢复。取消后聚焦相邻存活项，队列为空时回到 Composer。
-- 模型目录按连接加载，模型身份由 provider 和 model 共同确定。模型选择按 Session 保存。Send 和空闲派发使用提交时的选择，Host 绑定该次提示词的路由。参见 [ADR 0013](decisions/0013-bind-workbench-prompts-to-model-selection.md)。
-- 本地入队只更新界面。Session 在线、空闲、无待处理审批或阻塞性用户询问且拥有有效选择时，Composer 可按先进先出派发非空队首。接收回执到来前保留条目。未确认接收的条目暂停派发，用户可手动重试或取消。内容未修改的重试使用原请求标识，已经接收的提示词由 Host 去重。
-- 派发是 Host 驱动的更新，不把焦点移入其他 Queue 行；只有用户取消才把焦点交给相邻存活行。
-- Session 视图的 Header 在运行中提供 Stop，走 `session/cancel`。Intent 排队只表示请求已发出；执行状态以 Host 的 `TurnEnd` 为准，语义见[体验正本](workbench-experience.md)。传输失败时 Composer 反馈说明停止未完成并恢复 Stop 可用。
+- 每个 Session 的原生 Textarea 和 MessageScroller 持有未提交草稿、选区和滚动位置。提示词提交直接走 `session/prompt`（`queue` / `steer`），在收到 Host 接收回执后清除本次提交的草稿，保留等待期间新编辑的内容。Send、Queue 与 Steer 的可用性遵循体验正本。
+- 待执行提示词队列由 Host 托管，通过 `session/observeState` 实时投影，修改与移除走 `session/updateQueue`。稳定条目 `itemId` 用于定位、编辑、移除与焦点恢复；移除后聚焦相邻存活项，队列为空时回到 Composer。客户端使用 `metis:<deviceId>:<uuid>` 前缀的 `requestId` 区分本机与远端条目；`requestId` 仅用于未确认的传输重试，条目因 Host 优雅关闭被取消后重发必须生成新的 `requestId`。
+- 并发编辑保护：开始编辑待执行条目时记录编辑基线；若 `observeState` 推来远端变更则对比基线并提示冲突而不静默覆盖；若提交编辑返回 `session/queue-item-not-found`，将编辑内容恢复至草稿区。
+- 模型目录按连接加载，模型身份由 provider 和 model 共同确定。模型与 Effort 是 Session 级共享状态，通过 `session/selectModel` 提交并由 `modelSelection` 投影同步到所有客户端；在运行中或 Host 队列非空时切换模型需显式提示其作用范围。参见 [ADR 0023](decisions/0023-adopt-shared-session-model-and-host-queue.md)。
+- Host 驱动的队列出队或消费更新不把焦点移入其他 Queue 行；只有用户显式移除时才把焦点交给相邻存活行。
+- Session 视图的 Header 在运行中提供 Stop，走 `session/cancel`（保留待执行队列）。当 `active && !running && !queue.is_empty()`（如取消运行或崩溃恢复后）时，明确呈现队列暂停态，并区分停止当前轮次与清空队列，不隐式自动重放；执行状态以 Host 的 `TurnEnd` 为准，传输失败时反馈停止未完成并恢复 Stop 可用。
 - streaming 和审批异步更新不得抢走 draft、其他工具或 popover 的焦点，也不得重置 selection/scroll；jump-to-latest 恢复 tail，按钮即将隐藏且仍持有焦点时先聚焦对应 ToolSummary，再移除或禁用按钮。
 
 ### 5.4 三域统计数据边界

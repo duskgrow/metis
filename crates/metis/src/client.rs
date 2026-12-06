@@ -115,6 +115,122 @@ pub enum ClientError {
 /// Convenience alias for dsh client operations.
 pub type ClientResult<T> = std::result::Result<T, ClientError>;
 
+/// Categorizes a non-recoverable [`ClientError`] for user-facing attribution
+/// without leaking raw internal error strings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminalErrorKind {
+    /// The Session no longer exists or has been disposed on the Host.
+    SessionNotFound,
+    /// The Session requires a durable storage migration before it can be opened.
+    MigrationRequired,
+    /// The project directory or workspace is missing or unavailable.
+    ProjectUnavailable,
+    /// The Host violated the wire protocol or sent an incompatible/oversized payload.
+    ProtocolError,
+    /// The request was rejected as invalid or unauthorized at the application layer.
+    Rejected,
+}
+
+/// Recovery disposition for a [`ClientError`] observed by a transport or unary RPC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransportErrorDisposition {
+    /// Transient transport, queue, timeout, or 5xx error; retrying against the
+    /// same Host endpoint (with backoff) is safe.
+    RetryTransient,
+    /// The cached Host endpoint or launch token is likely stale (for example,
+    /// after a `service` Host restart rotated its port or token in
+    /// `connection.json`). Callers should re-discover the Host before retrying.
+    RediscoverHost,
+    /// Non-recoverable failure that automatic reconnect cannot fix; surface an
+    /// actionable message to the user and stop retrying.
+    Terminal(TerminalErrorKind),
+}
+
+impl ClientError {
+    /// Classify how a transport or unary caller should react to this failure.
+    #[must_use]
+    pub fn classify(&self) -> TransportErrorDisposition {
+        match self {
+            Self::InvalidAuthUrl | Self::Authentication { .. } | Self::MissingCookie => {
+                TransportErrorDisposition::RediscoverHost
+            }
+            Self::Transport { operation } => match *operation {
+                "authentication" | "WebSocket opening" => TransportErrorDisposition::RediscoverHost,
+                _ => TransportErrorDisposition::RetryTransient,
+            },
+            Self::Timeout { .. }
+            | Self::StreamOverflow
+            | Self::CommandQueueFull
+            | Self::ConnectionClosed => TransportErrorDisposition::RetryTransient,
+            Self::HttpStatus { status } => {
+                if *status == StatusCode::UNAUTHORIZED || *status == StatusCode::FORBIDDEN {
+                    TransportErrorDisposition::RediscoverHost
+                } else if status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS {
+                    TransportErrorDisposition::RetryTransient
+                } else {
+                    TransportErrorDisposition::Terminal(TerminalErrorKind::ProtocolError)
+                }
+            }
+            Self::Protocol(_) | Self::ResponseTooLarge { .. } => {
+                TransportErrorDisposition::Terminal(TerminalErrorKind::ProtocolError)
+            }
+            Self::Remote { code, .. } => match code.as_str() {
+                "session/not-found" | "session/disposed" => {
+                    TransportErrorDisposition::Terminal(TerminalErrorKind::SessionNotFound)
+                }
+                "session/migration-required" => {
+                    TransportErrorDisposition::Terminal(TerminalErrorKind::MigrationRequired)
+                }
+                "project/not-found"
+                | "project/unavailable"
+                | "project/open-failed"
+                | "workspace/not-found" => {
+                    TransportErrorDisposition::Terminal(TerminalErrorKind::ProjectUnavailable)
+                }
+                "gateway/internal" | "gateway/cancelled" | "session/wait-timeout" => {
+                    TransportErrorDisposition::RetryTransient
+                }
+                "gateway/unauthorized" => TransportErrorDisposition::RediscoverHost,
+                _ => TransportErrorDisposition::Terminal(TerminalErrorKind::Rejected),
+            },
+        }
+    }
+
+    /// Concise, user-actionable description suitable for status notices without
+    /// exposing raw internal transport or protocol dumps.
+    #[must_use]
+    pub fn user_message(&self) -> String {
+        match self.classify() {
+            TransportErrorDisposition::RetryTransient => {
+                "Connection to the local Host was interrupted; reconnecting…".to_owned()
+            }
+            TransportErrorDisposition::RediscoverHost => {
+                "The local Host endpoint or credentials changed; rediscovering the Host…"
+                    .to_owned()
+            }
+            TransportErrorDisposition::Terminal(TerminalErrorKind::SessionNotFound) => {
+                "This Session is no longer available on the Host. Open the project again to start a new Session.".to_owned()
+            }
+            TransportErrorDisposition::Terminal(TerminalErrorKind::MigrationRequired) => {
+                "This Session requires a storage migration before it can be opened on this Host."
+                    .to_owned()
+            }
+            TransportErrorDisposition::Terminal(TerminalErrorKind::ProjectUnavailable) => {
+                "The project directory is unavailable on the Host. Check that the folder still exists and reopen it.".to_owned()
+            }
+            TransportErrorDisposition::Terminal(TerminalErrorKind::ProtocolError) => {
+                "The Host returned an incompatible or malformed response; automatic reconnect was stopped.".to_owned()
+            }
+            TransportErrorDisposition::Terminal(TerminalErrorKind::Rejected) => match self {
+                Self::Remote { message, .. } if !message.trim().is_empty() => {
+                    format!("Host rejected the request: {}", message.trim())
+                }
+                _ => "The Host rejected the request.".to_owned(),
+            },
+        }
+    }
+}
+
 /// A project known to the Host, including a bounded recent Session summary.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Project {
@@ -539,6 +655,221 @@ pub enum JobKillOutcome {
     NotFound,
 }
 
+/// Persistence format status reported on a `session/list` entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionFormatStatus {
+    Current,
+    MigrationRequired,
+}
+
+/// Origin tag reported on a `session/list` entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionOrigin {
+    Subagent,
+}
+
+/// Sequence space of a `session/list` row's summary projection block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionProjectionHintsKind {
+    /// Live registry snapshot whose `as_of_seq` shares the Session's sequence space.
+    Sequenced,
+    /// Persisted projection-cache view whose `as_of_seq` must not be compared with live seqs.
+    Cached,
+}
+
+/// Summary projection hints carried on a `session/list` entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionProjectionHints {
+    pub kind: SessionProjectionHintsKind,
+    pub as_of_seq: i64,
+    pub values: HashMap<String, Value>,
+}
+
+/// One Session list entry returned by `session/list`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub updated_at: u64,
+    pub agent_available: bool,
+    pub format_status: Option<SessionFormatStatus>,
+    pub running: bool,
+    pub blank: bool,
+    pub parent_session_id: Option<String>,
+    pub origin: Option<SessionOrigin>,
+    pub cwd: Option<String>,
+    /// Extracted non-empty `title` string from `projections.values["title"]`, when present.
+    pub title: Option<String>,
+    pub projections: Option<SessionProjectionHints>,
+}
+
+/// One message-content hit returned by `session/search`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub snippet: String,
+}
+
+/// Bounded response returned by `session/search`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionSearchResult {
+    pub items: Vec<SessionSearchHit>,
+    pub has_more: bool,
+}
+
+/// Request payload for `session/fork`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionForkRequest {
+    pub session_id: String,
+    pub at_seq: Option<i64>,
+    pub allow_migration: Option<bool>,
+}
+
+/// Identity of a newly forked Session returned by `session/fork`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionForkResult {
+    pub session_id: String,
+}
+
+/// Complete projection values for one Session at an exact event cursor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionProjectionBaseline {
+    pub as_of_seq: i64,
+    pub values: HashMap<String, Value>,
+}
+
+/// One changed projection key/value entry inside a `session/control` projection update.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionProjectionChange {
+    pub key: String,
+    pub val: Value,
+}
+
+/// One frame from the Host-wide `session/control` stream.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionControlEvent {
+    Baseline {
+        projections: HashMap<String, SessionProjectionBaseline>,
+    },
+    Projection {
+        session_id: String,
+        seq: i64,
+        changes: Vec<SessionProjectionChange>,
+    },
+}
+
+/// One durable Workspace projection from `workspace/*` RPCs and `workspace/follow`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceRecord {
+    pub id: String,
+    pub path: String,
+    pub title: String,
+    pub session_ids: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Complete Workspace baseline or replacement snapshot from `workspace/follow`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceSnapshot {
+    pub items: Vec<WorkspaceRecord>,
+    pub archived_session_ids: Vec<String>,
+    pub pinned_session_ids: Vec<String>,
+}
+
+/// One frame from the `workspace/follow` state stream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkspaceFollowEvent {
+    Baseline(WorkspaceSnapshot),
+    Replace(WorkspaceSnapshot),
+    Upsert(WorkspaceRecord),
+    Remove { workspace_id: String },
+    Order { workspace_ids: Vec<String> },
+    Archived { archived_session_ids: Vec<String> },
+    Pinned { pinned_session_ids: Vec<String> },
+}
+
+/// Delivery mode for `session/prompt`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PromptMode {
+    #[default]
+    Queue,
+    Steer,
+}
+
+impl PromptMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Steer => "steer",
+        }
+    }
+}
+
+/// Placement of a pending item inside the Host's live Agent inbox.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueuePlacement {
+    Queued,
+    Steering,
+    Context,
+}
+
+/// One pending live-Agent inbox item returned by `session/state` and `session/observeState`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionQueuedItem {
+    pub id: String,
+    pub placement: QueuePlacement,
+    pub rpc_id: Option<String>,
+    pub content: Vec<Value>,
+}
+
+impl SessionQueuedItem {
+    /// Concatenate all `"text"` content blocks separated by newlines.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        for block in &self.content {
+            if block.get("type").and_then(Value::as_str) != Some("text") {
+                continue;
+            }
+            let Some(part) = block.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(part);
+        }
+        text
+    }
+}
+
+/// State-owned classification of pending forwarded Remote events in `SessionStateSnapshot`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionPendingInput {
+    Approval,
+    Question,
+    Other,
+}
+
+/// Complete passive Session state snapshot from `session/state` or `session/observeState`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionStateSnapshot {
+    pub cursor: i64,
+    pub active: bool,
+    pub running: bool,
+    pub queue: Option<Vec<SessionQueuedItem>>,
+    pub pending_input: Vec<SessionPendingInput>,
+}
+
+/// Client-requested mutation of a still-pending Host queue item via `session/updateQueue`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QueueUpdateAction {
+    Edit { text: String },
+    Remove,
+    Steer,
+}
+
 /// One item from the automatically opened `$events` stream.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostEvent {
@@ -650,6 +981,66 @@ impl JobFollowStream {
     pub async fn next(&mut self) -> ClientResult<Option<JobFollowFrame>> {
         match self.stream.next().await? {
             Some(value) => parse_job_follow_frame(&value).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Cancel this logical stream. Dropping the handle has the same effect.
+    pub fn cancel(&mut self) {
+        self.stream.cancel();
+    }
+}
+
+/// Typed wrapper over the Host-wide `session/control` logical stream.
+pub struct SessionControlStream {
+    stream: DshStream,
+}
+
+impl SessionControlStream {
+    /// Read and parse the next `session/control` frame. `Ok(None)` is a Host `end` frame.
+    pub async fn next(&mut self) -> ClientResult<Option<SessionControlEvent>> {
+        match self.stream.next().await? {
+            Some(value) => parse_session_control_event(&value).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Cancel this logical stream. Dropping the handle has the same effect.
+    pub fn cancel(&mut self) {
+        self.stream.cancel();
+    }
+}
+
+/// Typed wrapper over the `workspace/follow` logical stream.
+pub struct WorkspaceFollowStream {
+    stream: DshStream,
+}
+
+impl WorkspaceFollowStream {
+    /// Read and parse the next `workspace/follow` frame. `Ok(None)` is a Host `end` frame.
+    pub async fn next(&mut self) -> ClientResult<Option<WorkspaceFollowEvent>> {
+        match self.stream.next().await? {
+            Some(value) => parse_workspace_follow_event(&value).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Cancel this logical stream. Dropping the handle has the same effect.
+    pub fn cancel(&mut self) {
+        self.stream.cancel();
+    }
+}
+
+/// Typed wrapper over the `session/observeState` logical stream.
+pub struct SessionObserveStateStream {
+    stream: DshStream,
+}
+
+impl SessionObserveStateStream {
+    /// Read and parse the next `session/observeState` snapshot. `Ok(None)` is a Host `end` frame.
+    pub async fn next(&mut self) -> ClientResult<Option<SessionStateSnapshot>> {
+        match self.stream.next().await? {
+            Some(value) => parse_session_state_snapshot(&value).map(Some),
             None => Ok(None),
         }
     }
@@ -803,6 +1194,139 @@ impl DshClient {
             )
             .await?;
         parse_session_id(&value)
+    }
+
+    /// Read all visible Session summaries without activating an Agent.
+    pub async fn list_sessions(&self) -> ClientResult<Vec<SessionSummary>> {
+        let value = self.rpc("session/list", session_list_args()).await?;
+        parse_session_list(&value)
+    }
+
+    /// Search visible Session message content without activating any Session.
+    pub async fn search_sessions(&self, query: &str) -> ClientResult<SessionSearchResult> {
+        let value = self
+            .rpc("session/search", session_search_args(query))
+            .await?;
+        parse_session_search(&value)
+    }
+
+    /// Fork a Session from an exact inclusive `at_seq` or the latest completed-turn prefix.
+    pub async fn fork_session(
+        &self,
+        session_id: &str,
+        at_seq: Option<i64>,
+        allow_migration: Option<bool>,
+    ) -> ClientResult<SessionForkResult> {
+        let request = SessionForkRequest {
+            session_id: session_id.to_owned(),
+            at_seq,
+            allow_migration,
+        };
+        let value = self
+            .rpc("session/fork", session_fork_args(&request)?)
+            .await?;
+        parse_session_fork(&value)
+    }
+
+    /// Open the Host-wide `session/control` stream. The opening frame is verified to be a `baseline`.
+    pub async fn control_sessions(&self) -> ClientResult<SessionControlStream> {
+        let stream = self.open_stream("session/control", json!({})).await?;
+        let Some(opening) = stream.opening.as_ref() else {
+            return Err(ClientError::Protocol(
+                "session/control did not open with a baseline frame",
+            ));
+        };
+        if !matches!(
+            parse_session_control_event(opening)?,
+            SessionControlEvent::Baseline { .. }
+        ) {
+            return Err(ClientError::Protocol(
+                "session/control did not open with a baseline frame",
+            ));
+        }
+        Ok(SessionControlStream { stream })
+    }
+
+    /// Open the `workspace/follow` state stream. The opening frame is verified to be a `baseline`.
+    pub async fn follow_workspaces(&self) -> ClientResult<WorkspaceFollowStream> {
+        let stream = self.open_stream("workspace/follow", json!({})).await?;
+        let Some(opening) = stream.opening.as_ref() else {
+            return Err(ClientError::Protocol(
+                "workspace/follow did not open with a baseline frame",
+            ));
+        };
+        if !matches!(
+            parse_workspace_follow_event(opening)?,
+            WorkspaceFollowEvent::Baseline(_)
+        ) {
+            return Err(ClientError::Protocol(
+                "workspace/follow did not open with a baseline frame",
+            ));
+        }
+        Ok(WorkspaceFollowStream { stream })
+    }
+
+    /// Archive a Session from Workspace grouping surfaces, optionally requesting running work to stop.
+    pub async fn archive_session(&self, session_id: &str, stop_activity: bool) -> ClientResult<()> {
+        self.rpc(
+            "workspace/archiveSession",
+            workspace_archive_session_args(session_id, stop_activity),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Restore an archived Session to Workspace grouping surfaces.
+    pub async fn unarchive_session(&self, session_id: &str) -> ClientResult<()> {
+        self.rpc(
+            "workspace/unarchiveSession",
+            workspace_session_id_args(session_id),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Pin an unarchived Session ahead of unpinned Sessions on Workspace grouping surfaces.
+    pub async fn pin_session(&self, session_id: &str) -> ClientResult<()> {
+        self.rpc(
+            "workspace/pinSession",
+            workspace_session_id_args(session_id),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Remove a Session from the Workspace pin set.
+    pub async fn unpin_session(&self, session_id: &str) -> ClientResult<()> {
+        self.rpc(
+            "workspace/unpinSession",
+            workspace_session_id_args(session_id),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Rename a Workspace to a unique non-blank title.
+    pub async fn rename_workspace(&self, workspace_id: &str, title: &str) -> ClientResult<()> {
+        self.rpc(
+            "workspace/rename",
+            workspace_rename_args(workspace_id, title),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Delete one Workspace registration while retaining its directory and Sessions.
+    pub async fn delete_workspace(&self, workspace_id: &str) -> ClientResult<()> {
+        let value = self
+            .rpc("workspace/delete", workspace_delete_args(workspace_id))
+            .await?;
+        if value.get("deleted").and_then(Value::as_bool) != Some(true) {
+            return Err(ClientError::Protocol(
+                "workspace/delete response omitted deleted: true",
+            ));
+        }
+        Ok(())
     }
 
     /// Open the project at `path` and return its current Host metadata.
@@ -999,52 +1523,86 @@ impl DshClient {
         parse_discovered_models(&value)
     }
 
-    /// Admit text on the selected model. The Host binds the selection at inbox claim.
-    /// Returns the journal cut for a new admission, or `None` when the request
-    /// is already settled. The same `request_id` can safely retry the admission.
-    pub async fn prompt_with_selection(
+    /// Select a Session-level model and optional reasoning effort (`session/selectModel`).
+    /// Returns the Host-normalized selection recorded for the Session.
+    pub async fn select_model(
         &self,
         session_id: &str,
-        request_id: &str,
-        text: &str,
         selection: &ModelSelection,
-    ) -> ClientResult<Option<i64>> {
-        let mut request = json!({
-            "sessionId": session_id,
-            "requestId": request_id,
-            "text": text,
-            "provider": selection.route.provider,
-            "model": selection.route.model,
-        });
-        if let Some(effort) = &selection.effort {
-            request["reasoningEffort"] = json!(effort);
-        }
+    ) -> ClientResult<ModelSelection> {
         let value = self
-            .rpc("workbench/prompt", json!({ "request": request }))
+            .rpc(
+                "session/selectModel",
+                select_model_args(session_id, selection),
+            )
             .await?;
-        expect_accepted(&value, "workbench/prompt response was not accepted")?;
-        value
-            .get("admittedThrough")
-            .map(|seq| {
-                seq.as_i64()
-                    .filter(|seq| *seq >= 0)
-                    .ok_or(ClientError::Protocol(
-                        "workbench/prompt response had an invalid journal cut",
-                    ))
-            })
-            .transpose()
+        let selected = value.get("selected").ok_or(ClientError::Protocol(
+            "session/selectModel response omitted selected",
+        ))?;
+        parse_model_selection(selected)
     }
 
-    /// Queue a text prompt. The caller owns `request_id`; retries can reuse it unchanged.
-    /// Every invocation still receives a fresh outer RPC correlation id.
+    /// Queue a text prompt (`mode: "queue"`). The caller owns `request_id`; retries can
+    /// reuse it unchanged. Every invocation still receives a fresh outer RPC correlation id.
     ///
     /// Success means only that the Host admitted the prompt to the Agent inbox, not that
     /// model execution, tools, or persistence completed.
     pub async fn prompt(&self, session_id: &str, request_id: &str, text: &str) -> ClientResult<()> {
+        self.prompt_with_mode(session_id, request_id, text, PromptMode::Queue)
+            .await
+    }
+
+    /// Submit a text prompt with explicit delivery mode (`queue` or `steer`) via `session/prompt`.
+    /// The caller owns `request_id`; retries of an unconfirmed submission can reuse it unchanged.
+    pub async fn prompt_with_mode(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text: &str,
+        mode: PromptMode,
+    ) -> ClientResult<()> {
         let value = self
-            .rpc("session/prompt", prompt_args(session_id, request_id, text))
+            .rpc(
+                "session/prompt",
+                prompt_args(session_id, request_id, text, mode),
+            )
             .await?;
         expect_accepted(&value, "session/prompt response was not accepted")
+    }
+
+    /// Mutate one still-pending Host queue item (`edit`, `remove`, or `steer`) via
+    /// `session/updateQueue`.
+    pub async fn update_queue(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        action: QueueUpdateAction,
+    ) -> ClientResult<()> {
+        let value = self
+            .rpc(
+                "session/updateQueue",
+                update_queue_args(session_id, item_id, &action),
+            )
+            .await?;
+        expect_accepted(&value, "session/updateQueue response was not accepted")
+    }
+
+    /// Open `session/observeState` for live Session execution and Host queue snapshots.
+    /// The opening frame is verified to be a valid [`SessionStateSnapshot`].
+    pub async fn observe_state(&self, session_id: &str) -> ClientResult<SessionObserveStateStream> {
+        let stream = self
+            .open_stream(
+                "session/observeState",
+                json!({ "request": { "sessionId": session_id } }),
+            )
+            .await?;
+        let Some(opening) = stream.opening.as_ref() else {
+            return Err(ClientError::Protocol(
+                "session/observeState did not open with a state snapshot",
+            ));
+        };
+        parse_session_state_snapshot(opening)?;
+        Ok(SessionObserveStateStream { stream })
     }
 
     /// Rename a Session and wait for the Host to commit the title event.
@@ -1100,7 +1658,7 @@ impl DshClient {
                 ))?
                 .insert("beforeSeq".to_owned(), json!(before_seq));
         }
-        self.rpc("session/page", json!({ "request": request }))
+        self.rpc("session/events", json!({ "request": request }))
             .await
     }
 
@@ -2238,13 +2796,142 @@ fn parse_discovered_models(value: &Value) -> ClientResult<Vec<DiscoveredModel>> 
         .collect()
 }
 
-fn prompt_args(session_id: &str, request_id: &str, text: &str) -> Value {
+fn select_model_args(session_id: &str, selection: &ModelSelection) -> Value {
+    let mut request = json!({
+        "sessionId": session_id,
+        "provider": selection.route.provider,
+        "model": selection.route.model,
+    });
+    if let Some(effort) = &selection.effort {
+        request["reasoningEffort"] = json!(effort);
+    }
+    json!({ "request": request })
+}
+
+fn prompt_args(session_id: &str, request_id: &str, text: &str, mode: PromptMode) -> Value {
     json!({ "request": {
         "requestId": request_id,
         "sessionId": session_id,
-        "mode": "queue",
+        "mode": mode.as_str(),
         "content": [{ "type": "text", "text": text }],
     }})
+}
+
+fn update_queue_args(session_id: &str, item_id: &str, action: &QueueUpdateAction) -> Value {
+    let encoded_action = match action {
+        QueueUpdateAction::Edit { text } => json!({
+            "kind": "edit",
+            "content": [{ "type": "text", "text": text }],
+        }),
+        QueueUpdateAction::Remove => json!({ "kind": "remove" }),
+        QueueUpdateAction::Steer => json!({ "kind": "steer" }),
+    };
+    json!({ "request": {
+        "sessionId": session_id,
+        "itemId": item_id,
+        "action": encoded_action,
+    }})
+}
+
+fn parse_queue_placement(value: &Value) -> ClientResult<QueuePlacement> {
+    match value.as_str() {
+        Some("queued") => Ok(QueuePlacement::Queued),
+        Some("steering") => Ok(QueuePlacement::Steering),
+        Some("context") => Ok(QueuePlacement::Context),
+        _ => Err(ClientError::Protocol(
+            "session queue item had an invalid placement",
+        )),
+    }
+}
+
+fn parse_session_queued_item(value: &Value) -> ClientResult<SessionQueuedItem> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "session queue item must be an object",
+    ))?;
+    let id = required_string_with_message(value, "id", "session queue item omitted id")?;
+    let placement = parse_queue_placement(object.get("placement").ok_or(
+        ClientError::Protocol("session queue item omitted placement"),
+    )?)?;
+    let rpc_id = parse_optional_non_empty_string(
+        object.get("rpcId"),
+        "session queue item had an invalid rpcId",
+    )?;
+    let content = object
+        .get("content")
+        .and_then(Value::as_array)
+        .ok_or(ClientError::Protocol("session queue item omitted content"))?
+        .clone();
+    Ok(SessionQueuedItem {
+        id,
+        placement,
+        rpc_id,
+        content,
+    })
+}
+
+fn parse_session_pending_input(value: &Value) -> ClientResult<SessionPendingInput> {
+    match value.as_str() {
+        Some("approval") => Ok(SessionPendingInput::Approval),
+        Some("question") => Ok(SessionPendingInput::Question),
+        Some("other") => Ok(SessionPendingInput::Other),
+        _ => Err(ClientError::Protocol(
+            "session state had an invalid pendingInput entry",
+        )),
+    }
+}
+
+fn parse_session_state_snapshot(value: &Value) -> ClientResult<SessionStateSnapshot> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "session state frame must be an object",
+    ))?;
+    let cursor = object
+        .get("cursor")
+        .and_then(Value::as_i64)
+        .filter(|cursor| *cursor >= -1)
+        .ok_or(ClientError::Protocol(
+            "session state omitted a valid cursor",
+        ))?;
+    let active = object
+        .get("active")
+        .and_then(Value::as_bool)
+        .ok_or(ClientError::Protocol("session state omitted active"))?;
+    let running = object
+        .get("running")
+        .and_then(Value::as_bool)
+        .ok_or(ClientError::Protocol("session state omitted running"))?;
+    let queue = match object.get("queue") {
+        Some(Value::Null) => None,
+        Some(Value::Array(items)) => Some(
+            items
+                .iter()
+                .map(parse_session_queued_item)
+                .collect::<ClientResult<Vec<_>>>()?,
+        ),
+        _ => {
+            return Err(ClientError::Protocol(
+                "session state omitted queue array or null",
+            ));
+        }
+    };
+    let pending_input = match object.get("pendingInput") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(parse_session_pending_input)
+            .collect::<ClientResult<Vec<_>>>()?,
+        Some(_) => {
+            return Err(ClientError::Protocol(
+                "session state pendingInput must be an array",
+            ));
+        }
+    };
+    Ok(SessionStateSnapshot {
+        cursor,
+        active,
+        running,
+        queue,
+        pending_input,
+    })
 }
 
 fn approval_args(approval: &ApprovalRequest, outcome: ApprovalOutcome) -> Value {
@@ -2312,6 +2999,471 @@ fn parse_session_id(value: &Value) -> ClientResult<String> {
         "sessionId",
         "session/create response omitted sessionId",
     )
+}
+
+// `SessionController#list` names its first parameter `_request` in TypeScript,
+// and Typert Gateway validates wire `args` keys strictly against parameter names.
+fn session_list_args() -> Value {
+    json!({ "_request": {} })
+}
+
+fn session_search_args(query: &str) -> Value {
+    json!({ "request": { "query": query } })
+}
+
+fn session_fork_args(request: &SessionForkRequest) -> ClientResult<Value> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("sessionId".to_owned(), json!(request.session_id));
+    if let Some(at_seq) = request.at_seq {
+        if at_seq < 0 {
+            return Err(ClientError::Protocol(
+                "session/fork atSeq must be non-negative",
+            ));
+        }
+        payload.insert("atSeq".to_owned(), json!(at_seq));
+    }
+    if let Some(allow_migration) = request.allow_migration {
+        payload.insert("allowMigration".to_owned(), json!(allow_migration));
+    }
+    Ok(json!({ "request": Value::Object(payload) }))
+}
+
+fn workspace_archive_session_args(session_id: &str, stop_activity: bool) -> Value {
+    let mut request = serde_json::Map::new();
+    request.insert("sessionId".to_owned(), json!(session_id));
+    if stop_activity {
+        request.insert("stopActivity".to_owned(), json!(true));
+    }
+    json!({ "request": Value::Object(request) })
+}
+
+fn workspace_session_id_args(session_id: &str) -> Value {
+    json!({ "request": { "sessionId": session_id } })
+}
+
+fn workspace_rename_args(workspace_id: &str, title: &str) -> Value {
+    json!({ "request": { "workspaceId": workspace_id, "title": title } })
+}
+
+fn workspace_delete_args(workspace_id: &str) -> Value {
+    json!({ "request": { "workspaceId": workspace_id } })
+}
+
+fn parse_session_list(value: &Value) -> ClientResult<Vec<SessionSummary>> {
+    value
+        .as_object()
+        .and_then(|object| object.get("items"))
+        .and_then(Value::as_array)
+        .ok_or(ClientError::Protocol("session/list response omitted items"))?
+        .iter()
+        .map(parse_session_summary)
+        .collect()
+}
+
+fn parse_session_summary(value: &Value) -> ClientResult<SessionSummary> {
+    let object = value
+        .as_object()
+        .ok_or(ClientError::Protocol("session/list item must be an object"))?;
+    let session_id =
+        required_string_with_message(value, "sessionId", "session/list item omitted sessionId")?;
+    let updated_at = object
+        .get("updatedAt")
+        .and_then(Value::as_u64)
+        .ok_or(ClientError::Protocol("session/list item omitted updatedAt"))?;
+    let agent_available = object
+        .get("agentAvailable")
+        .and_then(Value::as_bool)
+        .ok_or(ClientError::Protocol(
+            "session/list item omitted agentAvailable",
+        ))?;
+    let format_status = match object.get("formatStatus") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(status)) => match status.as_str() {
+            "current" => Some(SessionFormatStatus::Current),
+            "migration-required" => Some(SessionFormatStatus::MigrationRequired),
+            _ => {
+                return Err(ClientError::Protocol(
+                    "session/list item had unknown formatStatus",
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(ClientError::Protocol(
+                "session/list item formatStatus must be a string",
+            ));
+        }
+    };
+    let running = object
+        .get("running")
+        .and_then(Value::as_bool)
+        .ok_or(ClientError::Protocol("session/list item omitted running"))?;
+    let blank = object
+        .get("blank")
+        .and_then(Value::as_bool)
+        .ok_or(ClientError::Protocol("session/list item omitted blank"))?;
+    let parent_session_id = parse_optional_non_empty_string(
+        object.get("parentSessionId"),
+        "session/list item parentSessionId must be a string",
+    )?;
+    let origin = match object.get("origin") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(origin)) if origin == "subagent" => Some(SessionOrigin::Subagent),
+        Some(Value::String(_)) => {
+            return Err(ClientError::Protocol(
+                "session/list item had unknown origin",
+            ));
+        }
+        Some(_) => {
+            return Err(ClientError::Protocol(
+                "session/list item origin must be a string",
+            ));
+        }
+    };
+    let cwd = parse_optional_string(object.get("cwd"), "session/list item cwd must be a string")?;
+    let projections = match object.get("projections") {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(parse_session_projection_hints(raw)?),
+    };
+    let title = projections
+        .as_ref()
+        .and_then(|hints| hints.values.get("title"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    Ok(SessionSummary {
+        session_id,
+        updated_at,
+        agent_available,
+        format_status,
+        running,
+        blank,
+        parent_session_id,
+        origin,
+        cwd,
+        title,
+        projections,
+    })
+}
+
+fn parse_session_projection_hints(value: &Value) -> ClientResult<SessionProjectionHints> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "session/list projections must be an object",
+    ))?;
+    let kind = match object.get("kind").and_then(Value::as_str) {
+        Some("sequenced") => SessionProjectionHintsKind::Sequenced,
+        Some("cached") => SessionProjectionHintsKind::Cached,
+        _ => {
+            return Err(ClientError::Protocol(
+                "session/list projections had invalid kind",
+            ));
+        }
+    };
+    let as_of_seq = parse_session_seq_cursor(
+        object.get("asOfSeq"),
+        "session/list projections had invalid asOfSeq",
+    )?;
+    let values = parse_projection_values_map(
+        object.get("values"),
+        "session/list projections omitted values object",
+    )?;
+    Ok(SessionProjectionHints {
+        kind,
+        as_of_seq,
+        values,
+    })
+}
+
+fn parse_session_seq_cursor(value: Option<&Value>, error: &'static str) -> ClientResult<i64> {
+    value
+        .and_then(Value::as_i64)
+        .filter(|seq| *seq >= -1)
+        .ok_or(ClientError::Protocol(error))
+}
+
+fn parse_projection_values_map(
+    value: Option<&Value>,
+    error: &'static str,
+) -> ClientResult<HashMap<String, Value>> {
+    let object = value
+        .and_then(Value::as_object)
+        .ok_or(ClientError::Protocol(error))?;
+    Ok(object
+        .iter()
+        .map(|(key, entry)| (key.clone(), entry.clone()))
+        .collect())
+}
+
+fn parse_session_search(value: &Value) -> ClientResult<SessionSearchResult> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "session/search response must be an object",
+    ))?;
+    let items = object
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or(ClientError::Protocol(
+            "session/search response omitted items",
+        ))?
+        .iter()
+        .map(|item| {
+            if !item.is_object() {
+                return Err(ClientError::Protocol(
+                    "session/search item must be an object",
+                ));
+            }
+            let session_id = required_string_with_message(
+                item,
+                "sessionId",
+                "session/search item omitted sessionId",
+            )?;
+            let snippet = required_text(item, "snippet", "session/search item omitted snippet")?;
+            Ok(SessionSearchHit {
+                session_id,
+                snippet,
+            })
+        })
+        .collect::<ClientResult<Vec<_>>>()?;
+    let has_more = object
+        .get("hasMore")
+        .and_then(Value::as_bool)
+        .ok_or(ClientError::Protocol(
+            "session/search response omitted hasMore",
+        ))?;
+    Ok(SessionSearchResult { items, has_more })
+}
+
+fn parse_session_fork(value: &Value) -> ClientResult<SessionForkResult> {
+    let session_id = required_string_with_message(
+        value,
+        "sessionId",
+        "session/fork response omitted sessionId",
+    )?;
+    Ok(SessionForkResult { session_id })
+}
+
+fn parse_session_projection_baseline(value: &Value) -> ClientResult<SessionProjectionBaseline> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "session/control projection baseline must be an object",
+    ))?;
+    let as_of_seq = parse_session_seq_cursor(
+        object.get("asOfSeq"),
+        "session/control projection baseline had invalid asOfSeq",
+    )?;
+    let values = parse_projection_values_map(
+        object.get("values"),
+        "session/control projection baseline omitted values",
+    )?;
+    Ok(SessionProjectionBaseline { as_of_seq, values })
+}
+
+fn parse_session_control_event(value: &Value) -> ClientResult<SessionControlEvent> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "session/control frame must be an object",
+    ))?;
+    match object.get("type").and_then(Value::as_str) {
+        Some("baseline") => {
+            let baseline_value =
+                object
+                    .get("value")
+                    .and_then(Value::as_object)
+                    .ok_or(ClientError::Protocol(
+                        "session/control baseline omitted value object",
+                    ))?;
+            let raw_projections = baseline_value
+                .get("projections")
+                .and_then(Value::as_object)
+                .ok_or(ClientError::Protocol(
+                    "session/control baseline omitted projections map",
+                ))?;
+            let mut projections = HashMap::with_capacity(raw_projections.len());
+            for (session_id, entry) in raw_projections {
+                if session_id.is_empty() {
+                    return Err(ClientError::Protocol(
+                        "session/control baseline contained empty sessionId",
+                    ));
+                }
+                projections.insert(
+                    session_id.clone(),
+                    parse_session_projection_baseline(entry)?,
+                );
+            }
+            Ok(SessionControlEvent::Baseline { projections })
+        }
+        Some("projection") => {
+            let session_id = required_string_with_message(
+                value,
+                "sessionId",
+                "session/control projection omitted sessionId",
+            )?;
+            let seq = object
+                .get("seq")
+                .and_then(Value::as_i64)
+                .filter(|seq| *seq >= 0)
+                .ok_or(ClientError::Protocol(
+                    "session/control projection had invalid seq",
+                ))?;
+            let changes = object
+                .get("changes")
+                .and_then(Value::as_array)
+                .ok_or(ClientError::Protocol(
+                    "session/control projection omitted changes array",
+                ))?
+                .iter()
+                .map(|change| {
+                    let change_object = change.as_object().ok_or(ClientError::Protocol(
+                        "session/control projection change must be an object",
+                    ))?;
+                    let key = required_string_with_message(
+                        change,
+                        "key",
+                        "session/control projection change omitted key",
+                    )?;
+                    let val = change_object
+                        .get("val")
+                        .cloned()
+                        .ok_or(ClientError::Protocol(
+                            "session/control projection change omitted val",
+                        ))?;
+                    Ok(SessionProjectionChange { key, val })
+                })
+                .collect::<ClientResult<Vec<_>>>()?;
+            Ok(SessionControlEvent::Projection {
+                session_id,
+                seq,
+                changes,
+            })
+        }
+        _ => Err(ClientError::Protocol(
+            "session/control frame had unexpected type",
+        )),
+    }
+}
+
+fn parse_non_empty_string_array(
+    value: Option<&Value>,
+    missing_error: &'static str,
+    item_error: &'static str,
+) -> ClientResult<Vec<String>> {
+    value
+        .and_then(Value::as_array)
+        .ok_or(ClientError::Protocol(missing_error))?
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+                .ok_or(ClientError::Protocol(item_error))
+        })
+        .collect()
+}
+
+fn parse_workspace_record(value: &Value) -> ClientResult<WorkspaceRecord> {
+    let object = value
+        .as_object()
+        .ok_or(ClientError::Protocol("workspace view must be an object"))?;
+    let id =
+        required_string_with_message(value, "workspaceId", "workspace view omitted workspaceId")?;
+    let path = required_string_with_message(value, "path", "workspace view omitted path")?;
+    let title = required_text(value, "title", "workspace view omitted title")?;
+    let session_ids = parse_non_empty_string_array(
+        object.get("sessionIds"),
+        "workspace view omitted sessionIds",
+        "workspace view contained an invalid sessionId",
+    )?;
+    let created_at =
+        required_string_with_message(value, "createdAt", "workspace view omitted createdAt")?;
+    let updated_at =
+        required_string_with_message(value, "updatedAt", "workspace view omitted updatedAt")?;
+    Ok(WorkspaceRecord {
+        id,
+        path,
+        title,
+        session_ids,
+        created_at,
+        updated_at,
+    })
+}
+
+fn parse_workspace_snapshot(value: &Value) -> ClientResult<WorkspaceSnapshot> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "workspace snapshot must be an object",
+    ))?;
+    let items = object
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or(ClientError::Protocol("workspace snapshot omitted items"))?
+        .iter()
+        .map(parse_workspace_record)
+        .collect::<ClientResult<Vec<_>>>()?;
+    let archived_session_ids = parse_non_empty_string_array(
+        object.get("archivedSessionIds"),
+        "workspace snapshot omitted archivedSessionIds",
+        "workspace snapshot contained an invalid archivedSessionId",
+    )?;
+    let pinned_session_ids = parse_non_empty_string_array(
+        object.get("pinnedSessionIds"),
+        "workspace snapshot omitted pinnedSessionIds",
+        "workspace snapshot contained an invalid pinnedSessionId",
+    )?;
+    Ok(WorkspaceSnapshot {
+        items,
+        archived_session_ids,
+        pinned_session_ids,
+    })
+}
+
+fn parse_workspace_follow_event(value: &Value) -> ClientResult<WorkspaceFollowEvent> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "workspace/follow frame must be an object",
+    ))?;
+    match object.get("type").and_then(Value::as_str) {
+        Some("baseline") => Ok(WorkspaceFollowEvent::Baseline(parse_workspace_snapshot(
+            object.get("value").ok_or(ClientError::Protocol(
+                "workspace/follow baseline omitted value",
+            ))?,
+        )?)),
+        Some("replace") => Ok(WorkspaceFollowEvent::Replace(parse_workspace_snapshot(
+            object.get("value").ok_or(ClientError::Protocol(
+                "workspace/follow replace omitted value",
+            ))?,
+        )?)),
+        Some("upsert") => Ok(WorkspaceFollowEvent::Upsert(parse_workspace_record(
+            object.get("workspace").ok_or(ClientError::Protocol(
+                "workspace/follow upsert omitted workspace",
+            ))?,
+        )?)),
+        Some("remove") => Ok(WorkspaceFollowEvent::Remove {
+            workspace_id: required_string_with_message(
+                value,
+                "workspaceId",
+                "workspace/follow remove omitted workspaceId",
+            )?,
+        }),
+        Some("order") => Ok(WorkspaceFollowEvent::Order {
+            workspace_ids: parse_non_empty_string_array(
+                object.get("workspaceIds"),
+                "workspace/follow order omitted workspaceIds",
+                "workspace/follow order contained an invalid workspaceId",
+            )?,
+        }),
+        Some("archived") => Ok(WorkspaceFollowEvent::Archived {
+            archived_session_ids: parse_non_empty_string_array(
+                object.get("archivedSessionIds"),
+                "workspace/follow archived omitted archivedSessionIds",
+                "workspace/follow archived contained an invalid sessionId",
+            )?,
+        }),
+        Some("pinned") => Ok(WorkspaceFollowEvent::Pinned {
+            pinned_session_ids: parse_non_empty_string_array(
+                object.get("pinnedSessionIds"),
+                "workspace/follow pinned omitted pinnedSessionIds",
+                "workspace/follow pinned contained an invalid sessionId",
+            )?,
+        }),
+        _ => Err(ClientError::Protocol(
+            "workspace/follow frame had unexpected type",
+        )),
+    }
 }
 
 fn parse_project(value: &Value) -> ClientResult<Project> {
@@ -3407,7 +4559,7 @@ mod tests {
             (first.as_str(), second.as_str()),
             ("metis-rpc-7", "metis-rpc-8")
         );
-        let args = prompt_args("session-1", "caller-request", "hello");
+        let args = prompt_args("session-1", "caller-request", "hello", PromptMode::Queue);
         assert_eq!(
             rpc_envelope(&first, "session/prompt", &args),
             json!({
@@ -5476,5 +6628,763 @@ mod tests {
             .await
             .expect("mux shutdown")
             .expect("mux task must finish");
+    }
+
+    fn assert_transient_and_rediscovery_classifications() {
+        for error in [
+            ClientError::ConnectionClosed,
+            ClientError::StreamOverflow,
+            ClientError::CommandQueueFull,
+            ClientError::Timeout {
+                operation: "RPC request",
+                timeout: Duration::from_secs(5),
+            },
+            ClientError::Transport {
+                operation: "RPC request",
+            },
+            ClientError::HttpStatus {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+            },
+            ClientError::HttpStatus {
+                status: StatusCode::TOO_MANY_REQUESTS,
+            },
+            ClientError::Remote {
+                code: "gateway/internal".to_owned(),
+                message: "transient".to_owned(),
+                details: json!({}),
+            },
+        ] {
+            assert_eq!(error.classify(), TransportErrorDisposition::RetryTransient);
+        }
+
+        for error in [
+            ClientError::Authentication {
+                status: StatusCode::UNAUTHORIZED,
+            },
+            ClientError::Authentication {
+                status: StatusCode::FORBIDDEN,
+            },
+            ClientError::MissingCookie,
+            ClientError::InvalidAuthUrl,
+            ClientError::Transport {
+                operation: "authentication",
+            },
+            ClientError::Transport {
+                operation: "WebSocket opening",
+            },
+            ClientError::HttpStatus {
+                status: StatusCode::UNAUTHORIZED,
+            },
+            ClientError::HttpStatus {
+                status: StatusCode::FORBIDDEN,
+            },
+            ClientError::Remote {
+                code: "gateway/unauthorized".to_owned(),
+                message: "expired".to_owned(),
+                details: json!({}),
+            },
+        ] {
+            assert_eq!(error.classify(), TransportErrorDisposition::RediscoverHost);
+        }
+    }
+
+    #[test]
+    fn client_error_classification_separates_transient_rediscovery_and_terminal() {
+        assert_transient_and_rediscovery_classifications();
+
+        assert_eq!(
+            ClientError::Protocol("unexpected frame").classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::ProtocolError)
+        );
+        assert_eq!(
+            ClientError::ResponseTooLarge {
+                operation: "RPC response",
+                limit: 1024,
+            }
+            .classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::ProtocolError)
+        );
+        assert_eq!(
+            ClientError::HttpStatus {
+                status: StatusCode::BAD_REQUEST,
+            }
+            .classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::ProtocolError)
+        );
+        assert_eq!(
+            ClientError::Remote {
+                code: "session/not-found".to_owned(),
+                message: "missing".to_owned(),
+                details: json!({}),
+            }
+            .classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::SessionNotFound)
+        );
+        assert_eq!(
+            ClientError::Remote {
+                code: "session/migration-required".to_owned(),
+                message: "migrate".to_owned(),
+                details: json!({}),
+            }
+            .classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::MigrationRequired)
+        );
+        assert_eq!(
+            ClientError::Remote {
+                code: "project/unavailable".to_owned(),
+                message: "missing dir".to_owned(),
+                details: json!({}),
+            }
+            .classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::ProjectUnavailable)
+        );
+        assert_eq!(
+            ClientError::Remote {
+                code: "gateway/bad-request".to_owned(),
+                message: "invalid prompt".to_owned(),
+                details: json!({}),
+            }
+            .classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::Rejected)
+        );
+
+        let protocol_msg = ClientError::Protocol("internal frame xyz").user_message();
+        assert!(!protocol_msg.contains("internal frame xyz"));
+        assert!(protocol_msg.contains("automatic reconnect was stopped"));
+
+        let missing_msg = ClientError::Remote {
+            code: "session/not-found".to_owned(),
+            message: "raw id 123".to_owned(),
+            details: json!({}),
+        }
+        .user_message();
+        assert!(!missing_msg.contains("raw id 123"));
+        assert!(missing_msg.contains("no longer available"));
+
+        assert_eq!(
+            ClientError::Remote {
+                code: "workspace/not-found".to_owned(),
+                message: "Workspace ws-1 not found".to_owned(),
+                details: json!({ "workspaceId": "ws-1" }),
+            }
+            .classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::ProjectUnavailable)
+        );
+    }
+
+    #[test]
+    fn session_list_parses_summaries_projections_and_extracted_title() {
+        assert_eq!(session_list_args(), json!({ "_request": {} }));
+
+        let summaries = parse_session_list(&json!({
+            "items": [
+                {
+                    "sessionId": "sess-live",
+                    "updatedAt": 1_700_000_001_000u64,
+                    "agentAvailable": true,
+                    "formatStatus": "current",
+                    "running": true,
+                    "blank": false,
+                    "cwd": "/workspace/metis",
+                    "projections": {
+                        "kind": "sequenced",
+                        "asOfSeq": 12,
+                        "values": {
+                            "title": "Refactor sidebar",
+                            "sessionListMetadata": { "blank": false, "lastPromptAt": 1_700_000_001_000u64 }
+                        }
+                    }
+                },
+                {
+                    "sessionId": "sess-cold-sub",
+                    "updatedAt": 1_700_000_000_500u64,
+                    "agentAvailable": false,
+                    "formatStatus": "migration-required",
+                    "running": false,
+                    "blank": true,
+                    "parentSessionId": "sess-live",
+                    "origin": "subagent",
+                    "cwd": "/workspace/metis",
+                    "projections": {
+                        "kind": "cached",
+                        "asOfSeq": -1,
+                        "values": {
+                            "title": ""
+                        }
+                    }
+                },
+                {
+                    "sessionId": "sess-minimal",
+                    "updatedAt": 0,
+                    "agentAvailable": false,
+                    "running": false,
+                    "blank": true
+                }
+            ]
+        }))
+        .expect("parse session/list");
+
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries[0].session_id, "sess-live");
+        assert_eq!(summaries[0].updated_at, 1_700_000_001_000);
+        assert!(summaries[0].agent_available);
+        assert_eq!(
+            summaries[0].format_status,
+            Some(SessionFormatStatus::Current)
+        );
+        assert!(summaries[0].running);
+        assert!(!summaries[0].blank);
+        assert_eq!(summaries[0].parent_session_id, None);
+        assert_eq!(summaries[0].origin, None);
+        assert_eq!(summaries[0].cwd.as_deref(), Some("/workspace/metis"));
+        assert_eq!(summaries[0].title.as_deref(), Some("Refactor sidebar"));
+        let hints = summaries[0].projections.as_ref().expect("live projections");
+        assert_eq!(hints.kind, SessionProjectionHintsKind::Sequenced);
+        assert_eq!(hints.as_of_seq, 12);
+        assert_eq!(hints.values.get("title"), Some(&json!("Refactor sidebar")));
+
+        assert_eq!(summaries[1].session_id, "sess-cold-sub");
+        assert_eq!(
+            summaries[1].format_status,
+            Some(SessionFormatStatus::MigrationRequired)
+        );
+        assert_eq!(summaries[1].parent_session_id.as_deref(), Some("sess-live"));
+        assert_eq!(summaries[1].origin, Some(SessionOrigin::Subagent));
+        assert_eq!(summaries[1].title, None);
+        let cold_hints = summaries[1].projections.as_ref().expect("cold projections");
+        assert_eq!(cold_hints.kind, SessionProjectionHintsKind::Cached);
+        assert_eq!(cold_hints.as_of_seq, -1);
+
+        assert_eq!(summaries[2].session_id, "sess-minimal");
+        assert_eq!(summaries[2].format_status, None);
+        assert_eq!(summaries[2].cwd, None);
+        assert_eq!(summaries[2].title, None);
+        assert_eq!(summaries[2].projections, None);
+
+        for malformed in [
+            json!({}),
+            json!({ "items": ["not-an-object"] }),
+            json!({ "items": [{ "sessionId": "", "updatedAt": 1, "agentAvailable": false, "running": false, "blank": true }] }),
+            json!({ "items": [{ "sessionId": "s1", "updatedAt": 1, "agentAvailable": false, "running": false, "blank": true, "formatStatus": "legacy" }] }),
+            json!({ "items": [{ "sessionId": "s1", "updatedAt": 1, "agentAvailable": false, "running": false, "blank": true, "origin": "cron" }] }),
+            json!({ "items": [{ "sessionId": "s1", "updatedAt": 1, "agentAvailable": false, "running": false, "blank": true, "projections": { "kind": "unknown", "asOfSeq": 0, "values": {} } }] }),
+            json!({ "items": [{ "sessionId": "s1", "updatedAt": 1, "agentAvailable": false, "running": false, "blank": true, "projections": { "kind": "cached", "asOfSeq": -2, "values": {} } }] }),
+        ] {
+            assert!(
+                matches!(
+                    parse_session_list(&malformed),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for malformed session/list: {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_search_serializes_request_and_parses_results() {
+        assert_eq!(
+            session_search_args("needle"),
+            json!({ "request": { "query": "needle" } })
+        );
+
+        let parsed = parse_session_search(&json!({
+            "items": [
+                { "sessionId": "sess-1", "snippet": "found the needle here" },
+                { "sessionId": "sess-2", "snippet": "" }
+            ],
+            "hasMore": true
+        }))
+        .expect("parse session/search");
+        assert_eq!(
+            parsed,
+            SessionSearchResult {
+                items: vec![
+                    SessionSearchHit {
+                        session_id: "sess-1".into(),
+                        snippet: "found the needle here".into(),
+                    },
+                    SessionSearchHit {
+                        session_id: "sess-2".into(),
+                        snippet: String::new(),
+                    },
+                ],
+                has_more: true,
+            }
+        );
+
+        for malformed in [
+            json!("not-an-object"),
+            json!({ "items": [] }),
+            json!({ "hasMore": false }),
+            json!({ "items": [{ "sessionId": "", "snippet": "x" }], "hasMore": false }),
+            json!({ "items": [{ "sessionId": "s1" }], "hasMore": false }),
+        ] {
+            assert!(
+                matches!(
+                    parse_session_search(&malformed),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for malformed session/search: {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_fork_serializes_request_options_and_parses_result() {
+        let minimal = SessionForkRequest {
+            session_id: "sess-src".into(),
+            at_seq: None,
+            allow_migration: None,
+        };
+        assert_eq!(
+            session_fork_args(&minimal).unwrap(),
+            json!({ "request": { "sessionId": "sess-src" } })
+        );
+
+        let full = SessionForkRequest {
+            session_id: "sess-src".into(),
+            at_seq: Some(42),
+            allow_migration: Some(false),
+        };
+        assert_eq!(
+            session_fork_args(&full).unwrap(),
+            json!({
+                "request": {
+                    "sessionId": "sess-src",
+                    "atSeq": 42,
+                    "allowMigration": false
+                }
+            })
+        );
+
+        let negative = SessionForkRequest {
+            session_id: "sess-src".into(),
+            at_seq: Some(-1),
+            allow_migration: None,
+        };
+        assert!(matches!(
+            session_fork_args(&negative),
+            Err(ClientError::Protocol(_))
+        ));
+
+        assert_eq!(
+            parse_session_fork(&json!({ "sessionId": "sess-child" })).unwrap(),
+            SessionForkResult {
+                session_id: "sess-child".into(),
+            }
+        );
+        assert!(matches!(
+            parse_session_fork(&json!({ "sessionId": "" })),
+            Err(ClientError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn session_control_frames_parse_baseline_and_projection_updates() {
+        let baseline = parse_session_control_event(&json!({
+            "type": "baseline",
+            "value": {
+                "projections": {
+                    "sess-1": {
+                        "asOfSeq": 7,
+                        "values": {
+                            "title": "Build plan",
+                            "conversationContinuation": null
+                        }
+                    },
+                    "sess-empty": {
+                        "asOfSeq": -1,
+                        "values": {}
+                    }
+                }
+            }
+        }))
+        .expect("parse session/control baseline");
+
+        let SessionControlEvent::Baseline { projections } = baseline else {
+            panic!("expected Baseline");
+        };
+        assert_eq!(projections.len(), 2);
+        assert_eq!(projections["sess-1"].as_of_seq, 7);
+        assert_eq!(
+            projections["sess-1"].values.get("title"),
+            Some(&json!("Build plan"))
+        );
+        assert_eq!(
+            projections["sess-1"].values.get("conversationContinuation"),
+            Some(&Value::Null)
+        );
+        assert_eq!(projections["sess-empty"].as_of_seq, -1);
+        assert!(projections["sess-empty"].values.is_empty());
+
+        let projection = parse_session_control_event(&json!({
+            "type": "projection",
+            "sessionId": "sess-1",
+            "seq": 8,
+            "changes": [
+                { "key": "title", "val": "Updated plan" },
+                { "key": "conversationContinuation", "val": 8 }
+            ]
+        }))
+        .expect("parse session/control projection");
+
+        assert_eq!(
+            projection,
+            SessionControlEvent::Projection {
+                session_id: "sess-1".into(),
+                seq: 8,
+                changes: vec![
+                    SessionProjectionChange {
+                        key: "title".into(),
+                        val: json!("Updated plan"),
+                    },
+                    SessionProjectionChange {
+                        key: "conversationContinuation".into(),
+                        val: json!(8),
+                    },
+                ],
+            }
+        );
+
+        for malformed in [
+            json!("not-an-object"),
+            json!({ "type": "unknown" }),
+            json!({ "type": "baseline" }),
+            json!({ "type": "baseline", "value": { "projections": { "": { "asOfSeq": 0, "values": {} } } } }),
+            json!({ "type": "baseline", "value": { "projections": { "s1": { "asOfSeq": -2, "values": {} } } } }),
+            json!({ "type": "projection", "sessionId": "s1", "seq": -1, "changes": [] }),
+            json!({ "type": "projection", "sessionId": "s1", "seq": 1, "changes": [{ "key": "" , "val": 1 }] }),
+            json!({ "type": "projection", "sessionId": "s1", "seq": 1, "changes": [{ "key": "title" }] }),
+        ] {
+            assert!(
+                matches!(
+                    parse_session_control_event(&malformed),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for malformed session/control frame: {malformed}"
+            );
+        }
+    }
+
+    fn assert_workspace_wire_args_and_rejections() {
+        assert_eq!(
+            workspace_archive_session_args("sess-1", false),
+            json!({ "request": { "sessionId": "sess-1" } })
+        );
+        assert_eq!(
+            workspace_archive_session_args("sess-1", true),
+            json!({ "request": { "sessionId": "sess-1", "stopActivity": true } })
+        );
+        assert_eq!(
+            workspace_session_id_args("sess-1"),
+            json!({ "request": { "sessionId": "sess-1" } })
+        );
+        assert_eq!(
+            workspace_rename_args("ws-1", "Renamed"),
+            json!({ "request": { "workspaceId": "ws-1", "title": "Renamed" } })
+        );
+        assert_eq!(
+            workspace_delete_args("ws-1"),
+            json!({ "request": { "workspaceId": "ws-1" } })
+        );
+
+        for malformed in [
+            json!("not-an-object"),
+            json!({ "type": "unknown" }),
+            json!({ "type": "baseline", "value": { "items": [] } }),
+            json!({ "type": "replace", "value": "bad" }),
+            json!({ "type": "upsert", "workspace": { "workspaceId": "", "path": "/a", "title": "a", "sessionIds": [], "createdAt": "t", "updatedAt": "t" } }),
+            json!({ "type": "remove", "workspaceId": "" }),
+            json!({ "type": "order", "workspaceIds": ["ws-1", ""] }),
+            json!({ "type": "archived", "archivedSessionIds": [123] }),
+            json!({ "type": "pinned" }),
+        ] {
+            assert!(
+                matches!(
+                    parse_workspace_follow_event(&malformed),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for malformed workspace/follow frame: {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_follow_frames_parse_all_variants_and_reject_malformed() {
+        let ws_json = json!({
+            "workspaceId": "ws-1",
+            "path": "/home/user/metis",
+            "title": "metis",
+            "sessionIds": ["sess-1", "sess-2"],
+            "createdAt": "2026-12-01T00:00:00.000Z",
+            "updatedAt": "2026-12-06T12:00:00.000Z"
+        });
+        let expected_ws = WorkspaceRecord {
+            id: "ws-1".into(),
+            path: "/home/user/metis".into(),
+            title: "metis".into(),
+            session_ids: vec!["sess-1".into(), "sess-2".into()],
+            created_at: "2026-12-01T00:00:00.000Z".into(),
+            updated_at: "2026-12-06T12:00:00.000Z".into(),
+        };
+        let expected_snapshot = WorkspaceSnapshot {
+            items: vec![expected_ws.clone()],
+            archived_session_ids: vec!["sess-old".into()],
+            pinned_session_ids: vec!["sess-2".into()],
+        };
+
+        assert_eq!(
+            parse_workspace_follow_event(&json!({
+                "type": "baseline",
+                "value": {
+                    "items": [ws_json.clone()],
+                    "archivedSessionIds": ["sess-old"],
+                    "pinnedSessionIds": ["sess-2"]
+                }
+            }))
+            .unwrap(),
+            WorkspaceFollowEvent::Baseline(expected_snapshot.clone())
+        );
+
+        assert_eq!(
+            parse_workspace_follow_event(&json!({
+                "type": "replace",
+                "value": {
+                    "items": [ws_json.clone()],
+                    "archivedSessionIds": ["sess-old"],
+                    "pinnedSessionIds": ["sess-2"]
+                }
+            }))
+            .unwrap(),
+            WorkspaceFollowEvent::Replace(expected_snapshot)
+        );
+
+        assert_eq!(
+            parse_workspace_follow_event(&json!({
+                "type": "upsert",
+                "workspace": ws_json
+            }))
+            .unwrap(),
+            WorkspaceFollowEvent::Upsert(expected_ws)
+        );
+
+        assert_eq!(
+            parse_workspace_follow_event(&json!({
+                "type": "remove",
+                "workspaceId": "ws-1"
+            }))
+            .unwrap(),
+            WorkspaceFollowEvent::Remove {
+                workspace_id: "ws-1".into(),
+            }
+        );
+
+        assert_eq!(
+            parse_workspace_follow_event(&json!({
+                "type": "order",
+                "workspaceIds": ["ws-2", "ws-1"]
+            }))
+            .unwrap(),
+            WorkspaceFollowEvent::Order {
+                workspace_ids: vec!["ws-2".into(), "ws-1".into()],
+            }
+        );
+
+        assert_eq!(
+            parse_workspace_follow_event(&json!({
+                "type": "archived",
+                "archivedSessionIds": ["sess-a", "sess-b"]
+            }))
+            .unwrap(),
+            WorkspaceFollowEvent::Archived {
+                archived_session_ids: vec!["sess-a".into(), "sess-b".into()],
+            }
+        );
+
+        assert_eq!(
+            parse_workspace_follow_event(&json!({
+                "type": "pinned",
+                "pinnedSessionIds": ["sess-2"]
+            }))
+            .unwrap(),
+            WorkspaceFollowEvent::Pinned {
+                pinned_session_ids: vec!["sess-2".into()],
+            }
+        );
+
+        assert_workspace_wire_args_and_rejections();
+    }
+
+    #[test]
+    fn select_model_prompt_mode_and_update_queue_serialize_wire_args() {
+        let with_effort = ModelSelection {
+            route: ModelRoute {
+                provider: "deepseek-official".to_owned(),
+                model: "deepseek-reasoner".to_owned(),
+            },
+            effort: Some("high".to_owned()),
+        };
+        assert_eq!(
+            select_model_args("sess-1", &with_effort),
+            json!({
+                "request": {
+                    "sessionId": "sess-1",
+                    "provider": "deepseek-official",
+                    "model": "deepseek-reasoner",
+                    "reasoningEffort": "high",
+                }
+            })
+        );
+        let without_effort = ModelSelection {
+            route: with_effort.route,
+            effort: None,
+        };
+        assert_eq!(
+            select_model_args("sess-1", &without_effort),
+            json!({
+                "request": {
+                    "sessionId": "sess-1",
+                    "provider": "deepseek-official",
+                    "model": "deepseek-reasoner",
+                }
+            })
+        );
+
+        assert_eq!(
+            prompt_args("sess-1", "metis:dev:1", "steer now", PromptMode::Steer),
+            json!({
+                "request": {
+                    "requestId": "metis:dev:1",
+                    "sessionId": "sess-1",
+                    "mode": "steer",
+                    "content": [{ "type": "text", "text": "steer now" }],
+                }
+            })
+        );
+
+        assert_eq!(
+            update_queue_args(
+                "sess-1",
+                "msg-1",
+                &QueueUpdateAction::Edit {
+                    text: "revised".to_owned(),
+                },
+            ),
+            json!({
+                "request": {
+                    "sessionId": "sess-1",
+                    "itemId": "msg-1",
+                    "action": {
+                        "kind": "edit",
+                        "content": [{ "type": "text", "text": "revised" }],
+                    }
+                }
+            })
+        );
+        assert_eq!(
+            update_queue_args("sess-1", "msg-2", &QueueUpdateAction::Remove),
+            json!({
+                "request": {
+                    "sessionId": "sess-1",
+                    "itemId": "msg-2",
+                    "action": { "kind": "remove" }
+                }
+            })
+        );
+        assert_eq!(
+            update_queue_args("sess-1", "msg-3", &QueueUpdateAction::Steer),
+            json!({
+                "request": {
+                    "sessionId": "sess-1",
+                    "itemId": "msg-3",
+                    "action": { "kind": "steer" }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn observe_state_parses_live_and_cold_snapshots_and_rejects_malformed() {
+        let live = parse_session_state_snapshot(&json!({
+            "cursor": 12,
+            "active": true,
+            "running": false,
+            "queue": [
+                {
+                    "id": "msg-1",
+                    "placement": "queued",
+                    "rpcId": "metis:dev-1:req-1",
+                    "content": [
+                        { "type": "text", "text": "first line" },
+                        { "type": "image", "data": "ignored" },
+                        { "type": "text", "text": "second line" }
+                    ]
+                },
+                {
+                    "id": "msg-2",
+                    "placement": "steering",
+                    "content": [{ "type": "text", "text": "pivot" }]
+                },
+                {
+                    "id": "msg-3",
+                    "placement": "context",
+                    "content": [{ "type": "text", "text": "injected" }]
+                }
+            ],
+            "pendingInput": ["approval", "question", "other"]
+        }))
+        .expect("parse live session state snapshot");
+        assert_eq!(live.cursor, 12);
+        assert!(live.active);
+        assert!(!live.running);
+        assert_eq!(
+            live.pending_input,
+            vec![
+                SessionPendingInput::Approval,
+                SessionPendingInput::Question,
+                SessionPendingInput::Other,
+            ]
+        );
+        let queue = live.queue.as_ref().expect("live queue");
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue[0].id, "msg-1");
+        assert_eq!(queue[0].placement, QueuePlacement::Queued);
+        assert_eq!(queue[0].rpc_id.as_deref(), Some("metis:dev-1:req-1"));
+        assert_eq!(queue[0].text(), "first line\nsecond line");
+        assert_eq!(queue[1].placement, QueuePlacement::Steering);
+        assert_eq!(queue[1].rpc_id, None);
+        assert_eq!(queue[1].text(), "pivot");
+        assert_eq!(queue[2].placement, QueuePlacement::Context);
+
+        let cold = parse_session_state_snapshot(&json!({
+            "cursor": -1,
+            "active": false,
+            "running": false,
+            "queue": null,
+            "pendingInput": []
+        }))
+        .expect("parse cold session state snapshot");
+        assert_eq!(cold.cursor, -1);
+        assert!(!cold.active);
+        assert!(cold.queue.is_none());
+        assert_eq!(cold.pending_input, Vec::new());
+
+        for malformed in [
+            json!("bad"),
+            json!({ "cursor": -2, "active": true, "running": false, "queue": [] }),
+            json!({ "cursor": 0, "active": "yes", "running": false, "queue": [] }),
+            json!({ "cursor": 0, "active": true, "running": false }),
+            json!({ "cursor": 0, "active": true, "running": false, "queue": [{ "id": "", "placement": "queued", "content": [] }] }),
+            json!({ "cursor": 0, "active": true, "running": false, "queue": [{ "id": "m1", "placement": "invalid", "content": [] }] }),
+            json!({ "cursor": 0, "active": true, "running": false, "queue": [], "pendingInput": ["unknown"] }),
+        ] {
+            assert!(
+                matches!(
+                    parse_session_state_snapshot(&malformed),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for malformed session state snapshot: {malformed}"
+            );
+        }
     }
 }

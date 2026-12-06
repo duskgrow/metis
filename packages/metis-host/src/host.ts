@@ -500,6 +500,13 @@ async function writeBuiltinBundle(
             id: "storage-json",
             config: { root: join(canonicalHome, "storages") },
           },
+          {
+            id: "session-query-sqlite",
+            config: {
+              path: join(canonicalHome, "cache", "session-search.sqlite"),
+              openAt: "first-search",
+            },
+          },
           // Metis authenticates providers with API keys only; disable DeepSeek account login.
           { id: "deepseek-account", disabled: true },
           { id: "llm-deepseek-account", disabled: true },
@@ -535,6 +542,10 @@ async function writeBuiltinBundle(
               {
                 id: "settings-controller",
                 name: "@deepseek-ai/dsh-api-settings-controller",
+              },
+              {
+                id: "workspace-controller",
+                name: "@deepseek-ai/dsh-api-workspace-controller",
               },
               {
                 id: "api-remotes",

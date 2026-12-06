@@ -5,39 +5,154 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
     rc::Rc,
+    thread,
     time::Duration,
 };
 
-use gpui_kit::{Context, FocusHandle, SharedString, Task, Window};
+use gpui_kit::{BackgroundExecutor, Context, FocusHandle, SharedString, Task, Window};
 use metis::{
     client::{
-        ConfigurableProvider, CredentialInfo, DiscoveredModel, ModelDiscoveryRequest, Project,
-        SettingsDescription, SettingsNamespaceView, SettingsPathOp,
+        ClientError, ClientResult, ConfigurableProvider, CredentialInfo, DiscoveredModel,
+        ModelDiscoveryRequest, ModelSelection, Project, PromptMode, QueueUpdateAction,
+        SessionControlEvent, SessionControlStream, SessionForkResult, SessionQueuedItem,
+        SessionSummary, SettingsDescription, SettingsNamespaceView, SettingsPathOp,
+        TerminalErrorKind, TransportErrorDisposition, WorkspaceFollowEvent, WorkspaceFollowStream,
     },
     runtime::DshSupervisor,
     session_transport::{
-        HostConfigError, LocalHostRegistry, LocalProjectClient, LocalSession, LocalSessionConfig,
-        LocalSessionError, SessionTransport, TransportCommand, TransportEvent,
+        HostConfigError, HostRediscoveryOutcome, LocalHostOwnership, LocalHostRegistry,
+        LocalProjectClient, LocalSession, LocalSessionConfig, LocalSessionError, SessionTransport,
+        TransportCommand, TransportEvent,
     },
 };
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
-    ConnectionState, EffectHandler, EffectResult, HostAccessState, SessionIntent, SessionKey,
-    SessionProjection, Workbench, WorkbenchProjection, bounded_status,
-    host_bridge::{GitDiffResult, HostSessionBridge, PromptReceipt},
+    ConnectionState, EffectHandler, EffectResult, ExecutionState, HostAccessState, SessionIntent,
+    SessionKey, SessionProjection, Workbench, WorkbenchProjection, bounded_status,
+    host_bridge::{GitDiffResult, HostSessionBridge, PromptReceipt, QueueUpdateError},
+    session_catalog::{DEFAULT_MAX_ACTIVE_SESSIONS, LocalSessionUpsert},
 };
 use crate::workbench::identity::{ProjectKey, WorktreeKey};
 
 // Each open Session keeps a transport and an owner subscription to Host events.
-const MAX_LOCAL_SESSIONS: usize = 16;
+const MAX_LOCAL_SESSIONS: usize = DEFAULT_MAX_ACTIVE_SESSIONS;
 const RECONNECT_MIN_DELAY: Duration = Duration::from_millis(250);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(5);
+const CATALOG_EVENT_CAPACITY: usize = 256;
+const CATALOG_SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
+const CATALOG_STREAM_MIN_BACKOFF: Duration = Duration::from_millis(250);
+const CATALOG_STREAM_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 thread_local! {
     pub(super) static COLD_START_RESULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone)]
+pub(super) struct ColdStartTarget {
+    config: LocalSessionConfig,
+    registry: LocalHostRegistry,
+}
+
+#[derive(Clone, Debug)]
+enum StartupRecoveryTarget {
+    ColdStart,
+    InitialSession {
+        key: SessionKey,
+        project_title: String,
+        observed_revision: u64,
+        needs_rediscover: bool,
+    },
+}
+
+/// Recoverable cold-start or initial-session failure surfaced in the empty shell
+/// until the user retries or a Session snapshot lands.
+#[derive(Clone, Debug)]
+pub(super) struct StartupRecoveryState {
+    pub(super) message: SharedString,
+    pub(super) terminal: bool,
+    target: StartupRecoveryTarget,
+}
+
+impl StartupRecoveryState {
+    pub(super) const fn status_label(&self) -> &'static str {
+        if self.terminal {
+            "Host connection stopped"
+        } else {
+            "Host unavailable"
+        }
+    }
+
+    pub(super) const fn action_label(&self) -> &'static str {
+        if self.terminal { "Reconnect" } else { "Retry" }
+    }
+}
+
+/// Per-Session recovery state owned by `ActiveSession` so attribution and
+/// manual recovery actions survive Session switches.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum SessionRecoveryState {
+    Reconnecting {
+        message: SharedString,
+        attempt: u32,
+        in_flight: bool,
+        needs_rediscover: bool,
+    },
+    Rediscovering {
+        message: SharedString,
+    },
+    Terminal {
+        kind: Option<TerminalErrorKind>,
+        message: SharedString,
+    },
+}
+
+impl SessionRecoveryState {
+    pub(super) const fn status_label(&self) -> &'static str {
+        match self {
+            Self::Reconnecting { .. } => "Session offline · Reconnecting",
+            Self::Rediscovering { .. } => "Session offline · Rediscovering Host",
+            Self::Terminal { .. } => "Session offline · Reconnect required",
+        }
+    }
+
+    pub(super) fn message(&self) -> &SharedString {
+        match self {
+            Self::Reconnecting { message, .. }
+            | Self::Rediscovering { message }
+            | Self::Terminal { message, .. } => message,
+        }
+    }
+
+    pub(super) const fn action_label(&self) -> &'static str {
+        match self {
+            Self::Reconnecting {
+                in_flight: true, ..
+            } => "Reconnecting…",
+            Self::Reconnecting {
+                in_flight: false, ..
+            } => "Retry now",
+            Self::Rediscovering { .. } => "Rediscovering…",
+            Self::Terminal { .. } => "Reconnect",
+        }
+    }
+
+    pub(super) const fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Reconnecting {
+                in_flight: true,
+                ..
+            } | Self::Rediscovering { .. }
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) const fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminal { .. })
+    }
 }
 
 pub(super) struct ActiveSession {
@@ -45,8 +160,14 @@ pub(super) struct ActiveSession {
     pub(super) bridge: HostSessionBridge,
     // Authenticated transport access can recover before its fresh Session snapshot.
     connection: ConnectionState,
+    // Endpoint revision observed when `transport` was spawned, so concurrent
+    // Session rediscoveries coalesce cleanly via `rediscover_if_stale`.
+    observed_revision: u64,
+    pub(super) recovery: Option<SessionRecoveryState>,
+    close_handled: bool,
     pump: Option<Task<()>>,
-    reconnect: Option<Task<()>>,
+    pub(super) reconnect: Option<Task<()>>,
+    older_page_task: Option<Task<()>>,
     reconnect_attempt: u32,
 }
 
@@ -55,6 +176,10 @@ impl ActiveSession {
     pub(super) fn replace_bridge_for_test(&mut self, bridge: HostSessionBridge) {
         // Scripted transport events must not race an already scheduled reconnect.
         self.reconnect = None;
+        self.older_page_task = None;
+        self.close_handled = false;
+        self.recovery = None;
+        self.reconnect_attempt = 0;
         self.bridge = bridge;
     }
 }
@@ -63,16 +188,77 @@ impl Drop for ActiveSession {
     fn drop(&mut self) {
         self.pump.take();
         self.reconnect.take();
+        self.older_page_task.take();
         self.transport.close_and_join();
+    }
+}
+
+enum CatalogStreamEvent {
+    SessionList(Vec<SessionSummary>),
+    Workspace(WorkspaceFollowEvent),
+    Control(SessionControlEvent),
+    HostRediscovered {
+        ownership: LocalHostOwnership,
+        revision: u64,
+    },
+}
+
+pub(super) struct CatalogWorker {
+    revision: u64,
+    shutdown: Option<watch::Sender<bool>>,
+    pump: Option<Task<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl CatalogWorker {
+    fn request_close(&mut self) {
+        self.pump.take();
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(true);
+        }
+    }
+
+    fn close_and_join(&mut self) {
+        self.request_close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for CatalogWorker {
+    fn drop(&mut self) {
+        self.close_and_join();
     }
 }
 
 pub(super) struct ActiveHost {
     pub(super) local: LocalSession,
     pub(super) sessions: Rc<RefCell<BTreeMap<SessionKey, ActiveSession>>>,
+    pub(super) catalog: RefCell<Option<CatalogWorker>>,
 }
 
 impl ActiveHost {
+    pub(super) fn start_or_restart_catalog(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        let client = self.local.project_client();
+        let revision = client.endpoint_revision();
+        let needs_restart = self
+            .catalog
+            .borrow()
+            .as_ref()
+            .is_none_or(|worker| worker.revision != revision);
+        if !needs_restart {
+            return;
+        }
+        let worker = spawn_catalog_worker(client, revision, window, cx);
+        let replaced = self.catalog.borrow_mut().replace(worker);
+        drop(replaced);
+    }
+
     pub(super) fn connection(&self) -> ConnectionState {
         if self
             .sessions
@@ -228,12 +414,15 @@ impl ActiveHost {
         let sessions = Rc::downgrade(&self.sessions);
         Rc::new(RefCell::new(move |intent| {
             let key = match &intent {
-                SessionIntent::Send { session, .. } | SessionIntent::Queue { session, .. } => {
-                    session
-                }
+                SessionIntent::SelectModel { session, .. }
+                | SessionIntent::Send { session, .. }
+                | SessionIntent::EditQueued { session, .. }
+                | SessionIntent::RemoveQueued { session, .. }
+                | SessionIntent::SteerQueued { session, .. }
+                | SessionIntent::Cancel { session, .. }
+                | SessionIntent::CancelAndClearQueue { session, .. } => session,
                 SessionIntent::Approval { call, .. } => &call.session,
                 SessionIntent::GitDiff { origin, .. } => origin,
-                SessionIntent::Cancel { session, .. } => session,
             };
             let Some(sessions) = sessions.upgrade() else {
                 return EffectResult::Unavailable;
@@ -246,16 +435,20 @@ impl ActiveHost {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn follow(
         &self,
         project_title: &str,
         key: SessionKey,
         previous_generation: u64,
         reconnect_attempt: u32,
+        recovery: Option<SessionRecoveryState>,
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) {
-        let mut transport = self.local.project_client().spawn_transport(&key.session_id);
+        let client = self.local.project_client();
+        let observed_revision = client.endpoint_revision();
+        let mut transport = client.spawn_transport(&key.session_id);
         let events = transport.take_events().expect("new transport events");
         let mut wake = transport.take_wake().expect("new transport wake");
         let commands = transport.commands();
@@ -304,8 +497,12 @@ impl ActiveHost {
                     transport,
                     bridge,
                     connection: ConnectionState::Offline,
+                    observed_revision,
+                    recovery,
+                    close_handled: false,
                     pump: Some(pump),
                     reconnect: None,
+                    older_page_task: None,
                     reconnect_attempt,
                 },
             )
@@ -338,11 +535,16 @@ pub(super) fn follow_bridge_from_previous(
 impl Drop for ActiveHost {
     fn drop(&mut self) {
         // Cancel all UI pumps and signal every worker before joining any of them.
+        if let Some(catalog) = self.catalog.get_mut().as_mut() {
+            catalog.request_close();
+        }
         let mut sessions = self.sessions.borrow_mut();
         for session in sessions.values_mut() {
             session.pump.take();
+            session.older_page_task.take();
             session.transport.request_close();
         }
+        self.catalog.get_mut().take();
         sessions.clear();
         if let Err(error) = self.local.shutdown() {
             tracing::warn!(%error, "failed to stop the local Workbench Host");
@@ -366,6 +568,270 @@ impl Default for ProjectOpen {
     }
 }
 
+fn catalog_backoff(attempt: u32) -> Duration {
+    CATALOG_STREAM_MIN_BACKOFF
+        .saturating_mul(1 << attempt.min(5))
+        .min(CATALOG_STREAM_MAX_BACKOFF)
+}
+
+async fn send_catalog_event(
+    events: &mpsc::Sender<CatalogStreamEvent>,
+    wake: &mpsc::Sender<()>,
+    shutdown: &mut watch::Receiver<bool>,
+    event: CatalogStreamEvent,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => false,
+        result = events.send(event) => {
+            if result.is_err() {
+                return false;
+            }
+            let _ = wake.try_send(());
+            true
+        }
+    }
+}
+
+async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => false,
+        () = tokio::time::sleep(delay) => true,
+    }
+}
+
+fn spawn_catalog_worker(
+    client: LocalProjectClient,
+    revision: u64,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> CatalogWorker {
+    let (event_tx, event_rx) = mpsc::channel(CATALOG_EVENT_CAPACITY);
+    let (wake_tx, mut wake_rx) = mpsc::channel(1);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let pump_events = Rc::new(RefCell::new(event_rx));
+    let pump = cx.spawn_in(window, async move |this, cx| {
+        loop {
+            #[cfg(not(test))]
+            let awake = wake_rx.recv().await.is_some();
+            #[cfg(test)]
+            let awake = {
+                cx.background_executor()
+                    .timer(Duration::from_millis(5))
+                    .await;
+                !matches!(
+                    wake_rx.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+                )
+            };
+            if this
+                .update(cx, |this, cx| {
+                    this.drain_catalog_events(&pump_events, cx);
+                })
+                .is_err()
+                || !awake
+            {
+                break;
+            }
+        }
+    });
+    let thread = thread::Builder::new()
+        .name("metis-catalog-sync".to_owned())
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(run_catalog_sync(client, event_tx, wake_tx, shutdown_rx));
+        })
+        .ok();
+    CatalogWorker {
+        revision,
+        shutdown: Some(shutdown_tx),
+        pump: Some(pump),
+        thread,
+    }
+}
+
+enum CatalogCycleOutcome {
+    Shutdown,
+    Disconnected(Option<ClientError>),
+}
+
+async fn run_catalog_sync(
+    client: LocalProjectClient,
+    events: mpsc::Sender<CatalogStreamEvent>,
+    wake: mpsc::Sender<()>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut attempt = 0u32;
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let observed_revision = client.endpoint_revision();
+        let error = match run_catalog_connection_cycle(
+            &client,
+            &events,
+            &wake,
+            &mut shutdown,
+            &mut attempt,
+        )
+        .await
+        {
+            CatalogCycleOutcome::Shutdown => return,
+            CatalogCycleOutcome::Disconnected(error) => error,
+        };
+        if matches!(
+            error.as_ref().map(ClientError::classify),
+            Some(TransportErrorDisposition::RediscoverHost)
+        ) {
+            let rediscover_client = client.clone();
+            let rediscovered = tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
+                result = tokio::task::spawn_blocking(move || {
+                    rediscover_client.rediscover_if_stale(observed_revision)
+                }) => result,
+            };
+            match rediscovered {
+                Ok(Ok(outcome)) => {
+                    if !send_catalog_event(
+                        &events,
+                        &wake,
+                        &mut shutdown,
+                        CatalogStreamEvent::HostRediscovered {
+                            ownership: outcome.ownership,
+                            revision: outcome.revision,
+                        },
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                    if outcome.endpoint_changed {
+                        attempt = 0;
+                        continue;
+                    }
+                }
+                Ok(Err(err)) if err.is_terminal() => return,
+                Ok(Err(_)) | Err(_) => {}
+            }
+        }
+        if !sleep_or_shutdown(catalog_backoff(attempt), &mut shutdown).await {
+            return;
+        }
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+async fn run_catalog_connection_cycle(
+    client: &LocalProjectClient,
+    events: &mpsc::Sender<CatalogStreamEvent>,
+    wake: &mpsc::Sender<()>,
+    shutdown: &mut watch::Receiver<bool>,
+    attempt: &mut u32,
+) -> CatalogCycleOutcome {
+    let dsh_client = match tokio::select! {
+        biased;
+        _ = shutdown.changed() => return CatalogCycleOutcome::Shutdown,
+        result = client.connect_client() => result,
+    } {
+        Ok(connected) => connected,
+        Err(error) => return CatalogCycleOutcome::Disconnected(Some(error)),
+    };
+    let opened = tokio::select! {
+        biased;
+        _ = shutdown.changed() => {
+            let _ = dsh_client.close().await;
+            return CatalogCycleOutcome::Shutdown;
+        }
+        result = async {
+            tokio::try_join!(
+                dsh_client.list_sessions(),
+                dsh_client.follow_workspaces(),
+                dsh_client.control_sessions(),
+            )
+        } => result,
+    };
+    let (sessions, mut workspaces, mut controls) = match opened {
+        Ok(opened) => opened,
+        Err(error) => {
+            let _ = dsh_client.close().await;
+            return CatalogCycleOutcome::Disconnected(Some(error));
+        }
+    };
+    *attempt = 0;
+    let outcome = if send_catalog_event(
+        events,
+        wake,
+        shutdown,
+        CatalogStreamEvent::SessionList(sessions),
+    )
+    .await
+    {
+        pump_catalog_streams(&mut workspaces, &mut controls, events, wake, shutdown).await
+    } else {
+        CatalogCycleOutcome::Shutdown
+    };
+    workspaces.cancel();
+    controls.cancel();
+    let _ = dsh_client.close().await;
+    outcome
+}
+
+async fn pump_catalog_streams(
+    workspaces: &mut WorkspaceFollowStream,
+    controls: &mut SessionControlStream,
+    events: &mpsc::Sender<CatalogStreamEvent>,
+    wake: &mpsc::Sender<()>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> CatalogCycleOutcome {
+    loop {
+        if *shutdown.borrow() {
+            return CatalogCycleOutcome::Shutdown;
+        }
+        tokio::select! {
+            _ = shutdown.changed() => return CatalogCycleOutcome::Shutdown,
+            frame = workspaces.next() => match frame {
+                Ok(Some(event)) => {
+                    if !send_catalog_event(
+                        events,
+                        wake,
+                        shutdown,
+                        CatalogStreamEvent::Workspace(event),
+                    )
+                    .await
+                    {
+                        return CatalogCycleOutcome::Shutdown;
+                    }
+                }
+                Ok(None) => return CatalogCycleOutcome::Disconnected(None),
+                Err(error) => return CatalogCycleOutcome::Disconnected(Some(error)),
+            },
+            frame = controls.next() => match frame {
+                Ok(Some(event)) => {
+                    if !send_catalog_event(
+                        events,
+                        wake,
+                        shutdown,
+                        CatalogStreamEvent::Control(event),
+                    )
+                    .await
+                    {
+                        return CatalogCycleOutcome::Shutdown;
+                    }
+                }
+                Ok(None) => return CatalogCycleOutcome::Disconnected(None),
+                Err(error) => return CatalogCycleOutcome::Disconnected(Some(error)),
+            },
+        }
+    }
+}
+
 fn reconnect_delay(attempt: u32) -> Duration {
     RECONNECT_MIN_DELAY
         .saturating_mul(1 << attempt.min(5))
@@ -377,6 +843,32 @@ fn session_key(project: &Project, session_id: impl Into<String>) -> SessionKey {
         WorktreeKey::new(ProjectKey::new("local", &project.project_id), &project.path),
         session_id,
     )
+}
+
+async fn await_older_page_reply(
+    #[cfg_attr(not(test), allow(unused_mut))] mut receiver: oneshot::Receiver<ClientResult<Value>>,
+    #[allow(unused_variables)] executor: &BackgroundExecutor,
+) -> ClientResult<Value> {
+    #[cfg(not(test))]
+    {
+        receiver.await.unwrap_or(Err(ClientError::ConnectionClosed))
+    }
+    #[cfg(test)]
+    {
+        // The deterministic GPUI test scheduler cannot receive cross-thread wakes
+        // from the dedicated tokio transport worker, matching `ActiveHost::follow`.
+        loop {
+            match receiver.try_recv() {
+                Ok(result) => return result,
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    return Err(ClientError::ConnectionClosed);
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    executor.timer(Duration::from_millis(5)).await;
+                }
+            }
+        }
+    }
 }
 
 impl Workbench {
@@ -397,8 +889,10 @@ impl Workbench {
     ) -> Self {
         let effects: EffectHandler = Rc::new(RefCell::new(|_| EffectResult::Unavailable));
         let mut this = Self::new(WorkbenchProjection::default(), &effects, 1.0, window, cx);
-        this.host_access = Some(HostAccessState::Starting);
-        this.status_notice = Some("Discovering or starting the local Host…".into());
+        this.cold_start = Some(ColdStartTarget {
+            config: config.clone(),
+            registry: registry.clone(),
+        });
         let view = cx.weak_entity();
         let window_id = window.window_handle().window_id();
         this.close_subscription = Some(cx.on_window_closed(move |cx, closed_id| {
@@ -412,6 +906,23 @@ impl Workbench {
             this.host.take();
             async {}
         }));
+        this.begin_cold_start(config, registry, window, cx);
+        this
+    }
+
+    fn begin_cold_start(
+        &mut self,
+        config: LocalSessionConfig,
+        registry: &LocalHostRegistry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cold_start_attempt = self.cold_start_attempt.wrapping_add(1);
+        let attempt = self.cold_start_attempt;
+        self.host_access = Some(HostAccessState::Starting);
+        self.startup_recovery = None;
+        self.startup_retry_in_flight = false;
+        self.status_notice = Some("Discovering or starting the local Host…".into());
         // Reserve the current owner before crossing to the background executor;
         // closing this window cancels the reservation through the same slot lock.
         let start = LocalSession::prepare_shared(&config, registry);
@@ -429,11 +940,13 @@ impl Workbench {
             #[cfg(test)]
             COLD_START_RESULTS.with(|count| count.set(count.get() + 1));
             let _ = this.update_in(cx, |this, window, cx| {
-                this.attach_local(prepared, window, cx);
+                if this.cold_start_attempt == attempt {
+                    this.attach_local(prepared, window, cx);
+                }
             });
         })
         .detach();
-        this
+        cx.notify();
     }
 
     fn attach_local(
@@ -445,21 +958,49 @@ impl Workbench {
         let local = match prepared {
             Ok(local) => local,
             Err(error) => {
+                let terminal = error.is_terminal();
+                let attribution = error.user_message();
                 self.host_access = Some(HostAccessState::Offline(None));
                 self.status_notice = Some(bounded_status(format!(
-                    "Local Host startup failed: {error}"
+                    "Local Host startup failed: {attribution}"
                 )));
+                self.startup_recovery = Some(StartupRecoveryState {
+                    message: bounded_status(attribution),
+                    terminal,
+                    target: StartupRecoveryTarget::ColdStart,
+                });
                 cx.notify();
                 return;
             }
         };
+        self.startup_recovery = None;
+        self.startup_retry_in_flight = false;
         self.host_access = Some(HostAccessState::connected(local.ownership()));
         let key = session_key(local.project(), local.session_id());
         let host = ActiveHost {
             local,
             sessions: Rc::default(),
+            catalog: RefCell::new(None),
         };
-        host.follow(&host.local.project().title, key.clone(), 0, 0, window, cx);
+        host.follow(
+            &host.local.project().title,
+            key.clone(),
+            0,
+            0,
+            None,
+            window,
+            cx,
+        );
+        host.start_or_restart_catalog(window, cx);
+        self.active_session_lru.touch(&key.session_id);
+        self.session_catalog
+            .upsert_local_session(LocalSessionUpsert {
+                session_id: key.session_id.clone(),
+                workspace_id: Some(host.local.project().project_id.clone()),
+                cwd: Some(host.local.project().path.clone()),
+                host_id: Some("local".to_owned()),
+                ..LocalSessionUpsert::default()
+            });
         self.effects = host.effect_handler();
         self.host = Some(host);
         self.status_notice = Some("Loading the first Session…".into());
@@ -467,13 +1008,212 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(super) fn retry_startup_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_access == Some(HostAccessState::Starting) || self.startup_retry_in_flight {
+            return;
+        }
+        let Some(recovery) = self.startup_recovery.clone() else {
+            return;
+        };
+        match recovery.target {
+            StartupRecoveryTarget::ColdStart => {
+                if self.host.is_some() {
+                    return;
+                }
+                let Some(target) = self.cold_start.clone() else {
+                    return;
+                };
+                self.begin_cold_start(target.config, &target.registry, window, cx);
+            }
+            StartupRecoveryTarget::InitialSession {
+                key,
+                project_title,
+                observed_revision,
+                needs_rediscover,
+            } => {
+                let Some(host) = self.host.as_ref() else {
+                    if let Some(target) = self.cold_start.clone() {
+                        self.begin_cold_start(target.config, &target.registry, window, cx);
+                    }
+                    return;
+                };
+                if needs_rediscover || recovery.terminal {
+                    self.rediscover_initial_session(
+                        key,
+                        project_title,
+                        observed_revision,
+                        recovery.terminal,
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.startup_recovery = None;
+                    self.status_notice =
+                        Some(SharedString::new_static("Loading the first Session…"));
+                    host.follow(&project_title, key.clone(), 0, 0, None, window, cx);
+                    self.drain_session(&key, window, cx);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn rediscover_initial_session(
+        &mut self,
+        key: SessionKey,
+        project_title: String,
+        observed_revision: u64,
+        force_probe: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        let client = host.local.project_client();
+        let attempt = self.cold_start_attempt;
+        self.startup_retry_in_flight = true;
+        self.status_notice = Some(SharedString::new_static("Rediscovering the local Host…"));
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if force_probe {
+                        client.rediscover()
+                    } else {
+                        client.rediscover_if_stale(observed_revision)
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.startup_retry_in_flight = false;
+                if this.cold_start_attempt != attempt {
+                    return;
+                }
+                let Some(host) = this.host.as_ref() else {
+                    return;
+                };
+                match result {
+                    Ok(_outcome) => {
+                        let connection = host.connection();
+                        this.note_host_connection(connection, cx);
+                        this.startup_recovery = None;
+                        this.status_notice =
+                            Some(SharedString::new_static("Loading the first Session…"));
+                        if let Some(host) = this.host.as_ref() {
+                            host.start_or_restart_catalog(window, cx);
+                            host.follow(&project_title, key.clone(), 0, 0, None, window, cx);
+                        }
+                        this.active_session_lru.touch(&key.session_id);
+                        this.drain_session(&key, window, cx);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        let terminal = error.is_terminal();
+                        let attribution = error.user_message();
+                        let latest_revision = host.local.endpoint_revision();
+                        this.startup_recovery = Some(StartupRecoveryState {
+                            message: bounded_status(attribution.clone()),
+                            terminal,
+                            target: StartupRecoveryTarget::InitialSession {
+                                key,
+                                project_title,
+                                observed_revision: latest_revision,
+                                needs_rediscover: true,
+                            },
+                        });
+                        this.status_notice = Some(bounded_status(format!(
+                            "Local Host Session failed: {attribution}"
+                        )));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn active_session_cap_notice() -> String {
+        format!(
+            "All {MAX_LOCAL_SESSIONS} active sessions are busy or selected. Finish or switch a session before opening another."
+        )
+    }
+
+    fn has_active_session_capacity(&self) -> bool {
+        let attached_len = self
+            .host
+            .as_ref()
+            .map_or(0, |host| host.sessions.borrow().len());
+        let at_cap = attached_len >= MAX_LOCAL_SESSIONS
+            || self.active_session_lru.len() >= MAX_LOCAL_SESSIONS
+            || self.projection.sessions.len() >= MAX_LOCAL_SESSIONS;
+        if !at_cap {
+            return true;
+        }
+        let protected = self.protected_active_session_ids();
+        self.active_session_lru.can_make_room_for_one(&protected)
+    }
+
+    /// Unified 16-session protected-set LRU admission used by both catalog
+    /// attach and `project/open` follow. Evicts oldest unprotected sessions
+    /// and updates `host.sessions`, `active_session_lru`, and `projection.sessions`
+    /// atomically in the same window turn so there is no cross-defer skew.
+    fn admit_active_session_capacity(
+        &mut self,
+        incoming_session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let already_tracked = self.attached_session_key(incoming_session_id).is_some()
+            || self
+                .projection
+                .sessions
+                .iter()
+                .any(|session| session.key.session_id == incoming_session_id);
+        if already_tracked {
+            return Ok(());
+        }
+        let attached_len = self
+            .host
+            .as_ref()
+            .map_or(0, |host| host.sessions.borrow().len());
+        let at_cap = attached_len >= MAX_LOCAL_SESSIONS
+            || self.active_session_lru.len() >= MAX_LOCAL_SESSIONS
+            || self.projection.sessions.len() >= MAX_LOCAL_SESSIONS;
+        if !at_cap {
+            return Ok(());
+        }
+        let protected = self.protected_active_session_ids();
+        if !self.active_session_lru.can_make_room_for_one(&protected) {
+            return Err(Self::active_session_cap_notice());
+        }
+        let victims = self.active_session_lru.plan_evictions(&protected);
+        let mut evicted_ids = Vec::with_capacity(victims.len());
+        for victim_id in victims {
+            self.evict_active_session_by_id(&victim_id);
+            evicted_ids.push(victim_id);
+        }
+        if !evicted_ids.is_empty() {
+            let mut projection = self.projection.clone();
+            let before = projection.sessions.len();
+            projection
+                .sessions
+                .retain(|session| !evicted_ids.contains(&session.key.session_id));
+            if projection.sessions.len() != before {
+                self.replace_projection(projection, None, window, cx);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn project_form_state(&self) -> (bool, bool, Option<SharedString>) {
         match &self.project_open {
             ProjectOpen::Idle(notice) => {
-                let notice = if self.projection.sessions.len() >= MAX_LOCAL_SESSIONS {
-                    Some(format!("This window has reached its limit of {MAX_LOCAL_SESSIONS} open Sessions.").into())
-                } else {
+                let notice = if self.has_active_session_capacity() {
                     notice.clone()
+                } else {
+                    Some(Self::active_session_cap_notice().into())
                 };
                 (false, self.can_open_project(), notice)
             }
@@ -482,7 +1222,7 @@ impl Workbench {
     }
 
     fn can_open_project(&self) -> bool {
-        self.projection.sessions.len() < MAX_LOCAL_SESSIONS
+        self.has_active_session_capacity()
             && self.host.as_ref().is_some_and(|host| {
                 // Wait for cold start to resolve, but allow a new request even
                 // if all previously followed Sessions have gone offline.
@@ -565,8 +1305,12 @@ impl Workbench {
             }
         };
         let key = session_key(&project, id);
-        let cached = self.projection.session(&key);
-        if cached.is_some_and(|session| session.connection == ConnectionState::Online) {
+        let cached_online = self
+            .projection
+            .session(&key)
+            .is_some_and(|session| session.connection == ConnectionState::Online);
+        if cached_online {
+            self.active_session_lru.touch(&key.session_id);
             self.project_opened(key, window, cx);
             return;
         }
@@ -576,11 +1320,30 @@ impl Workbench {
             .get(&key)
             .is_none_or(|active| active.bridge.has_terminated());
         if needs_follow {
+            if let Err(reason) = self.admit_active_session_capacity(&key.session_id, window, cx) {
+                self.set_project_open(ProjectOpen::Idle(Some(reason.into())), cx);
+                return;
+            }
+            let Some(host) = self.host.as_ref() else {
+                return;
+            };
             // Explicit reopen retries a failed follow without reusing an
             // approval generation or discarding the cached Session's draft.
-            let generation = cached.map_or(0, |session| session.generation);
-            host.follow(&project.title, key.clone(), generation, 0, window, cx);
+            let generation = self
+                .projection
+                .session(&key)
+                .map_or(0, |session| session.generation);
+            host.follow(&project.title, key.clone(), generation, 0, None, window, cx);
+            self.active_session_lru.touch(&key.session_id);
         }
+        self.session_catalog
+            .upsert_local_session(LocalSessionUpsert {
+                session_id: key.session_id.clone(),
+                workspace_id: Some(project.project_id.clone()),
+                cwd: Some(project.path.clone()),
+                host_id: Some("local".to_owned()),
+                ..LocalSessionUpsert::default()
+            });
         if let ProjectOpen::Opening { following, .. } = &mut self.project_open {
             *following = Some(key.clone());
         }
@@ -617,6 +1380,87 @@ impl Workbench {
         }
     }
 
+    pub(super) fn session_recovery_for(&self, key: &SessionKey) -> Option<SessionRecoveryState> {
+        self.host.as_ref().and_then(|host| {
+            host.sessions
+                .borrow()
+                .get(key)
+                .and_then(|active| active.recovery.clone())
+        })
+    }
+
+    /// Manually retry or reconnect a Session whose transport is backing off or
+    /// stopped on a terminal error. Cancels any pending backoff timer and resets
+    /// the backoff counter without stealing focus.
+    pub(super) fn retry_session_recovery(
+        &mut self,
+        key: &SessionKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((project_title, generation)) = self
+            .projection
+            .session(key)
+            .map(|session| (session.project_title.clone(), session.generation))
+        else {
+            return;
+        };
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        let should_rediscover = {
+            let mut sessions = host.sessions.borrow_mut();
+            let Some(active) = sessions.get_mut(key) else {
+                return;
+            };
+            let Some(recovery) = active.recovery.as_ref() else {
+                return;
+            };
+            if recovery.is_busy() {
+                return;
+            }
+            let rediscover = matches!(
+                recovery,
+                SessionRecoveryState::Terminal { .. }
+                    | SessionRecoveryState::Reconnecting {
+                        needs_rediscover: true,
+                        ..
+                    }
+            );
+            active.reconnect.take();
+            active.reconnect_attempt = 0;
+            if rediscover {
+                active.recovery = Some(SessionRecoveryState::Rediscovering {
+                    message: SharedString::new_static("Rediscovering the local Host…"),
+                });
+            }
+            rediscover
+        };
+        if should_rediscover {
+            let observed_revision = host.local.endpoint_revision();
+            self.schedule_rediscover(key, observed_revision, 0, true, true, window, cx);
+            cx.notify();
+        } else {
+            let recovery = SessionRecoveryState::Reconnecting {
+                message: SharedString::new_static("Reconnecting to the local Host…"),
+                attempt: 0,
+                in_flight: true,
+                needs_rediscover: false,
+            };
+            host.follow(
+                &project_title,
+                key.clone(),
+                generation,
+                0,
+                Some(recovery),
+                window,
+                cx,
+            );
+            self.drain_session(key, window, cx);
+            cx.notify();
+        }
+    }
+
     fn schedule_reconnect(
         &mut self,
         key: &SessionKey,
@@ -641,23 +1485,36 @@ impl Workbench {
                 else {
                     return;
                 };
-                if !host
-                    .sessions
-                    .borrow()
-                    .get(&task_key)
-                    .is_some_and(|active| active.bridge.has_terminated())
-                {
-                    return;
-                }
+                let next_recovery = {
+                    let sessions = host.sessions.borrow();
+                    let Some(active) = sessions.get(&task_key) else {
+                        return;
+                    };
+                    if !active.bridge.has_terminated() {
+                        return;
+                    }
+                    let message = active.recovery.as_ref().map_or_else(
+                        || SharedString::new_static("Reconnecting to the local Host…"),
+                        |recovery| recovery.message().clone(),
+                    );
+                    SessionRecoveryState::Reconnecting {
+                        message,
+                        attempt: attempt.saturating_add(1),
+                        in_flight: true,
+                        needs_rediscover: false,
+                    }
+                };
                 host.follow(
                     &project_title,
                     task_key.clone(),
                     generation,
                     attempt.saturating_add(1),
+                    Some(next_recovery),
                     window,
                     cx,
                 );
                 this.drain_session(&task_key, window, cx);
+                cx.notify();
             });
         });
         if let Some(active) = host.sessions.borrow_mut().get_mut(key) {
@@ -665,10 +1522,177 @@ impl Workbench {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_rediscover(
+        &mut self,
+        key: &SessionKey,
+        observed_revision: u64,
+        attempt: u32,
+        force_probe: bool,
+        immediate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = &self.host else { return };
+        let client = host.local.project_client();
+        let task_key = key.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if !immediate {
+                cx.background_executor()
+                    .timer(reconnect_delay(attempt))
+                    .await;
+                let should_continue = this.update_in(cx, |this, _, cx| {
+                    let Some(host) = this.host.as_ref() else {
+                        return false;
+                    };
+                    let mut sessions = host.sessions.borrow_mut();
+                    let Some(active) = sessions.get_mut(&task_key) else {
+                        return false;
+                    };
+                    if !active.bridge.has_terminated() {
+                        return false;
+                    }
+                    active.recovery = Some(SessionRecoveryState::Rediscovering {
+                        message: SharedString::new_static("Rediscovering the local Host…"),
+                    });
+                    cx.notify();
+                    true
+                });
+                if !matches!(should_continue, Ok(true)) {
+                    return;
+                }
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if force_probe {
+                        client.rediscover()
+                    } else {
+                        client.rediscover_if_stale(observed_revision)
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_session_rediscover(&task_key, attempt, result, window, cx);
+            });
+        });
+        if let Some(active) = host.sessions.borrow_mut().get_mut(key) {
+            active.reconnect = Some(task);
+        }
+    }
+
+    fn finish_session_rediscover(
+        &mut self,
+        key: &SessionKey,
+        attempt: u32,
+        result: Result<HostRediscoveryOutcome, LocalSessionError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        let still_terminated = host
+            .sessions
+            .borrow()
+            .get(key)
+            .is_some_and(|active| active.bridge.has_terminated());
+        if !still_terminated {
+            return;
+        }
+        match result {
+            Ok(_outcome) => {
+                let connection = host.connection();
+                self.note_host_connection(connection, cx);
+                let Some((project_title, generation)) = self
+                    .projection
+                    .session(key)
+                    .map(|session| (session.project_title.clone(), session.generation))
+                else {
+                    return;
+                };
+                let next_attempt = attempt.saturating_add(1);
+                let recovery = SessionRecoveryState::Reconnecting {
+                    message: SharedString::new_static("Reconnecting to the local Host…"),
+                    attempt: next_attempt,
+                    in_flight: true,
+                    needs_rediscover: false,
+                };
+                if let Some(host) = self.host.as_ref() {
+                    host.start_or_restart_catalog(window, cx);
+                    host.follow(
+                        &project_title,
+                        key.clone(),
+                        generation,
+                        next_attempt,
+                        Some(recovery),
+                        window,
+                        cx,
+                    );
+                }
+                self.drain_session(key, window, cx);
+                cx.notify();
+            }
+            Err(error) => {
+                let is_terminal = error.is_terminal();
+                let kind = match error.classify() {
+                    TransportErrorDisposition::Terminal(kind) => Some(kind),
+                    _ => None,
+                };
+                let message = bounded_status(error.user_message());
+                let next_attempt = attempt.saturating_add(1);
+                let latest_revision = host.local.endpoint_revision();
+                {
+                    let mut sessions = host.sessions.borrow_mut();
+                    let Some(active) = sessions.get_mut(key) else {
+                        return;
+                    };
+                    active.reconnect = None;
+                    if is_terminal {
+                        active.recovery = Some(SessionRecoveryState::Terminal {
+                            kind,
+                            message: message.clone(),
+                        });
+                        active.bridge.note_terminal_error(message.to_string());
+                    } else {
+                        active.reconnect_attempt = next_attempt;
+                        active.recovery = Some(SessionRecoveryState::Reconnecting {
+                            message,
+                            attempt: next_attempt,
+                            in_flight: false,
+                            needs_rediscover: true,
+                        });
+                    }
+                }
+                if is_terminal {
+                    if self
+                        .current_projection()
+                        .is_some_and(|session| &session.key == key)
+                    {
+                        self.show_current_host_notices(cx);
+                    }
+                } else {
+                    self.schedule_rediscover(
+                        key,
+                        latest_revision,
+                        next_attempt,
+                        false,
+                        false,
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+        }
+    }
+
     fn note_host_connection(&mut self, connection: ConnectionState, cx: &mut Context<Self>) {
-        let next = self
-            .host_access
-            .map(|access| access.with_connection(connection));
+        let ownership = self.host.as_ref().map(|host| host.local.ownership());
+        let next = self.host_access.map(|access| match ownership {
+            Some(ownership) => HostAccessState::with_ownership(ownership, connection),
+            None => access.with_connection(connection),
+        });
         if self.host_access != next {
             self.host_access = next;
             cx.notify();
@@ -676,23 +1700,41 @@ impl Workbench {
     }
 }
 
+enum ReconnectAction {
+    Backoff {
+        attempt: u32,
+    },
+    Rediscover {
+        observed_revision: u64,
+        attempt: u32,
+        force_probe: bool,
+        immediate: bool,
+    },
+}
+
 struct PolledSessionBridge {
     projection: Option<SessionProjection>,
     host_connection: Option<ConnectionState>,
     reconnected_online: bool,
+    recovery_changed: bool,
     diff: Option<GitDiffResult>,
     receipt: Option<PromptReceipt>,
+    queue_update_error: Option<QueueUpdateError>,
     cancel_failed: bool,
-    reconnect_attempt: Option<u32>,
+    reconnect_action: Option<ReconnectAction>,
 }
 
 impl Workbench {
+    #[allow(clippy::too_many_arguments)]
     fn poll_session_bridge(
         &self,
         key: &SessionKey,
         allow_reconnect: bool,
         bridge: &mut HostSessionBridge,
         active_connection: &mut ConnectionState,
+        observed_revision: u64,
+        recovery: &mut Option<SessionRecoveryState>,
+        close_handled: &mut bool,
         reconnect_scheduled: bool,
         reconnect_attempt: &mut u32,
     ) -> PolledSessionBridge {
@@ -707,13 +1749,71 @@ impl Workbench {
         if let Some(connection) = host_connection {
             *active_connection = connection;
         }
+        let mut recovery_changed = false;
+        let mut reconnect_action = None;
         // Only a cached Session can recover in place; first-connect failures
         // keep the explicit startup and project-opening error paths.
-        let next_reconnect_attempt =
-            (allow_reconnect && bridge.has_terminated() && !reconnect_scheduled).then(|| {
-                bridge.note_reconnect();
-                *reconnect_attempt
-            });
+        if allow_reconnect && bridge.has_terminated() && !*close_handled {
+            *close_handled = true;
+            let disposition = bridge
+                .close_disposition()
+                .unwrap_or(TransportErrorDisposition::RetryTransient);
+            let close_message = bridge.close_message().map(str::to_owned);
+            match disposition {
+                TransportErrorDisposition::RetryTransient => {
+                    if !reconnect_scheduled {
+                        bridge.note_reconnect();
+                        let attempt = *reconnect_attempt;
+                        let message = bounded_status(close_message.unwrap_or_else(|| {
+                            "Connection to the local Host was interrupted; reconnecting…".to_owned()
+                        }));
+                        *recovery = Some(SessionRecoveryState::Reconnecting {
+                            message,
+                            attempt,
+                            in_flight: false,
+                            needs_rediscover: false,
+                        });
+                        recovery_changed = true;
+                        reconnect_action = Some(ReconnectAction::Backoff { attempt });
+                    }
+                }
+                TransportErrorDisposition::RediscoverHost => {
+                    if !reconnect_scheduled {
+                        let attempt = *reconnect_attempt;
+                        let was_rediscovering = matches!(
+                            recovery.as_ref(),
+                            Some(SessionRecoveryState::Reconnecting {
+                                needs_rediscover: true,
+                                ..
+                            })
+                        );
+                        let message = bounded_status(close_message.unwrap_or_else(|| {
+                            "The local Host endpoint or credentials changed; rediscovering the Host…"
+                                .to_owned()
+                        }));
+                        *recovery = Some(SessionRecoveryState::Rediscovering { message });
+                        recovery_changed = true;
+                        reconnect_action = Some(ReconnectAction::Rediscover {
+                            observed_revision,
+                            attempt,
+                            force_probe: false,
+                            immediate: !was_rediscovering,
+                        });
+                    }
+                }
+                TransportErrorDisposition::Terminal(kind) => {
+                    let message = bounded_status(close_message.unwrap_or_else(|| {
+                        "Automatic reconnect was stopped because the Host returned a non-recoverable error."
+                            .to_owned()
+                    }));
+                    *recovery = Some(SessionRecoveryState::Terminal {
+                        kind: Some(kind),
+                        message,
+                    });
+                    recovery_changed = true;
+                }
+            }
+        }
         let projection = projection.filter(|_| bridge.has_snapshot());
         // A socket without a fresh snapshot has not recovered the Session.
         let now_online = projection
@@ -721,15 +1821,20 @@ impl Workbench {
             .is_some_and(|session| session.connection == ConnectionState::Online);
         if now_online {
             *reconnect_attempt = 0;
+            if recovery.take().is_some() {
+                recovery_changed = true;
+            }
         }
         PolledSessionBridge {
             projection,
             host_connection,
             reconnected_online: !was_online && now_online,
+            recovery_changed,
             diff: bridge.take_git_diff_result(),
             receipt: bridge.take_prompt_receipt(),
+            queue_update_error: bridge.take_queue_update_error(),
             cancel_failed: bridge.take_cancel_failed(),
-            reconnect_attempt: next_reconnect_attempt,
+            reconnect_action,
         }
     }
 
@@ -752,10 +1857,27 @@ impl Workbench {
             && let Some(composer) = &self.composer
         {
             composer.update(cx, |composer, cx| {
-                composer.settle_prompt(receipt, window, cx);
+                composer.settle_prompt(&receipt, window, cx);
+            });
+        }
+        if let Some(error) = polled.queue_update_error
+            && let Some(composer) = &self.composer
+        {
+            composer.update(cx, |composer, cx| {
+                composer.handle_queue_update_error(&error, window, cx);
             });
         }
         if let Some(session) = polled.projection {
+            self.session_catalog
+                .upsert_local_session(LocalSessionUpsert {
+                    session_id: session.key.session_id.clone(),
+                    workspace_id: Some(session.key.worktree.project.project_id.clone()),
+                    title: (!session.title.is_empty()).then(|| session.title.clone()),
+                    running: Some(session.execution == ExecutionState::Running),
+                    cwd: Some(session.key.worktree.worktree_id.clone()),
+                    host_id: Some(session.key.worktree.project.host_id.clone()),
+                    ..LocalSessionUpsert::default()
+                });
             let mut projection = self.projection.clone();
             if let Some(previous) = projection
                 .sessions
@@ -767,6 +1889,7 @@ impl Workbench {
                 projection.sessions.push(session);
             }
             self.status_notice = None;
+            self.startup_recovery = None;
             self.replace_projection(projection, Some(key), window, cx);
             if polled.reconnected_online {
                 self.resume_expanded_job_follow_if_needed(key, cx);
@@ -774,6 +1897,12 @@ impl Workbench {
             if following_project {
                 self.project_opened(key.clone(), window, cx);
             }
+            if self.pending_catalog_select.as_deref() == Some(key.session_id.as_str()) {
+                self.pending_catalog_select = None;
+                self.open_session(key.clone(), window, cx);
+            }
+        } else if polled.recovery_changed {
+            cx.notify();
         }
         if self
             .current_projection()
@@ -781,8 +1910,27 @@ impl Workbench {
         {
             self.show_current_host_notices(cx);
         }
-        if let Some(attempt) = polled.reconnect_attempt {
-            self.schedule_reconnect(key, attempt, window, cx);
+        match polled.reconnect_action {
+            Some(ReconnectAction::Backoff { attempt }) => {
+                self.schedule_reconnect(key, attempt, window, cx);
+            }
+            Some(ReconnectAction::Rediscover {
+                observed_revision,
+                attempt,
+                force_probe,
+                immediate,
+            }) => {
+                self.schedule_rediscover(
+                    key,
+                    observed_revision,
+                    attempt,
+                    force_probe,
+                    immediate,
+                    window,
+                    cx,
+                );
+            }
+            None => {}
         }
     }
 
@@ -796,11 +1944,16 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let mut reconnect_attempt = 0;
+        let mut recovery = None;
+        let mut close_handled = false;
         let polled = self.poll_session_bridge(
             key,
             false,
             bridge,
             active_connection,
+            0,
+            &mut recovery,
+            &mut close_handled,
             false,
             &mut reconnect_attempt,
         );
@@ -826,25 +1979,61 @@ impl Workbench {
                 !initial && !following_project,
                 &mut active.bridge,
                 &mut active.connection,
+                active.observed_revision,
+                &mut active.recovery,
+                &mut active.close_handled,
                 active.reconnect.is_some(),
                 &mut active.reconnect_attempt,
             );
             if (initial || following_project) && active.bridge.has_terminated() {
-                let reason = active.bridge.take_notices().join("\n");
+                let disposition = active.bridge.close_disposition();
+                let close_message = active.bridge.close_message().map(str::to_owned);
+                let project_title = active.bridge.project_title().to_owned();
+                let observed_revision = active.observed_revision;
+                let notices = active.bridge.take_notices().join("\n");
                 sessions.remove(key);
                 drop(sessions);
-                self.note_host_connection(host.connection(), cx);
-                let reason = if reason.is_empty() {
-                    "The Session connection closed before its first snapshot."
-                } else {
-                    &reason
-                };
+                self.active_session_lru.remove(&key.session_id);
+                let pending_catalog =
+                    self.pending_catalog_select.as_deref() == Some(key.session_id.as_str());
+                if pending_catalog {
+                    self.pending_catalog_select = None;
+                }
+                let connection = host.connection();
+                self.note_host_connection(connection, cx);
+                let reason = close_message
+                    .filter(|msg| !msg.is_empty())
+                    .or_else(|| (!notices.is_empty()).then_some(notices))
+                    .unwrap_or_else(|| {
+                        "The Session connection closed before its first snapshot.".to_owned()
+                    });
                 if following_project {
-                    self.project_open_failed(reason, cx);
+                    self.project_open_failed(&reason, cx);
+                } else if pending_catalog && !self.projection.sessions.is_empty() {
+                    self.set_catalog_notice(
+                        Some(
+                            bounded_status(format!("Could not open session: {reason}")).to_string(),
+                        ),
+                        cx,
+                    );
                 } else {
+                    let terminal =
+                        matches!(disposition, Some(TransportErrorDisposition::Terminal(_)));
+                    let needs_rediscover =
+                        matches!(disposition, Some(TransportErrorDisposition::RediscoverHost));
                     self.status_notice = Some(bounded_status(format!(
                         "Local Host Session failed: {reason}"
                     )));
+                    self.startup_recovery = Some(StartupRecoveryState {
+                        message: bounded_status(reason),
+                        terminal,
+                        target: StartupRecoveryTarget::InitialSession {
+                            key: key.clone(),
+                            project_title,
+                            observed_revision,
+                            needs_rediscover,
+                        },
+                    });
                     self.navigation.update(cx, |_, cx| cx.notify());
                     cx.notify();
                 }
@@ -853,9 +2042,85 @@ impl Workbench {
             polled
         };
         if polled.host_connection.is_some() {
-            self.note_host_connection(host.connection(), cx);
+            let connection = host.connection();
+            self.note_host_connection(connection, cx);
         }
         self.apply_polled_bridge(key, following_project, polled, window, cx);
+    }
+
+    /// Request one older durable history page for `key` off the UI thread.
+    ///
+    /// Deduplicates concurrent requests via `HostSessionBridge::begin_older_page_request`
+    /// and discards stale replies if the Session reconnects or closes in flight.
+    pub(super) fn load_older_history(
+        &mut self,
+        key: &SessionKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        #[cfg(test)]
+        if self.host.is_none() {
+            if let Some(handler) = self.load_older_handler_override.clone() {
+                return handler(key.clone());
+            }
+            return false;
+        }
+        let Some(host) = self.host.as_ref() else {
+            return false;
+        };
+        let request = {
+            let mut sessions = host.sessions.borrow_mut();
+            let Some(active) = sessions.get_mut(key) else {
+                return false;
+            };
+            let Some(ticket) = active.bridge.begin_older_page_request() else {
+                return false;
+            };
+            match active
+                .transport
+                .request_page(ticket.through_seq, Some(ticket.before_seq))
+            {
+                Ok(receiver) => Ok((ticket, receiver)),
+                Err(error) => {
+                    active.bridge.finish_older_page_request(ticket, Err(error));
+                    Err(())
+                }
+            }
+        };
+        // Publish `loading_older` (or immediate enqueue failure) to Timeline right away.
+        self.drain_session(key, window, cx);
+        let Ok((ticket, receiver)) = request else {
+            return false;
+        };
+        let task_key = key.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = await_older_page_reply(receiver, cx.background_executor()).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let applied = {
+                    let Some(host) = this.host.as_ref() else {
+                        return;
+                    };
+                    let mut sessions = host.sessions.borrow_mut();
+                    let Some(active) = sessions.get_mut(&task_key) else {
+                        return;
+                    };
+                    let applied = active.bridge.finish_older_page_request(ticket, result);
+                    if applied {
+                        active.older_page_task = None;
+                    }
+                    applied
+                };
+                if applied {
+                    this.drain_session(&task_key, window, cx);
+                }
+            });
+        });
+        if let Some(host) = self.host.as_ref()
+            && let Some(active) = host.sessions.borrow_mut().get_mut(key)
+        {
+            active.older_page_task = Some(task);
+        }
+        true
     }
 
     pub(super) fn show_current_host_notices(&self, cx: &mut Context<Self>) {
@@ -1055,5 +2320,653 @@ impl Workbench {
             move |client| client.discover_models(&settings_ns, &request),
             cx,
         )
+    }
+
+    /// Snapshot of the Host-observed queue for `key` from `session/observeState`.
+    pub(super) fn host_queue_for(&self, key: &SessionKey) -> Vec<SessionQueuedItem> {
+        let Some(host) = &self.host else {
+            return Vec::new();
+        };
+        let sessions = host.sessions.borrow();
+        sessions
+            .get(key)
+            .map_or_default(|active| active.bridge.host_queue().to_vec())
+    }
+
+    /// Whether `key` is in the paused Host queue state (`active && !running && !queue.is_empty()`).
+    pub(super) fn host_queue_paused_for(&self, key: &SessionKey) -> bool {
+        let Some(host) = &self.host else {
+            return false;
+        };
+        let sessions = host.sessions.borrow();
+        sessions
+            .get(key)
+            .is_some_and(|active| active.bridge.host_queue_paused())
+    }
+
+    /// Update the shared Session model selection via `session/selectModel`.
+    #[allow(dead_code)] // Direct Host helper retained alongside SessionIntent::SelectModel.
+    pub(super) fn select_session_model(
+        &self,
+        key: &SessionKey,
+        selection: ModelSelection,
+    ) -> EffectResult {
+        let Some(host) = &self.host else {
+            return EffectResult::Unavailable;
+        };
+        let mut sessions = host.sessions.borrow_mut();
+        let Some(active) = sessions.get_mut(key) else {
+            return EffectResult::Unavailable;
+        };
+        active.bridge.select_model(selection)
+    }
+
+    /// Submit a prompt via native `session/prompt` (`Queue` or `Steer`).
+    #[allow(dead_code)] // Direct Host helper retained alongside SessionIntent::Send.
+    pub(super) fn submit_session_prompt(
+        &self,
+        key: &SessionKey,
+        request_id: String,
+        text: String,
+        mode: PromptMode,
+    ) -> EffectResult {
+        let Some(host) = &self.host else {
+            return EffectResult::Unavailable;
+        };
+        let mut sessions = host.sessions.borrow_mut();
+        let Some(active) = sessions.get_mut(key) else {
+            return EffectResult::Unavailable;
+        };
+        active.bridge.prompt_with_mode(request_id, text, mode)
+    }
+
+    /// Mutate one pending Host queue item via `session/updateQueue`.
+    #[allow(dead_code)] // Direct Host helper retained alongside SessionIntent queue variants.
+    pub(super) fn update_session_queue(
+        &self,
+        key: &SessionKey,
+        item_id: String,
+        action: QueueUpdateAction,
+    ) -> EffectResult {
+        let Some(host) = &self.host else {
+            return EffectResult::Unavailable;
+        };
+        let mut sessions = host.sessions.borrow_mut();
+        let Some(active) = sessions.get_mut(key) else {
+            return EffectResult::Unavailable;
+        };
+        active.bridge.update_queue(item_id, action)
+    }
+
+    fn drain_catalog_events(
+        &mut self,
+        events: &Rc<RefCell<mpsc::Receiver<CatalogStreamEvent>>>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        let mut receiver = events.borrow_mut();
+        while let Ok(event) = receiver.try_recv() {
+            match event {
+                CatalogStreamEvent::SessionList(list) => {
+                    self.session_catalog.apply_session_list(list);
+                }
+                CatalogStreamEvent::Workspace(event) => {
+                    self.session_catalog.apply_workspace_event(event);
+                }
+                CatalogStreamEvent::Control(event) => {
+                    self.session_catalog.apply_control_event(event);
+                }
+                CatalogStreamEvent::HostRediscovered {
+                    ownership,
+                    revision,
+                } => {
+                    self.apply_catalog_host_rediscovered(ownership, revision);
+                }
+            }
+            changed = true;
+        }
+        drop(receiver);
+        if changed {
+            self.navigation.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    fn apply_catalog_host_rediscovered(&mut self, ownership: LocalHostOwnership, revision: u64) {
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        if let Some(worker) = host.catalog.borrow_mut().as_mut() {
+            worker.revision = worker.revision.max(revision);
+        }
+        let connection = if host.sessions.borrow().is_empty()
+            || self.host_access.is_some_and(HostAccessState::is_connected)
+        {
+            ConnectionState::Online
+        } else {
+            host.connection()
+        };
+        let next = Some(HostAccessState::with_ownership(ownership, connection));
+        if self.host_access != next {
+            self.host_access = next;
+        }
+    }
+
+    #[allow(dead_code)] // Consumed by T5b-2 sidebar search input (navigation.rs).
+    pub(super) fn set_catalog_query(&mut self, query: String, cx: &mut Context<Self>) {
+        let trimmed = query.trim().to_owned();
+        self.catalog_filter.query = query;
+        self.catalog_search_generation = self.catalog_search_generation.wrapping_add(1);
+        let generation = self.catalog_search_generation;
+        if trimmed.is_empty() {
+            self.catalog_search_task = None;
+            self.session_catalog.search_overlay_mut().clear();
+            self.navigation.update(cx, |_, cx| cx.notify());
+            cx.notify();
+            return;
+        }
+        self.session_catalog
+            .search_overlay_mut()
+            .begin_search(trimmed.clone());
+        let Some(client) = self.host.as_ref().map(ActiveHost::client) else {
+            self.catalog_search_task = None;
+            self.session_catalog
+                .search_overlay_mut()
+                .apply_error(&trimmed, "Host is offline.");
+            self.navigation.update(cx, |_, cx| cx.notify());
+            cx.notify();
+            return;
+        };
+        let query_for_rpc = trimmed.clone();
+        self.catalog_search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(CATALOG_SEARCH_DEBOUNCE)
+                .await;
+            let rpc_query = query_for_rpc.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.search_sessions(&rpc_query) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.catalog_search_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(search_result) => {
+                        this.session_catalog
+                            .search_overlay_mut()
+                            .apply_result(&query_for_rpc, search_result);
+                    }
+                    Err(error) => {
+                        let message = format_catalog_rpc_error("search sessions", &error);
+                        this.session_catalog
+                            .search_overlay_mut()
+                            .apply_error(&query_for_rpc, message);
+                    }
+                }
+                this.navigation.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            });
+        }));
+        self.navigation.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    #[allow(dead_code)] // Consumed by T5b-2 sidebar archive toggle (navigation.rs).
+    pub(super) fn toggle_catalog_archived(&mut self, cx: &mut Context<Self>) {
+        self.catalog_filter.include_archived = !self.catalog_filter.include_archived;
+        self.navigation.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    #[allow(dead_code)] // Consumed by T5b-2 sidebar session list (navigation.rs).
+    pub(super) fn open_or_attach_catalog_session(
+        &mut self,
+        session_id: String,
+        workspace_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing_key) = self.attached_session_key(&session_id) {
+            self.active_session_lru.touch(&session_id);
+            self.catalog_notice = None;
+            if self.projection.session(&existing_key).is_some() {
+                self.pending_catalog_select = None;
+                let window_handle = self.window_handle;
+                let weak = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        if let Some(workbench) = weak.upgrade() {
+                            workbench.update(cx, |this, cx| {
+                                this.open_session(existing_key, window, cx);
+                            });
+                        }
+                    });
+                });
+            } else {
+                self.pending_catalog_select = Some(session_id);
+            }
+            self.navigation.update(cx, |_, cx| cx.notify());
+            cx.notify();
+            return;
+        }
+
+        if self.host.is_none() {
+            if let Some(existing_key) = self
+                .projection
+                .sessions
+                .iter()
+                .find(|session| session.key.session_id == session_id)
+                .map(|session| session.key.clone())
+            {
+                self.active_session_lru.touch(&session_id);
+                let window_handle = self.window_handle;
+                let weak = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        if let Some(workbench) = weak.upgrade() {
+                            workbench.update(cx, |this, cx| {
+                                this.open_session(existing_key, window, cx);
+                            });
+                        }
+                    });
+                });
+            } else {
+                self.set_catalog_notice(
+                    Some("Host is offline. Reconnect to open historical sessions.".to_owned()),
+                    cx,
+                );
+            }
+            return;
+        }
+
+        if !self.has_active_session_capacity() {
+            self.set_catalog_notice(Some(Self::active_session_cap_notice()), cx);
+            return;
+        }
+
+        let (key, project_title) = self.resolve_catalog_session_target(&session_id, workspace_id);
+        self.pending_catalog_select = Some(session_id);
+        self.catalog_notice = None;
+        let window_handle = self.window_handle;
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = window_handle.update(cx, |_, window, cx| {
+                if let Some(workbench) = weak.upgrade() {
+                    workbench.update(cx, |this, cx| {
+                        this.finish_catalog_attach_in_window(&key, &project_title, window, cx);
+                    });
+                }
+            });
+        });
+        self.navigation.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    fn attached_session_key(&self, session_id: &str) -> Option<SessionKey> {
+        self.host.as_ref().and_then(|host| {
+            host.sessions
+                .borrow()
+                .keys()
+                .find(|key| key.session_id == session_id)
+                .cloned()
+        })
+    }
+
+    fn evict_active_session_by_id(&mut self, session_id: &str) -> bool {
+        let Some(host) = self.host.as_ref() else {
+            return false;
+        };
+        let key = host
+            .sessions
+            .borrow()
+            .keys()
+            .find(|key| key.session_id == session_id)
+            .cloned();
+        let removed = key.and_then(|key| host.sessions.borrow_mut().remove(&key));
+        self.active_session_lru.remove(session_id);
+        if removed.is_some() {
+            drop(removed);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_catalog_attach_in_window(
+        &mut self,
+        key: &SessionKey,
+        project_title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing_key) = self.attached_session_key(&key.session_id) {
+            self.active_session_lru.touch(&key.session_id);
+            if self.projection.session(&existing_key).is_some() {
+                self.pending_catalog_select = None;
+                self.open_session(existing_key, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if let Err(reason) = self.admit_active_session_capacity(&key.session_id, window, cx) {
+            if self.pending_catalog_select.as_deref() == Some(key.session_id.as_str()) {
+                self.pending_catalog_select = None;
+            }
+            self.set_catalog_notice(Some(reason), cx);
+            return;
+        }
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        let needs_follow = host
+            .sessions
+            .borrow()
+            .get(key)
+            .is_none_or(|active| active.bridge.has_terminated());
+        if needs_follow {
+            let generation = self
+                .projection
+                .session(key)
+                .map_or(0, |session| session.generation);
+            host.follow(project_title, key.clone(), generation, 0, None, window, cx);
+        }
+        self.active_session_lru.touch(&key.session_id);
+        self.drain_session(key, window, cx);
+        cx.notify();
+    }
+
+    fn resolve_catalog_session_target(
+        &self,
+        session_id: &str,
+        workspace_id: Option<String>,
+    ) -> (SessionKey, String) {
+        if let Some(existing) = self
+            .projection
+            .sessions
+            .iter()
+            .find(|session| session.key.session_id == session_id)
+        {
+            return (existing.key.clone(), existing.project_title.clone());
+        }
+        let resolved_ws =
+            workspace_id.or_else(|| self.session_catalog.workspace_id_for_session(session_id));
+        if let Some(ws_id) = resolved_ws.as_deref()
+            && let Some((title, path)) = self.session_catalog.workspace_metadata(ws_id)
+        {
+            let key = SessionKey::new(
+                WorktreeKey::new(ProjectKey::new("local", ws_id), path),
+                session_id,
+            );
+            return (key, title.to_owned());
+        }
+        let (fallback_ws_id, fallback_path, fallback_title) = if let Some(host) = self.host.as_ref()
+        {
+            let project = host.local.project();
+            (
+                resolved_ws.unwrap_or_else(|| project.project_id.clone()),
+                self.session_catalog
+                    .session_metadata(session_id)
+                    .and_then(|(_, cwd)| cwd.map(str::to_owned))
+                    .unwrap_or_else(|| project.path.clone()),
+                project.title.clone(),
+            )
+        } else {
+            let path = self
+                .session_catalog
+                .session_metadata(session_id)
+                .and_then(|(_, cwd)| cwd.map(str::to_owned))
+                .unwrap_or_else(|| "workspace".to_owned());
+            (
+                resolved_ws.unwrap_or_else(|| "unassigned".to_owned()),
+                path,
+                "Workspace".to_owned(),
+            )
+        };
+        let key = SessionKey::new(
+            WorktreeKey::new(ProjectKey::new("local", fallback_ws_id), fallback_path),
+            session_id,
+        );
+        (key, fallback_title)
+    }
+
+    #[allow(dead_code)] // Consumed by T5b-2 sidebar workspace actions (navigation.rs).
+    pub(super) fn create_workspace_session(
+        &mut self,
+        workspace_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.host.as_ref().map(ActiveHost::client) else {
+            self.set_catalog_notice(
+                Some("Host is offline. Reconnect to create a session.".to_owned()),
+                cx,
+            );
+            return;
+        };
+        let target_workspace = workspace_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.create_session(&workspace_id) })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(session_id) => {
+                    let cwd = this
+                        .session_catalog
+                        .workspace_metadata(&target_workspace)
+                        .map(|(_, path)| path.to_owned());
+                    this.session_catalog
+                        .upsert_local_session(LocalSessionUpsert {
+                            session_id: session_id.clone(),
+                            workspace_id: Some(target_workspace.clone()),
+                            cwd,
+                            host_id: Some("local".to_owned()),
+                            ..LocalSessionUpsert::default()
+                        });
+                    this.open_or_attach_catalog_session(session_id, Some(target_workspace), cx);
+                    if this.catalog_notice.is_none() {
+                        this.set_catalog_notice(Some("Created session.".to_owned()), cx);
+                    }
+                }
+                Err(error) => {
+                    this.set_catalog_notice(
+                        Some(format_catalog_rpc_error("create session", &error)),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[allow(dead_code)] // Consumed by T5b-2 sidebar session actions (navigation.rs).
+    pub(super) fn archive_catalog_session(
+        &mut self,
+        session_id: String,
+        stop_activity: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.host.as_ref().map(ActiveHost::client) else {
+            self.set_catalog_notice(
+                Some("Host is offline. Reconnect to archive sessions.".to_owned()),
+                cx,
+            );
+            return;
+        };
+        let target_id = session_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.archive_session(&session_id, stop_activity) })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.session_catalog.set_session_archived(&target_id, true);
+                    this.set_catalog_notice(Some("Archived session.".to_owned()), cx);
+                }
+                Err(error) => {
+                    this.set_catalog_notice(
+                        Some(format_catalog_rpc_error("archive session", &error)),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[allow(dead_code)] // Consumed by T5b-2 sidebar session actions (navigation.rs).
+    pub(super) fn unarchive_catalog_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.host.as_ref().map(ActiveHost::client) else {
+            self.set_catalog_notice(
+                Some("Host is offline. Reconnect to restore sessions.".to_owned()),
+                cx,
+            );
+            return;
+        };
+        let target_id = session_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.unarchive_session(&session_id) })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.session_catalog.set_session_archived(&target_id, false);
+                    this.set_catalog_notice(Some("Restored session.".to_owned()), cx);
+                }
+                Err(error) => {
+                    this.set_catalog_notice(
+                        Some(format_catalog_rpc_error("restore session", &error)),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[allow(dead_code)] // Consumed by T5b-2 sidebar session actions (navigation.rs).
+    pub(super) fn toggle_pin_catalog_session(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.host.as_ref().map(ActiveHost::client) else {
+            self.set_catalog_notice(
+                Some("Host is offline. Reconnect to update pinned sessions.".to_owned()),
+                cx,
+            );
+            return;
+        };
+        let currently_pinned = self.session_catalog.is_pinned(&session_id);
+        let target_id = session_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if currently_pinned {
+                        client.unpin_session(&session_id)
+                    } else {
+                        client.pin_session(&session_id)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    let next_pinned = !currently_pinned;
+                    this.session_catalog
+                        .set_session_pinned(&target_id, next_pinned);
+                    let receipt = if next_pinned {
+                        "Pinned session."
+                    } else {
+                        "Unpinned session."
+                    };
+                    this.set_catalog_notice(Some(receipt.to_owned()), cx);
+                }
+                Err(error) => {
+                    let action = if currently_pinned {
+                        "unpin session"
+                    } else {
+                        "pin session"
+                    };
+                    this.set_catalog_notice(Some(format_catalog_rpc_error(action, &error)), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[allow(dead_code)] // Consumed by T5b-2 sidebar & timeline fork actions.
+    pub(super) fn fork_catalog_session(
+        &mut self,
+        session_id: String,
+        at_seq: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.host.as_ref().map(ActiveHost::client) else {
+            self.set_catalog_notice(
+                Some("Host is offline. Reconnect to fork sessions.".to_owned()),
+                cx,
+            );
+            return;
+        };
+        let source_id = session_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.fork_session(&session_id, at_seq, None) })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(SessionForkResult {
+                    session_id: forked_id,
+                }) => {
+                    let workspace_id = this.session_catalog.workspace_id_for_session(&source_id);
+                    this.session_catalog.note_forked_session(
+                        &source_id,
+                        forked_id.clone(),
+                        None,
+                        None,
+                    );
+                    this.open_or_attach_catalog_session(forked_id, workspace_id, cx);
+                    if this.catalog_notice.is_none() {
+                        this.set_catalog_notice(Some("Forked session.".to_owned()), cx);
+                    }
+                }
+                Err(error) => {
+                    this.set_catalog_notice(
+                        Some(format_catalog_rpc_error("fork session", &error)),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+fn format_catalog_rpc_error(action: &str, error: &HostConfigError) -> String {
+    match error {
+        HostConfigError::Offline { .. } => {
+            format!("Host is offline. Reconnect to {action}.")
+        }
+        HostConfigError::ReadOnly { message, .. } => {
+            bounded_status(format!("Cannot {action}: {message}")).to_string()
+        }
+        HostConfigError::Client { source, .. } => match source.as_ref() {
+            ClientError::Remote { code, message, .. } => match code.as_str() {
+                "workspace/session-active" => {
+                    "Session is still active. Stop its activity before archiving.".to_owned()
+                }
+                "session/migration-required" => {
+                    "Session format migration is required before forking.".to_owned()
+                }
+                "session/not-found" | "session/disposed" => {
+                    "Session is no longer available on this Host.".to_owned()
+                }
+                _ => bounded_status(format!("Could not {action}: {message}")).to_string(),
+            },
+            other => bounded_status(format!("Could not {action}: {other}")).to_string(),
+        },
+        other => bounded_status(format!("Could not {action}: {other}")).to_string(),
     }
 }

@@ -1,12 +1,10 @@
 diff --git a/crates/metis/src/workbench/session/composer.rs b/crates/metis/src/workbench/session/composer.rs
-index 50739e6..99b416c 100644
 --- a/crates/metis/src/workbench/session/composer.rs
 +++ b/crates/metis/src/workbench/session/composer.rs
-@@ -772,6 +772,7 @@ impl Composer {
-     }
- 
-     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+@@ -2051,5 +2051,6 @@ impl Render for Composer {
+     #[allow(clippy::too_many_lines)] // The single native Composer surface stays together.
+     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 +        let bad_color = rgb(0x00ff_0000);
-         let selection = self.current_selection().cloned();
-         let Some(state) = self.states.get_mut(&self.session) else {
-             return;
+         let tokens = self
+             .parent
+             .upgrade()

@@ -316,7 +316,7 @@ fn prompt_approval_and_failure_round_trip_through_real_host() {
     commands
         .try_send(TransportCommand::Prompt {
             request_id: "metis-transport-test-prompt-1".to_owned(),
-            selection: None,
+            mode: metis::client::PromptMode::Queue,
             text: "METIS_TEST_APPROVAL verify the working directory".to_owned(),
         })
         .expect("record prompt intent");
@@ -448,7 +448,7 @@ fn close_and_join_finishes_without_draining_events() {
         .commands()
         .try_send(TransportCommand::Prompt {
             request_id: "metis-transport-test-prompt-close".to_owned(),
-            selection: None,
+            mode: metis::client::PromptMode::Queue,
             text: "METIS_TEST_APPROVAL keep events flowing".to_owned(),
         })
         .expect("record prompt intent");
