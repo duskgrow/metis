@@ -196,6 +196,27 @@ impl ClientError {
         }
     }
 
+    /// Whether this error indicates that the Host does not expose or support the
+    /// requested endpoint or capability (for example, on an older or heterogeneous Host).
+    #[must_use]
+    pub fn is_endpoint_unsupported(&self) -> bool {
+        match self {
+            Self::HttpStatus { status } => {
+                *status == StatusCode::NOT_FOUND || *status == StatusCode::NOT_IMPLEMENTED
+            }
+            Self::Remote { code, .. } => matches!(
+                code.as_str(),
+                "gateway/not-found"
+                    | "gateway/invocation-unavailable"
+                    | "gateway/service-unavailable"
+                    | "gateway/method-unavailable"
+                    | "gateway/definition-unavailable"
+                    | "session/projections-unavailable"
+            ),
+            _ => false,
+        }
+    }
+
     /// Concise, user-actionable description suitable for status notices without
     /// exposing raw internal transport or protocol dumps.
     #[must_use]
@@ -737,11 +758,49 @@ pub struct SessionProjectionBaseline {
     pub values: HashMap<String, Value>,
 }
 
-/// One changed projection key/value entry inside a `session/control` projection update.
+/// Complete projection snapshot returned by the unary `session/projections` RPC.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionProjections {
+    /// Exact projections for a live or observed durable Session at `as_of_seq`.
+    Sequenced(SessionProjectionBaseline),
+    /// Cached projection hints for a Session awaiting durable storage migration.
+    MigrationRequired { values: HashMap<String, Value> },
+}
+
+impl SessionProjections {
+    /// Sequence cursor of this snapshot when it is in the Session's live sequence space.
+    #[must_use]
+    pub const fn as_of_seq(&self) -> Option<i64> {
+        match self {
+            Self::Sequenced(baseline) => Some(baseline.as_of_seq),
+            Self::MigrationRequired { .. } => None,
+        }
+    }
+
+    /// Keyed projection values carried by this snapshot.
+    #[must_use]
+    pub const fn values(&self) -> &HashMap<String, Value> {
+        match self {
+            Self::Sequenced(baseline) => &baseline.values,
+            Self::MigrationRequired { values } => values,
+        }
+    }
+}
+
+/// One changed projection key/value entry inside a projection update.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionProjectionChange {
     pub key: String,
     pub val: Value,
+}
+
+/// One incremental projection update frame from `session/observeProjections`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionProjectionUpdate {
+    /// Committed event sequence that caused every listed change.
+    pub seq: i64,
+    /// Client-visible projection keys whose value changed at `seq`.
+    pub changes: Vec<SessionProjectionChange>,
 }
 
 /// One frame from the Host-wide `session/control` stream.
@@ -1041,6 +1100,31 @@ impl SessionObserveStateStream {
     pub async fn next(&mut self) -> ClientResult<Option<SessionStateSnapshot>> {
         match self.stream.next().await? {
             Some(value) => parse_session_state_snapshot(&value).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Cancel this logical stream. Dropping the handle has the same effect.
+    pub fn cancel(&mut self) {
+        self.stream.cancel();
+    }
+}
+
+/// Typed wrapper over the `session/observeProjections` logical stream.
+///
+/// [`DshClient::observe_projections`] consumes and verifies the opening
+/// `{ "type": "ready" }` frame before returning this handle, so every item
+/// yielded by [`Self::next`] is an incremental [`SessionProjectionUpdate`].
+pub struct SessionObserveProjectionsStream {
+    stream: DshStream,
+}
+
+impl SessionObserveProjectionsStream {
+    /// Read and parse the next `session/observeProjections` update frame.
+    /// `Ok(None)` is a Host `end` frame.
+    pub async fn next(&mut self) -> ClientResult<Option<SessionProjectionUpdate>> {
+        match self.stream.next().await? {
+            Some(value) => parse_session_projection_update(&value).map(Some),
             None => Ok(None),
         }
     }
@@ -1603,6 +1687,44 @@ impl DshClient {
         };
         parse_session_state_snapshot(opening)?;
         Ok(SessionObserveStateStream { stream })
+    }
+
+    /// Read the current projection snapshot for `session_id` (`session/projections`).
+    ///
+    /// Returns `Ok(None)` when the Host responds with `null` (Session not found).
+    pub async fn session_projections(
+        &self,
+        session_id: &str,
+    ) -> ClientResult<Option<SessionProjections>> {
+        let value = self
+            .rpc(
+                "session/projections",
+                json!({ "request": { "sessionId": session_id } }),
+            )
+            .await?;
+        parse_session_projections(&value)
+    }
+
+    /// Open `session/observeProjections` and consume its opening `{ "type": "ready" }` frame.
+    ///
+    /// Returning `Ok` proves the Host has registered its projection listener, so a
+    /// subsequent [`Self::session_projections`] call cannot miss updates emitted
+    /// after that snapshot cut.
+    pub async fn observe_projections(
+        &self,
+        session_id: &str,
+    ) -> ClientResult<SessionObserveProjectionsStream> {
+        let mut stream = self
+            .open_stream(
+                "session/observeProjections",
+                json!({ "request": { "sessionId": session_id } }),
+            )
+            .await?;
+        let ready = stream.opening.take().ok_or(ClientError::Protocol(
+            "session/observeProjections did not open with a ready frame",
+        ))?;
+        parse_observe_projections_ready(&ready)?;
+        Ok(SessionObserveProjectionsStream { stream })
     }
 
     /// Rename a Session and wait for the Host to commit the title event.
@@ -3240,19 +3362,117 @@ fn parse_session_fork(value: &Value) -> ClientResult<SessionForkResult> {
     Ok(SessionForkResult { session_id })
 }
 
+/// Parse a `{ asOfSeq, values }` projection baseline block inside `session/control`.
 fn parse_session_projection_baseline(value: &Value) -> ClientResult<SessionProjectionBaseline> {
     let object = value.as_object().ok_or(ClientError::Protocol(
-        "session/control projection baseline must be an object",
+        "session projection baseline must be an object",
     ))?;
     let as_of_seq = parse_session_seq_cursor(
         object.get("asOfSeq"),
-        "session/control projection baseline had invalid asOfSeq",
+        "session projection baseline had invalid asOfSeq",
     )?;
     let values = parse_projection_values_map(
         object.get("values"),
-        "session/control projection baseline omitted values",
+        "session projection baseline omitted values",
     )?;
     Ok(SessionProjectionBaseline { as_of_seq, values })
+}
+
+fn parse_session_projections(value: &Value) -> ClientResult<Option<SessionProjections>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "session/projections response must be an object or null",
+    ))?;
+    match object.get("kind").and_then(Value::as_str) {
+        Some("sequenced") => {
+            let as_of_seq = parse_session_seq_cursor(
+                object.get("asOfSeq"),
+                "session/projections had invalid asOfSeq",
+            )?;
+            let values = parse_projection_values_map(
+                object.get("values"),
+                "session/projections omitted values object",
+            )?;
+            Ok(Some(SessionProjections::Sequenced(
+                SessionProjectionBaseline { as_of_seq, values },
+            )))
+        }
+        Some("migration-required") => {
+            let values = parse_projection_values_map(
+                object.get("values"),
+                "session/projections omitted values object",
+            )?;
+            Ok(Some(SessionProjections::MigrationRequired { values }))
+        }
+        _ => Err(ClientError::Protocol(
+            "session/projections response had invalid kind",
+        )),
+    }
+}
+
+fn parse_observe_projections_ready(value: &Value) -> ClientResult<()> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "session/observeProjections opening frame must be an object",
+    ))?;
+    if object.get("type").and_then(Value::as_str) != Some("ready") {
+        return Err(ClientError::Protocol(
+            "session/observeProjections did not open with a ready frame",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_projection_changes(
+    value: Option<&Value>,
+    missing_changes: &'static str,
+    invalid_item: &'static str,
+    missing_key: &'static str,
+    missing_val: &'static str,
+) -> ClientResult<Vec<SessionProjectionChange>> {
+    value
+        .and_then(Value::as_array)
+        .ok_or(ClientError::Protocol(missing_changes))?
+        .iter()
+        .map(|change| {
+            let change_object = change
+                .as_object()
+                .ok_or(ClientError::Protocol(invalid_item))?;
+            let key = required_string_with_message(change, "key", missing_key)?;
+            let val = change_object
+                .get("val")
+                .cloned()
+                .ok_or(ClientError::Protocol(missing_val))?;
+            Ok(SessionProjectionChange { key, val })
+        })
+        .collect()
+}
+
+fn parse_session_projection_update(value: &Value) -> ClientResult<SessionProjectionUpdate> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "session/observeProjections frame must be an object",
+    ))?;
+    if object.get("type").and_then(Value::as_str) != Some("projection") {
+        return Err(ClientError::Protocol(
+            "session/observeProjections frame had unexpected type",
+        ));
+    }
+    let seq = object
+        .get("seq")
+        .and_then(Value::as_i64)
+        .filter(|seq| *seq >= 0)
+        .ok_or(ClientError::Protocol(
+            "session/observeProjections frame had invalid seq",
+        ))?;
+    let changes = parse_projection_changes(
+        object.get("changes"),
+        "session/observeProjections frame omitted changes array",
+        "session/observeProjections change must be an object",
+        "session/observeProjections change omitted key",
+        "session/observeProjections change omitted val",
+    )?;
+    Ok(SessionProjectionUpdate { seq, changes })
 }
 
 fn parse_session_control_event(value: &Value) -> ClientResult<SessionControlEvent> {
@@ -3301,31 +3521,13 @@ fn parse_session_control_event(value: &Value) -> ClientResult<SessionControlEven
                 .ok_or(ClientError::Protocol(
                     "session/control projection had invalid seq",
                 ))?;
-            let changes = object
-                .get("changes")
-                .and_then(Value::as_array)
-                .ok_or(ClientError::Protocol(
-                    "session/control projection omitted changes array",
-                ))?
-                .iter()
-                .map(|change| {
-                    let change_object = change.as_object().ok_or(ClientError::Protocol(
-                        "session/control projection change must be an object",
-                    ))?;
-                    let key = required_string_with_message(
-                        change,
-                        "key",
-                        "session/control projection change omitted key",
-                    )?;
-                    let val = change_object
-                        .get("val")
-                        .cloned()
-                        .ok_or(ClientError::Protocol(
-                            "session/control projection change omitted val",
-                        ))?;
-                    Ok(SessionProjectionChange { key, val })
-                })
-                .collect::<ClientResult<Vec<_>>>()?;
+            let changes = parse_projection_changes(
+                object.get("changes"),
+                "session/control projection omitted changes array",
+                "session/control projection change must be an object",
+                "session/control projection change omitted key",
+                "session/control projection change omitted val",
+            )?;
             Ok(SessionControlEvent::Projection {
                 session_id,
                 seq,
@@ -7384,6 +7586,235 @@ mod tests {
                     Err(ClientError::Protocol(_))
                 ),
                 "expected protocol error for malformed session state snapshot: {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_projections_parses_sequenced_migration_required_null_and_rejects_malformed() {
+        assert_eq!(
+            parse_session_projections(&Value::Null).expect("parse null session/projections"),
+            None
+        );
+
+        let sequenced = parse_session_projections(&json!({
+            "kind": "sequenced",
+            "asOfSeq": 14,
+            "values": {
+                "tokenUsage": { "uncachedInputTokens": 120, "outputTokens": 45, "cacheReadTokens": 0, "cacheWriteTokens": 0 },
+                "permissions": { "currentValue": "auto" },
+                "title": null
+            }
+        }))
+        .expect("parse sequenced session/projections")
+        .expect("sequenced snapshot present");
+        assert_eq!(sequenced.as_of_seq(), Some(14));
+        assert_eq!(
+            sequenced.values().get("permissions"),
+            Some(&json!({ "currentValue": "auto" }))
+        );
+        assert_eq!(sequenced.values().get("title"), Some(&Value::Null));
+        assert!(matches!(sequenced, SessionProjections::Sequenced(_)));
+
+        let blank = parse_session_projections(&json!({
+            "kind": "sequenced",
+            "asOfSeq": -1,
+            "values": {}
+        }))
+        .expect("parse blank sequenced session/projections")
+        .expect("blank snapshot present");
+        assert_eq!(blank.as_of_seq(), Some(-1));
+        assert!(blank.values().is_empty());
+
+        let migration = parse_session_projections(&json!({
+            "kind": "migration-required",
+            "values": {
+                "title": "Legacy session"
+            }
+        }))
+        .expect("parse migration-required session/projections")
+        .expect("migration snapshot present");
+        assert_eq!(migration.as_of_seq(), None);
+        assert_eq!(
+            migration.values().get("title"),
+            Some(&json!("Legacy session"))
+        );
+        assert!(matches!(
+            migration,
+            SessionProjections::MigrationRequired { .. }
+        ));
+
+        for malformed in [
+            json!("not-an-object"),
+            json!(42),
+            json!({}),
+            json!({ "kind": "cached", "asOfSeq": 0, "values": {} }),
+            json!({ "kind": "sequenced", "asOfSeq": -2, "values": {} }),
+            json!({ "kind": "sequenced", "asOfSeq": 0 }),
+            json!({ "kind": "sequenced", "asOfSeq": 0, "values": [] }),
+            json!({ "kind": "migration-required" }),
+            json!({ "kind": "migration-required", "values": null }),
+        ] {
+            assert!(
+                matches!(
+                    parse_session_projections(&malformed),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for malformed session/projections: {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn observe_projections_parses_ready_and_updates_and_rejects_malformed() {
+        parse_observe_projections_ready(&json!({ "type": "ready" }))
+            .expect("parse observeProjections ready frame");
+
+        for malformed_ready in [
+            json!("ready"),
+            json!({}),
+            json!({ "type": "projection", "seq": 0, "changes": [] }),
+        ] {
+            assert!(
+                matches!(
+                    parse_observe_projections_ready(&malformed_ready),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for malformed observeProjections ready: {malformed_ready}"
+            );
+        }
+
+        let update = parse_session_projection_update(&json!({
+            "type": "projection",
+            "seq": 9,
+            "changes": [
+                { "key": "tokenUsage", "val": { "uncachedInputTokens": 12, "outputTokens": 8, "cacheReadTokens": 0, "cacheWriteTokens": 0 } },
+                { "key": "permissions", "val": { "currentValue": "auto" } },
+                { "key": "title", "val": null }
+            ]
+        }))
+        .expect("parse observeProjections update");
+        assert_eq!(
+            update,
+            SessionProjectionUpdate {
+                seq: 9,
+                changes: vec![
+                    SessionProjectionChange {
+                        key: "tokenUsage".into(),
+                        val: json!({
+                            "uncachedInputTokens": 12,
+                            "outputTokens": 8,
+                            "cacheReadTokens": 0,
+                            "cacheWriteTokens": 0
+                        }),
+                    },
+                    SessionProjectionChange {
+                        key: "permissions".into(),
+                        val: json!({ "currentValue": "auto" }),
+                    },
+                    SessionProjectionChange {
+                        key: "title".into(),
+                        val: Value::Null,
+                    },
+                ],
+            }
+        );
+
+        for malformed_update in [
+            json!("bad"),
+            json!({ "type": "ready" }),
+            json!({ "type": "projection", "seq": -1, "changes": [] }),
+            json!({ "type": "projection", "seq": 0 }),
+            json!({ "type": "projection", "seq": 0, "changes": ["not-object"] }),
+            json!({ "type": "projection", "seq": 0, "changes": [{ "key": "", "val": 1 }] }),
+            json!({ "type": "projection", "seq": 0, "changes": [{ "key": "tokenUsage" }] }),
+        ] {
+            assert!(
+                matches!(
+                    parse_session_projection_update(&malformed_update),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for malformed observeProjections update: {malformed_update}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_error_is_endpoint_unsupported_matches_heterogeneous_host_codes() {
+        for unsupported in [
+            ClientError::HttpStatus {
+                status: StatusCode::NOT_FOUND,
+            },
+            ClientError::HttpStatus {
+                status: StatusCode::NOT_IMPLEMENTED,
+            },
+            ClientError::Remote {
+                code: "gateway/not-found".into(),
+                message: "unknown endpoint".into(),
+                details: json!({}),
+            },
+            ClientError::Remote {
+                code: "gateway/invocation-unavailable".into(),
+                message: "invocation unavailable".into(),
+                details: json!({}),
+            },
+            ClientError::Remote {
+                code: "gateway/service-unavailable".into(),
+                message: "service unavailable".into(),
+                details: json!({}),
+            },
+            ClientError::Remote {
+                code: "gateway/method-unavailable".into(),
+                message: "method unavailable".into(),
+                details: json!({}),
+            },
+            ClientError::Remote {
+                code: "gateway/definition-unavailable".into(),
+                message: "definition unavailable".into(),
+                details: json!({}),
+            },
+            ClientError::Remote {
+                code: "session/projections-unavailable".into(),
+                message: "projections unavailable".into(),
+                details: json!({}),
+            },
+        ] {
+            assert!(
+                unsupported.is_endpoint_unsupported(),
+                "expected unsupported classification for {unsupported:?}"
+            );
+        }
+
+        for supported_or_other in [
+            ClientError::ConnectionClosed,
+            ClientError::Protocol("malformed"),
+            ClientError::HttpStatus {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+            },
+            ClientError::Remote {
+                code: "session/not-found".into(),
+                message: "missing".into(),
+                details: json!({}),
+            },
+            ClientError::Remote {
+                code: "gateway/lookup-not-found".into(),
+                message: "lookup not found".into(),
+                details: json!({}),
+            },
+            ClientError::Remote {
+                code: "gateway/internal".into(),
+                message: "internal".into(),
+                details: json!({}),
+            },
+            ClientError::Remote {
+                code: "gateway/unauthorized".into(),
+                message: "auth".into(),
+                details: json!({}),
+            },
+        ] {
+            assert!(
+                !supported_or_other.is_endpoint_unsupported(),
+                "did not expect unsupported classification for {supported_or_other:?}"
             );
         }
     }

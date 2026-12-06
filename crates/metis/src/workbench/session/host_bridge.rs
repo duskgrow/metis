@@ -10,7 +10,7 @@ use metis::{
         HostEvent, ModelCatalog, ModelSelection, PromptMode, QueueUpdateAction, SessionQueuedItem,
         SessionStateSnapshot, TerminalErrorKind, TransportErrorDisposition, UserQuestionOutcome,
     },
-    session_transport::{TransportCommand, TransportEvent},
+    session_transport::{ProjectionObserveState, TransportCommand, TransportEvent},
 };
 use tokio::sync::mpsc;
 
@@ -774,6 +774,9 @@ impl HostSessionBridge {
                 }
                 self.dirty = true;
             }
+            TransportEvent::ProjectionsSnapshot(_)
+            | TransportEvent::ProjectionUpdated(_)
+            | TransportEvent::ProjectionObserveStatus(_) => self.apply_projection_event(event),
             TransportEvent::ModelSelected(_) => {
                 // Authoritative modelSelection arrives via `session/follow` projection updates.
                 self.dirty = true;
@@ -860,6 +863,33 @@ impl HostSessionBridge {
             ));
         }
         self.dirty = true;
+    }
+
+    fn apply_projection_event(&mut self, event: TransportEvent) {
+        if self.link != LinkState::Online {
+            return;
+        }
+        match event {
+            TransportEvent::ProjectionsSnapshot(snapshot) => {
+                if self.reducer.apply_projections_snapshot(&snapshot) {
+                    self.dirty = true;
+                }
+            }
+            TransportEvent::ProjectionUpdated(update) => {
+                if self.reducer.apply_projection_update(&update) {
+                    self.dirty = true;
+                }
+            }
+            TransportEvent::ProjectionObserveStatus(status) => {
+                if let ProjectionObserveState::Failed(error) = status {
+                    self.push_notice(format!(
+                        "Host Session projection observation stopped: {error}"
+                    ));
+                    self.dirty = true;
+                }
+            }
+            _ => unreachable!("only projection transport events route to apply_projection_event"),
+        }
     }
 
     fn apply_job_event(&mut self, event: TransportEvent) {
@@ -3682,5 +3712,272 @@ mod tests {
                 .take_queue_update_error()
                 .is_none()
         );
+    }
+
+    fn stats_snapshot_frame(cursor: i64, has_more: bool) -> Value {
+        let mut snap =
+            snapshot_with_has_more(&[user_message(cursor, "u-5", "tail")], cursor, has_more);
+        snap["projections"]["values"]["sessionStats"] = json!({
+            "turns": 3,
+            "steps": 6,
+            "llmMs": 4500,
+            "toolMs": 800,
+            "ttftMs": 900,
+            "ttftSteps": 3,
+            "decodeMs": 2000,
+            "decodeTokens": 80,
+        });
+        snap["projections"]["values"]["tokenUsage"] = json!({
+            "uncachedInputTokens": 500,
+            "outputTokens": 200,
+            "cacheReadTokens": 300,
+            "cacheWriteTokens": 0,
+        });
+        snap
+    }
+
+    fn stats_baseline(as_of_seq: i64) -> metis::client::SessionProjections {
+        use std::collections::HashMap;
+
+        use metis::client::{SessionProjectionBaseline, SessionProjections};
+
+        SessionProjections::Sequenced(SessionProjectionBaseline {
+            as_of_seq,
+            values: HashMap::from([
+                (
+                    "sessionStats".to_owned(),
+                    json!({
+                        "turns": 4,
+                        "steps": 7,
+                        "llmMs": 5500,
+                        "toolMs": 800,
+                        "ttftMs": 1200,
+                        "ttftSteps": 4,
+                        "decodeMs": 2500,
+                        "decodeTokens": 100,
+                    }),
+                ),
+                (
+                    "tokenUsage".to_owned(),
+                    json!({
+                        "uncachedInputTokens": 800,
+                        "outputTokens": 300,
+                        "cacheReadTokens": 400,
+                        "cacheWriteTokens": 0,
+                    }),
+                ),
+                (
+                    "contextPressure".to_owned(),
+                    json!({
+                        "contextWindow": 200_000,
+                        "pressureTokens": 45_000,
+                        "projectedTokens": 50_000,
+                    }),
+                ),
+                (
+                    "contextBreakdown".to_owned(),
+                    json!({
+                        "systemTokens": 5000,
+                        "toolsTokens": 10_000,
+                        "messageTokens": 35_000,
+                    }),
+                ),
+            ]),
+        })
+    }
+
+    fn token_usage_update(
+        seq: i64,
+        uncached: i64,
+        output: i64,
+        cache_read: i64,
+    ) -> metis::client::SessionProjectionUpdate {
+        metis::client::SessionProjectionUpdate {
+            seq,
+            changes: vec![metis::client::SessionProjectionChange {
+                key: "tokenUsage".to_owned(),
+                val: json!({
+                    "uncachedInputTokens": uncached,
+                    "outputTokens": output,
+                    "cacheReadTokens": cache_read,
+                    "cacheWriteTokens": 0,
+                }),
+            }],
+        }
+    }
+
+    #[test]
+    fn projections_snapshot_and_updates_flow_through_bridge_with_dedup_and_pagination_safety() {
+        use crate::workbench::stats::{StatsInput, StatsProjection};
+
+        let fixture = fixture();
+        connect(&fixture);
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(stats_snapshot_frame(5, true)),
+        );
+        let initial = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("follow snapshot projection");
+        let initial_stats = StatsProjection::project(initial.stats);
+        assert_eq!(
+            initial_stats.activity.as_ref().map(|a| (a.turns, a.steps)),
+            Some((3, 6))
+        );
+        assert_eq!(initial_stats.usage.as_ref().map(|u| u.total), Some(1000));
+        assert_eq!(initial_stats.context, None);
+
+        // Sequenced baseline at seq 6 updates stats and adds Context.
+        send(
+            &fixture,
+            TransportEvent::ProjectionsSnapshot(stats_baseline(6)),
+        );
+        let after_baseline = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("baseline projection");
+        let projected_baseline = StatsProjection::project(after_baseline.stats);
+        assert_eq!(
+            projected_baseline.activity.as_ref().map(|a| a.turns),
+            Some(4)
+        );
+        assert_eq!(
+            projected_baseline.usage.as_ref().map(|u| u.total),
+            Some(1500)
+        );
+        assert_eq!(
+            projected_baseline.context.as_ref().map(|c| c.percent),
+            Some(25)
+        );
+
+        // Stale update (seq <= 6) is ignored; newer update (seq 7) advances usage.
+        send(
+            &fixture,
+            TransportEvent::ProjectionUpdated(token_usage_update(6, 1, 1, 0)),
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_none());
+
+        send(
+            &fixture,
+            TransportEvent::ProjectionUpdated(token_usage_update(7, 1000, 500, 500)),
+        );
+        let after_update = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("updated projection");
+        assert_eq!(
+            StatsProjection::project(after_update.stats.clone())
+                .usage
+                .map(|u| u.total),
+            Some(2000)
+        );
+
+        // Upward history pagination preserves Host-projected stats.
+        let ticket = fixture
+            .bridge
+            .borrow_mut()
+            .begin_older_page_request()
+            .expect("older page ticket");
+        assert!(fixture.bridge.borrow_mut().finish_older_page_request(
+            ticket,
+            Ok(history_page(&[user_message(4, "u-4", "older")], 5, false)),
+        ));
+        let after_page = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("paged projection");
+        assert_eq!(after_page.stats, after_update.stats);
+
+        // Reconnect clears old stats cleanly so stale stats never leak into the new generation.
+        connect(&fixture);
+        let after_reconnect = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("reconnect projection");
+        assert_eq!(after_reconnect.stats, StatsInput::default());
+    }
+
+    #[test]
+    fn projection_observe_status_and_older_host_degrade_gracefully_without_breaking_session() {
+        use std::collections::HashMap;
+
+        use metis::client::{SessionProjectionBaseline, SessionProjections};
+
+        use crate::workbench::stats::StatsInput;
+
+        let fixture = fixture();
+        connect(&fixture);
+        // Older/heterogeneous Host snapshot without stats keys + Unsupported status.
+        send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
+        send(
+            &fixture,
+            TransportEvent::ProjectionObserveStatus(ProjectionObserveState::Unsupported),
+        );
+        let projection = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("online projection");
+        assert_eq!(projection.connection, ConnectionState::Online);
+        assert_eq!(projection.stats, StatsInput::default());
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_notices(),
+            Vec::<String>::new()
+        );
+
+        // Clean Ended status is silent; Failed status notices without dropping Online state
+        // or wiping previously synced stats.
+        send(
+            &fixture,
+            TransportEvent::ProjectionsSnapshot(SessionProjections::Sequenced(
+                SessionProjectionBaseline {
+                    as_of_seq: 1,
+                    values: HashMap::from([(
+                        "tokenUsage".to_owned(),
+                        json!({
+                            "uncachedInputTokens": 42,
+                            "outputTokens": 8,
+                            "cacheReadTokens": 0,
+                            "cacheWriteTokens": 0,
+                        }),
+                    )]),
+                },
+            )),
+        );
+        let synced = fixture.bridge.borrow_mut().poll().expect("synced stats");
+        assert_eq!(synced.stats.usage.as_ref().map(|u| u.output), Some(8));
+
+        send(
+            &fixture,
+            TransportEvent::ProjectionObserveStatus(ProjectionObserveState::Ended),
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_none());
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_notices(),
+            Vec::<String>::new()
+        );
+
+        send(
+            &fixture,
+            TransportEvent::ProjectionObserveStatus(ProjectionObserveState::Failed(
+                ClientError::Protocol("projection stream hiccup"),
+            )),
+        );
+        let degraded = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("degraded projection");
+        assert_eq!(degraded.connection, ConnectionState::Online);
+        assert_eq!(degraded.stats, synced.stats);
+        let notices = fixture.bridge.borrow_mut().take_notices();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("projection observation stopped"));
     }
 }

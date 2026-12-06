@@ -3543,3 +3543,305 @@ test(
     assert.equal(status.code, 0);
   },
 );
+
+test(
+  "builtin bundle mounts session-stats and exposes stats and token-meter projections across projections, follow, and observeProjections",
+  { timeout: 45_000 },
+  async (t) => {
+    const host = await launch(t, { modelFixture: true });
+    const { webUrl, authUrl } = await waitReady(host);
+    const cookie = await authenticate(authUrl);
+
+    const projectDir = join(host.stateRoot, "stats-project");
+    await mkdir(projectDir, { recursive: true });
+    const opened = await postRpc(webUrl, cookie, "project/open", {
+      path: projectDir,
+    });
+    assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
+
+    const created = await postRpc(webUrl, cookie, "session/create", {
+      workspaceId: opened.result.value.projectId,
+    });
+    assert.equal(created.result.ok, true, JSON.stringify(created.result));
+    const sessionId = created.result.value.sessionId;
+
+    // 1. Fresh session/projections exposes sessionStats alongside dsh-token-meter keys.
+    const initialProjections = await postRpc(
+      webUrl,
+      cookie,
+      "session/projections",
+      { sessionId },
+    );
+    assert.equal(
+      initialProjections.result.ok,
+      true,
+      JSON.stringify(initialProjections.result),
+    );
+    assert.equal(initialProjections.result.value?.kind, "sequenced");
+    assert.equal(typeof initialProjections.result.value.asOfSeq, "number");
+    assert.deepEqual(initialProjections.result.value.values.sessionStats, {
+      turns: 0,
+      steps: 0,
+      llmMs: 0,
+      toolMs: 0,
+      ttftMs: 0,
+      ttftSteps: 0,
+      decodeMs: 0,
+      decodeTokens: 0,
+    });
+    assert.deepEqual(initialProjections.result.value.values.tokenUsage, {
+      uncachedInputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    });
+    assert.deepEqual(
+      initialProjections.result.value.values.contextPressure,
+      {},
+    );
+    assert.deepEqual(initialProjections.result.value.values.contextBreakdown, {
+      systemTokens: 0,
+      toolsTokens: 0,
+      messageTokens: 0,
+    });
+
+    const mux = await openRemoteMuxConnection(webUrl, cookie);
+    t.after(() => mux.close());
+
+    const bufferedByStream = new Map();
+    const nextStreamItem = async (streamId, label) => {
+      const buffered = bufferedByStream.get(streamId);
+      if (buffered && buffered.length > 0) {
+        return buffered.shift();
+      }
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const remaining = Math.max(100, deadline - Date.now());
+        const frame = await mux.nextFrame(remaining);
+        if (frame === null) {
+          throw new Error(
+            `remote.mux closed while waiting for ${streamId} (${label})\n${host.logs()}`,
+          );
+        }
+        if (frame.type === "item") {
+          if (frame.streamId === streamId) {
+            return frame.value;
+          }
+          const queue = bufferedByStream.get(frame.streamId) ?? [];
+          queue.push(frame.value);
+          bufferedByStream.set(frame.streamId, queue);
+        }
+      }
+      throw new Error(
+        `timed out waiting for ${streamId} (${label})\n${host.logs()}`,
+      );
+    };
+
+    // 2. session/follow opening snapshot carries the same projection baseline.
+    mux.openStream("follow-initial", "session/follow", {
+      request: { address: { kind: "session", sessionId }, activate: false },
+    });
+    const initialSnapshot = await nextStreamItem(
+      "follow-initial",
+      "initial follow snapshot",
+    );
+    assert.equal(initialSnapshot.type, "snapshot");
+    assert.equal(
+      initialSnapshot.projections.asOfSeq,
+      initialProjections.result.value.asOfSeq,
+    );
+    assert.deepEqual(
+      initialSnapshot.projections.values.sessionStats,
+      initialProjections.result.value.values.sessionStats,
+    );
+    assert.deepEqual(
+      initialSnapshot.projections.values.tokenUsage,
+      initialProjections.result.value.values.tokenUsage,
+    );
+    assert.deepEqual(
+      initialSnapshot.projections.values.contextPressure,
+      initialProjections.result.value.values.contextPressure,
+    );
+    assert.deepEqual(
+      initialSnapshot.projections.values.contextBreakdown,
+      initialProjections.result.value.values.contextBreakdown,
+    );
+    mux.cancelStream("follow-initial");
+
+    // 3. session/observeProjections emits ready first, then sequenced change frames.
+    mux.openStream("obs-proj-1", "session/observeProjections", {
+      request: { sessionId },
+    });
+    const readyFrame = await nextStreamItem(
+      "obs-proj-1",
+      "observeProjections ready",
+    );
+    assert.deepEqual(readyFrame, { type: "ready" });
+
+    // Run one deterministic turn using modelFixture.
+    const promptAccepted = await postRpc(webUrl, cookie, "session/prompt", {
+      sessionId,
+      requestId: "metis:test-device:stats-turn-1",
+      mode: "queue",
+      content: [{ type: "text", text: "Hello projection stats" }],
+    });
+    assert.equal(
+      promptAccepted.result.ok,
+      true,
+      JSON.stringify(promptAccepted.result),
+    );
+    assert.deepEqual(promptAccepted.result.value, { accepted: true });
+
+    const observedFrames = [];
+    const seenKeys = new Set();
+    const latestValues = new Map();
+    let lastSeq = -1;
+    const deadline = Date.now() + 15_000;
+    while (
+      !(
+        seenKeys.has("sessionStats")
+        && seenKeys.has("tokenUsage")
+        && seenKeys.has("contextPressure")
+        && seenKeys.has("contextBreakdown")
+        && latestValues.get("sessionStats")?.turns === 1
+        && latestValues.get("sessionStats")?.steps === 1
+      )
+    ) {
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `timed out waiting for projection updates; seen=${JSON.stringify([...seenKeys])} frames=${
+            JSON.stringify(observedFrames)
+          }\n${host.logs()}`,
+        );
+      }
+      const frame = await nextStreamItem("obs-proj-1", "projection update");
+      assert.equal(frame.type, "projection");
+      assert.equal(typeof frame.seq, "number");
+      assert.ok(
+        frame.seq > lastSeq,
+        `projection seq must increase: prev=${lastSeq} next=${frame.seq}`,
+      );
+      lastSeq = frame.seq;
+      assert.ok(Array.isArray(frame.changes) && frame.changes.length > 0);
+      for (const entry of frame.changes) {
+        assert.equal(typeof entry.key, "string");
+        seenKeys.add(entry.key);
+        latestValues.set(entry.key, entry.val);
+      }
+      observedFrames.push(frame);
+    }
+
+    // Wait for the turn to settle completely before checking final snapshots.
+    const waited = await postRpc(webUrl, cookie, "session/wait", {
+      sessionId,
+      timeoutMs: 10_000,
+    });
+    assert.equal(waited.result.ok, true, JSON.stringify(waited.result));
+    assert.equal(waited.result.value.reason, "idle");
+
+    // 4. session/projections reflects the completed turn across all four projection keys.
+    const finalProjections = await postRpc(
+      webUrl,
+      cookie,
+      "session/projections",
+      { sessionId },
+    );
+    assert.equal(
+      finalProjections.result.ok,
+      true,
+      JSON.stringify(finalProjections.result),
+    );
+    assert.equal(finalProjections.result.value?.kind, "sequenced");
+    assert.ok(
+      finalProjections.result.value.asOfSeq >= lastSeq,
+      `expected asOfSeq (${finalProjections.result.value.asOfSeq}) >= lastSeq (${lastSeq})`,
+    );
+
+    const { sessionStats, tokenUsage, contextPressure, contextBreakdown } = finalProjections.result.value.values;
+
+    assert.deepEqual(Object.keys(sessionStats).sort(), [
+      "decodeMs",
+      "decodeTokens",
+      "llmMs",
+      "steps",
+      "toolMs",
+      "ttftMs",
+      "ttftSteps",
+      "turns",
+    ]);
+    assert.equal(sessionStats.turns, 1);
+    assert.equal(sessionStats.steps, 1);
+    assert.equal(sessionStats.ttftSteps, 1);
+    assert.equal(sessionStats.decodeTokens, 8);
+    assert.equal(sessionStats.toolMs, 0);
+    assert.ok(typeof sessionStats.llmMs === "number" && sessionStats.llmMs >= 0);
+    assert.ok(typeof sessionStats.ttftMs === "number" && sessionStats.ttftMs >= 0);
+    assert.ok(
+      typeof sessionStats.decodeMs === "number" && sessionStats.decodeMs >= 0,
+    );
+
+    assert.deepEqual(tokenUsage, {
+      uncachedInputTokens: 12,
+      outputTokens: 8,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    });
+
+    assert.equal(contextPressure.contextWindow, 128_000);
+    assert.equal(contextPressure.pressureTokens, 12);
+    assert.ok(
+      Number.isInteger(contextPressure.projectedTokens)
+        && contextPressure.projectedTokens >= 12,
+      `unexpected contextPressure: ${JSON.stringify(contextPressure)}`,
+    );
+
+    assert.deepEqual(Object.keys(contextBreakdown).sort(), [
+      "messageTokens",
+      "systemTokens",
+      "toolsTokens",
+    ]);
+    assert.ok(
+      Number.isInteger(contextBreakdown.systemTokens)
+        && contextBreakdown.systemTokens >= 0,
+    );
+    assert.ok(
+      Number.isInteger(contextBreakdown.toolsTokens)
+        && contextBreakdown.toolsTokens >= 0,
+    );
+    assert.ok(
+      Number.isInteger(contextBreakdown.messageTokens)
+        && contextBreakdown.messageTokens > 0,
+    );
+
+    // 5. A fresh session/follow snapshot after the turn carries the exact same projections.
+    mux.openStream("follow-after", "session/follow", {
+      request: { address: { kind: "session", sessionId }, activate: false },
+    });
+    const afterSnapshot = await nextStreamItem(
+      "follow-after",
+      "post-turn follow snapshot",
+    );
+    assert.equal(afterSnapshot.type, "snapshot");
+    assert.equal(
+      afterSnapshot.projections.asOfSeq,
+      finalProjections.result.value.asOfSeq,
+    );
+    assert.deepEqual(afterSnapshot.projections.values.sessionStats, sessionStats);
+    assert.deepEqual(afterSnapshot.projections.values.tokenUsage, tokenUsage);
+    assert.deepEqual(
+      afterSnapshot.projections.values.contextPressure,
+      contextPressure,
+    );
+    assert.deepEqual(
+      afterSnapshot.projections.values.contextBreakdown,
+      contextBreakdown,
+    );
+
+    mux.cancelStream("follow-after");
+    mux.cancelStream("obs-proj-1");
+
+    host.child.stdin.write("METIS_SHUTDOWN\n");
+    const status = await host.exited;
+    assert.equal(status.code, 0);
+  },
+);

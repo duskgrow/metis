@@ -1133,3 +1133,186 @@ fn jobs_rail_layout_narrow_window_and_scaled_text_preserve_chat_and_scroll_hygie
         });
     }
 }
+
+fn stats_summary_ids(
+    session_key: &SessionKey,
+) -> (
+    gpui_kit::SharedString,
+    gpui_kit::SharedString,
+    gpui_kit::SharedString,
+) {
+    use gpui_kit::SharedString;
+
+    let suffix = super::super::session_id(session_key);
+    (
+        SharedString::from(super::super::logical_id("activity", &[&suffix]) + "-summary"),
+        SharedString::from(super::super::logical_id("usage", &[&suffix]) + "-summary"),
+        SharedString::from(super::super::logical_id("context", &[&suffix]) + "-summary"),
+    )
+}
+
+#[gpui_kit::test]
+fn composer_stats_hides_blank_all_zero_and_missing_domains(cx: &mut TestAppContext) {
+    use crate::workbench::stats::{ActivityInput, StatsInput, UsageInput};
+
+    let (activity_summary_id, usage_summary_id, context_summary_id) =
+        stats_summary_ids(&session("one"));
+
+    // 1. Blank all-zero session stats (matching fresh Host payload) must hide the entire
+    // `composer-stats` dock instead of rendering `Activity · 0 turns · 0 steps`.
+    {
+        let mut blank = preview();
+        blank.sessions[0].stats = StatsInput {
+            activity: Some(ActivityInput::default()),
+            usage: Some(UsageInput::default()),
+            context: None,
+        };
+        let (handle, _, _) = open_preview_at_scaled(cx, blank, 1120., 760., 1.0);
+        let mut cx = visual(handle, cx);
+        settle(&mut cx);
+        cx.update(|window, _| {
+            assert!(
+                window.try_find("composer-stats").is_none(),
+                "blank all-zero stats must not render an empty or zero-padded composer-stats dock"
+            );
+        });
+    }
+
+    // 2. Partial domain (Usage only): renders only Usage and hides Activity + Context.
+    {
+        let mut partial = preview();
+        partial.sessions[0].stats = StatsInput {
+            activity: Some(ActivityInput::default()),
+            usage: Some(UsageInput {
+                uncached_input: 12_000,
+                cache_read: 8_000,
+                cache_write: 0,
+                output: 4_000,
+            }),
+            context: None,
+        };
+        let (handle, _, _) = open_preview_at_scaled(cx, partial, 1120., 760., 1.0);
+        let mut cx = visual(handle, cx);
+        settle(&mut cx);
+        cx.update(|window, _| {
+            assert!(window.try_find("composer-stats").is_some());
+            assert!(window.try_find(activity_summary_id.clone()).is_none());
+            assert!(window.try_find(usage_summary_id.clone()).is_some());
+            assert!(window.try_find(context_summary_id.clone()).is_none());
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn composer_stats_renders_large_values_without_clipping_at_narrow_window_and_150_zoom(
+    cx: &mut TestAppContext,
+) {
+    use crate::workbench::stats::{
+        ActivityInput, ContextBreakdown, ContextInput, StatsInput, UsageInput,
+    };
+
+    let (activity_summary_id, usage_summary_id, context_summary_id) =
+        stats_summary_ids(&session("one"));
+
+    let mut large = preview();
+    large.sessions[0].stats = StatsInput {
+        activity: Some(ActivityInput {
+            turns: 128,
+            steps: 412,
+            llm_ms: 872_000,
+            tool_ms: 225_000,
+            ttft_ms: 741_600,
+            ttft_steps: 412,
+            decode_ms: 600_000,
+            decode_tokens: 85_200,
+        }),
+        usage: Some(UsageInput {
+            uncached_input: 250_000,
+            cache_read: 730_000,
+            cache_write: 20_000,
+            output: 245_678,
+        }),
+        context: Some(ContextInput {
+            context_window: Some(200_000),
+            projected_tokens: 174_000,
+            breakdown: Some(ContextBreakdown {
+                system: 16_800,
+                tools: 24_200,
+                messages: 133_000,
+            }),
+        }),
+    };
+    large.sessions[1].stats = StatsInput {
+        activity: Some(ActivityInput::default()),
+        usage: Some(UsageInput::default()),
+        context: None,
+    };
+
+    for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+        let (handle, view, _) = open_preview_at_scaled(cx, large.clone(), 1120., 760., text_scale);
+        let mut cx = visual(handle, cx);
+        settle(&mut cx);
+
+        cx.update(|window, cx| {
+            let composer = window.find("session-composer-content").bounds();
+            let stats = window.find("composer-stats").bounds();
+            let timeline = window.find("session-timeline-content").bounds();
+            assert!(
+                timeline.size.height >= px(MIN_TIMELINE_HEIGHT - 1.),
+                "scale {text_scale}: timeline collapsed below floor: {timeline:?}"
+            );
+            assert!(
+                stats.left() >= composer.left() - px(1.)
+                    && stats.right() <= composer.right() + px(1.)
+                    && stats.right() <= px(1120.5)
+                    && stats.bottom() <= px(760.5),
+                "scale {text_scale}: collapsed large composer-stats clipped at 1120x760: {stats:?} vs {composer:?}"
+            );
+
+            for summary_id in [
+                activity_summary_id.clone(),
+                usage_summary_id.clone(),
+                context_summary_id.clone(),
+            ] {
+                let chip = window.find(summary_id.clone()).bounds();
+                assert!(
+                    chip.right() <= composer.right() + px(1.)
+                        && chip.bottom() <= px(760.5)
+                        && chip.size.width >= px(24.)
+                        && chip.size.height >= px(24.),
+                    "scale {text_scale}: stats chip {summary_id} clipped or below 24x24: {chip:?}"
+                );
+            }
+
+            window.click(activity_summary_id.clone(), cx);
+            window.click(usage_summary_id.clone(), cx);
+            window.click(context_summary_id.clone(), cx);
+            window.render_frame(cx);
+
+            let expanded_stats = window.find("composer-stats").bounds();
+            let expanded_timeline = window.find("session-timeline-content").bounds();
+            assert!(
+                expanded_timeline.size.height >= px(MIN_TIMELINE_HEIGHT - 1.),
+                "scale {text_scale}: expanded stats collapsed timeline below floor: {expanded_timeline:?}"
+            );
+            assert!(
+                expanded_stats.left() >= composer.left() - px(1.)
+                    && expanded_stats.right() <= composer.right() + px(1.)
+                    && expanded_stats.right() <= px(1120.5)
+                    && expanded_stats.bottom() <= px(760.5),
+                "scale {text_scale}: expanded large composer-stats clipped at 1120x760: {expanded_stats:?} vs {composer:?}"
+            );
+        });
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.open_session(session("two"), window, cx));
+        });
+        settle(&mut cx);
+        cx.update(|window, _| {
+            assert!(
+                window.try_find("composer-stats").is_none(),
+                "scale {text_scale}: switching to blank session must not leak prior session stats"
+            );
+        });
+    }
+}

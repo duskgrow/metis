@@ -2932,9 +2932,13 @@ fn render_stats(
     let mut dock = div()
         .id("composer-stats")
         .test_support()
+        .w_full()
         .flex()
+        .flex_wrap()
+        .items_start()
         .justify_center()
-        .gap_3();
+        .gap_x_3()
+        .gap_y_1();
     if let Some(activity) = &stats.activity {
         let summary = format!(
             "Activity · {} turns · {} steps",
@@ -3033,21 +3037,23 @@ fn stats_disclosure(
         &[&session_id(session)],
     );
     let owner = owner.clone();
-    super::super::disclosure::Disclosure::new(
-        id,
-        open.contains(&domain),
-        focus
-            .get(&domain)
-            .cloned()
-            .expect("stats focus is installed"),
+    div().max_w_full().min_w_0().child(
+        super::super::disclosure::Disclosure::new(
+            id,
+            open.contains(&domain),
+            focus
+                .get(&domain)
+                .cloned()
+                .expect("stats focus is installed"),
+        )
+        .summary(summary)
+        .body(div().max_w_full().child(details))
+        .on_toggle(move |open, _, cx| {
+            owner
+                .update(cx, |composer, cx| composer.toggle_stats(domain, open, cx))
+                .expect("composer owner is alive");
+        }),
     )
-    .summary(summary)
-    .body(details)
-    .on_toggle(move |open, _, cx| {
-        owner
-            .update(cx, |composer, cx| composer.toggle_stats(domain, open, cx))
-            .expect("composer owner is alive");
-    })
 }
 
 pub(super) fn action_kind(execution: ExecutionState, approval_pending: bool) -> ComposerAction {
