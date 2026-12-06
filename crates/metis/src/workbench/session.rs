@@ -16,8 +16,8 @@ mod tool_call;
 use std::{cell::RefCell, collections::BTreeMap, fmt::Write as _, rc::Rc};
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Render, ScrollHandle, SharedString,
-    Subscription, Task, WeakEntity, Window,
+    App, AppContext as _, Context, Decorations, Entity, FocusHandle, Render, ScrollHandle,
+    SharedString, Subscription, Task, WeakEntity, Window,
     base::{Disableable as _, StyledExt as _, TestSupportExt as _},
     component::{
         Placement, ThemeMode, WindowExt as _,
@@ -2386,14 +2386,21 @@ impl Workbench {
         window.open_sheet_at(Placement::Right, cx, move |sheet, window, cx| {
             let viewport = window.viewport_size();
             let width = sheet_width_for_viewport(viewport.width.as_f32());
-            // Sheet wraps children in an outer vertical scroll container; supply a definite
-            // body height (viewport minus Sheet margin_top and its built-in TitleBar) so
-            // ModelsSettingsPanel owns both inner scroll regions and keeps its sticky footer pinned.
+            // Sheet wraps children in an outer vertical scroll container and insets its
+            // surface by `max(window_content_insets, window_safe_insets)`; supply the exact
+            // visible body height so ModelsSettingsPanel owns both inner scroll regions and
+            // keeps its sticky footer pinned even on Linux floating CSD windows.
+            let vertical_inset = sheet_vertical_inset(window);
             let margin_top = f32::from(gpui_kit::component::Theme::global(cx).sheet.margin_top);
             // Sheet's built-in TitleBar uses py_2() (1.0rem) + Button::small() (h_6 = 1.5rem);
             // keeping the title row within h_6 ensures a deterministic 2.5rem bar height.
             let title_bar_reserve = (f32::from(window.rem_size()) * 2.5).ceil() + 2.;
-            let body_height = (viewport.height.as_f32() - margin_top - title_bar_reserve).max(240.);
+            let body_height = sheet_body_height(
+                viewport.height.as_f32(),
+                vertical_inset,
+                margin_top,
+                title_bar_reserve,
+            );
             let tokens = tokens_for_title(cx);
             let status_badge = panel.read(cx).status_badge_label(cx);
             let sheet_title = render_models_settings_sheet_title(&tokens, status_badge);
@@ -3315,6 +3322,42 @@ pub(super) fn session_id(session: &SessionKey) -> String {
     )
 }
 
+/// Frame border drawn on each non-tiled edge by `gpui-component`'s client-decorated window border.
+const CLIENT_WINDOW_BORDER_PX: f32 = 1.0;
+
+/// Compute the combined top + bottom frame/safe inset that `gpui-component`'s `Sheet`
+/// subtracts from `window.viewport_size()` before laying out its surface.
+fn sheet_vertical_inset(window: &Window) -> f32 {
+    let mut content = gpui_kit::component::window_paddings(window);
+    if let Decorations::Client { tiling } = window.window_decorations() {
+        let border = px(CLIENT_WINDOW_BORDER_PX);
+        if !tiling.top {
+            content.top += border;
+        }
+        if !tiling.bottom {
+            content.bottom += border;
+        }
+    }
+    let viewport = window.viewport_size();
+    let visible = window.fully_visible_bounds();
+    let safe_top = visible.top();
+    let safe_bottom = viewport.height - visible.bottom();
+    let top = content.top.max(safe_top);
+    let bottom = content.bottom.max(safe_bottom);
+    f32::from(top + bottom)
+}
+
+/// Compute the definite body height for a right-docked `Sheet` child without inflating
+/// past the visible viewport height.
+fn sheet_body_height(
+    viewport_height: f32,
+    vertical_inset: f32,
+    margin_top: f32,
+    title_bar_reserve: f32,
+) -> f32 {
+    (viewport_height - vertical_inset - margin_top - title_bar_reserve).max(0.)
+}
+
 fn render_models_settings_sheet_title(
     tokens: &ResolvedTokens,
     status_badge: &'static str,
@@ -3573,5 +3616,15 @@ mod host_access_tests {
         let offline = HostAccessState::Starting.with_connection(ConnectionState::Offline);
         assert_eq!(offline, HostAccessState::Offline(None));
         assert_eq!(offline.description(), "Offline · Host actions unavailable");
+    }
+
+    #[test]
+    fn sheet_body_height_subtracts_linux_csd_insets_and_never_inflates_tiny_viewports() {
+        // Floating Linux Wayland CSD adds 20px shadow + 1px border on both top and bottom (42px).
+        assert!((super::sheet_body_height(760., 42., 0., 42.) - 676.).abs() < f32::EPSILON);
+        assert!((super::sheet_body_height(760., 42., 34., 42.) - 642.).abs() < f32::EPSILON);
+        // Tiny viewports must clamp at 0 instead of inflating upward past the visible Sheet body.
+        assert!((super::sheet_body_height(200., 42., 0., 42.) - 116.).abs() < f32::EPSILON);
+        assert!(super::sheet_body_height(80., 42., 16., 42.).abs() < f32::EPSILON);
     }
 }

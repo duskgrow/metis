@@ -663,6 +663,18 @@ fn models_settings_narrow_window_and_scaled_text_render_without_overflow(cx: &mu
                         "models-settings-footer overflows 1120x760 at scale {text_scale} on {nav_id}: {footer_bounds:?}"
                     );
                 }
+                if nav_id == "models-nav-provider-alpha" {
+                    let save_key_bounds = window.find("models-credential-save").bounds();
+                    assert!(
+                        save_key_bounds.size.height >= px(24.0)
+                            && save_key_bounds.size.width >= px(24.0),
+                        "models-credential-save must meet >=24x24 hit target at scale {text_scale}: {save_key_bounds:?}"
+                    );
+                    assert!(
+                        save_key_bounds.right() <= detail_bounds.right() + px(1.),
+                        "models-credential-save overflows detail pane at scale {text_scale}: {save_key_bounds:?} vs {detail_bounds:?}"
+                    );
+                }
             });
             settle(&mut cx);
         }
