@@ -12,7 +12,8 @@ use std::{
 use metis::{
     client::{
         ApprovalOutcome, ApprovalRequest, ClientError, DshClientConfig, HostEvent, ModelRoute,
-        ModelSelection, PromptMode, SessionProjections,
+        ModelSelection, PERMISSION_PRESET_CUSTOM, PermissionSelection, PromptMode,
+        SessionProjections, parse_permission_selection,
     },
     runtime::DshSupervisor,
     session_transport::{
@@ -832,4 +833,266 @@ fn real_host_projections_rpc_and_observe_stream_sync_baseline_and_updates() {
         .local
         .shutdown()
         .expect("stop projections test Host");
+}
+
+fn wait_for_permissions_snapshot(
+    events: &mut mpsc::Receiver<TransportEvent>,
+    wake: &mut mpsc::Receiver<()>,
+    what: &str,
+) -> PermissionSelection {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        match next_event(events, wake, what) {
+            TransportEvent::ProjectionsSnapshot(snapshot) => {
+                return snapshot
+                    .permission_selection()
+                    .expect("parse permissions projection")
+                    .expect("permissions projection present on real Host");
+            }
+            TransportEvent::ProjectionObserveStatus(status) => {
+                panic!(
+                    "projection observation ended unexpectedly while waiting for {what}: {status:?}"
+                );
+            }
+            TransportEvent::Closed { reason } => {
+                panic!("transport closed while waiting for {what}: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn wait_for_permissions_update(
+    events: &mut mpsc::Receiver<TransportEvent>,
+    wake: &mut mpsc::Receiver<()>,
+    expected_preset: &str,
+    expected_request_id: Option<u64>,
+    what: &str,
+) {
+    let deadline = Instant::now() + WAIT;
+    let mut saw_result = expected_request_id.is_none();
+    let mut saw_projection = false;
+    while !(saw_result && saw_projection) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what} (saw_result={saw_result}, saw_projection={saw_projection})"
+        );
+        match next_event(events, wake, what) {
+            TransportEvent::PermissionPresetResult {
+                request_id,
+                preset,
+                result,
+            } => {
+                assert_eq!(Some(request_id), expected_request_id);
+                assert_eq!(preset, expected_preset);
+                result.unwrap_or_else(|error| {
+                    panic!("permission preset switch to {expected_preset} failed: {error}")
+                });
+                saw_result = true;
+            }
+            TransportEvent::ProjectionUpdated(update) => {
+                for change in update.changes {
+                    if change.key == "permissions" {
+                        let selection = parse_permission_selection(&change.val)
+                            .expect("parse live permissions projection update");
+                        if selection.current_value == expected_preset {
+                            saw_projection = true;
+                        }
+                    }
+                }
+            }
+            TransportEvent::ProjectionObserveStatus(status) => {
+                panic!(
+                    "projection observation ended unexpectedly while waiting for {what}: {status:?}"
+                );
+            }
+            TransportEvent::Closed { reason } => {
+                panic!("transport closed while waiting for {what}: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+}
+
+fn assert_invalid_permission_presets_rejected(fixture: &mut TransportFixture) {
+    for invalid in [
+        "",
+        "read-only\n/compact",
+        "read-only /compact",
+        PERMISSION_PRESET_CUSTOM,
+    ] {
+        assert!(
+            matches!(
+                fixture.transport.set_permission_preset(99, invalid),
+                Err(ClientError::Protocol(_))
+            ),
+            "expected local rejection for invalid preset {invalid:?}"
+        );
+    }
+
+    // Raw command channel also enforces validation in the worker without invoking Host RPC.
+    fixture
+        .transport
+        .commands()
+        .blocking_send(TransportCommand::SetPermissionPreset {
+            request_id: 100,
+            preset: "read-only /compact".to_owned(),
+        })
+        .expect("send raw malformed SetPermissionPreset");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for malformed preset rejection"
+        );
+        if let TransportEvent::PermissionPresetResult {
+            request_id,
+            preset,
+            result,
+        } = next_event(
+            &mut fixture.events,
+            fixture.transport.wake(),
+            "malformed preset rejection",
+        ) {
+            assert_eq!(request_id, 100);
+            assert_eq!(preset, "read-only /compact");
+            assert!(matches!(result, Err(ClientError::Protocol(_))));
+            break;
+        }
+    }
+
+    // Unknown valid-syntax preset is rejected by the Host `/permission` handler without mutating state.
+    fixture
+        .transport
+        .set_permission_preset(101, "nonexistent-preset")
+        .expect("enqueue unknown preset");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for unknown preset rejection"
+        );
+        if let TransportEvent::PermissionPresetResult {
+            request_id,
+            preset,
+            result,
+        } = next_event(
+            &mut fixture.events,
+            fixture.transport.wake(),
+            "unknown preset rejection",
+        ) {
+            assert_eq!(request_id, 101);
+            assert_eq!(preset, "nonexistent-preset");
+            assert!(
+                matches!(result, Err(ClientError::Remote { ref code, .. }) if code == "permission/rejected"),
+                "expected permission/rejected remote error, got {result:?}"
+            );
+            break;
+        }
+    }
+}
+
+#[test]
+fn real_host_permission_presets_catalog_switch_and_cross_client_sync() {
+    let directory = TestDirectory::new("permission-presets-transport");
+    let mut primary = start_transport(directory, false);
+    let session_id = primary.local.session_id().to_owned();
+    let project_client = primary.local.project_client();
+
+    let catalog = project_client
+        .permission_presets_catalog()
+        .expect("read permissionPresets/catalog from real Host");
+    assert_eq!(catalog.default_preset, "workspace-write");
+    let expected = vec!["read-only", "workspace-write", "danger-full-access"];
+    let option_values: Vec<&str> = catalog
+        .options
+        .iter()
+        .map(|opt| opt.value.as_str())
+        .collect();
+    let default_values: Vec<&str> = catalog
+        .default_options
+        .iter()
+        .map(|opt| opt.value.as_str())
+        .collect();
+    assert_eq!(option_values, expected);
+    assert_eq!(default_values, expected);
+    assert!(catalog.is_selectable("read-only"));
+    assert!(catalog.is_selectable("workspace-write"));
+    assert!(catalog.is_selectable("danger-full-access"));
+    assert!(!catalog.is_selectable(PERMISSION_PRESET_CUSTOM));
+
+    let unary_initial = project_client
+        .session_projections(&session_id)
+        .expect("read initial session/projections")
+        .expect("initial projections present")
+        .permission_selection()
+        .expect("parse initial permissions projection")
+        .expect("permissions key present");
+    assert_eq!(unary_initial.current_value, "workspace-write");
+    assert!(!unary_initial.is_custom());
+
+    expect_connected(&mut primary);
+    let primary_initial = wait_for_permissions_snapshot(
+        &mut primary.events,
+        primary.transport.wake(),
+        "primary initial permissions snapshot",
+    );
+    assert_eq!(primary_initial.current_value, "workspace-write");
+
+    // Attach a second concurrent client transport observing the same session.
+    let mut peer_transport = project_client.spawn_transport(&session_id);
+    let mut peer_events = peer_transport.take_events().expect("take peer events");
+    match next_event(&mut peer_events, peer_transport.wake(), "peer Connected") {
+        TransportEvent::Connected { client_id } => assert_ne!(client_id, ""),
+        other => panic!("expected peer Connected, got {other:?}"),
+    }
+    let peer_initial = wait_for_permissions_snapshot(
+        &mut peer_events,
+        peer_transport.wake(),
+        "peer initial permissions snapshot",
+    );
+    assert_eq!(peer_initial.current_value, "workspace-write");
+
+    for (idx, next_preset) in ["read-only", "workspace-write"].into_iter().enumerate() {
+        let request_id = (idx + 1) as u64;
+        primary
+            .transport
+            .set_permission_preset(request_id, next_preset)
+            .expect("enqueue permission preset switch");
+        wait_for_permissions_update(
+            &mut primary.events,
+            primary.transport.wake(),
+            next_preset,
+            Some(request_id),
+            "primary permission update",
+        );
+        wait_for_permissions_update(
+            &mut peer_events,
+            peer_transport.wake(),
+            next_preset,
+            None,
+            "peer permission cross-client sync",
+        );
+    }
+
+    assert_invalid_permission_presets_rejected(&mut primary);
+
+    let final_selection = project_client
+        .session_projections(&session_id)
+        .expect("read final session/projections")
+        .expect("final projections present")
+        .permission_selection()
+        .expect("parse final permissions projection")
+        .expect("final permissions key present");
+    assert_eq!(final_selection.current_value, "workspace-write");
+
+    drop(peer_events);
+    peer_transport.close_and_join();
+    drop(primary.events);
+    primary.transport.close_and_join();
+    primary
+        .local
+        .shutdown()
+        .expect("stop permission presets test Host");
 }

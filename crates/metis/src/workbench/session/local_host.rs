@@ -13,10 +13,11 @@ use gpui_kit::{BackgroundExecutor, Context, FocusHandle, SharedString, Task, Win
 use metis::{
     client::{
         ClientError, ClientResult, ConfigurableProvider, CredentialInfo, DiscoveredModel,
-        ModelDiscoveryRequest, ModelSelection, Project, PromptMode, QueueUpdateAction,
-        SessionControlEvent, SessionControlStream, SessionForkResult, SessionQueuedItem,
-        SessionSummary, SettingsDescription, SettingsNamespaceView, SettingsPathOp,
-        TerminalErrorKind, TransportErrorDisposition, WorkspaceFollowEvent, WorkspaceFollowStream,
+        ModelDiscoveryRequest, ModelSelection, PermissionCatalog, Project, PromptMode,
+        QueueUpdateAction, SessionControlEvent, SessionControlStream, SessionForkResult,
+        SessionQueuedItem, SessionSummary, SettingsDescription, SettingsNamespaceView,
+        SettingsPathOp, TerminalErrorKind, TransportErrorDisposition, WorkspaceFollowEvent,
+        WorkspaceFollowStream,
     },
     runtime::DshSupervisor,
     session_transport::{
@@ -31,7 +32,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::{
     ConnectionState, EffectHandler, EffectResult, ExecutionState, HostAccessState, SessionIntent,
     SessionKey, SessionProjection, Workbench, WorkbenchProjection, bounded_status,
-    host_bridge::{GitDiffResult, HostSessionBridge, PromptReceipt, QueueUpdateError},
+    host_bridge::{
+        GitDiffResult, HostPermissionState, HostSessionBridge, PromptReceipt, QueueUpdateError,
+    },
     session_catalog::{DEFAULT_MAX_ACTIVE_SESSIONS, LocalSessionUpsert},
 };
 use crate::workbench::identity::{ProjectKey, WorktreeKey};
@@ -44,6 +47,96 @@ const CATALOG_EVENT_CAPACITY: usize = 256;
 const CATALOG_SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 const CATALOG_STREAM_MIN_BACKOFF: Duration = Duration::from_millis(250);
 const CATALOG_STREAM_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Process-level Host permission preset catalog state from `permissionPresets/catalog`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum PermissionCatalogState {
+    #[default]
+    Loading,
+    Ready(Rc<PermissionCatalog>),
+    /// Host does not expose `permissionPresets/catalog`; UI hides the control silently.
+    Unsupported,
+    /// Bounded error copy when reading `permissionPresets/catalog` failed on a live Host.
+    Failed(String),
+}
+
+/// Generation-guarded state machine for async `permissionPresets/catalog` fetches
+/// attached to one `ActiveHost`.
+pub(super) struct PermissionCatalogTracker {
+    generation: u64,
+    endpoint_revision: u64,
+    needs_refresh_on_online: bool,
+    state: PermissionCatalogState,
+    task: Option<Task<()>>,
+}
+
+impl PermissionCatalogTracker {
+    pub(super) fn new(endpoint_revision: u64) -> Self {
+        Self {
+            generation: 0,
+            endpoint_revision,
+            needs_refresh_on_online: false,
+            state: PermissionCatalogState::Loading,
+            task: None,
+        }
+    }
+
+    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
+    pub(super) fn state(&self) -> PermissionCatalogState {
+        self.state.clone()
+    }
+
+    pub(super) fn begin_fetch(&mut self, endpoint_revision: u64) -> (u64, bool) {
+        self.generation = self.generation.wrapping_add(1);
+        self.needs_refresh_on_online = false;
+        let revision_changed = self.endpoint_revision != endpoint_revision;
+        self.endpoint_revision = endpoint_revision;
+        let state_changed =
+            if revision_changed || matches!(self.state, PermissionCatalogState::Failed(_)) {
+                let changed = self.state != PermissionCatalogState::Loading;
+                self.state = PermissionCatalogState::Loading;
+                changed
+            } else {
+                false
+            };
+        (self.generation, state_changed)
+    }
+
+    fn set_task(&mut self, generation: u64, task: Task<()>) -> Option<Task<()>> {
+        if self.generation == generation {
+            self.task.replace(task)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn finish_fetch(
+        &mut self,
+        generation: u64,
+        result: Result<PermissionCatalog, HostConfigError>,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.task = None;
+        self.state = match result {
+            Ok(catalog) => PermissionCatalogState::Ready(Rc::new(catalog)),
+            Err(error) if error.is_endpoint_unsupported() => PermissionCatalogState::Unsupported,
+            Err(error) => PermissionCatalogState::Failed(format_permission_catalog_error(&error)),
+        };
+        true
+    }
+
+    pub(super) fn note_reconnect_pending(&mut self) {
+        self.needs_refresh_on_online = true;
+    }
+
+    pub(super) fn should_refresh_on_online(&self, endpoint_revision: u64) -> bool {
+        self.needs_refresh_on_online
+            || self.endpoint_revision != endpoint_revision
+            || matches!(self.state, PermissionCatalogState::Failed(_))
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -233,9 +326,11 @@ impl Drop for CatalogWorker {
 }
 
 pub(super) struct ActiveHost {
+    catalog_instance_token: Rc<()>,
     pub(super) local: LocalSession,
     pub(super) sessions: Rc<RefCell<BTreeMap<SessionKey, ActiveSession>>>,
     pub(super) catalog: RefCell<Option<CatalogWorker>>,
+    pub(super) permission_catalog: RefCell<PermissionCatalogTracker>,
 }
 
 impl ActiveHost {
@@ -275,6 +370,33 @@ impl ActiveHost {
     #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
     pub(super) fn client(&self) -> LocalProjectClient {
         self.local.project_client()
+    }
+
+    /// Snapshot of the Host-level `permissionPresets/catalog` state.
+    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
+    pub(super) fn permission_catalog_state(&self) -> PermissionCatalogState {
+        self.permission_catalog.borrow().state()
+    }
+
+    /// Snapshot of one active Session's permission projection and switch state.
+    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
+    pub(super) fn session_permission_state(&self, key: &SessionKey) -> HostPermissionState {
+        self.sessions
+            .borrow()
+            .get(key)
+            .map_or_else(HostPermissionState::default, |active| {
+                active.bridge.permission_state()
+            })
+    }
+
+    /// Queue `/permission <preset>` onto one active Session's transport bridge.
+    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
+    pub(super) fn set_permission_preset(&self, key: &SessionKey, preset: String) -> EffectResult {
+        let mut sessions = self.sessions.borrow_mut();
+        let Some(active) = sessions.get_mut(key) else {
+            return EffectResult::Unavailable;
+        };
+        active.bridge.set_permission_preset(preset)
     }
 
     /// Ask every live Session bridge owned by this window to re-read the Host
@@ -535,6 +657,7 @@ pub(super) fn follow_bridge_from_previous(
 impl Drop for ActiveHost {
     fn drop(&mut self) {
         // Cancel all UI pumps and signal every worker before joining any of them.
+        self.permission_catalog.get_mut().task.take();
         if let Some(catalog) = self.catalog.get_mut().as_mut() {
             catalog.request_close();
         }
@@ -977,10 +1100,13 @@ impl Workbench {
         self.startup_retry_in_flight = false;
         self.host_access = Some(HostAccessState::connected(local.ownership()));
         let key = session_key(local.project(), local.session_id());
+        let initial_revision = local.endpoint_revision();
         let host = ActiveHost {
+            catalog_instance_token: Rc::new(()),
             local,
             sessions: Rc::default(),
             catalog: RefCell::new(None),
+            permission_catalog: RefCell::new(PermissionCatalogTracker::new(initial_revision)),
         };
         host.follow(
             &host.local.project().title,
@@ -1003,6 +1129,7 @@ impl Workbench {
             });
         self.effects = host.effect_handler();
         self.host = Some(host);
+        self.refresh_permission_catalog(cx);
         self.status_notice = Some("Loading the first Session…".into());
         self.drain_session(&key, window, cx);
         cx.notify();
@@ -1050,6 +1177,9 @@ impl Workbench {
                     self.startup_recovery = None;
                     self.status_notice =
                         Some(SharedString::new_static("Loading the first Session…"));
+                    host.permission_catalog
+                        .borrow_mut()
+                        .note_reconnect_pending();
                     host.follow(&project_title, key.clone(), 0, 0, None, window, cx);
                     self.drain_session(&key, window, cx);
                     cx.notify();
@@ -1105,6 +1235,7 @@ impl Workbench {
                             host.start_or_restart_catalog(window, cx);
                             host.follow(&project_title, key.clone(), 0, 0, None, window, cx);
                         }
+                        this.refresh_permission_catalog(cx);
                         this.active_session_lru.touch(&key.session_id);
                         this.drain_session(&key, window, cx);
                         cx.notify();
@@ -1436,6 +1567,9 @@ impl Workbench {
             }
             rediscover
         };
+        host.permission_catalog
+            .borrow_mut()
+            .note_reconnect_pending();
         if should_rediscover {
             let observed_revision = host.local.endpoint_revision();
             self.schedule_rediscover(key, observed_revision, 0, true, true, window, cx);
@@ -1630,6 +1764,7 @@ impl Workbench {
                         cx,
                     );
                 }
+                self.refresh_permission_catalog(cx);
                 self.drain_session(key, window, cx);
                 cx.notify();
             }
@@ -1712,6 +1847,32 @@ enum ReconnectAction {
     },
 }
 
+#[derive(Clone, Copy)]
+enum PermissionCatalogPollAction {
+    None,
+    MarkReconnectPending,
+    RefreshInvalidated,
+    RefreshIfStale,
+}
+
+impl PermissionCatalogPollAction {
+    const fn from_poll(
+        invalidated: bool,
+        reconnected_online: bool,
+        disconnect_handled: bool,
+    ) -> Self {
+        if invalidated {
+            Self::RefreshInvalidated
+        } else if reconnected_online {
+            Self::RefreshIfStale
+        } else if disconnect_handled {
+            Self::MarkReconnectPending
+        } else {
+            Self::None
+        }
+    }
+}
+
 struct PolledSessionBridge {
     projection: Option<SessionProjection>,
     host_connection: Option<ConnectionState>,
@@ -1721,7 +1882,80 @@ struct PolledSessionBridge {
     receipt: Option<PromptReceipt>,
     queue_update_error: Option<QueueUpdateError>,
     cancel_failed: bool,
+    permission_catalog_action: PermissionCatalogPollAction,
     reconnect_action: Option<ReconnectAction>,
+}
+
+fn handle_terminated_bridge(
+    bridge: &mut HostSessionBridge,
+    observed_revision: u64,
+    recovery: &mut Option<SessionRecoveryState>,
+    reconnect_scheduled: bool,
+    reconnect_attempt: u32,
+) -> (bool, Option<ReconnectAction>) {
+    let disposition = bridge
+        .close_disposition()
+        .unwrap_or(TransportErrorDisposition::RetryTransient);
+    let close_message = bridge.close_message().map(str::to_owned);
+    match disposition {
+        TransportErrorDisposition::RetryTransient => {
+            if reconnect_scheduled {
+                return (false, None);
+            }
+            bridge.note_reconnect();
+            let message = bounded_status(close_message.unwrap_or_else(|| {
+                "Connection to the local Host was interrupted; reconnecting…".to_owned()
+            }));
+            *recovery = Some(SessionRecoveryState::Reconnecting {
+                message,
+                attempt: reconnect_attempt,
+                in_flight: false,
+                needs_rediscover: false,
+            });
+            (
+                true,
+                Some(ReconnectAction::Backoff {
+                    attempt: reconnect_attempt,
+                }),
+            )
+        }
+        TransportErrorDisposition::RediscoverHost => {
+            if reconnect_scheduled {
+                return (false, None);
+            }
+            let was_rediscovering = matches!(
+                recovery.as_ref(),
+                Some(SessionRecoveryState::Reconnecting {
+                    needs_rediscover: true,
+                    ..
+                })
+            );
+            let message = bounded_status(close_message.unwrap_or_else(|| {
+                "The local Host endpoint or credentials changed; rediscovering the Host…".to_owned()
+            }));
+            *recovery = Some(SessionRecoveryState::Rediscovering { message });
+            (
+                true,
+                Some(ReconnectAction::Rediscover {
+                    observed_revision,
+                    attempt: reconnect_attempt,
+                    force_probe: false,
+                    immediate: !was_rediscovering,
+                }),
+            )
+        }
+        TransportErrorDisposition::Terminal(kind) => {
+            let message = bounded_status(close_message.unwrap_or_else(|| {
+                "Automatic reconnect was stopped because the Host returned a non-recoverable error."
+                    .to_owned()
+            }));
+            *recovery = Some(SessionRecoveryState::Terminal {
+                kind: Some(kind),
+                message,
+            });
+            (true, None)
+        }
+    }
 }
 
 impl Workbench {
@@ -1750,69 +1984,22 @@ impl Workbench {
             *active_connection = connection;
         }
         let mut recovery_changed = false;
+        let mut catalog_reconnect_pending = false;
         let mut reconnect_action = None;
         // Only a cached Session can recover in place; first-connect failures
         // keep the explicit startup and project-opening error paths.
         if allow_reconnect && bridge.has_terminated() && !*close_handled {
             *close_handled = true;
-            let disposition = bridge
-                .close_disposition()
-                .unwrap_or(TransportErrorDisposition::RetryTransient);
-            let close_message = bridge.close_message().map(str::to_owned);
-            match disposition {
-                TransportErrorDisposition::RetryTransient => {
-                    if !reconnect_scheduled {
-                        bridge.note_reconnect();
-                        let attempt = *reconnect_attempt;
-                        let message = bounded_status(close_message.unwrap_or_else(|| {
-                            "Connection to the local Host was interrupted; reconnecting…".to_owned()
-                        }));
-                        *recovery = Some(SessionRecoveryState::Reconnecting {
-                            message,
-                            attempt,
-                            in_flight: false,
-                            needs_rediscover: false,
-                        });
-                        recovery_changed = true;
-                        reconnect_action = Some(ReconnectAction::Backoff { attempt });
-                    }
-                }
-                TransportErrorDisposition::RediscoverHost => {
-                    if !reconnect_scheduled {
-                        let attempt = *reconnect_attempt;
-                        let was_rediscovering = matches!(
-                            recovery.as_ref(),
-                            Some(SessionRecoveryState::Reconnecting {
-                                needs_rediscover: true,
-                                ..
-                            })
-                        );
-                        let message = bounded_status(close_message.unwrap_or_else(|| {
-                            "The local Host endpoint or credentials changed; rediscovering the Host…"
-                                .to_owned()
-                        }));
-                        *recovery = Some(SessionRecoveryState::Rediscovering { message });
-                        recovery_changed = true;
-                        reconnect_action = Some(ReconnectAction::Rediscover {
-                            observed_revision,
-                            attempt,
-                            force_probe: false,
-                            immediate: !was_rediscovering,
-                        });
-                    }
-                }
-                TransportErrorDisposition::Terminal(kind) => {
-                    let message = bounded_status(close_message.unwrap_or_else(|| {
-                        "Automatic reconnect was stopped because the Host returned a non-recoverable error."
-                            .to_owned()
-                    }));
-                    *recovery = Some(SessionRecoveryState::Terminal {
-                        kind: Some(kind),
-                        message,
-                    });
-                    recovery_changed = true;
-                }
-            }
+            catalog_reconnect_pending = true;
+            let (changed, action) = handle_terminated_bridge(
+                bridge,
+                observed_revision,
+                recovery,
+                reconnect_scheduled,
+                *reconnect_attempt,
+            );
+            recovery_changed = changed;
+            reconnect_action = action;
         }
         let projection = projection.filter(|_| bridge.has_snapshot());
         // A socket without a fresh snapshot has not recovered the Session.
@@ -1825,15 +2012,22 @@ impl Workbench {
                 recovery_changed = true;
             }
         }
+        let reconnected_online = !was_online && now_online;
+        let permission_catalog_action = PermissionCatalogPollAction::from_poll(
+            bridge.take_permission_catalog_invalidated(),
+            reconnected_online,
+            catalog_reconnect_pending || reconnect_action.is_some(),
+        );
         PolledSessionBridge {
             projection,
             host_connection,
-            reconnected_online: !was_online && now_online,
+            reconnected_online,
             recovery_changed,
             diff: bridge.take_git_diff_result(),
             receipt: bridge.take_prompt_receipt(),
             queue_update_error: bridge.take_queue_update_error(),
             cancel_failed: bridge.take_cancel_failed(),
+            permission_catalog_action,
             reconnect_action,
         }
     }
@@ -1904,6 +2098,7 @@ impl Workbench {
         } else if polled.recovery_changed {
             cx.notify();
         }
+        self.sync_permission_catalog_after_poll(polled.permission_catalog_action, cx);
         if self
             .current_projection()
             .is_some_and(|session| &session.key == key)
@@ -2146,6 +2341,130 @@ impl Workbench {
         self.host
             .as_ref()
             .map_or(0, ActiveHost::broadcast_model_catalog_refresh)
+    }
+
+    /// Current Host-level `permissionPresets/catalog` state for UI rendering.
+    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
+    pub(super) fn permission_catalog_state(&self) -> PermissionCatalogState {
+        if let Some(host) = self.host.as_ref() {
+            return host.permission_catalog_state();
+        }
+        match self.host_access {
+            Some(HostAccessState::Starting) => PermissionCatalogState::Loading,
+            Some(HostAccessState::Connected(_) | HostAccessState::Offline(_)) | None => {
+                PermissionCatalogState::Unsupported
+            }
+        }
+    }
+
+    /// Current Session `permissions` projection plus in-flight switch and error state.
+    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
+    pub(super) fn session_permission_state(&self, key: &SessionKey) -> HostPermissionState {
+        self.host
+            .as_ref()
+            .map_or_else(HostPermissionState::default, |host| {
+                host.session_permission_state(key)
+            })
+    }
+
+    /// Switch one active Session's permission preset via `/permission <preset>`.
+    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
+    pub(super) fn set_session_permission_preset(
+        &self,
+        key: &SessionKey,
+        preset: String,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
+        let Some(host) = self.host.as_ref() else {
+            return EffectResult::Unavailable;
+        };
+        let result = host.set_permission_preset(key, preset);
+        self.show_current_host_notices(cx);
+        cx.notify();
+        result
+    }
+
+    /// Asynchronously fetch or refresh the active Host's `permissionPresets/catalog`,
+    /// discarding any response whose Host instance or fetch generation is stale.
+    pub(super) fn refresh_permission_catalog(&self, cx: &mut Context<Self>) {
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        let client = host.client();
+        let host_token = Rc::clone(&host.catalog_instance_token);
+        let revision = client.endpoint_revision();
+        let (generation, state_changed) =
+            host.permission_catalog.borrow_mut().begin_fetch(revision);
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.permission_presets_catalog() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_permission_catalog_fetch(&host_token, generation, result, cx);
+            });
+        });
+        let previous = host
+            .permission_catalog
+            .borrow_mut()
+            .set_task(generation, task);
+        drop(previous);
+        if state_changed {
+            cx.notify();
+        }
+    }
+
+    fn finish_permission_catalog_fetch(
+        &mut self,
+        host_token: &Rc<()>,
+        generation: u64,
+        result: Result<PermissionCatalog, HostConfigError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        if !Rc::ptr_eq(&host.catalog_instance_token, host_token) {
+            return;
+        }
+        let applied = host
+            .permission_catalog
+            .borrow_mut()
+            .finish_fetch(generation, result);
+        if applied {
+            cx.notify();
+        }
+    }
+
+    fn sync_permission_catalog_after_poll(
+        &self,
+        action: PermissionCatalogPollAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PermissionCatalogPollAction::None => {}
+            PermissionCatalogPollAction::MarkReconnectPending => {
+                if let Some(host) = self.host.as_ref() {
+                    host.permission_catalog
+                        .borrow_mut()
+                        .note_reconnect_pending();
+                }
+            }
+            PermissionCatalogPollAction::RefreshInvalidated => {
+                self.refresh_permission_catalog(cx);
+            }
+            PermissionCatalogPollAction::RefreshIfStale => {
+                let should_refresh = self.host.as_ref().is_some_and(|host| {
+                    let revision = host.local.endpoint_revision();
+                    host.permission_catalog
+                        .borrow()
+                        .should_refresh_on_online(revision)
+                });
+                if should_refresh {
+                    self.refresh_permission_catalog(cx);
+                }
+            }
+        }
     }
 
     #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
@@ -2420,7 +2739,7 @@ impl Workbench {
                     ownership,
                     revision,
                 } => {
-                    self.apply_catalog_host_rediscovered(ownership, revision);
+                    self.apply_catalog_host_rediscovered(ownership, revision, cx);
                 }
             }
             changed = true;
@@ -2432,7 +2751,12 @@ impl Workbench {
         }
     }
 
-    fn apply_catalog_host_rediscovered(&mut self, ownership: LocalHostOwnership, revision: u64) {
+    fn apply_catalog_host_rediscovered(
+        &mut self,
+        ownership: LocalHostOwnership,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
         let Some(host) = self.host.as_ref() else {
             return;
         };
@@ -2450,6 +2774,7 @@ impl Workbench {
         if self.host_access != next {
             self.host_access = next;
         }
+        self.refresh_permission_catalog(cx);
     }
 
     #[allow(dead_code)] // Consumed by T5b-2 sidebar search input (navigation.rs).
@@ -2944,6 +3269,17 @@ impl Workbench {
     }
 }
 
+fn format_permission_catalog_error(error: &HostConfigError) -> String {
+    match error {
+        HostConfigError::Offline { .. } => {
+            "Could not load Host permission presets while offline.".to_owned()
+        }
+        other => {
+            bounded_status(format!("Could not load Host permission presets: {other}")).to_string()
+        }
+    }
+}
+
 fn format_catalog_rpc_error(action: &str, error: &HostConfigError) -> String {
     match error {
         HostConfigError::Offline { .. } => {
@@ -2968,5 +3304,123 @@ fn format_catalog_rpc_error(action: &str, error: &HostConfigError) -> String {
             other => bounded_status(format!("Could not {action}: {other}")).to_string(),
         },
         other => bounded_status(format!("Could not {action}: {other}")).to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use metis::client::{ClientError, PermissionCatalog, PermissionPresetOption};
+    use serde_json::Value;
+
+    use super::*;
+
+    fn sample_catalog(default_preset: &str, include_auto: bool) -> PermissionCatalog {
+        let mut options = vec![
+            PermissionPresetOption {
+                value: "read-only".to_owned(),
+                name: "Read only".to_owned(),
+                description: Some("Inspect files only".to_owned()),
+            },
+            PermissionPresetOption {
+                value: "workspace-write".to_owned(),
+                name: "Workspace write".to_owned(),
+                description: Some("Edit workspace files".to_owned()),
+            },
+        ];
+        if include_auto {
+            options.push(PermissionPresetOption {
+                value: "auto".to_owned(),
+                name: "Auto".to_owned(),
+                description: Some("AI-reviewed approvals".to_owned()),
+            });
+        }
+        PermissionCatalog {
+            default_options: options[..2].to_vec(),
+            options,
+            default_preset: default_preset.to_owned(),
+        }
+    }
+
+    #[test]
+    fn permission_catalog_tracker_handles_loading_ready_unsupported_failed_and_stale_generations() {
+        let mut tracker = PermissionCatalogTracker::new(0);
+        assert_eq!(tracker.state(), PermissionCatalogState::Loading);
+
+        // 1. Initial fetch loads catalog into `Ready`.
+        let (gen_1, state_changed_1) = tracker.begin_fetch(0);
+        assert_eq!(gen_1, 1);
+        assert!(!state_changed_1);
+        let first = sample_catalog("workspace-write", false);
+        assert!(tracker.finish_fetch(gen_1, Ok(first.clone())));
+        assert_eq!(
+            tracker.state(),
+            PermissionCatalogState::Ready(Rc::new(first.clone()))
+        );
+        assert!(!tracker.should_refresh_on_online(0));
+
+        // 2. Same-revision invalidation (`permission-presets/catalog-changed`) keeps current
+        // `Ready` catalog visible without flickering to `Loading`, and discards stale replies.
+        let (gen_2, state_changed_2) = tracker.begin_fetch(0);
+        assert_eq!(gen_2, 2);
+        assert!(!state_changed_2);
+        assert_eq!(
+            tracker.state(),
+            PermissionCatalogState::Ready(Rc::new(first))
+        );
+        assert!(!tracker.finish_fetch(
+            gen_1,
+            Err(HostConfigError::Offline {
+                operation: "permissionPresets/catalog",
+                reason: "stale failure".to_owned(),
+            }),
+        ));
+        let refreshed = sample_catalog("read-only", true);
+        assert!(tracker.finish_fetch(gen_2, Ok(refreshed.clone())));
+        assert_eq!(
+            tracker.state(),
+            PermissionCatalogState::Ready(Rc::new(refreshed))
+        );
+
+        // 3. `is_endpoint_unsupported` transitions silently to `Unsupported`.
+        let (gen_3, _) = tracker.begin_fetch(0);
+        let unsupported = HostConfigError::Client {
+            operation: "permissionPresets/catalog",
+            source: Box::new(ClientError::Remote {
+                code: "gateway/method-unavailable".to_owned(),
+                message: "method not found".to_owned(),
+                details: Value::Null,
+            }),
+        };
+        assert!(unsupported.is_endpoint_unsupported());
+        assert!(tracker.finish_fetch(gen_3, Err(unsupported)));
+        assert_eq!(tracker.state(), PermissionCatalogState::Unsupported);
+
+        // 4. Host endpoint revision bump (rediscovery) resets to `Loading` to re-probe.
+        assert!(tracker.should_refresh_on_online(1));
+        let (gen_4, state_changed_4) = tracker.begin_fetch(1);
+        assert!(state_changed_4);
+        assert_eq!(tracker.state(), PermissionCatalogState::Loading);
+
+        // 5. Non-unsupported failures record bounded `Failed(String)` and retry on online.
+        assert!(tracker.finish_fetch(
+            gen_4,
+            Err(HostConfigError::Offline {
+                operation: "permissionPresets/catalog",
+                reason: "connection refused".to_owned(),
+            }),
+        ));
+        assert!(matches!(
+            tracker.state(),
+            PermissionCatalogState::Failed(ref msg) if msg.contains("offline")
+        ));
+        assert!(tracker.should_refresh_on_online(1));
+
+        // 6. Reconnect marks refresh needed even when `Ready`.
+        let (gen_5, state_changed_5) = tracker.begin_fetch(1);
+        assert!(state_changed_5);
+        assert!(tracker.finish_fetch(gen_5, Ok(sample_catalog("workspace-write", false))));
+        assert!(!tracker.should_refresh_on_online(1));
+        tracker.note_reconnect_pending();
+        assert!(tracker.should_refresh_on_online(1));
     }
 }

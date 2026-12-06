@@ -7,8 +7,9 @@ use std::{collections::VecDeque, rc::Rc};
 use metis::{
     client::{
         ApprovalOutcome, CatalogModel, CatalogProviderFailure, ClientError, ClientResult,
-        HostEvent, ModelCatalog, ModelSelection, PromptMode, QueueUpdateAction, SessionQueuedItem,
-        SessionStateSnapshot, TerminalErrorKind, TransportErrorDisposition, UserQuestionOutcome,
+        HostEvent, ModelCatalog, ModelSelection, PermissionSelection, PromptMode,
+        QueueUpdateAction, SessionQueuedItem, SessionStateSnapshot, TerminalErrorKind,
+        TransportErrorDisposition, UserQuestionOutcome, validate_permission_preset,
     },
     session_transport::{ProjectionObserveState, TransportCommand, TransportEvent},
 };
@@ -28,6 +29,7 @@ use crate::workbench::history::ApprovalDecision;
 const NOTICE_LIMIT: usize = 8;
 const NOTICE_TEXT_BYTES: usize = 2 * 1024;
 const NOTICE_TOTAL_BYTES: usize = 4 * 1024;
+const PERMISSION_ERROR_BYTES: usize = 512;
 
 pub(super) struct GitDiffResult {
     pub(super) request_id: u64,
@@ -75,6 +77,17 @@ impl HistoryPaginationView {
     }
 }
 
+/// UI-facing Session permission preset state combining the authoritative Host
+/// `permissions` projection with in-flight `/permission <preset>` switch and
+/// bounded error feedback.
+#[allow(dead_code)] // Consumed by the Workbench permission selector UI.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct HostPermissionState {
+    pub(super) selection: Option<PermissionSelection>,
+    pub(super) pending_preset: Option<String>,
+    pub(super) last_error: Option<String>,
+}
+
 /// Correlates an asynchronous `session/page` request with the bridge generation
 /// and single-flight slot that started it so stale replies are discarded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,6 +126,36 @@ enum LinkState {
     Terminated,
 }
 
+struct PendingPermissionRequest {
+    request_id: u64,
+    preset: String,
+    settled_ok: bool,
+}
+
+#[derive(Default)]
+struct BridgePermissionState {
+    request_counter: u64,
+    pending: Option<PendingPermissionRequest>,
+    projections_observe_active: bool,
+    last_error: Option<String>,
+    catalog_invalidated: bool,
+}
+
+impl BridgePermissionState {
+    fn reset_generation(&mut self) {
+        self.pending = None;
+        self.projections_observe_active = true;
+        self.last_error = None;
+        self.catalog_invalidated = false;
+    }
+
+    fn clear_in_flight(&mut self) {
+        self.pending = None;
+        self.projections_observe_active = false;
+        self.catalog_invalidated = false;
+    }
+}
+
 pub(super) struct HostSessionBridge {
     session: SessionKey,
     project_title: String,
@@ -140,6 +183,7 @@ pub(super) struct HostSessionBridge {
     older_page_counter: u64,
     pending_older_page: Option<OlderPageTicket>,
     older_page_error: Option<String>,
+    permission: BridgePermissionState,
 }
 
 impl HostSessionBridge {
@@ -177,6 +221,7 @@ impl HostSessionBridge {
             older_page_counter: 0,
             pending_older_page: None,
             older_page_error: None,
+            permission: BridgePermissionState::default(),
         }
     }
 
@@ -297,6 +342,67 @@ impl HostSessionBridge {
     /// Reports that the last stop request failed, so the UI can re-enable Stop.
     pub(super) fn take_cancel_failed(&mut self) -> bool {
         std::mem::take(&mut self.cancel_failed)
+    }
+
+    /// Reports whether the Host emitted `permission-presets/catalog-changed`
+    /// since the last poll so the Host owner can refresh `permissionPresets/catalog`.
+    pub(super) fn take_permission_catalog_invalidated(&mut self) -> bool {
+        std::mem::take(&mut self.permission.catalog_invalidated)
+    }
+
+    /// Current Session permission projection plus in-flight switch and error state.
+    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
+    pub(super) fn permission_state(&self) -> HostPermissionState {
+        HostPermissionState {
+            selection: self.reducer.permission_selection().cloned(),
+            pending_preset: self
+                .permission
+                .pending
+                .as_ref()
+                .map(|pending| pending.preset.clone()),
+            last_error: self.permission.last_error.clone(),
+        }
+    }
+
+    /// Switch the Session's active permission preset via `/permission <preset>`.
+    ///
+    /// Rejects offline/uninitialized bridges and invalid or reserved (`custom`)
+    /// preset names before dispatching to the transport.
+    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
+    pub(super) fn set_permission_preset(&mut self, preset: String) -> EffectResult {
+        if self.link != LinkState::Online || !self.has_snapshot {
+            return EffectResult::Unavailable;
+        }
+        if validate_permission_preset(&preset).is_err() {
+            return EffectResult::Unavailable;
+        }
+        let request_id = self.permission.request_counter.wrapping_add(1);
+        match self
+            .commands
+            .try_send(TransportCommand::SetPermissionPreset {
+                request_id,
+                preset: preset.clone(),
+            }) {
+            Ok(()) => {
+                self.permission.request_counter = request_id;
+                self.permission.pending = Some(PendingPermissionRequest {
+                    request_id,
+                    preset,
+                    settled_ok: false,
+                });
+                self.permission.last_error = None;
+                self.dirty = true;
+                EffectResult::Recorded
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let message = permission_error_copy(&preset, &ClientError::CommandQueueFull);
+                self.permission.last_error = Some(message.clone());
+                self.push_notice(message);
+                self.dirty = true;
+                EffectResult::Unavailable
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => EffectResult::Unavailable,
+        }
     }
 
     pub(super) fn take_git_diff_result(&mut self) -> Option<GitDiffResult> {
@@ -708,6 +814,7 @@ impl HostSessionBridge {
         self.git_diff_result = None;
         self.pending_older_page = None;
         self.older_page_error = None;
+        self.permission.reset_generation();
         self.observed_state = None;
         self.observed_queue.clear();
         self.queue_update_error = None;
@@ -726,25 +833,7 @@ impl HostSessionBridge {
         match event {
             TransportEvent::Connected { client_id } => self.apply_connected(client_id),
             TransportEvent::FollowFrame(frame) => self.apply_follow_frame(&frame),
-            TransportEvent::Host(event) => {
-                if self.link != LinkState::Online {
-                    return;
-                }
-                let is_user_question = matches!(event, HostEvent::UserQuestion(_));
-                match self.reducer.apply_host_event(event) {
-                    Ok(changed) => self.dirty |= changed,
-                    Err(error) => {
-                        // The reducer already failed closed on answerability.
-                        self.dirty = true;
-                        let notice = if is_user_question {
-                            format!("Host user-question tracking was disabled: {error}")
-                        } else {
-                            format!("Host approval tracking was disabled: {error}")
-                        };
-                        self.push_notice(notice);
-                    }
-                }
-            }
+            TransportEvent::Host(event) => self.apply_host_event(event),
 
             TransportEvent::ModelCatalog(result) => {
                 if self.link != LinkState::Online {
@@ -780,6 +869,16 @@ impl HostSessionBridge {
             TransportEvent::ModelSelected(_) => {
                 // Authoritative modelSelection arrives via `session/follow` projection updates.
                 self.dirty = true;
+            }
+            TransportEvent::PermissionPresetResult {
+                request_id,
+                preset,
+                result,
+            } => {
+                if self.link != LinkState::Online {
+                    return;
+                }
+                self.apply_permission_preset_result(request_id, &preset, &result);
             }
             TransportEvent::PromptAccepted { request_id } => {
                 if self
@@ -830,6 +929,7 @@ impl HostSessionBridge {
         self.pending_git_diff = None;
         self.pending_older_page = None;
         self.older_page_error = None;
+        self.permission.clear_in_flight();
         self.finish_unacknowledged_prompt();
         self.reducer.mark_user_questions_offline();
         self.reducer.mark_jobs_offline();
@@ -871,16 +971,53 @@ impl HostSessionBridge {
         }
         match event {
             TransportEvent::ProjectionsSnapshot(snapshot) => {
+                let seq_before = self.reducer.projections_as_of_seq();
+                let selection_before = self.reducer.permission_selection().cloned();
+                let accepted = match &snapshot {
+                    metis::client::SessionProjections::Sequenced(baseline) => {
+                        baseline.as_of_seq >= -1
+                            && seq_before.is_none_or(|current| baseline.as_of_seq >= current)
+                    }
+                    metis::client::SessionProjections::MigrationRequired { .. } => {
+                        seq_before.is_none()
+                    }
+                };
                 if self.reducer.apply_projections_snapshot(&snapshot) {
                     self.dirty = true;
                 }
+                if accepted {
+                    let permissions_changed =
+                        self.reducer.permission_selection() != selection_before.as_ref();
+                    self.reconcile_pending_permission_preset(permissions_changed, false);
+                }
             }
             TransportEvent::ProjectionUpdated(update) => {
+                let has_permissions_key = update
+                    .changes
+                    .iter()
+                    .any(|change| change.key == "permissions");
+                let seq_before = self.reducer.projections_as_of_seq();
+                let selection_before = self.reducer.permission_selection().cloned();
                 if self.reducer.apply_projection_update(&update) {
                     self.dirty = true;
                 }
+                if self.reducer.projections_as_of_seq() != seq_before && has_permissions_key {
+                    let permissions_changed =
+                        self.reducer.permission_selection() != selection_before.as_ref();
+                    self.reconcile_pending_permission_preset(permissions_changed, true);
+                }
             }
             TransportEvent::ProjectionObserveStatus(status) => {
+                self.permission.projections_observe_active = false;
+                if self
+                    .permission
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.settled_ok)
+                {
+                    self.permission.pending = None;
+                    self.dirty = true;
+                }
                 if let ProjectionObserveState::Failed(error) = status {
                     self.push_notice(format!(
                         "Host Session projection observation stopped: {error}"
@@ -980,6 +1117,7 @@ impl HostSessionBridge {
             return;
         }
         self.dirty = true;
+        let selection_before = self.reducer.permission_selection().cloned();
         match self.reducer.apply(frame) {
             Ok(()) => {
                 if frame["type"] == "snapshot" {
@@ -987,6 +1125,9 @@ impl HostSessionBridge {
                     // A fresh snapshot resets the journal pagination anchor.
                     self.pending_older_page = None;
                     self.older_page_error = None;
+                    let permissions_changed =
+                        self.reducer.permission_selection() != selection_before.as_ref();
+                    self.reconcile_pending_permission_preset(permissions_changed, false);
                 }
             }
             Err(error) => {
@@ -1001,6 +1142,7 @@ impl HostSessionBridge {
                 self.pending_git_diff = None;
                 self.pending_older_page = None;
                 self.older_page_error = None;
+                self.permission.clear_in_flight();
                 self.finish_unacknowledged_prompt();
                 self.reducer.mark_user_questions_offline();
                 self.reducer.mark_jobs_offline();
@@ -1011,6 +1153,93 @@ impl HostSessionBridge {
                     "Host Session history was rejected; the projection is frozen: {error}"
                 ));
             }
+        }
+    }
+
+    fn apply_host_event(&mut self, event: HostEvent) {
+        if self.link != LinkState::Online {
+            return;
+        }
+        if matches!(event, HostEvent::PermissionPresetsCatalogChanged) {
+            self.permission.catalog_invalidated = true;
+            return;
+        }
+        let is_user_question = matches!(event, HostEvent::UserQuestion(_));
+        match self.reducer.apply_host_event(event) {
+            Ok(changed) => self.dirty |= changed,
+            Err(error) => {
+                // The reducer already failed closed on answerability.
+                self.dirty = true;
+                let notice = if is_user_question {
+                    format!("Host user-question tracking was disabled: {error}")
+                } else {
+                    format!("Host approval tracking was disabled: {error}")
+                };
+                self.push_notice(notice);
+            }
+        }
+    }
+
+    fn apply_permission_preset_result(
+        &mut self,
+        request_id: u64,
+        preset: &str,
+        result: &ClientResult<()>,
+    ) {
+        // Ignore stale or superseded replies that do not match the active request id.
+        let Some(active) = self.permission.pending.as_mut() else {
+            return;
+        };
+        if active.request_id != request_id {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                if self.permission.last_error.take().is_some() {
+                    self.dirty = true;
+                }
+                let already_reflected = self
+                    .reducer
+                    .permission_selection()
+                    .is_some_and(|selection| selection.current_value == active.preset);
+                if !self.permission.projections_observe_active || already_reflected {
+                    self.permission.pending = None;
+                    self.dirty = true;
+                } else {
+                    active.settled_ok = true;
+                }
+            }
+            Err(error) => {
+                self.permission.pending = None;
+                let message = permission_error_copy(preset, error);
+                self.permission.last_error = Some(message.clone());
+                self.push_notice(message);
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn reconcile_pending_permission_preset(
+        &mut self,
+        permissions_changed: bool,
+        allow_unchanged_match: bool,
+    ) {
+        let Some(active) = self.permission.pending.as_ref() else {
+            return;
+        };
+        let matches_pending = self
+            .reducer
+            .permission_selection()
+            .is_some_and(|selection| selection.current_value == active.preset);
+        let should_clear = if active.settled_ok {
+            true
+        } else {
+            matches_pending && (permissions_changed || allow_unchanged_match)
+        };
+        if should_clear {
+            self.permission.pending = None;
+            self.permission.last_error = None;
+            self.dirty = true;
         }
     }
 
@@ -1178,15 +1407,8 @@ impl HostSessionBridge {
         EffectResult::Recorded
     }
 
-    fn push_notice(&mut self, mut notice: String) {
-        if notice.len() > NOTICE_TEXT_BYTES {
-            let mut boundary = NOTICE_TEXT_BYTES;
-            while !notice.is_char_boundary(boundary) {
-                boundary -= 1;
-            }
-            notice.truncate(boundary);
-            notice.push('…');
-        }
+    fn push_notice(&mut self, notice: String) {
+        let notice = truncate_utf8(notice, NOTICE_TEXT_BYTES);
         while self.notices.len() >= NOTICE_LIMIT
             || self.notices.iter().map(String::len).sum::<usize>() + notice.len()
                 > NOTICE_TOTAL_BYTES
@@ -1195,6 +1417,40 @@ impl HostSessionBridge {
         }
         self.notices.push_back(notice);
     }
+}
+
+fn truncate_utf8(mut text: String, max_bytes: usize) -> String {
+    if text.len() > max_bytes {
+        let mut boundary = max_bytes;
+        while !text.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        text.truncate(boundary);
+        text.push('…');
+    }
+    text
+}
+
+fn permission_error_copy(preset: &str, error: &ClientError) -> String {
+    let raw = match error {
+        ClientError::CommandQueueFull => {
+            "Session is busy with other requests. Retry switching permissions.".to_owned()
+        }
+        ClientError::Timeout { .. } => {
+            format!("Switching permission preset to {preset} timed out.")
+        }
+        ClientError::ConnectionClosed | ClientError::Transport { .. } => {
+            "Connection to the Host was interrupted while switching permissions.".to_owned()
+        }
+        ClientError::Remote { message, .. } if !message.trim().is_empty() => {
+            format!(
+                "Could not switch permission preset to {preset}: {}",
+                message.trim()
+            )
+        }
+        other => format!("Could not switch permission preset to {preset}: {other}"),
+    };
+    truncate_utf8(raw, PERMISSION_ERROR_BYTES)
 }
 
 fn older_page_error_copy(error: &ClientError) -> String {
@@ -3979,5 +4235,495 @@ mod tests {
         let notices = fixture.bridge.borrow_mut().take_notices();
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains("projection observation stopped"));
+    }
+
+    fn permission_update(seq: i64, preset: &str) -> metis::client::SessionProjectionUpdate {
+        metis::client::SessionProjectionUpdate {
+            seq,
+            changes: vec![metis::client::SessionProjectionChange {
+                key: "permissions".to_owned(),
+                val: json!({ "currentValue": preset }),
+            }],
+        }
+    }
+
+    fn connected_permission_fixture(initial_preset: &str) -> Fixture {
+        let fixture = fixture();
+        connect(&fixture);
+        let mut initial = snapshot(&[], -1);
+        initial["projections"]["values"]["permissions"] = json!({ "currentValue": initial_preset });
+        send(&fixture, TransportEvent::FollowFrame(initial));
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        fixture
+    }
+
+    fn request_permission_preset(fixture: &mut Fixture, preset: &str) -> u64 {
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .set_permission_preset(preset.to_owned()),
+            EffectResult::Recorded
+        );
+        match fixture.commands.try_recv() {
+            Ok(TransportCommand::SetPermissionPreset {
+                request_id,
+                preset: sent,
+            }) => {
+                assert_eq!(sent, preset);
+                request_id
+            }
+            other => panic!("expected SetPermissionPreset({preset}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn permission_preset_switch_tracks_pending_and_projection_confirmation() {
+        let mut fixture = fixture();
+
+        // Offline / pre-snapshot switches are rejected cleanly without queueing commands.
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .set_permission_preset("read-only".to_owned()),
+            EffectResult::Unavailable
+        );
+        connect(&fixture);
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .set_permission_preset("read-only".to_owned()),
+            EffectResult::Unavailable
+        );
+
+        let mut initial = snapshot(&[], -1);
+        initial["projections"]["values"]["permissions"] =
+            json!({ "currentValue": "workspace-write" });
+        send(&fixture, TransportEvent::FollowFrame(initial));
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+
+        // Reserved `custom` and malformed presets are rejected before transport dispatch.
+        for invalid in ["", "custom", "read-only\n/compact", "/permission read-only"] {
+            assert_eq!(
+                fixture
+                    .bridge
+                    .borrow_mut()
+                    .set_permission_preset(invalid.to_owned()),
+                EffectResult::Unavailable,
+                "invalid preset {invalid:?} must be rejected"
+            );
+        }
+        assert!(fixture.commands.try_recv().is_err());
+
+        // Valid switch stays pending across RPC `Ok(())` until matching `permissions` projection lands.
+        let first_request_id = request_permission_preset(&mut fixture, "read-only");
+        send(
+            &fixture,
+            TransportEvent::PermissionPresetResult {
+                request_id: first_request_id,
+                preset: "read-only".to_owned(),
+                result: Ok(()),
+            },
+        );
+        let _ = fixture.bridge.borrow_mut().poll();
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow()
+                .permission_state()
+                .pending_preset
+                .as_deref(),
+            Some("read-only")
+        );
+
+        send(
+            &fixture,
+            TransportEvent::ProjectionUpdated(permission_update(1, "read-only")),
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            fixture.bridge.borrow().permission_state(),
+            HostPermissionState {
+                selection: Some(PermissionSelection {
+                    current_value: "read-only".to_owned(),
+                }),
+                pending_preset: None,
+                last_error: None,
+            }
+        );
+
+        // Idempotent switch to already-active preset clears pending on `PermissionPresetResult(Ok)`.
+        let second_request_id = request_permission_preset(&mut fixture, "read-only");
+        assert!(second_request_id > first_request_id);
+        send(
+            &fixture,
+            TransportEvent::PermissionPresetResult {
+                request_id: second_request_id,
+                preset: "read-only".to_owned(),
+                result: Ok(()),
+            },
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            fixture.bridge.borrow().permission_state().pending_preset,
+            None
+        );
+    }
+
+    #[test]
+    fn permission_preset_switch_handles_rejection_stale_reply_and_reconnect() {
+        let mut fixture = connected_permission_fixture("read-only");
+
+        // Rejected switch clears pending and captures bounded UTF-8-safe error + notice.
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .set_permission_preset("unknown-preset".to_owned()),
+            EffectResult::Recorded
+        );
+        let first_request_id = match fixture.commands.try_recv() {
+            Ok(TransportCommand::SetPermissionPreset { request_id, .. }) => request_id,
+            other => panic!("expected SetPermissionPreset command, got {other:?}"),
+        };
+        send(
+            &fixture,
+            TransportEvent::PermissionPresetResult {
+                request_id: first_request_id,
+                preset: "unknown-preset".to_owned(),
+                result: Err(ClientError::Remote {
+                    code: "permission/rejected".to_owned(),
+                    message: "拒绝".repeat(400),
+                    details: Value::Null,
+                }),
+            },
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        let failed = fixture.bridge.borrow().permission_state();
+        assert_eq!(failed.pending_preset, None);
+        let err = failed
+            .last_error
+            .expect("bounded permission error recorded");
+        assert!(err.contains("unknown-preset"));
+        assert!(err.ends_with('…'));
+        assert!(err.len() <= PERMISSION_ERROR_BYTES + '…'.len_utf8());
+        assert_eq!(fixture.bridge.borrow_mut().take_notices().len(), 1);
+
+        // Starting a newer switch clears stale error; stale reply for older request is ignored.
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .set_permission_preset("danger-full-access".to_owned()),
+            EffectResult::Recorded
+        );
+        let _second_request_id = match fixture.commands.try_recv() {
+            Ok(TransportCommand::SetPermissionPreset { request_id, .. }) => {
+                assert!(request_id > first_request_id);
+                request_id
+            }
+            other => panic!("expected second SetPermissionPreset command, got {other:?}"),
+        };
+        assert_eq!(fixture.bridge.borrow().permission_state().last_error, None);
+        send(
+            &fixture,
+            TransportEvent::PermissionPresetResult {
+                request_id: first_request_id,
+                preset: "unknown-preset".to_owned(),
+                result: Err(ClientError::Protocol("stale failure")),
+            },
+        );
+        let _ = fixture.bridge.borrow_mut().poll();
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow()
+                .permission_state()
+                .pending_preset
+                .as_deref(),
+            Some("danger-full-access")
+        );
+        assert_eq!(fixture.bridge.borrow().permission_state().last_error, None);
+
+        // Reconnect clears pending preset, error, and old projection cleanly.
+        connect(&fixture);
+        let _ = fixture.bridge.borrow_mut().poll();
+        assert_eq!(
+            fixture.bridge.borrow().permission_state(),
+            HostPermissionState::default()
+        );
+    }
+
+    #[test]
+    fn permission_preset_switch_ignores_unrelated_updates_and_stale_errors() {
+        let mut fixture = connected_permission_fixture("workspace-write");
+
+        // Rapid A -> B switch back to currently active preset (`workspace-write`).
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .set_permission_preset("read-only".to_owned()),
+            EffectResult::Recorded
+        );
+        let req_a = match fixture.commands.try_recv() {
+            Ok(TransportCommand::SetPermissionPreset { request_id, preset }) => {
+                assert_eq!(preset, "read-only");
+                request_id
+            }
+            other => panic!("expected SetPermissionPreset A, got {other:?}"),
+        };
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .set_permission_preset("workspace-write".to_owned()),
+            EffectResult::Recorded
+        );
+        let req_b = match fixture.commands.try_recv() {
+            Ok(TransportCommand::SetPermissionPreset { request_id, preset }) => {
+                assert_eq!(preset, "workspace-write");
+                assert!(request_id > req_a);
+                request_id
+            }
+            other => panic!("expected SetPermissionPreset B, got {other:?}"),
+        };
+
+        // An unrelated `tokenUsage` projection update must NOT prematurely clear pending B
+        // even though the reducer's current selection is already `workspace-write`.
+        send(
+            &fixture,
+            TransportEvent::ProjectionUpdated(token_usage_update(1, 10, 5, 0)),
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow()
+                .permission_state()
+                .pending_preset
+                .as_deref(),
+            Some("workspace-write")
+        );
+
+        // Late error from superseded request A must NOT overwrite B or pollute `last_error`.
+        send(
+            &fixture,
+            TransportEvent::PermissionPresetResult {
+                request_id: req_a,
+                preset: "read-only".to_owned(),
+                result: Err(ClientError::Protocol("late failure from A")),
+            },
+        );
+        let _ = fixture.bridge.borrow_mut().poll();
+        let state = fixture.bridge.borrow().permission_state();
+        assert_eq!(state.pending_preset.as_deref(), Some("workspace-write"));
+        assert_eq!(state.last_error, None);
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_notices(),
+            Vec::<String>::new()
+        );
+
+        // Completing B clears pending cleanly; any duplicate/late error for A while idle is also ignored.
+        send(
+            &fixture,
+            TransportEvent::PermissionPresetResult {
+                request_id: req_b,
+                preset: "workspace-write".to_owned(),
+                result: Ok(()),
+            },
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            fixture.bridge.borrow().permission_state().pending_preset,
+            None
+        );
+
+        send(
+            &fixture,
+            TransportEvent::PermissionPresetResult {
+                request_id: req_a,
+                preset: "read-only".to_owned(),
+                result: Err(ClientError::Protocol("very late failure from A")),
+            },
+        );
+        let _ = fixture.bridge.borrow_mut().poll();
+        assert_eq!(fixture.bridge.borrow().permission_state().last_error, None);
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_notices(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn permission_preset_switch_clears_pending_when_projection_observe_stops_or_peer_wins() {
+        // Case 1: Projection observation is Unsupported before switch `Ok(())` arrives.
+        let mut unsupported_before = connected_permission_fixture("workspace-write");
+        send(
+            &unsupported_before,
+            TransportEvent::ProjectionObserveStatus(ProjectionObserveState::Unsupported),
+        );
+        let _ = unsupported_before.bridge.borrow_mut().poll();
+
+        let req_1 = request_permission_preset(&mut unsupported_before, "read-only");
+        send(
+            &unsupported_before,
+            TransportEvent::PermissionPresetResult {
+                request_id: req_1,
+                preset: "read-only".to_owned(),
+                result: Ok(()),
+            },
+        );
+        assert!(unsupported_before.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            unsupported_before
+                .bridge
+                .borrow()
+                .permission_state()
+                .pending_preset,
+            None
+        );
+
+        // Case 2: Switch `Ok(())` arrives first, then projection observation degrades to Unsupported.
+        let mut unsupported_after = connected_permission_fixture("workspace-write");
+        let req_2 = request_permission_preset(&mut unsupported_after, "read-only");
+        send(
+            &unsupported_after,
+            TransportEvent::PermissionPresetResult {
+                request_id: req_2,
+                preset: "read-only".to_owned(),
+                result: Ok(()),
+            },
+        );
+        let _ = unsupported_after.bridge.borrow_mut().poll();
+        assert_eq!(
+            unsupported_after
+                .bridge
+                .borrow()
+                .permission_state()
+                .pending_preset
+                .as_deref(),
+            Some("read-only")
+        );
+        send(
+            &unsupported_after,
+            TransportEvent::ProjectionObserveStatus(ProjectionObserveState::Unsupported),
+        );
+        assert!(unsupported_after.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            unsupported_after
+                .bridge
+                .borrow()
+                .permission_state()
+                .pending_preset,
+            None
+        );
+
+        // Case 3: Concurrent switch by another client to `C` after `Ok(())` clears pending cleanly.
+        let mut peer_wins = connected_permission_fixture("workspace-write");
+        let req_3 = request_permission_preset(&mut peer_wins, "read-only");
+        send(
+            &peer_wins,
+            TransportEvent::PermissionPresetResult {
+                request_id: req_3,
+                preset: "read-only".to_owned(),
+                result: Ok(()),
+            },
+        );
+        let _ = peer_wins.bridge.borrow_mut().poll();
+        assert_eq!(
+            peer_wins
+                .bridge
+                .borrow()
+                .permission_state()
+                .pending_preset
+                .as_deref(),
+            Some("read-only")
+        );
+
+        send(
+            &peer_wins,
+            TransportEvent::ProjectionUpdated(permission_update(2, "danger-full-access")),
+        );
+        assert!(peer_wins.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            peer_wins.bridge.borrow().permission_state(),
+            HostPermissionState {
+                selection: Some(PermissionSelection {
+                    current_value: "danger-full-access".to_owned(),
+                }),
+                pending_preset: None,
+                last_error: None,
+            }
+        );
+    }
+
+    #[test]
+    fn permission_preset_switch_reports_full_command_queue_and_catalog_changed_flag() {
+        let (commands, mut command_rx) = mpsc::channel(1);
+        let (events, event_rx) = mpsc::channel(8);
+        let mut bridge =
+            HostSessionBridge::new(session_key(), "metis".to_owned(), 0, commands, event_rx);
+
+        // `PermissionPresetsCatalogChanged` while connecting/offline is ignored.
+        events
+            .try_send(TransportEvent::Host(
+                HostEvent::PermissionPresetsCatalogChanged,
+            ))
+            .unwrap();
+        let _ = bridge.poll();
+        assert!(!bridge.take_permission_catalog_invalidated());
+
+        events
+            .try_send(TransportEvent::Connected {
+                client_id: "client-1".to_owned(),
+            })
+            .unwrap();
+        events
+            .try_send(TransportEvent::FollowFrame(snapshot(&[], -1)))
+            .unwrap();
+        events
+            .try_send(TransportEvent::Host(
+                HostEvent::PermissionPresetsCatalogChanged,
+            ))
+            .unwrap();
+        assert!(bridge.poll().is_some());
+        assert!(bridge.take_permission_catalog_invalidated());
+        assert!(!bridge.take_permission_catalog_invalidated());
+
+        // Fill the 1-slot command channel, then verify `set_permission_preset` surfaces bounded error.
+        assert_eq!(
+            bridge.set_permission_preset("read-only".to_owned()),
+            EffectResult::Recorded
+        );
+        assert_eq!(
+            bridge.set_permission_preset("workspace-write".to_owned()),
+            EffectResult::Unavailable
+        );
+        let state = bridge.permission_state();
+        assert_eq!(state.pending_preset.as_deref(), Some("read-only"));
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("busy"))
+        );
+        assert_eq!(bridge.take_notices().len(), 1);
+        let _ = command_rx.try_recv();
+
+        // Closing transport clears in-flight pending preset and catalog-changed flag.
+        events
+            .try_send(TransportEvent::Host(
+                HostEvent::PermissionPresetsCatalogChanged,
+            ))
+            .unwrap();
+        events
+            .try_send(TransportEvent::Closed { reason: None })
+            .unwrap();
+        assert!(bridge.poll().is_some());
+        assert_eq!(bridge.permission_state().pending_preset, None);
+        assert!(!bridge.take_permission_catalog_invalidated());
     }
 }

@@ -4706,3 +4706,121 @@ fn catalog_worker_rediscovers_host_with_zero_attached_sessions_and_refreshes_acc
         },
     );
 }
+
+#[gpui_kit::test]
+fn permission_presets_real_host_loads_catalog_switches_preset_and_syncs_projection(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::PERMISSION_PRESET_CUSTOM;
+
+    use super::{EffectResult, local_host::PermissionCatalogState};
+
+    let directory = TestDirectory::new("permission-presets-workbench");
+    let config = model_fixture_config(&directory);
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+
+    // 1. Host-level permission catalog loads asynchronously into `Ready`.
+    wait_for(
+        &mut cx,
+        "Host permissionPresets/catalog ready and session permissions projected",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                let catalog_ready = matches!(
+                    view.permission_catalog_state(),
+                    PermissionCatalogState::Ready(_)
+                );
+                let session_ready = view.current_projection().is_some_and(|session| {
+                    session.connection == ConnectionState::Online
+                        && view
+                            .session_permission_state(&session.key)
+                            .selection
+                            .is_some()
+                });
+                catalog_ready && session_ready
+            })
+        },
+    );
+
+    let key = current_key(&view, &cx);
+    let catalog = view.read_with(&cx, |view, _| match view.permission_catalog_state() {
+        PermissionCatalogState::Ready(catalog) => catalog,
+        other => panic!("expected Ready permission catalog, got {other:?}"),
+    });
+    assert!(catalog.is_selectable("read-only"));
+    assert!(catalog.is_selectable("workspace-write"));
+    assert!(catalog.is_selectable("danger-full-access"));
+    assert!(!catalog.is_selectable(PERMISSION_PRESET_CUSTOM));
+
+    // 2. Switch permission preset via Workbench -> ActiveHost -> HostSessionBridge and wait for projection sync.
+    for target in ["read-only", "workspace-write"] {
+        let recorded = cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.set_session_permission_preset(&key, target.to_owned(), cx)
+            })
+        });
+        assert_eq!(recorded, EffectResult::Recorded);
+        wait_for(
+            &mut cx,
+            "permissions projection matches switched preset",
+            |cx| {
+                view.read_with(cx, |view, _| {
+                    let state = view.session_permission_state(&key);
+                    state
+                        .selection
+                        .as_ref()
+                        .is_some_and(|sel| sel.current_value == target)
+                        && state.pending_preset.is_none()
+                        && state.last_error.is_none()
+                })
+            },
+        );
+    }
+
+    // 3. Reserved `custom` is rejected synchronously without mutating state.
+    let custom_result = cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_session_permission_preset(&key, PERMISSION_PRESET_CUSTOM.to_owned(), cx)
+        })
+    });
+    assert_eq!(custom_result, EffectResult::Unavailable);
+
+    // 4. Unknown valid-syntax preset is rejected by the Host and surfaces bounded error without mutating selection.
+    let unknown_result = cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_session_permission_preset(&key, "nonexistent-preset".to_owned(), cx)
+        })
+    });
+    assert_eq!(unknown_result, EffectResult::Recorded);
+    wait_for(
+        &mut cx,
+        "unknown permission preset error surfaces without mutating active selection",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                let state = view.session_permission_state(&key);
+                state.pending_preset.is_none()
+                    && state.last_error.is_some()
+                    && state
+                        .selection
+                        .as_ref()
+                        .is_some_and(|sel| sel.current_value == "workspace-write")
+            })
+        },
+    );
+
+    // 5. Explicit catalog refresh keeps `Ready` state healthy on the active Host.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.refresh_permission_catalog(cx);
+        });
+    });
+    wait_for(&mut cx, "permission catalog refresh settles Ready", |cx| {
+        view.read_with(cx, |view, _| {
+            matches!(
+                view.permission_catalog_state(),
+                PermissionCatalogState::Ready(ref refreshed)
+                    if refreshed.is_selectable("workspace-write")
+            )
+        })
+    });
+}
