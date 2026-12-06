@@ -15,15 +15,18 @@ use gpui_kit::{Context, Window, component::ThemeMode};
 
 use super::session::{
     ActiveTurn, ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
-    QueueItemProjection, SessionIntent, SessionPermissionPolicy, SessionProjection, TimelineItem,
-    ToolCallProjection, TurnSpan, Workbench, WorkbenchProjection,
+    PermissionCatalogState, QueueItemProjection, SessionIntent, SessionPermissionState,
+    SessionProjection, TimelineItem, ToolCallProjection, TurnSpan, Workbench, WorkbenchProjection,
 };
 use crate::workbench::{
     history::ApprovalDecision,
     identity::{ProjectKey, SessionKey, ToolCallKey, WorktreeKey},
     stats::{ActivityInput, ContextBreakdown, ContextInput, StatsInput, UsageInput},
 };
-use metis::client::{CatalogModel, ModelEffort, ModelRoute, ModelSelection};
+use metis::client::{
+    CatalogModel, ModelEffort, ModelRoute, ModelSelection, PermissionCatalog,
+    PermissionPresetOption, PermissionSelection,
+};
 
 pub(super) fn session(id: &str) -> SessionKey {
     SessionKey::new(
@@ -66,6 +69,50 @@ pub(super) fn models() -> Rc<Vec<CatalogModel>> {
     )
 }
 
+pub(super) fn permission_catalog() -> Rc<PermissionCatalog> {
+    let options = vec![
+        PermissionPresetOption {
+            value: "read-only".to_owned(),
+            name: "Read Only".to_owned(),
+            description: Some(
+                "Inspect files without modifying the workspace or running mutating commands."
+                    .to_owned(),
+            ),
+        },
+        PermissionPresetOption {
+            value: "workspace-write".to_owned(),
+            name: "Workspace Write".to_owned(),
+            description: Some(
+                "Read and edit files inside the workspace; ask before external commands."
+                    .to_owned(),
+            ),
+        },
+        PermissionPresetOption {
+            value: "danger-full-access".to_owned(),
+            name: "Full Access".to_owned(),
+            description: Some(
+                "Run commands and edit files without sandbox or approval prompts.".to_owned(),
+            ),
+        },
+    ];
+    Rc::new(PermissionCatalog {
+        default_options: options.clone(),
+        options,
+        default_preset: "workspace-write".to_owned(),
+    })
+}
+
+pub(super) fn permission_state(current: &str) -> SessionPermissionState {
+    SessionPermissionState {
+        selection: Some(PermissionSelection {
+            current_value: current.to_owned(),
+        }),
+        catalog: PermissionCatalogState::Ready(permission_catalog()),
+        pending_preset: None,
+        last_error: None,
+    }
+}
+
 pub(super) fn session_projection(id: &str) -> SessionProjection {
     let key = session(id);
     let call = ToolCallProjection {
@@ -106,7 +153,7 @@ pub(super) fn session_projection(id: &str) -> SessionProjection {
             steps: 3,
         }),
         queue: Vec::new(),
-        permission: SessionPermissionPolicy::AskEachTime,
+        permission: permission_state("workspace-write"),
         models: models(),
         initial_selection: Some(selection("model-a", Some("Low"))),
         loading_models: false,

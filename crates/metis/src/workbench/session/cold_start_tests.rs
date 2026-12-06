@@ -4708,6 +4708,7 @@ fn catalog_worker_rediscovers_host_with_zero_attached_sessions_and_refreshes_acc
 }
 
 #[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // End-to-end real Host test covering catalog load, switching, projection sync, rejection, and refresh.
 fn permission_presets_real_host_loads_catalog_switches_preset_and_syncs_projection(
     cx: &mut TestAppContext,
 ) {
@@ -4751,6 +4752,18 @@ fn permission_presets_real_host_loads_catalog_switches_preset_and_syncs_projecti
     assert!(catalog.is_selectable("workspace-write"));
     assert!(catalog.is_selectable("danger-full-access"));
     assert!(!catalog.is_selectable(PERMISSION_PRESET_CUSTOM));
+    view.read_with(&cx, |view, _| {
+        let projected = view
+            .active_session_projection()
+            .expect("active session projection")
+            .permission;
+        assert!(projected.is_visible());
+        assert!(matches!(
+            projected.catalog,
+            PermissionCatalogState::Ready(_)
+        ));
+        assert!(projected.current_value().is_some());
+    });
 
     // 2. Switch permission preset via Workbench -> ActiveHost -> HostSessionBridge and wait for projection sync.
     for target in ["read-only", "workspace-write"] {
@@ -4766,12 +4779,20 @@ fn permission_presets_real_host_loads_catalog_switches_preset_and_syncs_projecti
             |cx| {
                 view.read_with(cx, |view, _| {
                     let state = view.session_permission_state(&key);
+                    let projected = view
+                        .active_session_projection()
+                        .map(|session| session.permission);
                     state
                         .selection
                         .as_ref()
                         .is_some_and(|sel| sel.current_value == target)
                         && state.pending_preset.is_none()
                         && state.last_error.is_none()
+                        && projected.is_some_and(|permission| {
+                            permission.current_value() == Some(target)
+                                && permission.pending_preset.is_none()
+                                && permission.last_error.is_none()
+                        })
                 })
             },
         );

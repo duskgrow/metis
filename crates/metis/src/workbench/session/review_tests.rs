@@ -1316,3 +1316,286 @@ fn composer_stats_renders_large_values_without_clipping_at_narrow_window_and_150
         });
     }
 }
+
+fn assert_permission_dialog_bounds(
+    cx: &mut VisualTestContext,
+    view: &Entity<Workbench>,
+    text_scale: f32,
+) {
+    use metis::client::PERMISSION_PRESET_DANGER_FULL_ACCESS;
+
+    let key = session("one");
+    let composer = view
+        .read_with(cx, |view, _| view.composer.clone())
+        .expect("Composer");
+    let permission_focus =
+        composer.read_with(cx, super::super::composer::Composer::permission_focus);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let _ = view.request_session_permission_preset(
+                &key,
+                PERMISSION_PRESET_DANGER_FULL_ACCESS.to_owned(),
+                Some(permission_focus.clone()),
+                window,
+                cx,
+            );
+        });
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        let surface = window.find("surface").bounds();
+        let ack = window.find("permission-confirm-ack").bounds();
+        let cancel = window.find("permission-confirm-cancel").bounds();
+        let submit = window.find("permission-confirm-submit").bounds();
+        assert!(
+            surface.left() >= px(0.)
+                && surface.top() >= px(0.)
+                && surface.right() <= px(1120.5)
+                && surface.bottom() <= px(760.5),
+            "scale {text_scale}: confirmation Dialog overflows 1120x760 viewport: {surface:?}"
+        );
+        assert!(
+            ack.right() <= surface.right() + px(1.)
+                && cancel.right() <= submit.left() + px(1.)
+                && submit.right() <= surface.right() + px(1.)
+                && submit.bottom() <= surface.bottom() + px(1.),
+            "scale {text_scale}: confirmation Dialog controls clipped: ack={ack:?}, cancel={cancel:?}, submit={submit:?}, surface={surface:?}"
+        );
+        assert!(
+            cancel.size.width >= px(24.)
+                && cancel.size.height >= px(24.)
+                && submit.size.width >= px(24.)
+                && submit.size.height >= px(24.),
+            "scale {text_scale}: confirmation Dialog buttons below 24x24 hit target"
+        );
+        window.click("permission-confirm-cancel", cx);
+    });
+    settle(cx);
+}
+
+#[gpui_kit::test]
+fn permission_selector_and_confirmation_dialog_stay_within_narrow_window_and_150_zoom(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::{
+        PERMISSION_PRESET_DANGER_FULL_ACCESS, PermissionCatalog, PermissionPresetOption,
+        PermissionSelection,
+    };
+
+    let long_catalog = Rc::new(PermissionCatalog {
+        default_options: vec![],
+        options: vec![
+            PermissionPresetOption {
+                value: "read-only".to_owned(),
+                name: "Read Only".to_owned(),
+                description: Some("Inspect files without editing the workspace.".to_owned()),
+            },
+            PermissionPresetOption {
+                value: "workspace-write".to_owned(),
+                name: "Workspace Write".to_owned(),
+                description: Some(
+                    "Read and edit files inside the workspace; ask before external commands."
+                        .to_owned(),
+                ),
+            },
+            PermissionPresetOption {
+                value: PERMISSION_PRESET_DANGER_FULL_ACCESS.to_owned(),
+                name: "Danger: Full Access".to_owned(),
+                description: Some(
+                    "Run commands and edit files without sandbox isolation or approval prompts."
+                        .to_owned(),
+                ),
+            },
+        ],
+        default_preset: "workspace-write".to_owned(),
+    });
+
+    for (preset_value, text_scale) in [
+        ("workspace-write", 1.25_f32),
+        ("workspace-write", 1.5_f32),
+        (PERMISSION_PRESET_DANGER_FULL_ACCESS, 1.25_f32),
+        (PERMISSION_PRESET_DANGER_FULL_ACCESS, 1.5_f32),
+    ] {
+        let mut projection = preview();
+        projection.sessions[0].permission = SessionPermissionState {
+            selection: Some(PermissionSelection {
+                current_value: preset_value.to_owned(),
+            }),
+            catalog: PermissionCatalogState::Ready(Rc::clone(&long_catalog)),
+            pending_preset: None,
+            last_error: None,
+        };
+        let (handle, view, _) = open_preview_at_scaled(cx, projection, 1120., 760., text_scale);
+        let mut cx = visual(handle, cx);
+        settle(&mut cx);
+
+        cx.update(|window, _| {
+            let composer = window.find("session-composer-content").bounds();
+            let toolbar = window.find("composer-toolbar").bounds();
+            let trigger = window.find("permission-preset").bounds();
+            let model = window.find("model-effort").bounds();
+            let submit = window.find("composer-submit").bounds();
+            let stats = window.find("composer-stats").bounds();
+
+            assert!(
+                trigger.left() >= toolbar.left() - px(1.)
+                    && trigger.right() <= model.left() + px(1.),
+                "preset {preset_value} @ {text_scale}: permission trigger overlaps model selector: {trigger:?} vs {model:?}"
+            );
+            assert!(
+                submit.right() <= toolbar.right() + px(1.)
+                    && submit.right() <= composer.right() + px(1.)
+                    && toolbar.right() <= px(1120.5),
+                "preset {preset_value} @ {text_scale}: composer toolbar overflows narrow window: {submit:?} vs {toolbar:?}"
+            );
+            assert!(
+                trigger.size.width >= px(24.) && trigger.size.height >= px(24.),
+                "preset {preset_value} @ {text_scale}: permission trigger below 24x24 hit target: {trigger:?}"
+            );
+            assert!(
+                stats.right() <= composer.right() + px(1.) && stats.bottom() <= px(760.5),
+                "preset {preset_value} @ {text_scale}: composer stats clipped alongside permission trigger: {stats:?}"
+            );
+        });
+
+        if preset_value == "workspace-write" {
+            assert_permission_dialog_bounds(&mut cx, &view, text_scale);
+        }
+    }
+}
+
+fn assert_hostile_permission_dialog_bounds(cx: &mut VisualTestContext, view: &Entity<Workbench>) {
+    use metis::client::PERMISSION_PRESET_DANGER_FULL_ACCESS;
+
+    let key = session("one");
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let _ = view.request_session_permission_preset(
+                &key,
+                PERMISSION_PRESET_DANGER_FULL_ACCESS.to_owned(),
+                None,
+                window,
+                cx,
+            );
+        });
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        let surface = window.find("surface").bounds();
+        let preset_box = window.find("permission-confirm-preset").bounds();
+        let desc = window.find("permission-confirm-description").bounds();
+        let ack = window.find("permission-confirm-ack").bounds();
+        let cancel = window.find("permission-confirm-cancel").bounds();
+        let submit = window.find("permission-confirm-submit").bounds();
+        assert!(
+            surface.left() >= px(0.)
+                && surface.top() >= px(0.)
+                && surface.right() <= px(1120.5)
+                && surface.bottom() <= px(760.5)
+                && surface.size.width <= px(465.),
+            "confirmation Dialog overflowed 460px / 1120x760 @ 150%: {surface:?}"
+        );
+        assert!(
+            preset_box.right() <= surface.right() + px(1.)
+                && desc.right() <= surface.right() + px(1.)
+                && ack.right() <= surface.right() + px(1.)
+                && cancel.right() <= submit.left() + px(1.)
+                && submit.right() <= surface.right() + px(1.)
+                && submit.bottom() <= surface.bottom() + px(1.),
+            "confirmation Dialog children overflowed surface: preset={preset_box:?}, desc={desc:?}, ack={ack:?}, cancel={cancel:?}, submit={submit:?}, surface={surface:?}"
+        );
+        assert!(
+            cancel.size.width >= px(24.)
+                && cancel.size.height >= px(24.)
+                && submit.size.width >= px(24.)
+                && submit.size.height >= px(24.),
+            "confirmation Dialog buttons fell below 24x24 hit target"
+        );
+        window.click("permission-confirm-cancel", cx);
+    });
+    settle(cx);
+}
+
+#[gpui_kit::test]
+fn permission_long_and_multiline_host_strings_stay_bounded_at_narrow_150_zoom(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::{
+        PERMISSION_PRESET_DANGER_FULL_ACCESS, PermissionCatalog, PermissionPresetOption,
+        PermissionSelection,
+    };
+
+    let long_name = "Enterprise\n\tSuperLongUnbrokenPermissionPresetNameWithoutSpaces_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let long_desc = format!(
+        "Line one with\n\nmultiple\tlines and {}",
+        "unbroken_host_description_token_".repeat(12)
+    );
+    let hostile_catalog = Rc::new(PermissionCatalog {
+        default_options: vec![],
+        options: vec![
+            PermissionPresetOption {
+                value: "workspace-write".to_owned(),
+                name: long_name.to_owned(),
+                description: Some(long_desc.clone()),
+            },
+            PermissionPresetOption {
+                value: PERMISSION_PRESET_DANGER_FULL_ACCESS.to_owned(),
+                name: long_name.to_owned(),
+                description: Some(long_desc),
+            },
+        ],
+        default_preset: "workspace-write".to_owned(),
+    });
+
+    // 1. Offline trigger label collapses/truncates long multi-line Host name before appending status suffix.
+    let mut offline_proj = preview();
+    offline_proj.sessions[0].connection = ConnectionState::Offline;
+    offline_proj.sessions[0].permission = SessionPermissionState {
+        selection: Some(PermissionSelection {
+            current_value: "workspace-write".to_owned(),
+        }),
+        catalog: PermissionCatalogState::Ready(Rc::clone(&hostile_catalog)),
+        pending_preset: None,
+        last_error: None,
+    };
+    let (handle, _view, _) = open_preview_at_scaled(cx, offline_proj, 1120., 760., 1.5);
+    let mut cx_offline = visual(handle, cx);
+    settle(&mut cx_offline);
+    cx_offline.update(|window, _| {
+        let trigger_node = window.find("permission-preset");
+        let a11y = trigger_node
+            .label()
+            .expect("permission trigger accessible label");
+        assert!(
+            !a11y.contains('\n') && !a11y.contains('\t'),
+            "trigger label must collapse Host control whitespace: {a11y:?}"
+        );
+        assert!(
+            a11y.contains("offline"),
+            "trigger label must preserve offline status suffix: {a11y:?}"
+        );
+        let toolbar = window.find("composer-toolbar").bounds();
+        let trigger = trigger_node.bounds();
+        let model = window.find("model-effort").bounds();
+        let submit = window.find("composer-submit").bounds();
+        assert!(
+            trigger.right() <= model.left() + px(1.) && submit.right() <= toolbar.right() + px(1.),
+            "hostile preset name overflowed narrow 150% toolbar: trigger={trigger:?}, model={model:?}, submit={submit:?}"
+        );
+    });
+
+    // 2. Online Dialog with long unbroken + multi-line Host name & description stays within 460px at 1120x760 @ 150%.
+    let mut online_proj = preview();
+    online_proj.sessions[0].permission = SessionPermissionState {
+        selection: Some(PermissionSelection {
+            current_value: "workspace-write".to_owned(),
+        }),
+        catalog: PermissionCatalogState::Ready(hostile_catalog),
+        pending_preset: None,
+        last_error: None,
+    };
+    let (handle, view, _) = open_preview_at_scaled(cx, online_proj, 1120., 760., 1.5);
+    let mut cx_online = visual(handle, cx);
+    settle(&mut cx_online);
+    assert_hostile_permission_dialog_bounds(&mut cx_online, &view);
+}

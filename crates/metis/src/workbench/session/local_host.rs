@@ -17,7 +17,7 @@ use metis::{
         QueueUpdateAction, SessionControlEvent, SessionControlStream, SessionForkResult,
         SessionQueuedItem, SessionSummary, SettingsDescription, SettingsNamespaceView,
         SettingsPathOp, TerminalErrorKind, TransportErrorDisposition, WorkspaceFollowEvent,
-        WorkspaceFollowStream,
+        WorkspaceFollowStream, validate_permission_preset,
     },
     runtime::DshSupervisor,
     session_transport::{
@@ -50,7 +50,7 @@ const CATALOG_STREAM_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Process-level Host permission preset catalog state from `permissionPresets/catalog`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(super) enum PermissionCatalogState {
+pub(in crate::workbench) enum PermissionCatalogState {
     #[default]
     Loading,
     Ready(Rc<PermissionCatalog>),
@@ -81,7 +81,6 @@ impl PermissionCatalogTracker {
         }
     }
 
-    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
     pub(super) fn state(&self) -> PermissionCatalogState {
         self.state.clone()
     }
@@ -373,13 +372,11 @@ impl ActiveHost {
     }
 
     /// Snapshot of the Host-level `permissionPresets/catalog` state.
-    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
     pub(super) fn permission_catalog_state(&self) -> PermissionCatalogState {
         self.permission_catalog.borrow().state()
     }
 
     /// Snapshot of one active Session's permission projection and switch state.
-    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
     pub(super) fn session_permission_state(&self, key: &SessionKey) -> HostPermissionState {
         self.sessions
             .borrow()
@@ -390,7 +387,6 @@ impl ActiveHost {
     }
 
     /// Queue `/permission <preset>` onto one active Session's transport bridge.
-    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
     pub(super) fn set_permission_preset(&self, key: &SessionKey, preset: String) -> EffectResult {
         let mut sessions = self.sessions.borrow_mut();
         let Some(active) = sessions.get_mut(key) else {
@@ -537,6 +533,7 @@ impl ActiveHost {
         Rc::new(RefCell::new(move |intent| {
             let key = match &intent {
                 SessionIntent::SelectModel { session, .. }
+                | SessionIntent::SelectPermissionPreset { session, .. }
                 | SessionIntent::Send { session, .. }
                 | SessionIntent::EditQueued { session, .. }
                 | SessionIntent::RemoveQueued { session, .. }
@@ -2061,7 +2058,10 @@ impl Workbench {
                 composer.handle_queue_update_error(&error, window, cx);
             });
         }
-        if let Some(session) = polled.projection {
+        if let Some(mut session) = polled.projection {
+            if let Some(host) = self.host.as_ref() {
+                session.permission.catalog = host.permission_catalog_state();
+            }
             self.session_catalog
                 .upsert_local_session(LocalSessionUpsert {
                     session_id: session.key.session_id.clone(),
@@ -2344,7 +2344,6 @@ impl Workbench {
     }
 
     /// Current Host-level `permissionPresets/catalog` state for UI rendering.
-    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
     pub(super) fn permission_catalog_state(&self) -> PermissionCatalogState {
         if let Some(host) = self.host.as_ref() {
             return host.permission_catalog_state();
@@ -2358,7 +2357,7 @@ impl Workbench {
     }
 
     /// Current Session `permissions` projection plus in-flight switch and error state.
-    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
+    #[allow(dead_code)] // Direct Host snapshot accessor for tests and diagnostics.
     pub(super) fn session_permission_state(&self, key: &SessionKey) -> HostPermissionState {
         self.host
             .as_ref()
@@ -2368,25 +2367,56 @@ impl Workbench {
     }
 
     /// Switch one active Session's permission preset via `/permission <preset>`.
-    #[allow(dead_code)] // Consumed by the Workbench permission selector UI.
+    ///
+    /// Routes through `SessionIntent::SelectPermissionPreset` when the Session
+    /// is projected so live Host bridges (generation-guarded) and deterministic
+    /// preview UI tests share one dispatch path.
     pub(super) fn set_session_permission_preset(
-        &self,
+        &mut self,
         key: &SessionKey,
         preset: String,
         cx: &mut Context<Self>,
     ) -> EffectResult {
-        let Some(host) = self.host.as_ref() else {
+        if validate_permission_preset(&preset).is_err() {
+            return EffectResult::Unavailable;
+        }
+        let result = if let Some(session) = self.projection.session(key) {
+            if session.connection != ConnectionState::Online {
+                return EffectResult::Unavailable;
+            }
+            let generation = session.generation;
+            (self.effects.borrow_mut())(SessionIntent::SelectPermissionPreset {
+                session: key.clone(),
+                generation,
+                preset: preset.clone(),
+            })
+        } else if let Some(host) = self.host.as_ref() {
+            host.set_permission_preset(key, preset.clone())
+        } else {
             return EffectResult::Unavailable;
         };
-        let result = host.set_permission_preset(key, preset);
-        self.show_current_host_notices(cx);
+        if self.host.is_some() {
+            self.sync_session_permission_from_host(key, cx);
+            self.show_current_host_notices(cx);
+        } else if result == EffectResult::Recorded {
+            if let Some(session) = self
+                .projection
+                .sessions
+                .iter_mut()
+                .find(|session| &session.key == key)
+            {
+                session.permission.pending_preset = Some(preset);
+                session.permission.last_error = None;
+            }
+            self.sync_active_composer_permission(cx);
+        }
         cx.notify();
         result
     }
 
     /// Asynchronously fetch or refresh the active Host's `permissionPresets/catalog`,
     /// discarding any response whose Host instance or fetch generation is stale.
-    pub(super) fn refresh_permission_catalog(&self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_permission_catalog(&mut self, cx: &mut Context<Self>) {
         let Some(host) = self.host.as_ref() else {
             return;
         };
@@ -2410,6 +2440,7 @@ impl Workbench {
             .set_task(generation, task);
         drop(previous);
         if state_changed {
+            self.sync_permission_catalog_to_sessions(cx);
             cx.notify();
         }
     }
@@ -2432,12 +2463,13 @@ impl Workbench {
             .borrow_mut()
             .finish_fetch(generation, result);
         if applied {
+            self.sync_permission_catalog_to_sessions(cx);
             cx.notify();
         }
     }
 
     fn sync_permission_catalog_after_poll(
-        &self,
+        &mut self,
         action: PermissionCatalogPollAction,
         cx: &mut Context<Self>,
     ) {

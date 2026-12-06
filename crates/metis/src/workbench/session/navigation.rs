@@ -1660,7 +1660,7 @@ mod tests {
     use crate::workbench::{
         identity::SubagentKey,
         session::{
-            ConnectionState, ExecutionState, SessionPermissionPolicy, SessionProjection,
+            ConnectionState, ExecutionState, SessionPermissionState, SessionProjection,
             SubagentProjection,
         },
         stats::StatsInput,
@@ -1687,7 +1687,7 @@ mod tests {
             turns: Rc::default(),
             active_turn: None,
             queue: Vec::new(),
-            permission: SessionPermissionPolicy::AskEachTime,
+            permission: SessionPermissionState::default(),
             models: Rc::default(),
             initial_selection: None,
             loading_models: false,
