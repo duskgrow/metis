@@ -1461,13 +1461,17 @@ pub enum TransportEvent {
         item_id: String,
         error: ClientError,
     },
+    /// Host acknowledgment that an approval waterfall response was accepted.
+    ApprovalAnswered {
+        event_id: String,
+    },
     /// Host acknowledgment that a user-question waterfall response was accepted.
     UserQuestionAnswered {
         event_id: String,
     },
     /// A recorded intent failed; no success state is inferred. `request_id`
-    /// correlates a failed prompt or user-question response so the caller can
-    /// retry it unchanged.
+    /// correlates a failed prompt, approval, or user-question response so the
+    /// caller can retry or surface errors accurately.
     CommandFailed {
         operation: &'static str,
         error: ClientError,
@@ -2454,10 +2458,10 @@ fn overflow_event_for_command(
         TransportCommand::UpdateQueue { item_id, .. } => {
             Some(TransportEvent::QueueUpdateFailed { item_id, error })
         }
-        TransportCommand::Answer { .. } => Some(TransportEvent::CommandFailed {
+        TransportCommand::Answer { request, .. } => Some(TransportEvent::CommandFailed {
             operation: "$events/result",
             error,
-            request_id: None,
+            request_id: Some(request.event_id),
         }),
         TransportCommand::AnswerUserQuestion { request, .. } => {
             Some(TransportEvent::CommandFailed {
@@ -3149,12 +3153,14 @@ async fn execute_command<C: SessionCommands>(
             },
         ),
         TransportCommand::Answer { request, outcome } => {
-            client.answer(&request, outcome).await.err().map(|error| {
-                TransportEvent::CommandFailed {
+            let event_id = request.event_id.clone();
+            Some(match client.answer(&request, outcome).await {
+                Ok(()) => TransportEvent::ApprovalAnswered { event_id },
+                Err(error) => TransportEvent::CommandFailed {
                     operation: "$events/result",
                     error,
-                    request_id: None,
-                }
+                    request_id: Some(event_id),
+                },
             })
         }
         TransportCommand::AnswerUserQuestion { request, outcome } => {
@@ -3716,7 +3722,7 @@ mod tests {
             [
                 ("session/prompt", Some("id-1".to_owned())),
                 ("session/prompt", Some("id-2".to_owned())),
-                ("$events/result", None),
+                ("$events/result", Some("event-1".to_owned())),
             ]
         );
         let state = state.lock().expect("fake state");
@@ -3725,6 +3731,36 @@ mod tests {
             ["prompt:id-1:queue", "prompt:id-2:queue", "answer:event-1"]
         );
         assert!(state.closed, "the worker closes the owned client");
+    }
+
+    #[tokio::test]
+    async fn worker_emits_approval_answered_with_event_id_on_success() {
+        let (commands, state) = FakeCommands::recording();
+        let (command_sender, command_receiver) = mpsc::channel(4);
+        let (_refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (_job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
+        let (outbox, mut events, _wake) = outbox_channels(4);
+        let (_close_sender, close) = watch::channel(false);
+        let worker = tokio::spawn(run_worker(
+            commands,
+            "session-1".to_owned(),
+            command_receiver,
+            refresh_rx,
+            None,
+            job_follow_rx,
+            outbox,
+            close,
+        ));
+
+        command_sender.send(answer()).await.expect("send answer");
+        drop(command_sender);
+        worker.await.expect("worker finishes after sender drop");
+
+        assert!(matches!(
+            events.try_recv(),
+            Ok(TransportEvent::ApprovalAnswered { ref event_id }) if event_id == "event-1"
+        ));
+        assert_eq!(state.lock().expect("fake state").calls, ["answer:event-1"]);
     }
 
     #[tokio::test]

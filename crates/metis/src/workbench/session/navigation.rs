@@ -1686,6 +1686,7 @@ mod tests {
             items: Rc::new(Vec::new()),
             turns: Rc::default(),
             active_turn: None,
+            standalone_approvals: Vec::new(),
             queue: Vec::new(),
             permission: SessionPermissionState::default(),
             models: Rc::default(),

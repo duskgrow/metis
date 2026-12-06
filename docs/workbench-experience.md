@@ -113,7 +113,7 @@ Host 级模型与 Provider 配置以右侧一级双栏 `Sheet` 呈现，可由�
 
 审批必须说明作用域、参数、影响和授权范围。审批失效、被取代或已在其他客户端处理后，不能继续提交旧回答；决定与执行结果都要保留。
 
-审批是同一 tool call 的等待授权阶段，不是独立的工具类型或执行卡。需审批工具在待审批、决定和执行阶段始终保持同一 call 身份；普通工具与需审批工具复用同一 renderer 和 output 结构，审批操作只引用原 call。允许后，运行与结果仍在原 tool call 中呈现，完成后的可见正文与普通工具一致，不保留另一张审批卡或专用结果区；拒绝通过原 output 表达未执行和决定来源，不伪造正常命令输出。其他客户端作出的决定也沿用同一投影，不自动切换当前 Session 或滚动位置。
+审批是同一 tool call 的等待授权阶段，不是独立的工具类型或执行卡。需审批工具在待审批、决定和执行阶段始终保持同一 call 身份；普通工具与需审批工具复用同一 renderer 和 output 结构，审批操作只引用原 call。允许后，运行与结果仍在原 tool call 中呈现，完成后的可见正文与普通工具一致，不保留另一张审批卡或专用结果区；拒绝通过原 output 表达未执行和决定来源，不伪造正常命令输出。其他客户端作出的决定也沿用同一投影，不自动切换当前 Session 或滚动位置。不关联具体 tool call（无 `callId`）的 Host 审批直接在同一 Composer Decision Dock 中呈现，不伪造工具执行卡或跳转入口；离线、取消、过期或仅来自历史记录时明确说明不可回答原因并允许本地清理，消失时焦点回退至 Composer。
 
 当前 Session 的权限预设由 Host 的 `permissions` 投影与 `permissionPresets/catalog` 共同驱动，涵盖内置预设（`read-only`、`workspace-write`、`danger-full-access`）、参数不匹配任何预设时派生的只读 `custom` 以及 Host 动态提供的 `auto`。该权限预设与 `agentPreset` 作用域分离，不能混淆；切换到削弱或绕过逐次审批的高风险预设（`danger-full-access` 或动态 `auto`）前，必须经居中 `Dialog` 显式风险确认。`AllowOnce` 只授权一个有效 tool call，不改写当前 Session 的权限预设、不持久化，也不扩展到后续调用；Offline 保留最后已知预设并禁止切换，不改变 Session 权限策略。
 

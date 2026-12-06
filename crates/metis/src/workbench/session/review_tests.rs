@@ -1599,3 +1599,167 @@ fn permission_long_and_multiline_host_strings_stay_bounded_at_narrow_150_zoom(
     settle(&mut cx_online);
     assert_hostile_permission_dialog_bounds(&mut cx_online, &view);
 }
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn standalone_approval_narrow_window_zoom_and_question_coexistence_preserve_bounds(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::{UserQuestionIntent, UserQuestionItem, UserQuestionOption};
+
+    let long_detail = (1..=14)
+        .map(|step| format!("{step}. Verify rollout checkpoint {step} before continuing."))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let plan_question = super::sample_user_question_projection(
+        "evt-standalone-coexist",
+        vec![UserQuestionItem {
+            id: "q-coexist".to_owned(),
+            question: "Approve plan while standalone approval dock is active?".to_owned(),
+            header: Some("Plan review".to_owned()),
+            detail: Some(format!("## Migration Plan\n\n{long_detail}")),
+            options: vec![
+                UserQuestionOption {
+                    label: "Approve plan".to_owned(),
+                    description: Some("Proceed with migration".to_owned()),
+                },
+                UserQuestionOption {
+                    label: "Revise".to_owned(),
+                    description: Some("Adjust rollout steps".to_owned()),
+                },
+            ],
+            multi_select: false,
+            intent: Some(UserQuestionIntent::PlanReview {
+                approve: "Approve plan".to_owned(),
+                call_id: None,
+            }),
+        }],
+        None,
+        super::super::host_projection::UserQuestionLifecycle::Pending,
+    );
+
+    for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+        // 1. Live Pending standalone approval coexisting with QuestionDock and queued prompts.
+        let mut coexist = queued_preview();
+        Rc::make_mut(&mut coexist.sessions[0].items)
+            .retain(|item| !matches!(item, TimelineItem::Tool(_)));
+        coexist.sessions[0].standalone_approvals = vec![super::standalone_approval_projection(
+            "ev-coexist",
+            1,
+            "mcp_production_deploy",
+            Some("Publish staged build artifacts to the staging cluster after checks pass."),
+            StandaloneApprovalState::Pending,
+            None,
+        )];
+
+        let (handle, view, _) = open_preview_at_scaled(cx, coexist, 1120., 760., text_scale);
+        let mut cx_coexist = visual(handle, cx);
+        settle(&mut cx_coexist);
+
+        cx_coexist.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_user_question_for_test(
+                    &session("one"),
+                    Some(plan_question.clone()),
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(&mut cx_coexist);
+
+        cx_coexist.update(|window, _| {
+            let timeline = window.find("session-timeline-content").bounds();
+            let approval = window.find("approval-dock-standalone-ev-coexist").bounds();
+            let question = window.find("question-dock").bounds();
+            let stats = window.find("composer-stats").bounds();
+            let reject = window.find("approval-reject-standalone-ev-coexist").bounds();
+            let allow = window.find("approval-allow-standalone-ev-coexist").bounds();
+
+            assert!(
+                timeline.size.height >= px(MIN_TIMELINE_HEIGHT - 1.),
+                "scale {text_scale}: standalone coexistence collapsed timeline below MIN_TIMELINE_HEIGHT: {timeline:?}"
+            );
+            assert!(
+                approval.bottom() <= question.top() + px(1.),
+                "scale {text_scale}: standalone ApprovalDock must stack strictly above QuestionDock: {approval:?} vs {question:?}"
+            );
+            assert!(
+                approval.right() <= px(1120.5) && approval.bottom() <= px(760.5),
+                "scale {text_scale}: standalone ApprovalDock overflows 1120x760: {approval:?}"
+            );
+            assert!(
+                question.right() <= px(1120.5) && question.bottom() <= px(760.5),
+                "scale {text_scale}: QuestionDock overflows 1120x760: {question:?}"
+            );
+            assert!(
+                stats.right() <= px(1120.5) && stats.bottom() <= px(760.5),
+                "scale {text_scale}: composer-stats clipped at 1120x760: {stats:?}"
+            );
+            assert!(
+                reject.right() <= allow.left() + px(1.)
+                    && allow.right() <= approval.right() + px(1.)
+                    && reject.size.width >= px(24.)
+                    && reject.size.height >= px(24.)
+                    && allow.size.width >= px(24.)
+                    && allow.size.height >= px(24.),
+                "scale {text_scale}: standalone approval buttons overlap or fall below 24x24: reject={reject:?}, allow={allow:?}"
+            );
+        });
+
+        // 2. Unanswerable Stale standalone approval (with badge, reason, notice, and Dismiss) at 1120x760.
+        let stale = super::standalone_approval_projection(
+            "audit:ev-stale-zoom",
+            0,
+            "mcp_production_deploy_with_long_name",
+            Some("Historical approval request from before reconnect without a live handle."),
+            StandaloneApprovalState::Unanswerable {
+                reason: UnanswerableApprovalReason::Stale,
+            },
+            Some("Previous request could not be matched after reconnect."),
+        );
+        let (handle, _view, _) = open_preview_at_scaled(
+            cx,
+            super::standalone_preview(stale),
+            1120.,
+            760.,
+            text_scale,
+        );
+        let mut cx_stale = visual(handle, cx);
+        settle(&mut cx_stale);
+
+        cx_stale.update(|window, _| {
+            let timeline = window.find("session-timeline-content").bounds();
+            let approval = window
+                .find("approval-dock-standalone-audit:ev-stale-zoom")
+                .bounds();
+            let dismiss = window
+                .find("approval-dismiss-standalone-audit:ev-stale-zoom")
+                .bounds();
+            let stats = window.find("composer-stats").bounds();
+
+            assert!(
+                timeline.size.height >= px(MIN_TIMELINE_HEIGHT - 1.),
+                "scale {text_scale}: stale standalone dock collapsed timeline: {timeline:?}"
+            );
+            assert!(
+                approval.right() <= px(1120.5) && approval.bottom() <= px(760.5),
+                "scale {text_scale}: stale standalone dock overflows 1120x760: {approval:?}"
+            );
+            assert!(
+                dismiss.left() >= approval.left() - px(1.)
+                    && dismiss.top() >= approval.top() - px(1.)
+                    && dismiss.right() <= approval.right() + px(1.)
+                    && dismiss.bottom() <= approval.bottom() + px(1.)
+                    && dismiss.size.width >= px(24.)
+                    && dismiss.size.height >= px(24.),
+                "scale {text_scale}: Dismiss button clipped or below 24x24: dismiss={dismiss:?}, approval={approval:?}"
+            );
+            assert!(
+                stats.right() <= px(1120.5) && stats.bottom() <= px(760.5),
+                "scale {text_scale}: stats footer clipped under stale standalone dock: {stats:?}"
+            );
+        });
+    }
+}

@@ -26,10 +26,11 @@ use metis::client::{
 };
 
 use super::{
-    ApprovalDecision, ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
-    FocusAnchor, HostQueueSnapshot, MainView, PermissionCatalogState, Region,
-    RequestNonceGenerator, SessionIntent, SessionKey, SessionPermissionState, SessionProjection,
-    StatsInput, TimelineItem, ToolCallKey, ToolCallProjection, Workbench, approval_dock,
+    ApprovalDecision, ApprovalDockItem, ApprovalState, ConnectionState, EffectHandler,
+    EffectResult, ExecutionState, FocusAnchor, HostQueueSnapshot, MainView, PermissionCatalogState,
+    Region, RequestNonceGenerator, SessionIntent, SessionKey, SessionPermissionState,
+    SessionProjection, StandaloneApprovalProjection, StatsInput, TimelineItem, ToolCallKey,
+    ToolCallProjection, Workbench, approval_dock,
     host_bridge::{PromptReceipt, QueueUpdateError},
     host_projection::{UserQuestionLifecycle, UserQuestionProjection},
     logical_id,
@@ -171,6 +172,7 @@ pub(super) struct Composer {
     generation: u64,
     execution: ExecutionState,
     approval: Option<ToolCallProjection>,
+    standalone_approval: Option<StandaloneApprovalProjection>,
     user_question: Option<UserQuestionProjection>,
     permission: SessionPermissionState,
     models: Rc<Vec<CatalogModel>>,
@@ -200,12 +202,14 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (approval, standalone_approval) = split_decision_surface(projection.decision_surface());
         let mut this = Self {
             session: projection.key.clone(),
             connection: projection.connection,
             generation: projection.generation,
             execution: projection.execution,
-            approval: projection.decision_surface().cloned(),
+            approval,
+            standalone_approval,
             user_question,
             permission: projection.permission.clone(),
             models: Rc::clone(&projection.models),
@@ -239,7 +243,9 @@ impl Composer {
         self.connection = projection.connection;
         self.generation = projection.generation;
         self.execution = projection.execution;
-        self.approval = projection.decision_surface().cloned();
+        let (approval, standalone_approval) = split_decision_surface(projection.decision_surface());
+        self.approval = approval;
+        self.standalone_approval = standalone_approval;
         self.user_question = user_question;
         self.permission = projection.permission.clone();
         self.models.clone_from(&projection.models);
@@ -591,6 +597,18 @@ impl Composer {
         }
     }
 
+    fn has_any_approval_dock(&self) -> bool {
+        self.approval.is_some() || self.standalone_approval.is_some()
+    }
+
+    fn has_blocking_approval(&self) -> bool {
+        self.approval.is_some()
+            || self
+                .standalone_approval
+                .as_ref()
+                .is_some_and(|item| item.state.is_active_blocking())
+    }
+
     fn has_blocking_question(&self) -> bool {
         self.user_question
             .as_ref()
@@ -710,12 +728,21 @@ impl Composer {
             if !focus.contains_focused(window, cx) {
                 return;
             }
-            let Some(call) = this.approval.as_ref() else {
+            let Some(item_id) = this
+                .approval
+                .as_ref()
+                .map(|call| call.key.call_id.clone())
+                .or_else(|| {
+                    this.standalone_approval
+                        .as_ref()
+                        .map(|item| ApprovalDockItem::Standalone(item.clone()).focus_item_id())
+                })
+            else {
                 return;
             };
             let anchor =
                 FocusAnchor::new(MainView::Session(this.session.clone()), Region::Approval)
-                    .with_item(call.key.call_id.clone());
+                    .with_item(item_id);
             let parent = this.parent.clone();
             window.defer(cx, move |window, cx| {
                 if !focus.contains_focused(window, cx) {
@@ -928,6 +955,12 @@ impl Composer {
             .expect("current Composer state")
             .approval_focus
             .clone()
+    }
+
+    pub(super) fn approval_owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.states
+            .get(&self.session)
+            .is_some_and(|state| state.approval_focus.contains_focused(window, cx))
     }
 
     pub(super) fn question_focus(&self, _: &App) -> FocusHandle {
@@ -1924,13 +1957,88 @@ impl Composer {
         cx.notify();
     }
 
+    pub(super) fn decide_standalone(
+        &mut self,
+        approval_id: String,
+        decision: ApprovalDecision,
+        expected_generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_current_pending = expected_generation == self.generation
+            && self.standalone_approval.as_ref().is_some_and(|current| {
+                current.approval_id == approval_id
+                    && current.generation == expected_generation
+                    && current.state.is_answerable()
+            });
+        if self.connection != ConnectionState::Online || !is_current_pending {
+            self.feedback = Some("Approval is stale or Offline; no decision was sent.".into());
+            cx.notify();
+            return;
+        }
+        let session = self.session.clone();
+        let result = (self.effects.borrow_mut())(SessionIntent::StandaloneApproval {
+            session: session.clone(),
+            approval_id,
+            decision,
+            generation: expected_generation,
+        });
+        self.feedback = Some(match result {
+            EffectResult::Recorded => {
+                "Approval intent recorded locally; Host acceptance and execution remain unknown."
+                    .into()
+            }
+            EffectResult::Unavailable | EffectResult::PromptSubmitted => {
+                "Approval could not be sent to the Host.".into()
+            }
+        });
+        if let Some(parent) = self.parent.upgrade() {
+            window.defer(cx, move |window, cx| {
+                parent.update(cx, |parent, cx| {
+                    parent.sync_host_session_if_dirty(&session, window, cx);
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn dismiss_standalone(
+        &mut self,
+        approval_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_dismissible = self.standalone_approval.as_ref().is_some_and(|current| {
+            current.approval_id == approval_id && current.state.is_dismissible()
+        });
+        if !is_dismissible {
+            return;
+        }
+        let session = self.session.clone();
+        let approval_id = approval_id.to_owned();
+        let result = (self.effects.borrow_mut())(SessionIntent::DismissStandaloneApproval {
+            session: session.clone(),
+            approval_id: approval_id.clone(),
+        });
+        if result == EffectResult::Recorded
+            && let Some(parent) = self.parent.upgrade()
+        {
+            window.defer(cx, move |window, cx| {
+                parent.update(cx, |parent, cx| {
+                    parent.after_standalone_approval_dismissed(&session, &approval_id, window, cx);
+                });
+            });
+        }
+        cx.notify();
+    }
+
     fn submit_with_mode(&mut self, mode: PromptMode, cx: &mut Context<Self>) {
         let selection_valid = self.current_selection().is_some();
         let Some(state) = self.states.get(&self.session) else {
             return;
         };
         let text = state.input.read(cx).value().to_string();
-        let decision_pending = self.approval.is_some() || self.has_blocking_question();
+        let decision_pending = self.has_blocking_approval() || self.has_blocking_question();
         let action = primary_action(
             self.connection,
             self.execution,
@@ -2004,6 +2112,19 @@ impl Composer {
             return;
         }
         self.submit_with_mode(PromptMode::Steer, cx);
+    }
+}
+
+fn split_decision_surface(
+    item: Option<ApprovalDockItem>,
+) -> (
+    Option<ToolCallProjection>,
+    Option<StandaloneApprovalProjection>,
+) {
+    match item {
+        Some(ApprovalDockItem::ToolCall(call)) => (Some(call), None),
+        Some(ApprovalDockItem::Standalone(approval)) => (None, Some(approval)),
+        None => (None, None),
     }
 }
 
@@ -2280,7 +2401,7 @@ impl Render for Composer {
         let queue_scroll = state.queue_scroll.clone();
         let draft = input.read(cx).value().to_string();
         let selection = self.current_selection();
-        let decision_pending = self.approval.is_some() || self.has_blocking_question();
+        let decision_pending = self.has_blocking_approval() || self.has_blocking_question();
         let action_kind = action_kind(self.execution, decision_pending);
         let action = primary_action(
             self.connection,
@@ -2325,10 +2446,11 @@ impl Render for Composer {
             None => (true, Rc::clone(&self.catalog_failures)),
         };
         let catalog_available = online && !self.loading_models && host_catalog_ready;
-        let coexist_docks = self.approval.is_some() && self.user_question.is_some();
+        let has_approval_dock = self.has_any_approval_dock();
+        let coexist_docks = has_approval_dock && self.user_question.is_some();
         let (body_cap, question_body_cap) = parent.read(cx).composer_layout_caps(
             window.viewport_size().height.into(),
-            self.approval.is_some(),
+            has_approval_dock,
             self.user_question.is_some(),
         );
         let queue_max_height = (body_cap - COMPOSER_CARD_RESERVE_HEIGHT)
@@ -2384,11 +2506,11 @@ impl Render for Composer {
             )
         });
         let feedback = self.feedback.clone();
-        let approval_dock = self.approval.clone().map(|call| {
+        let approval_dock = if let Some(call) = self.approval.clone() {
             let can_approve = online
                 && call.key.session == self.session
                 && matches!(call.approval, ApprovalState::Pending);
-            approval_dock::DockContext {
+            Some(approval_dock::DockContext {
                 heading: approval_dock::heading(call.approval),
                 notice: approval_dock::unavailable_notice(
                     self.connection,
@@ -2397,13 +2519,34 @@ impl Render for Composer {
                 ),
                 show_source: online
                     && matches!(call.approval, ApprovalState::Pending | ApprovalState::Stale),
-                call,
+                item: ApprovalDockItem::ToolCall(call),
+                connection: self.connection,
                 generation: self.generation,
                 can_approve,
                 focus: state.approval_focus.clone(),
                 tokens: tokens.clone(),
-            }
-        });
+            })
+        } else if let Some(approval) = self.standalone_approval.clone() {
+            let can_approve =
+                online && approval.generation == self.generation && approval.state.is_answerable();
+            Some(approval_dock::DockContext {
+                heading: approval_dock::standalone_heading(approval.state),
+                notice: approval_dock::standalone_unavailable_notice(
+                    self.connection,
+                    approval.state,
+                    can_approve,
+                ),
+                show_source: false,
+                item: ApprovalDockItem::Standalone(approval),
+                connection: self.connection,
+                generation: self.generation,
+                can_approve,
+                focus: state.approval_focus.clone(),
+                tokens: tokens.clone(),
+            })
+        } else {
+            None
+        };
         let question_dock = self.user_question.clone().and_then(|projection| {
             let draft = state
                 .question_draft
