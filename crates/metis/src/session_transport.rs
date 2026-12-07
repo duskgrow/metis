@@ -36,15 +36,16 @@ use crate::{
         ApprovalOutcome, ApprovalRequest, AttachmentErrorReason, ClientError, ClientResult,
         CommandDescriptor, CommandExecuteResponse, CommandSubmitAttachment, ConfigurableProvider,
         CredentialInfo, DiscoveredModel, DshClient, DshClientConfig, DshStream,
-        FileReferenceCandidate, HostEvent, HostEvents, ImageAttachmentData, ImageAttachmentRef,
-        JobFollowFrame, JobFollowStream, JobKillOutcome, JobListFrame, JobListStream, JobView,
-        ModelCatalog, ModelDiscoveryRequest, ModelSelection, PermissionCatalog, Project,
-        PromptMode, PromptPart, QueueUpdateAction, SessionForkResult,
-        SessionObserveProjectionsStream, SessionObserveStateStream, SessionProjectionUpdate,
-        SessionProjections, SessionSearchResult, SessionStateSnapshot, SessionSummary,
-        SettingsDescription, SettingsNamespaceView, SettingsPathOp, TerminalErrorKind,
+        FileReferenceCandidate, GitDiffFileResponse, GitStatusEntry, GitStatusResponse, HostEvent,
+        HostEvents, ImageAttachmentData, ImageAttachmentRef, JobFollowFrame, JobFollowStream,
+        JobKillOutcome, JobListFrame, JobListStream, JobView, ModelCatalog, ModelDiscoveryRequest,
+        ModelSelection, PermissionCatalog, Project, ProjectReadPreview, PromptMode, PromptPart,
+        QueueUpdateAction, SessionForkResult, SessionObserveProjectionsStream,
+        SessionObserveStateStream, SessionProjectionUpdate, SessionProjections,
+        SessionSearchResult, SessionStateSnapshot, SessionSummary, SettingsDescription,
+        SettingsNamespaceView, SettingsPathOp, TerminalErrorKind, TextBudgetError,
         TransportErrorDisposition, UploadedAttachment, UserQuestionOutcome, UserQuestionRequest,
-        validate_permission_preset, validate_prompt_parts,
+        parse_git_status_porcelain_z, validate_permission_preset, validate_prompt_parts,
     },
     headless::{HostMode, HostState},
     runtime::{
@@ -739,6 +740,103 @@ impl HostConfigError {
             _ => None,
         }
     }
+
+    /// Typed text-budget overflow details when the Host returned
+    /// `git/budget-exceeded` or `project/budget-exceeded`.
+    #[must_use]
+    pub fn text_budget_error(&self) -> Option<TextBudgetError> {
+        match self {
+            Self::Client { source, .. } => source.text_budget_error(),
+            _ => None,
+        }
+    }
+}
+
+/// Whole-workspace diff acquisition mode returned by
+/// [`LocalProjectClient::workspace_diff_overview`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkspaceDiffMode {
+    /// Whole-workspace tracked patch fit within the Host text budget.
+    FullPatch(String),
+    /// Whole-workspace `git/diff` exceeded the Host text budget; callers should
+    /// inspect `entries` and load individual files on demand via `git_diff_file`.
+    BudgetFallback {
+        limit_bytes: u64,
+        actual_bytes: Option<u64>,
+    },
+}
+
+/// Composite workspace diff snapshot combining `git/status` entries (including
+/// untracked files) with whole-workspace `git/diff` or its budget-fallback state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceDiffOverview {
+    pub mode: WorkspaceDiffMode,
+    pub entries: Vec<GitStatusEntry>,
+}
+
+fn strip_repo_prefix(path: &str, prefix_with_slash: &str) -> Option<String> {
+    path.strip_prefix(prefix_with_slash)
+        .filter(|rest| !rest.is_empty())
+        .map(str::to_owned)
+}
+
+fn normalize_git_status_entries(
+    mut entries: Vec<GitStatusEntry>,
+    repo_prefix: Option<&str>,
+) -> Vec<GitStatusEntry> {
+    let Some(prefix) = repo_prefix
+        .map(|prefix| prefix.trim_end_matches('/'))
+        .filter(|prefix| !prefix.is_empty())
+    else {
+        return entries;
+    };
+    let prefix_with_slash = format!("{prefix}/");
+    for entry in &mut entries {
+        if let Some(stripped) = strip_repo_prefix(&entry.path, &prefix_with_slash) {
+            entry.path = stripped;
+        }
+        if let Some(orig) = entry.orig_path.as_deref()
+            && let Some(stripped) = strip_repo_prefix(orig, &prefix_with_slash)
+        {
+            entry.orig_path = Some(stripped);
+        }
+    }
+    entries
+}
+
+fn resolve_workspace_diff_overview(
+    status_result: ClientResult<GitStatusResponse>,
+    diff_result: ClientResult<String>,
+) -> Result<WorkspaceDiffOverview, HostConfigError> {
+    let (entries, status_supported) = match status_result {
+        Ok(status) => (
+            normalize_git_status_entries(
+                parse_git_status_porcelain_z(&status.status),
+                status.repo_prefix.as_deref(),
+            ),
+            true,
+        ),
+        Err(error) if error.is_endpoint_unsupported() => (Vec::new(), false),
+        Err(error) => return Err(classify_host_config_error("git/status", None, None, error)),
+    };
+    match diff_result {
+        Ok(patch) => Ok(WorkspaceDiffOverview {
+            mode: WorkspaceDiffMode::FullPatch(patch),
+            entries,
+        }),
+        Err(error) => {
+            if status_supported && let Some(budget) = error.text_budget_error() {
+                return Ok(WorkspaceDiffOverview {
+                    mode: WorkspaceDiffMode::BudgetFallback {
+                        limit_bytes: budget.limit_bytes,
+                        actual_bytes: budget.actual_bytes,
+                    },
+                    entries,
+                });
+            }
+            Err(classify_host_config_error("git/diff", None, None, error))
+        }
+    }
 }
 
 fn is_read_only_message(message: &str) -> bool {
@@ -1247,6 +1345,69 @@ impl LocalProjectClient {
         const OP: &str = "fileReferences/list";
         let client = self.connect_classified(OP).await?;
         let result = client.list_file_references(session_id, query).await;
+        let _ = client.close().await;
+        result.map_err(|error| classify_host_config_error(OP, None, None, error))
+    }
+
+    /// Fetch a composite workspace diff overview (`git/status` + `git/diff`) without
+    /// blocking the session transport command worker.
+    ///
+    /// When whole-workspace `git/diff` exceeds the Host text budget, returns
+    /// [`WorkspaceDiffMode::BudgetFallback`] alongside parsed `git/status` entries
+    /// (including untracked files) so callers can load individual files on demand.
+    /// Older Hosts that do not expose `git/status` degrade with an empty status list
+    /// when `git/diff` succeeds.
+    pub async fn workspace_diff_overview(
+        &self,
+        project_id: &str,
+    ) -> Result<WorkspaceDiffOverview, HostConfigError> {
+        let client = self.connect_classified("git/diff").await?;
+        let status_result = client.git_status_response(project_id).await;
+        let result = match status_result {
+            Ok(status) => {
+                let diff_result = client.git_diff(project_id).await;
+                resolve_workspace_diff_overview(Ok(status), diff_result)
+            }
+            Err(error) if error.is_endpoint_unsupported() => {
+                let diff_result = client.git_diff(project_id).await;
+                resolve_workspace_diff_overview(Err(error), diff_result)
+            }
+            Err(error) => Err(classify_host_config_error("git/status", None, None, error)),
+        };
+        let _ = client.close().await;
+        result
+    }
+
+    /// Fetch one file's Git diff patch and metadata via `git/diff` without blocking
+    /// the session transport command worker.
+    pub async fn git_diff_file(
+        &self,
+        project_id: &str,
+        path: &str,
+        allow_truncated: bool,
+    ) -> Result<GitDiffFileResponse, HostConfigError> {
+        const OP: &str = "git/diff";
+        let client = self.connect_classified(OP).await?;
+        let result = client
+            .git_diff_file(project_id, path, allow_truncated)
+            .await;
+        let _ = client.close().await;
+        result.map_err(|error| classify_host_config_error(OP, None, None, error))
+    }
+
+    /// Read a bounded UTF-8 file preview via `project/read` (`allowTruncated: true`)
+    /// without blocking the session transport command worker.
+    pub async fn read_project_file_preview(
+        &self,
+        project_id: &str,
+        path: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<ProjectReadPreview, HostConfigError> {
+        const OP: &str = "project/read";
+        let client = self.connect_classified(OP).await?;
+        let result = client
+            .read_project_file_preview(project_id, path, max_bytes)
+            .await;
         let _ = client.close().await;
         result.map_err(|error| classify_host_config_error(OP, None, None, error))
     }
@@ -8866,5 +9027,195 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn diff_budget_host_config_error_delegates_text_budget_error() {
+        let git_budget = classify_host_config_error(
+            "git/diff",
+            None,
+            None,
+            ClientError::Remote {
+                code: "git/budget-exceeded".to_owned(),
+                message: "Workspace diff exceeds budget.".to_owned(),
+                details: json!({
+                    "projectId": "p1",
+                    "operation": "diff",
+                    "limitBytes": 524_288_u64,
+                    "actualBytes": 800_000_u64,
+                }),
+            },
+        );
+        assert_eq!(
+            git_budget.text_budget_error(),
+            Some(TextBudgetError {
+                limit_bytes: 524_288,
+                actual_bytes: Some(800_000),
+                operation: Some("diff".to_owned()),
+                path: None,
+            })
+        );
+
+        let project_budget = classify_host_config_error(
+            "project/read",
+            None,
+            None,
+            ClientError::Remote {
+                code: "project/budget-exceeded".to_owned(),
+                message: "File exceeds budget.".to_owned(),
+                details: json!({
+                    "projectId": "p1",
+                    "path": "huge.txt",
+                    "limitBytes": 524_288_u64,
+                    "actualBytes": 900_000_u64,
+                }),
+            },
+        );
+        assert_eq!(
+            project_budget.text_budget_error(),
+            Some(TextBudgetError {
+                limit_bytes: 524_288,
+                actual_bytes: Some(900_000),
+                operation: None,
+                path: Some("huge.txt".to_owned()),
+            })
+        );
+
+        let offline =
+            classify_host_config_error("git/diff", None, None, ClientError::ConnectionClosed);
+        assert_eq!(offline.text_budget_error(), None);
+    }
+
+    #[test]
+    fn diff_budget_workspace_diff_overview_handles_full_fallback_legacy_and_errors() {
+        // 1. Both git/status and git/diff succeed -> FullPatch + untracked entries preserved.
+        let full = resolve_workspace_diff_overview(
+            Ok(GitStatusResponse {
+                status: " M tracked.rs\0?? untracked.md\0".to_owned(),
+                repo_prefix: None,
+            }),
+            Ok("diff --git a/tracked.rs b/tracked.rs\n".to_owned()),
+        )
+        .expect("full overview");
+        assert_eq!(
+            full.mode,
+            WorkspaceDiffMode::FullPatch("diff --git a/tracked.rs b/tracked.rs\n".to_owned())
+        );
+        assert_eq!(full.entries.len(), 2);
+        assert!(!full.entries[0].is_untracked());
+        assert!(full.entries[1].is_untracked());
+
+        // 2. git/diff hits git/budget-exceeded -> BudgetFallback with full status entries.
+        let fallback = resolve_workspace_diff_overview(
+            Ok(GitStatusResponse {
+                status: " M huge.txt\0?? new_note.md\0".to_owned(),
+                repo_prefix: None,
+            }),
+            Err(ClientError::Remote {
+                code: "git/budget-exceeded".to_owned(),
+                message: "exceeded".to_owned(),
+                details: json!({
+                    "projectId": "p1",
+                    "operation": "diff",
+                    "limitBytes": 524_288_u64,
+                    "actualBytes": 750_000_u64,
+                }),
+            }),
+        )
+        .expect("budget fallback overview");
+        assert_eq!(
+            fallback.mode,
+            WorkspaceDiffMode::BudgetFallback {
+                limit_bytes: 524_288,
+                actual_bytes: Some(750_000),
+            }
+        );
+        assert_eq!(fallback.entries.len(), 2);
+        assert_eq!(fallback.entries[0].path, "huge.txt");
+        assert_eq!(fallback.entries[1].path, "new_note.md");
+        assert!(fallback.entries[1].is_untracked());
+
+        // 3. Older Host lacks git/status -> degrades with empty entries when git/diff succeeds.
+        let legacy = resolve_workspace_diff_overview(
+            Err(ClientError::Remote {
+                code: "gateway/method-unavailable".to_owned(),
+                message: "no git/status".to_owned(),
+                details: json!({}),
+            }),
+            Ok("diff --git a/a.rs b/a.rs\n".to_owned()),
+        )
+        .expect("legacy host fallback");
+        assert_eq!(
+            legacy.mode,
+            WorkspaceDiffMode::FullPatch("diff --git a/a.rs b/a.rs\n".to_owned())
+        );
+        assert_eq!(legacy.entries, Vec::new());
+
+        // 4. git/status budget overflow or git/command-failed propagates as HostConfigError.
+        let status_budget = resolve_workspace_diff_overview(
+            Err(ClientError::Remote {
+                code: "git/budget-exceeded".to_owned(),
+                message: "status too large".to_owned(),
+                details: json!({
+                    "projectId": "p1",
+                    "operation": "status",
+                    "limitBytes": 524_288_u64,
+                }),
+            }),
+            Ok(String::new()),
+        )
+        .expect_err("status budget error must propagate");
+        assert_eq!(
+            status_budget.text_budget_error(),
+            Some(TextBudgetError {
+                limit_bytes: 524_288,
+                actual_bytes: None,
+                operation: Some("status".to_owned()),
+                path: None,
+            })
+        );
+
+        let diff_failed = resolve_workspace_diff_overview(
+            Ok(GitStatusResponse {
+                status: " M a.rs\0".to_owned(),
+                repo_prefix: None,
+            }),
+            Err(ClientError::Remote {
+                code: "git/command-failed".to_owned(),
+                message: "not a git repo".to_owned(),
+                details: json!({}),
+            }),
+        )
+        .expect_err("non-budget git/diff failure must propagate");
+        assert_eq!(diff_failed.text_budget_error(), None);
+        assert!(!diff_failed.is_offline());
+    }
+
+    #[test]
+    fn diff_budget_workspace_diff_overview_strips_subdir_repo_prefix() {
+        let subdir = resolve_workspace_diff_overview(
+            Ok(GitStatusResponse {
+                status: concat!(
+                    " M packages/foo/src/lib.rs\0",
+                    "?? packages/foo/new.md\0",
+                    "R  packages/foo/after.rs\0packages/foo/before.rs\0",
+                    "R  packages/foo/moved_in.rs\0other/outside.rs\0",
+                )
+                .to_owned(),
+                repo_prefix: Some("packages/foo".to_owned()),
+            }),
+            Ok("diff --git a/packages/foo/src/lib.rs b/packages/foo/src/lib.rs\n".to_owned()),
+        )
+        .expect("subdir overview");
+        assert_eq!(subdir.entries.len(), 4);
+        assert_eq!(subdir.entries[0].path, "src/lib.rs");
+        assert_eq!(subdir.entries[1].path, "new.md");
+        assert_eq!(subdir.entries[2].path, "after.rs");
+        assert_eq!(subdir.entries[2].orig_path.as_deref(), Some("before.rs"));
+        assert_eq!(subdir.entries[3].path, "moved_in.rs");
+        assert_eq!(
+            subdir.entries[3].orig_path.as_deref(),
+            Some("other/outside.rs")
+        );
     }
 }

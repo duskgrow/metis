@@ -3721,17 +3721,30 @@ async fn project_and_git_workflows_use_real_host() {
         .await
         .expect_err("oversized files must be rejected");
     assert!(
-        matches!(error, ClientError::Remote { ref code, .. } if code == "project/read-failed"),
+        matches!(error, ClientError::Remote { ref code, .. } if code == "project/budget-exceeded"),
         "unexpected oversized-file error: {error}"
     );
+    let read_budget = error
+        .text_budget_error()
+        .expect("oversized read must expose structured text budget details");
+    assert_eq!(read_budget.limit_bytes, 524_288);
+    assert_eq!(read_budget.actual_bytes, Some(513 * 1024));
+    assert_eq!(read_budget.path.as_deref(), Some("too-large.txt"));
+
     let error = client
         .write_project_file(&opened.project_id, "tracked.txt", &"x".repeat(513 * 1024))
         .await
         .expect_err("oversized writes must be rejected");
     assert!(
-        matches!(error, ClientError::Remote { ref code, .. } if code == "project/write-failed"),
+        matches!(error, ClientError::Remote { ref code, .. } if code == "project/budget-exceeded"),
         "unexpected oversized-write error: {error}"
     );
+    let write_budget = error
+        .text_budget_error()
+        .expect("oversized write must expose structured text budget details");
+    assert_eq!(write_budget.limit_bytes, 524_288);
+    assert_eq!(write_budget.actual_bytes, Some(513 * 1024));
+    assert_eq!(write_budget.path.as_deref(), Some("tracked.txt"));
     let error = client
         .write_project_file(&opened.project_id, "missing.txt", "missing\n")
         .await

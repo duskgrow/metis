@@ -21,6 +21,7 @@ use metis::{
     runtime::DshSupervisor,
     session_transport::{
         LocalSession, LocalSessionConfig, SessionTransport, TransportCommand, TransportEvent,
+        WorkspaceDiffMode,
     },
 };
 use serde_json::{Value, json};
@@ -2460,4 +2461,244 @@ fn real_host_attachment_upload_prompt_readback_limits_and_file_references() {
         .local
         .shutdown()
         .expect("stop attachment transport test Host");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn real_host_diff_budget_fallback_per_file_diff_untracked_and_project_read_preview() {
+    const LIMIT_BYTES: u64 = 524_288;
+    const LIMIT_BYTES_USIZE: usize = 524_288;
+
+    let host_dir = TestDirectory::new("diff-budget-host");
+    let repo_dir = TestDirectory::new("diff-budget-repo");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(["--no-pager", "--no-optional-locks"])
+            .args(args)
+            .current_dir(&repo_dir.path)
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("run Git fixture command");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "--quiet"]);
+    git(&["config", "user.name", "Metis Diff Budget Test"]);
+    git(&["config", "user.email", "metis@example.invalid"]);
+    fs::write(
+        repo_dir.path.join("small.rs"),
+        "fn main() {\n    println!(\"v1\");\n}\n",
+    )
+    .expect("write initial small.rs");
+    fs::write(repo_dir.path.join("huge.txt"), "seed\n").expect("write initial huge.txt");
+    git(&["add", "small.rs", "huge.txt"]);
+    git(&["commit", "--quiet", "-m", "initial"]);
+
+    // 1. Small modified tracked file.
+    fs::write(
+        repo_dir.path.join("small.rs"),
+        "fn main() {\n    println!(\"v2\");\n}\n",
+    )
+    .expect("modify small.rs");
+    // 2. Oversized modified tracked file (> 512 KiB) blowing whole-repo git/diff budget.
+    let huge_tracked_line = "tracked-0123456789abcdef0123456789abcdef0123456789abcdef0123456\n";
+    let huge_tracked_body = huge_tracked_line.repeat(10_000);
+    assert!(huge_tracked_body.len() > LIMIT_BYTES_USIZE);
+    fs::write(repo_dir.path.join("huge.txt"), &huge_tracked_body).expect("modify huge.txt");
+    // 3. Small untracked text file.
+    fs::write(
+        repo_dir.path.join("new_note.md"),
+        "# New Note\nHello from untracked file\n",
+    )
+    .expect("write new_note.md");
+    // 4. Oversized untracked text file (> 512 KiB).
+    let huge_untracked_line = "untracked-0123456789abcdef0123456789abcdef0123456789abcdef01234\n";
+    let huge_untracked_body = huge_untracked_line.repeat(10_000);
+    assert!(huge_untracked_body.len() > LIMIT_BYTES_USIZE);
+    fs::write(
+        repo_dir.path.join("big_untracked.txt"),
+        &huge_untracked_body,
+    )
+    .expect("write big_untracked.txt");
+    // 5. Untracked binary file with NUL bytes.
+    let binary_payload = vec![0x89, b'P', b'N', b'G', 0x00, 0x01, 0x02, 0x03, 0x00, 0xff];
+    fs::write(repo_dir.path.join("blob.bin"), &binary_payload).expect("write blob.bin");
+
+    let mut local = LocalSession::start(
+        &DshSupervisor::system(),
+        &LocalSessionConfig {
+            runtime: runtime_config(&host_dir, real_dsh_entrypoint()),
+            client: DshClientConfig::default(),
+            project_path: repo_dir.path.clone(),
+            started_at: UNIX_EPOCH,
+        },
+    )
+    .expect("prepare real Host session for diff budget test");
+    let project_id = local.project().project_id.clone();
+    let project_client = local.project_client();
+    let async_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build async runtime");
+
+    async_runtime.block_on(async {
+        let client = project_client
+            .connect_client()
+            .await
+            .expect("connect direct DshClient");
+
+        // 1. Whole-repo git/diff returns structured git/budget-exceeded (512 KiB limit).
+        let whole_diff_err = client
+            .git_diff(&project_id)
+            .await
+            .expect_err("whole-repo git/diff should exceed 512 KiB budget");
+        let diff_budget = whole_diff_err
+            .text_budget_error()
+            .expect("whole-repo git/diff must parse as TextBudgetError");
+        assert_eq!(diff_budget.limit_bytes, LIMIT_BYTES);
+        assert_eq!(diff_budget.operation.as_deref(), Some("diff"));
+
+        // 2. workspace_diff_overview degrades cleanly to BudgetFallback with all 5 status entries.
+        let overview = project_client
+            .workspace_diff_overview(&project_id)
+            .await
+            .expect("workspace_diff_overview should succeed via BudgetFallback");
+        assert!(
+            matches!(
+                overview.mode,
+                WorkspaceDiffMode::BudgetFallback {
+                    limit_bytes: LIMIT_BYTES,
+                    ..
+                }
+            ),
+            "expected BudgetFallback with 512 KiB limit, got {:?}",
+            overview.mode
+        );
+        let find_entry = |path: &str| {
+            overview
+                .entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing {path:?} in workspace_diff_overview entries: {:?}",
+                        overview.entries
+                    )
+                })
+        };
+        assert!(!find_entry("small.rs").is_untracked());
+        assert!(!find_entry("huge.txt").is_untracked());
+        assert!(find_entry("new_note.md").is_untracked());
+        assert!(find_entry("big_untracked.txt").is_untracked());
+        assert!(find_entry("blob.bin").is_untracked());
+
+        // 3. Per-file diff on small modified tracked file is full and untruncated.
+        let small_diff = project_client
+            .git_diff_file(&project_id, "small.rs", true)
+            .await
+            .expect("per-file diff for small.rs");
+        assert!(!small_diff.truncated);
+        assert!(!small_diff.binary);
+        assert!(!small_diff.untracked);
+        assert!(
+            small_diff
+                .patch
+                .contains("diff --git a/small.rs b/small.rs")
+        );
+        assert!(
+            small_diff.patch.contains("-\t") || small_diff.patch.contains("-    println!(\"v1\")")
+        );
+        assert!(small_diff.patch.contains("+    println!(\"v2\")"));
+
+        // 4. Per-file diff on huge tracked file returns valid UTF-8 truncated patch within limit.
+        let huge_diff = project_client
+            .git_diff_file(&project_id, "huge.txt", true)
+            .await
+            .expect("truncated per-file diff for huge.txt");
+        assert!(huge_diff.truncated);
+        assert!(!huge_diff.binary);
+        assert!(!huge_diff.untracked);
+        assert!(huge_diff.patch.len() <= LIMIT_BYTES_USIZE);
+        assert!(huge_diff.patch.contains("diff --git a/huge.txt b/huge.txt"));
+        assert_eq!(huge_diff.limit_bytes, Some(LIMIT_BYTES));
+
+        // 5. Per-file diff on small untracked file synthesizes valid unified new-file patch.
+        let untracked_small = project_client
+            .git_diff_file(&project_id, "new_note.md", true)
+            .await
+            .expect("synthesized diff for new_note.md");
+        assert!(untracked_small.untracked);
+        assert!(!untracked_small.truncated);
+        assert!(!untracked_small.binary);
+        assert!(untracked_small.patch.contains("--- /dev/null"));
+        assert!(untracked_small.patch.contains("+++ b/new_note.md"));
+        assert!(untracked_small.patch.contains("+# New Note"));
+        assert!(untracked_small.patch.contains("+Hello from untracked file"));
+
+        // 6. Per-file diff on huge untracked file returns truncated new-file patch.
+        let untracked_large = project_client
+            .git_diff_file(&project_id, "big_untracked.txt", true)
+            .await
+            .expect("truncated diff for big_untracked.txt");
+        assert!(untracked_large.untracked);
+        assert!(untracked_large.truncated);
+        assert!(!untracked_large.binary);
+        assert!(untracked_large.patch.len() <= LIMIT_BYTES_USIZE);
+        assert!(untracked_large.patch.contains("+++ b/big_untracked.txt"));
+        assert_eq!(untracked_large.limit_bytes, Some(LIMIT_BYTES));
+
+        // 7. Per-file diff on untracked binary file returns binary metadata and empty patch.
+        let untracked_binary = project_client
+            .git_diff_file(&project_id, "blob.bin", true)
+            .await
+            .expect("binary diff metadata for blob.bin");
+        assert!(untracked_binary.binary);
+        assert!(untracked_binary.untracked);
+        assert_eq!(untracked_binary.patch, "");
+        assert_eq!(
+            untracked_binary.total_bytes,
+            Some(u64::try_from(binary_payload.len()).expect("len fits u64"))
+        );
+
+        // 8. Unbounded project/read on >512 KiB file returns text_budget_error; preview succeeds.
+        let read_err = client
+            .read_project_file(&project_id, "huge.txt")
+            .await
+            .expect_err("unbounded read_project_file should exceed budget");
+        let read_budget = read_err
+            .text_budget_error()
+            .expect("read_project_file overflow must parse as TextBudgetError");
+        assert_eq!(read_budget.limit_bytes, LIMIT_BYTES);
+        assert_eq!(read_budget.path.as_deref(), Some("huge.txt"));
+        assert!(
+            read_budget
+                .actual_bytes
+                .is_some_and(|actual| actual > LIMIT_BYTES)
+        );
+
+        let preview = project_client
+            .read_project_file_preview(&project_id, "huge.txt", Some(4096))
+            .await
+            .expect("bounded project/read preview");
+        assert!(preview.truncated);
+        assert!(!preview.binary);
+        assert_eq!(preview.limit_bytes, 4096);
+        assert!(preview.total_bytes > LIMIT_BYTES);
+        assert!(preview.content.len() <= 4096);
+        assert!(preview.content.starts_with(huge_tracked_line));
+
+        let _ = client.close().await;
+    });
+
+    local
+        .shutdown()
+        .expect("stop diff budget integration test Host");
 }

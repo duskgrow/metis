@@ -46,6 +46,8 @@ const FILE_UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_ATTACHMENT_NAME_BYTES: usize = 512;
 const MAX_FILE_REFERENCE_PATH_BYTES: usize = 4096;
 const MAX_FILE_REFERENCE_CANDIDATES: usize = 256;
+/// Maximum number of `git status --porcelain=v1 -z` entries retained per parse.
+pub const MAX_GIT_STATUS_ENTRIES: usize = 4096;
 const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MUX_COMMAND_CAPACITY: usize = 64;
 // `dsh-api-settings-controller` enforces `MAX_DESCRIBE_REFS = 64` per RPC call.
@@ -135,6 +137,121 @@ pub enum ClientError {
 
 /// Convenience alias for dsh client operations.
 pub type ClientResult<T> = std::result::Result<T, ClientError>;
+
+/// Structured text-budget overflow details returned by the Host for
+/// `git/budget-exceeded` or `project/budget-exceeded`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TextBudgetError {
+    pub limit_bytes: u64,
+    pub actual_bytes: Option<u64>,
+    pub operation: Option<String>,
+    pub path: Option<String>,
+}
+
+/// One parsed entry from `git status --porcelain=v1 -z`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GitStatusEntry {
+    /// Repository-relative path (destination path for renames and copies).
+    pub path: String,
+    /// Index status column (`X` in `XY PATH`).
+    pub index_status: char,
+    /// Worktree status column (`Y` in `XY PATH`).
+    pub worktree_status: char,
+    /// Paired source path emitted for renames (`R`) and copies (`C`).
+    pub orig_path: Option<String>,
+}
+
+impl GitStatusEntry {
+    /// Whether this entry represents an untracked path (`??`).
+    #[must_use]
+    pub const fn is_untracked(&self) -> bool {
+        self.index_status == '?' && self.worktree_status == '?'
+    }
+}
+
+/// Response from `git/status`, pairing raw porcelain-v1 `-z` output with the
+/// optional repository-root prefix when the project is opened in a subdirectory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GitStatusResponse {
+    pub status: String,
+    pub repo_prefix: Option<String>,
+}
+
+/// Response from a per-file `git/diff` request, including truncation, binary,
+/// and untracked metadata returned by the Host.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GitDiffFileResponse {
+    pub patch: String,
+    pub truncated: bool,
+    pub binary: bool,
+    pub untracked: bool,
+    pub total_bytes: Option<u64>,
+    pub limit_bytes: Option<u64>,
+}
+
+/// Bounded UTF-8 preview returned by `project/read` with `allowTruncated: true`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectReadPreview {
+    pub content: String,
+    pub truncated: bool,
+    pub total_bytes: u64,
+    pub limit_bytes: u64,
+    pub binary: bool,
+}
+
+/// Deterministically parse `git status --porcelain=v1 -z` output into bounded
+/// [`GitStatusEntry`] records, filtering malformed entries and control/bidi characters.
+#[must_use]
+pub fn parse_git_status_porcelain_z(status: &str) -> Vec<GitStatusEntry> {
+    let mut entries = Vec::new();
+    let mut tokens = status.split('\0');
+    while let Some(token) = tokens.next() {
+        if entries.len() >= MAX_GIT_STATUS_ENTRIES {
+            break;
+        }
+        let bytes = token.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            continue;
+        }
+        let index_status = char::from(bytes[0]);
+        let worktree_status = char::from(bytes[1]);
+        if !is_valid_git_status_code(index_status) || !is_valid_git_status_code(worktree_status) {
+            continue;
+        }
+        let has_orig_path =
+            matches!(index_status, 'R' | 'C') || matches!(worktree_status, 'R' | 'C');
+        let orig_token = if has_orig_path { tokens.next() } else { None };
+        let path = &token[3..];
+        if !is_valid_git_status_path(path) {
+            continue;
+        }
+        let orig_path = if has_orig_path {
+            let Some(orig) = orig_token.filter(|orig| is_valid_git_status_path(orig)) else {
+                continue;
+            };
+            Some(orig.to_owned())
+        } else {
+            None
+        };
+        entries.push(GitStatusEntry {
+            path: path.to_owned(),
+            index_status,
+            worktree_status,
+            orig_path,
+        });
+    }
+    entries
+}
+
+fn is_valid_git_status_code(ch: char) -> bool {
+    matches!(ch, ' ' | '?' | '!' | 'A'..='Z')
+}
+
+fn is_valid_git_status_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= MAX_FILE_REFERENCE_PATH_BYTES
+        && !path.chars().any(is_disallowed_wire_label_char)
+}
 
 /// Categorizes a non-recoverable [`ClientError`] for user-facing attribution
 /// without leaking raw internal error strings.
@@ -264,6 +381,39 @@ impl ClientError {
             .and_then(Value::as_str)
             .filter(|reason| !reason.is_empty())?;
         Some(AttachmentErrorReason::from_wire(reason))
+    }
+
+    /// Typed text-budget overflow details when the Host returned
+    /// `git/budget-exceeded` or `project/budget-exceeded`.
+    #[must_use]
+    pub fn text_budget_error(&self) -> Option<TextBudgetError> {
+        let Self::Remote { code, details, .. } = self else {
+            return None;
+        };
+        if code != "git/budget-exceeded" && code != "project/budget-exceeded" {
+            return None;
+        }
+        let limit_bytes = details
+            .get("limitBytes")
+            .and_then(Value::as_u64)
+            .filter(|limit| *limit > 0)?;
+        let actual_bytes = details.get("actualBytes").and_then(Value::as_u64);
+        let operation = details
+            .get("operation")
+            .and_then(Value::as_str)
+            .filter(|op| !op.is_empty())
+            .map(str::to_owned);
+        let path = details
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned);
+        Some(TextBudgetError {
+            limit_bytes,
+            actual_bytes,
+            operation,
+            path,
+        })
     }
 
     /// Concise, user-actionable description suitable for status notices without
@@ -2098,6 +2248,27 @@ impl DshClient {
         required_text(&value, "content", "project/read response omitted content")
     }
 
+    /// Read a bounded UTF-8 preview of one file from a Host project via `project/read`
+    /// with `allowTruncated: true`.
+    pub async fn read_project_file_preview(
+        &self,
+        project_id: &str,
+        path: &str,
+        max_bytes: Option<usize>,
+    ) -> ClientResult<ProjectReadPreview> {
+        let mut request = serde_json::Map::new();
+        request.insert("projectId".to_owned(), Value::String(project_id.to_owned()));
+        request.insert("path".to_owned(), Value::String(path.to_owned()));
+        request.insert("allowTruncated".to_owned(), Value::Bool(true));
+        if let Some(max_bytes) = max_bytes {
+            request.insert("maxBytes".to_owned(), json!(max_bytes));
+        }
+        let value = self
+            .rpc("project/read", json!({ "request": Value::Object(request) }))
+            .await?;
+        parse_project_read_preview(&value, max_bytes)
+    }
+
     /// Replace one existing UTF-8 file in a Host project.
     pub async fn write_project_file(
         &self,
@@ -2115,13 +2286,21 @@ impl DshClient {
 
     /// Return the project's UTF-8 porcelain-v1, NUL-delimited Git status.
     pub async fn git_status(&self, project_id: &str) -> ClientResult<String> {
+        self.git_status_response(project_id)
+            .await
+            .map(|response| response.status)
+    }
+
+    /// Return the project's UTF-8 porcelain-v1, NUL-delimited Git status along with
+    /// the optional repository prefix when the project root is a subdirectory.
+    pub async fn git_status_response(&self, project_id: &str) -> ClientResult<GitStatusResponse> {
         let value = self
             .rpc(
                 "git/status",
                 json!({ "request": { "projectId": project_id } }),
             )
             .await?;
-        required_text(&value, "status", "git/status response omitted status")
+        parse_git_status_response(&value)
     }
 
     /// Return the project's UTF-8 Git diff patch.
@@ -2133,6 +2312,31 @@ impl DshClient {
             )
             .await?;
         required_text(&value, "patch", "git/diff response omitted patch")
+    }
+
+    /// Return one file's UTF-8 Git diff patch and metadata via `git/diff`.
+    ///
+    /// When `allow_truncated` is true, oversized diffs return a bounded UTF-8 prefix
+    /// (`truncated: true`) rather than failing with `git/budget-exceeded`.
+    pub async fn git_diff_file(
+        &self,
+        project_id: &str,
+        path: &str,
+        allow_truncated: bool,
+    ) -> ClientResult<GitDiffFileResponse> {
+        let value = self
+            .rpc(
+                "git/diff",
+                json!({
+                    "request": {
+                        "projectId": project_id,
+                        "path": path,
+                        "allowTruncated": allow_truncated,
+                    }
+                }),
+            )
+            .await?;
+        parse_git_diff_file_response(&value)
     }
 
     /// Read the Host's routable model and reasoning-effort catalog.
@@ -5345,6 +5549,97 @@ fn parse_host_event(value: &Value, client_id: &str) -> ClientResult<HostEvent> {
         }),
         _ => Err(ClientError::Protocol("unknown event frame type")),
     }
+}
+
+fn parse_git_status_response(value: &Value) -> ClientResult<GitStatusResponse> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "git/status response must be an object",
+    ))?;
+    let status = required_text(value, "status", "git/status response omitted status")?;
+    let repo_prefix = parse_optional_non_empty_string(
+        object.get("repoPrefix"),
+        "git/status response repoPrefix must be a string",
+    )?
+    .map(|prefix| prefix.trim_end_matches('/').to_owned())
+    .filter(|prefix| !prefix.is_empty());
+    Ok(GitStatusResponse {
+        status,
+        repo_prefix,
+    })
+}
+
+fn parse_git_diff_file_response(value: &Value) -> ClientResult<GitDiffFileResponse> {
+    let object = value
+        .as_object()
+        .ok_or(ClientError::Protocol("git/diff response must be an object"))?;
+    let patch = required_text(value, "patch", "git/diff response omitted patch")?;
+    let truncated = parse_optional_bool(
+        object.get("truncated"),
+        "git/diff response truncated must be a boolean",
+    )?;
+    let binary = parse_optional_bool(
+        object.get("binary"),
+        "git/diff response binary must be a boolean",
+    )?;
+    let untracked = parse_optional_bool(
+        object.get("untracked"),
+        "git/diff response untracked must be a boolean",
+    )?;
+    let total_bytes = parse_optional_u64(
+        object.get("totalBytes"),
+        "git/diff response totalBytes must be a non-negative integer",
+    )?;
+    let limit_bytes = parse_optional_u64(
+        object.get("limitBytes"),
+        "git/diff response limitBytes must be a non-negative integer",
+    )?;
+    Ok(GitDiffFileResponse {
+        patch,
+        truncated,
+        binary,
+        untracked,
+        total_bytes,
+        limit_bytes,
+    })
+}
+
+fn parse_project_read_preview(
+    value: &Value,
+    requested_max_bytes: Option<usize>,
+) -> ClientResult<ProjectReadPreview> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "project/read response must be an object",
+    ))?;
+    let content = required_text(value, "content", "project/read response omitted content")?;
+    let truncated = parse_optional_bool(
+        object.get("truncated"),
+        "project/read response truncated must be a boolean",
+    )?;
+    let binary = parse_optional_bool(
+        object.get("binary"),
+        "project/read response binary must be a boolean",
+    )?;
+    let total_bytes = parse_optional_u64(
+        object.get("totalBytes"),
+        "project/read response totalBytes must be a non-negative integer",
+    )?
+    .unwrap_or_else(|| u64::try_from(content.len()).unwrap_or(u64::MAX));
+    let limit_bytes = parse_optional_u64(
+        object.get("limitBytes"),
+        "project/read response limitBytes must be a non-negative integer",
+    )?
+    .unwrap_or_else(|| {
+        requested_max_bytes
+            .and_then(|limit| u64::try_from(limit).ok())
+            .unwrap_or(total_bytes)
+    });
+    Ok(ProjectReadPreview {
+        content,
+        truncated,
+        total_bytes,
+        limit_bytes,
+        binary,
+    })
 }
 
 fn required_text(value: &Value, key: &str, message: &'static str) -> ClientResult<String> {
@@ -11393,5 +11688,390 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn diff_budget_text_budget_error_parses_git_and_project_codes() {
+        let git_diff_overflow = ClientError::Remote {
+            code: "git/budget-exceeded".to_owned(),
+            message: "Workspace diff exceeds the 512 KiB text budget.".to_owned(),
+            details: json!({
+                "projectId": "proj-1",
+                "operation": "diff",
+                "limitBytes": 524_288_u64,
+                "actualBytes": 900_000_u64,
+                "path": "huge.txt",
+            }),
+        };
+        assert_eq!(
+            git_diff_overflow.text_budget_error(),
+            Some(TextBudgetError {
+                limit_bytes: 524_288,
+                actual_bytes: Some(900_000),
+                operation: Some("diff".to_owned()),
+                path: Some("huge.txt".to_owned()),
+            })
+        );
+
+        let git_status_overflow = ClientError::Remote {
+            code: "git/budget-exceeded".to_owned(),
+            message: "Workspace git status exceeds the 512 KiB text budget.".to_owned(),
+            details: json!({
+                "projectId": "proj-1",
+                "operation": "status",
+                "limitBytes": 524_288_u64,
+            }),
+        };
+        assert_eq!(
+            git_status_overflow.text_budget_error(),
+            Some(TextBudgetError {
+                limit_bytes: 524_288,
+                actual_bytes: None,
+                operation: Some("status".to_owned()),
+                path: None,
+            })
+        );
+
+        let project_read_overflow = ClientError::Remote {
+            code: "project/budget-exceeded".to_owned(),
+            message: "exceeds text budget".to_owned(),
+            details: json!({
+                "projectId": "proj-1",
+                "path": "big.log",
+                "limitBytes": 65_536_u64,
+                "actualBytes": 120_000_u64,
+            }),
+        };
+        assert_eq!(
+            project_read_overflow.text_budget_error(),
+            Some(TextBudgetError {
+                limit_bytes: 65_536,
+                actual_bytes: Some(120_000),
+                operation: None,
+                path: Some("big.log".to_owned()),
+            })
+        );
+
+        // Non-budget codes, missing/zero limitBytes, and non-Remote variants return None.
+        let other_remote = ClientError::Remote {
+            code: "git/command-failed".to_owned(),
+            message: "failed".to_owned(),
+            details: json!({ "limitBytes": 524_288_u64 }),
+        };
+        assert_eq!(other_remote.text_budget_error(), None);
+        let zero_limit = ClientError::Remote {
+            code: "git/budget-exceeded".to_owned(),
+            message: "bad".to_owned(),
+            details: json!({ "limitBytes": 0_u64 }),
+        };
+        assert_eq!(zero_limit.text_budget_error(), None);
+        let missing_limit = ClientError::Remote {
+            code: "project/budget-exceeded".to_owned(),
+            message: "missing".to_owned(),
+            details: json!({ "path": "a.txt" }),
+        };
+        assert_eq!(missing_limit.text_budget_error(), None);
+        assert_eq!(ClientError::ConnectionClosed.text_budget_error(), None);
+    }
+
+    #[test]
+    fn diff_budget_parse_git_status_porcelain_z_handles_all_variants_and_bounds() {
+        use std::fmt::Write as _;
+
+        let raw = concat!(
+            "?? new_note.md\0",
+            "M  staged.rs\0",
+            " M unstaged.rs\0",
+            "R  renamed to.rs\0renamed from.rs\0",
+            "C  copied.rs\0source.rs\0",
+            "bad\0",
+            "?? bad\nnewline.rs\0",
+            "?? bad\u{202E}bidi.rs\0",
+            "R  bad\x1bdest.rs\0skipped_orig.rs\0",
+            "R  missing_orig.rs\0\0",
+            "A  valid_after.rs\0",
+        );
+        let entries = parse_git_status_porcelain_z(raw);
+        assert_eq!(
+            entries,
+            vec![
+                GitStatusEntry {
+                    path: "new_note.md".to_owned(),
+                    index_status: '?',
+                    worktree_status: '?',
+                    orig_path: None,
+                },
+                GitStatusEntry {
+                    path: "staged.rs".to_owned(),
+                    index_status: 'M',
+                    worktree_status: ' ',
+                    orig_path: None,
+                },
+                GitStatusEntry {
+                    path: "unstaged.rs".to_owned(),
+                    index_status: ' ',
+                    worktree_status: 'M',
+                    orig_path: None,
+                },
+                GitStatusEntry {
+                    path: "renamed to.rs".to_owned(),
+                    index_status: 'R',
+                    worktree_status: ' ',
+                    orig_path: Some("renamed from.rs".to_owned()),
+                },
+                GitStatusEntry {
+                    path: "copied.rs".to_owned(),
+                    index_status: 'C',
+                    worktree_status: ' ',
+                    orig_path: Some("source.rs".to_owned()),
+                },
+                GitStatusEntry {
+                    path: "valid_after.rs".to_owned(),
+                    index_status: 'A',
+                    worktree_status: ' ',
+                    orig_path: None,
+                },
+            ]
+        );
+        assert!(entries[0].is_untracked());
+        assert!(!entries[1].is_untracked());
+        assert!(!entries[2].is_untracked());
+
+        // Count is deterministically bounded to MAX_GIT_STATUS_ENTRIES.
+        let mut huge_status = String::new();
+        for idx in 0..(MAX_GIT_STATUS_ENTRIES + 32) {
+            let _ = write!(huge_status, "?? file_{idx}.txt\0");
+        }
+        let bounded = parse_git_status_porcelain_z(&huge_status);
+        assert_eq!(bounded.len(), MAX_GIT_STATUS_ENTRIES);
+        assert_eq!(bounded[0].path, "file_0.txt");
+        assert_eq!(
+            bounded[MAX_GIT_STATUS_ENTRIES - 1].path,
+            format!("file_{}.txt", MAX_GIT_STATUS_ENTRIES - 1)
+        );
+    }
+
+    #[test]
+    fn diff_budget_parse_git_status_response_handles_optional_repo_prefix() {
+        assert_eq!(
+            parse_git_status_response(&json!({ "status": " M a.rs\0" }))
+                .expect("absent repoPrefix"),
+            GitStatusResponse {
+                status: " M a.rs\0".to_owned(),
+                repo_prefix: None,
+            }
+        );
+        assert_eq!(
+            parse_git_status_response(&json!({ "status": "", "repoPrefix": "" }))
+                .expect("empty repoPrefix"),
+            GitStatusResponse {
+                status: String::new(),
+                repo_prefix: None,
+            }
+        );
+        assert_eq!(
+            parse_git_status_response(
+                &json!({ "status": " M packages/foo/a.rs\0", "repoPrefix": "packages/foo/" })
+            )
+            .expect("subdir repoPrefix"),
+            GitStatusResponse {
+                status: " M packages/foo/a.rs\0".to_owned(),
+                repo_prefix: Some("packages/foo".to_owned()),
+            }
+        );
+        assert!(matches!(
+            parse_git_status_response(&json!({ "status": "", "repoPrefix": 42 })),
+            Err(ClientError::Protocol(_))
+        ));
+    }
+
+    async fn spawn_diff_budget_mock_server() -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<(String, Value)>>>,
+        JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind diff budget mock");
+        let addr = listener.local_addr().expect("local addr");
+        let recorded = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let recorded_req = Arc::clone(&recorded_srv);
+                tokio::spawn(async move {
+                    let (_, _, body) = read_http_request(&mut stream).await;
+                    let envelope: Value = serde_json::from_slice(&body).expect("json rpc");
+                    let rpc_id = envelope["rpcId"].as_str().unwrap_or("").to_owned();
+                    let method = envelope["method"].as_str().unwrap_or("").to_owned();
+                    let args = envelope["payload"]["args"].clone();
+                    recorded_req
+                        .lock()
+                        .expect("lock recorded")
+                        .push((method.clone(), args.clone()));
+
+                    let result = match method.as_str() {
+                        "git/diff" if args["request"]["path"] == "big.txt" => json!({
+                            "ok": true,
+                            "value": {
+                                "patch": "diff --git a/big.txt b/big.txt\n+prefix\n",
+                                "truncated": true,
+                                "binary": false,
+                                "untracked": false,
+                                "limitBytes": 524_288_u64
+                            }
+                        }),
+                        "git/diff" if args["request"]["path"] == "blob.bin" => json!({
+                            "ok": true,
+                            "value": {
+                                "patch": "",
+                                "truncated": false,
+                                "binary": true,
+                                "untracked": true,
+                                "totalBytes": 42_u64,
+                                "limitBytes": 524_288_u64
+                            }
+                        }),
+                        "git/diff" if args["request"]["path"] == "bad-type" => json!({
+                            "ok": true,
+                            "value": { "patch": "", "truncated": "yes" }
+                        }),
+                        "project/read" if args["request"]["path"] == "large.log" => json!({
+                            "ok": true,
+                            "value": {
+                                "content": "head of log\n",
+                                "truncated": true,
+                                "totalBytes": 700_000_u64,
+                                "limitBytes": 4096_u64,
+                                "binary": false
+                            }
+                        }),
+                        "project/read" if args["request"]["path"] == "legacy.txt" => json!({
+                            "ok": true,
+                            "value": { "content": "hello" }
+                        }),
+                        "project/read" if args["request"]["path"] == "bad-total" => json!({
+                            "ok": true,
+                            "value": { "content": "hello", "totalBytes": "oops" }
+                        }),
+                        _ => json!({
+                            "ok": false,
+                            "error": { "code": "gateway/not-found", "message": "unknown", "details": {} }
+                        }),
+                    };
+                    let body_str = json!({
+                        "type": "server-response",
+                        "rpcId": rpc_id,
+                        "result": result,
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                        body_str.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, recorded, server)
+    }
+
+    #[tokio::test]
+    async fn diff_budget_git_diff_file_and_project_read_preview_round_trip() {
+        let (addr, recorded, server) = spawn_diff_budget_mock_server().await;
+        let client = attachment_test_client(Url::parse(&format!("http://{addr}/")).expect("url"));
+        let truncated_diff = client
+            .git_diff_file("proj-1", "big.txt", true)
+            .await
+            .expect("truncated file diff");
+        assert_eq!(
+            truncated_diff,
+            GitDiffFileResponse {
+                patch: "diff --git a/big.txt b/big.txt\n+prefix\n".to_owned(),
+                truncated: true,
+                binary: false,
+                untracked: false,
+                total_bytes: None,
+                limit_bytes: Some(524_288),
+            }
+        );
+
+        let binary_diff = client
+            .git_diff_file("proj-1", "blob.bin", true)
+            .await
+            .expect("binary untracked file diff");
+        assert_eq!(
+            binary_diff,
+            GitDiffFileResponse {
+                patch: String::new(),
+                truncated: false,
+                binary: true,
+                untracked: true,
+                total_bytes: Some(42),
+                limit_bytes: Some(524_288),
+            }
+        );
+        assert!(matches!(
+            client.git_diff_file("proj-1", "bad-type", true).await,
+            Err(ClientError::Protocol(_))
+        ));
+
+        let preview = client
+            .read_project_file_preview("proj-1", "large.log", Some(4096))
+            .await
+            .expect("project read preview");
+        assert_eq!(
+            preview,
+            ProjectReadPreview {
+                content: "head of log\n".to_owned(),
+                truncated: true,
+                total_bytes: 700_000,
+                limit_bytes: 4096,
+                binary: false,
+            }
+        );
+
+        let legacy_preview = client
+            .read_project_file_preview("proj-1", "legacy.txt", None)
+            .await
+            .expect("legacy project read preview");
+        assert_eq!(
+            legacy_preview,
+            ProjectReadPreview {
+                content: "hello".to_owned(),
+                truncated: false,
+                total_bytes: 5,
+                limit_bytes: 5,
+                binary: false,
+            }
+        );
+        assert!(matches!(
+            client
+                .read_project_file_preview("proj-1", "bad-total", None)
+                .await,
+            Err(ClientError::Protocol(_))
+        ));
+
+        let calls = recorded.lock().expect("lock recorded").clone();
+        assert_eq!(calls[0].0, "git/diff");
+        assert_eq!(
+            calls[0].1,
+            json!({ "request": { "projectId": "proj-1", "path": "big.txt", "allowTruncated": true } })
+        );
+        assert_eq!(calls[3].0, "project/read");
+        assert_eq!(
+            calls[3].1,
+            json!({ "request": { "projectId": "proj-1", "path": "large.log", "allowTruncated": true, "maxBytes": 4096 } })
+        );
+        assert_eq!(calls[4].0, "project/read");
+        assert_eq!(
+            calls[4].1,
+            json!({ "request": { "projectId": "proj-1", "path": "legacy.txt", "allowTruncated": true } })
+        );
+
+        server.abort();
     }
 }

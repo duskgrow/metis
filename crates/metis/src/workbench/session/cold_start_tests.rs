@@ -6403,3 +6403,115 @@ fn file_reference_real_host_composer_query_insert_send_and_timeline_chips(cx: &m
         );
     });
 }
+
+#[gpui_kit::test]
+fn diff_budget_real_host_workbench_overview_file_diff_and_preview(cx: &mut TestAppContext) {
+    use metis::session_transport::WorkspaceDiffMode;
+
+    const LIMIT_BYTES: u64 = 524_288;
+    const LIMIT_BYTES_USIZE: usize = 524_288;
+
+    let host_dir = TestDirectory::new("diff-budget-wb-host");
+    let repo_dir = TestDirectory::new("diff-budget-wb-repo");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(["--no-pager", "--no-optional-locks"])
+            .args(args)
+            .current_dir(&repo_dir.path)
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("run git fixture command");
+        assert!(output.status.success(), "git {args:?} failed");
+    };
+    git(&["init", "--quiet"]);
+    git(&["config", "user.name", "Metis Workbench Diff Test"]);
+    git(&["config", "user.email", "metis@example.invalid"]);
+    fs::write(repo_dir.path.join("small.rs"), "const X: i32 = 1;\n").expect("write small.rs");
+    fs::write(repo_dir.path.join("huge.txt"), "seed\n").expect("write huge.txt");
+    git(&["add", "small.rs", "huge.txt"]);
+    git(&["commit", "--quiet", "-m", "initial"]);
+
+    fs::write(repo_dir.path.join("small.rs"), "const X: i32 = 2;\n").expect("modify small.rs");
+    let huge_body =
+        "workbench-diff-budget-line-0123456789abcdef0123456789abcdef01234\n".repeat(9_000);
+    assert!(huge_body.len() > LIMIT_BYTES_USIZE);
+    fs::write(repo_dir.path.join("huge.txt"), &huge_body).expect("modify huge.txt");
+    fs::write(repo_dir.path.join("new_note.md"), "# Note\nUntracked\n").expect("write new_note.md");
+
+    let mut config = cold_start_config(&host_dir);
+    config.project_path = repo_dir.path.clone();
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(&mut cx, "session online for diff budget helpers", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.connection == ConnectionState::Online)
+        })
+    });
+
+    let project_id = view.read_with(&cx, |view, _| {
+        view.current_projection()
+            .expect("current projection")
+            .key
+            .worktree
+            .project
+            .project_id
+            .clone()
+    });
+
+    let overview_task = cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.fetch_workspace_diff_overview(project_id.clone(), cx)
+        })
+    });
+    let overview = await_workbench_task(&mut cx, "fetch_workspace_diff_overview", overview_task)
+        .expect("fetch_workspace_diff_overview succeeds");
+    assert!(matches!(
+        overview.mode,
+        WorkspaceDiffMode::BudgetFallback {
+            limit_bytes: LIMIT_BYTES,
+            ..
+        }
+    ));
+    for (path, untracked) in [
+        ("small.rs", false),
+        ("huge.txt", false),
+        ("new_note.md", true),
+    ] {
+        assert!(
+            overview
+                .entries
+                .iter()
+                .any(|e| e.path == path && e.is_untracked() == untracked),
+            "missing {path} (untracked={untracked}) in {:?}",
+            overview.entries
+        );
+    }
+
+    let untracked_task = cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.fetch_project_file_diff(project_id.clone(), "new_note.md".to_owned(), true, cx)
+        })
+    });
+    let untracked = await_workbench_task(&mut cx, "fetch_project_file_diff", untracked_task)
+        .expect("fetch_project_file_diff succeeds for untracked file");
+    assert!(untracked.untracked && !untracked.truncated && !untracked.binary);
+    assert!(untracked.patch.contains("+++ b/new_note.md"));
+
+    let preview_task = cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.fetch_project_file_preview(project_id, "huge.txt".to_owned(), Some(2048), cx)
+        })
+    });
+    let preview = await_workbench_task(&mut cx, "fetch_project_file_preview", preview_task)
+        .expect("fetch_project_file_preview succeeds");
+    assert!(preview.truncated && !preview.binary);
+    assert_eq!(preview.limit_bytes, 2048);
+    assert!(preview.total_bytes > LIMIT_BYTES);
+    assert!(preview.content.len() <= 2048);
+}
