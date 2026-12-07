@@ -5133,3 +5133,538 @@ fn slash_command_real_host_catalog_execute_and_durable_projection(cx: &mut TestA
     });
     assert_eq!(cancel_missing, EffectResult::Unavailable);
 }
+
+const COMPACTION_FIXTURE_JS: &str = r#"const provider = "metis-compact-fixture";
+const model = { id: "metis-compact-model", name: "Metis Compact Fixture", inputModalities: ["text"] };
+
+class CompactionFixtureAdapter {
+  constructor() {
+    this.compactionCount = 0;
+  }
+
+  providerInfo(id) {
+    return { id, name: "Metis Compact Fixture" };
+  }
+
+  providerRetryPolicy() {
+    return undefined;
+  }
+
+  imageRequestPricing() {
+    return undefined;
+  }
+
+  imageRequestTarget(_provider, _model, image) {
+    return { width: image.width, height: image.height, maxBytes: image.bytes };
+  }
+
+  async listModels(providerId) {
+    return [{ provider: providerId, ...model }];
+  }
+
+  async resolveModel(providerId, modelId, signal) {
+    signal?.throwIfAborted();
+    if (modelId !== model.id) throw new Error(`Unknown fixture model: ${modelId}`);
+    return {
+      provider: providerId,
+      ...model,
+      context: { contextWindow: 100_000 },
+    };
+  }
+
+  async prepareCall(providerId, modelId, signal) {
+    return {
+      model: await this.resolveModel(providerId, modelId, signal),
+      stream: (options) => this.stream(options),
+    };
+  }
+
+  async *stream(options) {
+    const { signal } = options;
+    signal?.throwIfAborted();
+    if (options.purpose === "compaction") {
+      this.compactionCount += 1;
+      const summary = `## Summary\n- Deterministic compaction checkpoint #${this.compactionCount}.`;
+      yield { type: "block-start", index: 0, blockType: "text" };
+      yield { type: "text-delta", index: 0, text: summary };
+      yield { type: "block-end", index: 0, block: { type: "text", text: summary } };
+      yield { type: "usage", usage: { inputTokens: 100, outputTokens: 16, totalTokens: 116 } };
+      yield { type: "finish", reason: { kind: "stop" } };
+      return;
+    }
+    if (options.purpose !== undefined) {
+      yield { type: "finish", reason: { kind: "stop" } };
+      return;
+    }
+    const user = options.messages.findLast(
+      (message) => message.role === "user" && message.source?.kind === "user",
+    );
+    const prompt = user?.content
+      .filter((part) => part.type === "text")
+      .map((part) => part.text)
+      .join("\n") ?? "";
+    const firstLine = prompt.split("\n")[0] ?? "";
+    const filler = "deterministic-context-detail ".repeat(80);
+    const text = `Fixture reply for: ${firstLine}\n\n${filler}`;
+    yield { type: "block-start", index: 0, blockType: "text" };
+    yield { type: "text-delta", index: 0, text };
+    yield { type: "block-end", index: 0, block: { type: "text", text } };
+    yield { type: "usage", usage: { inputTokens: 320, outputTokens: 280, totalTokens: 600 } };
+    yield { type: "finish", reason: { kind: "stop" } };
+  }
+}
+
+export const inject = ["llm"];
+
+export function apply(ctx) {
+  ctx.llm.registerAdapter([provider], new CompactionFixtureAdapter());
+}
+"#;
+
+fn compaction_fixture_config(directory: &TestDirectory) -> LocalSessionConfig {
+    let mut config = cold_start_config(directory);
+    let fixture = directory.path.join("compaction-fixture.mjs");
+    fs::write(&fixture, COMPACTION_FIXTURE_JS).expect("write compaction fixture plugin");
+    let patch = json!([
+        { "id": "llm-deepseek", "disabled": true },
+        { "id": "llm-deepseek-account", "disabled": true },
+        { "id": "llm-pi-ai", "disabled": true },
+        { "id": "session-title-llm", "disabled": true },
+        { "id": "agent-default-model", "config": {
+            "provider": "metis-compact-fixture", "model": "metis-compact-model"
+        } },
+        { "id": "compaction-basic", "config": {
+            "modelPolicies": [
+                {
+                    "provider": "metis-compact-fixture",
+                    "model": "metis-compact-model",
+                    "thresholdRatio": 0.25,
+                    "headroomTokens": 500,
+                    "retainTokens": 20_000,
+                    "maxTokens": 500,
+                    "compactionRetries": 0
+                }
+            ]
+        } },
+        { "insert": [{ "id": "metis-test-compaction-model", "name": fixture }] }
+    ]);
+    let wrapper = directory.path.join("start-compaction-host.mjs");
+    fs::write(
+        &wrapper,
+        format!(
+            r"import {{ writeFile }} from 'node:fs/promises';
+import {{ join }} from 'node:path';
+import {{ pathToFileURL }} from 'node:url';
+await writeFile(join(process.env.DSH_HOME, 'cordis.patch.yml'), JSON.stringify({patch}));
+await import(pathToFileURL({entrypoint}));
+",
+            entrypoint = json!(config.runtime.host_entrypoint),
+        ),
+    )
+    .expect("write compaction fixture Host wrapper");
+    config.runtime.host_entrypoint = wrapper;
+    config
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // End-to-end real Host test covering manual /compact, second compaction with startSeq > endSeq, and upward pagination.
+fn compaction_real_host_manual_compact_second_pass_and_older_pagination(cx: &mut TestAppContext) {
+    use metis::client::PromptMode;
+
+    use super::{
+        EffectResult,
+        host_bridge::{HostCommandCatalogState, HostCommandCompletion, HostCommandOutcome},
+        host_projection::{HostCommandStatus, HostCompactionStatus},
+    };
+
+    let directory = TestDirectory::new("compaction-workbench");
+    let config = compaction_fixture_config(&directory);
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+
+    wait_for(
+        &mut cx,
+        "session online, model catalog ready, and slash-command catalog ready",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection().is_some_and(|session| {
+                    session.connection == ConnectionState::Online
+                        && !session.models.is_empty()
+                        && matches!(
+                            view.session_command_catalog_state(&session.key),
+                            HostCommandCatalogState::Ready(_)
+                        )
+                })
+            })
+        },
+    );
+
+    let key = current_key(&view, &cx);
+    let run_command = |cx: &mut VisualTestContext, line: &str| -> HostCommandCompletion {
+        let req_id = cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.execute_session_slash_command(&key, line.to_owned(), Vec::new(), cx)
+                    .expect("slash command queued")
+            })
+        });
+        let mut settled: Option<HostCommandCompletion> = None;
+        wait_for(cx, "slash command completion settles", |cx| {
+            let completions = view.read_with(cx, |view, _| {
+                view.take_session_slash_command_completions(&key)
+            });
+            for completion in completions {
+                if completion.request_id == req_id {
+                    settled = Some(completion);
+                }
+            }
+            settled.is_some()
+        });
+        settled.expect("settled completion")
+    };
+
+    let run_turn =
+        |cx: &mut VisualTestContext, req_id: &str, prompt: String, expected_items: usize| {
+            let submitted = view.read_with(cx, |view, _| {
+                view.submit_session_prompt(&key, req_id.to_owned(), prompt, PromptMode::Queue)
+            });
+            assert_eq!(submitted, EffectResult::PromptSubmitted);
+            wait_for(cx, req_id, |cx| {
+                view.read_with(cx, |view, _| {
+                    view.current_projection().is_some_and(|session| {
+                        session.connection == ConnectionState::Online
+                            && session.execution == ExecutionState::Succeeded
+                            && session.items.len() >= expected_items
+                    })
+                })
+            });
+        };
+
+    // 1. Fresh Session with no turns: `/compact` returns "No compactable history yet." and zero compaction entries.
+    let noop = run_command(&mut cx, "/compact");
+    match &noop.outcome {
+        HostCommandOutcome::MatchedSuccess {
+            text,
+            source_event_seq,
+            ..
+        } => {
+            assert_eq!(text.as_deref(), Some("No compactable history yet."));
+            assert_eq!(*source_event_seq, None);
+        }
+        other => panic!("expected MatchedSuccess no-op for `/compact`, got {other:?}"),
+    }
+    view.read_with(&cx, |view, _| {
+        assert_eq!(
+            view.session_compaction_entries(&key),
+            Vec::<super::host_projection::HostCompactionEntry>::new()
+        );
+        assert!(!view.session_has_active_compaction(&key));
+    });
+
+    // 2. Run two real turns with enough content so manual `/compact` compacts history.
+    let turn_filler = "alpha-history-payload ".repeat(90);
+    run_turn(
+        &mut cx,
+        "compact-turn-1",
+        format!("COMPACT_TURN_1_ALPHA\n{turn_filler}"),
+        2,
+    );
+    run_turn(
+        &mut cx,
+        "compact-turn-2",
+        format!("COMPACT_TURN_2_BETA\n{turn_filler}"),
+        4,
+    );
+
+    // 3. First manual `/compact` lands cleanly, links `source_command_id`, preserves all messages,
+    //    and hides the compact checkpoint envelope from User timeline items.
+    let compact_1 = run_command(&mut cx, "/compact");
+    let (cmd1_id, summary_seq_1) = match &compact_1.outcome {
+        HostCommandOutcome::MatchedSuccess {
+            command_id,
+            text: Some(text),
+            source_event_seq: Some(summary_seq),
+        } => {
+            assert!(
+                text.starts_with("Compacted "),
+                "expected compacted summary text, got {text:?}"
+            );
+            (command_id.clone(), *summary_seq)
+        }
+        other => panic!("expected MatchedSuccess for first `/compact`, got {other:?}"),
+    };
+
+    wait_for(
+        &mut cx,
+        "first compaction entry projected as Completed",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                !view.session_has_active_compaction(&key)
+                    && view.session_compaction_entries(&key).iter().any(|entry| {
+                        entry.source_command_id.as_deref() == Some(cmd1_id.as_str())
+                            && entry.status == HostCompactionStatus::Completed
+                            && entry.summary_seq == Some(summary_seq_1)
+                            && entry.end_seq.is_some()
+                    })
+            })
+        },
+    );
+
+    view.read_with(&cx, |view, _| {
+        let entries = view.session_compaction_entries(&key);
+        let first = entries
+            .iter()
+            .find(|entry| entry.source_command_id.as_deref() == Some(cmd1_id.as_str()))
+            .expect("first manual compaction entry");
+        assert!(
+            first
+                .summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains("Deterministic compaction checkpoint")),
+            "expected non-empty summary, got {:?}",
+            first.summary
+        );
+        assert!(first.start_seq.is_some());
+        assert!(first.checkpoint_seq.is_some());
+        assert!(first.shadowed_item_count.is_some_and(|count| count >= 2));
+        assert!(first.shadowed_token_count.is_some_and(|tokens| tokens > 0));
+        assert!(first.shadowed_range.is_some());
+        assert!(!view.session_has_active_compaction(&key));
+
+        assert!(
+            view.session_command_entries(&key).iter().any(|cmd| {
+                cmd.command_id == cmd1_id
+                    && cmd.name == "compact"
+                    && matches!(
+                        cmd.status,
+                        HostCommandStatus::Success {
+                            source_event_seq: Some(seq),
+                            ..
+                        } if seq == summary_seq_1
+                    )
+            }),
+            "expected durable command/run + command/done linked to first /compact"
+        );
+
+        let session = view.current_projection().expect("active projection");
+        assert_eq!(session.items.len(), 4);
+        assert!(session.items.iter().any(|item| matches!(
+            item,
+            TimelineItem::User { text, .. } if text.contains("COMPACT_TURN_1_ALPHA")
+        )));
+        assert!(session.items.iter().any(|item| matches!(
+            item,
+            TimelineItem::User { text, .. } if text.contains("COMPACT_TURN_2_BETA")
+        )));
+        assert!(
+            !session.items.iter().any(|item| matches!(
+                item,
+                TimelineItem::User { text, .. }
+                    if text.contains("<compacted-summary>")
+                        || text.contains("automatically generated checkpoint")
+            )),
+            "compact checkpoint envelope must not render as a User timeline item"
+        );
+    });
+
+    // 4. Run Turn 3 (large prompt) followed by Turn 4 so Turn 4's `agent/pre-step` crosses
+    //    `thresholdTokens` with `[checkpoint1, asst2, user3, asst3]` on surface and triggers a
+    //    compaction whose `surfaceOp` legitimately has `startSeq > endSeq` (`checkpoint1 > asst2`).
+    //    Then run a second manual `/compact` on top of that compacted surface.
+    let pressure_payload = "context-segment ".repeat(6_500);
+    run_turn(
+        &mut cx,
+        "compact-turn-3",
+        format!("COMPACT_TURN_3_GAMMA\n{pressure_payload}"),
+        6,
+    );
+    run_turn(
+        &mut cx,
+        "compact-turn-4",
+        format!("COMPACT_TURN_4_DELTA\n{turn_filler}"),
+        8,
+    );
+
+    let compact_2 = run_command(&mut cx, "/compact");
+    let (cmd2_id, summary_seq_2) = match &compact_2.outcome {
+        HostCommandOutcome::MatchedSuccess {
+            command_id,
+            text: Some(text),
+            source_event_seq: Some(summary_seq),
+        } => {
+            assert!(
+                text.starts_with("Compacted "),
+                "expected compacted summary text for second pass, got {text:?}"
+            );
+            (command_id.clone(), *summary_seq)
+        }
+        other => panic!("expected MatchedSuccess for second `/compact`, got {other:?}"),
+    };
+
+    wait_for(
+        &mut cx,
+        "second manual compaction entry projected as Completed",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                !view.session_has_active_compaction(&key)
+                    && view.session_compaction_entries(&key).iter().any(|entry| {
+                        entry.source_command_id.as_deref() == Some(cmd2_id.as_str())
+                            && entry.status == HostCompactionStatus::Completed
+                            && entry.summary_seq == Some(summary_seq_2)
+                            && entry.end_seq.is_some()
+                    })
+            })
+        },
+    );
+
+    let full_compactions = view.read_with(&cx, |view, _| {
+        let session = view.current_projection().expect("active projection");
+        assert_eq!(session.connection, ConnectionState::Online);
+        assert_eq!(session.items.len(), 8);
+        for marker in [
+            "COMPACT_TURN_1_ALPHA",
+            "COMPACT_TURN_2_BETA",
+            "COMPACT_TURN_3_GAMMA",
+            "COMPACT_TURN_4_DELTA",
+        ] {
+            assert!(
+                session.items.iter().any(|item| matches!(
+                    item,
+                    TimelineItem::User { text, .. } if text.contains(marker)
+                )),
+                "pre-compaction prompt `{marker}` must stay visible"
+            );
+        }
+        assert!(
+            !session.items.iter().any(|item| matches!(
+                item,
+                TimelineItem::User { text, .. }
+                    if text.contains("<compacted-summary>")
+                        || text.contains("automatically generated checkpoint")
+            )),
+            "no compact checkpoint envelope may render as a User timeline item"
+        );
+        let entries = view.session_compaction_entries(&key);
+        assert!(
+            entries.iter().any(|entry| {
+                entry.status == HostCompactionStatus::Completed
+                    && entry
+                        .shadowed_range
+                        .is_some_and(|(start_seq, end_seq)| start_seq > end_seq)
+            }),
+            "expected a completed compaction entry with shadowed_range start > end (startSeq > endSeq), got {entries:?}"
+        );
+        let second = entries
+            .iter()
+            .find(|entry| entry.source_command_id.as_deref() == Some(cmd2_id.as_str()))
+            .expect("second manual compaction entry");
+        assert!(
+            second
+                .summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains("Deterministic compaction checkpoint")),
+            "expected non-empty summary for second manual compaction, got {:?}",
+            second.summary
+        );
+        entries
+    });
+
+    // 5. Verify raw durable records include the startSeq > endSeq checkpoint and test upward
+    //    `session/events` (`session_page`) pagination starting inside the second compaction so
+    //    `load_older_history` recovers BOTH full pre-compaction history AND all compaction summaries.
+    let (project_title, generation, full_cursor, records, full_item_ids) =
+        read_full_session_page_records(&cx, &view, &key);
+    assert!(
+        records.iter().filter_map(|rec| rec.get("event")).any(|ev| {
+            ev.get("type").and_then(serde_json::Value::as_str) == Some("user/message")
+                && ev
+                    .pointer("/data/source/kind")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("compact-checkpoint")
+                && ev
+                    .pointer("/surfaceOp/startSeq")
+                    .and_then(serde_json::Value::as_i64)
+                    .zip(
+                        ev.pointer("/surfaceOp/endSeq")
+                            .and_then(serde_json::Value::as_i64),
+                    )
+                    .is_some_and(|(start, end)| start > end)
+        }),
+        "expected durable compact-checkpoint record with surfaceOp.startSeq > surfaceOp.endSeq"
+    );
+
+    let split_index = records
+        .iter()
+        .position(|rec| {
+            rec.pointer("/event/seq")
+                .and_then(serde_json::Value::as_i64)
+                == Some(summary_seq_2)
+        })
+        .map(|idx| idx + 1)
+        .expect("locate second compaction summary seq in durable records");
+    assert!(split_index > 0 && split_index < records.len());
+
+    let _event_sender = install_tail_snapshot_bridge_for_test(
+        &mut cx,
+        &view,
+        &key,
+        project_title,
+        generation,
+        full_cursor,
+        &records[split_index..],
+    );
+    view.read_with(&cx, |view, _| {
+        assert!(view.history_pagination_for(&key).can_load_older);
+        assert!(
+            view.current_projection()
+                .expect("tail projection")
+                .items
+                .len()
+                < full_item_ids.len()
+        );
+        let split_entry = view
+            .session_compaction_entries(&key)
+            .into_iter()
+            .find(|entry| entry.source_command_id.as_deref() == Some(cmd2_id.as_str()))
+            .expect("tail window includes split compaction entry");
+        assert!(
+            split_entry.summary.is_none(),
+            "tail window starting after summary_seq_2 should not yet have summary text"
+        );
+    });
+
+    // Paginate upward until all older pages are loaded from the real Host.
+    for _ in 0..8 {
+        let can_load = view.read_with(&cx, |view, _| {
+            view.history_pagination_for(&key).can_load_older
+        });
+        if !can_load {
+            break;
+        }
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                assert!(view.load_older_history(&key, window, cx));
+            });
+        });
+        wait_for(&mut cx, "older compaction history page settles", |cx| {
+            view.read_with(cx, |view, _| {
+                !view.history_pagination_for(&key).loading_older
+            })
+        });
+    }
+
+    view.read_with(&cx, |view, _| {
+        assert_eq!(
+            view.history_pagination_for(&key),
+            HistoryPaginationView::default()
+        );
+        let restored_ids: Vec<String> = view
+            .current_projection()
+            .expect("restored projection")
+            .items
+            .iter()
+            .map(TimelineItem::stable_id)
+            .collect();
+        assert_eq!(restored_ids, full_item_ids);
+        assert_eq!(view.session_compaction_entries(&key), full_compactions);
+    });
+}

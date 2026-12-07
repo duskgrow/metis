@@ -16,6 +16,7 @@ use metis::{
         PERMISSION_PRESET_CUSTOM, PermissionSelection, PromptMode, SessionProjections,
         parse_permission_selection,
     },
+    journal::SessionJournal,
     runtime::DshSupervisor,
     session_transport::{
         LocalSession, LocalSessionConfig, SessionTransport, TransportCommand, TransportEvent,
@@ -1386,4 +1387,576 @@ fn real_host_slash_command_list_execute_and_follow_events() {
         .local
         .shutdown()
         .expect("stop slash command test Host");
+}
+
+const COMPACTION_TRANSPORT_FIXTURE_JS: &str = r#"import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+
+const provider = "metis-compact-fixture";
+const model = { id: "metis-compact-model", name: "Metis Compact Fixture", inputModalities: ["text"] };
+const turnHoldMarker = "METIS_COMPACT_TURN_HOLD";
+const turnReleaseFile = "metis-compact-turn.release";
+const summaryHoldFile = "metis-compact-summary.hold";
+const summaryStartedFile = "metis-compact-summary.started";
+
+class CompactionFixtureAdapter {
+  constructor(sessionCwd) {
+    this.sessionCwd = sessionCwd;
+    this.compactionCount = 0;
+  }
+
+  providerInfo(id) {
+    return { id, name: "Metis Compact Fixture" };
+  }
+
+  providerRetryPolicy() {
+    return undefined;
+  }
+
+  imageRequestPricing() {
+    return undefined;
+  }
+
+  imageRequestTarget(_provider, _model, image) {
+    return { width: image.width, height: image.height, maxBytes: image.bytes };
+  }
+
+  async listModels(providerId) {
+    return [{ provider: providerId, ...model }];
+  }
+
+  async resolveModel(providerId, modelId, signal) {
+    signal?.throwIfAborted();
+    if (modelId !== model.id) throw new Error(`Unknown fixture model: ${modelId}`);
+    return {
+      provider: providerId,
+      ...model,
+      context: { contextWindow: 100_000 },
+    };
+  }
+
+  async prepareCall(providerId, modelId, signal) {
+    return {
+      model: await this.resolveModel(providerId, modelId, signal),
+      stream: (options) => this.stream(options),
+    };
+  }
+
+  async *stream(options) {
+    const { signal } = options;
+    signal?.throwIfAborted();
+    if (options.purpose === "compaction") {
+      const cwd = this.sessionCwd(options.sessionId);
+      if (cwd && existsSync(join(cwd, summaryHoldFile))) {
+        writeFileSync(join(cwd, summaryStartedFile), "held");
+        while (existsSync(join(cwd, summaryHoldFile))) {
+          await delay(25, undefined, { signal });
+        }
+      }
+      signal?.throwIfAborted();
+      this.compactionCount += 1;
+      const summary = `## Summary\n- Transport compaction checkpoint #${this.compactionCount}.`;
+      yield { type: "block-start", index: 0, blockType: "text" };
+      yield { type: "text-delta", index: 0, text: summary };
+      yield { type: "block-end", index: 0, block: { type: "text", text: summary } };
+      yield { type: "usage", usage: { inputTokens: 100, outputTokens: 16, totalTokens: 116 } };
+      yield { type: "finish", reason: { kind: "stop" } };
+      return;
+    }
+    if (options.purpose !== undefined) {
+      yield { type: "finish", reason: { kind: "stop" } };
+      return;
+    }
+    const user = options.messages.findLast(
+      (message) => message.role === "user" && message.source?.kind === "user",
+    );
+    const prompt = user?.content
+      .filter((part) => part.type === "text")
+      .map((part) => part.text)
+      .join("\n") ?? "";
+    const firstLine = prompt.split("\n")[0] ?? "";
+    const filler = "deterministic-transport-detail ".repeat(80);
+    const text = `Fixture reply for: ${firstLine}\n\n${filler}`;
+    yield { type: "block-start", index: 0, blockType: "text" };
+    yield { type: "text-delta", index: 0, text };
+    if (prompt.includes(turnHoldMarker)) {
+      const cwd = this.sessionCwd(options.sessionId);
+      if (cwd) {
+        const releasePath = join(cwd, turnReleaseFile);
+        while (!existsSync(releasePath)) {
+          await delay(25, undefined, { signal });
+        }
+      }
+    }
+    signal?.throwIfAborted();
+    yield { type: "block-end", index: 0, block: { type: "text", text } };
+    yield { type: "usage", usage: { inputTokens: 320, outputTokens: 280, totalTokens: 600 } };
+    yield { type: "finish", reason: { kind: "stop" } };
+  }
+}
+
+export const inject = ["llm", "sessions"];
+
+export function apply(ctx) {
+  ctx.llm.registerAdapter(
+    [provider],
+    new CompactionFixtureAdapter((sessionId) => ctx.sessions.get(sessionId)?.header.cwd),
+  );
+}
+"#;
+
+fn start_compaction_fixture_transport(directory: TestDirectory) -> TransportFixture {
+    let mut runtime = runtime_config(&directory, real_dsh_entrypoint());
+    fs::create_dir_all(&runtime.home).expect("create compaction fixture DSH_HOME");
+    let fixture_js = directory.write(
+        "compaction-transport-fixture.mjs",
+        COMPACTION_TRANSPORT_FIXTURE_JS,
+    );
+    let patch = json!([
+        { "id": "llm-deepseek", "disabled": true },
+        { "id": "llm-deepseek-account", "disabled": true },
+        { "id": "llm-pi-ai", "disabled": true },
+        { "id": "session-title-llm", "disabled": true },
+        { "id": "agent-default-model", "config": {
+            "provider": "metis-compact-fixture", "model": "metis-compact-model"
+        } },
+        { "id": "compaction-basic", "config": {
+            "modelPolicies": [
+                {
+                    "provider": "metis-compact-fixture",
+                    "model": "metis-compact-model",
+                    "thresholdRatio": 0.25,
+                    "headroomTokens": 500,
+                    "retainTokens": 20_000,
+                    "maxTokens": 500,
+                    "compactionRetries": 0
+                }
+            ]
+        } },
+        { "insert": [{ "id": "metis-test-compaction-model", "name": fixture_js }] }
+    ]);
+    fs::write(runtime.home.join("cordis.patch.yml"), patch.to_string())
+        .expect("write compaction fixture cordis.patch.yml");
+    runtime.startup_timeout = WAIT;
+
+    let local = LocalSession::start(
+        &DshSupervisor::system(),
+        &LocalSessionConfig {
+            runtime,
+            client: DshClientConfig::default(),
+            project_path: directory.path.clone(),
+            started_at: UNIX_EPOCH,
+        },
+    )
+    .expect("prepare local compaction fixture Session");
+    let mut transport = local.spawn_transport();
+    let events = transport.take_events().expect("take transport events");
+    TransportFixture {
+        _directory: directory,
+        local,
+        transport,
+        events,
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // End-to-end real-Host compaction transport scenario: no-op, busy, cancel, two passes with startSeq > endSeq, and session/events pagination.
+fn real_host_compaction_manual_compact_busy_cancel_and_pagination() {
+    let directory = TestDirectory::new("compaction-transport");
+    let project_dir = directory.path.clone();
+    let mut fixture = start_compaction_fixture_transport(directory);
+    let session_id = fixture.local.session_id().to_owned();
+    let project_client = fixture.local.project_client();
+
+    expect_connected(&mut fixture);
+    next_follow_frame(
+        &mut fixture.events,
+        fixture.transport.wake(),
+        |frame| frame.get("type").and_then(Value::as_str) == Some("snapshot"),
+        "opening follow snapshot",
+    );
+
+    let mut follow_events: Vec<Value> = Vec::new();
+    let await_command = |fixture: &mut TransportFixture,
+                         follow_events: &mut Vec<Value>,
+                         expected_request_id: u64|
+     -> metis::client::ClientResult<CommandExecuteResponse> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for CommandExecuted request_id={expected_request_id}"
+            );
+            match next_event(
+                &mut fixture.events,
+                fixture.transport.wake(),
+                "CommandExecuted receipt",
+            ) {
+                TransportEvent::CommandExecuted {
+                    request_id, result, ..
+                } if request_id == expected_request_id => return result,
+                TransportEvent::FollowFrame(frame) => collect_follow_events(&frame, follow_events),
+                TransportEvent::Closed { reason } => {
+                    panic!("transport closed during compaction command: {reason:?}");
+                }
+                _ => {}
+            }
+        }
+    };
+
+    let await_follow_predicate =
+        |fixture: &mut TransportFixture,
+         follow_events: &mut Vec<Value>,
+         what: &str,
+         predicate: &dyn Fn(&[Value]) -> bool| {
+            let deadline = Instant::now() + WAIT;
+            while !predicate(follow_events) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                match next_event(&mut fixture.events, fixture.transport.wake(), what) {
+                    TransportEvent::FollowFrame(frame) => {
+                        collect_follow_events(&frame, follow_events);
+                    }
+                    TransportEvent::Closed { reason } => {
+                        panic!("transport closed while waiting for {what}: {reason:?}");
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+    // 1. Fresh Session: `/compact` returns "No compactable history yet." and zero compaction events.
+    fixture
+        .transport
+        .execute_command(1, "/compact", Vec::new())
+        .expect("enqueue initial /compact");
+    match await_command(&mut fixture, &mut follow_events, 1).expect("initial /compact ok") {
+        CommandExecuteResponse::Matched {
+            result:
+                CommandExecuteOutcome::Success {
+                    text,
+                    source_event_seq,
+                },
+            ..
+        } => {
+            assert_eq!(text.as_deref(), Some("No compactable history yet."));
+            assert_eq!(source_event_seq, None);
+        }
+        other => panic!("expected Matched Success no-op, got {other:?}"),
+    }
+    assert!(
+        !follow_events.iter().any(|ev| {
+            ev.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.starts_with("compaction/"))
+        }),
+        "no-op /compact must not append compaction/* events"
+    );
+
+    // 2. Held turn: `/compact` while turn is running returns Host busy error cleanly.
+    let turn_filler = "transport-history-payload ".repeat(80);
+    fixture
+        .transport
+        .prompt_with_mode(
+            "turn-1-held",
+            format!("METIS_COMPACT_TURN_HOLD TURN_1\n{turn_filler}"),
+            PromptMode::Queue,
+        )
+        .expect("enqueue held turn 1");
+    await_follow_predicate(&mut fixture, &mut follow_events, "turn 1 start", &|evs| {
+        evs.iter()
+            .any(|ev| ev.get("type").and_then(Value::as_str) == Some("turn/start"))
+    });
+    fixture
+        .transport
+        .execute_command(2, "/compact", Vec::new())
+        .expect("enqueue busy /compact");
+    match await_command(&mut fixture, &mut follow_events, 2).expect("busy /compact RPC ok") {
+        CommandExecuteResponse::Matched {
+            result: CommandExecuteOutcome::Error { text },
+            ..
+        } => {
+            assert!(
+                text.contains("active compaction, or the agent is not idle"),
+                "expected Host busy error copy, got {text:?}"
+            );
+        }
+        other => panic!("expected Matched Error for busy /compact, got {other:?}"),
+    }
+    fs::write(project_dir.join("metis-compact-turn.release"), "go").expect("release held turn 1");
+    await_follow_predicate(&mut fixture, &mut follow_events, "turn 1 end", &|evs| {
+        evs.iter()
+            .filter(|ev| ev.get("type").and_then(Value::as_str) == Some("turn/end"))
+            .count()
+            >= 1
+    });
+
+    // 3. Turn 2 so history is compactable.
+    fixture
+        .transport
+        .prompt_with_mode(
+            "turn-2",
+            format!("TRANSPORT_TURN_2\n{turn_filler}"),
+            PromptMode::Queue,
+        )
+        .expect("enqueue turn 2");
+    await_follow_predicate(&mut fixture, &mut follow_events, "turn 2 end", &|evs| {
+        evs.iter()
+            .filter(|ev| ev.get("type").and_then(Value::as_str) == Some("turn/end"))
+            .count()
+            >= 2
+    });
+
+    // 4. Cancel an in-flight `/compact` via `cancel_command` while summarization is held.
+    let summary_hold = project_dir.join("metis-compact-summary.hold");
+    let summary_started = project_dir.join("metis-compact-summary.started");
+    fs::write(&summary_hold, "hold").expect("arm summary hold");
+    fixture
+        .transport
+        .execute_command(3, "/compact", Vec::new())
+        .expect("enqueue cancellable /compact");
+    let started_deadline = Instant::now() + WAIT;
+    while !summary_started.exists() {
+        assert!(
+            Instant::now() < started_deadline,
+            "timed out waiting for held compaction summary call to start"
+        );
+        if let Ok(TransportEvent::FollowFrame(frame)) = fixture.events.try_recv() {
+            collect_follow_events(&frame, &mut follow_events);
+        } else {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    fixture
+        .transport
+        .cancel_command(3)
+        .expect("cancel in-flight /compact");
+    let cancel_result = await_command(&mut fixture, &mut follow_events, 3);
+    let _ = fs::remove_file(&summary_hold);
+    match cancel_result {
+        Err(ref err) if err.is_cancelled() => {}
+        Ok(CommandExecuteResponse::Matched {
+            result: CommandExecuteOutcome::Error { ref text },
+            ..
+        }) if text.contains("cancelled") => {}
+        other => panic!("expected cancelled outcome for /compact, got {other:?}"),
+    }
+    await_follow_predicate(
+        &mut fixture,
+        &mut follow_events,
+        "cancelled compaction/end",
+        &|evs| {
+            evs.iter().any(|ev| {
+                ev.get("type").and_then(Value::as_str) == Some("compaction/end")
+                    && ev.pointer("/data/error").is_some()
+            })
+        },
+    );
+
+    // 5. Real manual `/compact` #1 succeeds cleanly with sourceCommandId linking.
+    fixture
+        .transport
+        .execute_command(4, "/compact", Vec::new())
+        .expect("enqueue first real /compact");
+    let (cmd1_id, summary_seq_1) =
+        match await_command(&mut fixture, &mut follow_events, 4).expect("first real /compact ok") {
+            CommandExecuteResponse::Matched {
+                command_id,
+                result:
+                    CommandExecuteOutcome::Success {
+                        text: Some(text),
+                        source_event_seq: Some(summary_seq),
+                    },
+            } => {
+                assert!(text.starts_with("Compacted "), "unexpected text: {text:?}");
+                (command_id, summary_seq)
+            }
+            other => panic!("expected Matched Success for first real /compact, got {other:?}"),
+        };
+    await_follow_predicate(
+        &mut fixture,
+        &mut follow_events,
+        "first compaction lifecycle events",
+        &|evs| {
+            evs.iter().any(|ev| {
+                ev.get("type").and_then(Value::as_str) == Some("compaction/end")
+                    && ev.pointer("/data/sourceCommandId").and_then(Value::as_str)
+                        == Some(cmd1_id.as_str())
+                    && ev.pointer("/data/error").is_none()
+            })
+        },
+    );
+    assert!(follow_events.iter().any(|ev| {
+        ev.get("type").and_then(Value::as_str) == Some("compaction/summary")
+            && ev.get("seq").and_then(Value::as_i64) == Some(summary_seq_1)
+            && ev.pointer("/data/sourceCommandId").and_then(Value::as_str) == Some(cmd1_id.as_str())
+    }));
+    assert!(follow_events.iter().any(|ev| {
+        ev.get("type").and_then(Value::as_str) == Some("user/message")
+            && ev.pointer("/data/source/kind").and_then(Value::as_str) == Some("compact-checkpoint")
+            && ev
+                .pointer("/data/source/sourceCommandId")
+                .and_then(Value::as_str)
+                == Some(cmd1_id.as_str())
+    }));
+
+    // 6. Run Turn 3 (large prompt) + Turn 4 so Turn 4's pre-step compaction replaces
+    //    `[checkpoint1, asst2]` with `surfaceOp.startSeq > surfaceOp.endSeq`, then run
+    //    a second manual `/compact` on top.
+    let pressure_payload = "context-segment ".repeat(6_500);
+    fixture
+        .transport
+        .prompt_with_mode(
+            "turn-3",
+            format!("TRANSPORT_TURN_3\n{pressure_payload}"),
+            PromptMode::Queue,
+        )
+        .expect("enqueue turn 3");
+    await_follow_predicate(&mut fixture, &mut follow_events, "turn 3 end", &|evs| {
+        evs.iter()
+            .filter(|ev| ev.get("type").and_then(Value::as_str) == Some("turn/end"))
+            .count()
+            >= 3
+    });
+    fixture
+        .transport
+        .prompt_with_mode(
+            "turn-4",
+            format!("TRANSPORT_TURN_4\n{turn_filler}"),
+            PromptMode::Queue,
+        )
+        .expect("enqueue turn 4");
+    await_follow_predicate(&mut fixture, &mut follow_events, "turn 4 end", &|evs| {
+        evs.iter()
+            .filter(|ev| ev.get("type").and_then(Value::as_str) == Some("turn/end"))
+            .count()
+            >= 4
+    });
+
+    fixture
+        .transport
+        .execute_command(5, "/compact", Vec::new())
+        .expect("enqueue second real /compact");
+    let cmd2_id = match await_command(&mut fixture, &mut follow_events, 5)
+        .expect("second real /compact ok")
+    {
+        CommandExecuteResponse::Matched {
+            command_id,
+            result:
+                CommandExecuteOutcome::Success {
+                    text: Some(text),
+                    source_event_seq: Some(_),
+                },
+        } => {
+            assert!(text.starts_with("Compacted "), "unexpected text: {text:?}");
+            command_id
+        }
+        other => panic!("expected Matched Success for second real /compact, got {other:?}"),
+    };
+    await_follow_predicate(
+        &mut fixture,
+        &mut follow_events,
+        "second compaction/end",
+        &|evs| {
+            evs.iter().any(|ev| {
+                ev.get("type").and_then(Value::as_str) == Some("compaction/end")
+                    && ev.pointer("/data/sourceCommandId").and_then(Value::as_str)
+                        == Some(cmd2_id.as_str())
+                    && ev.pointer("/data/error").is_none()
+            })
+        },
+    );
+    assert!(
+        follow_events.iter().any(|ev| {
+            ev.get("type").and_then(Value::as_str) == Some("user/message")
+                && ev.pointer("/data/source/kind").and_then(Value::as_str)
+                    == Some("compact-checkpoint")
+                && ev
+                    .pointer("/surfaceOp/startSeq")
+                    .and_then(Value::as_i64)
+                    .zip(ev.pointer("/surfaceOp/endSeq").and_then(Value::as_i64))
+                    .is_some_and(|(start_seq, end_seq)| start_seq > end_seq)
+        }),
+        "expected a durable compact-checkpoint with surfaceOp.startSeq > surfaceOp.endSeq"
+    );
+
+    // 7. Paginate from a fresh DshClient with `follow_with_limit(1)` + `session_page` (`session/events`)
+    //    and verify contiguous recovery of full pre-compaction history and compaction records.
+    let async_runtime = tokio::runtime::Runtime::new().expect("create async pagination runtime");
+    async_runtime.block_on(async {
+        let client = project_client
+            .connect_client()
+            .await
+            .expect("connect pagination probe client");
+        let mut follow = client
+            .follow_with_limit(&session_id, 1)
+            .await
+            .expect("open limited follow stream");
+        let snapshot_frame = loop {
+            let frame = tokio::time::timeout(WAIT, follow.next())
+                .await
+                .expect("snapshot within deadline")
+                .expect("follow frame ok")
+                .expect("follow stream open");
+            if frame.get("type").and_then(Value::as_str) == Some("snapshot") {
+                break frame;
+            }
+        };
+        assert_eq!(snapshot_frame["hasMore"], true);
+        let mut journal = SessionJournal::new(&session_id);
+        let mut history = journal
+            .apply(&snapshot_frame)
+            .expect("apply limited snapshot")
+            .into_events();
+        let cursor = journal.cursor().expect("cursor");
+        while journal.has_more() {
+            let before = journal.window_start();
+            let page = client
+                .session_page(&session_id, cursor, before)
+                .await
+                .expect("fetch older session_page");
+            let older = journal.prepend_page(&page).expect("prepend older page");
+            history.splice(0..0, older);
+        }
+        assert_eq!(
+            history
+                .iter()
+                .map(|ev| ev["seq"].as_i64().expect("seq"))
+                .collect::<Vec<_>>(),
+            (0..=cursor).collect::<Vec<_>>()
+        );
+        assert!(history.iter().any(|ev| {
+            ev.get("type").and_then(Value::as_str) == Some("user/message")
+                && ev
+                    .pointer("/data/content/0/text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.contains("TURN_1"))
+        }));
+        assert!(history.iter().any(|ev| {
+            ev.get("type").and_then(Value::as_str) == Some("user/message")
+                && ev
+                    .pointer("/data/content/0/text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.contains("TRANSPORT_TURN_2"))
+        }));
+        assert!(history.iter().any(|ev| {
+            ev.get("type").and_then(Value::as_str) == Some("compaction/summary")
+                && ev.pointer("/data/sourceCommandId").and_then(Value::as_str)
+                    == Some(cmd1_id.as_str())
+        }));
+        assert!(history.iter().any(|ev| {
+            ev.get("type").and_then(Value::as_str) == Some("compaction/summary")
+                && ev.pointer("/data/sourceCommandId").and_then(Value::as_str)
+                    == Some(cmd2_id.as_str())
+        }));
+        follow.cancel();
+        client.close().await.expect("close pagination probe client");
+    });
+
+    drop(fixture.events);
+    fixture.transport.close_and_join();
+    fixture
+        .local
+        .shutdown()
+        .expect("stop compaction transport test Host");
 }
