@@ -30,11 +30,11 @@ use gpui_kit::{
 
 use metis::{
     client::{
-        AttachmentErrorReason, CatalogModel, CatalogProviderFailure, CommandDescriptor,
-        CommandSubmitAttachment, ImageLimitsProjection, ModelRoute, ModelSelection,
-        PERMISSION_PRESET_AUTO, PERMISSION_PRESET_CUSTOM, PERMISSION_PRESET_DANGER_FULL_ACCESS,
-        PromptMode, PromptPart, QueuePlacement, SessionQueuedItem, UploadedAttachment,
-        UserQuestionOutcome,
+        AttachmentErrorReason, CatalogModel, CatalogProviderFailure, ClientError,
+        CommandDescriptor, CommandSubmitAttachment, FileReferenceCandidate, FileReferenceKind,
+        ImageLimitsProjection, ModelRoute, ModelSelection, PERMISSION_PRESET_AUTO,
+        PERMISSION_PRESET_CUSTOM, PERMISSION_PRESET_DANGER_FULL_ACCESS, PromptMode, PromptPart,
+        QueuePlacement, SessionQueuedItem, UploadedAttachment, UserQuestionOutcome,
     },
     session_transport::HostConfigError,
 };
@@ -95,21 +95,81 @@ const MAX_COMMAND_HINT_BYTES: usize = 32;
 const MAX_COMMAND_DESC_BYTES: usize = 96;
 const MAX_COMMAND_LINE_BYTES: usize = 96;
 const MAX_COMMAND_ERROR_BYTES: usize = 160;
+const MAX_FILE_REF_PATH_DISPLAY_BYTES: usize = 80;
+const MAX_FILE_REF_ERROR_BYTES: usize = 160;
 const SLASH_POPOVER_CONTEXT: &str = "ComposerSlashPopover";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CompletionTriggerKind {
     SlashCommand,
+    FileReference { quoted: bool },
 }
 
-/// Active inline completion trigger parsed from the Composer draft. Shared by
-/// `/` slash commands and designed to host future `@` file-reference triggers.
+/// Active inline completion trigger parsed from the Composer draft, shared by
+/// `/` slash commands and `@` / `@"` workspace file-reference mentions.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CompletionTrigger {
     kind: CompletionTriggerKind,
     query: String,
-    #[allow(dead_code)] // Reserved for in-line range replacement (e.g. future `@` mentions).
     replace_range: Range<usize>,
+}
+
+/// Active `@` / `@"` workspace file-reference trigger parsed from the current
+/// Composer line at the cursor byte offset.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct FileReferenceTrigger {
+    pub(super) start_byte: usize,
+    pub(super) end_byte: usize,
+    pub(super) query: String,
+    pub(super) quoted: bool,
+}
+
+/// Per-Session async state for `@` workspace file-reference completion.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum FileReferenceState {
+    #[default]
+    Idle,
+    Loading {
+        query: String,
+        cached: Vec<FileReferenceCandidate>,
+    },
+    Ready {
+        query: String,
+        candidates: Vec<FileReferenceCandidate>,
+    },
+    Unsupported,
+    Failed {
+        query: String,
+        message: String,
+        cached: Vec<FileReferenceCandidate>,
+    },
+}
+
+impl FileReferenceState {
+    fn cached_candidates(&self) -> Vec<FileReferenceCandidate> {
+        match self {
+            Self::Idle | Self::Unsupported => Vec::new(),
+            Self::Loading { cached, .. } | Self::Failed { cached, .. } => cached.clone(),
+            Self::Ready { candidates, .. } => candidates.clone(),
+        }
+    }
+
+    fn visible_candidates(&self) -> &[FileReferenceCandidate] {
+        match self {
+            Self::Ready { candidates, .. } => candidates.as_slice(),
+            Self::Loading { cached, .. } | Self::Failed { cached, .. } => cached.as_slice(),
+            Self::Idle | Self::Unsupported => &[],
+        }
+    }
+
+    fn matches_query(&self, query: &str) -> bool {
+        match self {
+            Self::Loading { query: current, .. }
+            | Self::Ready { query: current, .. }
+            | Self::Failed { query: current, .. } => current == query,
+            Self::Idle | Self::Unsupported => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -195,6 +255,15 @@ pub(super) type TestAttachmentUploader = Rc<
         Option<String>,
         &mut Context<Composer>,
     ) -> Task<Result<UploadedAttachment, HostConfigError>>,
+>;
+
+#[cfg(test)]
+pub(super) type TestFileReferenceProvider = Rc<
+    dyn Fn(
+        SessionKey,
+        String,
+        &mut Context<Composer>,
+    ) -> Task<Result<Vec<FileReferenceCandidate>, HostConfigError>>,
 >;
 
 struct ReadySubmitAttachment {
@@ -353,6 +422,18 @@ struct ComposerSession {
     pending_slash_draft: Option<SubmittedSlashDraft>,
     /// Per-Session inline feedback for slash-command failures, cancellation, or offline blocks.
     slash_feedback: Option<SlashCommandFeedback>,
+    /// Per-Session async query state for `@` workspace file-reference completion.
+    file_ref_state: FileReferenceState,
+    /// Monotonic sequence number used to discard stale async `fileReferences/list` responses.
+    file_ref_request_seq: u64,
+    /// Highlighted row index inside the active `@` file-reference popover.
+    file_ref_selected_index: usize,
+    /// Trigger anchor `(start_byte, query)` dismissed via `Escape`, staying hidden until edited.
+    file_ref_dismissed_anchor: Option<(usize, String)>,
+    /// Independent scroll state for the `@` file-reference popover list.
+    file_ref_scroll: ScrollHandle,
+    /// In-flight async task querying `fileReferences/list` for this Session.
+    file_ref_task: Option<Task<()>>,
     /// Per-Session staged and in-flight draft attachments, preserved across Session switches.
     attachments: Vec<DraftAttachment>,
     /// Independent scroll state for the bounded draft attachment strip inside the Composer card.
@@ -372,6 +453,34 @@ impl ComposerSession {
         self.slash_popover_scroll
             .set_offset(gpui_kit::Point::default());
         self.slash_feedback = None;
+    }
+
+    fn reset_file_reference_transient(&mut self) {
+        self.file_ref_selected_index = 0;
+        self.file_ref_dismissed_anchor = None;
+        self.file_ref_scroll.set_offset(gpui_kit::Point::default());
+        if self.file_ref_task.take().is_some()
+            || !matches!(
+                self.file_ref_state,
+                FileReferenceState::Idle | FileReferenceState::Unsupported
+            )
+        {
+            self.file_ref_request_seq = self.file_ref_request_seq.wrapping_add(1);
+        }
+        if !matches!(self.file_ref_state, FileReferenceState::Unsupported) {
+            self.file_ref_state = FileReferenceState::Idle;
+        }
+    }
+
+    fn reset_file_reference_on_reconnect(&mut self) {
+        if matches!(
+            self.file_ref_state,
+            FileReferenceState::Unsupported | FileReferenceState::Loading { .. }
+        ) {
+            self.file_ref_request_seq = self.file_ref_request_seq.wrapping_add(1);
+            self.file_ref_task = None;
+            self.file_ref_state = FileReferenceState::Idle;
+        }
     }
 }
 
@@ -403,6 +512,8 @@ pub(super) struct Composer {
     effects: EffectHandler,
     #[cfg(test)]
     attachment_uploader_override: Option<TestAttachmentUploader>,
+    #[cfg(test)]
+    file_reference_provider_override: Option<TestFileReferenceProvider>,
 }
 
 impl Composer {
@@ -450,6 +561,8 @@ impl Composer {
             effects,
             #[cfg(test)]
             attachment_uploader_override: None,
+            #[cfg(test)]
+            file_reference_provider_override: None,
         };
         this.ensure_state(projection, host_queue, window, cx);
         this.sync_question_draft(window, cx);
@@ -465,6 +578,14 @@ impl Composer {
         cx: &mut Context<Self>,
     ) {
         let switched = self.session != projection.key;
+        if switched && let Some(previous) = self.states.get_mut(&self.session) {
+            if previous.file_ref_task.take().is_some() {
+                previous.file_ref_request_seq = previous.file_ref_request_seq.wrapping_add(1);
+            }
+            if matches!(previous.file_ref_state, FileReferenceState::Loading { .. }) {
+                previous.file_ref_state = FileReferenceState::Idle;
+            }
+        }
         self.session = projection.key.clone();
         self.connection = projection.connection;
         self.generation = projection.generation;
@@ -555,6 +676,7 @@ impl Composer {
             state
                 .slash_popover_scroll
                 .set_offset(gpui_kit::Point::default());
+            state.reset_file_reference_transient();
         }
         state.slash_feedback = None;
         if &self.session == session {
@@ -607,6 +729,7 @@ impl Composer {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         state.slash_popover_dismissed_for = None;
                         state.slash_selected_index = 0;
+                        state.reset_file_reference_transient();
                         if let Some(pending) = matched_pending.as_ref()
                             && !pending.attachment_ids.is_empty()
                         {
@@ -692,6 +815,53 @@ impl Composer {
             .map(|cmd| cmd.name)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_file_reference_provider_for_test(
+        &mut self,
+        provider: TestFileReferenceProvider,
+    ) {
+        self.file_reference_provider_override = Some(provider);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_file_reference_state_for_test(
+        &mut self,
+        file_ref_state: FileReferenceState,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.states.get_mut(&self.session) {
+            state.file_ref_request_seq = state.file_ref_request_seq.wrapping_add(1);
+            state.file_ref_task = None;
+            state.file_ref_selected_index = 0;
+            state.file_ref_dismissed_anchor = None;
+            state.file_ref_scroll.set_offset(gpui_kit::Point::default());
+            state.file_ref_state = file_ref_state;
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn file_ref_state(&self) -> Option<&FileReferenceState> {
+        self.states
+            .get(&self.session)
+            .map(|state| &state.file_ref_state)
+    }
+
+    #[cfg(test)]
+    pub(super) fn file_ref_popover_scroll(&self) -> Option<&ScrollHandle> {
+        self.states
+            .get(&self.session)
+            .map(|state| &state.file_ref_scroll)
+    }
+
+    #[cfg(test)]
+    pub(super) fn file_ref_selected_candidate_path(&self, cx: &App) -> Option<String> {
+        let (draft, cursor) = self.current_draft_and_cursor(cx)?;
+        let _trigger = self.active_file_reference_trigger(&draft, cursor)?;
+        self.highlighted_file_reference()
+            .map(|candidate| candidate.path)
+    }
+
     /// Synchronize authoritative Session `modelSelection`, Host queue rows,
     /// concurrent edit conflict detection (Guardrail 2), and reconnect loss
     /// detection (Guardrail 4) without stealing focus (`STA-06`).
@@ -713,6 +883,7 @@ impl Composer {
             }
             if reconnected {
                 state.pending_reconnect_audit = true;
+                state.reset_file_reference_on_reconnect();
                 for attachment in &mut state.attachments {
                     if matches!(attachment.status, DraftAttachmentStatus::Uploading) {
                         attachment.upload_attempt = attachment.upload_attempt.saturating_add(1);
@@ -1231,6 +1402,56 @@ impl Composer {
         (focus, subscription)
     }
 
+    fn subscribe_draft_input(
+        key: SessionKey,
+        input: &Entity<TextareaState>,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe(input, move |this, input, event, cx| match event {
+            InputEvent::Change => {
+                let (current_text, cursor) = {
+                    let input_ref = input.read(cx);
+                    (
+                        input_ref.value().to_string(),
+                        input_ref.selected_range().end,
+                    )
+                };
+                if let Some(state) = this.states.get_mut(&key) {
+                    // Modifying the draft invalidates transport-retry reuse so a new
+                    // prompt text always receives a fresh `request_id` (Guardrail 4).
+                    if state
+                        .retryable_submit
+                        .as_ref()
+                        .is_some_and(|retry| retry.text != current_text)
+                    {
+                        state.retryable_submit = None;
+                    }
+                    if state.slash_popover_dismissed_for.as_deref() != Some(current_text.as_str()) {
+                        state.slash_popover_dismissed_for = None;
+                    }
+                    state.reset_slash_selection();
+                }
+                if this.active_slash_trigger(&current_text).is_none() {
+                    this.sync_file_reference_for_draft(&key, &current_text, cursor, cx);
+                } else if let Some(state) = this.states.get_mut(&key) {
+                    state.reset_file_reference_transient();
+                }
+                cx.notify();
+            }
+            InputEvent::Blur => cx.notify(),
+            InputEvent::Focus => {
+                let anchor = FocusAnchor::new(MainView::Session(key.clone()), Region::Composer);
+                let parent = this.parent.clone();
+                cx.defer(move |cx| {
+                    if let Some(parent) = parent.upgrade() {
+                        parent.update(cx, |parent, cx| parent.note_focus(anchor, cx));
+                    }
+                });
+            }
+            InputEvent::PressEnter { .. } => {}
+        })
+    }
+
     fn ensure_state(
         &mut self,
         projection: &SessionProjection,
@@ -1249,42 +1470,7 @@ impl Composer {
                 .default_value(String::new())
         });
 
-        let subscription_key = key.clone();
-        let input_subscription = cx.subscribe(&input, move |this, input, event, cx| match event {
-            InputEvent::Change => {
-                let current_text = input.read(cx).value().to_string();
-                if let Some(state) = this.states.get_mut(&subscription_key) {
-                    // Modifying the draft invalidates transport-retry reuse so a new
-                    // prompt text always receives a fresh `request_id` (Guardrail 4).
-                    if state
-                        .retryable_submit
-                        .as_ref()
-                        .is_some_and(|retry| retry.text != current_text)
-                    {
-                        state.retryable_submit = None;
-                    }
-                    if state.slash_popover_dismissed_for.as_deref() != Some(current_text.as_str()) {
-                        state.slash_popover_dismissed_for = None;
-                    }
-                    state.reset_slash_selection();
-                }
-                cx.notify();
-            }
-            InputEvent::Blur => cx.notify(),
-            InputEvent::Focus => {
-                let anchor = FocusAnchor::new(
-                    MainView::Session(subscription_key.clone()),
-                    Region::Composer,
-                );
-                let parent = this.parent.clone();
-                cx.defer(move |cx| {
-                    if let Some(parent) = parent.upgrade() {
-                        parent.update(cx, |parent, cx| parent.note_focus(anchor, cx));
-                    }
-                });
-            }
-            InputEvent::PressEnter { .. } => {}
-        });
+        let input_subscription = Self::subscribe_draft_input(key.clone(), &input, cx);
         let (approval_focus, approval_focus_subscription) = Self::approval_focus_scope(window, cx);
         let (question_focus, question_focus_subscription) = Self::question_focus_scope(window, cx);
         let (queue_focus, queue_focus_subscription) = Self::queue_focus_scope(window, cx);
@@ -1326,6 +1512,12 @@ impl Composer {
                 slash_popover_scroll: ScrollHandle::new(),
                 pending_slash_draft: None,
                 slash_feedback: None,
+                file_ref_state: FileReferenceState::Idle,
+                file_ref_request_seq: 0,
+                file_ref_selected_index: 0,
+                file_ref_dismissed_anchor: None,
+                file_ref_scroll: ScrollHandle::new(),
+                file_ref_task: None,
                 attachments: Vec::new(),
                 attachment_scroll: ScrollHandle::new(),
                 attachment_feedback: None,
@@ -1555,6 +1747,7 @@ impl Composer {
                         state
                             .input
                             .update(cx, |input, cx| input.set_value("", window, cx));
+                        state.reset_file_reference_transient();
                     }
                     if !pending.attachment_ids.is_empty() {
                         state
@@ -2527,7 +2720,7 @@ impl Composer {
         {
             return None;
         }
-        let trigger = parse_completion_trigger(draft)?;
+        let trigger = parse_completion_trigger(draft, draft.len())?;
         if trigger.kind != CompletionTriggerKind::SlashCommand {
             return None;
         }
@@ -2536,6 +2729,382 @@ impl Composer {
             return None;
         }
         Some(trigger)
+    }
+
+    fn current_draft_and_cursor(&self, cx: &App) -> Option<(String, usize)> {
+        self.states.get(&self.session).map(|state| {
+            let input = state.input.read(cx);
+            (input.value().to_string(), input.selected_range().end)
+        })
+    }
+
+    fn active_file_reference_trigger(
+        &self,
+        draft: &str,
+        cursor: usize,
+    ) -> Option<FileReferenceTrigger> {
+        if self.active_slash_trigger(draft).is_some() {
+            return None;
+        }
+        let state = self.states.get(&self.session)?;
+        if self.connection == ConnectionState::Online
+            && matches!(state.file_ref_state, FileReferenceState::Unsupported)
+        {
+            return None;
+        }
+        let trigger = parse_completion_trigger(draft, cursor)?;
+        let CompletionTriggerKind::FileReference { quoted } = trigger.kind else {
+            return None;
+        };
+        let file_trigger = FileReferenceTrigger {
+            start_byte: trigger.replace_range.start,
+            end_byte: trigger.replace_range.end,
+            query: trigger.query,
+            quoted,
+        };
+        if state.file_ref_dismissed_anchor.as_ref()
+            == Some(&(file_trigger.start_byte, file_trigger.query.clone()))
+        {
+            return None;
+        }
+        Some(file_trigger)
+    }
+
+    fn sync_file_reference_for_draft(
+        &mut self,
+        session: &SessionKey,
+        draft: &str,
+        cursor: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(trigger) = parse_file_reference_trigger(draft, cursor) else {
+            if let Some(state) = self.states.get_mut(session) {
+                state.reset_file_reference_transient();
+            }
+            return;
+        };
+        let dismissed = self.states.get_mut(session).is_some_and(|state| {
+            if state.file_ref_dismissed_anchor.as_ref()
+                == Some(&(trigger.start_byte, trigger.query.clone()))
+            {
+                true
+            } else {
+                state.file_ref_dismissed_anchor = None;
+                false
+            }
+        });
+        if dismissed || self.connection != ConnectionState::Online || &self.session != session {
+            return;
+        }
+        self.ensure_file_reference_query(session, trigger.query, false, cx);
+    }
+
+    fn ensure_file_reference_query(
+        &mut self,
+        session: &SessionKey,
+        query: String,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection != ConnectionState::Online || &self.session != session {
+            return;
+        }
+        let Some(request_seq) = self.states.get_mut(session).and_then(|state| {
+            if !force
+                && (matches!(state.file_ref_state, FileReferenceState::Unsupported)
+                    || state.file_ref_state.matches_query(&query))
+            {
+                return None;
+            }
+            let cached = state.file_ref_state.cached_candidates();
+            state.file_ref_request_seq = state.file_ref_request_seq.wrapping_add(1);
+            state.file_ref_selected_index = 0;
+            state.file_ref_scroll.set_offset(gpui_kit::Point::default());
+            state.file_ref_state = FileReferenceState::Loading {
+                query: query.clone(),
+                cached,
+            };
+            Some(state.file_ref_request_seq)
+        }) else {
+            return;
+        };
+
+        let target_session = session.clone();
+        let query_for_rpc = query;
+        let task = cx.spawn(async move |this, cx| {
+            let rpc_task = this.update(cx, |composer, cx| {
+                composer.dispatch_file_reference_request(&target_session, &query_for_rpc, cx)
+            });
+            let Ok(Some(rpc_task)) = rpc_task else {
+                return;
+            };
+            let outcome = rpc_task.await;
+            let _ = this.update(cx, |composer, cx| {
+                composer.finish_file_reference_query(
+                    &target_session,
+                    request_seq,
+                    query_for_rpc,
+                    outcome,
+                    cx,
+                );
+            });
+        });
+
+        if let Some(state) = self.states.get_mut(session)
+            && state.file_ref_request_seq == request_seq
+        {
+            state.file_ref_task = Some(task);
+        }
+    }
+
+    fn dispatch_file_reference_request(
+        &mut self,
+        session: &SessionKey,
+        query: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<Vec<FileReferenceCandidate>, HostConfigError>>> {
+        if self.connection != ConnectionState::Online || &self.session != session {
+            return None;
+        }
+
+        #[cfg(test)]
+        if let Some(provider) = self.file_reference_provider_override.clone() {
+            return Some(provider(session.clone(), query.to_owned(), cx));
+        }
+
+        let parent = self.parent.upgrade()?;
+        let session_id = session.session_id.clone();
+        let query = query.to_owned();
+        Some(parent.update(cx, |workbench, cx| {
+            workbench.list_session_file_references(session_id, query, cx)
+        }))
+    }
+
+    fn finish_file_reference_query(
+        &mut self,
+        session: &SessionKey,
+        request_seq: u64,
+        query: String,
+        result: Result<Vec<FileReferenceCandidate>, HostConfigError>,
+        cx: &mut Context<Self>,
+    ) {
+        if &self.session != session {
+            return;
+        }
+        let Some(state) = self.states.get_mut(session) else {
+            return;
+        };
+        if state.file_ref_request_seq != request_seq {
+            return;
+        }
+        state.file_ref_task = None;
+        match result {
+            Ok(candidates) => {
+                state.file_ref_selected_index = 0;
+                state.file_ref_scroll.set_offset(gpui_kit::Point::default());
+                state.file_ref_state = FileReferenceState::Ready { query, candidates };
+            }
+            Err(ref error) if error.is_endpoint_unsupported() => {
+                state.file_ref_selected_index = 0;
+                state.file_ref_state = FileReferenceState::Unsupported;
+            }
+            Err(error) => {
+                let cached = state.file_ref_state.cached_candidates();
+                state.file_ref_state = FileReferenceState::Failed {
+                    query,
+                    message: file_reference_error_copy(&error),
+                    cached,
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    fn retry_file_reference_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.states.get(&self.session).map(|s| s.input.clone()) {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+        let Some((draft, cursor)) = self.current_draft_and_cursor(cx) else {
+            return;
+        };
+        let Some(trigger) = self.active_file_reference_trigger(&draft, cursor) else {
+            return;
+        };
+        let session = self.session.clone();
+        self.ensure_file_reference_query(&session, trigger.query, true, cx);
+        cx.notify();
+    }
+
+    fn highlighted_file_reference(&self) -> Option<FileReferenceCandidate> {
+        let state = self.states.get(&self.session)?;
+        let candidates = state.file_ref_state.visible_candidates();
+        if candidates.is_empty() {
+            return None;
+        }
+        let selected_idx = state.file_ref_selected_index.min(candidates.len() - 1);
+        Some(candidates[selected_idx].clone())
+    }
+
+    fn move_file_ref_selection(&mut self, forward: bool) -> bool {
+        let Some(state) = self.states.get_mut(&self.session) else {
+            return false;
+        };
+        let match_count = state.file_ref_state.visible_candidates().len();
+        if match_count == 0 {
+            return false;
+        }
+        let current = state.file_ref_selected_index.min(match_count - 1);
+        let next = if forward {
+            (current + 1) % match_count
+        } else if current == 0 {
+            match_count - 1
+        } else {
+            current - 1
+        };
+        state.file_ref_selected_index = next;
+        state.file_ref_scroll.scroll_to_item(next);
+        true
+    }
+
+    fn step_file_ref_popover(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        if self.connection != ConnectionState::Online {
+            return false;
+        }
+        let Some((draft, cursor)) = self.current_draft_and_cursor(cx) else {
+            return false;
+        };
+        if self.active_file_reference_trigger(&draft, cursor).is_none() {
+            return false;
+        }
+        if !self.move_file_ref_selection(forward) {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    fn dismiss_file_ref_popover(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((draft, cursor)) = self.current_draft_and_cursor(cx) else {
+            return false;
+        };
+        let Some(trigger) = self.active_file_reference_trigger(&draft, cursor) else {
+            return false;
+        };
+        if let Some(state) = self.states.get_mut(&self.session) {
+            state.file_ref_dismissed_anchor = Some((trigger.start_byte, trigger.query));
+        }
+        cx.notify();
+        true
+    }
+
+    fn accept_file_reference_completion(
+        &mut self,
+        candidate: &FileReferenceCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((draft, cursor)) = self.current_draft_and_cursor(cx) else {
+            return;
+        };
+        let Some(trigger) = self.active_file_reference_trigger(&draft, cursor) else {
+            return;
+        };
+        let Some(input) = self
+            .states
+            .get(&self.session)
+            .map(|state| state.input.clone())
+        else {
+            return;
+        };
+        if trigger.start_byte > trigger.end_byte || trigger.end_byte > draft.len() {
+            return;
+        }
+        let preserved_cached = self
+            .states
+            .get(&self.session)
+            .map_or_default(|state| state.file_ref_state.cached_candidates());
+        let inserted = format_file_reference_insertion(candidate, trigger.quoted);
+        let new_draft = format!(
+            "{}{}{}",
+            &draft[..trigger.start_byte],
+            inserted,
+            &draft[trigger.end_byte..]
+        );
+        let new_cursor = trigger.start_byte + inserted.len();
+        if let Some(state) = self.states.get_mut(&self.session) {
+            state.file_ref_selected_index = 0;
+            state.file_ref_dismissed_anchor = None;
+            state.file_ref_scroll.set_offset(gpui_kit::Point::default());
+        }
+        input.update(cx, |input, cx| {
+            input.set_value(new_draft, window, cx);
+            input.set_selected_range(new_cursor..new_cursor, cx);
+            input.focus(window, cx);
+        });
+        let session = self.session.clone();
+        match candidate.kind {
+            FileReferenceKind::Directory => {
+                let drill_query = ensure_trailing_slash(&candidate.path);
+                if let Some(state) = self.states.get_mut(&session)
+                    && matches!(state.file_ref_state, FileReferenceState::Idle)
+                    && !preserved_cached.is_empty()
+                {
+                    state.file_ref_state = FileReferenceState::Ready {
+                        query: trigger.query,
+                        candidates: preserved_cached,
+                    };
+                }
+                self.ensure_file_reference_query(&session, drill_query, false, cx);
+            }
+            FileReferenceKind::File => {
+                if let Some(state) = self.states.get_mut(&session) {
+                    state.reset_file_reference_transient();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn accept_highlighted_file_reference(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.connection != ConnectionState::Online {
+            return false;
+        }
+        let Some((draft, cursor)) = self.current_draft_and_cursor(cx) else {
+            return false;
+        };
+        if self.active_file_reference_trigger(&draft, cursor).is_none() {
+            return false;
+        }
+        let Some(chosen) = self.highlighted_file_reference() else {
+            return false;
+        };
+        self.accept_file_reference_completion(&chosen, window, cx);
+        true
+    }
+
+    fn dismiss_completion_popover(&mut self, cx: &mut Context<Self>) -> bool {
+        self.dismiss_slash_popover(cx) || self.dismiss_file_ref_popover(cx)
+    }
+
+    fn step_completion_popover(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        self.step_slash_popover(forward, cx) || self.step_file_ref_popover(forward, cx)
+    }
+
+    fn accept_highlighted_completion(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.accept_highlighted_slash_command(window, cx)
+            || self.accept_highlighted_file_reference(window, cx)
+    }
+
+    fn handle_completion_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.accept_highlighted_file_reference(window, cx) || self.handle_slash_enter(window, cx)
     }
 
     fn is_slash_command_in_flight(&self, trimmed_line: &str) -> bool {
@@ -2704,7 +3273,7 @@ impl Composer {
             && !modifiers.shift;
         let key = event.keystroke.key.as_str();
 
-        if key == "escape" && self.dismiss_slash_popover(cx) {
+        if key == "escape" && self.dismiss_completion_popover(cx) {
             cx.stop_propagation();
             return;
         }
@@ -2712,10 +3281,10 @@ impl Composer {
             return;
         }
         let handled = match key {
-            "up" => self.step_slash_popover(false, cx),
-            "down" => self.step_slash_popover(true, cx),
-            "tab" => self.accept_highlighted_slash_command(window, cx),
-            "enter" => self.handle_slash_enter(window, cx),
+            "up" => self.step_completion_popover(false, cx),
+            "down" => self.step_completion_popover(true, cx),
+            "tab" => self.accept_highlighted_completion(window, cx),
+            "enter" => self.handle_completion_enter(window, cx),
             _ => false,
         };
         if handled {
@@ -3099,6 +3668,7 @@ impl Composer {
                     state
                         .input
                         .update(cx, |input, cx| input.set_value("", window, cx));
+                    state.reset_file_reference_transient();
                     state.attachments.clear();
                     state.attachment_feedback = None;
                     state.retryable_submit = None;
@@ -3842,16 +4412,190 @@ pub(super) fn is_slash_command_draft(draft: &str) -> bool {
     draft.trim().starts_with('/')
 }
 
-fn parse_completion_trigger(draft: &str) -> Option<CompletionTrigger> {
-    let query = draft.strip_prefix('/')?;
-    if query.chars().any(char::is_whitespace) {
+fn is_preceded_by_start_or_whitespace(text: &str, byte_offset: usize) -> bool {
+    byte_offset == 0
+        || text[..byte_offset]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+}
+
+fn clamp_to_char_boundary(text: &str, offset: usize) -> usize {
+    let mut clamped = offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    clamped
+}
+
+/// Detect an active `@<query>` or `@"<query>` workspace file-reference trigger
+/// ending at `cursor_byte_offset` within the current line.
+pub(super) fn parse_file_reference_trigger(
+    text: &str,
+    cursor_byte_offset: usize,
+) -> Option<FileReferenceTrigger> {
+    let cursor = clamp_to_char_boundary(text, cursor_byte_offset);
+    let line_start = text[..cursor].rfind('\n').map_or(0, |idx| idx + 1);
+    let line = &text[line_start..cursor];
+    let bytes = line.as_bytes();
+
+    // Track whether the cursor is currently inside an unclosed `@"` quoted
+    // reference on this line; a closing `"` terminates that quoted trigger.
+    let mut open_quoted_start: Option<usize> = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        if open_quoted_start.is_some() {
+            if bytes[index] == b'"' {
+                open_quoted_start = None;
+            }
+            index += 1;
+        } else if bytes[index] == b'@'
+            && index + 1 < bytes.len()
+            && bytes[index + 1] == b'"'
+            && is_preceded_by_start_or_whitespace(text, line_start + index)
+        {
+            open_quoted_start = Some(index);
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+
+    if let Some(rel_start) = open_quoted_start {
+        let start_byte = line_start + rel_start;
+        let query = &line[rel_start + 2..];
+        return Some(FileReferenceTrigger {
+            start_byte,
+            end_byte: cursor,
+            query: query.to_owned(),
+            quoted: true,
+        });
+    }
+
+    // Unquoted `@<query>`: scan backward from cursor to the nearest whitespace
+    // or `"` delimiter so emails (`foo@bar.com`) and mid-word `@` never trigger.
+    let mut token_rel_start = line.len();
+    for (byte_idx, ch) in line.char_indices().rev() {
+        if ch.is_whitespace() || ch == '"' {
+            break;
+        }
+        token_rel_start = byte_idx;
+    }
+    let token = &line[token_rel_start..];
+    let query = token.strip_prefix('@')?;
+    let start_byte = line_start + token_rel_start;
+    if !is_preceded_by_start_or_whitespace(text, start_byte) {
         return None;
     }
-    Some(CompletionTrigger {
-        kind: CompletionTriggerKind::SlashCommand,
+    Some(FileReferenceTrigger {
+        start_byte,
+        end_byte: cursor,
         query: query.to_owned(),
-        replace_range: 0..draft.len(),
+        quoted: false,
     })
+}
+
+fn ensure_trailing_slash(path: &str) -> String {
+    if path.ends_with('/') {
+        path.to_owned()
+    } else {
+        format!("{path}/")
+    }
+}
+
+/// Format the Composer insertion text for a selected `@` workspace file or
+/// directory candidate. Directories keep no trailing space (and leave quotes
+/// open when quoted or spaced) to enable layer-by-layer drill-down.
+pub(super) fn format_file_reference_insertion(
+    candidate: &FileReferenceCandidate,
+    quoted: bool,
+) -> String {
+    match candidate.kind {
+        FileReferenceKind::Directory => {
+            let dir = ensure_trailing_slash(&candidate.path);
+            if quoted || dir.chars().any(char::is_whitespace) {
+                format!("@\"{dir}")
+            } else {
+                format!("@{dir}")
+            }
+        }
+        FileReferenceKind::File => {
+            let path = candidate.path.as_str();
+            if path.chars().any(char::is_whitespace) {
+                format!("@\"{path}\" ")
+            } else {
+                format!("@{path} ")
+            }
+        }
+    }
+}
+
+fn parse_completion_trigger(draft: &str, cursor_byte_offset: usize) -> Option<CompletionTrigger> {
+    if let Some(query) = draft.strip_prefix('/')
+        && !query.chars().any(char::is_whitespace)
+    {
+        return Some(CompletionTrigger {
+            kind: CompletionTriggerKind::SlashCommand,
+            query: query.to_owned(),
+            replace_range: 0..draft.len(),
+        });
+    }
+    let file_ref = parse_file_reference_trigger(draft, cursor_byte_offset)?;
+    Some(CompletionTrigger {
+        kind: CompletionTriggerKind::FileReference {
+            quoted: file_ref.quoted,
+        },
+        query: file_ref.query,
+        replace_range: file_ref.start_byte..file_ref.end_byte,
+    })
+}
+
+fn sanitize_file_reference_display_path(path: &str, kind: FileReferenceKind) -> String {
+    let mut clean: String = path
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .filter(|ch| !ch.is_control() && !is_bidi_or_format_control(*ch))
+        .collect();
+    if kind == FileReferenceKind::Directory && !clean.ends_with('/') {
+        clean.push('/');
+    }
+    truncate_utf8(&clean, MAX_FILE_REF_PATH_DISPLAY_BYTES)
+}
+
+fn file_reference_error_copy(error: &HostConfigError) -> String {
+    match error {
+        HostConfigError::Offline { .. } => {
+            "Could not search workspace files while the Host is offline.".to_owned()
+        }
+        HostConfigError::Client { source, .. } => match source.as_ref() {
+            ClientError::Timeout { .. } => {
+                "Searching workspace files timed out. Try again.".to_owned()
+            }
+            ClientError::ConnectionClosed | ClientError::Transport { .. } => {
+                "Connection to the Host was interrupted while searching workspace files.".to_owned()
+            }
+            ClientError::Remote { message, .. } => {
+                let bounded = sanitize_single_line(message, MAX_FILE_REF_ERROR_BYTES);
+                if bounded.is_empty() {
+                    "Could not search workspace files on the Host.".to_owned()
+                } else {
+                    format!("Could not search workspace files: {bounded}")
+                }
+            }
+            _ => "Could not search workspace files on the Host.".to_owned(),
+        },
+        HostConfigError::ReadOnly { .. }
+        | HostConfigError::RevisionConflict(_)
+        | HostConfigError::Executor(_) => {
+            "Could not search workspace files on the Host.".to_owned()
+        }
+    }
 }
 
 fn filter_slash_commands<'a>(
@@ -3882,8 +4626,15 @@ fn filter_slash_commands<'a>(
 
 type CompletionRowHandler = Rc<dyn Fn(&mut Composer, &mut Window, &mut Context<Composer>)>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompletionRowIcon {
+    Directory,
+    File,
+}
+
 struct CompletionPopoverRow {
     id: SharedString,
+    leading_icon: Option<CompletionRowIcon>,
     primary: SharedString,
     hint: Option<SharedString>,
     description: SharedString,
@@ -3914,6 +4665,7 @@ enum CompletionPopoverContent {
 }
 
 struct CompletionPopoverProps {
+    id_prefix: &'static str,
     content: CompletionPopoverContent,
     max_height: f32,
     scroll: ScrollHandle,
@@ -3964,6 +4716,7 @@ fn build_slash_command_rows(
             let descriptor = (*cmd).clone();
             CompletionPopoverRow {
                 id: id_key.into(),
+                leading_icon: None,
                 primary: display_name.into(),
                 hint: hint.map(Into::into),
                 description: description.into(),
@@ -4036,11 +4789,167 @@ fn build_slash_command_popover(
         }
     };
     Some(CompletionPopoverProps {
+        id_prefix: "composer-command",
         content,
         max_height,
         scroll,
         tokens,
     })
+}
+
+fn build_file_reference_rows(
+    candidates: &[FileReferenceCandidate],
+    selected_index: usize,
+    online: bool,
+) -> Vec<CompletionPopoverRow> {
+    let mut path_counts: HashMap<&str, usize> = HashMap::new();
+    for candidate in candidates {
+        *path_counts.entry(candidate.path.as_str()).or_insert(0) += 1;
+    }
+    let clamped_selected = if candidates.is_empty() {
+        0
+    } else {
+        selected_index.min(candidates.len() - 1)
+    };
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            let display_path =
+                sanitize_file_reference_display_path(&candidate.path, candidate.kind);
+            let (leading_icon, hint, kind_label) = match candidate.kind {
+                FileReferenceKind::Directory => {
+                    (Some(CompletionRowIcon::Directory), Some("Folder"), "Folder")
+                }
+                FileReferenceKind::File => (Some(CompletionRowIcon::File), None, "File"),
+            };
+            let a11y_label = format!("{display_path} — {kind_label}");
+            let id_key = if path_counts
+                .get(candidate.path.as_str())
+                .copied()
+                .unwrap_or(0)
+                > 1
+            {
+                format!("composer-file-ref-item:{}:{index}", candidate.path)
+            } else {
+                format!("composer-file-ref-item:{}", candidate.path)
+            };
+            let selected_candidate = candidate.clone();
+            CompletionPopoverRow {
+                id: id_key.into(),
+                leading_icon,
+                primary: display_path.into(),
+                hint: hint.map(Into::into),
+                description: SharedString::default(),
+                accessibility_label: a11y_label.into(),
+                selected: online && index == clamped_selected,
+                disabled: !online,
+                on_select: Rc::new(move |composer, window, cx| {
+                    composer.accept_file_reference_completion(&selected_candidate, window, cx);
+                }),
+            }
+        })
+        .collect()
+}
+
+fn build_file_reference_popover(
+    file_ref_state: &FileReferenceState,
+    selected_index: usize,
+    online: bool,
+    max_height: f32,
+    scroll: ScrollHandle,
+    tokens: ResolvedTokens,
+) -> Option<CompletionPopoverProps> {
+    let content = if online {
+        match file_ref_state {
+            FileReferenceState::Idle => CompletionPopoverContent::Loading {
+                label: "Searching workspace files…",
+            },
+            FileReferenceState::Loading { cached, .. } => {
+                if cached.is_empty() {
+                    CompletionPopoverContent::Loading {
+                        label: "Searching workspace files…",
+                    }
+                } else {
+                    CompletionPopoverContent::Rows(build_file_reference_rows(
+                        cached,
+                        selected_index,
+                        true,
+                    ))
+                }
+            }
+            FileReferenceState::Unsupported => return None,
+            FileReferenceState::Failed {
+                message, cached, ..
+            } => {
+                let bounded = sanitize_single_line(message, MAX_FILE_REF_ERROR_BYTES);
+                let text = if bounded.is_empty() {
+                    "Could not search workspace files on the Host.".to_owned()
+                } else {
+                    bounded
+                };
+                let rows = if cached.is_empty() {
+                    Vec::new()
+                } else {
+                    build_file_reference_rows(cached, selected_index, true)
+                };
+                CompletionPopoverContent::Failed {
+                    message: text.into(),
+                    retry_label: "Retry",
+                    rows,
+                    on_retry: Rc::new(|composer, window, cx| {
+                        composer.retry_file_reference_query(window, cx);
+                    }),
+                }
+            }
+            FileReferenceState::Ready { candidates, .. } => {
+                if candidates.is_empty() {
+                    CompletionPopoverContent::Empty {
+                        label: "No matching files",
+                    }
+                } else {
+                    CompletionPopoverContent::Rows(build_file_reference_rows(
+                        candidates,
+                        selected_index,
+                        true,
+                    ))
+                }
+            }
+        }
+    } else {
+        let cached = file_ref_state.visible_candidates();
+        CompletionPopoverContent::Offline {
+            notice: "Host is offline — reconnect to search files.",
+            rows: build_file_reference_rows(cached, selected_index, false),
+        }
+    };
+    Some(CompletionPopoverProps {
+        id_prefix: "composer-file-ref",
+        content,
+        max_height,
+        scroll,
+        tokens,
+    })
+}
+
+fn render_completion_row_icon(
+    icon: CompletionRowIcon,
+    disabled: bool,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let icon_element = match icon {
+        CompletionRowIcon::Directory => Icon::new(AssetIconName::Folder).xsmall(),
+        CompletionRowIcon::File => Icon::new(AssetIconName::File).xsmall(),
+    };
+    div()
+        .flex_none()
+        .text_color(if disabled {
+            tokens.projected.muted_foreground
+        } else {
+            tokens.metis.foreground_secondary
+        })
+        .child(icon_element)
+        .into_any_element()
 }
 
 fn render_completion_row(
@@ -4052,6 +4961,28 @@ fn render_completion_row(
     let disabled = row.disabled;
     let selection = tokens.projected.selection;
     let on_select = row.on_select;
+    let leading_icon = row
+        .leading_icon
+        .map(|icon| render_completion_row_icon(icon, disabled, tokens));
+    let has_description = !row.description.is_empty();
+    let primary_label = div()
+        .when(!has_description, |el| {
+            el.flex_1().min_w_0().overflow_hidden()
+        })
+        .text_size(tokens.projected.mono_font_size)
+        .text_color(if disabled {
+            tokens.projected.muted_foreground
+        } else {
+            tokens.projected.foreground
+        })
+        .child(Label::new(row.primary));
+    let hint_element = row.hint.map(|hint| {
+        div()
+            .flex_shrink_0()
+            .text_size(tokens.metis.metadata_font_size)
+            .text_color(tokens.projected.muted_foreground)
+            .child(Label::new(hint))
+    });
     let mut button = BaseButton::new(row.id)
         .accessibility_label(row.accessibility_label)
         .selected(selected)
@@ -4070,43 +5001,46 @@ fn render_completion_row(
         .when(selected, |item| item.bg(selection))
         .when(!disabled, |item| {
             item.hover(move |style| style.bg(selection))
-        })
-        .child(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .text_size(tokens.projected.mono_font_size)
-                        .text_color(if disabled {
-                            tokens.projected.muted_foreground
-                        } else {
-                            tokens.projected.foreground
-                        })
-                        .child(Label::new(row.primary)),
-                )
-                .children(row.hint.map(|hint| {
-                    div()
-                        .text_size(tokens.metis.metadata_font_size)
-                        .text_color(tokens.projected.muted_foreground)
-                        .child(Label::new(hint))
-                })),
-        )
-        .children((!row.description.is_empty()).then(|| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_size(tokens.metis.metadata_font_size)
-                .text_color(if disabled {
-                    tokens.projected.muted_foreground
-                } else {
-                    tokens.metis.foreground_secondary
-                })
-                .child(Label::new(row.description))
-        }));
+        });
+    if has_description {
+        button = button
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1p5()
+                    .children(leading_icon)
+                    .child(primary_label)
+                    .children(hint_element),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_size(tokens.metis.metadata_font_size)
+                    .text_color(if disabled {
+                        tokens.projected.muted_foreground
+                    } else {
+                        tokens.metis.foreground_secondary
+                    })
+                    .child(Label::new(row.description)),
+            );
+    } else {
+        button = button
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .children(leading_icon)
+                    .child(primary_label),
+            )
+            .children(hint_element);
+    }
     if !disabled {
         button = button.on_click(cx.listener(move |this, _, window, cx| {
             on_select(this, window, cx);
@@ -4116,6 +5050,7 @@ fn render_completion_row(
 }
 
 fn render_completion_rows_list(
+    id_prefix: &'static str,
     rows: Vec<CompletionPopoverRow>,
     max_height: f32,
     scroll: &ScrollHandle,
@@ -4123,7 +5058,7 @@ fn render_completion_rows_list(
     cx: &mut Context<Composer>,
 ) -> gpui_kit::AnyElement {
     div()
-        .id("composer-command-popover-list")
+        .id(format!("{id_prefix}-popover-list"))
         .test_support()
         .w_full()
         .min_w_0()
@@ -4141,7 +5076,7 @@ fn render_completion_rows_list(
 }
 
 fn render_popover_status_row(
-    id: &'static str,
+    id: String,
     label: &'static str,
     tokens: &ResolvedTokens,
 ) -> gpui_kit::AnyElement {
@@ -4157,6 +5092,7 @@ fn render_popover_status_row(
 }
 
 fn render_popover_error_footer(
+    id_prefix: &'static str,
     message: SharedString,
     retry_label: &'static str,
     on_retry: CompletionRowHandler,
@@ -4164,7 +5100,7 @@ fn render_popover_error_footer(
     cx: &mut Context<Composer>,
 ) -> gpui_kit::AnyElement {
     div()
-        .id("composer-command-popover-error")
+        .id(format!("{id_prefix}-popover-error"))
         .test_support()
         .flex()
         .items_center()
@@ -4192,7 +5128,7 @@ fn render_popover_error_footer(
                 ),
         )
         .child(
-            Button::new("composer-command-popover-retry")
+            Button::new(format!("{id_prefix}-popover-retry"))
                 .ghost()
                 .small()
                 .min_h(px(COMMAND_ACTION_MIN_HEIGHT))
@@ -4206,12 +5142,13 @@ fn render_popover_error_footer(
 
 /// Anchored inline completion popover above the Composer card. Owns a single
 /// vertical scroll region (`LAY-01`) with zero nested cards (`LAY-04`) and is
-/// shared by `/` slash commands and future `@` file-reference completion.
+/// shared by `/` slash commands and `@` workspace file-reference completion.
 fn render_completion_popover(
     props: CompletionPopoverProps,
     cx: &mut Context<Composer>,
 ) -> gpui_kit::AnyElement {
     let CompletionPopoverProps {
+        id_prefix,
         content,
         max_height,
         scroll,
@@ -4219,7 +5156,7 @@ fn render_completion_popover(
     } = props;
 
     let mut container = div()
-        .id("composer-command-popover")
+        .id(format!("{id_prefix}-popover"))
         .test_support()
         .w_full()
         .min_w_0()
@@ -4235,14 +5172,14 @@ fn render_completion_popover(
     match content {
         CompletionPopoverContent::Loading { label } => {
             container = container.child(render_popover_status_row(
-                "composer-command-popover-loading",
+                format!("{id_prefix}-popover-loading"),
                 label,
                 &tokens,
             ));
         }
         CompletionPopoverContent::Empty { label } => {
             container = container.child(render_popover_status_row(
-                "composer-command-popover-empty",
+                format!("{id_prefix}-popover-empty"),
                 label,
                 &tokens,
             ));
@@ -4250,7 +5187,7 @@ fn render_completion_popover(
         CompletionPopoverContent::Offline { notice, rows } => {
             container = container.child(
                 div()
-                    .id("composer-command-popover-offline")
+                    .id(format!("{id_prefix}-popover-offline"))
                     .test_support()
                     .flex()
                     .items_center()
@@ -4271,7 +5208,7 @@ fn render_completion_popover(
             );
             if !rows.is_empty() {
                 container = container.child(render_completion_rows_list(
-                    rows, max_height, &scroll, &tokens, cx,
+                    id_prefix, rows, max_height, &scroll, &tokens, cx,
                 ));
             }
         }
@@ -4283,10 +5220,11 @@ fn render_completion_popover(
         } => {
             if !rows.is_empty() {
                 container = container.child(render_completion_rows_list(
-                    rows, max_height, &scroll, &tokens, cx,
+                    id_prefix, rows, max_height, &scroll, &tokens, cx,
                 ));
             }
             container = container.child(render_popover_error_footer(
+                id_prefix,
                 message,
                 retry_label,
                 on_retry,
@@ -4296,7 +5234,7 @@ fn render_completion_popover(
         }
         CompletionPopoverContent::Rows(rows) => {
             container = container.child(render_completion_rows_list(
-                rows, max_height, &scroll, &tokens, cx,
+                id_prefix, rows, max_height, &scroll, &tokens, cx,
             ));
         }
     }
@@ -4980,6 +5918,21 @@ impl Render for Composer {
             .theme
             .resolved()
             .clone();
+        let Some((draft, cursor)) = self.current_draft_and_cursor(cx) else {
+            return div().into_any_element();
+        };
+        let active_slash_trigger = self.active_slash_trigger(&draft);
+        if active_slash_trigger.is_none() {
+            let session = self.session.clone();
+            self.sync_file_reference_for_draft(&session, &draft, cursor, cx);
+        } else if let Some(state) = self.states.get_mut(&self.session) {
+            state.reset_file_reference_transient();
+        }
+        let active_file_ref_trigger = if active_slash_trigger.is_none() {
+            self.active_file_reference_trigger(&draft, cursor)
+        } else {
+            None
+        };
         let Some(state) = self.states.get(&self.session) else {
             return div().into_any_element();
         };
@@ -5014,7 +5967,9 @@ impl Render for Composer {
         let slash_popover_scroll = state.slash_popover_scroll.clone();
         let slash_selected_index = state.slash_selected_index;
         let slash_feedback = state.slash_feedback.clone();
-        let draft = input.read(cx).value().to_string();
+        let file_ref_scroll = state.file_ref_scroll.clone();
+        let file_ref_selected_index = state.file_ref_selected_index;
+        let file_ref_state = state.file_ref_state.clone();
         let is_slash_draft = is_slash_command_draft(&draft);
         let slash_in_flight_duplicate =
             is_slash_draft && self.is_slash_command_in_flight(draft.trim());
@@ -5099,13 +6054,13 @@ impl Render for Composer {
         };
         let command_popover_max_height = (body_cap - COMPOSER_CARD_RESERVE_HEIGHT)
             .clamp(COMMAND_POPOVER_MIN_HEIGHT, COMMAND_POPOVER_MAX_HEIGHT);
-        let active_slash_trigger = self.active_slash_trigger(&draft);
-        let slash_tab_completable = online
-            && active_slash_trigger.as_ref().is_some_and(|trigger| {
+        let completion_tab_completable = online
+            && (active_slash_trigger.as_ref().is_some_and(|trigger| {
                 !filter_slash_commands(self.commands.descriptors(), &trigger.query).is_empty()
-            });
-        let command_popover = active_slash_trigger.and_then(|trigger| {
-            let props = build_slash_command_popover(
+            }) || (active_file_ref_trigger.is_some()
+                && !file_ref_state.visible_candidates().is_empty()));
+        let completion_popover = if let Some(trigger) = active_slash_trigger {
+            build_slash_command_popover(
                 &self.commands,
                 &trigger.query,
                 slash_selected_index,
@@ -5113,9 +6068,21 @@ impl Render for Composer {
                 command_popover_max_height,
                 slash_popover_scroll,
                 tokens.clone(),
-            )?;
-            Some(render_completion_popover(props, cx))
-        });
+            )
+            .map(|props| render_completion_popover(props, cx))
+        } else if active_file_ref_trigger.is_some() {
+            build_file_reference_popover(
+                &file_ref_state,
+                file_ref_selected_index,
+                online,
+                command_popover_max_height,
+                file_ref_scroll,
+                tokens.clone(),
+            )
+            .map(|props| render_completion_popover(props, cx))
+        } else {
+            None
+        };
         let in_flight_commands =
             render_in_flight_commands(&self.commands.in_flight, online, &tokens, cx);
         let menu_listener = window.listener_for(&parent, |this, open: &bool, window, cx| {
@@ -5463,7 +6430,7 @@ impl Render for Composer {
                             .text_color(tokens.metis.foreground_secondary)
                             .child(Label::new(feedback))
                     }))
-                    .children(command_popover)
+                    .children(completion_popover)
                     .child(
                         div()
                             .id("composer-card")
@@ -5495,36 +6462,36 @@ impl Render for Composer {
                                             .max_h(px(COMPOSER_EDITOR_COMPACT_HEIGHT))
                                             .overflow_hidden()
                                     })
-                                    .when(slash_tab_completable, |editor| {
+                                    .when(completion_tab_completable, |editor| {
                                         editor.key_context(SLASH_POPOVER_CONTEXT)
                                     })
                                     .on_action(cx.listener(
                                         |this, _: &AcceptSlashCompletion, window, cx| {
-                                            if this.accept_highlighted_slash_command(window, cx) {
+                                            if this.accept_highlighted_completion(window, cx) {
                                                 cx.stop_propagation();
                                             }
                                         },
                                     ))
                                     .capture_action(cx.listener(|this, _: &InputEscape, _, cx| {
-                                        if this.dismiss_slash_popover(cx) {
+                                        if this.dismiss_completion_popover(cx) {
                                             cx.stop_propagation();
                                         }
                                     }))
                                     .capture_action(cx.listener(|this, _: &InputMoveUp, _, cx| {
-                                        if this.step_slash_popover(false, cx) {
+                                        if this.step_completion_popover(false, cx) {
                                             cx.stop_propagation();
                                         }
                                     }))
                                     .capture_action(cx.listener(
                                         |this, _: &InputMoveDown, _, cx| {
-                                            if this.step_slash_popover(true, cx) {
+                                            if this.step_completion_popover(true, cx) {
                                                 cx.stop_propagation();
                                             }
                                         },
                                     ))
                                     .capture_action(cx.listener(
                                         |this, _: &InputIndent, window, cx| {
-                                            if this.accept_highlighted_slash_command(window, cx) {
+                                            if this.accept_highlighted_completion(window, cx) {
                                                 cx.stop_propagation();
                                             }
                                         },
@@ -5532,7 +6499,7 @@ impl Render for Composer {
                                     .capture_action(cx.listener(
                                         |this, action: &InputEnter, window, cx| {
                                             if !action.secondary
-                                                && this.handle_slash_enter(window, cx)
+                                                && this.handle_completion_enter(window, cx)
                                             {
                                                 cx.stop_propagation();
                                             }

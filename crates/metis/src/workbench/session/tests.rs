@@ -14450,5 +14450,772 @@ fn attachment_dialog_mutual_exclusion_cache_pruning_and_submit_limits(cx: &mut T
     );
 }
 
+#[test]
+fn file_reference_parse_trigger_unquoted_quoted_multiline_and_email_boundaries() {
+    use super::composer::{FileReferenceTrigger, parse_file_reference_trigger};
+
+    let expected = |start_byte: usize, end_byte: usize, query: &str, quoted: bool| {
+        Some(FileReferenceTrigger {
+            start_byte,
+            end_byte,
+            query: query.to_owned(),
+            quoted,
+        })
+    };
+
+    // Start of text, after whitespace, mid-sentence after slash command, and after newline.
+    assert_eq!(
+        parse_file_reference_trigger("@", 1),
+        expected(0, 1, "", false)
+    );
+    assert_eq!(
+        parse_file_reference_trigger("@src/main.rs", 12),
+        expected(0, 12, "src/main.rs", false)
+    );
+    assert_eq!(
+        parse_file_reference_trigger("check @src", 10),
+        expected(6, 10, "src", false)
+    );
+    assert_eq!(
+        parse_file_reference_trigger("/goal @src", 10),
+        expected(6, 10, "src", false)
+    );
+    assert_eq!(
+        parse_file_reference_trigger("line 1\n@src", 11),
+        expected(7, 11, "src", false)
+    );
+
+    // Cursor in the middle of a prompt only inspects up to the cursor.
+    let mid = "check @src please";
+    assert_eq!(
+        parse_file_reference_trigger(mid, 10),
+        expected(6, 10, "src", false)
+    );
+    assert_eq!(parse_file_reference_trigger(mid, 3), None);
+    assert_eq!(parse_file_reference_trigger(mid, mid.len()), None);
+
+    // Quoted `@"` allows spaces until closing `"` or newline.
+    assert_eq!(
+        parse_file_reference_trigger("@\"my dir/fi", 11),
+        expected(0, 11, "my dir/fi", true)
+    );
+    assert_eq!(
+        parse_file_reference_trigger("read @\"my dir/fi", 16),
+        expected(5, 16, "my dir/fi", true)
+    );
+    assert_eq!(
+        parse_file_reference_trigger("@\"a b\" @\"c d", 12),
+        expected(7, 12, "c d", true)
+    );
+    assert_eq!(
+        parse_file_reference_trigger("@\"a b\" @src", 11),
+        expected(7, 11, "src", false)
+    );
+
+    // Closing `"` terminates the quoted trigger.
+    assert_eq!(
+        parse_file_reference_trigger("@\"my dir/file.txt\"", 18),
+        None
+    );
+    assert_eq!(
+        parse_file_reference_trigger("@\"my dir/file.txt\" ", 19),
+        None
+    );
+    assert_eq!(parse_file_reference_trigger("@\"\"", 3), None);
+
+    // Multibyte UTF-8 text and non-char-boundary cursor offsets clamp safely without panicking.
+    let cjk = "查看 @文档/设计.md";
+    assert_eq!(
+        parse_file_reference_trigger(cjk, cjk.len()),
+        expected("查看 ".len(), cjk.len(), "文档/设计.md", false)
+    );
+    // Byte offset inside the 3-byte UTF-8 sequence for `文` clamps down to the char boundary.
+    let mid_char = "查看 @".len() + 1;
+    assert!(!cjk.is_char_boundary(mid_char));
+    assert_eq!(
+        parse_file_reference_trigger(cjk, mid_char),
+        expected("查看 ".len(), "查看 @".len(), "", false)
+    );
+    assert_eq!(
+        parse_file_reference_trigger(cjk, cjk.len() + 99),
+        expected("查看 ".len(), cjk.len(), "文档/设计.md", false)
+    );
+
+    // Emails and mid-word `@` never trigger.
+    assert_eq!(parse_file_reference_trigger("foo@bar.com", 11), None);
+    assert_eq!(parse_file_reference_trigger("email foo@bar.com", 17), None);
+    assert_eq!(parse_file_reference_trigger("/@src", 5), None);
+    assert_eq!(parse_file_reference_trigger("foo@\"bar", 8), None);
+    assert_eq!(parse_file_reference_trigger("@foo\"bar", 8), None);
+}
+
+#[test]
+fn file_reference_format_insertion_files_directories_and_quoted_spaces() {
+    use metis::client::{FileReferenceCandidate, FileReferenceKind};
+
+    use super::composer::format_file_reference_insertion;
+
+    assert_eq!(
+        format_file_reference_insertion(
+            &FileReferenceCandidate {
+                path: "src/main.rs".to_owned(),
+                kind: FileReferenceKind::File,
+            },
+            false,
+        ),
+        "@src/main.rs "
+    );
+    assert_eq!(
+        format_file_reference_insertion(
+            &FileReferenceCandidate {
+                path: "docs/my file.md".to_owned(),
+                kind: FileReferenceKind::File,
+            },
+            false,
+        ),
+        "@\"docs/my file.md\" "
+    );
+    assert_eq!(
+        format_file_reference_insertion(
+            &FileReferenceCandidate {
+                path: "src".to_owned(),
+                kind: FileReferenceKind::Directory,
+            },
+            false,
+        ),
+        "@src/"
+    );
+    assert_eq!(
+        format_file_reference_insertion(
+            &FileReferenceCandidate {
+                path: "src/".to_owned(),
+                kind: FileReferenceKind::Directory,
+            },
+            false,
+        ),
+        "@src/"
+    );
+    assert_eq!(
+        format_file_reference_insertion(
+            &FileReferenceCandidate {
+                path: "src".to_owned(),
+                kind: FileReferenceKind::Directory,
+            },
+            true,
+        ),
+        "@\"src/"
+    );
+    assert_eq!(
+        format_file_reference_insertion(
+            &FileReferenceCandidate {
+                path: "my dir".to_owned(),
+                kind: FileReferenceKind::Directory,
+            },
+            false,
+        ),
+        "@\"my dir/"
+    );
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn file_reference_popover_query_keyboard_directory_drilldown_and_quoted_spaces(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::{FileReferenceCandidate, FileReferenceKind};
+
+    let initial = preview_with_slash_commands(SessionCommandState {
+        catalog: CommandCatalogState::Ready(sample_slash_commands()),
+        in_flight: Vec::new(),
+    });
+    let (handle, view, intents) = open_preview_at(cx, initial, 1440., 900.);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    let key = session("one");
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("Composer");
+    let input_focus = composer.read_with(&cx, super::composer::Composer::input_focus);
+    let draft_input = input(&view, &cx);
+    let recorded_queries: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let queries_for_provider = Rc::clone(&recorded_queries);
+
+    cx.update(|_, cx| {
+        composer.update(cx, |composer, _| {
+            composer.set_file_reference_provider_for_test(Rc::new(move |_, query, _| {
+                queries_for_provider.borrow_mut().push(query.clone());
+                let items = match query.as_str() {
+                    "sr" => vec![
+                        FileReferenceCandidate {
+                            path: "README.md".to_owned(),
+                            kind: FileReferenceKind::File,
+                        },
+                        FileReferenceCandidate {
+                            path: "src".to_owned(),
+                            kind: FileReferenceKind::Directory,
+                        },
+                    ],
+                    "src/" => vec![
+                        FileReferenceCandidate {
+                            path: "src/nested".to_owned(),
+                            kind: FileReferenceKind::Directory,
+                        },
+                        FileReferenceCandidate {
+                            path: "src/main.rs".to_owned(),
+                            kind: FileReferenceKind::File,
+                        },
+                    ],
+                    "my" => vec![
+                        FileReferenceCandidate {
+                            path: "my dir".to_owned(),
+                            kind: FileReferenceKind::Directory,
+                        },
+                        FileReferenceCandidate {
+                            path: "my file.md".to_owned(),
+                            kind: FileReferenceKind::File,
+                        },
+                    ],
+                    "my dir/" => vec![FileReferenceCandidate {
+                        path: "my dir/notes final.md".to_owned(),
+                        kind: FileReferenceKind::File,
+                    }],
+                    "goal-dir" => vec![FileReferenceCandidate {
+                        path: "src/goal.rs".to_owned(),
+                        kind: FileReferenceKind::File,
+                    }],
+                    _ => Vec::new(),
+                };
+                gpui_kit::Task::ready(Ok(items))
+            }));
+        });
+    });
+
+    // 1. Typing `@sr` queries Host and opens popover while keeping focus inside the input.
+    set_draft(&mut cx, &view, "@sr", 3..3);
+    cx.update(|window, _| {
+        assert!(input_focus.is_focused(window));
+        assert!(window.find("composer-file-ref-popover").visible());
+        assert!(window.find("composer-file-ref-item:README.md").visible());
+        assert!(window.find("composer-file-ref-item:src").visible());
+        let dir_node = window.find("composer-file-ref-item:src");
+        let dir_label = dir_node.label().expect("directory accessible label");
+        assert!(dir_label.contains("src/") && dir_label.contains("Folder"));
+        let file_node = window.find("composer-file-ref-item:README.md");
+        let file_label = file_node.label().expect("file accessible label");
+        assert!(file_label.contains("README.md") && file_label.contains("File"));
+    });
+    assert_eq!(
+        composer.read_with(
+            &cx,
+            super::composer::Composer::file_ref_selected_candidate_path
+        ),
+        Some("README.md".to_owned())
+    );
+
+    // 2. Down selects `src` directory; Enter drills down into `@src/` and triggers next query.
+    cx.update(|window, cx| window.press("down", cx));
+    settle(&mut cx);
+    assert_eq!(
+        composer.read_with(
+            &cx,
+            super::composer::Composer::file_ref_selected_candidate_path
+        ),
+        Some("src".to_owned())
+    );
+    cx.update(|window, cx| window.press("enter", cx));
+    settle(&mut cx);
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "@src/"
+    );
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.selected_range()),
+        5..5
+    );
+    cx.update(|window, _| {
+        assert!(input_focus.is_focused(window));
+        assert!(
+            window.find("composer-file-ref-popover").visible(),
+            "directory drill-down must keep popover open for child entries"
+        );
+        assert!(window.find("composer-file-ref-item:src/nested").visible());
+        assert!(window.find("composer-file-ref-item:src/main.rs").visible());
+    });
+    assert!(
+        recorded_queries.borrow().iter().any(|q| q == "src/"),
+        "directory drill-down must re-query fileReferences/list with trailing slash"
+    );
+
+    // 3. Down to `src/main.rs` and Tab inserts `@src/main.rs `, closes popover, keeps focus.
+    cx.update(|window, cx| window.press("down", cx));
+    settle(&mut cx);
+    cx.update(|window, cx| window.press("tab", cx));
+    settle(&mut cx);
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "@src/main.rs "
+    );
+    cx.update(|window, _| {
+        assert!(input_focus.is_focused(window));
+        assert!(
+            window.try_find("composer-file-ref-popover").is_none(),
+            "selecting a file must append trailing space and close the popover"
+        );
+    });
+
+    // 4. Quoted path with spaces: `@"my` drills into `@"my dir/` (quote open) then closes on file.
+    set_draft(&mut cx, &view, "Check @\"my", 10..10);
+    cx.update(|window, cx| {
+        assert!(window.find("composer-file-ref-popover").visible());
+        assert!(window.find("composer-file-ref-item:my dir").visible());
+        window.click("composer-file-ref-item:my dir", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "Check @\"my dir/"
+    );
+    cx.update(|window, cx| {
+        assert!(input_focus.is_focused(window));
+        assert!(window.find("composer-file-ref-popover").visible());
+        assert!(
+            window
+                .find("composer-file-ref-item:my dir/notes final.md")
+                .visible()
+        );
+        window.press("enter", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "Check @\"my dir/notes final.md\" "
+    );
+    cx.update(|window, _| {
+        assert!(input_focus.is_focused(window));
+        assert!(window.try_find("composer-file-ref-popover").is_none());
+    });
+
+    // 5. Slash command + `@` reference: `/goal @goal-dir` opens file-ref popover and completes first.
+    set_draft(&mut cx, &view, "/goal @goal-dir", 15..15);
+    cx.update(|window, cx| {
+        assert!(window.find("composer-file-ref-popover").visible());
+        assert!(window.try_find("composer-command-popover").is_none());
+        window.press("enter", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "/goal @src/goal.rs "
+    );
+    assert!(
+        intents.borrow().is_empty(),
+        "Enter while @ popover has a match must complete rather than submit the slash command"
+    );
+    // Pressing Enter again once the @ popover closed submits the completed slash command.
+    cx.update(|window, cx| window.press("enter", cx));
+    settle(&mut cx);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::ExecuteSlashCommand {
+            session: key,
+            line: "/goal @src/goal.rs".to_owned(),
+            attachments: Vec::new(),
+        }]
+    );
+    intents.borrow_mut().clear();
+
+    // 6. Escape dismisses the `@` popover without clearing draft or closing ReviewRail.
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.review_rail.is_some()));
+    set_draft(&mut cx, &view, "Inspect @sr", 11..11);
+    cx.update(|window, _| {
+        assert!(window.find("composer-file-ref-popover").visible());
+    });
+    cx.update(|window, cx| window.press("escape", cx));
+    settle(&mut cx);
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "Inspect @sr"
+    );
+    assert!(
+        view.read_with(&cx, |view, _| view.review_rail.is_some()),
+        "Escape dismissing @ popover must not close an open ReviewRail"
+    );
+    cx.update(|window, _| {
+        assert!(input_focus.is_focused(window));
+        assert!(window.try_find("composer-file-ref-popover").is_none());
+    });
+    // Pressing Escape a second time now propagates to close ReviewRail.
+    cx.update(|window, cx| window.press("escape", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.review_rail.is_none()));
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn file_reference_popover_states_loading_empty_failed_retry_offline_and_unsupported(
+    cx: &mut TestAppContext,
+) {
+    use std::cell::Cell;
+
+    use metis::{
+        client::{ClientError, FileReferenceCandidate, FileReferenceKind},
+        session_transport::HostConfigError,
+    };
+    use serde_json::json;
+
+    use super::composer::FileReferenceState;
+
+    let (handle, view, intents) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    let key = session("one");
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("Composer");
+    let sample_candidates = vec![FileReferenceCandidate {
+        path: "src/main.rs".to_owned(),
+        kind: FileReferenceKind::File,
+    }];
+
+    // 0. Popover display sanitization strips bidi/format override controls (e.g. RLO).
+    let bidi_candidate = FileReferenceCandidate {
+        path: "src/\u{202E}evil.rs".to_owned(),
+        kind: FileReferenceKind::File,
+    };
+    cx.update(|_, cx| {
+        composer.update(cx, |composer, _| {
+            composer.set_file_reference_provider_for_test(Rc::new(move |_, _, _| {
+                gpui_kit::Task::ready(Ok(vec![bidi_candidate.clone()]))
+            }));
+        });
+    });
+    set_draft(&mut cx, &view, "@evil", 5..5);
+    cx.update(|window, _| {
+        assert!(
+            window
+                .find("composer-file-ref-item:src/\u{202E}evil.rs")
+                .visible()
+        );
+        let painted = test_support::texts(window);
+        assert!(
+            painted.iter().any(|item| item.text() == "src/evil.rs"),
+            "bidi override characters must be stripped from popover candidate display; painted={painted:?}"
+        );
+        assert!(
+            !painted.iter().any(|item| item.text().contains('\u{202E}')),
+            "raw RLO bidi control must never paint in file-reference popover"
+        );
+    });
+    // Reset to idle before testing the empty-cache Loading state.
+    set_draft(&mut cx, &view, "", 0..0);
+
+    // 1. Loading (no cache) renders honest loading status row; stale async response is discarded.
+    let (stale_tx, stale_rx) =
+        tokio::sync::oneshot::channel::<Result<Vec<FileReferenceCandidate>, HostConfigError>>();
+    let stale_rx = Rc::new(RefCell::new(Some(stale_rx)));
+    let fresh_candidates = sample_candidates.clone();
+    cx.update(|_, cx| {
+        composer.update(cx, |composer, _| {
+            composer.set_file_reference_provider_for_test(Rc::new(move |_, query, cx| {
+                if query == "s" {
+                    let rx = stale_rx.borrow_mut().take();
+                    cx.spawn(async move |_, _| {
+                        rx.expect("oneshot rx")
+                            .await
+                            .expect("sender resolves stale query")
+                    })
+                } else {
+                    gpui_kit::Task::ready(Ok(fresh_candidates.clone()))
+                }
+            }));
+        });
+    });
+
+    set_draft(&mut cx, &view, "@s", 2..2);
+    cx.update(|window, _| {
+        assert!(window.find("composer-file-ref-popover-loading").visible());
+        assert!(
+            test_support::texts(window)
+                .iter()
+                .any(|item| item.text() == "Searching workspace files…")
+        );
+    });
+
+    // Supersede `@s` with `@sr`, resolve `@sr`, then deliver stale `@s` late.
+    set_draft(&mut cx, &view, "@sr", 3..3);
+    cx.update(|window, _| {
+        assert!(window.find("composer-file-ref-item:src/main.rs").visible());
+    });
+    let _ = stale_tx.send(Ok(vec![FileReferenceCandidate {
+        path: "stale-from-first-query.txt".to_owned(),
+        kind: FileReferenceKind::File,
+    }]));
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("composer-file-ref-item:src/main.rs").visible());
+        assert!(
+            window
+                .try_find("composer-file-ref-item:stale-from-first-query.txt")
+                .is_none(),
+            "stale async fileReferences/list response must be discarded"
+        );
+    });
+
+    // 2. Loading with cached items keeps cached rows visible without flicker.
+    cx.update(|_, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.set_file_reference_state_for_test(
+                FileReferenceState::Loading {
+                    query: "sr".to_owned(),
+                    cached: sample_candidates.clone(),
+                },
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(
+            window
+                .try_find("composer-file-ref-popover-loading")
+                .is_none()
+        );
+        assert!(window.find("composer-file-ref-item:src/main.rs").visible());
+    });
+
+    // 3. Ready with empty candidates renders "No matching files" and does not swallow Enter.
+    cx.update(|_, cx| {
+        composer.update(cx, |composer, _| {
+            composer.set_file_reference_provider_for_test(Rc::new(|_, _, _| {
+                gpui_kit::Task::ready(Ok(Vec::new()))
+            }));
+        });
+    });
+    set_draft(&mut cx, &view, "/goal @zzz", 10..10);
+    cx.update(|window, cx| {
+        assert!(window.find("composer-file-ref-popover-empty").visible());
+        assert!(
+            test_support::texts(window)
+                .iter()
+                .any(|item| item.text() == "No matching files")
+        );
+        window.press("enter", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::ExecuteSlashCommand {
+            session: key,
+            line: "/goal @zzz".to_owned(),
+            attachments: Vec::new(),
+        }]
+    );
+    intents.borrow_mut().clear();
+
+    // 4. Failed (no cache) renders bounded error + Retry button that recovers on retry.
+    let attempt = Rc::new(Cell::new(0usize));
+    let retry_attempt = Rc::clone(&attempt);
+    let recovered = sample_candidates.clone();
+    cx.update(|_, cx| {
+        composer.update(cx, |composer, _| {
+            composer.set_file_reference_provider_for_test(Rc::new(move |_, _, _| {
+                let current = retry_attempt.get();
+                retry_attempt.set(current + 1);
+                if current == 0 {
+                    gpui_kit::Task::ready(Err(HostConfigError::Client {
+                        operation: "fileReferences/list",
+                        source: Box::new(ClientError::Remote {
+                            code: "internal".to_owned(),
+                            message: "workspace index busy".to_owned(),
+                            details: json!({}),
+                        }),
+                    }))
+                } else {
+                    gpui_kit::Task::ready(Ok(recovered.clone()))
+                }
+            }));
+        });
+    });
+    set_draft(&mut cx, &view, "@src", 4..4);
+    cx.update(|window, cx| {
+        assert!(window.find("composer-file-ref-popover-error").visible());
+        let retry = window.find("composer-file-ref-popover-retry");
+        assert!(retry.visible());
+        window.click("composer-file-ref-popover-retry", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(attempt.get(), 2);
+    let input_focus = input(&view, &cx).read_with(&cx, gpui_kit::Focusable::focus_handle);
+    cx.update(|window, _| {
+        assert!(
+            input_focus.is_focused(window),
+            "clicking Retry must restore keyboard focus to the Composer input"
+        );
+        assert!(window.try_find("composer-file-ref-popover-error").is_none());
+        assert!(window.find("composer-file-ref-item:src/main.rs").visible());
+    });
+
+    // 5. Failed with cached items preserves cached rows AND renders inline Retry footer.
+    cx.update(|_, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.set_file_reference_state_for_test(
+                FileReferenceState::Failed {
+                    query: "src".to_owned(),
+                    message: "Search timed out.".to_owned(),
+                    cached: sample_candidates.clone(),
+                },
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("composer-file-ref-item:src/main.rs").visible());
+        assert!(window.find("composer-file-ref-popover-error").visible());
+        assert!(window.find("composer-file-ref-popover-retry").visible());
+    });
+
+    // 6. Offline shows honest offline notice and disables cached rows.
+    let mut offline = preview();
+    offline.sessions[0].connection = ConnectionState::Offline;
+    replace(&mut cx, &view, offline);
+    cx.update(|window, cx| {
+        assert!(window.find("composer-file-ref-popover-offline").visible());
+        assert!(
+            test_support::texts(window)
+                .iter()
+                .any(|item| item.text() == "Host is offline — reconnect to search files.")
+        );
+        assert_eq!(
+            window.find("composer-file-ref-item:src/main.rs").disabled(),
+            Some(true)
+        );
+        window.click("composer-file-ref-item:src/main.rs", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        input(&view, &cx).read_with(&cx, |input, _| input.value()),
+        "@src"
+    );
+
+    // 7. Unsupported endpoint silently hides the popover and does not intercept Escape.
+    replace(&mut cx, &view, preview());
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.review_rail.is_some()));
+    cx.update(|_, cx| {
+        composer.update(cx, |composer, _| {
+            composer.set_file_reference_provider_for_test(Rc::new(|_, _, _| {
+                gpui_kit::Task::ready(Err(HostConfigError::Client {
+                    operation: "fileReferences/list",
+                    source: Box::new(ClientError::Remote {
+                        code: "gateway/not-found".to_owned(),
+                        message: "Unknown endpoint: fileReferences/list".to_owned(),
+                        details: json!({}),
+                    }),
+                }))
+            }));
+        });
+    });
+    set_draft(&mut cx, &view, "@unsup", 6..6);
+    assert_eq!(
+        composer.read_with(&cx, |composer, _| composer.file_ref_state().cloned()),
+        Some(FileReferenceState::Unsupported)
+    );
+    cx.update(|window, cx| {
+        assert!(
+            window.try_find("composer-file-ref-popover").is_none(),
+            "Unsupported fileReferences/list must silently hide the popover"
+        );
+        window.press("escape", cx);
+    });
+    settle(&mut cx);
+    assert!(
+        view.read_with(&cx, |view, _| view.review_rail.is_none()),
+        "Escape must not be intercepted when the file-reference popover is silently hidden"
+    );
+}
+
+#[gpui_kit::test]
+fn file_reference_timeline_renders_distinct_file_and_directory_chips_without_matching_emails(
+    cx: &mut TestAppContext,
+) {
+    let mut projection = preview();
+    projection.sessions[0].items = Rc::new(vec![
+        TimelineItem::User {
+            id: "u-refs".to_owned(),
+            text: Rc::from(
+                "Compare @src/main.rs with @\"docs/my file.md\" inside @packages/metis-host/ and @\"docs/api specs/\" (cc alice@example.com and bare @ and @\"unclosed ref)",
+            ),
+            attachments: Vec::new(),
+        },
+        TimelineItem::User {
+            id: "u-email-only".to_owned(),
+            text: Rc::from("Reach out to alice@example.com or bare @ and @\"\" without refs"),
+            attachments: Vec::new(),
+        },
+        TimelineItem::User {
+            id: "u-bidi".to_owned(),
+            text: Rc::from("Inspect @src/\u{202E}secret.rs"),
+            attachments: Vec::new(),
+        },
+    ]);
+    projection.sessions[0].turns = Rc::new(Vec::new());
+
+    let (handle, _view, _) = open_preview_at(cx, projection, 1440., 900.);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    cx.update(|window, _| {
+        assert!(window.find("user-file-refs:u-refs").visible());
+        assert!(window.find("user-file-ref-file:u-refs:0").visible());
+        assert!(window.find("user-file-ref-file:u-refs:1").visible());
+        assert!(window.find("user-file-ref-dir:u-refs:2").visible());
+        assert!(window.find("user-file-ref-dir:u-refs:3").visible());
+        assert!(
+            window.try_find("user-file-ref-file:u-refs:4").is_none()
+                && window.try_find("user-file-ref-dir:u-refs:4").is_none(),
+            "emails, bare `@`, and unclosed quotes must not emit extra chips"
+        );
+
+        assert!(window.find("user-message-u-email-only").visible());
+        assert!(window.find("user-message-text-u-email-only").visible());
+        assert!(
+            window.try_find("user-file-refs:u-email-only").is_none(),
+            "plain user messages with only emails/bare `@` must not render a chip strip"
+        );
+
+        assert!(window.find("user-file-ref-file:u-bidi:0").visible());
+
+        let painted = test_support::texts(window);
+        for (chip_id, expected_label) in [
+            ("user-file-ref-file:u-refs:0", "@src/main.rs"),
+            ("user-file-ref-file:u-refs:1", "@docs/my file.md"),
+            ("user-file-ref-dir:u-refs:2", "@packages/metis-host/"),
+            ("user-file-ref-dir:u-refs:3", "@docs/api specs/"),
+            ("user-file-ref-file:u-bidi:0", "@src/secret.rs"),
+        ] {
+            let found = painted.iter().any(|text| {
+                text.text() == expected_label
+                    && text
+                        .path()
+                        .iter()
+                        .any(|id| format!("{id:?}").contains(chip_id))
+            });
+            assert!(
+                found,
+                "expected chip {chip_id} to paint {expected_label:?}; painted={painted:?}"
+            );
+        }
+    });
+}
+
 #[path = "review_tests.rs"]
 mod review_tests;

@@ -2568,3 +2568,200 @@ fn attachment_timeline_narrow_window_and_scaled_text_stay_within_bounds(cx: &mut
         settle(&mut cx);
     }
 }
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn file_reference_popover_narrow_window_and_scaled_text_stay_within_bounds(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::{FileReferenceCandidate, FileReferenceKind};
+
+    let candidates: Vec<FileReferenceCandidate> = (1..=12)
+        .map(|idx| {
+            if idx % 3 == 1 {
+                FileReferenceCandidate {
+                    path: format!(
+                        "crates/metis/src/workbench/session/nested_directory_{idx:02}_with_very_long_segment_name"
+                    ),
+                    kind: FileReferenceKind::Directory,
+                }
+            } else {
+                FileReferenceCandidate {
+                    path: format!(
+                        "crates/metis/src/workbench/session/long module path {idx:02}/composer_file_reference_candidate_{idx:02}.rs"
+                    ),
+                    kind: FileReferenceKind::File,
+                }
+            }
+        })
+        .collect();
+    let first_dir_id = format!("composer-file-ref-item:{}", candidates[0].path);
+    let first_file_id = format!("composer-file-ref-item:{}", candidates[1].path);
+
+    for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+        let (handle, view, _) = open_preview_at_scaled(cx, preview(), 1120., 760., text_scale);
+        let mut cx = visual(handle, cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&mut cx);
+
+        let composer = view
+            .read_with(&cx, |view, _| view.composer.clone())
+            .expect("Composer");
+        let list_for_provider = candidates.clone();
+        cx.update(|_, cx| {
+            composer.update(cx, |composer, _| {
+                composer.set_file_reference_provider_for_test(Rc::new(move |_, _, _| {
+                    gpui_kit::Task::ready(Ok(list_for_provider.clone()))
+                }));
+            });
+        });
+
+        set_draft(&mut cx, &view, "Review @crates/metis", 20..20);
+
+        let popover_scroll = composer
+            .read_with(&cx, |composer, _| {
+                composer.file_ref_popover_scroll().cloned()
+            })
+            .expect("file-reference popover scroll handle");
+
+        cx.update(|window, _| {
+            let timeline = window.find("session-timeline-content").bounds();
+            let composer_bounds = window.find("session-composer-content").bounds();
+            let popover = window.find("composer-file-ref-popover").bounds();
+            let card = window.find("composer-card").bounds();
+            let submit = window.find("composer-submit").bounds();
+            let stats = window.find("composer-stats").bounds();
+
+            assert!(
+                timeline.size.height >= px(MIN_TIMELINE_HEIGHT - 1.),
+                "scale {text_scale}: file-reference popover collapsed timeline below MIN_TIMELINE_HEIGHT: {timeline:?}"
+            );
+            assert!(
+                popover.left() >= px(0.)
+                    && popover.top() >= px(0.)
+                    && popover.left() >= composer_bounds.left() - px(1.)
+                    && popover.right() <= composer_bounds.right() + px(1.)
+                    && popover.right() <= px(1120.5)
+                    && popover.bottom() <= px(760.5),
+                "scale {text_scale}: file-reference popover overflows 1120x760 bounds: popover={popover:?}, composer={composer_bounds:?}"
+            );
+            assert!(
+                popover.bottom() <= card.top() + px(1.),
+                "scale {text_scale}: file-reference popover overlaps Composer card: popover={popover:?}, card={card:?}"
+            );
+            assert!(
+                submit.right() <= card.right() + px(1.) && submit.bottom() <= px(760.5),
+                "scale {text_scale}: composer-submit clipped when file-reference popover is open: submit={submit:?}, card={card:?}"
+            );
+            assert!(
+                stats.right() <= px(1120.5) && stats.bottom() <= px(760.5),
+                "scale {text_scale}: composer-stats clipped when file-reference popover is open: {stats:?}"
+            );
+            assert!(
+                popover_scroll.max_offset().y > px(0.),
+                "scale {text_scale}: 12-item file-reference popover must scroll inside its bounded single scroll container"
+            );
+
+            for (kind, row_id) in [("directory", first_dir_id.clone()), ("file", first_file_id.clone())] {
+                let row = window.find(row_id).bounds();
+                assert!(
+                    row.size.width >= px(24.) && row.size.height >= px(24.),
+                    "scale {text_scale}: {kind} row below 24x24 hit target: {row:?}"
+                );
+                assert!(
+                    row.left() >= popover.left() - px(1.)
+                        && row.right() <= popover.right() + px(1.),
+                    "scale {text_scale}: {kind} row overflows popover width: row={row:?}, popover={popover:?}"
+                );
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn file_reference_timeline_narrow_window_and_scaled_text_stay_within_bounds(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::FileAttachmentRef;
+
+    let file_attachment = FileAttachmentRef {
+        attachment_id: "sha256:narrow-file-ref-coexist".to_owned(),
+        name: "long_attached_report_for_file_reference_coexistence_check.txt".to_owned(),
+        bytes: 48_128,
+    };
+
+    for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+        let mut projection = preview();
+        projection.sessions[0].items = Rc::new(vec![TimelineItem::User {
+            id: "u-narrow-refs".to_owned(),
+            text: Rc::from(
+                "Compare @crates/metis/src/workbench/session/very_long_file_reference_module_name_for_narrow_overflow_verification.rs with @\"docs/architecture guides/long file reference path with spaces for narrow viewport verification.md\" inside @packages/metis-host/src/nested/deep_directory_segment_for_narrow_viewport_check/ and @src/main.rs",
+            ),
+            attachments: vec![UserAttachmentProjection::File(file_attachment.clone())],
+        }]);
+        projection.sessions[0].turns = Rc::new(Vec::new());
+
+        let (handle, _view, _) = open_preview_at_scaled(cx, projection, 1120., 760., text_scale);
+        let mut cx = visual(handle, cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&mut cx);
+
+        cx.update(|window, _| {
+            let timeline = window.find("session-timeline-content").bounds();
+            let bubble = window.find("user-message-u-narrow-refs").bounds();
+            let text = window.find("user-message-text-u-narrow-refs").bounds();
+            let ref_strip = window.find("user-file-refs:u-narrow-refs").bounds();
+            let att_strip = window.find("user-message-attachments-u-narrow-refs").bounds();
+            let long_file_chip = window
+                .find("user-file-ref-file:u-narrow-refs:0")
+                .bounds();
+            let quoted_file_chip = window
+                .find("user-file-ref-file:u-narrow-refs:1")
+                .bounds();
+            let long_dir_chip = window
+                .find("user-file-ref-dir:u-narrow-refs:2")
+                .bounds();
+            let short_file_chip = window
+                .find("user-file-ref-file:u-narrow-refs:3")
+                .bounds();
+            let attachment_card = window
+                .find("user-attachment-file:u-narrow-refs:0")
+                .bounds();
+
+            assert!(
+                bubble.left() >= timeline.left() - px(1.)
+                    && bubble.right() <= timeline.right() + px(1.)
+                    && bubble.right() <= px(1120.5),
+                "scale {text_scale}: user bubble overflowed timeline: {bubble:?} vs {timeline:?}"
+            );
+            assert!(
+                text.bottom() <= ref_strip.top() + px(1.),
+                "scale {text_scale}: user text overlapped file-reference chip strip: {text:?} vs {ref_strip:?}"
+            );
+            assert!(
+                ref_strip.bottom() <= att_strip.top() + px(1.),
+                "scale {text_scale}: file-reference chip strip overlapped attachment strip: {ref_strip:?} vs {att_strip:?}"
+            );
+
+            for (name, child) in [
+                ("ref_strip", ref_strip),
+                ("long_file_chip", long_file_chip),
+                ("quoted_file_chip", quoted_file_chip),
+                ("long_dir_chip", long_dir_chip),
+                ("short_file_chip", short_file_chip),
+                ("attachment_card", attachment_card),
+            ] {
+                assert!(
+                    child.size.width > px(24.) && child.size.height > px(12.),
+                    "scale {text_scale}: {name} collapsed unexpectedly: {child:?}"
+                );
+                assert!(
+                    child.left() >= bubble.left() - px(1.)
+                        && child.right() <= bubble.right() + px(1.)
+                        && child.right() <= px(1120.5),
+                    "scale {text_scale}: {name} overflowed user bubble: {child:?} vs {bubble:?}"
+                );
+            }
+        });
+    }
+}
