@@ -6872,8 +6872,20 @@ mod tests {
                 ),
             })),
         );
-        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        let running_projection = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("compaction start updates projection");
         assert!(fixture.bridge.borrow().has_active_compaction());
+        assert!(running_projection.has_active_compaction());
+        assert!(matches!(
+            running_projection.items.last(),
+            Some(TimelineItem::Compaction(compaction))
+                if compaction.compaction_id == "cmp-1"
+                    && compaction.is_manual
+                    && compaction.status == super::super::CompactionStatus::Running
+        ));
         let running = fixture.bridge.borrow().compaction_entries();
         assert_eq!(running.len(), 1);
         assert_eq!(running[0].compaction_id, "cmp-1");
@@ -6941,6 +6953,7 @@ mod tests {
             .poll()
             .expect("compaction completion updates projection");
         assert!(!fixture.bridge.borrow().has_active_compaction());
+        assert!(!projection.has_active_compaction());
         let completed = fixture.bridge.borrow().compaction_entries();
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].compaction_id, "cmp-1");
@@ -6961,8 +6974,8 @@ mod tests {
         assert_eq!(completed[0].checkpoint_seq, Some(4));
         assert_eq!(completed[0].end_seq, Some(5));
 
-        // Pre-compaction messages stay visible and the compact checkpoint is not a User item.
-        assert_eq!(projection.items.len(), 2);
+        // Pre-compaction messages stay visible, compaction marker is interleaved, and checkpoint is not a User item.
+        assert_eq!(projection.items.len(), 3);
         assert!(matches!(
             &projection.items[0],
             TimelineItem::User { text, .. } if text.as_ref() == "first prompt"
@@ -6970,6 +6983,17 @@ mod tests {
         assert!(matches!(
             &projection.items[1],
             TimelineItem::Model { markdown, .. } if markdown.as_ref() == "first answer"
+        ));
+        assert!(matches!(
+            &projection.items[2],
+            TimelineItem::Compaction(compaction)
+                if compaction.compaction_id == "cmp-1"
+                    && compaction.source_command_id.as_deref() == Some("cmd-compact-1")
+                    && compaction.is_manual
+                    && compaction.status == super::super::CompactionStatus::Completed
+                    && compaction.summary.as_deref() == Some("Concise compacted summary")
+                    && compaction.shadowed_item_count == Some(2)
+                    && compaction.shadowed_token_count == Some(420)
         ));
     }
 }
