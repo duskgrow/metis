@@ -1891,6 +1891,7 @@ fn slash_command_timeline_narrow_window_and_scaled_text_stay_within_bounds(
             TimelineItem::User {
                 id: "u-narrow".to_owned(),
                 text: "Check status".into(),
+                attachments: Vec::new(),
             },
             TimelineItem::Command(CommandProjection {
                 command_id: "cmd-narrow-long".to_owned(),
@@ -2020,6 +2021,7 @@ fn compaction_timeline_narrow_window_and_scaled_text_stay_within_bounds(cx: &mut
             TimelineItem::User {
                 id: "u-narrow-pre".to_owned(),
                 text: "Pre-compaction message".into(),
+                attachments: Vec::new(),
             },
             TimelineItem::Compaction(CompactionProjection {
                 compaction_id: "cmp-narrow-run".to_owned(),
@@ -2172,5 +2174,397 @@ fn compaction_timeline_narrow_window_and_scaled_text_stay_within_bounds(cx: &mut
                 "scale {text_scale}: expanded compaction pushed Composer/stats out of 1120x760 viewport: card={card:?}, stats={stats:?}"
             );
         });
+    }
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn attachment_composer_narrow_window_and_scaled_text_stay_within_bounds(cx: &mut TestAppContext) {
+    use metis::client::{UploadedAttachment, UploadedFileReceipt, UploadedImageReceipt};
+
+    use super::super::composer::DraftAttachmentStatus;
+
+    for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+        // Coexist draft attachments + failed retry chip + ApprovalDock + Stats at 1120x760.
+        let (handle, view, _) =
+            open_preview_at_scaled(cx, pending_preview(), 1120., 760., text_scale);
+        let mut cx = visual(handle, cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&mut cx);
+
+        let composer = view
+            .read_with(&cx, |view, _| view.composer.clone())
+            .expect("Composer");
+        let (img_id, file_id, uploading_id, failed_id) = composer.update(&mut cx, |composer, cx| {
+            let img_id = composer.set_draft_attachment_for_test(
+                "architecture-diagram-preview.png",
+                Some("image/png".to_owned()),
+                48_000,
+                DraftAttachmentStatus::Ready(UploadedAttachment::Image(UploadedImageReceipt {
+                    receipt_id: "rcpt-zoom-img".to_owned(),
+                    image: ImageAttachmentRef {
+                        attachment_id: "att-zoom-img".to_owned(),
+                        media_type: "image/png".to_owned(),
+                        bytes: 48_000,
+                        width: 640,
+                        height: 480,
+                        name: Some("architecture-diagram-preview.png".to_owned()),
+                        original_dimensions: None,
+                    },
+                })),
+                cx,
+            );
+            let file_id = composer.set_draft_attachment_for_test(
+                "super_long_unbroken_attachment_filename_for_narrow_window_validation_2026.log",
+                None,
+                12_800,
+                DraftAttachmentStatus::Ready(UploadedAttachment::File(UploadedFileReceipt {
+                    receipt_id: "rcpt-zoom-file".to_owned(),
+                    file: FileAttachmentRef {
+                        attachment_id: "att-zoom-file".to_owned(),
+                        name: "super_long_unbroken_attachment_filename_for_narrow_window_validation_2026.log"
+                            .to_owned(),
+                        bytes: 12_800,
+                    },
+                })),
+                cx,
+            );
+            let uploading_id = composer.set_draft_attachment_for_test(
+                "uploading-trace.json",
+                None,
+                4_096,
+                DraftAttachmentStatus::Uploading,
+                cx,
+            );
+            let failed_id = composer.set_draft_attachment_for_test(
+                "oversized-capture.png",
+                Some("image/png".to_owned()),
+                6_291_456,
+                DraftAttachmentStatus::Failed {
+                    message: "This image exceeds the maximum file size allowed by the Host. Use a smaller image."
+                        .to_owned(),
+                },
+                cx,
+            );
+            (img_id, file_id, uploading_id, failed_id)
+        });
+        settle(&mut cx);
+
+        cx.update(|window, _| {
+            let timeline = window.find("session-timeline-content").bounds();
+            let composer_bounds = window.find("session-composer-content").bounds();
+            let approval = window.find("approval-dock-call-1").bounds();
+            let card = window.find("composer-card").bounds();
+            let strip = window.find("composer-attachments").bounds();
+            let editor = window.find("composer-editor").bounds();
+            let toolbar = window.find("composer-toolbar").bounds();
+            let attach_btn = window.find("composer-attach").bounds();
+            let submit_btn = window.find("composer-submit").bounds();
+            let stats = window.find("composer-stats").bounds();
+
+            assert!(
+                timeline.size.height >= px(MIN_TIMELINE_HEIGHT - 1.),
+                "scale {text_scale}: draft attachments + ApprovalDock collapsed timeline below MIN_TIMELINE_HEIGHT: {timeline:?}"
+            );
+            assert!(
+                approval.bottom() <= card.top() + px(1.),
+                "scale {text_scale}: ApprovalDock overlapped Composer card: approval={approval:?}, card={card:?}"
+            );
+            assert!(
+                strip.left() >= card.left() - px(1.)
+                    && strip.right() <= card.right() + px(1.)
+                    && strip.bottom() <= editor.top() + px(1.)
+                    && strip.right() <= px(1120.5),
+                "scale {text_scale}: attachment strip overflowed Composer card or overlapped editor: strip={strip:?}, card={card:?}, editor={editor:?}"
+            );
+            assert!(
+                attach_btn.left() >= toolbar.left() - px(1.)
+                    && attach_btn.right() <= submit_btn.left() + px(1.)
+                    && submit_btn.right() <= toolbar.right() + px(1.)
+                    && toolbar.right() <= composer_bounds.right() + px(1.)
+                    && toolbar.right() <= px(1120.5),
+                "scale {text_scale}: toolbar controls clipped or overlapped: attach={attach_btn:?}, submit={submit_btn:?}, toolbar={toolbar:?}"
+            );
+            assert!(
+                attach_btn.size.width >= px(24.) && attach_btn.size.height >= px(24.),
+                "scale {text_scale}: composer-attach below 24x24 hit target: {attach_btn:?}"
+            );
+            assert!(
+                card.bottom() <= px(760.5) && stats.bottom() <= px(760.5),
+                "scale {text_scale}: Composer card or Stats footer clipped at 1120x760: card={card:?}, stats={stats:?}"
+            );
+            for chip_id in [img_id, file_id, uploading_id, failed_id] {
+                let chip = window
+                    .find(format!("composer-attachment:{chip_id}"))
+                    .bounds();
+                assert!(
+                    chip.left() >= strip.left() - px(1.) && chip.right() <= strip.right() + px(1.),
+                    "scale {text_scale}: attachment chip {chip_id} overflowed strip horizontally: chip={chip:?}, strip={strip:?}"
+                );
+                let remove = window
+                    .find(format!("composer-attachment-remove:{chip_id}"))
+                    .bounds();
+                assert!(
+                    remove.size.width >= px(24.) && remove.size.height >= px(24.),
+                    "scale {text_scale}: remove button for chip {chip_id} below 24x24: {remove:?}"
+                );
+            }
+            let retry = window
+                .find(format!("composer-attachment-retry:{failed_id}"))
+                .bounds();
+            assert!(
+                retry.size.width >= px(24.) && retry.size.height >= px(24.),
+                "scale {text_scale}: retry button below 24x24: {retry:?}"
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn attachment_timeline_narrow_window_and_scaled_text_stay_within_bounds(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+
+    use gpui_kit::{Image, ImageFormat};
+    use metis::client::{FileAttachmentRef, ImageAttachmentRef};
+
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let ready_img = Arc::new(Image::from_bytes(ImageFormat::Png, TINY_PNG.to_vec()));
+    let img_only = ImageAttachmentRef {
+        attachment_id: "sha256:narrow-only-img".to_owned(),
+        media_type: "image/png".to_owned(),
+        bytes: 18_432,
+        width: 1280,
+        height: 720,
+        name: Some("narrow_attachment_only_screenshot_2026.png".to_owned()),
+        original_dimensions: None,
+    };
+    let img_offloaded = ImageAttachmentRef {
+        attachment_id: "sha256:narrow-offloaded-img".to_owned(),
+        media_type: "image/png".to_owned(),
+        bytes: 98_304,
+        width: 1920,
+        height: 1080,
+        name: Some(
+            "super_long_unbroken_timeline_image_attachment_name_with\u{202E}bidi_2026_final.png"
+                .to_owned(),
+        ),
+        original_dimensions: None,
+    };
+    let img_failed = ImageAttachmentRef {
+        attachment_id: "sha256:narrow-failed-img".to_owned(),
+        media_type: "image/png".to_owned(),
+        bytes: 65_536,
+        width: 800,
+        height: 600,
+        name: Some("failed_render_capture_with_long_name_2026.png".to_owned()),
+        original_dimensions: None,
+    };
+    let file_long = FileAttachmentRef {
+        attachment_id: "sha256:narrow-file-log".to_owned(),
+        name: "very_long_unbroken_diagnostic_trace_bundle_for_narrow_window_zoom_2026.log"
+            .to_owned(),
+        bytes: 2_621_440,
+    };
+
+    for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+        let mut projection = preview();
+        projection.sessions[0].items = Rc::new(vec![
+            TimelineItem::User {
+                id: "u-narrow-only".to_owned(),
+                text: Rc::from(""),
+                attachments: vec![UserAttachmentProjection::Image {
+                    attachment: img_only.clone(),
+                    image_index: 0,
+                    offloaded: false,
+                }],
+            },
+            TimelineItem::User {
+                id: "u-narrow-mixed".to_owned(),
+                text: Rc::from("Review these captures alongside the trace log"),
+                attachments: vec![
+                    UserAttachmentProjection::Image {
+                        attachment: img_offloaded.clone(),
+                        image_index: 0,
+                        offloaded: true,
+                    },
+                    UserAttachmentProjection::Image {
+                        attachment: img_failed.clone(),
+                        image_index: 1,
+                        offloaded: false,
+                    },
+                    UserAttachmentProjection::File(file_long.clone()),
+                ],
+            },
+        ]);
+        projection.sessions[0].turns = Rc::new(Vec::new());
+
+        let (handle, view, _) = open_preview_at_scaled(cx, projection, 1120., 760., text_scale);
+        let mut cx = visual(handle, cx);
+        cx.update(|window, _| window.activate_window());
+
+        let key = session("one");
+        view.update(&mut cx, |workbench, cx| {
+            workbench.set_attachment_image_state_for_test(
+                &key,
+                &img_only.attachment_id,
+                AttachmentLoadState::Ready(Arc::clone(&ready_img)),
+                cx,
+            );
+            workbench.set_attachment_image_state_for_test(
+                &key,
+                &img_offloaded.attachment_id,
+                AttachmentLoadState::Ready(Arc::clone(&ready_img)),
+                cx,
+            );
+            workbench.set_attachment_image_state_for_test(
+                &key,
+                &img_failed.attachment_id,
+                AttachmentLoadState::Failed(
+                    "Could not fetch image attachment from Host; retry when connection stabilizes."
+                        .to_owned(),
+                ),
+                cx,
+            );
+        });
+        settle(&mut cx);
+
+        cx.update(|window, cx| {
+            let timeline = window.find("session-timeline-content").bounds();
+            let composer = window.find("session-composer-content").bounds();
+            assert!(
+                timeline.size.height >= px(MIN_TIMELINE_HEIGHT - 1.),
+                "scale {text_scale}: timeline fell below MIN_TIMELINE_HEIGHT: {timeline:?}"
+            );
+            assert!(
+                composer.bottom() <= px(760.5),
+                "scale {text_scale}: composer clipped at 1120x760: {composer:?}"
+            );
+            assert!(
+                window.try_find("user-message-text-u-narrow-only").is_none(),
+                "scale {text_scale}: attachment-only message must omit text node"
+            );
+
+            let only_bubble = window.find("user-message-u-narrow-only").bounds();
+            let only_trigger = window
+                .find("user-attachment-image-preview:u-narrow-only:0")
+                .bounds();
+            assert!(
+                only_bubble.left() >= timeline.left() - px(1.)
+                    && only_bubble.right() <= timeline.right() + px(1.)
+                    && only_bubble.right() <= px(1120.5),
+                "scale {text_scale}: attachment-only bubble overflowed timeline: {only_bubble:?} vs {timeline:?}"
+            );
+            assert!(
+                only_trigger.left() >= only_bubble.left() - px(1.)
+                    && only_trigger.right() <= only_bubble.right() + px(1.)
+                    && only_trigger.size.width >= px(24.)
+                    && only_trigger.size.height >= px(24.),
+                "scale {text_scale}: attachment-only preview trigger clipped or below 24x24: {only_trigger:?} vs {only_bubble:?}"
+            );
+
+            let mixed_bubble = window.find("user-message-u-narrow-mixed").bounds();
+            let mixed_text = window.find("user-message-text-u-narrow-mixed").bounds();
+            let mixed_strip = window
+                .find("user-message-attachments-u-narrow-mixed")
+                .bounds();
+            let offloaded_tile = window
+                .find("user-attachment-image:u-narrow-mixed:0")
+                .bounds();
+            let offloaded_badge = window
+                .find("user-attachment-image-offloaded:u-narrow-mixed:0")
+                .bounds();
+            let offloaded_trigger = window
+                .find("user-attachment-image-preview:u-narrow-mixed:0")
+                .bounds();
+            let failed_tile = window
+                .find("user-attachment-image:u-narrow-mixed:1")
+                .bounds();
+            let retry_btn = window
+                .find("user-attachment-image-retry:u-narrow-mixed:1")
+                .bounds();
+            let file_card = window
+                .find("user-attachment-file:u-narrow-mixed:2")
+                .bounds();
+
+            assert!(
+                mixed_bubble.left() >= timeline.left() - px(1.)
+                    && mixed_bubble.right() <= timeline.right() + px(1.)
+                    && mixed_bubble.right() <= px(1120.5),
+                "scale {text_scale}: mixed bubble overflowed timeline: {mixed_bubble:?} vs {timeline:?}"
+            );
+            assert!(
+                mixed_text.bottom() <= mixed_strip.top() + px(1.),
+                "scale {text_scale}: mixed text overlapped attachment strip: {mixed_text:?} vs {mixed_strip:?}"
+            );
+            for (name, child) in [
+                ("offloaded_tile", offloaded_tile),
+                ("offloaded_badge", offloaded_badge),
+                ("offloaded_trigger", offloaded_trigger),
+                ("failed_tile", failed_tile),
+                ("retry_btn", retry_btn),
+                ("file_card", file_card),
+            ] {
+                assert!(
+                    child.left() >= mixed_bubble.left() - px(1.)
+                        && child.right() <= mixed_bubble.right() + px(1.)
+                        && child.right() <= px(1120.5),
+                    "scale {text_scale}: {name} overflowed mixed bubble: {child:?} vs {mixed_bubble:?}"
+                );
+            }
+            assert!(
+                offloaded_trigger.size.width >= px(24.)
+                    && offloaded_trigger.size.height >= px(24.)
+                    && retry_btn.size.width >= px(24.)
+                    && retry_btn.size.height >= px(24.),
+                "scale {text_scale}: interactive attachment controls below 24x24: trigger={offloaded_trigger:?}, retry={retry_btn:?}"
+            );
+
+            // Open centered Layer-4 image preview Dialog and check narrow viewport bounds.
+            window.click("user-attachment-image-preview:u-narrow-mixed:0", cx);
+        });
+        settle(&mut cx);
+
+        cx.update(|window, cx| {
+            let surface = window.find("surface").bounds();
+            let header = window.find("image-preview-header").bounds();
+            let offloaded = window.find("image-preview-offloaded").bounds();
+            let body = window.find("image-preview-body").bounds();
+            let preview_img = window.find("image-preview-image").bounds();
+            let close_btn = window.find("image-preview-close").bounds();
+
+            assert!(
+                surface.left() >= px(0.)
+                    && surface.top() >= px(0.)
+                    && surface.right() <= px(1120.5)
+                    && surface.bottom() <= px(760.5),
+                "scale {text_scale}: image preview Dialog overflowed 1120x760 viewport: {surface:?}"
+            );
+            assert!(
+                header.right() <= surface.right() + px(1.)
+                    && offloaded.right() <= surface.right() + px(1.)
+                    && body.right() <= surface.right() + px(1.)
+                    && preview_img.right() <= body.right() + px(1.)
+                    && preview_img.bottom() <= body.bottom() + px(1.)
+                    && header.bottom() <= body.top() + px(1.)
+                    && body.bottom() <= close_btn.top() + px(1.)
+                    && close_btn.right() <= surface.right() + px(1.)
+                    && close_btn.bottom() <= surface.bottom() + px(1.),
+                "scale {text_scale}: image preview Dialog children clipped or overlapped: surface={surface:?}, header={header:?}, body={body:?}, img={preview_img:?}, close={close_btn:?}"
+            );
+            assert!(
+                close_btn.size.width >= px(24.) && close_btn.size.height >= px(24.),
+                "scale {text_scale}: preview close button below 24x24: {close_btn:?}"
+            );
+            window.click("image-preview-close", cx);
+        });
+        settle(&mut cx);
     }
 }

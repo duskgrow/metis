@@ -2502,6 +2502,30 @@ impl HostSessionReducer {
             .collect()
     }
 
+    fn resolved_user_attachments(&self, message_id: &str) -> Vec<super::UserAttachmentProjection> {
+        let Some(tracked) = self.state.user_attachments.get(message_id) else {
+            return Vec::new();
+        };
+        tracked
+            .attachments
+            .iter()
+            .map(|attachment| match attachment {
+                HostUserAttachment::Image {
+                    attachment,
+                    image_index,
+                    offloaded,
+                } => super::UserAttachmentProjection::Image {
+                    attachment: attachment.clone(),
+                    image_index: *image_index,
+                    offloaded: *offloaded || self.is_image_offloaded(tracked.seq, *image_index),
+                },
+                HostUserAttachment::File(file) => {
+                    super::UserAttachmentProjection::File(file.clone())
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn projection(&mut self) -> SessionProjection {
         self.state.sync_assistant_stream();
         let base_turns = turn_spans(&self.state.items);
@@ -2518,12 +2542,20 @@ impl HostSessionReducer {
                     && !claimed_command_ids.contains(entry.command_id.as_str())
             })
             .collect();
-        let (items, turns) = interleave_out_of_turn_items(
+        let (mut items, turns) = interleave_out_of_turn_items(
             &self.state.items,
             base_turns,
             &visible_commands,
             &compactions,
         );
+        for item in &mut items {
+            if let TimelineItem::User {
+                id, attachments, ..
+            } = item
+            {
+                *attachments = self.resolved_user_attachments(id);
+            }
+        }
         SessionProjection {
             key: self.key.clone(),
             connection: super::ConnectionState::Offline,
@@ -2543,6 +2575,7 @@ impl HostSessionReducer {
                 self.permission_selection().cloned(),
             ),
             commands: SessionCommandState::default(),
+            image_limits: self.projections.image_limits.clone(),
             models: Rc::default(),
             initial_selection: self.state.selection.clone(),
             loading_models: false,
@@ -5101,6 +5134,7 @@ fn human_message(message: &Value) -> ClientResult<(Option<TimelineItem>, Vec<Hos
         Some(TimelineItem::User {
             id: id.to_owned(),
             text,
+            attachments: Vec::new(),
         }),
         attachments,
     ))
@@ -10152,11 +10186,49 @@ mod tests {
 
         let projection = reducer.projection();
         assert_eq!(ids(&projection), ["user:u-attach-only", "user:u-mixed"]);
+
+        let attachments = reducer.user_message_attachments();
+        assert_eq!(attachments.len(), 2);
+        let expected_attach_only = vec![
+            HostUserAttachment::File(FileAttachmentRef {
+                attachment_id: "sha256:f1".to_owned(),
+                name: "notes.txt".to_owned(),
+                bytes: 42,
+            }),
+            HostUserAttachment::Image {
+                attachment: expected_image_attachment("sha256:i1", Some("shot.png")),
+                image_index: 0,
+                offloaded: false,
+            },
+        ];
+        let expected_mixed = vec![
+            HostUserAttachment::Image {
+                attachment: expected_image_attachment("sha256:i2", None),
+                image_index: 0,
+                offloaded: false,
+            },
+            HostUserAttachment::File(FileAttachmentRef {
+                attachment_id: "sha256:f2".to_owned(),
+                name: "spec.md".to_owned(),
+                bytes: 128,
+            }),
+            HostUserAttachment::Image {
+                attachment: expected_image_attachment("sha256:i3", Some("after.png")),
+                image_index: 1,
+                offloaded: true,
+            },
+        ];
+        assert_eq!(attachments["u-attach-only"], expected_attach_only);
+        assert_eq!(attachments["u-mixed"], expected_mixed);
         assert_eq!(
             projection.items[0],
             TimelineItem::User {
                 id: "u-attach-only".to_owned(),
                 text: Rc::from(""),
+                attachments: expected_attach_only
+                    .iter()
+                    .map(super::super::UserAttachmentProjection::from)
+                    .collect(),
             }
         );
         assert_eq!(
@@ -10164,45 +10236,11 @@ mod tests {
             TimelineItem::User {
                 id: "u-mixed".to_owned(),
                 text: Rc::from("compare these"),
+                attachments: expected_mixed
+                    .iter()
+                    .map(super::super::UserAttachmentProjection::from)
+                    .collect(),
             }
-        );
-
-        let attachments = reducer.user_message_attachments();
-        assert_eq!(attachments.len(), 2);
-        assert_eq!(
-            attachments["u-attach-only"],
-            vec![
-                HostUserAttachment::File(FileAttachmentRef {
-                    attachment_id: "sha256:f1".to_owned(),
-                    name: "notes.txt".to_owned(),
-                    bytes: 42,
-                }),
-                HostUserAttachment::Image {
-                    attachment: expected_image_attachment("sha256:i1", Some("shot.png")),
-                    image_index: 0,
-                    offloaded: false,
-                },
-            ]
-        );
-        assert_eq!(
-            attachments["u-mixed"],
-            vec![
-                HostUserAttachment::Image {
-                    attachment: expected_image_attachment("sha256:i2", None),
-                    image_index: 0,
-                    offloaded: false,
-                },
-                HostUserAttachment::File(FileAttachmentRef {
-                    attachment_id: "sha256:f2".to_owned(),
-                    name: "spec.md".to_owned(),
-                    bytes: 128,
-                }),
-                HostUserAttachment::Image {
-                    attachment: expected_image_attachment("sha256:i3", Some("after.png")),
-                    image_index: 1,
-                    offloaded: true,
-                },
-            ]
         );
 
         // Replacing snapshot rebuilds user attachments cleanly without leaking prior messages.
@@ -10306,6 +10344,19 @@ mod tests {
                 ..
             }
         ));
+        let merged_projection = reducer.projection();
+        assert!(merged_projection.items.iter().any(|item| matches!(
+            item,
+            TimelineItem::User { id, attachments, .. }
+                if id == "u-old"
+                    && matches!(
+                        attachments.as_slice(),
+                        [
+                            super::super::UserAttachmentProjection::Image { image_index: 0, offloaded: true, .. },
+                            super::super::UserAttachmentProjection::Image { image_index: 1, offloaded: true, .. },
+                        ]
+                    )
+        )));
     }
 
     #[test]
@@ -10338,6 +10389,7 @@ mod tests {
             max_image_dimension: 4096,
         };
         assert_eq!(reducer.image_limits(), Some(&expected_v1));
+        assert_eq!(reducer.projection().image_limits, Some(expected_v1));
 
         // 2. Authoritative `SessionProjections` snapshot updates `imageLimits` and returns true.
         let baseline = SessionProjections::Sequenced(metis::client::SessionProjectionBaseline {
@@ -10364,6 +10416,7 @@ mod tests {
             max_image_dimension: 8192,
         };
         assert_eq!(reducer.image_limits(), Some(&expected_v2));
+        assert_eq!(reducer.projection().image_limits, Some(expected_v2));
 
         // 3. Incremental `ProjectionUpdated` with malformed `imageLimits` degrades cleanly to None.
         let malformed_update = SessionProjectionUpdate {

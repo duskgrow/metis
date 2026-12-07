@@ -1,12 +1,16 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
+    path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Render, RenderOnce,
-    ScrollHandle, SharedString, Subscription, WeakEntity, Window,
+    App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths,
+    FocusHandle, Focusable as _, ImageFormat, ObjectFit, PathPromptOptions, Render, RenderOnce,
+    ScrollHandle, SharedString, Subscription, Task, WeakEntity, Window,
+    assets::IconName as AssetIconName,
     base::{Button as BaseButton, Disableable as _, TestSupportExt as _},
     component::{
         Icon, IconName, Sizable as _,
@@ -17,16 +21,22 @@ use gpui_kit::{
         },
         label::Label,
         menu::{DropdownMenu as _, PopupMenu},
+        spinner::Spinner,
     },
-    div,
+    div, img,
     prelude::*,
     px,
 };
 
-use metis::client::{
-    CatalogModel, CatalogProviderFailure, CommandDescriptor, ModelRoute, ModelSelection,
-    PERMISSION_PRESET_AUTO, PERMISSION_PRESET_CUSTOM, PERMISSION_PRESET_DANGER_FULL_ACCESS,
-    PromptMode, QueuePlacement, SessionQueuedItem, UserQuestionOutcome,
+use metis::{
+    client::{
+        AttachmentErrorReason, CatalogModel, CatalogProviderFailure, CommandDescriptor,
+        CommandSubmitAttachment, ImageLimitsProjection, ModelRoute, ModelSelection,
+        PERMISSION_PRESET_AUTO, PERMISSION_PRESET_CUSTOM, PERMISSION_PRESET_DANGER_FULL_ACCESS,
+        PromptMode, PromptPart, QueuePlacement, SessionQueuedItem, UploadedAttachment,
+        UserQuestionOutcome,
+    },
+    session_transport::HostConfigError,
 };
 
 use super::{
@@ -35,8 +45,8 @@ use super::{
     HostQueueSnapshot, MainView, PermissionCatalogState, Region, RequestNonceGenerator,
     SessionCommandState, SessionIntent, SessionKey, SessionPermissionState, SessionProjection,
     StandaloneApprovalProjection, StatsInput, TimelineItem, ToolCallKey, ToolCallProjection,
-    Workbench, approval_dock,
-    host_bridge::{PromptReceipt, QueueUpdateError},
+    Workbench, approval_dock, attachment_image_format,
+    host_bridge::{PromptReceipt, QueueUpdateError, attachment_error_copy},
     host_projection::{UserQuestionLifecycle, UserQuestionProjection},
     logical_id,
     question_dock::{self, QuestionDraftState},
@@ -65,6 +75,21 @@ const COMMAND_POPOVER_MIN_HEIGHT: f32 = 88.;
 const COMMAND_ROW_MIN_HEIGHT: f32 = 28.;
 /// Minimum hit target height for compact inline command actions (Cancel / Retry).
 const COMMAND_ACTION_MIN_HEIGHT: f32 = 24.;
+/// Upper vertical bound for the draft attachment strip inside the Composer card (ADR 0017).
+const ATTACHMENT_STRIP_MAX_HEIGHT: f32 = 104.;
+/// Minimum vertical bound for the draft attachment strip when docks tighten the Composer budget.
+const ATTACHMENT_STRIP_MIN_HEIGHT: f32 = 56.;
+/// Compact vertical bound for the draft attachment strip when `ApprovalDock` + scaled text tighten
+/// the Composer budget so `MIN_TIMELINE_HEIGHT` and `Stats` stay preserved.
+const ATTACHMENT_STRIP_COMPACT_HEIGHT: f32 = 40.;
+/// Compact max height for the Composer editor when `ApprovalDock` + attachments share a tight viewport.
+const COMPOSER_EDITOR_COMPACT_HEIGHT: f32 = 38.;
+/// Minimum hit target dimension for attachment actions (A11Y-03 floor >= 24px).
+const ATTACHMENT_ACTION_MIN_HEIGHT: f32 = 24.;
+/// Compact square thumbnail size for ready image chips in the draft strip.
+const ATTACHMENT_THUMB_SIZE: f32 = 20.;
+const MAX_ATTACHMENT_NAME_DISPLAY_BYTES: usize = 32;
+const MAX_ATTACHMENT_ERROR_BYTES: usize = 160;
 const MAX_COMMAND_NAME_BYTES: usize = 36;
 const MAX_COMMAND_HINT_BYTES: usize = 32;
 const MAX_COMMAND_DESC_BYTES: usize = 96;
@@ -88,9 +113,103 @@ struct CompletionTrigger {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum DraftAttachmentSource {
+    Path(PathBuf),
+    Bytes {
+        bytes: Vec<u8>,
+        media_type: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum DraftAttachmentStatus {
+    Uploading,
+    Ready(UploadedAttachment),
+    Failed { message: String },
+}
+
+pub(super) struct DraftAttachment {
+    pub(super) id: u64,
+    pub(super) name: String,
+    pub(super) source: DraftAttachmentSource,
+    /// Safe raster image MIME (`image/png`, `image/jpeg`, `image/webp`, `image/gif`) for images;
+    /// `None` for raw files so Host stages them via the verbatim file upload path.
+    pub(super) media_type: Option<String>,
+    pub(super) source_bytes: u64,
+    preview_image: Option<Arc<gpui_kit::Image>>,
+    pub(super) status: DraftAttachmentStatus,
+    upload_attempt: u64,
+    upload_task: Option<Task<()>>,
+}
+
+impl DraftAttachment {
+    fn is_image(&self) -> bool {
+        matches!(
+            self.status,
+            DraftAttachmentStatus::Ready(UploadedAttachment::Image(_))
+        ) || self.media_type.is_some()
+    }
+
+    fn display_bytes(&self) -> u64 {
+        match &self.status {
+            DraftAttachmentStatus::Ready(UploadedAttachment::Image(receipt)) => receipt.image.bytes,
+            DraftAttachmentStatus::Ready(UploadedAttachment::File(receipt)) => receipt.file.bytes,
+            DraftAttachmentStatus::Uploading | DraftAttachmentStatus::Failed { .. } => {
+                self.source_bytes
+            }
+        }
+    }
+
+    fn image_media_type(&self) -> Option<&str> {
+        match &self.status {
+            DraftAttachmentStatus::Ready(UploadedAttachment::Image(receipt)) => {
+                Some(receipt.image.media_type.as_str())
+            }
+            DraftAttachmentStatus::Ready(UploadedAttachment::File(_))
+            | DraftAttachmentStatus::Uploading
+            | DraftAttachmentStatus::Failed { .. } => self.media_type.as_deref(),
+        }
+    }
+
+    fn receipt_id(&self) -> Option<&str> {
+        match &self.status {
+            DraftAttachmentStatus::Ready(uploaded) => Some(uploaded.receipt_id()),
+            DraftAttachmentStatus::Uploading | DraftAttachmentStatus::Failed { .. } => None,
+        }
+    }
+
+    fn is_active_for_limits(&self) -> bool {
+        matches!(
+            self.status,
+            DraftAttachmentStatus::Uploading | DraftAttachmentStatus::Ready(_)
+        )
+    }
+}
+
+#[cfg(test)]
+pub(super) type TestAttachmentUploader = Rc<
+    dyn Fn(
+        SessionKey,
+        String,
+        DraftAttachmentSource,
+        Option<String>,
+        &mut Context<Composer>,
+    ) -> Task<Result<UploadedAttachment, HostConfigError>>,
+>;
+
+struct ReadySubmitAttachment {
+    id: u64,
+    receipt_id: String,
+    is_image: bool,
+    media_type: Option<String>,
+    bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct SubmittedSlashDraft {
     raw_draft: String,
     trimmed_line: String,
+    attachment_ids: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -122,6 +241,7 @@ enum StatsDomain {
 struct PendingSubmit {
     request_id: String,
     text: String,
+    attachment_ids: Vec<u64>,
     mode: PromptMode,
 }
 
@@ -152,6 +272,8 @@ struct HostQueueRowState {
     placement: QueuePlacement,
     rpc_id: Option<String>,
     host_text: String,
+    has_attachments: bool,
+    attachment_count: usize,
     /// Baseline captured when local editing diverges from Host text (ADR 0023 Guardrail 2).
     edit_baseline: Option<String>,
     /// Set when `session/observeState` changes `host_text` while local edits are unsaved.
@@ -167,7 +289,8 @@ struct HostQueueRowState {
 
 impl HostQueueRowState {
     fn is_dirty(&self, cx: &App) -> bool {
-        self.edit_baseline.is_some()
+        !self.has_attachments
+            && self.edit_baseline.is_some()
             && self.input.read(cx).value().as_ref() != self.host_text.as_str()
     }
 }
@@ -230,6 +353,12 @@ struct ComposerSession {
     pending_slash_draft: Option<SubmittedSlashDraft>,
     /// Per-Session inline feedback for slash-command failures, cancellation, or offline blocks.
     slash_feedback: Option<SlashCommandFeedback>,
+    /// Per-Session staged and in-flight draft attachments, preserved across Session switches.
+    attachments: Vec<DraftAttachment>,
+    /// Independent scroll state for the bounded draft attachment strip inside the Composer card.
+    attachment_scroll: ScrollHandle,
+    /// Per-Session inline feedback for attachment pre-flight limits or ingress rejections.
+    attachment_feedback: Option<String>,
     open_stats: BTreeSet<StatsDomain>,
     _input_subscription: Subscription,
     _queue_focus_subscription: Subscription,
@@ -258,6 +387,7 @@ pub(super) struct Composer {
     user_question: Option<UserQuestionProjection>,
     permission: SessionPermissionState,
     commands: SessionCommandState,
+    image_limits: Option<ImageLimitsProjection>,
     models: Rc<Vec<CatalogModel>>,
     catalog_failures: Rc<Vec<CatalogProviderFailure>>,
     initial_selection: Option<ModelSelection>,
@@ -266,10 +396,13 @@ pub(super) struct Composer {
     stats: StatsInput,
     device_id: String,
     request_nonce: RequestNonceGenerator,
+    next_attachment_id: u64,
     states: BTreeMap<SessionKey, ComposerSession>,
     feedback: Option<SharedString>,
     parent: WeakEntity<Workbench>,
     effects: EffectHandler,
+    #[cfg(test)]
+    attachment_uploader_override: Option<TestAttachmentUploader>,
 }
 
 impl Composer {
@@ -301,6 +434,7 @@ impl Composer {
             user_question,
             permission: projection.permission.clone(),
             commands: projection.commands.clone(),
+            image_limits: projection.image_limits.clone(),
             models: Rc::clone(&projection.models),
             catalog_failures: Rc::default(),
             initial_selection: projection.initial_selection.clone(),
@@ -309,10 +443,13 @@ impl Composer {
             stats: projection.stats.clone(),
             device_id,
             request_nonce,
+            next_attachment_id: 1,
             states: BTreeMap::new(),
             feedback: None,
             parent,
             effects,
+            #[cfg(test)]
+            attachment_uploader_override: None,
         };
         this.ensure_state(projection, host_queue, window, cx);
         this.sync_question_draft(window, cx);
@@ -338,6 +475,7 @@ impl Composer {
         self.user_question = user_question;
         self.permission = projection.permission.clone();
         self.commands = projection.commands.clone();
+        self.image_limits.clone_from(&projection.image_limits);
         self.models.clone_from(&projection.models);
         self.initial_selection
             .clone_from(&projection.initial_selection);
@@ -448,20 +586,20 @@ impl Composer {
     ) {
         if let Some(state) = self.states.get_mut(session) {
             state.last_slash_command_completion = Some(completion.clone());
-            let expected_raw = state
+            let matched_pending = state
                 .pending_slash_draft
                 .as_ref()
                 .filter(|pending| pending.trimmed_line == completion.line.trim())
-                .map(|pending| pending.raw_draft.clone());
-            if expected_raw.is_some() {
+                .cloned();
+            if matched_pending.is_some() {
                 state.pending_slash_draft = None;
             }
             match &completion.outcome {
                 CommandOutcome::MatchedSuccess { .. } => {
                     let current_draft = state.input.read(cx).value().to_string();
-                    let unchanged = expected_raw
-                        .as_deref()
-                        .is_some_and(|raw| current_draft == raw)
+                    let unchanged = matched_pending
+                        .as_ref()
+                        .is_some_and(|pending| current_draft == pending.raw_draft)
                         || current_draft == completion.line;
                     if unchanged {
                         state
@@ -469,6 +607,16 @@ impl Composer {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         state.slash_popover_dismissed_for = None;
                         state.slash_selected_index = 0;
+                        if let Some(pending) = matched_pending.as_ref()
+                            && !pending.attachment_ids.is_empty()
+                        {
+                            state
+                                .attachments
+                                .retain(|att| !pending.attachment_ids.contains(&att.id));
+                            if state.attachments.is_empty() {
+                                state.attachment_feedback = None;
+                            }
+                        }
                     }
                     state.slash_feedback = None;
                 }
@@ -565,6 +713,15 @@ impl Composer {
             }
             if reconnected {
                 state.pending_reconnect_audit = true;
+                for attachment in &mut state.attachments {
+                    if matches!(attachment.status, DraftAttachmentStatus::Uploading) {
+                        attachment.upload_attempt = attachment.upload_attempt.saturating_add(1);
+                        attachment.upload_task = None;
+                        attachment.status = DraftAttachmentStatus::Failed {
+                            message: "Connection reset during upload. Retry upload.".to_owned(),
+                        };
+                    }
+                }
             }
 
             // Authoritative Session modelSelection sync (Guardrail 1): adopt any change
@@ -679,12 +836,26 @@ impl Composer {
         let mut conflict_detected = false;
         for item in items {
             let remote_text = item.text();
+            let has_attachments = item.has_non_text_parts();
+            let attachment_count = item.non_text_part_count();
             if let Some(mut existing) = previous_by_id.remove(&item.id) {
                 existing.placement = item.placement;
                 existing.rpc_id.clone_from(&item.rpc_id);
+                existing.has_attachments = has_attachments;
+                existing.attachment_count = attachment_count;
+                if has_attachments {
+                    existing.edit_baseline = None;
+                    existing.remote_conflict = false;
+                    existing.pending_edit_text = None;
+                }
                 if existing.host_text != remote_text {
                     let current_local = existing.input.read(cx).value().to_string();
-                    if existing.pending_edit_text.as_deref() == Some(remote_text.as_str())
+                    if has_attachments {
+                        existing.host_text.clone_from(&remote_text);
+                        existing.input.update(cx, |input, cx| {
+                            input.set_value(remote_text, window, cx);
+                        });
+                    } else if existing.pending_edit_text.as_deref() == Some(remote_text.as_str())
                         || current_local == remote_text
                     {
                         existing.host_text = remote_text;
@@ -779,9 +950,14 @@ impl Composer {
                         state
                             .queue
                             .iter()
-                            .find(|row| row.id == *id && !row.removing)
+                            .find(|row| row.id == *id && !row.removing && !row.has_attachments)
                     })
-                    .or_else(|| state.queue.iter().find(|row| !row.removing));
+                    .or_else(|| {
+                        state
+                            .queue
+                            .iter()
+                            .find(|row| !row.removing && !row.has_attachments)
+                    });
                 if let Some(row) = next_row {
                     let row_id = row.id.clone();
                     let focus = row.input.read(cx).focus_handle(cx);
@@ -933,6 +1109,8 @@ impl Composer {
             placement: item.placement,
             rpc_id: item.rpc_id.clone(),
             host_text: text,
+            has_attachments: item.has_non_text_parts(),
+            attachment_count: item.non_text_part_count(),
             edit_baseline: None,
             remote_conflict: false,
             pending_edit_text: None,
@@ -1111,14 +1289,7 @@ impl Composer {
         let (question_focus, question_focus_subscription) = Self::question_focus_scope(window, cx);
         let (queue_focus, queue_focus_subscription) = Self::queue_focus_scope(window, cx);
 
-        let stats_focus = [
-            StatsDomain::Activity,
-            StatsDomain::Usage,
-            StatsDomain::Context,
-        ]
-        .into_iter()
-        .map(|domain| (domain, cx.focus_handle()))
-        .collect();
+        let stats_focus = stats_focus_handles(cx);
         let queue = host_queue
             .items
             .iter()
@@ -1155,6 +1326,9 @@ impl Composer {
                 slash_popover_scroll: ScrollHandle::new(),
                 pending_slash_draft: None,
                 slash_feedback: None,
+                attachments: Vec::new(),
+                attachment_scroll: ScrollHandle::new(),
+                attachment_feedback: None,
                 open_stats: BTreeSet::new(),
                 _input_subscription: input_subscription,
                 _queue_focus_subscription: queue_focus_subscription,
@@ -1382,25 +1556,39 @@ impl Composer {
                             .input
                             .update(cx, |input, cx| input.set_value("", window, cx));
                     }
-                    state.acknowledged_submits.push(AcknowledgedSubmit {
-                        request_id: pending.request_id,
-                        text: pending.text,
-                        mode: pending.mode,
-                    });
-                    if state.acknowledged_submits.len() > ACKNOWLEDGED_SUBMIT_LIMIT {
-                        state.acknowledged_submits.remove(0);
+                    if !pending.attachment_ids.is_empty() {
+                        state
+                            .attachments
+                            .retain(|att| !pending.attachment_ids.contains(&att.id));
+                        if state.attachments.is_empty() {
+                            state.attachment_feedback = None;
+                        }
+                    }
+                    if !pending.text.is_empty() {
+                        state.acknowledged_submits.push(AcknowledgedSubmit {
+                            request_id: pending.request_id,
+                            text: pending.text,
+                            mode: pending.mode,
+                        });
+                        if state.acknowledged_submits.len() > ACKNOWLEDGED_SUBMIT_LIMIT {
+                            state.acknowledged_submits.remove(0);
+                        }
                     }
                     if self.session == receipt.session {
                         self.feedback = None;
                     }
                 } else {
                     // Guardrail 4: unconfirmed transport failure keeps the same `request_id`
-                    // eligible for retry until the user edits the text. If the text is not
-                    // in the draft (e.g. a failed resend of a lost prompt), restore the
-                    // resend banner so the message cannot be lost.
-                    if state.input.read(cx).value().as_ref() == pending.text {
+                    // eligible for retry until the user edits the text or attachments. If the
+                    // text is not in the draft (e.g. a failed resend of a lost prompt), restore
+                    // the resend banner so the message cannot be lost.
+                    let current_attachment_ids: Vec<u64> =
+                        state.attachments.iter().map(|att| att.id).collect();
+                    if state.input.read(cx).value().as_ref() == pending.text
+                        && current_attachment_ids == pending.attachment_ids
+                    {
                         state.retryable_submit = Some(pending);
-                    } else {
+                    } else if pending.attachment_ids.is_empty() {
                         state.lost_submit = Some(LostSubmitNotice {
                             text: pending.text,
                             mode: pending.mode,
@@ -1489,6 +1677,13 @@ impl Composer {
         let Some(row) = state.queue.iter_mut().find(|row| row.id == item_id) else {
             return;
         };
+        if row.has_attachments {
+            self.feedback = Some(SharedString::new_static(
+                "Queued messages with attachments cannot be edited; cancel and resend instead.",
+            ));
+            cx.notify();
+            return;
+        }
         let text = row.input.read(cx).value().to_string();
         if text.trim().is_empty() {
             self.feedback = Some(SharedString::new_static(
@@ -1758,6 +1953,7 @@ impl Composer {
                     state.pending_submit = Some(PendingSubmit {
                         request_id,
                         text: lost.text,
+                        attachment_ids: Vec::new(),
                         mode: lost.mode,
                     });
                 }
@@ -1791,6 +1987,24 @@ impl Composer {
     }
 
     pub(super) fn show_notices(&mut self, notices: &[String], cx: &mut Context<Self>) {
+        // When the Host reports expired/missing staged receipts (`FILE_NOT_STAGED`),
+        // preserve all draft attachments and mark previously staged items retryable.
+        let file_not_staged_copy = attachment_error_copy(&AttachmentErrorReason::FileNotStaged);
+        if notices
+            .iter()
+            .any(|notice| notice == &file_not_staged_copy || notice.contains("no longer staged"))
+            && let Some(state) = self.states.get_mut(&self.session)
+        {
+            for attachment in &mut state.attachments {
+                if matches!(attachment.status, DraftAttachmentStatus::Ready(_)) {
+                    attachment.status = DraftAttachmentStatus::Failed {
+                        message: "Staged upload expired on the Host. Retry upload to re-stage."
+                            .to_owned(),
+                    };
+                }
+            }
+            state.retryable_submit = None;
+        }
         // A bridge batch is already bounded. Replace rather than append so a
         // repeatedly failing Host cannot grow Composer feedback without limit.
         self.feedback = Some(notices.join("\n").into());
@@ -2510,11 +2724,12 @@ impl Composer {
     }
 
     fn submit_slash_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(raw_draft) = self
-            .states
-            .get(&self.session)
-            .map(|state| state.input.read(cx).value().to_string())
-        else {
+        let Some((raw_draft, has_attachments)) = self.states.get(&self.session).map(|state| {
+            (
+                state.input.read(cx).value().to_string(),
+                !state.attachments.is_empty(),
+            )
+        }) else {
             return;
         };
         let trimmed = raw_draft.trim().to_owned();
@@ -2540,10 +2755,26 @@ impl Composer {
             return;
         }
 
+        let (command_attachments, submitted_attachment_ids) = if has_attachments {
+            match self.prepare_slash_command_attachments(&trimmed) {
+                Ok(prepared) => prepared,
+                Err(error_message) => {
+                    if let Some(state) = self.states.get_mut(&self.session) {
+                        state.slash_feedback = Some(SlashCommandFeedback::Error(error_message));
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         let Some(return_focus) = self.states.get_mut(&self.session).map(|state| {
             state.pending_slash_draft = Some(SubmittedSlashDraft {
                 raw_draft: raw_draft.clone(),
                 trimmed_line: trimmed.clone(),
+                attachment_ids: submitted_attachment_ids,
             });
             state.slash_feedback = None;
             state.slash_popover_dismissed_for = Some(raw_draft);
@@ -2562,9 +2793,10 @@ impl Composer {
                 return;
             };
             let result = parent.update(cx, |workbench, cx| {
-                workbench.dispatch_slash_command(
+                workbench.dispatch_slash_command_with_attachments(
                     &session,
                     dispatched_line.clone(),
+                    command_attachments,
                     Some(return_focus),
                     window,
                     cx,
@@ -2577,6 +2809,57 @@ impl Composer {
             }
         });
         cx.notify();
+    }
+
+    fn prepare_slash_command_attachments(
+        &self,
+        trimmed: &str,
+    ) -> Result<(Vec<CommandSubmitAttachment>, Vec<u64>), String> {
+        let cmd_name = parse_slash_command_name(trimmed).unwrap_or("");
+        let descriptor = self
+            .commands
+            .descriptors()
+            .iter()
+            .find(|cmd| cmd.name.eq_ignore_ascii_case(cmd_name));
+        if !descriptor.is_some_and(CommandDescriptor::accepts_attachments) {
+            let display_name = descriptor
+                .map(|cmd| cmd.name.as_str())
+                .filter(|name| !name.is_empty())
+                .or_else(|| (!cmd_name.is_empty()).then_some(cmd_name))
+                .unwrap_or("command");
+            let safe_name = sanitize_attachment_text(display_name, MAX_COMMAND_NAME_BYTES);
+            return Err(format!(
+                "/{safe_name} does not accept attachments. Remove attachments to run it."
+            ));
+        }
+        let Some(state) = self.states.get(&self.session) else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        if state
+            .attachments
+            .iter()
+            .any(|att| matches!(att.status, DraftAttachmentStatus::Uploading))
+        {
+            return Err("Wait for attachments to finish uploading.".to_owned());
+        }
+        if state
+            .attachments
+            .iter()
+            .any(|att| matches!(att.status, DraftAttachmentStatus::Failed { .. }))
+        {
+            return Err("Retry or remove failed attachments before sending.".to_owned());
+        }
+        let mut command_attachments = Vec::new();
+        let mut submitted_attachment_ids = Vec::new();
+        for attachment in &state.attachments {
+            if let Some(receipt_id) = attachment.receipt_id() {
+                command_attachments.push(CommandSubmitAttachment::File {
+                    receipt_id: receipt_id.to_owned(),
+                });
+                submitted_attachment_ids.push(attachment.id);
+            }
+        }
+        Ok((command_attachments, submitted_attachment_ids))
     }
 
     fn on_slash_command_dispatched(
@@ -2658,6 +2941,41 @@ impl Composer {
         cx.notify();
     }
 
+    fn collect_ready_attachments_for_submit(
+        &self,
+    ) -> Result<Vec<ReadySubmitAttachment>, &'static str> {
+        let Some(state) = self.states.get(&self.session) else {
+            return Ok(Vec::new());
+        };
+        if state
+            .attachments
+            .iter()
+            .any(|att| matches!(att.status, DraftAttachmentStatus::Uploading))
+        {
+            return Err("Wait for attachments to finish uploading.");
+        }
+        if state
+            .attachments
+            .iter()
+            .any(|att| matches!(att.status, DraftAttachmentStatus::Failed { .. }))
+        {
+            return Err("Retry or remove failed attachments before sending.");
+        }
+        Ok(state
+            .attachments
+            .iter()
+            .filter_map(|att| {
+                att.receipt_id().map(|receipt_id| ReadySubmitAttachment {
+                    id: att.id,
+                    receipt_id: receipt_id.to_owned(),
+                    is_image: att.is_image(),
+                    media_type: att.image_media_type().map(str::to_owned),
+                    bytes: att.display_bytes(),
+                })
+            })
+            .collect())
+    }
+
     fn submit_with_mode(&mut self, mode: PromptMode, window: &mut Window, cx: &mut Context<Self>) {
         let selection_valid = self.current_selection().is_some();
         let Some(state) = self.states.get(&self.session) else {
@@ -2668,21 +2986,36 @@ impl Composer {
             self.submit_slash_command(window, cx);
             return;
         }
+        if state.pending_submit.is_some() || self.prompt_pending {
+            return;
+        }
+        let ready_attachments = match self.collect_ready_attachments_for_submit() {
+            Ok(list) => list,
+            Err(message) => {
+                self.feedback = Some(message.into());
+                cx.notify();
+                return;
+            }
+        };
+        let has_ready_attachments = !ready_attachments.is_empty();
+        let readiness = if has_ready_attachments {
+            DraftAttachmentReadiness::Ready
+        } else {
+            DraftAttachmentReadiness::None
+        };
         let decision_pending = self.has_blocking_approval() || self.has_blocking_question();
-        let action = primary_action(
+        let action = primary_action_with_attachments(
             self.connection,
             self.execution,
             decision_pending,
             selection_valid,
             &text,
+            readiness,
         );
-        if state.pending_submit.is_some() || self.prompt_pending {
-            return;
-        }
         if action.is_none() {
             self.feedback = Some(if self.connection == ConnectionState::Offline {
                 "Offline: Send and Queue are unavailable; the draft is preserved.".into()
-            } else if text.trim().is_empty() {
+            } else if text.trim().is_empty() && !has_ready_attachments {
                 "Write a message before sending.".into()
             } else if self.models.is_empty() {
                 "No available models. Configure a model provider and API key before sending.".into()
@@ -2692,22 +3025,62 @@ impl Composer {
             cx.notify();
             return;
         }
+        if has_ready_attachments
+            && let Err(error) = self.validate_ready_attachments_for_submit(&ready_attachments)
+        {
+            self.feedback = Some(error.into());
+            cx.notify();
+            return;
+        }
+        let attachment_ids: Vec<u64> = ready_attachments.iter().map(|att| att.id).collect();
         // Guardrail 4: reuse `request_id` ONLY when retrying an unconfirmed transport
-        // failure with identical text and mode; otherwise mint a fresh `metis:<deviceId>:<seq>`.
+        // failure with identical text, attachments, and mode; otherwise mint a fresh
+        // `metis:<deviceId>:<seq>`.
         let reused_id = self
             .states
             .get(&self.session)
             .and_then(|state| state.retryable_submit.as_ref())
-            .filter(|retry| retry.text == text && retry.mode == mode)
+            .filter(|retry| {
+                retry.text == text && retry.attachment_ids == attachment_ids && retry.mode == mode
+            })
             .map(|retry| retry.request_id.clone());
         let request_id = reused_id.unwrap_or_else(|| self.mint_request_id());
-        let result = (self.effects.borrow_mut())(SessionIntent::Send {
-            session: self.session.clone(),
-            generation: self.generation,
-            request_id: request_id.clone(),
-            text: text.clone(),
+        let result = if has_ready_attachments {
+            self.dispatch_prompt_with_attachments(&request_id, &text, ready_attachments, mode, cx)
+        } else {
+            (self.effects.borrow_mut())(SessionIntent::Send {
+                session: self.session.clone(),
+                generation: self.generation,
+                request_id: request_id.clone(),
+                text: text.clone(),
+                mode,
+            })
+        };
+        self.finish_prompt_dispatch(
+            result,
+            request_id,
+            text,
+            attachment_ids,
+            has_ready_attachments,
             mode,
-        });
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_prompt_dispatch(
+        &mut self,
+        result: EffectResult,
+        request_id: String,
+        text: String,
+        attachment_ids: Vec<u64>,
+        has_ready_attachments: bool,
+        mode: PromptMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match result {
             EffectResult::PromptSubmitted => {
                 self.prompt_pending = true;
@@ -2715,12 +3088,21 @@ impl Composer {
                     state.pending_submit = Some(PendingSubmit {
                         request_id,
                         text,
+                        attachment_ids,
                         mode,
                     });
                 }
                 self.feedback = Some("Submitting to the Host…".into());
             }
             EffectResult::Recorded => {
+                if has_ready_attachments && let Some(state) = self.states.get_mut(&self.session) {
+                    state
+                        .input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    state.attachments.clear();
+                    state.attachment_feedback = None;
+                    state.retryable_submit = None;
+                }
                 self.feedback = Some(
                     "Intent recorded locally; no Host acceptance or execution is claimed.".into(),
                 );
@@ -2730,10 +3112,95 @@ impl Composer {
                     Some("The prompt was not submitted; the draft is preserved.".into());
             }
         }
-        cx.notify();
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn validate_ready_attachments_for_submit(
+        &self,
+        ready_attachments: &[ReadySubmitAttachment],
+    ) -> Result<(), String> {
+        let Some(limits) = self.image_limits.as_ref() else {
+            return Ok(());
+        };
+        let mut ready_image_count = 0usize;
+        let mut ready_image_bytes = 0u64;
+        for att in ready_attachments.iter().filter(|att| att.is_image) {
+            if !limits.media_types.is_empty()
+                && let Some(media_type) = att.media_type.as_deref()
+                && !limits
+                    .media_types
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(media_type))
+            {
+                return Err(attachment_error_copy(
+                    &AttachmentErrorReason::UnsupportedImageType,
+                ));
+            }
+            if att.bytes > limits.max_image_bytes {
+                return Err(format!(
+                    "Image exceeds the {} limit.",
+                    format_human_bytes(limits.max_image_bytes)
+                ));
+            }
+            ready_image_count += 1;
+            ready_image_bytes = ready_image_bytes.saturating_add(att.bytes);
+        }
+        if ready_image_count > limits.max_images_per_message {
+            let max = limits.max_images_per_message;
+            let noun = if max == 1 { "image" } else { "images" };
+            return Err(format!("Up to {max} {noun} per message."));
+        }
+        if ready_image_bytes > limits.max_message_image_bytes {
+            return Err(format!(
+                "Total images exceed the {} message limit.",
+                format_human_bytes(limits.max_message_image_bytes)
+            ));
+        }
+        Ok(())
+    }
+
+    fn dispatch_prompt_with_attachments(
+        &self,
+        request_id: &str,
+        text: &str,
+        ready_attachments: Vec<ReadySubmitAttachment>,
+        mode: PromptMode,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
+        let mut parts = Vec::with_capacity(ready_attachments.len() + 1);
+        if !text.trim().is_empty() {
+            parts.push(PromptPart::Text(text.to_owned()));
+        }
+        for att in ready_attachments {
+            parts.push(PromptPart::File {
+                receipt_id: att.receipt_id,
+            });
+        }
+        if let Some(parent) = self.parent.upgrade() {
+            let session = self.session.clone();
+            let generation = self.generation;
+            let request_id_arg = request_id.to_owned();
+            parent.update(cx, |workbench, cx| {
+                workbench.dispatch_prompt_parts(
+                    &session,
+                    generation,
+                    request_id_arg,
+                    parts,
+                    mode,
+                    cx,
+                )
+            })
+        } else {
+            (self.effects.borrow_mut())(SessionIntent::SendParts {
+                session: self.session.clone(),
+                generation: self.generation,
+                request_id: request_id.to_owned(),
+                parts,
+                mode,
+            })
+        }
+    }
+
+    pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.submit_with_mode(PromptMode::Queue, window, cx);
     }
 
@@ -2742,6 +3209,632 @@ impl Composer {
             return;
         }
         self.submit_with_mode(PromptMode::Steer, window, cx);
+    }
+
+    fn alloc_attachment_id(&mut self) -> u64 {
+        let id = self.next_attachment_id;
+        self.next_attachment_id = self.next_attachment_id.saturating_add(1);
+        id
+    }
+
+    fn open_file_picker(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Online {
+            if let Some(state) = self.states.get_mut(&self.session) {
+                state.attachment_feedback =
+                    Some("Host is offline — reconnect to attach files.".to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        let target_session = self.session.clone();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files or images".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = this.update(cx, |composer, cx| {
+                    if composer.session != target_session {
+                        return;
+                    }
+                    composer.attach_paths_for_session(&target_session, &paths, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn handle_external_paths_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        cx: &mut Context<Self>,
+    ) {
+        let target_session = self.session.clone();
+        self.attach_paths_for_session(&target_session, paths.paths(), cx);
+    }
+
+    pub(super) fn handle_clipboard_paste(
+        &mut self,
+        item: &ClipboardItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let has_attachment_entry = item.entries().iter().any(|entry| {
+            matches!(
+                entry,
+                ClipboardEntry::Image(_) | ClipboardEntry::ExternalPaths(_)
+            )
+        });
+        if !has_attachment_entry {
+            return false;
+        }
+        let target_session = self.session.clone();
+        if self.connection != ConnectionState::Online {
+            if let Some(state) = self.states.get_mut(&target_session) {
+                state.attachment_feedback =
+                    Some("Host is offline — reconnect to attach files.".to_owned());
+            }
+            cx.notify();
+            return true;
+        }
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    let _ = self.attach_clipboard_image_for_session(&target_session, image, cx);
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    self.attach_paths_for_session(&target_session, paths.paths(), cx);
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        true
+    }
+
+    fn attach_paths_for_session(
+        &mut self,
+        session: &SessionKey,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.connection != ConnectionState::Online {
+            if let Some(state) = self.states.get_mut(session) {
+                state.attachment_feedback =
+                    Some("Host is offline — reconnect to attach files.".to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        let mut first_error: Option<String> = None;
+        for path in paths {
+            if let Err(err) = self.attach_single_path_for_session(session, path.clone(), cx)
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        }
+        if let Some(err) = first_error
+            && let Some(state) = self.states.get_mut(session)
+        {
+            state.attachment_feedback = Some(err);
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn attach_file_path(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let session = self.session.clone();
+        match self.attach_single_path_for_session(&session, path, cx) {
+            Ok(id) => {
+                cx.notify();
+                Some(id)
+            }
+            Err(err) => {
+                if let Some(state) = self.states.get_mut(&session) {
+                    state.attachment_feedback = Some(err);
+                }
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    fn attach_single_path_for_session(
+        &mut self,
+        session: &SessionKey,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Result<u64, String> {
+        if self.connection != ConnectionState::Online {
+            return Err("Host is offline — reconnect to attach files.".to_owned());
+        }
+        if !self.states.contains_key(session) {
+            return Err("Session is no longer active.".to_owned());
+        }
+        let raw_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("attachment");
+        let name = sanitize_attachment_name(raw_name);
+        let metadata = std::fs::metadata(&path).map_err(|err| {
+            format!(
+                "Could not read {name}: {}",
+                sanitize_attachment_text(&err.to_string(), MAX_ATTACHMENT_ERROR_BYTES)
+            )
+        })?;
+        if metadata.is_dir() {
+            return Err("Folders cannot be attached. Choose individual files instead.".to_owned());
+        }
+        let source_bytes = metadata.len();
+        // Safe raster extensions (PNG/JPEG/WebP/GIF) upload with image mediaType and pre-flight
+        // imageLimits validation; non-raster files (including SVG) upload as verbatim raw files.
+        let media_type = detect_image_media_type_from_path(&path).map(str::to_owned);
+        if let Some(mt) = media_type.as_deref() {
+            if source_bytes == 0 {
+                return Err(attachment_error_copy(&AttachmentErrorReason::InvalidImage));
+            }
+            self.validate_image_against_limits(session, mt, source_bytes, None)?;
+        }
+        let id = self.alloc_attachment_id();
+        let draft = DraftAttachment {
+            id,
+            name,
+            source: DraftAttachmentSource::Path(path),
+            media_type,
+            source_bytes,
+            preview_image: None,
+            status: DraftAttachmentStatus::Uploading,
+            upload_attempt: 0,
+            upload_task: None,
+        };
+        if let Some(state) = self.states.get_mut(session) {
+            state.attachment_feedback = None;
+            state.retryable_submit = None;
+            state.attachments.push(draft);
+        }
+        self.start_attachment_upload(session, id, cx);
+        Ok(id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn attach_bytes(
+        &mut self,
+        name: &str,
+        bytes: Vec<u8>,
+        media_type: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let session = self.session.clone();
+        match self.attach_bytes_for_session(&session, name, bytes, media_type, cx) {
+            Ok(id) => {
+                cx.notify();
+                Some(id)
+            }
+            Err(err) => {
+                if let Some(state) = self.states.get_mut(&session) {
+                    state.attachment_feedback = Some(err);
+                }
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    fn attach_bytes_for_session(
+        &mut self,
+        session: &SessionKey,
+        name: &str,
+        bytes: Vec<u8>,
+        media_type: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<u64, String> {
+        if self.connection != ConnectionState::Online {
+            return Err("Host is offline — reconnect to attach files.".to_owned());
+        }
+        if !self.states.contains_key(session) {
+            return Err("Session is no longer active.".to_owned());
+        }
+        let sanitized_name = sanitize_attachment_name(name);
+        let source_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let normalized_media_type = media_type
+            .map(|mt| mt.trim().to_ascii_lowercase())
+            .filter(|mt| !mt.is_empty());
+        let mut preview_image = None;
+        if let Some(mt) = normalized_media_type.as_deref()
+            && mt.starts_with("image/")
+        {
+            let Some(format) = attachment_image_format(mt) else {
+                return Err(attachment_error_copy(
+                    &AttachmentErrorReason::UnsupportedImageType,
+                ));
+            };
+            if source_bytes == 0 {
+                return Err(attachment_error_copy(&AttachmentErrorReason::InvalidImage));
+            }
+            self.validate_image_against_limits(session, mt, source_bytes, None)?;
+            preview_image = Some(Arc::new(gpui_kit::Image::from_bytes(format, bytes.clone())));
+        }
+        let id = self.alloc_attachment_id();
+        let draft = DraftAttachment {
+            id,
+            name: sanitized_name,
+            source: DraftAttachmentSource::Bytes {
+                bytes,
+                media_type: normalized_media_type.clone(),
+            },
+            media_type: normalized_media_type,
+            source_bytes,
+            preview_image,
+            status: DraftAttachmentStatus::Uploading,
+            upload_attempt: 0,
+            upload_task: None,
+        };
+        if let Some(state) = self.states.get_mut(session) {
+            state.attachment_feedback = None;
+            state.retryable_submit = None;
+            state.attachments.push(draft);
+        }
+        self.start_attachment_upload(session, id, cx);
+        Ok(id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn attach_clipboard_image(
+        &mut self,
+        image: &gpui_kit::Image,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let session = self.session.clone();
+        self.attach_clipboard_image_for_session(&session, image, cx)
+    }
+
+    fn attach_clipboard_image_for_session(
+        &mut self,
+        session: &SessionKey,
+        image: &gpui_kit::Image,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let Some((media_type, ext)) = clipboard_image_media_type_and_ext(image.format()) else {
+            if let Some(state) = self.states.get_mut(session) {
+                state.attachment_feedback = Some(attachment_error_copy(
+                    &AttachmentErrorReason::UnsupportedImageType,
+                ));
+            }
+            cx.notify();
+            return None;
+        };
+        let label_seq = self.next_attachment_id;
+        let name = format!("pasted-image-{label_seq}.{ext}");
+        match self.attach_bytes_for_session(
+            session,
+            &name,
+            image.bytes().to_vec(),
+            Some(media_type.to_owned()),
+            cx,
+        ) {
+            Ok(id) => {
+                cx.notify();
+                Some(id)
+            }
+            Err(err) => {
+                if let Some(state) = self.states.get_mut(session) {
+                    state.attachment_feedback = Some(err);
+                }
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    fn validate_image_against_limits(
+        &self,
+        session: &SessionKey,
+        media_type: &str,
+        source_bytes: u64,
+        exclude_attachment_id: Option<u64>,
+    ) -> Result<(), String> {
+        let Some(limits) = self.image_limits.as_ref() else {
+            return Ok(());
+        };
+        if !limits.media_types.is_empty()
+            && !limits
+                .media_types
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(media_type))
+        {
+            return Err(attachment_error_copy(
+                &AttachmentErrorReason::UnsupportedImageType,
+            ));
+        }
+        if source_bytes > limits.max_image_bytes {
+            return Err(format!(
+                "Image exceeds the {} limit.",
+                format_human_bytes(limits.max_image_bytes)
+            ));
+        }
+        let (existing_count, existing_bytes) =
+            self.states.get(session).map_or((0usize, 0u64), |state| {
+                let mut count = 0usize;
+                let mut bytes = 0u64;
+                for att in &state.attachments {
+                    if Some(att.id) == exclude_attachment_id {
+                        continue;
+                    }
+                    if att.is_image() && att.is_active_for_limits() {
+                        count += 1;
+                        bytes = bytes.saturating_add(att.display_bytes());
+                    }
+                }
+                (count, bytes)
+            });
+        if existing_count + 1 > limits.max_images_per_message {
+            let max = limits.max_images_per_message;
+            let noun = if max == 1 { "image" } else { "images" };
+            return Err(format!("Up to {max} {noun} per message."));
+        }
+        if existing_bytes.saturating_add(source_bytes) > limits.max_message_image_bytes {
+            return Err(format!(
+                "Total images exceed the {} message limit.",
+                format_human_bytes(limits.max_message_image_bytes)
+            ));
+        }
+        Ok(())
+    }
+
+    fn start_attachment_upload(
+        &mut self,
+        session: &SessionKey,
+        attachment_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((attempt, name, source, media_type)) =
+            self.states.get_mut(session).and_then(|state| {
+                let att = state
+                    .attachments
+                    .iter_mut()
+                    .find(|att| att.id == attachment_id)?;
+                att.upload_attempt = att.upload_attempt.saturating_add(1);
+                att.status = DraftAttachmentStatus::Uploading;
+                att.upload_task = None;
+                Some((
+                    att.upload_attempt,
+                    att.name.clone(),
+                    att.source.clone(),
+                    att.media_type.clone(),
+                ))
+            })
+        else {
+            return;
+        };
+
+        if self.connection != ConnectionState::Online {
+            self.finish_attachment_upload(
+                session,
+                attachment_id,
+                attempt,
+                Err(HostConfigError::Offline {
+                    operation: "session/uploadFileBinary",
+                    reason: "Host is offline.".to_owned(),
+                }),
+                cx,
+            );
+            return;
+        }
+
+        #[cfg(test)]
+        let test_task = self.attachment_uploader_override.clone().map(|uploader| {
+            uploader(
+                session.clone(),
+                name.clone(),
+                source.clone(),
+                media_type.clone(),
+                cx,
+            )
+        });
+
+        #[cfg(not(test))]
+        let test_task: Option<Task<Result<UploadedAttachment, HostConfigError>>> = None;
+
+        let upload_task = if let Some(task) = test_task {
+            task
+        } else if let Some(parent) = self.parent.upgrade() {
+            let session_id = session.session_id.clone();
+            parent.update(cx, |workbench, cx| match source {
+                DraftAttachmentSource::Path(path) => {
+                    workbench.upload_session_file_path(session_id, path, Some(name), media_type, cx)
+                }
+                DraftAttachmentSource::Bytes { bytes, media_type } => workbench
+                    .upload_session_file_bytes(session_id, Some(name), media_type, bytes, cx),
+            })
+        } else {
+            self.finish_attachment_upload(
+                session,
+                attachment_id,
+                attempt,
+                Err(HostConfigError::Offline {
+                    operation: "session/uploadFileBinary",
+                    reason: "Workbench is closed.".to_owned(),
+                }),
+                cx,
+            );
+            return;
+        };
+
+        let target_session = session.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let outcome = upload_task.await;
+            let _ = this.update(cx, |composer, cx| {
+                composer.finish_attachment_upload(
+                    &target_session,
+                    attachment_id,
+                    attempt,
+                    outcome,
+                    cx,
+                );
+            });
+        });
+
+        if let Some(state) = self.states.get_mut(session)
+            && let Some(att) = state
+                .attachments
+                .iter_mut()
+                .find(|att| att.id == attachment_id && att.upload_attempt == attempt)
+        {
+            att.upload_task = Some(task);
+        }
+        cx.notify();
+    }
+
+    fn finish_attachment_upload(
+        &mut self,
+        session: &SessionKey,
+        attachment_id: u64,
+        attempt: u64,
+        outcome: Result<UploadedAttachment, HostConfigError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.states.get_mut(session) else {
+            return;
+        };
+        let Some(att) = state
+            .attachments
+            .iter_mut()
+            .find(|att| att.id == attachment_id && att.upload_attempt == attempt)
+        else {
+            return;
+        };
+        att.upload_task = None;
+        match outcome {
+            Ok(uploaded) => {
+                att.status = DraftAttachmentStatus::Ready(uploaded);
+            }
+            Err(error) => {
+                att.status = DraftAttachmentStatus::Failed {
+                    message: format_attachment_upload_error(&error),
+                };
+            }
+        }
+        if &self.session == session {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn retry_attachment_upload(&mut self, attachment_id: u64, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        if self.connection != ConnectionState::Online {
+            if let Some(state) = self.states.get_mut(&session) {
+                state.attachment_feedback =
+                    Some("Host is offline — reconnect to retry upload.".to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        let check = self.states.get(&session).and_then(|state| {
+            let att = state
+                .attachments
+                .iter()
+                .find(|att| att.id == attachment_id)?;
+            att.media_type
+                .as_ref()
+                .map(|mt| (mt.clone(), att.source_bytes))
+        });
+        if let Some((mt, source_bytes)) = check
+            && let Err(err) =
+                self.validate_image_against_limits(&session, &mt, source_bytes, Some(attachment_id))
+        {
+            if let Some(state) = self.states.get_mut(&session) {
+                state.attachment_feedback = Some(err);
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(state) = self.states.get_mut(&session) {
+            state.attachment_feedback = None;
+            state.retryable_submit = None;
+        }
+        self.start_attachment_upload(&session, attachment_id, cx);
+    }
+
+    pub(super) fn remove_draft_attachment(&mut self, attachment_id: u64, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        if let Some(state) = self.states.get_mut(&session) {
+            state.attachments.retain(|att| att.id != attachment_id);
+            state.retryable_submit = None;
+            if state.attachments.is_empty() {
+                state.attachment_feedback = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn dismiss_attachment_feedback(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.states.get_mut(&self.session) {
+            state.attachment_feedback = None;
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_attachment_uploader_for_test(&mut self, uploader: TestAttachmentUploader) {
+        self.attachment_uploader_override = Some(uploader);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_draft_attachment_for_test(
+        &mut self,
+        name: impl Into<String>,
+        media_type: Option<String>,
+        source_bytes: u64,
+        status: DraftAttachmentStatus,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = self.alloc_attachment_id();
+        let name = sanitize_attachment_name(&name.into());
+        let draft = DraftAttachment {
+            id,
+            name,
+            source: DraftAttachmentSource::Bytes {
+                bytes: vec![0u8; usize::try_from(source_bytes.min(64)).unwrap_or(0)],
+                media_type: media_type.clone(),
+            },
+            media_type,
+            source_bytes,
+            preview_image: None,
+            status,
+            upload_attempt: 1,
+            upload_task: None,
+        };
+        if let Some(state) = self.states.get_mut(&self.session) {
+            state.attachments.push(draft);
+        }
+        cx.notify();
+        id
+    }
+
+    #[cfg(test)]
+    pub(super) fn draft_attachments(&self) -> Vec<(u64, String, DraftAttachmentStatus)> {
+        self.states.get(&self.session).map_or_default(|state| {
+            state
+                .attachments
+                .iter()
+                .map(|att| (att.id, att.name.clone(), att.status.clone()))
+                .collect()
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn attachment_feedback(&self) -> Option<&str> {
+        self.states
+            .get(&self.session)
+            .and_then(|state| state.attachment_feedback.as_deref())
     }
 }
 
@@ -3336,6 +4429,8 @@ struct QueueRowView {
     id: String,
     placement: QueuePlacement,
     origin: QueueItemOrigin,
+    host_text: String,
+    attachment_count: Option<usize>,
     dirty: bool,
     remote_conflict: bool,
     saving: bool,
@@ -3452,10 +4547,22 @@ fn render_queue_row_badges(
         QueuePlacement::Queued => None,
     };
     let origin_tag = row.origin.label();
-    if placement_tag.is_none() && origin_tag.is_none() && !row.remote_conflict {
+    if placement_tag.is_none()
+        && origin_tag.is_none()
+        && !row.remote_conflict
+        && row.attachment_count.is_none()
+    {
         return None;
     }
     let row_id = &row.id;
+    let attachment_badge = row.attachment_count.map(|count| {
+        let count = count.max(1);
+        if count == 1 {
+            "1 attachment".to_owned()
+        } else {
+            format!("{count} attachments")
+        }
+    });
     Some(
         div()
             .flex()
@@ -3475,6 +4582,17 @@ fn render_queue_row_badges(
                     .test_support()
                     .child(Label::new(tag))
             }))
+            .children(attachment_badge.map(|badge| {
+                div()
+                    .id(format!("queue-attachments:{row_id}"))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(tokens.metis.status_info)
+                    .child(Icon::new(AssetIconName::Paperclip).xsmall())
+                    .child(Label::new(badge))
+            }))
             .children(row.remote_conflict.then(|| {
                 div()
                     .id(format!("queue-conflict:{row_id}"))
@@ -3484,6 +4602,49 @@ fn render_queue_row_badges(
             }))
             .into_any_element(),
     )
+}
+
+fn render_queue_row_content(
+    row: &QueueRowView,
+    online: bool,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let row_id = &row.id;
+    if row.attachment_count.is_some() {
+        let preview_text = if row.host_text.trim().is_empty() {
+            "Attachment-only message".to_owned()
+        } else {
+            row.host_text.clone()
+        };
+        let preview_color = if row.host_text.trim().is_empty() {
+            tokens.metis.foreground_secondary
+        } else {
+            tokens.projected.foreground
+        };
+        return div()
+            .id(format!("queue-readonly:{row_id}"))
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .px_1p5()
+            .py_1()
+            .text_color(preview_color)
+            .child(Label::new(preview_text))
+            .into_any_element();
+    }
+    div()
+        .id(format!("queue-editor:{row_id}"))
+        .test_support()
+        .flex_1()
+        .min_w_0()
+        .child(
+            Textarea::new(&row.input)
+                .w_full()
+                .bordered(false)
+                .disabled(!online || row.saving),
+        )
+        .into_any_element()
 }
 
 fn render_queue_row(
@@ -3498,6 +4659,7 @@ fn render_queue_row(
     let discard_id = row.id.clone();
     let steer_id = row.id.clone();
     let remove_id = row.id.clone();
+    let has_attachments = row.attachment_count.is_some();
     let show_steer = running && row.placement == QueuePlacement::Queued;
     div()
         .id(format!("queue-item:{row_id}"))
@@ -3516,21 +4678,22 @@ fn render_queue_row(
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(
-                    div()
-                        .id(format!("queue-editor:{row_id}"))
-                        .test_support()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            Textarea::new(&row.input)
-                                .w_full()
-                                .bordered(false)
-                                .disabled(!online || row.saving),
-                        ),
-                )
+                .child(render_queue_row_content(row, online, tokens))
+                .children(has_attachments.then(|| {
+                    Button::new(format!("queue-edit-disabled:{row_id}"))
+                        .ghost()
+                        .small()
+                        .label("Edit")
+                        .accessibility_label("Edit unavailable for queued messages with attachments")
+                        .tooltip(
+                            "Queued messages with attachments cannot be edited; cancel and resend instead.",
+                        )
+                        .min_h(px(ATTACHMENT_ACTION_MIN_HEIGHT))
+                        .min_w(px(ATTACHMENT_ACTION_MIN_HEIGHT))
+                        .disabled(true)
+                }))
                 .children(row.saving.then(|| Label::new("Saving…")))
-                .children((row.dirty || row.remote_conflict).then(|| {
+                .children((!has_attachments && (row.dirty || row.remote_conflict)).then(|| {
                     Button::new(format!("queue-save:{row_id}"))
                         .label(if row.remote_conflict {
                             "Overwrite edit"
@@ -3542,7 +4705,7 @@ fn render_queue_row(
                             this.save_queue_edit(&save_id, cx);
                         }))
                 }))
-                .children((row.dirty || row.remote_conflict).then(|| {
+                .children((!has_attachments && (row.dirty || row.remote_conflict)).then(|| {
                     Button::new(format!("queue-discard:{row_id}"))
                         .label("Discard edit")
                         .disabled(row.saving)
@@ -3570,6 +4733,242 @@ fn render_queue_row(
         .into_any_element()
 }
 
+struct DraftAttachmentChipView {
+    id: u64,
+    name: String,
+    is_image: bool,
+    display_bytes: u64,
+    preview_image: Option<Arc<gpui_kit::Image>>,
+    status: DraftAttachmentStatus,
+}
+
+fn render_attachment_feedback(
+    message: &str,
+    tokens: &ResolvedTokens,
+    cx: &mut Context<Composer>,
+) -> gpui_kit::AnyElement {
+    let bounded = sanitize_attachment_text(message, MAX_ATTACHMENT_ERROR_BYTES);
+    div()
+        .id("composer-attachment-feedback")
+        .test_support()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .bg(tokens.metis.code_surface)
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .text_color(tokens.metis.status_info)
+                .child(Icon::new(IconName::TriangleAlert).xsmall())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_color(tokens.metis.foreground_secondary)
+                        .child(Label::new(bounded)),
+                ),
+        )
+        .child(
+            Button::new("composer-attachment-feedback-dismiss")
+                .ghost()
+                .small()
+                .label("Dismiss")
+                .accessibility_label("Dismiss attachment notice")
+                .min_h(px(ATTACHMENT_ACTION_MIN_HEIGHT))
+                .min_w(px(ATTACHMENT_ACTION_MIN_HEIGHT))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dismiss_attachment_feedback(cx);
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_draft_attachment_leading(
+    chip: &DraftAttachmentChipView,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let type_icon = if chip.is_image {
+        AssetIconName::Image
+    } else {
+        AssetIconName::File
+    };
+    match &chip.status {
+        DraftAttachmentStatus::Uploading => div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .text_color(tokens.metis.status_info)
+            .child(Spinner::new().xsmall())
+            .child(Icon::new(type_icon).xsmall())
+            .into_any_element(),
+        DraftAttachmentStatus::Ready(_) => {
+            if let Some(preview) = chip.preview_image.as_ref() {
+                div()
+                    .flex_none()
+                    .w(px(ATTACHMENT_THUMB_SIZE))
+                    .h(px(ATTACHMENT_THUMB_SIZE))
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .child(
+                        img(Arc::clone(preview))
+                            .w(px(ATTACHMENT_THUMB_SIZE))
+                            .h(px(ATTACHMENT_THUMB_SIZE))
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_none()
+                    .text_color(tokens.metis.foreground_secondary)
+                    .child(Icon::new(type_icon).xsmall())
+                    .into_any_element()
+            }
+        }
+        DraftAttachmentStatus::Failed { .. } => div()
+            .flex_none()
+            .text_color(tokens.metis.status_info)
+            .child(Icon::new(IconName::TriangleAlert).xsmall())
+            .into_any_element(),
+    }
+}
+
+fn render_draft_attachment_chip(
+    chip: &DraftAttachmentChipView,
+    online: bool,
+    tokens: &ResolvedTokens,
+    cx: &mut Context<Composer>,
+) -> gpui_kit::AnyElement {
+    let chip_id = chip.id;
+    let display_name = sanitize_attachment_text(&chip.name, MAX_ATTACHMENT_NAME_DISPLAY_BYTES);
+    let size_text = (chip.display_bytes > 0).then(|| format_human_bytes(chip.display_bytes));
+    let summary_label = match &chip.status {
+        DraftAttachmentStatus::Uploading => format!("{display_name} · Uploading…"),
+        DraftAttachmentStatus::Ready(_) => match size_text {
+            Some(size) => format!("{display_name} · {size}"),
+            None => display_name.clone(),
+        },
+        DraftAttachmentStatus::Failed { .. } => format!("{display_name} · Failed"),
+    };
+    let failed_message = match &chip.status {
+        DraftAttachmentStatus::Failed { message } => Some(sanitize_attachment_text(
+            message,
+            MAX_ATTACHMENT_ERROR_BYTES,
+        )),
+        DraftAttachmentStatus::Uploading | DraftAttachmentStatus::Ready(_) => None,
+    };
+    let retry_name = display_name.clone();
+    let remove_name = display_name;
+    div()
+        .id(format!("composer-attachment:{chip_id}"))
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .bg(tokens.metis.code_surface)
+        .max_w_full()
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .min_w_0()
+                .child(render_draft_attachment_leading(chip, tokens))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_color(tokens.projected.foreground)
+                        .child(Label::new(summary_label)),
+                )
+                .children(failed_message.is_some().then(|| {
+                    Button::new(format!("composer-attachment-retry:{chip_id}"))
+                        .ghost()
+                        .small()
+                        .label("Retry upload")
+                        .accessibility_label(format!("Retry upload for {retry_name}"))
+                        .min_h(px(ATTACHMENT_ACTION_MIN_HEIGHT))
+                        .min_w(px(ATTACHMENT_ACTION_MIN_HEIGHT))
+                        .disabled(!online)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.retry_attachment_upload(chip_id, cx);
+                        }))
+                }))
+                .child(
+                    Button::new(format!("composer-attachment-remove:{chip_id}"))
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(AssetIconName::X).xsmall())
+                        .label("Remove")
+                        .accessibility_label(format!("Remove attachment {remove_name}"))
+                        .tooltip(format!("Remove {remove_name}"))
+                        .min_h(px(ATTACHMENT_ACTION_MIN_HEIGHT))
+                        .min_w(px(ATTACHMENT_ACTION_MIN_HEIGHT))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_draft_attachment(chip_id, cx);
+                        })),
+                ),
+        )
+        .children(failed_message.map(|message| {
+            div()
+                .id(format!("composer-attachment-error:{chip_id}"))
+                .test_support()
+                .min_w_0()
+                .max_w_full()
+                .overflow_hidden()
+                .text_color(tokens.metis.foreground_secondary)
+                .child(Label::new(message))
+        }))
+        .into_any_element()
+}
+
+/// Bounded draft attachment strip inside the Composer card (ADR 0017 / LAY-01:
+/// single `overflow_y_scroll` owner in its own helper, zero nested bordered cards).
+fn render_draft_attachment_strip(
+    chips: &[DraftAttachmentChipView],
+    online: bool,
+    max_height: f32,
+    scroll: &ScrollHandle,
+    tokens: &ResolvedTokens,
+    cx: &mut Context<Composer>,
+) -> Option<gpui_kit::AnyElement> {
+    if chips.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .id("composer-attachments")
+            .test_support()
+            .max_h(px(max_height))
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .gap_1p5()
+            .w_full()
+            .children(
+                chips
+                    .iter()
+                    .map(|chip| render_draft_attachment_chip(chip, online, tokens, cx)),
+            )
+            .into_any_element(),
+    )
+}
+
 impl Render for Composer {
     #[allow(clippy::too_many_lines)] // The single native Composer surface stays together.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3586,6 +4985,32 @@ impl Render for Composer {
         };
         let input = state.input.clone();
         let queue_scroll = state.queue_scroll.clone();
+        let attachment_scroll = state.attachment_scroll.clone();
+        let attachment_feedback = state.attachment_feedback.clone();
+        let draft_attachment_chips: Vec<DraftAttachmentChipView> = state
+            .attachments
+            .iter()
+            .map(|att| DraftAttachmentChipView {
+                id: att.id,
+                name: att.name.clone(),
+                is_image: att.is_image(),
+                display_bytes: att.display_bytes(),
+                preview_image: att.preview_image.clone(),
+                status: att.status.clone(),
+            })
+            .collect();
+        let has_uploading_attachments = state
+            .attachments
+            .iter()
+            .any(|att| matches!(att.status, DraftAttachmentStatus::Uploading));
+        let has_failed_attachments = state
+            .attachments
+            .iter()
+            .any(|att| matches!(att.status, DraftAttachmentStatus::Failed { .. }));
+        let has_ready_attachments = state
+            .attachments
+            .iter()
+            .any(|att| matches!(att.status, DraftAttachmentStatus::Ready(_)));
         let slash_popover_scroll = state.slash_popover_scroll.clone();
         let slash_selected_index = state.slash_selected_index;
         let slash_feedback = state.slash_feedback.clone();
@@ -3596,12 +5021,20 @@ impl Render for Composer {
         let selection = self.current_selection();
         let decision_pending = self.has_blocking_approval() || self.has_blocking_question();
         let action_kind = action_kind(self.execution, decision_pending);
-        let action = primary_action(
+        let attachment_readiness = if has_uploading_attachments || has_failed_attachments {
+            DraftAttachmentReadiness::Blocking
+        } else if has_ready_attachments {
+            DraftAttachmentReadiness::Ready
+        } else {
+            DraftAttachmentReadiness::None
+        };
+        let action = primary_action_with_attachments(
             self.connection,
             self.execution,
             decision_pending,
             selection.is_some(),
             &draft,
+            attachment_readiness,
         );
         let online = self.connection == ConnectionState::Online;
         let submit_disabled = if is_slash_draft {
@@ -3613,7 +5046,9 @@ impl Render for Composer {
             && self.execution == ExecutionState::Running
             && online
             && selection.is_some()
-            && !draft.trim().is_empty()
+            && (!draft.trim().is_empty() || has_ready_attachments)
+            && !has_uploading_attachments
+            && !has_failed_attachments
             && state.pending_submit.is_none()
             && !self.prompt_pending;
         let preferred = self.preferred_selection().cloned();
@@ -3652,6 +5087,16 @@ impl Render for Composer {
         );
         let queue_max_height = (body_cap - COMPOSER_CARD_RESERVE_HEIGHT)
             .clamp(QUEUE_LIST_MIN_HEIGHT, QUEUE_LIST_MAX_HEIGHT);
+        let has_draft_attachments = !draft_attachment_chips.is_empty();
+        let tight_attachment_budget = has_draft_attachments
+            && has_approval_dock
+            && (body_cap - COMPOSER_CARD_RESERVE_HEIGHT) < ATTACHMENT_STRIP_MAX_HEIGHT;
+        let attachment_strip_max_height = if tight_attachment_budget {
+            ATTACHMENT_STRIP_COMPACT_HEIGHT
+        } else {
+            (body_cap - COMPOSER_CARD_RESERVE_HEIGHT)
+                .clamp(ATTACHMENT_STRIP_MIN_HEIGHT, ATTACHMENT_STRIP_MAX_HEIGHT)
+        };
         let command_popover_max_height = (body_cap - COMPOSER_CARD_RESERVE_HEIGHT)
             .clamp(COMMAND_POPOVER_MIN_HEIGHT, COMMAND_POPOVER_MAX_HEIGHT);
         let active_slash_trigger = self.active_slash_trigger(&draft);
@@ -3702,6 +5147,8 @@ impl Render for Composer {
                 id: row.id.clone(),
                 placement: row.placement,
                 origin: self.origin_for(row.rpc_id.as_deref()),
+                host_text: row.host_text.clone(),
+                attachment_count: row.has_attachments.then_some(row.attachment_count),
                 dirty: row.is_dirty(cx),
                 remote_conflict: row.remote_conflict,
                 saving: row.pending_edit_text.is_some(),
@@ -3815,16 +5262,34 @@ impl Render for Composer {
             })
         });
 
+        let attachment_feedback_banner = attachment_feedback
+            .as_deref()
+            .map(|msg| render_attachment_feedback(msg, &tokens, cx));
+        let attachment_strip = render_draft_attachment_strip(
+            &draft_attachment_chips,
+            online,
+            attachment_strip_max_height,
+            &attachment_scroll,
+            &tokens,
+            cx,
+        );
+        let composer_paste_owner = cx.weak_entity();
+        let drop_ring = tokens.projected.ring;
+        let drop_bg = tokens.metis.code_surface;
+
         div()
             .id("session-composer")
             .test_support()
             .flex()
             .flex_col()
             .w_full()
-            .gap_2()
-            .py_2()
+            .when(tight_attachment_budget, |root| root.gap_1().py_1())
+            .when(!tight_attachment_budget, |root| root.gap_2().py_2())
             .text_color(tokens.projected.foreground)
             .text_size(tokens.metis.metadata_font_size)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.handle_external_paths_drop(paths, cx);
+            }))
             .on_action(cx.listener(|this, action: &SelectModel, _, cx| {
                 if action.session == this.session && action.generation == this.generation {
                     this.select_model(&action.route, cx);
@@ -4006,15 +5471,30 @@ impl Render for Composer {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .p_2()
+                            .when(tight_attachment_budget, gpui_kit::Styled::p_1p5)
+                            .when(!tight_attachment_budget, gpui_kit::Styled::p_2)
                             .rounded_md()
                             .border_1()
                             .border_color(tokens.projected.border)
                             .bg(tokens.projected.popover)
+                            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                                if online {
+                                    style.border_color(drop_ring).bg(drop_bg)
+                                } else {
+                                    style
+                                }
+                            })
+                            .children(attachment_feedback_banner)
+                            .children(attachment_strip)
                             .child(
                                 div()
                                     .id("composer-editor")
                                     .test_support()
+                                    .when(tight_attachment_budget, |editor| {
+                                        editor
+                                            .max_h(px(COMPOSER_EDITOR_COMPACT_HEIGHT))
+                                            .overflow_hidden()
+                                    })
                                     .when(slash_tab_completable, |editor| {
                                         editor.key_context(SLASH_POPOVER_CONTEXT)
                                     })
@@ -4059,15 +5539,45 @@ impl Render for Composer {
                                         },
                                     ))
                                     .capture_key_down(cx.listener(Self::handle_editor_key_down))
-                                    .child(Textarea::new(&input).w_full().bordered(false)),
+                                    .child(
+                                        Textarea::new(&input).w_full().bordered(false).on_paste(
+                                            move |item, _, cx| {
+                                                composer_paste_owner
+                                                    .update(cx, |composer, cx| {
+                                                        composer.handle_clipboard_paste(item, cx)
+                                                    })
+                                                    .unwrap_or(false)
+                                            },
+                                        ),
+                                    ),
                             )
                             .child(
                                 div()
                                     .id("composer-toolbar")
                                     .test_support()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_x_2()
+                                    .gap_y_1()
+                                    .child(
+                                        Button::new("composer-attach")
+                                            .ghost()
+                                            .small()
+                                            .accessibility_label("Attach file…")
+                                            .tooltip(if online {
+                                                "Attach files or images…"
+                                            } else {
+                                                "Host is offline — reconnect to attach files."
+                                            })
+                                            .min_h(px(ATTACHMENT_ACTION_MIN_HEIGHT))
+                                            .min_w(px(ATTACHMENT_ACTION_MIN_HEIGHT))
+                                            .disabled(!online)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_file_picker(window, cx);
+                                            }))
+                                            .child(Icon::new(AssetIconName::Paperclip).xsmall()),
+                                    )
                                     .children(self.permission.is_visible().then(|| {
                                         PermissionPresetControl {
                                             permission: self.permission.clone(),
@@ -4115,6 +5625,7 @@ impl Render for Composer {
                                                     ComposerAction::Queue => "Queue",
                                                 }
                                             })
+                                            .loading(!is_slash_draft && has_uploading_attachments)
                                             .disabled(submit_disabled)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.submit(window, cx);
@@ -4934,6 +6445,14 @@ pub(super) fn action_kind(execution: ExecutionState, approval_pending: bool) -> 
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DraftAttachmentReadiness {
+    None,
+    Ready,
+    Blocking,
+}
+
+#[cfg(test)]
 pub(super) fn primary_action(
     connection: ConnectionState,
     execution: ExecutionState,
@@ -4941,11 +6460,132 @@ pub(super) fn primary_action(
     model_available: bool,
     draft: &str,
 ) -> Option<ComposerAction> {
-    if connection == ConnectionState::Offline || !model_available || draft.trim().is_empty() {
+    primary_action_with_attachments(
+        connection,
+        execution,
+        approval_pending,
+        model_available,
+        draft,
+        DraftAttachmentReadiness::None,
+    )
+}
+
+fn primary_action_with_attachments(
+    connection: ConnectionState,
+    execution: ExecutionState,
+    approval_pending: bool,
+    model_available: bool,
+    draft: &str,
+    attachments: DraftAttachmentReadiness,
+) -> Option<ComposerAction> {
+    if connection == ConnectionState::Offline
+        || !model_available
+        || attachments == DraftAttachmentReadiness::Blocking
+        || (draft.trim().is_empty() && attachments == DraftAttachmentReadiness::None)
+    {
         return None;
     }
     let action = action_kind(execution, approval_pending);
     (action == ComposerAction::Queue || execution.is_idle()).then_some(action)
+}
+
+fn stats_focus_handles(cx: &mut Context<Composer>) -> BTreeMap<StatsDomain, FocusHandle> {
+    [
+        StatsDomain::Activity,
+        StatsDomain::Usage,
+        StatsDomain::Context,
+    ]
+    .into_iter()
+    .map(|domain| (domain, cx.focus_handle()))
+    .collect()
+}
+
+fn parse_slash_command_name(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix('/')?;
+    let name = rest.split_whitespace().next()?;
+    (!name.is_empty()).then_some(name)
+}
+
+fn detect_image_media_type_from_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn clipboard_image_media_type_and_ext(format: ImageFormat) -> Option<(&'static str, &'static str)> {
+    match format {
+        ImageFormat::Png => Some(("image/png", "png")),
+        ImageFormat::Jpeg => Some(("image/jpeg", "jpg")),
+        ImageFormat::Webp => Some(("image/webp", "webp")),
+        ImageFormat::Gif => Some(("image/gif", "gif")),
+        _ => None,
+    }
+}
+
+fn is_bidi_or_format_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn sanitize_attachment_text(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control() && !is_bidi_or_format_control(*ch))
+        .collect();
+    truncate_utf8(&collapse_whitespace(&cleaned), max_bytes)
+}
+
+fn sanitize_attachment_name(raw: &str) -> String {
+    let cleaned = sanitize_attachment_text(raw, 128);
+    if cleaned.is_empty() {
+        "attachment".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+#[allow(clippy::cast_precision_loss)] // Human-readable KB/MB display does not require exact 53-bit precision.
+fn format_human_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes < KIB {
+        format!("{bytes} B")
+    } else if bytes < MIB {
+        if bytes.is_multiple_of(KIB) {
+            format!("{} KB", bytes / KIB)
+        } else {
+            format!("{:.1} KB", bytes as f64 / KIB as f64)
+        }
+    } else if bytes.is_multiple_of(MIB) {
+        format!("{} MB", bytes / MIB)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MIB as f64)
+    }
+}
+
+fn format_attachment_upload_error(error: &HostConfigError) -> String {
+    if let Some(reason) = error.attachment_error_reason() {
+        return attachment_error_copy(&reason);
+    }
+    if error.is_offline() {
+        return "Host is offline — reconnect and retry upload.".to_owned();
+    }
+    sanitize_attachment_text(
+        &format!("Upload failed: {error}"),
+        MAX_ATTACHMENT_ERROR_BYTES,
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

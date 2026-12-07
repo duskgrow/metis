@@ -258,6 +258,7 @@ fn slash_command_workbench_intent_routing_risky_permission_dialog_and_completion
         &[SessionIntent::ExecuteSlashCommand {
             session: key.clone(),
             line: "/compact keep 2".to_owned(),
+            attachments: Vec::new(),
         }]
     );
 
@@ -1277,6 +1278,8 @@ fn queue_remove_sends_host_intent_and_preserves_other_sessions(cx: &mut TestAppC
         vec![QueueItemProjection {
             id: "q1".to_owned(),
             text: "第二个 Session 的 Queue".to_owned(),
+            has_attachments: false,
+            attachment_count: 0,
         }]
     );
     cx.update(|window, _| {
@@ -1843,6 +1846,7 @@ fn reconnect_snapshots_preserve_a_nonzero_reading_anchor(cx: &mut TestAppContext
         .map(|index| TimelineItem::User {
             id: format!("history-{index}"),
             text: format!("历史消息 {index}").into(),
+            attachments: Vec::new(),
         })
         .chain(items.iter().cloned())
         .collect();
@@ -1873,6 +1877,7 @@ fn reconnect_snapshots_preserve_a_nonzero_reading_anchor(cx: &mut TestAppContext
         TimelineItem::User {
             id: "added-during-reconnect".to_owned(),
             text: "断线期间的新消息".into(),
+            attachments: Vec::new(),
         },
     );
     Rc::make_mut(&mut reconnected.sessions[0].turns)[0].start += 1;
@@ -1893,6 +1898,7 @@ fn reconnect_snapshots_preserve_a_nonzero_reading_anchor(cx: &mut TestAppContext
     items.push(TimelineItem::User {
         id: "appended-during-second-reconnect".to_owned(),
         text: "等量滑动窗口的新消息".into(),
+        attachments: Vec::new(),
     });
     Rc::make_mut(&mut sliding.sessions[0].turns)[0].start -= 1;
     replace(&mut cx, &view, sliding);
@@ -1908,6 +1914,7 @@ fn two_turn_preview() -> WorkbenchProjection {
     items.push(TimelineItem::User {
         id: "user-2".to_owned(),
         text: "第二条消息".into(),
+        attachments: Vec::new(),
     });
     items.push(TimelineItem::Model {
         id: "model-2".to_owned(),
@@ -2147,6 +2154,8 @@ fn approval_dock_stays_visible_while_the_queue_scrolls(cx: &mut TestAppContext) 
         .map(|index| QueueItemProjection {
             id: format!("q{index}"),
             text: format!("排队消息 {index}"),
+            has_attachments: false,
+            attachment_count: 0,
         })
         .collect();
     let (handle, view, intents) = open_preview(cx, projection);
@@ -2451,6 +2460,7 @@ fn approval_source_reveals_offscreen_tool_and_restores_its_logical_focus(cx: &mu
         .map(|index| TimelineItem::User {
             id: format!("history-{index}"),
             text: format!("历史消息 {index}").into(),
+            attachments: Vec::new(),
         })
         .collect::<Vec<_>>();
     Rc::make_mut(&mut projection.sessions[0].items).splice(0..0, history);
@@ -2972,6 +2982,7 @@ fn session_theme_switch_preserves_draft_selection_scroll_focus_and_entities(
         .map(|index| TimelineItem::User {
             id: format!("history-{index}"),
             text: format!("历史消息 {index} · a long reading row").into(),
+            attachments: Vec::new(),
         })
         .collect::<Vec<_>>();
     Rc::make_mut(&mut projection.sessions[0].items).splice(0..0, extra);
@@ -11870,6 +11881,7 @@ fn slash_command_popover_discovery_filtering_navigation_tab_click_and_escape(
         &[SessionIntent::ExecuteSlashCommand {
             session: key,
             line: "/compact".to_owned(),
+            attachments: Vec::new(),
         }]
     );
     intents.borrow_mut().clear();
@@ -11959,6 +11971,7 @@ fn slash_command_submit_independent_of_model_selection_and_draft_settlement(
         &[SessionIntent::ExecuteSlashCommand {
             session: key.clone(),
             line: "/compact".to_owned(),
+            attachments: Vec::new(),
         }]
     );
     // Draft stays intact until Host confirms settlement.
@@ -12058,6 +12071,7 @@ fn slash_command_submit_independent_of_model_selection_and_draft_settlement(
             &[SessionIntent::ExecuteSlashCommand {
                 session: key.clone(),
                 line: line.to_owned(),
+                attachments: Vec::new(),
             }],
             "slash line {line:?} must route to ExecuteSlashCommand, never SessionIntent::Send"
         );
@@ -12483,6 +12497,7 @@ fn slash_command_timeline_renders_running_success_collapsible_and_error_states(
         TimelineItem::User {
             id: "u-1".to_owned(),
             text: "First turn prompt".into(),
+            attachments: Vec::new(),
         },
         TimelineItem::Model {
             id: "m-1".to_owned(),
@@ -12541,6 +12556,7 @@ fn slash_command_timeline_renders_running_success_collapsible_and_error_states(
         TimelineItem::User {
             id: "u-2".to_owned(),
             text: "Second turn prompt".into(),
+            attachments: Vec::new(),
         },
         TimelineItem::Model {
             id: "m-2".to_owned(),
@@ -12732,6 +12748,7 @@ fn compaction_timeline_renders_all_states_summary_disclosure_and_older_backfill(
         TimelineItem::User {
             id: "u-pre-1".to_owned(),
             text: "Pre-compaction prompt stays visible".into(),
+            attachments: Vec::new(),
         },
         TimelineItem::Model {
             id: "m-pre-1".to_owned(),
@@ -12785,6 +12802,7 @@ fn compaction_timeline_renders_all_states_summary_disclosure_and_older_backfill(
         TimelineItem::User {
             id: "u-post-1".to_owned(),
             text: "Post-compaction prompt".into(),
+            attachments: Vec::new(),
         },
         TimelineItem::Model {
             id: "m-post-1".to_owned(),
@@ -12961,6 +12979,7 @@ fn compaction_timeline_renders_all_states_summary_disclosure_and_older_backfill(
         tall_items.push(TimelineItem::User {
             id: format!("u-post-{idx}"),
             text: format!("Post-compaction message {idx}").into(),
+            attachments: Vec::new(),
         });
     }
     tall.sessions[0].items = Rc::new(tall_items);
@@ -12994,6 +13013,7 @@ fn compaction_timeline_renders_all_states_summary_disclosure_and_older_backfill(
         .map(|idx| TimelineItem::User {
             id: format!("u-older-{idx}"),
             text: format!("Earlier pre-compaction message {idx}").into(),
+            attachments: Vec::new(),
         })
         .collect::<Vec<_>>();
     combined.push(TimelineItem::Compaction(CompactionProjection {
@@ -13010,6 +13030,7 @@ fn compaction_timeline_renders_all_states_summary_disclosure_and_older_backfill(
         combined.push(TimelineItem::User {
             id: format!("u-post-{idx}"),
             text: format!("Post-compaction message {idx}").into(),
+            attachments: Vec::new(),
         });
     }
     backfilled.sessions[0].items = Rc::new(combined);
@@ -13106,6 +13127,1327 @@ fn compaction_timeline_renders_all_states_summary_disclosure_and_older_backfill(
             Some("Show summary")
         );
     });
+}
+
+fn sample_uploaded_file(
+    receipt_id: &str,
+    name: &str,
+    bytes: u64,
+) -> metis::client::UploadedAttachment {
+    metis::client::UploadedAttachment::File(metis::client::UploadedFileReceipt {
+        receipt_id: receipt_id.to_owned(),
+        file: FileAttachmentRef {
+            attachment_id: format!("att-{receipt_id}"),
+            name: name.to_owned(),
+            bytes,
+        },
+    })
+}
+
+fn sample_uploaded_image(
+    receipt_id: &str,
+    name: &str,
+    bytes: u64,
+) -> metis::client::UploadedAttachment {
+    metis::client::UploadedAttachment::Image(metis::client::UploadedImageReceipt {
+        receipt_id: receipt_id.to_owned(),
+        image: ImageAttachmentRef {
+            attachment_id: format!("att-{receipt_id}"),
+            media_type: "image/png".to_owned(),
+            bytes,
+            width: 16,
+            height: 16,
+            name: Some(name.to_owned()),
+            original_dimensions: None,
+        },
+    })
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn attachment_composer_draft_strip_states_retry_remove_and_limits(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+
+    use gpui_kit::{ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat, Task};
+    use metis::{
+        client::{AttachmentErrorReason, ClientError, ImageLimitsProjection, UploadedAttachment},
+        session_transport::HostConfigError,
+    };
+
+    use super::composer::{DraftAttachmentStatus, TestAttachmentUploader};
+
+    let mut projection = preview();
+    projection.sessions[0].image_limits = Some(ImageLimitsProjection {
+        media_types: vec!["image/png".to_owned(), "image/jpeg".to_owned()],
+        max_image_bytes: 1_024,
+        max_images_per_message: 2,
+        max_message_image_bytes: 1_500,
+        max_image_pixels: 4_000_000,
+        max_image_dimension: 4_096,
+    });
+    let (handle, view, _intents) = open_preview_at(cx, projection.clone(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("Composer");
+
+    // 1. Async uploading state + Remove cancels/ignores late completion.
+    let (pending_tx, pending_rx) =
+        tokio::sync::oneshot::channel::<Result<UploadedAttachment, HostConfigError>>();
+    let pending_rx = RefCell::new(Some(pending_rx));
+    let fail_once = Rc::new(Cell::new(true));
+    let fail_once_clone = Rc::clone(&fail_once);
+    let uploader: TestAttachmentUploader =
+        Rc::new(move |_session, name, _source, media_type, cx| {
+            if name == "slow-report.txt"
+                && let Some(rx) = pending_rx.borrow_mut().take()
+            {
+                return cx.background_executor().spawn(async move {
+                    rx.await.unwrap_or_else(|_| {
+                        Err(HostConfigError::Offline {
+                            operation: "session/uploadFileBinary",
+                            reason: "channel dropped".to_owned(),
+                        })
+                    })
+                });
+            }
+            if name == "flaky.png" && fail_once_clone.replace(false) {
+                return Task::ready(Err(HostConfigError::Client {
+                    operation: "session/uploadFileBinary",
+                    source: Box::new(ClientError::Remote {
+                        code: "session/attachment-invalid".to_owned(),
+                        message: "too many pixels".to_owned(),
+                        details: serde_json::json!({ "reason": "IMAGE_TOO_MANY_PIXELS" }),
+                    }),
+                }));
+            }
+            let uploaded = if media_type.is_some() {
+                sample_uploaded_image(&format!("rcpt-{name}"), &name, 600)
+            } else {
+                sample_uploaded_file(&format!("rcpt-{name}"), &name, 256)
+            };
+            Task::ready(Ok(uploaded))
+        });
+    composer.update(&mut cx, |composer, _| {
+        composer.set_attachment_uploader_for_test(uploader);
+    });
+
+    let slow_id = composer.update(&mut cx, |composer, cx| {
+        composer
+            .attach_bytes("slow-report.txt", vec![b'a'; 128], None, cx)
+            .expect("slow attachment created")
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("composer-attachments").visible());
+        assert!(
+            window
+                .find(format!("composer-attachment:{slow_id}"))
+                .visible()
+        );
+        let texts = texts_within(window, &format!("composer-attachment:{slow_id}")).join(" ");
+        assert!(
+            texts.contains("Uploading…"),
+            "uploading chip should render non-color Uploading… cue: {texts:?}"
+        );
+        let remove_bounds = window
+            .find(format!("composer-attachment-remove:{slow_id}"))
+            .bounds();
+        assert!(
+            remove_bounds.size.width >= px(24.) && remove_bounds.size.height >= px(24.),
+            "Remove button below 24x24: {remove_bounds:?}"
+        );
+    });
+
+    // Click Remove while uploading, then resolve the late channel and ensure it is ignored.
+    cx.update(|window, cx| {
+        window.click(format!("composer-attachment-remove:{slow_id}"), cx);
+    });
+    settle(&mut cx);
+    let _ = pending_tx.send(Ok(sample_uploaded_file(
+        "rcpt-late",
+        "slow-report.txt",
+        128,
+    )));
+    settle(&mut cx);
+    assert!(
+        composer.read_with(&cx, |composer, _| composer.draft_attachments().is_empty()),
+        "removed uploading attachment must stay removed even if late upload resolves"
+    );
+
+    // 2. Failed upload shows reason + Retry upload button (>= 24x24); clicking Retry succeeds.
+    let flaky_id = composer.update(&mut cx, |composer, cx| {
+        composer
+            .attach_bytes(
+                "flaky.png",
+                vec![1u8; 600],
+                Some("image/png".to_owned()),
+                cx,
+            )
+            .expect("flaky image accepted")
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(
+            window
+                .find(format!("composer-attachment-error:{flaky_id}"))
+                .visible()
+        );
+        let err_text =
+            texts_within(window, &format!("composer-attachment-error:{flaky_id}")).join(" ");
+        assert!(
+            err_text.contains("too many pixels"),
+            "failed chip should map IMAGE_TOO_MANY_PIXELS copy: {err_text:?}"
+        );
+        let retry_btn = window.find(format!("composer-attachment-retry:{flaky_id}"));
+        let retry_bounds = retry_btn.bounds();
+        assert!(
+            retry_bounds.size.width >= px(24.) && retry_bounds.size.height >= px(24.),
+            "Retry button below 24x24: {retry_bounds:?}"
+        );
+        window.click(format!("composer-attachment-retry:{flaky_id}"), cx);
+    });
+    settle(&mut cx);
+    assert!(matches!(
+        composer.read_with(&cx, |c, _| c.draft_attachments()),
+        ref list if list.len() == 1 && matches!(list[0].2, DraftAttachmentStatus::Ready(_))
+    ));
+
+    // 3. Clipboard paste: plain text returns false; image attaches; unsupported image MIME rejected.
+    let text_handled = composer.update(&mut cx, |composer, cx| {
+        composer.handle_clipboard_paste(&ClipboardItem::new_string("plain text".to_owned()), cx)
+    });
+    assert!(
+        !text_handled,
+        "plain text paste must pass through to Textarea"
+    );
+
+    let svg_clip_rejected = composer.update(&mut cx, |composer, cx| {
+        composer
+            .attach_clipboard_image(&Image::from_bytes(ImageFormat::Svg, b"<svg/>".to_vec()), cx)
+    });
+    assert!(svg_clip_rejected.is_none());
+    assert!(
+        composer
+            .read_with(&cx, |c, _| c.attachment_feedback().map(str::to_owned))
+            .is_some_and(|msg| msg.contains("Unsupported image format"))
+    );
+
+    let svg_rejected = composer.update(&mut cx, |composer, cx| {
+        composer.attach_bytes(
+            "icon.svg",
+            b"<svg></svg>".to_vec(),
+            Some("image/svg+xml".to_owned()),
+            cx,
+        )
+    });
+    assert!(svg_rejected.is_none());
+    assert!(
+        composer
+            .read_with(&cx, |c, _| c.attachment_feedback().map(str::to_owned))
+            .is_some_and(|msg| msg.contains("Unsupported image format"))
+    );
+
+    // 4. `imageLimits` pre-flight rejections: single-image limit, total-bytes limit, image-count limit.
+    let oversized = composer.update(&mut cx, |composer, cx| {
+        composer.attach_bytes(
+            "huge.png",
+            vec![2u8; 2_048],
+            Some("image/png".to_owned()),
+            cx,
+        )
+    });
+    assert!(oversized.is_none());
+    assert_eq!(
+        composer.read_with(&cx, |c, _| c.attachment_feedback().map(str::to_owned)),
+        Some("Image exceeds the 1 KB limit.".to_owned())
+    );
+
+    // Existing image is 600B; adding 1000B exceeds 1500B total message limit.
+    let exceeds_total = composer.update(&mut cx, |composer, cx| {
+        composer.attach_bytes(
+            "second-big.png",
+            vec![3u8; 1_000],
+            Some("image/png".to_owned()),
+            cx,
+        )
+    });
+    assert!(exceeds_total.is_none());
+    assert_eq!(
+        composer.read_with(&cx, |c, _| c.attachment_feedback().map(str::to_owned)),
+        Some("Total images exceed the 1.5 KB message limit.".to_owned())
+    );
+
+    // Pasting a 200B PNG via clipboard succeeds (count becomes 2, total 800B <= 1500B).
+    let pasted_img = Image::from_bytes(ImageFormat::Png, vec![4u8; 200]);
+    let pasted_item = ClipboardItem {
+        entries: vec![ClipboardEntry::Image(pasted_img)],
+    };
+    let paste_handled = composer.update(&mut cx, |composer, cx| {
+        composer.handle_clipboard_paste(&pasted_item, cx)
+    });
+    assert!(paste_handled);
+    settle(&mut cx);
+    assert_eq!(
+        composer.read_with(&cx, |c, _| c.draft_attachments().len()),
+        2
+    );
+
+    // Adding a 3rd small image hits `max_images_per_message = 2`.
+    let third_img = composer.update(&mut cx, |composer, cx| {
+        composer.attach_bytes(
+            "third.png",
+            vec![5u8; 100],
+            Some("image/png".to_owned()),
+            cx,
+        )
+    });
+    assert!(third_img.is_none());
+    assert_eq!(
+        composer.read_with(&cx, |c, _| c.attachment_feedback().map(str::to_owned)),
+        Some("Up to 2 images per message.".to_owned())
+    );
+
+    // 5. ExternalPaths drop rejects directories cleanly while accepting regular files.
+    let temp_dir =
+        std::env::temp_dir().join(format!("metis-composer-attach-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("create temp test dir");
+    let file_path = temp_dir.join("notes.txt");
+    std::fs::write(&file_path, b"hello attachment").expect("write temp file");
+
+    composer.update(&mut cx, |composer, cx| {
+        composer.handle_external_paths_drop(&ExternalPaths(vec![temp_dir.clone()].into()), cx);
+    });
+    settle(&mut cx);
+    assert!(
+        composer
+            .read_with(&cx, |c, _| c.attachment_feedback().map(str::to_owned))
+            .is_some_and(|msg| msg.contains("Folders cannot be attached"))
+    );
+
+    let file_id = composer.update(&mut cx, |composer, cx| {
+        composer.attach_file_path(file_path.clone(), cx)
+    });
+    assert!(file_id.is_some());
+    settle(&mut cx);
+    assert_eq!(
+        composer.read_with(&cx, |c, _| c.draft_attachments().len()),
+        3
+    );
+
+    // 6. `FILE_NOT_STAGED` notice keeps draft attachments intact and marks Ready items retryable.
+    let not_staged_msg =
+        super::host_bridge::attachment_error_copy(&AttachmentErrorReason::FileNotStaged);
+    composer.update(&mut cx, |composer, cx| {
+        composer.show_notices(&[not_staged_msg], cx);
+    });
+    settle(&mut cx);
+    let after_expired = composer.read_with(&cx, |c, _| c.draft_attachments());
+    assert_eq!(after_expired.len(), 3);
+    assert!(
+        after_expired
+            .iter()
+            .all(|(_, _, status)| matches!(status, DraftAttachmentStatus::Failed { .. })),
+        "FILE_NOT_STAGED must keep attachments and mark Ready items retryable: {after_expired:?}"
+    );
+
+    // 7. Session draft isolation: switching to Session two hides Session one's attachments.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.open_session(session("two"), window, cx));
+    });
+    settle(&mut cx);
+    assert!(composer.read_with(&cx, |c, _| c.draft_attachments().is_empty()));
+    cx.update(|window, _| {
+        assert!(window.try_find("composer-attachments").is_none());
+    });
+    let s2_id = composer.update(&mut cx, |composer, cx| {
+        composer.attach_bytes("session-two.txt", b"s2".to_vec(), None, cx)
+    });
+    assert!(s2_id.is_some());
+    settle(&mut cx);
+    assert_eq!(
+        composer.read_with(&cx, |c, _| c.draft_attachments().len()),
+        1
+    );
+
+    // Switching back to Session one restores its 3 draft attachments intact.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.open_session(session("one"), window, cx));
+    });
+    settle(&mut cx);
+    assert_eq!(
+        composer.read_with(&cx, |c, _| c.draft_attachments().len()),
+        3
+    );
+
+    // 8. Offline disables the Attach file… button cleanly.
+    let mut offline = projection;
+    offline.sessions[0].connection = ConnectionState::Offline;
+    replace(&mut cx, &view, offline);
+    cx.update(|window, _| {
+        assert_eq!(window.find("composer-attach").disabled(), Some(true));
+    });
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn attachment_composer_submit_attachment_only_and_slash_command_gate(cx: &mut TestAppContext) {
+    use metis::client::{
+        CommandDescriptor, CommandInputDescriptor, CommandSubmitAttachment, PromptMode, PromptPart,
+    };
+
+    use super::composer::DraftAttachmentStatus;
+
+    let commands = Rc::new(vec![
+        CommandDescriptor {
+            definition_id: Some("builtin:compact".to_owned()),
+            name: "compact".to_owned(),
+            description: "Compact conversation history".to_owned(),
+            input: Some(CommandInputDescriptor {
+                hint: "<focus>".to_owned(),
+                attachments: false,
+            }),
+        },
+        CommandDescriptor {
+            definition_id: Some("builtin:goal".to_owned()),
+            name: "goal".to_owned(),
+            description: "Set session goal with optional files".to_owned(),
+            input: Some(CommandInputDescriptor {
+                hint: "<goal>".to_owned(),
+                attachments: true,
+            }),
+        },
+    ]);
+    let initial = preview_with_slash_commands(SessionCommandState {
+        catalog: CommandCatalogState::Ready(commands),
+        in_flight: Vec::new(),
+    });
+    let (handle, view, intents) = open_preview_at(cx, initial, 1440., 900.);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    let key = session("one");
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("Composer");
+    let draft_input = input(&view, &cx);
+
+    // 1. Uploading attachment blocks submit and shows honest feedback.
+    let uploading_id = composer.update(&mut cx, |composer, cx| {
+        composer.set_draft_attachment_for_test(
+            "pending.png",
+            Some("image/png".to_owned()),
+            512,
+            DraftAttachmentStatus::Uploading,
+            cx,
+        )
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(window.find("composer-submit").disabled(), Some(true));
+        composer.update(cx, |composer, cx| composer.submit(window, cx));
+    });
+    settle(&mut cx);
+    assert!(intents.borrow().is_empty());
+    assert_eq!(
+        composer.read_with(&cx, |c, _| c.feedback()),
+        Some("Wait for attachments to finish uploading.".to_owned())
+    );
+    composer.update(&mut cx, |composer, cx| {
+        composer.remove_draft_attachment(uploading_id, cx);
+    });
+    settle(&mut cx);
+
+    // 2. Failed attachment blocks submit with recovery guidance.
+    let failed_id = composer.update(&mut cx, |composer, cx| {
+        composer.set_draft_attachment_for_test(
+            "broken.png",
+            Some("image/png".to_owned()),
+            512,
+            DraftAttachmentStatus::Failed {
+                message: "Upload failed".to_owned(),
+            },
+            cx,
+        )
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(window.find("composer-submit").disabled(), Some(true));
+        composer.update(cx, |composer, cx| composer.submit(window, cx));
+    });
+    settle(&mut cx);
+    assert!(intents.borrow().is_empty());
+    assert_eq!(
+        composer.read_with(&cx, |c, _| c.feedback()),
+        Some("Retry or remove failed attachments before sending.".to_owned())
+    );
+    composer.update(&mut cx, |composer, cx| {
+        composer.remove_draft_attachment(failed_id, cx);
+    });
+    settle(&mut cx);
+
+    // 3. Attachment-only submit (empty text + Ready attachment) enables Send, emits SendParts,
+    //    and clears draft attachments on Recorded.
+    composer.update(&mut cx, |composer, cx| {
+        composer.set_draft_attachment_for_test(
+            "diagram.png",
+            Some("image/png".to_owned()),
+            1_024,
+            DraftAttachmentStatus::Ready(sample_uploaded_image("rcpt-img-1", "diagram.png", 1_024)),
+            cx,
+        );
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert_ne!(window.find("composer-submit").disabled(), Some(true));
+        window.click("composer-submit", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::SendParts {
+            session: key.clone(),
+            generation: 1,
+            request_id: "metis:test-device:1".to_owned(),
+            parts: vec![PromptPart::File {
+                receipt_id: "rcpt-img-1".to_owned(),
+            }],
+            mode: PromptMode::Queue,
+        }]
+    );
+    assert!(
+        composer.read_with(&cx, |c, _| c.draft_attachments().is_empty()),
+        "Recorded attachment-only submit must clear draft attachments"
+    );
+    intents.borrow_mut().clear();
+
+    // 4. `/compact` does NOT accept attachments: blocks before sending, preserves draft + attachment.
+    composer.update(&mut cx, |composer, cx| {
+        composer.set_draft_attachment_for_test(
+            "spec.md",
+            None,
+            2_048,
+            DraftAttachmentStatus::Ready(sample_uploaded_file("rcpt-file-1", "spec.md", 2_048)),
+            cx,
+        );
+    });
+    set_draft(&mut cx, &view, "/compact", 8..8);
+    cx.update(|window, cx| {
+        assert_eq!(window.find("composer-submit").label(), Some("Run command"));
+        assert_ne!(window.find("composer-submit").disabled(), Some(true));
+        window.click("composer-submit", cx);
+    });
+    settle(&mut cx);
+    assert!(
+        intents.borrow().is_empty(),
+        "/compact must be blocked before sending when attachments are present"
+    );
+    assert_eq!(
+        composer.read_with(&cx, |c, _| c.slash_feedback().map(str::to_owned)),
+        Some("/compact does not accept attachments. Remove attachments to run it.".to_owned())
+    );
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "/compact"
+    );
+    assert_eq!(
+        composer.read_with(&cx, |c, _| c.draft_attachments().len()),
+        1,
+        "blocking /compact must preserve attached files"
+    );
+
+    // 5. `/goal` DOES accept attachments: sends CommandSubmitAttachment::File, preserves on
+    //    MatchedError, and clears both text & attachments on MatchedSuccess.
+    set_draft(&mut cx, &view, "/goal ship attachments", 22..22);
+    cx.update(|window, cx| {
+        window.click("composer-submit", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::ExecuteSlashCommand {
+            session: key.clone(),
+            line: "/goal ship attachments".to_owned(),
+            attachments: vec![CommandSubmitAttachment::File {
+                receipt_id: "rcpt-file-1".to_owned(),
+            }],
+        }]
+    );
+
+    // MatchedError keeps BOTH draft text and attachments.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.deliver_slash_command_completion(
+                &key,
+                CommandCompletion {
+                    request_id: 1,
+                    line: "/goal ship attachments".to_owned(),
+                    outcome: CommandOutcome::MatchedError {
+                        command_id: "cmd-goal-err".to_owned(),
+                        text: "Goal validation failed".to_owned(),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "/goal ship attachments"
+    );
+    assert_eq!(
+        composer.read_with(&cx, |c, _| c.draft_attachments().len()),
+        1
+    );
+
+    // Re-submit `/goal` and settle with MatchedSuccess -> clears BOTH text and attachments!
+    intents.borrow_mut().clear();
+    cx.update(|window, cx| {
+        window.click("composer-submit", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.deliver_slash_command_completion(
+                &key,
+                CommandCompletion {
+                    request_id: 2,
+                    line: "/goal ship attachments".to_owned(),
+                    outcome: CommandOutcome::MatchedSuccess {
+                        command_id: "cmd-goal-ok".to_owned(),
+                        text: Some("Goal updated".to_owned()),
+                        source_event_seq: Some(42),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    assert_eq!(draft_input.read_with(&cx, |input, _| input.value()), "");
+    assert!(
+        composer.read_with(&cx, |c, _| c.draft_attachments().is_empty()),
+        "MatchedSuccess must clear submitted slash-command attachments"
+    );
+}
+
+#[gpui_kit::test]
+fn attachment_composer_queue_item_with_attachments_disables_edit(cx: &mut TestAppContext) {
+    let mut projection = preview();
+    projection.sessions[0].execution = ExecutionState::Running;
+    projection.sessions[0].queue = vec![
+        QueueItemProjection {
+            id: "q-att".to_owned(),
+            text: "Review this screenshot".to_owned(),
+            has_attachments: true,
+            attachment_count: 2,
+        },
+        QueueItemProjection {
+            id: "q-text".to_owned(),
+            text: "Plain follow-up text".to_owned(),
+            has_attachments: false,
+            attachment_count: 0,
+        },
+    ];
+    let (handle, _view, intents) = open_preview_at(cx, projection, 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        // Attachment queue item renders readonly preview + attachment badge + disabled Edit button.
+        assert!(window.find("queue-attachments:q-att").visible());
+        let badge = texts_within(window, "queue-attachments:q-att").join(" ");
+        assert!(
+            badge.contains("2 attachments"),
+            "expected attachment count badge, got {badge:?}"
+        );
+        assert!(window.find("queue-readonly:q-att").visible());
+        assert!(
+            window.try_find("queue-editor:q-att").is_none(),
+            "queued item with attachments must not render an inline text editor"
+        );
+        let disabled_edit = window.find("queue-edit-disabled:q-att");
+        assert_eq!(disabled_edit.disabled(), Some(true));
+        let edit_bounds = disabled_edit.bounds();
+        assert!(
+            edit_bounds.size.width >= px(24.) && edit_bounds.size.height >= px(24.),
+            "disabled Edit button below 24x24: {edit_bounds:?}"
+        );
+
+        // Plain-text queue item remains editable as before.
+        assert!(window.find("queue-editor:q-text").visible());
+        assert!(window.try_find("queue-edit-disabled:q-text").is_none());
+
+        // Steer and Remove remain fully functional on the attachment queue item.
+        assert_ne!(window.find("queue-steer:q-att").disabled(), Some(true));
+        assert_ne!(window.find("queue-remove:q-att").disabled(), Some(true));
+        window.click("queue-steer:q-att", cx);
+        window.click("queue-remove:q-att", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[
+            SessionIntent::SteerQueued {
+                session: session("one"),
+                generation: 1,
+                item_id: "q-att".to_owned(),
+            },
+            SessionIntent::RemoveQueued {
+                session: session("one"),
+                generation: 1,
+                item_id: "q-att".to_owned(),
+            },
+        ]
+    );
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn attachment_timeline_renders_images_files_offloaded_retry_and_preview_dialog(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::{Arc, Mutex};
+
+    use gpui_kit::{
+        AppContext as _, Context, Entity, Image, ImageFormat, Render, Window,
+        component::{WindowExt as _, text::TextViewState},
+        div,
+        prelude::*,
+    };
+    use metis::client::{FileAttachmentRef, ImageAttachmentRef};
+
+    use crate::workbench::markdown::{AgentMarkdown, MarkdownEvent};
+
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    struct MarkdownProbeView {
+        state: Entity<TextViewState>,
+        events: Arc<Mutex<Vec<MarkdownEvent>>>,
+    }
+
+    impl Render for MarkdownProbeView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let events = Arc::clone(&self.events);
+            div()
+                .w_full()
+                .child(AgentMarkdown::new(&self.state).observe(move |event| {
+                    events.lock().expect("lock markdown events").push(event);
+                }))
+        }
+    }
+
+    let ready_img = Arc::new(Image::from_bytes(ImageFormat::Png, TINY_PNG.to_vec()));
+    let img_attach_only = ImageAttachmentRef {
+        attachment_id: "sha256:img-attach-only".to_owned(),
+        media_type: "image/png".to_owned(),
+        bytes: 4_096,
+        width: 320,
+        height: 200,
+        name: Some("solo-capture.png".to_owned()),
+        original_dimensions: None,
+    };
+    let img_loading = ImageAttachmentRef {
+        attachment_id: "sha256:img-loading".to_owned(),
+        media_type: "image/png".to_owned(),
+        bytes: 8_192,
+        width: 400,
+        height: 300,
+        name: Some("pending-frame.png".to_owned()),
+        original_dimensions: None,
+    };
+    let img_offloaded = ImageAttachmentRef {
+        attachment_id: "sha256:img-offloaded".to_owned(),
+        media_type: "image/png".to_owned(),
+        bytes: 24_576,
+        width: 640,
+        height: 480,
+        name: Some("arch\u{202E}diagram.png".to_owned()),
+        original_dimensions: None,
+    };
+    let img_failed = ImageAttachmentRef {
+        attachment_id: "sha256:img-failed".to_owned(),
+        media_type: "image/png".to_owned(),
+        bytes: 16_384,
+        width: 500,
+        height: 320,
+        name: Some("flaky-capture.png".to_owned()),
+        original_dimensions: None,
+    };
+    let file_ref = FileAttachmentRef {
+        attachment_id: "sha256:file-report".to_owned(),
+        name: "diagnostic-report.txt".to_owned(),
+        bytes: 12_698,
+    };
+
+    let mut projection = preview();
+    projection.sessions[0].items = Rc::new(vec![
+        TimelineItem::User {
+            id: "u-attach-only".to_owned(),
+            text: Rc::from(""),
+            attachments: vec![
+                UserAttachmentProjection::File(file_ref),
+                UserAttachmentProjection::Image {
+                    attachment: img_attach_only.clone(),
+                    image_index: 0,
+                    offloaded: false,
+                },
+            ],
+        },
+        TimelineItem::User {
+            id: "u-mixed".to_owned(),
+            text: Rc::from("Inspect these captures"),
+            attachments: vec![
+                UserAttachmentProjection::Image {
+                    attachment: img_loading.clone(),
+                    image_index: 0,
+                    offloaded: false,
+                },
+                UserAttachmentProjection::Image {
+                    attachment: img_offloaded.clone(),
+                    image_index: 1,
+                    offloaded: true,
+                },
+                UserAttachmentProjection::Image {
+                    attachment: img_failed.clone(),
+                    image_index: 2,
+                    offloaded: false,
+                },
+            ],
+        },
+    ]);
+    projection.sessions[0].turns = Rc::new(Vec::new());
+
+    let (handle, view, _) = open_preview_at(cx, projection, 1440., 900.);
+    {
+        let mut cx = visual(handle, cx);
+        cx.update(|window, _| window.activate_window());
+
+        let key = session("one");
+        let retried_calls = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
+        let retried_calls_hook = Rc::clone(&retried_calls);
+        let ready_for_retry = Arc::clone(&ready_img);
+
+        view.update(&mut cx, |workbench, cx| {
+            workbench.set_attachment_image_state_for_test(
+                &key,
+                &img_attach_only.attachment_id,
+                AttachmentLoadState::Ready(Arc::clone(&ready_img)),
+                cx,
+            );
+            workbench.set_attachment_image_state_for_test(
+                &key,
+                &img_loading.attachment_id,
+                AttachmentLoadState::Loading,
+                cx,
+            );
+            workbench.set_attachment_image_state_for_test(
+                &key,
+                &img_offloaded.attachment_id,
+                AttachmentLoadState::Ready(Arc::clone(&ready_img)),
+                cx,
+            );
+            workbench.set_attachment_image_state_for_test(
+                &key,
+                &img_failed.attachment_id,
+                AttachmentLoadState::Failed("Timed out reading image from Host.".to_owned()),
+                cx,
+            );
+            workbench.set_attachment_image_fetch_for_test(Some(Rc::new(
+                move |_session, attachment, force_retry| {
+                    retried_calls_hook
+                        .borrow_mut()
+                        .push((attachment.attachment_id.clone(), force_retry));
+                    Some(AttachmentLoadState::Ready(Arc::clone(&ready_for_retry)))
+                },
+            )));
+        });
+        settle(&mut cx);
+
+        let offloaded_focus = view
+            .read_with(&cx, |workbench, _| workbench.timeline.clone())
+            .expect("timeline")
+            .read_with(&cx, |timeline, _| {
+                timeline.attachment_focus("u-mixed", 1, &img_offloaded.attachment_id)
+            })
+            .expect("focus handle for offloaded ready image");
+
+        // 1. Attachment-only user message omits empty text block and renders file card + ready image.
+        cx.update(|window, cx| {
+            assert!(
+                window.try_find("user-message-text-u-attach-only").is_none(),
+                "attachment-only user message must omit empty text node"
+            );
+            let file_text = texts_within(window, "user-attachment-file:u-attach-only:0").join(" ");
+            assert!(
+                file_text.contains("diagnostic-report.txt") && file_text.contains("12.4 KB"),
+                "file card should render filename and human-readable byte size, got {file_text:?}"
+            );
+            assert!(
+                window
+                    .find("user-attachment-image-preview:u-attach-only:1")
+                    .visible()
+            );
+
+            // 2. Mixed user message renders text + Loading + Ready/Offloaded + Failed/Retry.
+            let mixed_text = texts_within(window, "user-message-text-u-mixed").join(" ");
+            assert!(mixed_text.contains("Inspect these captures"));
+
+            let loading_text =
+                texts_within(window, "user-attachment-image-loading:u-mixed:0").join(" ");
+            assert!(
+                loading_text.contains("Loading image…"),
+                "expected loading indicator copy, got {loading_text:?}"
+            );
+
+            let offloaded_badge =
+                texts_within(window, "user-attachment-image-offloaded:u-mixed:1").join(" ");
+            assert!(
+                offloaded_badge.contains("Offloaded from context"),
+                "expected explicit offloaded badge, got {offloaded_badge:?}"
+            );
+            let offloaded_tile_text =
+                texts_within(window, "user-attachment-image:u-mixed:1").join(" ");
+            assert!(
+                !offloaded_tile_text.contains('\u{202E}')
+                    && offloaded_tile_text.contains("archdiagram.png"),
+                "bidi control char must be stripped from filename, got {offloaded_tile_text:?}"
+            );
+
+            let preview_trigger = window.find("user-attachment-image-preview:u-mixed:1");
+            let trigger_bounds = preview_trigger.bounds();
+            assert!(
+                trigger_bounds.size.width >= px(24.) && trigger_bounds.size.height >= px(24.),
+                "preview trigger below 24x24: {trigger_bounds:?}"
+            );
+
+            let failed_text =
+                texts_within(window, "user-attachment-image-failed:u-mixed:2").join(" ");
+            assert!(
+                failed_text.contains("Timed out reading image from Host."),
+                "expected failed error message, got {failed_text:?}"
+            );
+            let retry_btn = window.find("user-attachment-image-retry:u-mixed:2");
+            let retry_bounds = retry_btn.bounds();
+            assert!(
+                retry_bounds.size.width >= px(24.) && retry_bounds.size.height >= px(24.),
+                "retry button below 24x24: {retry_bounds:?}"
+            );
+
+            // 3. Click ready offloaded thumbnail to open centered Layer-4 preview Dialog.
+            window.click("user-attachment-image-preview:u-mixed:1", cx);
+        });
+        settle(&mut cx);
+
+        // 4. Verify preview Dialog header, metadata, offloaded badge, image, and Close focus restore.
+        cx.update(|window, cx| {
+            assert!(window.has_active_dialog(cx));
+            let header_text = texts_within(window, "image-preview-header").join(" ");
+            assert!(
+                header_text.contains("archdiagram.png")
+                    && header_text.contains("640×480")
+                    && header_text.contains("24 KB")
+                    && header_text.contains("Offloaded from context"),
+                "unexpected preview dialog header copy: {header_text:?}"
+            );
+            assert!(window.find("image-preview-image").visible());
+            let close_bounds = window.find("image-preview-close").bounds();
+            assert!(
+                close_bounds.size.width >= px(24.) && close_bounds.size.height >= px(24.),
+                "preview close button below 24x24: {close_bounds:?}"
+            );
+            window.click("image-preview-close", cx);
+        });
+        settle(&mut cx);
+
+        cx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "preview Dialog must close when Close is clicked"
+            );
+            assert!(
+                offloaded_focus.is_focused(window),
+                "closing preview Dialog must restore focus to the trigger thumbnail"
+            );
+        });
+        assert!(view.read_with(&cx, |v, _| v.active_image_preview().is_none()));
+
+        // 5. Re-open preview Dialog and verify Escape closes it and restores focus.
+        cx.update(|window, cx| {
+            window.click("user-attachment-image-preview:u-mixed:1", cx);
+        });
+        settle(&mut cx);
+        assert!(cx.update(Window::has_active_dialog));
+        cx.simulate_keystrokes("escape");
+        settle(&mut cx);
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert!(
+                offloaded_focus.is_focused(window),
+                "Escape closing preview Dialog must restore focus to the trigger thumbnail"
+            );
+        });
+
+        // 6. Click Retry on the failed image and verify it transitions cleanly to Ready.
+        cx.update(|window, cx| {
+            window.click("user-attachment-image-retry:u-mixed:2", cx);
+        });
+        settle(&mut cx);
+        assert_eq!(
+            retried_calls.borrow().as_slice(),
+            &[(img_failed.attachment_id.clone(), true)]
+        );
+        cx.update(|window, _| {
+            assert!(
+                window
+                    .try_find("user-attachment-image-failed:u-mixed:2")
+                    .is_none(),
+                "failed slot should clear after successful retry"
+            );
+            assert!(
+                window
+                    .find("user-attachment-image-preview:u-mixed:2")
+                    .visible(),
+                "retried image should render ready thumbnail preview trigger"
+            );
+        });
+
+        // 7. Re-open preview Dialog and switch sessions: verify fail-closed auto-close.
+        cx.update(|window, cx| {
+            window.click("user-attachment-image-preview:u-mixed:1", cx);
+        });
+        settle(&mut cx);
+        assert!(view.read_with(&cx, |v, _| v.active_image_preview().is_some()));
+        cx.update(|window, cx| {
+            view.update(cx, |workbench, cx| {
+                workbench.open_session(session("two"), window, cx);
+            });
+        });
+        settle(&mut cx);
+        assert!(view.read_with(&cx, |v, _| v.active_image_preview().is_none()));
+        assert!(!cx.update(Window::has_active_dialog));
+    }
+
+    // 8. Verify section-6 boundary: AgentMarkdown still rejects remote and data: Markdown images.
+    let md_events = Arc::new(Mutex::new(Vec::new()));
+    let md_events_probe = Arc::clone(&md_events);
+    let md_window = cx.add_window(move |window, cx| {
+        let probe = cx.new(move |cx| {
+            let state = cx.new(|cx| {
+                TextViewState::markdown(
+                    "![remote](https://example.com/evil.png)\n\n![inline](data:image/png;base64,iVBORw0KGgo=)",
+                    cx,
+                )
+            });
+            MarkdownProbeView {
+                state,
+                events: md_events_probe,
+            }
+        });
+        Root::new(probe, window, cx)
+    });
+    let mut md_cx = visual(md_window, cx);
+    settle(&mut md_cx);
+    let observed = md_events.lock().expect("lock markdown events").clone();
+    assert!(
+        observed.contains(&MarkdownEvent::ImageRejected(
+            "https://example.com/evil.png".to_owned()
+        )),
+        "AgentMarkdown must keep rejecting remote Markdown images, observed={observed:?}"
+    );
+    assert!(
+        observed.contains(&MarkdownEvent::ImageRejected(
+            "data:image/png;base64,iVBORw0KGgo=".to_owned()
+        )),
+        "AgentMarkdown must keep rejecting data: Markdown images, observed={observed:?}"
+    );
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn attachment_dialog_mutual_exclusion_cache_pruning_and_submit_limits(cx: &mut TestAppContext) {
+    use gpui_kit::{Image, ImageFormat};
+    use metis::client::{
+        ImageAttachmentRef, ImageLimitsProjection, PERMISSION_PRESET_AUTO,
+        PERMISSION_PRESET_DANGER_FULL_ACCESS,
+    };
+
+    use super::{
+        AttachmentLoadState, TimelineItem, UserAttachmentProjection,
+        composer::DraftAttachmentStatus,
+    };
+
+    let mut initial = permission_preview_with_auto();
+    let img_attachment = ImageAttachmentRef {
+        attachment_id: "att-dialog-race".to_owned(),
+        media_type: "image/png".to_owned(),
+        bytes: 4_096,
+        width: 320,
+        height: 240,
+        name: Some("race-preview.png".to_owned()),
+        original_dimensions: None,
+    };
+    Rc::make_mut(&mut initial.sessions[0].items).push(TimelineItem::User {
+        id: "u-dialog-race".to_owned(),
+        text: "Preview race check".into(),
+        attachments: vec![UserAttachmentProjection::Image {
+            attachment: img_attachment.clone(),
+            image_index: 0,
+            offloaded: false,
+        }],
+    });
+
+    let (handle, view, intents) = open_preview_at(cx, initial.clone(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    let key_one = session("one");
+    let key_two = session("two");
+    let ready_img = Arc::new(Image::from_bytes(ImageFormat::Png, vec![1, 2, 3, 4]));
+    view.update(&mut cx, |workbench, cx| {
+        workbench.set_attachment_image_state_for_test(
+            &key_one,
+            &img_attachment.attachment_id,
+            AttachmentLoadState::Ready(Arc::clone(&ready_img)),
+            cx,
+        );
+        workbench.set_attachment_image_state_for_test(
+            &key_two,
+            "att-session-two",
+            AttachmentLoadState::Ready(Arc::clone(&ready_img)),
+            cx,
+        );
+    });
+    settle(&mut cx);
+
+    // 1. Open high-risk permission confirmation Dialog, asynchronously invalidate it
+    //    (removing `auto`), render once so Workbench queues its deferred cleanup, then
+    //    open the image preview Dialog: the deferred permission cleanup must NEVER
+    //    cross-close the newly active image preview Dialog.
+    cx.update(|window, cx| {
+        view.update(cx, |workbench, cx| {
+            let result = workbench.request_session_permission_preset(
+                &key_one,
+                PERMISSION_PRESET_AUTO.to_owned(),
+                None,
+                window,
+                cx,
+            );
+            assert_eq!(result, EffectResult::Recorded);
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        assert!(window.try_find("permission-confirm-dialog").is_some());
+    });
+
+    let without_auto = Rc::new(crate::workbench::preview::permission_catalog());
+    cx.update(|window, cx| {
+        view.update(cx, |workbench, cx| {
+            workbench.apply_permission_catalog_to_sessions(
+                &PermissionCatalogState::Ready(Rc::clone(&without_auto)),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        view.update(cx, |workbench, cx| {
+            workbench.open_image_preview(
+                key_one.clone(),
+                img_attachment.clone(),
+                false,
+                None,
+                window,
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        assert!(
+            window.has_active_dialog(cx),
+            "async permission dialog invalidation must not cross-close newly opened image preview Dialog"
+        );
+        assert!(window.find("image-preview-image").visible());
+        assert!(window.try_find("permission-confirm-dialog").is_none());
+    });
+    view.read_with(&cx, |workbench, _| {
+        assert!(workbench.active_image_preview().is_some());
+        assert!(workbench.active_image_preview_dialog_seq().is_some());
+        assert!(workbench.pending_permission_confirmation().is_none());
+        assert!(workbench.active_permission_dialog_seq().is_none());
+    });
+
+    // 2. Opening a permission confirmation Dialog while image preview is open clears
+    //    image preview cleanly without cross-closing the newly active permission Dialog.
+    cx.update(|window, cx| {
+        view.update(cx, |workbench, cx| {
+            let result = workbench.request_session_permission_preset(
+                &key_one,
+                PERMISSION_PRESET_DANGER_FULL_ACCESS.to_owned(),
+                None,
+                window,
+                cx,
+            );
+            assert_eq!(result, EffectResult::Recorded);
+        });
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        assert!(
+            window.has_active_dialog(cx),
+            "opening permission Dialog while image preview is open must keep permission Dialog active"
+        );
+        assert!(window.try_find("permission-confirm-dialog").is_some());
+        assert!(window.try_find("image-preview-image").is_none());
+    });
+    view.read_with(&cx, |workbench, _| {
+        assert!(workbench.pending_permission_confirmation().is_some());
+        assert!(workbench.active_permission_dialog_seq().is_some());
+        assert!(workbench.active_image_preview().is_none());
+        assert!(workbench.active_image_preview_dialog_seq().is_none());
+    });
+
+    // 3. Opening image preview while permission confirmation Dialog is open clears
+    //    the permission confirmation cleanly and keeps image preview active.
+    cx.update(|window, cx| {
+        view.update(cx, |workbench, cx| {
+            workbench.open_image_preview(
+                key_one.clone(),
+                img_attachment.clone(),
+                false,
+                None,
+                window,
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        assert!(window.find("image-preview-image").visible());
+        assert!(window.try_find("permission-confirm-dialog").is_none());
+        window.click("image-preview-close", cx);
+    });
+    settle(&mut cx);
+    assert!(!cx.update(Window::has_active_dialog));
+
+    // 4. Pruning closed Sessions via `replace_projection` drops removed Session entries
+    //    from `attachment_images` while preserving live Session entries.
+    let mut pruned = initial.clone();
+    pruned.sessions.retain(|s| s.key == key_one);
+    replace(&mut cx, &view, pruned.clone());
+    view.read_with(&cx, |workbench, _| {
+        assert!(
+            workbench
+                .attachment_image_state(&key_two, "att-session-two")
+                .is_none(),
+            "removed Session attachment cache entries must be pruned"
+        );
+        assert!(
+            workbench
+                .attachment_image_state(&key_one, &img_attachment.attachment_id)
+                .is_some(),
+            "live Session attachment cache entries must remain cached"
+        );
+    });
+
+    // 5. `validate_ready_attachments_for_submit` rejects a staged image when Host
+    //    tightens `max_image_bytes` or removes its `media_type` after staging.
+    let composer = view
+        .read_with(&cx, |workbench, _| workbench.composer.clone())
+        .expect("Composer");
+    composer.update(&mut cx, |composer, cx| {
+        composer.set_draft_attachment_for_test(
+            "large-diagram.png",
+            Some("image/png".to_owned()),
+            2_048,
+            DraftAttachmentStatus::Ready(sample_uploaded_image(
+                "rcpt-tight-limit",
+                "large-diagram.png",
+                2_048,
+            )),
+            cx,
+        );
+    });
+    settle(&mut cx);
+
+    let mut tightened_bytes = pruned.clone();
+    tightened_bytes.sessions[0].image_limits = Some(ImageLimitsProjection {
+        media_types: vec!["image/png".to_owned(), "image/jpeg".to_owned()],
+        max_image_bytes: 1_024,
+        max_images_per_message: 4,
+        max_message_image_bytes: 10_000,
+        max_image_pixels: 4_000_000,
+        max_image_dimension: 4_096,
+    });
+    replace(&mut cx, &view, tightened_bytes);
+
+    cx.update(|window, cx| {
+        composer.update(cx, |composer, cx| composer.submit(window, cx));
+    });
+    settle(&mut cx);
+    assert!(
+        intents.borrow().is_empty(),
+        "submit must be rejected when staged image exceeds newly tightened max_image_bytes"
+    );
+    assert!(
+        composer
+            .read_with(&cx, |c, _| c.feedback())
+            .is_some_and(|msg| msg.contains("Image exceeds the 1 KB limit.")),
+        "expected per-image limit feedback, got {:?}",
+        composer.read_with(&cx, |c, _| c.feedback())
+    );
+    assert_eq!(
+        composer.read_with(&cx, |c, _| c.draft_attachments().len()),
+        1
+    );
+
+    let mut tightened_media_type = pruned;
+    tightened_media_type.sessions[0].image_limits = Some(ImageLimitsProjection {
+        media_types: vec!["image/jpeg".to_owned()],
+        max_image_bytes: 10_000,
+        max_images_per_message: 4,
+        max_message_image_bytes: 20_000,
+        max_image_pixels: 4_000_000,
+        max_image_dimension: 4_096,
+    });
+    replace(&mut cx, &view, tightened_media_type);
+
+    cx.update(|window, cx| {
+        composer.update(cx, |composer, cx| composer.submit(window, cx));
+    });
+    settle(&mut cx);
+    assert!(
+        intents.borrow().is_empty(),
+        "submit must be rejected when staged image media_type is no longer allowed"
+    );
+    assert!(
+        composer
+            .read_with(&cx, |c, _| c.feedback())
+            .is_some_and(|msg| msg.contains("PNG, JPEG, WebP, or GIF")),
+        "expected unsupported image type feedback, got {:?}",
+        composer.read_with(&cx, |c, _| c.feedback())
+    );
 }
 
 #[path = "review_tests.rs"]

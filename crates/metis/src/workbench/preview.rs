@@ -137,6 +137,7 @@ pub(super) fn session_projection(id: &str) -> SessionProjection {
             TimelineItem::User {
                 id: "user-1".to_owned(),
                 text: "请检查这个文件".into(),
+                attachments: Vec::new(),
             },
             TimelineItem::Model {
                 id: "model-1".to_owned(),
@@ -157,6 +158,7 @@ pub(super) fn session_projection(id: &str) -> SessionProjection {
         queue: Vec::new(),
         permission: permission_state("workspace-write"),
         commands: SessionCommandState::default(),
+        image_limits: None,
         models: models(),
         initial_selection: Some(selection("model-a", Some("Low"))),
         loading_models: false,
@@ -250,15 +252,21 @@ pub(super) fn queued_preview() -> WorkbenchProjection {
         QueueItemProjection {
             id: "q1".to_owned(),
             text: "排队：先核对 Host 快照".to_owned(),
+            has_attachments: false,
+            attachment_count: 0,
         },
         QueueItemProjection {
             id: "q2".to_owned(),
             text: "排队：保留现有测试".to_owned(),
+            has_attachments: false,
+            attachment_count: 0,
         },
     ];
     projection.sessions[1].queue = vec![QueueItemProjection {
         id: "q1".to_owned(),
         text: "第二个 Session 的 Queue".to_owned(),
+        has_attachments: false,
+        attachment_count: 0,
     }];
     projection
 }
@@ -272,10 +280,14 @@ pub(super) fn queued_running_preview() -> WorkbenchProjection {
         QueueItemProjection {
             id: "q1".to_owned(),
             text: "排队：先核对 Host 快照".to_owned(),
+            has_attachments: false,
+            attachment_count: 0,
         },
         QueueItemProjection {
             id: "q2".to_owned(),
             text: "排队：保留现有测试".to_owned(),
+            has_attachments: false,
+            attachment_count: 0,
         },
     ];
     projection
@@ -312,6 +324,7 @@ pub(super) fn post_turn_preview() -> WorkbenchProjection {
     items.push(TimelineItem::User {
         id: "user-2".to_owned(),
         text: "第二条消息".into(),
+        attachments: Vec::new(),
     });
     items.push(TimelineItem::Model {
         id: "model-2".to_owned(),
@@ -341,6 +354,8 @@ pub(super) fn review_preview() -> WorkbenchProjection {
     projection.sessions[0].queue = vec![QueueItemProjection {
         id: "q1".to_owned(),
         text: "排队：核对 review rail".to_owned(),
+        has_attachments: false,
+        attachment_count: 0,
     }];
     projection
 }
