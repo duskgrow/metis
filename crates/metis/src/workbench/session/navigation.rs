@@ -1660,8 +1660,8 @@ mod tests {
     use crate::workbench::{
         identity::SubagentKey,
         session::{
-            ConnectionState, ExecutionState, SessionPermissionState, SessionProjection,
-            SubagentProjection,
+            ConnectionState, ExecutionState, SessionCommandState, SessionPermissionState,
+            SessionProjection, SubagentProjection,
         },
         stats::StatsInput,
     };
@@ -1689,6 +1689,7 @@ mod tests {
             standalone_approvals: Vec::new(),
             queue: Vec::new(),
             permission: SessionPermissionState::default(),
+            commands: SessionCommandState::default(),
             models: Rc::default(),
             initial_selection: None,
             loading_models: false,

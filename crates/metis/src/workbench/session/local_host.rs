@@ -643,6 +643,9 @@ impl ActiveHost {
                 | SessionIntent::SteerQueued { session, .. }
                 | SessionIntent::Cancel { session, .. }
                 | SessionIntent::CancelAndClearQueue { session, .. }
+                | SessionIntent::ExecuteSlashCommand { session, .. }
+                | SessionIntent::CancelSlashCommand { session, .. }
+                | SessionIntent::RefreshSlashCommands { session }
                 | SessionIntent::StandaloneApproval { session, .. }
                 | SessionIntent::DismissStandaloneApproval { session, .. } => session,
                 SessionIntent::Approval { call, .. } => &call.session,
@@ -1984,6 +1987,7 @@ struct PolledSessionBridge {
     diff: Option<GitDiffResult>,
     receipt: Option<PromptReceipt>,
     queue_update_error: Option<QueueUpdateError>,
+    slash_command_completions: Vec<HostCommandCompletion>,
     cancel_failed: bool,
     permission_catalog_action: PermissionCatalogPollAction,
     reconnect_action: Option<ReconnectAction>,
@@ -2129,6 +2133,7 @@ impl Workbench {
             diff: bridge.take_git_diff_result(),
             receipt: bridge.take_prompt_receipt(),
             queue_update_error: bridge.take_queue_update_error(),
+            slash_command_completions: bridge.take_slash_command_completions(),
             cancel_failed: bridge.take_cancel_failed(),
             permission_catalog_action,
             reconnect_action,
@@ -2150,20 +2155,14 @@ impl Workbench {
         if let Some(diff) = polled.diff {
             self.apply_git_diff_result(diff, cx);
         }
-        if let Some(receipt) = polled.receipt
-            && let Some(composer) = &self.composer
-        {
-            composer.update(cx, |composer, cx| {
-                composer.settle_prompt(&receipt, window, cx);
-            });
-        }
-        if let Some(error) = polled.queue_update_error
-            && let Some(composer) = &self.composer
-        {
-            composer.update(cx, |composer, cx| {
-                composer.handle_queue_update_error(&error, window, cx);
-            });
-        }
+        self.deliver_polled_composer_events(
+            key,
+            polled.receipt,
+            polled.queue_update_error,
+            polled.slash_command_completions,
+            window,
+            cx,
+        );
         if let Some(mut session) = polled.projection {
             if let Some(host) = self.host.as_ref() {
                 session.permission.catalog = host.permission_catalog_state();
@@ -2232,6 +2231,34 @@ impl Workbench {
                 );
             }
             None => {}
+        }
+    }
+
+    fn deliver_polled_composer_events(
+        &mut self,
+        key: &SessionKey,
+        receipt: Option<PromptReceipt>,
+        queue_update_error: Option<QueueUpdateError>,
+        slash_command_completions: Vec<HostCommandCompletion>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(receipt) = receipt
+            && let Some(composer) = &self.composer
+        {
+            composer.update(cx, |composer, cx| {
+                composer.settle_prompt(&receipt, window, cx);
+            });
+        }
+        if let Some(error) = queue_update_error
+            && let Some(composer) = &self.composer
+        {
+            composer.update(cx, |composer, cx| {
+                composer.handle_queue_update_error(&error, window, cx);
+            });
+        }
+        for completion in slash_command_completions {
+            self.deliver_slash_command_completion(key, completion, window, cx);
         }
     }
 
@@ -2569,9 +2596,15 @@ impl Workbench {
         &self,
         key: &SessionKey,
     ) -> Vec<HostCommandCompletion> {
-        self.host.as_ref().map_or_else(Vec::new, |host| {
-            host.take_session_slash_command_completions(key)
-        })
+        let mut drained = self
+            .recent_slash_command_completions
+            .borrow_mut()
+            .remove(key)
+            .map_or_else(Vec::new, |queue| queue.into_iter().collect());
+        if let Some(host) = self.host.as_ref() {
+            drained.extend(host.take_session_slash_command_completions(key));
+        }
+        drained
     }
 
     /// Switch one active Session's permission preset via `/permission <preset>`.
@@ -3187,7 +3220,12 @@ impl Workbench {
             .keys()
             .find(|key| key.session_id == session_id)
             .cloned();
-        let removed = key.and_then(|key| host.sessions.borrow_mut().remove(&key));
+        let removed = key.and_then(|key| {
+            self.recent_slash_command_completions
+                .borrow_mut()
+                .remove(&key);
+            host.sessions.borrow_mut().remove(&key)
+        });
         self.active_session_lru.remove(session_id);
         if removed.is_some() {
             drop(removed);

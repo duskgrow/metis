@@ -1763,3 +1763,240 @@ fn standalone_approval_narrow_window_zoom_and_question_coexistence_preserve_boun
         });
     }
 }
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn slash_command_popover_narrow_window_and_scaled_text_stay_within_bounds(cx: &mut TestAppContext) {
+    use metis::client::{CommandDescriptor, CommandInputDescriptor};
+
+    let descriptors: Rc<Vec<CommandDescriptor>> = Rc::new(
+        (1..=10)
+            .map(|idx| CommandDescriptor {
+                definition_id: Some(format!("plugin:cmd-{idx}")),
+                name: if idx == 1 {
+                    "permission".to_owned()
+                } else {
+                    format!("command-item-{idx:02}-with-long-identifier")
+                },
+                description: format!(
+                    "Execute command {idx} with a thorough description that must truncate cleanly in narrow scaled viewports without horizontal overflow"
+                ),
+                input: Some(CommandInputDescriptor {
+                    hint: "<target-preset-or-argument>".to_owned(),
+                    attachments: false,
+                }),
+            })
+            .collect(),
+    );
+
+    for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+        let mut projection = preview();
+        projection.sessions[0].commands = SessionCommandState {
+            catalog: CommandCatalogState::Ready(Rc::clone(&descriptors)),
+            in_flight: Vec::new(),
+        };
+        let (handle, view, _) = open_preview_at_scaled(cx, projection, 1120., 760., text_scale);
+        let mut cx = visual(handle, cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&mut cx);
+
+        set_draft(&mut cx, &view, "/", 1..1);
+
+        let popover_scroll = view
+            .read_with(&cx, |view, cx| {
+                view.composer
+                    .as_ref()
+                    .expect("Composer")
+                    .read(cx)
+                    .slash_popover_scroll()
+                    .cloned()
+            })
+            .expect("slash popover scroll handle");
+
+        cx.update(|window, _| {
+            let timeline = window.find("session-timeline-content").bounds();
+            let composer = window.find("session-composer-content").bounds();
+            let popover = window.find("composer-command-popover").bounds();
+            let card = window.find("composer-card").bounds();
+            let submit = window.find("composer-submit").bounds();
+            let stats = window.find("composer-stats").bounds();
+
+            assert!(
+                timeline.size.height >= px(MIN_TIMELINE_HEIGHT - 1.),
+                "scale {text_scale}: slash popover collapsed timeline below MIN_TIMELINE_HEIGHT: {timeline:?}"
+            );
+            assert!(
+                popover.left() >= px(0.)
+                    && popover.top() >= px(0.)
+                    && popover.left() >= composer.left() - px(1.)
+                    && popover.right() <= composer.right() + px(1.)
+                    && popover.right() <= px(1120.5)
+                    && popover.bottom() <= px(760.5),
+                "scale {text_scale}: slash popover overflows 1120x760 bounds: popover={popover:?}, composer={composer:?}"
+            );
+            assert!(
+                popover.bottom() <= card.top() + px(1.),
+                "scale {text_scale}: slash popover overlaps Composer card: popover={popover:?}, card={card:?}"
+            );
+            assert!(
+                submit.right() <= card.right() + px(1.) && submit.bottom() <= px(760.5),
+                "scale {text_scale}: composer-submit clipped when slash popover is open: submit={submit:?}, card={card:?}"
+            );
+            assert!(
+                stats.right() <= px(1120.5) && stats.bottom() <= px(760.5),
+                "scale {text_scale}: composer-stats clipped when slash popover is open: {stats:?}"
+            );
+            assert!(
+                popover_scroll.max_offset().y > px(0.),
+                "scale {text_scale}: 10-command popover must scroll inside its bounded single scroll container"
+            );
+
+            let first_row = window.find("composer-command-item:permission").bounds();
+            assert!(
+                first_row.size.width >= px(24.) && first_row.size.height >= px(24.),
+                "scale {text_scale}: command row below 24x24 hit target: {first_row:?}"
+            );
+            assert!(
+                first_row.right() <= popover.right() + px(1.),
+                "scale {text_scale}: command row overflows popover width: row={first_row:?}, popover={popover:?}"
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn slash_command_timeline_narrow_window_and_scaled_text_stay_within_bounds(
+    cx: &mut TestAppContext,
+) {
+    let long_args = format!(
+        "--target {} --unbroken-argument-segment-for-narrow-overflow-check",
+        "workspace-segment/".repeat(12)
+    );
+    let long_output = [
+        "Line 1: narrow viewport output preview",
+        "Line 2: second preview line with details",
+        "Line 3: third preview line before fold",
+        "Line 4: expanded detail payload with_a_long_unbroken_token_to_verify_horizontal_containment_under_zoom",
+        "Line 5: penultimate expanded status line",
+        "Line 6: final narrow output line",
+    ]
+    .join("\n");
+
+    for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+        let mut projection = preview();
+        let session = &mut projection.sessions[0];
+        session.active_turn = None;
+        session.items = Rc::new(vec![
+            TimelineItem::User {
+                id: "u-narrow".to_owned(),
+                text: "Check status".into(),
+            },
+            TimelineItem::Command(CommandProjection {
+                command_id: "cmd-narrow-long".to_owned(),
+                name: "status".to_owned(),
+                args: Some(long_args.clone()),
+                status: CommandStatus::Success {
+                    text: Some(long_output.as_str().into()),
+                },
+                source_event_seq: None,
+                anchor_seq: 10,
+            }),
+            TimelineItem::Command(CommandProjection {
+                command_id: "cmd-narrow-err".to_owned(),
+                name: "permission".to_owned(),
+                args: Some("unknown-super-long-preset-name".to_owned()),
+                status: CommandStatus::Error {
+                    text: "Permission preset \"unknown-super-long-preset-name\" is not available on this Host."
+                        .into(),
+                },
+                source_event_seq: None,
+                anchor_seq: 11,
+            }),
+        ]);
+        session.turns = Rc::new(vec![TurnSpan {
+            number: 1,
+            start: 0,
+            len: 1,
+        }]);
+
+        let (handle, _view, _) = open_preview_at_scaled(cx, projection, 1120., 760., text_scale);
+        let mut cx = visual(handle, cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&mut cx);
+
+        cx.update(|window, cx| {
+            let timeline = window.find("session-timeline-content").bounds();
+            let item = window.find("command-item-cmd-narrow-long").bounds();
+            let header = window.find("command-header-cmd-narrow-long").bounds();
+            let status = window.find("command-status-cmd-narrow-long").bounds();
+            let output = window.find("command-output-cmd-narrow-long").bounds();
+            let toggle = window.find("command-toggle-cmd-narrow-long").bounds();
+            let err_item = window.find("command-item-cmd-narrow-err").bounds();
+
+            assert!(
+                timeline.size.height >= px(MIN_TIMELINE_HEIGHT - 1.),
+                "scale {text_scale}: timeline below MIN_TIMELINE_HEIGHT: {timeline:?}"
+            );
+            for (name, bounds) in [
+                ("command-item", item),
+                ("command-header", header),
+                ("command-status", status),
+                ("command-output", output),
+                ("command-toggle", toggle),
+                ("command-err-item", err_item),
+            ] {
+                assert!(
+                    bounds.left() >= timeline.left() - px(1.)
+                        && bounds.right() <= timeline.right() + px(1.)
+                        && bounds.right() <= px(1120.5),
+                    "scale {text_scale}: {name} overflows timeline at 1120x760: {bounds:?}, timeline={timeline:?}"
+                );
+            }
+            assert!(
+                toggle.size.width >= px(24.) && toggle.size.height >= px(24.),
+                "scale {text_scale}: Show output toggle below 24x24 hit target: {toggle:?}"
+            );
+            assert!(
+                status.right() <= header.right() + px(1.),
+                "scale {text_scale}: status badge clipped outside command header: status={status:?}, header={header:?}"
+            );
+
+            window.click("command-toggle-cmd-narrow-long", cx);
+        });
+        settle(&mut cx);
+
+        cx.update(|window, _| {
+            let timeline = window.find("session-timeline-content").bounds();
+            let item = window.find("command-item-cmd-narrow-long").bounds();
+            let output = window.find("command-output-cmd-narrow-long").bounds();
+            let toggle = window.find("command-toggle-cmd-narrow-long");
+            let toggle_bounds = toggle.bounds();
+            let card = window.find("composer-card").bounds();
+            let stats = window.find("composer-stats").bounds();
+
+            assert_eq!(toggle.label(), Some("Hide output"));
+            assert!(
+                texts_within(window, "command-output-cmd-narrow-long")
+                    .join("\n")
+                    .contains("Line 6: final narrow output line"),
+                "scale {text_scale}: expanded multiline output must render full bounded text"
+            );
+            assert!(
+                item.right() <= timeline.right() + px(1.)
+                    && output.right() <= timeline.right() + px(1.)
+                    && toggle_bounds.right() <= timeline.right() + px(1.)
+                    && toggle_bounds.right() <= px(1120.5),
+                "scale {text_scale}: expanded command item overflows timeline: item={item:?}, output={output:?}, toggle={toggle_bounds:?}, timeline={timeline:?}"
+            );
+            assert!(
+                toggle_bounds.size.width >= px(24.) && toggle_bounds.size.height >= px(24.),
+                "scale {text_scale}: Hide output toggle below 24x24 hit target: {toggle_bounds:?}"
+            );
+            assert!(
+                card.bottom() <= px(760.5) && stats.bottom() <= px(760.5),
+                "scale {text_scale}: expanded command output pushed Composer/stats out of 1120x760 viewport: card={card:?}, stats={stats:?}"
+            );
+        });
+    }
+}

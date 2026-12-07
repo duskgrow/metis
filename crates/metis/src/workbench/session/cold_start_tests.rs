@@ -5065,7 +5065,8 @@ fn slash_command_real_host_catalog_execute_and_durable_projection(cx: &mut TestA
         settled.expect("settled completion")
     };
 
-    // 3. `/permission` succeeds (`MatchedSuccess`) and projects a durable Success entry.
+    // 3. `/permission` (no args) succeeds (`MatchedSuccess`) and projects a visible
+    //    `TimelineItem::Command` in `session.items`.
     let ok_completion = run_command(&mut cx, "/permission");
     let ok_command_id = match &ok_completion.outcome {
         HostCommandOutcome::MatchedSuccess { command_id, .. } => command_id.clone(),
@@ -5073,19 +5074,63 @@ fn slash_command_real_host_catalog_execute_and_durable_projection(cx: &mut TestA
     };
     wait_for(
         &mut cx,
-        "durable Success HostCommandEntry projected for `/permission`",
+        "durable Success TimelineItem::Command projected for `/permission`",
         |cx| {
             view.read_with(cx, |view, _| {
                 view.session_command_entries(&key).iter().any(|entry| {
                     entry.command_id == ok_command_id
                         && entry.name == "permission"
                         && matches!(entry.status, HostCommandStatus::Success { .. })
+                }) && view.current_projection().is_some_and(|session| {
+                    matches!(session.commands.catalog, HostCommandCatalogState::Ready(_))
+                        && session.items.iter().any(|item| {
+                            matches!(
+                                item,
+                                TimelineItem::Command(cmd)
+                                    if cmd.command_id == ok_command_id
+                                        && cmd.name == "permission"
+                                        && cmd.args.is_none()
+                            )
+                        })
                 })
             })
         },
     );
 
-    // 4. `/permission invalid-preset` fails (`MatchedError`) and projects a durable Error entry.
+    // 3b. `/permission workspace-write` (preset switch with args, Success) settles cleanly
+    //     and is suppressed from `session.items` to avoid timeline noise.
+    let switch_completion = run_command(&mut cx, "/permission workspace-write");
+    let switch_command_id = match &switch_completion.outcome {
+        HostCommandOutcome::MatchedSuccess { command_id, .. } => command_id.clone(),
+        other => panic!("expected MatchedSuccess for `/permission workspace-write`, got {other:?}"),
+    };
+    wait_for(
+        &mut cx,
+        "durable Success HostCommandEntry projected and suppressed from timeline for `/permission workspace-write`",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.session_command_entries(&key).iter().any(|entry| {
+                    entry.command_id == switch_command_id
+                        && entry.name == "permission"
+                        && entry.args.as_deref() == Some("workspace-write")
+                        && matches!(entry.status, HostCommandStatus::Success { .. })
+                })
+            })
+        },
+    );
+    view.read_with(&cx, |view, _| {
+        let session = view.current_projection().expect("active projection");
+        assert!(
+            !session.items.iter().any(|item| matches!(
+                item,
+                TimelineItem::Command(cmd) if cmd.command_id == switch_command_id
+            )),
+            "error-free `/permission <preset>` switch must be suppressed from timeline items"
+        );
+    });
+
+    // 4. `/permission invalid-preset` fails (`MatchedError`) and projects a visible
+    //    `TimelineItem::Command` Error entry.
     let err_completion = run_command(&mut cx, "/permission invalid-preset");
     let err_command_id = match &err_completion.outcome {
         HostCommandOutcome::MatchedError { command_id, text } => {
@@ -5096,7 +5141,7 @@ fn slash_command_real_host_catalog_execute_and_durable_projection(cx: &mut TestA
     };
     wait_for(
         &mut cx,
-        "durable Error HostCommandEntry projected for `/permission invalid-preset`",
+        "durable Error TimelineItem::Command projected for `/permission invalid-preset`",
         |cx| {
             view.read_with(cx, |view, _| {
                 view.session_command_entries(&key).iter().any(|entry| {
@@ -5104,6 +5149,13 @@ fn slash_command_real_host_catalog_execute_and_durable_projection(cx: &mut TestA
                         && entry.name == "permission"
                         && entry.args.as_deref() == Some("invalid-preset")
                         && matches!(entry.status, HostCommandStatus::Error { ref text } if !text.is_empty())
+                }) && view.current_projection().is_some_and(|session| {
+                    session.items.iter().any(|item| matches!(
+                        item,
+                        TimelineItem::Command(cmd)
+                            if cmd.command_id == err_command_id
+                                && cmd.args.as_deref() == Some("invalid-preset")
+                    ))
                 })
             })
         },
@@ -5331,9 +5383,14 @@ fn compaction_real_host_manual_compact_second_pass_and_older_pagination(cx: &mut
             wait_for(cx, req_id, |cx| {
                 view.read_with(cx, |view, _| {
                     view.current_projection().is_some_and(|session| {
+                        let conversation_items = session
+                            .items
+                            .iter()
+                            .filter(|item| !matches!(item, TimelineItem::Command(_)))
+                            .count();
                         session.connection == ConnectionState::Online
                             && session.execution == ExecutionState::Succeeded
-                            && session.items.len() >= expected_items
+                            && conversation_items >= expected_items
                     })
                 })
             });
@@ -5446,7 +5503,12 @@ fn compaction_real_host_manual_compact_second_pass_and_older_pagination(cx: &mut
         );
 
         let session = view.current_projection().expect("active projection");
-        assert_eq!(session.items.len(), 4);
+        let conversation_items = session
+            .items
+            .iter()
+            .filter(|item| !matches!(item, TimelineItem::Command(_)))
+            .count();
+        assert_eq!(conversation_items, 4);
         assert!(session.items.iter().any(|item| matches!(
             item,
             TimelineItem::User { text, .. } if text.contains("COMPACT_TURN_1_ALPHA")
@@ -5519,7 +5581,12 @@ fn compaction_real_host_manual_compact_second_pass_and_older_pagination(cx: &mut
     let full_compactions = view.read_with(&cx, |view, _| {
         let session = view.current_projection().expect("active projection");
         assert_eq!(session.connection, ConnectionState::Online);
-        assert_eq!(session.items.len(), 8);
+        let conversation_items = session
+            .items
+            .iter()
+            .filter(|item| !matches!(item, TimelineItem::Command(_)))
+            .count();
+        assert_eq!(conversation_items, 8);
         for marker in [
             "COMPACT_TURN_1_ALPHA",
             "COMPACT_TURN_2_BETA",
