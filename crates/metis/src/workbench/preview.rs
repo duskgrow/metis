@@ -15,8 +15,9 @@ use gpui_kit::{Context, Window, component::ThemeMode};
 
 use super::session::{
     ActiveTurn, ApprovalState, ConnectionState, EffectHandler, EffectResult, ExecutionState,
-    PermissionCatalogState, QueueItemProjection, SessionIntent, SessionPermissionState,
-    SessionProjection, TimelineItem, ToolCallProjection, TurnSpan, Workbench, WorkbenchProjection,
+    PermissionCatalogState, QueueItemProjection, SessionCommandState, SessionIntent,
+    SessionPermissionState, SessionProjection, TimelineItem, ToolCallProjection, TurnSpan,
+    Workbench, WorkbenchProjection,
 };
 use crate::workbench::{
     history::ApprovalDecision,
@@ -155,6 +156,7 @@ pub(super) fn session_projection(id: &str) -> SessionProjection {
         standalone_approvals: Vec::new(),
         queue: Vec::new(),
         permission: permission_state("workspace-write"),
+        commands: SessionCommandState::default(),
         models: models(),
         initial_selection: Some(selection("model-a", Some("Low"))),
         loading_models: false,

@@ -10,9 +10,11 @@ use gpui_kit::{
     Subscription, WeakEntity, Window,
     base::{Disableable as _, TestSupportExt as _},
     component::{
+        Icon, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         label::Label,
         message_scroller::{MessageScroller, MessageScrollerState},
+        spinner::Spinner,
         text::TextViewState,
     },
     div,
@@ -21,8 +23,9 @@ use gpui_kit::{
 };
 
 use super::{
-    ActiveTurnHeader, ConnectionState, FocusAnchor, MainView, Region, ResolvedTokens, SessionKey,
-    SessionProjection, TimelineItem, ToolCallProjection, TurnSpan, Workbench,
+    ActiveTurnHeader, CommandProjection, CommandStatus, ConnectionState, FocusAnchor, MainView,
+    Region, ResolvedTokens, SessionKey, SessionProjection, TimelineItem, ToolCallProjection,
+    TurnSpan, Workbench,
     host_bridge::HistoryPaginationView,
     host_projection::{JobSummary, SessionJobsProjection},
     session_id,
@@ -32,6 +35,11 @@ use crate::workbench::markdown::{AgentMarkdown, LinkConfirmation};
 
 const JUMP_BUTTON_OFFSET: f32 = 12.;
 const PAGINATION_BUTTON_MIN_HEIGHT: f32 = 24.;
+const COMMAND_TOGGLE_MIN_HIT_TARGET: f32 = 24.;
+const COMMAND_LINE_MAX_BYTES: usize = 160;
+const COMMAND_PREVIEW_MAX_LINES: usize = 3;
+const COMMAND_PREVIEW_MAX_BYTES: usize = 280;
+const COMMAND_OUTPUT_MAX_BYTES: usize = 8192;
 const TOP_LOAD_THRESHOLD: f32 = 0.;
 
 /// One virtual-list row. Completed Turns stay item-per-row so long histories
@@ -144,6 +152,9 @@ fn same_item_identity(previous: &TimelineItem, current: &TimelineItem) -> bool {
         }
         (TimelineItem::Tool(previous), TimelineItem::Tool(current)) => {
             previous.key.call_id == current.key.call_id
+        }
+        (TimelineItem::Command(previous), TimelineItem::Command(current)) => {
+            previous.command_id == current.command_id
         }
         _ => false,
     }
@@ -402,6 +413,9 @@ struct TimelineSession {
     rows: Rc<Vec<TimelineRow>>,
     tool_focus: BTreeMap<String, FocusHandle>,
     open_tools: BTreeSet<String>,
+    /// Per-command disclosure overrides keyed by `command_id` (absent uses default:
+    /// collapsed for `Success`, expanded for `Error`).
+    open_commands: BTreeMap<String, bool>,
     tool_bounds: Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
     active_card_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     _scroll_subscription: Subscription,
@@ -487,24 +501,7 @@ impl SessionTimeline {
             .iter()
             .map(TimelineItem::stable_id)
             .collect::<Vec<_>>();
-        // Evicted journal rows must not keep parsed Markdown or tool UI alive.
-        let visible = item_ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
-        state.markdown.retain(|id, _| visible.contains(id.as_str()));
-        let calls = self
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                TimelineItem::Tool(call) => Some(call.key.call_id.as_str()),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
-        state.tool_focus.retain(|id, _| calls.contains(id.as_str()));
-        state.open_tools.retain(|id| calls.contains(id.as_str()));
-        state
-            .tool_bounds
-            .lock()
-            .expect("lock tool bounds")
-            .retain(|id, _| calls.contains(id.as_str()));
+        retain_visible_state(state, &self.items, &item_ids);
         state.item_ids = item_ids;
         for item in self.items.iter() {
             match item {
@@ -533,7 +530,7 @@ impl SessionTimeline {
                         .entry(call.key.call_id.clone())
                         .or_insert_with(|| cx.focus_handle());
                 }
-                TimelineItem::User { .. } => {}
+                TimelineItem::User { .. } | TimelineItem::Command(_) => {}
             }
         }
         sync_scroller(state, &previous_rows, &previous_items, &self.items, cx);
@@ -563,6 +560,7 @@ impl SessionTimeline {
                 rows: Rc::new(Vec::new()),
                 tool_focus: BTreeMap::new(),
                 open_tools: BTreeSet::new(),
+                open_commands: BTreeMap::new(),
                 tool_bounds: Arc::new(Mutex::new(BTreeMap::new())),
                 active_card_bounds: Arc::new(Mutex::new(None)),
                 _scroll_subscription: scroll_subscription,
@@ -868,6 +866,53 @@ impl SessionTimeline {
             cx.notify();
         }
     }
+
+    fn toggle_command(&mut self, command_id: &str, open: bool, cx: &mut Context<Self>) {
+        let Some(state) = self.states.get_mut(&self.session) else {
+            return;
+        };
+        state.open_commands.insert(command_id.to_owned(), open);
+        let stable_id = format!("command:{command_id}");
+        if let Some(index) = state.item_ids.iter().position(|id| id == &stable_id)
+            && let Some(row) = row_for_item(&state.rows, index)
+        {
+            state.scroller.update(cx, |scroller, cx| {
+                scroller.remeasure_items(row..row + 1, cx);
+            });
+        }
+        cx.notify();
+    }
+}
+
+/// Evicted journal rows must not keep parsed Markdown, tool state, or command
+/// disclosure overrides alive.
+fn retain_visible_state(state: &mut TimelineSession, items: &[TimelineItem], item_ids: &[String]) {
+    let visible = item_ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    state.markdown.retain(|id, _| visible.contains(id.as_str()));
+    let calls = items
+        .iter()
+        .filter_map(|item| match item {
+            TimelineItem::Tool(call) => Some(call.key.call_id.as_str()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    state.tool_focus.retain(|id, _| calls.contains(id.as_str()));
+    state.open_tools.retain(|id| calls.contains(id.as_str()));
+    let commands = items
+        .iter()
+        .filter_map(|item| match item {
+            TimelineItem::Command(command) => Some(command.command_id.as_str()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    state
+        .open_commands
+        .retain(|id, _| commands.contains(id.as_str()));
+    state
+        .tool_bounds
+        .lock()
+        .expect("lock tool bounds")
+        .retain(|id, _| calls.contains(id.as_str()));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -941,6 +986,7 @@ impl Render for SessionTimeline {
         let markdown = state.markdown.clone();
         let tool_focus = state.tool_focus.clone();
         let open_tools = state.open_tools.clone();
+        let open_commands = state.open_commands.clone();
         let tool_bounds = Arc::clone(&state.tool_bounds);
         let active_card_bounds = Arc::clone(&state.active_card_bounds);
         let connection = state.connection;
@@ -963,6 +1009,7 @@ impl Render for SessionTimeline {
                     &markdown,
                     &tool_focus,
                     &open_tools,
+                    &open_commands,
                     &tool_bounds,
                     &active_card_bounds,
                     connection,
@@ -1025,6 +1072,7 @@ fn render_row(
     markdown: &BTreeMap<String, Entity<TextViewState>>,
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
+    open_commands: &BTreeMap<String, bool>,
     tool_bounds: &Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
     active_card_bounds: &Arc<Mutex<Option<Bounds<Pixels>>>>,
     connection: ConnectionState,
@@ -1048,6 +1096,7 @@ fn render_row(
                 markdown,
                 tool_focus,
                 open_tools,
+                open_commands,
                 tool_bounds,
                 connection,
                 pending_link,
@@ -1072,6 +1121,7 @@ fn render_row(
             markdown,
             tool_focus,
             open_tools,
+            open_commands,
             tool_bounds,
             active_card_bounds,
             connection,
@@ -1259,6 +1309,7 @@ fn render_active_turn(
     markdown: &BTreeMap<String, Entity<TextViewState>>,
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
+    open_commands: &BTreeMap<String, bool>,
     tool_bounds: &Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
     active_card_bounds: &Arc<Mutex<Option<Bounds<Pixels>>>>,
     connection: ConnectionState,
@@ -1327,6 +1378,7 @@ fn render_active_turn(
                             markdown,
                             tool_focus,
                             open_tools,
+                            open_commands,
                             tool_bounds,
                             connection,
                             pending_link,
@@ -1356,6 +1408,7 @@ fn render_item(
     markdown: &BTreeMap<String, Entity<TextViewState>>,
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
+    open_commands: &BTreeMap<String, bool>,
     tool_bounds: &Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
     connection: ConnectionState,
     pending_link: &Arc<Mutex<Option<String>>>,
@@ -1438,7 +1491,289 @@ fn render_item(
                 })
                 .into_any_element()
         }
+        TimelineItem::Command(command) => {
+            render_command_item(&command, entity, open_commands, tokens)
+        }
     }
+}
+
+fn truncate_utf8_with_ellipsis(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut boundary = max_bytes;
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    let mut out = text[..boundary].trim_end().to_owned();
+    out.push('…');
+    out
+}
+
+fn sanitize_command_header(command: &CommandProjection) -> String {
+    let raw = command.command_line();
+    let mut normalized = String::new();
+    for part in raw.split(|ch: char| ch.is_whitespace() || ch.is_control()) {
+        if part.is_empty() {
+            continue;
+        }
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(part);
+    }
+    if normalized.is_empty() {
+        return "Command".to_owned();
+    }
+    truncate_utf8_with_ellipsis(&normalized, COMMAND_LINE_MAX_BYTES)
+}
+
+fn sanitize_command_output(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    let mut truncated = false;
+    while let Some(ch) = chars.next() {
+        let normalized = match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                '\n'
+            }
+            '\n' | '\t' => ch,
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if out.len() + normalized.len_utf8() > max_bytes {
+            truncated = true;
+            break;
+        }
+        out.push(normalized);
+    }
+    if out.trim().is_empty() {
+        return String::new();
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
+struct CommandOutputDisplay {
+    full: String,
+    preview: String,
+    collapsible: bool,
+}
+
+fn prepare_command_output(raw: &str) -> Option<CommandOutputDisplay> {
+    let full = sanitize_command_output(raw, COMMAND_OUTPUT_MAX_BYTES);
+    if full.is_empty() {
+        return None;
+    }
+    let line_count = full.lines().count();
+    let collapsible =
+        line_count > COMMAND_PREVIEW_MAX_LINES || full.len() > COMMAND_PREVIEW_MAX_BYTES;
+    if !collapsible {
+        return Some(CommandOutputDisplay {
+            preview: full.clone(),
+            full,
+            collapsible: false,
+        });
+    }
+    let head = full
+        .lines()
+        .take(COMMAND_PREVIEW_MAX_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let preview = if head.len() > COMMAND_PREVIEW_MAX_BYTES {
+        truncate_utf8_with_ellipsis(&head, COMMAND_PREVIEW_MAX_BYTES)
+    } else {
+        let mut out = head.trim_end().to_owned();
+        out.push('…');
+        out
+    };
+    Some(CommandOutputDisplay {
+        full,
+        preview,
+        collapsible: true,
+    })
+}
+
+fn render_command_status(
+    command_id: &str,
+    status: &CommandStatus,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let base = div()
+        .id(format!("command-status-{command_id}"))
+        .test_support()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .text_size(tokens.metis.metadata_font_size);
+    match status {
+        CommandStatus::Running => base
+            .text_color(tokens.metis.status_info)
+            .child(Spinner::new().xsmall())
+            .child(Label::new("Running…"))
+            .into_any_element(),
+        CommandStatus::Success { .. } => base
+            .text_color(tokens.metis.foreground_secondary)
+            .child(Icon::new(IconName::CircleCheck).xsmall())
+            .child(Label::new("Done"))
+            .into_any_element(),
+        CommandStatus::Error { .. } => base
+            .text_color(tokens.metis.status_info)
+            .child(Icon::new(IconName::TriangleAlert).xsmall())
+            .child(Label::new("Failed"))
+            .into_any_element(),
+    }
+}
+
+fn render_command_output(
+    command_id: &str,
+    output: CommandOutputDisplay,
+    expanded: bool,
+    is_error: bool,
+    entity: &Entity<SessionTimeline>,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let visible_text = if output.collapsible && !expanded {
+        output.preview
+    } else {
+        output.full
+    };
+    let mut container = div().flex().flex_col().gap_1().w_full().min_w_0().child(
+        div()
+            .id(format!("command-output-{command_id}"))
+            .test_support()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .pt_1()
+            .border_t_1()
+            .border_color(tokens.metis.border_subtle)
+            .text_size(tokens.projected.mono_font_size)
+            .text_color(if is_error {
+                tokens.projected.foreground
+            } else {
+                tokens.metis.foreground_secondary
+            })
+            .child(Label::new(visible_text)),
+    );
+    if output.collapsible {
+        let next_open = !expanded;
+        let toggle_entity = entity.clone();
+        let toggle_id = command_id.to_owned();
+        let toggle_label = if expanded {
+            "Hide output"
+        } else {
+            "Show output"
+        };
+        let toggle_icon = if expanded {
+            IconName::ChevronUp
+        } else {
+            IconName::ChevronDown
+        };
+        container = container.child(
+            div().flex().items_center().justify_start().child(
+                Button::new(format!("command-toggle-{command_id}"))
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(toggle_icon).xsmall())
+                    .label(toggle_label)
+                    .min_h(px(COMMAND_TOGGLE_MIN_HIT_TARGET))
+                    .min_w(px(COMMAND_TOGGLE_MIN_HIT_TARGET))
+                    .on_click(move |_, _, cx| {
+                        toggle_entity.update(cx, |timeline, cx| {
+                            timeline.toggle_command(&toggle_id, next_open, cx);
+                        });
+                    }),
+            ),
+        );
+    }
+    container.into_any_element()
+}
+
+fn render_command_item(
+    command: &CommandProjection,
+    entity: &Entity<SessionTimeline>,
+    open_commands: &BTreeMap<String, bool>,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let command_id = &command.command_id;
+    let header_line = sanitize_command_header(command);
+    let is_error = matches!(command.status, CommandStatus::Error { .. });
+    let output_display = match &command.status {
+        CommandStatus::Running => None,
+        CommandStatus::Success { text } => text.as_deref().and_then(prepare_command_output),
+        CommandStatus::Error { text } => prepare_command_output(text.as_ref()).or_else(|| {
+            Some(CommandOutputDisplay {
+                full: "Command failed.".to_owned(),
+                preview: "Command failed.".to_owned(),
+                collapsible: false,
+            })
+        }),
+    };
+    let expanded = open_commands.get(command_id).copied().unwrap_or(is_error);
+
+    div()
+        .id(format!("command-item-{command_id}"))
+        .test_support()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .my_1()
+        .px_2p5()
+        .py_1p5()
+        .rounded(tokens.projected.radius)
+        .bg(tokens.metis.code_surface)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .id(format!("command-header-{command_id}"))
+                .test_support()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(tokens.metis.foreground_secondary)
+                                .child(Icon::new(IconName::SquareTerminal).xsmall()),
+                        )
+                        .child(
+                            div()
+                                .id(format!("command-line-{command_id}"))
+                                .test_support()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_size(tokens.projected.mono_font_size)
+                                .text_color(tokens.projected.foreground)
+                                .child(Label::new(header_line)),
+                        ),
+                )
+                .child(render_command_status(command_id, &command.status, tokens)),
+        )
+        .children(output_display.map(|output| {
+            render_command_output(command_id, output, expanded, is_error, entity, tokens)
+        }))
+        .into_any_element()
 }
 
 fn tool_job_callbacks(

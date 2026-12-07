@@ -1,16 +1,20 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    ops::Range,
     rc::Rc,
 };
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Render, RenderOnce,
     ScrollHandle, SharedString, Subscription, WeakEntity, Window,
-    base::{Disableable as _, TestSupportExt as _},
+    base::{Button as BaseButton, Disableable as _, TestSupportExt as _},
     component::{
         Icon, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{InputEvent, Textarea, TextareaState},
+        input::{
+            Enter as InputEnter, Escape as InputEscape, Indent as InputIndent, InputEvent,
+            MoveDown as InputMoveDown, MoveUp as InputMoveUp, Textarea, TextareaState,
+        },
         label::Label,
         menu::{DropdownMenu as _, PopupMenu},
     },
@@ -20,17 +24,18 @@ use gpui_kit::{
 };
 
 use metis::client::{
-    CatalogModel, CatalogProviderFailure, ModelRoute, ModelSelection, PERMISSION_PRESET_AUTO,
-    PERMISSION_PRESET_CUSTOM, PERMISSION_PRESET_DANGER_FULL_ACCESS, PromptMode, QueuePlacement,
-    SessionQueuedItem, UserQuestionOutcome,
+    CatalogModel, CatalogProviderFailure, CommandDescriptor, ModelRoute, ModelSelection,
+    PERMISSION_PRESET_AUTO, PERMISSION_PRESET_CUSTOM, PERMISSION_PRESET_DANGER_FULL_ACCESS,
+    PromptMode, QueuePlacement, SessionQueuedItem, UserQuestionOutcome,
 };
 
 use super::{
-    ApprovalDecision, ApprovalDockItem, ApprovalState, ConnectionState, EffectHandler,
-    EffectResult, ExecutionState, FocusAnchor, HostQueueSnapshot, MainView, PermissionCatalogState,
-    Region, RequestNonceGenerator, SessionIntent, SessionKey, SessionPermissionState,
-    SessionProjection, StandaloneApprovalProjection, StatsInput, TimelineItem, ToolCallKey,
-    ToolCallProjection, Workbench, approval_dock,
+    ApprovalDecision, ApprovalDockItem, ApprovalState, CommandCatalogState, CommandCompletion,
+    CommandOutcome, ConnectionState, EffectHandler, EffectResult, ExecutionState, FocusAnchor,
+    HostQueueSnapshot, MainView, PermissionCatalogState, Region, RequestNonceGenerator,
+    SessionCommandState, SessionIntent, SessionKey, SessionPermissionState, SessionProjection,
+    StandaloneApprovalProjection, StatsInput, TimelineItem, ToolCallKey, ToolCallProjection,
+    Workbench, approval_dock,
     host_bridge::{PromptReceipt, QueueUpdateError},
     host_projection::{UserQuestionLifecycle, UserQuestionProjection},
     logical_id,
@@ -51,6 +56,60 @@ const QUEUE_LIST_MIN_HEIGHT: f32 = 72.;
 const COMPOSER_CARD_RESERVE_HEIGHT: f32 = 136.;
 /// Cap tracked acknowledged submits per Session so long sessions stay bounded.
 const ACKNOWLEDGED_SUBMIT_LIMIT: usize = 16;
+/// Bounded vertical height for the Composer inline completion popover so the
+/// timeline keeps `MIN_TIMELINE_HEIGHT` even at 1120×760 / 150% text scale.
+const COMMAND_POPOVER_MAX_HEIGHT: f32 = 200.;
+/// Minimum scroll viewport for the inline completion popover in compact windows.
+const COMMAND_POPOVER_MIN_HEIGHT: f32 = 88.;
+/// Minimum hit target height for clickable completion rows (A11Y-03 floor >= 24px).
+const COMMAND_ROW_MIN_HEIGHT: f32 = 28.;
+/// Minimum hit target height for compact inline command actions (Cancel / Retry).
+const COMMAND_ACTION_MIN_HEIGHT: f32 = 24.;
+const MAX_COMMAND_NAME_BYTES: usize = 36;
+const MAX_COMMAND_HINT_BYTES: usize = 32;
+const MAX_COMMAND_DESC_BYTES: usize = 96;
+const MAX_COMMAND_LINE_BYTES: usize = 96;
+const MAX_COMMAND_ERROR_BYTES: usize = 160;
+const SLASH_POPOVER_CONTEXT: &str = "ComposerSlashPopover";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompletionTriggerKind {
+    SlashCommand,
+}
+
+/// Active inline completion trigger parsed from the Composer draft. Shared by
+/// `/` slash commands and designed to host future `@` file-reference triggers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CompletionTrigger {
+    kind: CompletionTriggerKind,
+    query: String,
+    #[allow(dead_code)] // Reserved for in-line range replacement (e.g. future `@` mentions).
+    replace_range: Range<usize>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SubmittedSlashDraft {
+    raw_draft: String,
+    trimmed_line: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SlashCommandFeedback {
+    Error(String),
+    Info(String),
+}
+
+impl SlashCommandFeedback {
+    fn text(&self) -> &str {
+        match self {
+            Self::Error(text) | Self::Info(text) => text.as_str(),
+        }
+    }
+
+    const fn is_error(&self) -> bool {
+        matches!(self, Self::Error(_))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum StatsDomain {
@@ -157,11 +216,34 @@ struct ComposerSession {
     /// Intended focus destination recorded on explicit local queue removal/clear;
     /// applied only when a row marked `removing == true` disappears in `observeState`.
     pending_removal_focus: Option<PendingQueueRemovalFocus>,
+    /// Most recent settled slash-command completion delivered to this Session.
+    last_slash_command_completion: Option<CommandCompletion>,
+    /// Highlighted row index inside the active inline completion popover.
+    slash_selected_index: usize,
+    /// Exact draft string for which the completion popover was dismissed via `Escape`
+    /// or submit, preventing re-opening until the user edits the draft.
+    slash_popover_dismissed_for: Option<String>,
+    /// Independent scroll state for the inline completion popover list.
+    slash_popover_scroll: ScrollHandle,
+    /// Most recently submitted slash-command draft awaiting Host settlement so
+    /// `MatchedSuccess` clears only an unmodified draft.
+    pending_slash_draft: Option<SubmittedSlashDraft>,
+    /// Per-Session inline feedback for slash-command failures, cancellation, or offline blocks.
+    slash_feedback: Option<SlashCommandFeedback>,
     open_stats: BTreeSet<StatsDomain>,
     _input_subscription: Subscription,
     _queue_focus_subscription: Subscription,
     _approval_focus_subscription: Subscription,
     _question_focus_subscription: Subscription,
+}
+
+impl ComposerSession {
+    fn reset_slash_selection(&mut self) {
+        self.slash_selected_index = 0;
+        self.slash_popover_scroll
+            .set_offset(gpui_kit::Point::default());
+        self.slash_feedback = None;
+    }
 }
 
 type OpenChangeHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
@@ -175,6 +257,7 @@ pub(super) struct Composer {
     standalone_approval: Option<StandaloneApprovalProjection>,
     user_question: Option<UserQuestionProjection>,
     permission: SessionPermissionState,
+    commands: SessionCommandState,
     models: Rc<Vec<CatalogModel>>,
     catalog_failures: Rc<Vec<CatalogProviderFailure>>,
     initial_selection: Option<ModelSelection>,
@@ -202,6 +285,11 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "tab",
+            AcceptSlashCompletion,
+            Some(SLASH_POPOVER_CONTEXT),
+        )]);
         let (approval, standalone_approval) = split_decision_surface(projection.decision_surface());
         let mut this = Self {
             session: projection.key.clone(),
@@ -212,6 +300,7 @@ impl Composer {
             standalone_approval,
             user_question,
             permission: projection.permission.clone(),
+            commands: projection.commands.clone(),
             models: Rc::clone(&projection.models),
             catalog_failures: Rc::default(),
             initial_selection: projection.initial_selection.clone(),
@@ -248,6 +337,7 @@ impl Composer {
         self.standalone_approval = standalone_approval;
         self.user_question = user_question;
         self.permission = projection.permission.clone();
+        self.commands = projection.commands.clone();
         self.models.clone_from(&projection.models);
         self.initial_selection
             .clone_from(&projection.initial_selection);
@@ -277,6 +367,181 @@ impl Composer {
         }
         self.permission = permission;
         cx.notify();
+    }
+
+    pub(super) fn set_command_state(
+        &mut self,
+        session: &SessionKey,
+        commands: SessionCommandState,
+        cx: &mut Context<Self>,
+    ) {
+        if &self.session != session || self.commands == commands {
+            return;
+        }
+        self.commands = commands;
+        cx.notify();
+    }
+
+    /// Clear the Session's Composer draft when a confirmed slash command (such as
+    /// a high-risk `/permission <preset>` dialog confirmation) completes and the
+    /// user has not edited the draft in the meantime (`STA-06`).
+    pub(super) fn clear_slash_draft_if_unmodified(
+        &mut self,
+        session: &SessionKey,
+        submitted_line: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.states.get_mut(session) else {
+            return;
+        };
+        let expected_raw = state
+            .pending_slash_draft
+            .as_ref()
+            .filter(|pending| pending.trimmed_line == submitted_line.trim())
+            .map(|pending| pending.raw_draft.clone());
+        if expected_raw.is_some() {
+            state.pending_slash_draft = None;
+        }
+        let current_draft = state.input.read(cx).value().to_string();
+        let unchanged = expected_raw
+            .as_deref()
+            .is_some_and(|raw| current_draft == raw)
+            || current_draft == submitted_line;
+        if unchanged {
+            state
+                .input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            state.slash_popover_dismissed_for = None;
+            state.slash_selected_index = 0;
+            state
+                .slash_popover_scroll
+                .set_offset(gpui_kit::Point::default());
+        }
+        state.slash_feedback = None;
+        if &self.session == session {
+            cx.notify();
+        }
+    }
+
+    /// Clear any tracked pending slash-command draft without modifying the input
+    /// (e.g. when a high-risk `/permission <preset>` confirmation Dialog is cancelled).
+    pub(super) fn clear_pending_slash_draft(&mut self, session: &SessionKey, submitted_line: &str) {
+        if let Some(state) = self.states.get_mut(session)
+            && state
+                .pending_slash_draft
+                .as_ref()
+                .is_some_and(|pending| pending.trimmed_line == submitted_line.trim())
+        {
+            state.pending_slash_draft = None;
+        }
+    }
+
+    /// Receive a settled slash-command completion for `session` from the live
+    /// bridge or deterministic test harness without stealing focus (`STA-06`).
+    pub(super) fn settle_slash_command(
+        &mut self,
+        session: &SessionKey,
+        completion: &CommandCompletion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.states.get_mut(session) {
+            state.last_slash_command_completion = Some(completion.clone());
+            let expected_raw = state
+                .pending_slash_draft
+                .as_ref()
+                .filter(|pending| pending.trimmed_line == completion.line.trim())
+                .map(|pending| pending.raw_draft.clone());
+            if expected_raw.is_some() {
+                state.pending_slash_draft = None;
+            }
+            match &completion.outcome {
+                CommandOutcome::MatchedSuccess { .. } => {
+                    let current_draft = state.input.read(cx).value().to_string();
+                    let unchanged = expected_raw
+                        .as_deref()
+                        .is_some_and(|raw| current_draft == raw)
+                        || current_draft == completion.line;
+                    if unchanged {
+                        state
+                            .input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        state.slash_popover_dismissed_for = None;
+                        state.slash_selected_index = 0;
+                    }
+                    state.slash_feedback = None;
+                }
+                CommandOutcome::MatchedError { text, .. } => {
+                    let bounded = sanitize_single_line(text, MAX_COMMAND_ERROR_BYTES);
+                    let message = if bounded.is_empty() {
+                        "Command failed on the Host. Edit the draft and try again.".to_owned()
+                    } else {
+                        bounded
+                    };
+                    state.slash_feedback = Some(SlashCommandFeedback::Error(message));
+                }
+                CommandOutcome::NotMatched => {
+                    state.slash_feedback = Some(SlashCommandFeedback::Error(
+                        "Unknown command. Type / to see available commands.".to_owned(),
+                    ));
+                }
+                CommandOutcome::Cancelled => {
+                    state.slash_feedback =
+                        Some(SlashCommandFeedback::Info("Command cancelled.".to_owned()));
+                }
+                CommandOutcome::TransportError(error) => {
+                    let bounded = sanitize_single_line(error, MAX_COMMAND_ERROR_BYTES);
+                    let message = if bounded.is_empty() {
+                        "Could not run command because the Host connection failed.".to_owned()
+                    } else {
+                        format!("Could not run command: {bounded}")
+                    };
+                    state.slash_feedback = Some(SlashCommandFeedback::Error(message));
+                }
+            }
+        }
+        if &self.session == session {
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_slash_command_completion(
+        &self,
+        session: &SessionKey,
+    ) -> Option<&CommandCompletion> {
+        self.states
+            .get(session)
+            .and_then(|state| state.last_slash_command_completion.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(super) fn command_state(&self) -> &SessionCommandState {
+        &self.commands
+    }
+
+    #[cfg(test)]
+    pub(super) fn slash_feedback(&self) -> Option<&str> {
+        self.states
+            .get(&self.session)
+            .and_then(|state| state.slash_feedback.as_ref())
+            .map(SlashCommandFeedback::text)
+    }
+
+    #[cfg(test)]
+    pub(super) fn slash_popover_scroll(&self) -> Option<&ScrollHandle> {
+        self.states
+            .get(&self.session)
+            .map(|state| &state.slash_popover_scroll)
+    }
+
+    #[cfg(test)]
+    pub(super) fn slash_selected_command_name(&self, cx: &App) -> Option<String> {
+        let draft = self.current_draft(cx)?;
+        let trigger = self.active_slash_trigger(&draft)?;
+        self.highlighted_slash_command(&trigger.query)
+            .map(|cmd| cmd.name)
     }
 
     /// Synchronize authoritative Session `modelSelection`, Host queue rows,
@@ -820,6 +1085,10 @@ impl Composer {
                     {
                         state.retryable_submit = None;
                     }
+                    if state.slash_popover_dismissed_for.as_deref() != Some(current_text.as_str()) {
+                        state.slash_popover_dismissed_for = None;
+                    }
+                    state.reset_slash_selection();
                 }
                 cx.notify();
             }
@@ -880,6 +1149,12 @@ impl Composer {
                 last_generation: projection.generation,
                 pending_reconnect_audit: false,
                 pending_removal_focus: None,
+                last_slash_command_completion: None,
+                slash_selected_index: 0,
+                slash_popover_dismissed_for: None,
+                slash_popover_scroll: ScrollHandle::new(),
+                pending_slash_draft: None,
+                slash_feedback: None,
                 open_stats: BTreeSet::new(),
                 _input_subscription: input_subscription,
                 _queue_focus_subscription: queue_focus_subscription,
@@ -2032,12 +2307,367 @@ impl Composer {
         cx.notify();
     }
 
-    fn submit_with_mode(&mut self, mode: PromptMode, cx: &mut Context<Self>) {
+    fn active_slash_trigger(&self, draft: &str) -> Option<CompletionTrigger> {
+        if self.connection == ConnectionState::Online
+            && matches!(self.commands.catalog, CommandCatalogState::Unsupported)
+        {
+            return None;
+        }
+        let trigger = parse_completion_trigger(draft)?;
+        if trigger.kind != CompletionTriggerKind::SlashCommand {
+            return None;
+        }
+        let state = self.states.get(&self.session)?;
+        if state.slash_popover_dismissed_for.as_deref() == Some(draft) {
+            return None;
+        }
+        Some(trigger)
+    }
+
+    fn is_slash_command_in_flight(&self, trimmed_line: &str) -> bool {
+        self.commands
+            .in_flight
+            .iter()
+            .any(|(_, line)| line.trim() == trimmed_line)
+    }
+
+    fn accept_slash_completion(
+        &mut self,
+        command: &CommandDescriptor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.states.get_mut(&self.session) else {
+            return;
+        };
+        let sanitized_name = collapse_whitespace(&command.name);
+        if sanitized_name.is_empty() {
+            return;
+        }
+        let expects_args = command.input.is_some();
+        let inserted = if expects_args {
+            format!("/{sanitized_name} ")
+        } else {
+            format!("/{sanitized_name}")
+        };
+        // Adding a trailing space naturally closes the command-name trigger. For
+        // argument-free commands, mark this exact string dismissed so the popover
+        // closes immediately and the next Enter runs the command directly.
+        state.slash_popover_dismissed_for = (!expects_args).then(|| inserted.clone());
+        state.slash_selected_index = 0;
+        state.slash_feedback = None;
+        let input = state.input.clone();
+        let end = inserted.len();
+        input.update(cx, |input, cx| {
+            input.set_value(inserted, window, cx);
+            input.set_selected_range(end..end, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn highlighted_slash_command(&self, query: &str) -> Option<CommandDescriptor> {
+        let matches = filter_slash_commands(self.commands.descriptors(), query);
+        if matches.is_empty() {
+            return None;
+        }
+        let selected_idx = self
+            .states
+            .get(&self.session)
+            .map_or(0, |state| state.slash_selected_index)
+            .min(matches.len() - 1);
+        Some(matches[selected_idx].clone())
+    }
+
+    fn move_slash_selection(&mut self, forward: bool, query: &str) -> bool {
+        let match_count = filter_slash_commands(self.commands.descriptors(), query).len();
+        if match_count == 0 {
+            return false;
+        }
+        if let Some(state) = self.states.get_mut(&self.session) {
+            let current = state.slash_selected_index.min(match_count - 1);
+            let next = if forward {
+                (current + 1) % match_count
+            } else if current == 0 {
+                match_count - 1
+            } else {
+                current - 1
+            };
+            state.slash_selected_index = next;
+            state.slash_popover_scroll.scroll_to_item(next);
+        }
+        true
+    }
+
+    fn current_draft(&self, cx: &App) -> Option<String> {
+        self.states
+            .get(&self.session)
+            .map(|state| state.input.read(cx).value().to_string())
+    }
+
+    fn dismiss_slash_popover(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(draft) = self.current_draft(cx) else {
+            return false;
+        };
+        if self.active_slash_trigger(&draft).is_none() {
+            return false;
+        }
+        if let Some(state) = self.states.get_mut(&self.session) {
+            state.slash_popover_dismissed_for = Some(draft);
+        }
+        cx.notify();
+        true
+    }
+
+    fn step_slash_popover(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        if self.connection != ConnectionState::Online {
+            return false;
+        }
+        let Some(draft) = self.current_draft(cx) else {
+            return false;
+        };
+        let Some(trigger) = self.active_slash_trigger(&draft) else {
+            return false;
+        };
+        if !self.move_slash_selection(forward, &trigger.query) {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    fn accept_highlighted_slash_command(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.connection != ConnectionState::Online {
+            return false;
+        }
+        let Some(draft) = self.current_draft(cx) else {
+            return false;
+        };
+        let Some(trigger) = self.active_slash_trigger(&draft) else {
+            return false;
+        };
+        let Some(chosen) = self.highlighted_slash_command(&trigger.query) else {
+            return false;
+        };
+        self.accept_slash_completion(&chosen, window, cx);
+        true
+    }
+
+    fn handle_slash_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(draft) = self.current_draft(cx) else {
+            return false;
+        };
+        if !is_slash_command_draft(&draft) {
+            return false;
+        }
+        if self.connection == ConnectionState::Online
+            && let Some(trigger) = self.active_slash_trigger(&draft)
+            && let Some(chosen) = self.highlighted_slash_command(&trigger.query)
+            && !chosen.name.eq_ignore_ascii_case(&trigger.query)
+        {
+            self.accept_slash_completion(&chosen, window, cx);
+            return true;
+        }
+        self.submit_slash_command(window, cx);
+        true
+    }
+
+    fn handle_editor_key_down(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.keystroke.modifiers;
+        let no_modifiers = !modifiers.control
+            && !modifiers.alt
+            && !modifiers.platform
+            && !modifiers.function
+            && !modifiers.shift;
+        let key = event.keystroke.key.as_str();
+
+        if key == "escape" && self.dismiss_slash_popover(cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if !no_modifiers {
+            return;
+        }
+        let handled = match key {
+            "up" => self.step_slash_popover(false, cx),
+            "down" => self.step_slash_popover(true, cx),
+            "tab" => self.accept_highlighted_slash_command(window, cx),
+            "enter" => self.handle_slash_enter(window, cx),
+            _ => false,
+        };
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
+    fn submit_slash_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(raw_draft) = self
+            .states
+            .get(&self.session)
+            .map(|state| state.input.read(cx).value().to_string())
+        else {
+            return;
+        };
+        let trimmed = raw_draft.trim().to_owned();
+        if !trimmed.starts_with('/') {
+            return;
+        }
+        if self.connection != ConnectionState::Online {
+            if let Some(state) = self.states.get_mut(&self.session) {
+                state.slash_feedback = Some(SlashCommandFeedback::Error(
+                    "Host is offline — reconnect to run commands.".to_owned(),
+                ));
+            }
+            cx.notify();
+            return;
+        }
+        if self.is_slash_command_in_flight(&trimmed) {
+            if let Some(state) = self.states.get_mut(&self.session) {
+                state.slash_feedback = Some(SlashCommandFeedback::Info(
+                    "Command is already running.".to_owned(),
+                ));
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(return_focus) = self.states.get_mut(&self.session).map(|state| {
+            state.pending_slash_draft = Some(SubmittedSlashDraft {
+                raw_draft: raw_draft.clone(),
+                trimmed_line: trimmed.clone(),
+            });
+            state.slash_feedback = None;
+            state.slash_popover_dismissed_for = Some(raw_draft);
+            state.input.read(cx).focus_handle(cx)
+        }) else {
+            return;
+        };
+        let session = self.session.clone();
+        let parent = self.parent.clone();
+        let composer = cx.weak_entity();
+        let dispatched_line = trimmed;
+        // Defer via `window.defer` so Workbench can sync command/permission state
+        // back into Composer without re-entrantly borrowing `Composer`.
+        window.defer(cx, move |window, cx| {
+            let Some(parent) = parent.upgrade() else {
+                return;
+            };
+            let result = parent.update(cx, |workbench, cx| {
+                workbench.dispatch_slash_command(
+                    &session,
+                    dispatched_line.clone(),
+                    Some(return_focus),
+                    window,
+                    cx,
+                )
+            });
+            if let Some(composer) = composer.upgrade() {
+                composer.update(cx, |composer, cx| {
+                    composer.on_slash_command_dispatched(&session, &dispatched_line, result, cx);
+                });
+            }
+        });
+        cx.notify();
+    }
+
+    fn on_slash_command_dispatched(
+        &mut self,
+        session: &SessionKey,
+        line: &str,
+        result: EffectResult,
+        cx: &mut Context<Self>,
+    ) {
+        if result != EffectResult::Unavailable {
+            return;
+        }
+        if let Some(state) = self.states.get_mut(session) {
+            if state
+                .pending_slash_draft
+                .as_ref()
+                .is_some_and(|pending| pending.trimmed_line == line)
+            {
+                state.pending_slash_draft = None;
+            }
+            let message = if self.connection == ConnectionState::Online {
+                "Command could not be sent because the Host is unavailable."
+            } else {
+                "Host is offline — reconnect to run commands."
+            };
+            state.slash_feedback = Some(SlashCommandFeedback::Error(message.to_owned()));
+        }
+        if &self.session == session {
+            cx.notify();
+        }
+    }
+
+    fn cancel_slash_command(
+        &mut self,
+        request_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection != ConnectionState::Online {
+            if let Some(state) = self.states.get_mut(&self.session) {
+                state.slash_feedback = Some(SlashCommandFeedback::Error(
+                    "Host is offline — reconnect to cancel commands.".to_owned(),
+                ));
+            }
+            cx.notify();
+            return;
+        }
+        let session = self.session.clone();
+        let parent = self.parent.clone();
+        window.defer(cx, move |_, cx| {
+            if let Some(parent) = parent.upgrade() {
+                parent.update(cx, |workbench, cx| {
+                    let _ = workbench.cancel_slash_command_intent(&session, request_id, cx);
+                });
+            }
+        });
+        cx.notify();
+    }
+
+    fn refresh_slash_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Online {
+            if let Some(state) = self.states.get_mut(&self.session) {
+                state.slash_feedback = Some(SlashCommandFeedback::Error(
+                    "Host is offline — reconnect to load commands.".to_owned(),
+                ));
+            }
+            cx.notify();
+            return;
+        }
+        let session = self.session.clone();
+        let parent = self.parent.clone();
+        window.defer(cx, move |_, cx| {
+            if let Some(parent) = parent.upgrade() {
+                parent.update(cx, |workbench, cx| {
+                    let _ = workbench.refresh_slash_commands_intent(&session, cx);
+                });
+            }
+        });
+        cx.notify();
+    }
+
+    fn submit_with_mode(&mut self, mode: PromptMode, window: &mut Window, cx: &mut Context<Self>) {
         let selection_valid = self.current_selection().is_some();
         let Some(state) = self.states.get(&self.session) else {
             return;
         };
         let text = state.input.read(cx).value().to_string();
+        if is_slash_command_draft(&text) {
+            self.submit_slash_command(window, cx);
+            return;
+        }
         let decision_pending = self.has_blocking_approval() || self.has_blocking_question();
         let action = primary_action(
             self.connection,
@@ -2103,16 +2733,573 @@ impl Composer {
         cx.notify();
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
-        self.submit_with_mode(PromptMode::Queue, cx);
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_with_mode(PromptMode::Queue, window, cx);
     }
 
-    fn steer_draft(&mut self, cx: &mut Context<Self>) {
+    fn steer_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.execution != ExecutionState::Running {
             return;
         }
-        self.submit_with_mode(PromptMode::Steer, cx);
+        self.submit_with_mode(PromptMode::Steer, window, cx);
     }
+}
+
+pub(super) fn is_slash_command_draft(draft: &str) -> bool {
+    draft.trim().starts_with('/')
+}
+
+fn parse_completion_trigger(draft: &str) -> Option<CompletionTrigger> {
+    let query = draft.strip_prefix('/')?;
+    if query.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(CompletionTrigger {
+        kind: CompletionTriggerKind::SlashCommand,
+        query: query.to_owned(),
+        replace_range: 0..draft.len(),
+    })
+}
+
+fn filter_slash_commands<'a>(
+    descriptors: &'a [CommandDescriptor],
+    query: &str,
+) -> Vec<&'a CommandDescriptor> {
+    let query_lower = query.to_lowercase();
+    if query_lower.is_empty() {
+        return descriptors.iter().collect();
+    }
+    let mut prefix_name = Vec::new();
+    let mut substring_name = Vec::new();
+    let mut substring_desc = Vec::new();
+    for descriptor in descriptors {
+        let name_lower = descriptor.name.to_lowercase();
+        if name_lower.starts_with(&query_lower) {
+            prefix_name.push(descriptor);
+        } else if name_lower.contains(&query_lower) {
+            substring_name.push(descriptor);
+        } else if descriptor.description.to_lowercase().contains(&query_lower) {
+            substring_desc.push(descriptor);
+        }
+    }
+    prefix_name.extend(substring_name);
+    prefix_name.extend(substring_desc);
+    prefix_name
+}
+
+type CompletionRowHandler = Rc<dyn Fn(&mut Composer, &mut Window, &mut Context<Composer>)>;
+
+struct CompletionPopoverRow {
+    id: SharedString,
+    primary: SharedString,
+    hint: Option<SharedString>,
+    description: SharedString,
+    accessibility_label: SharedString,
+    selected: bool,
+    disabled: bool,
+    on_select: CompletionRowHandler,
+}
+
+enum CompletionPopoverContent {
+    Loading {
+        label: &'static str,
+    },
+    Empty {
+        label: &'static str,
+    },
+    Offline {
+        notice: &'static str,
+        rows: Vec<CompletionPopoverRow>,
+    },
+    Failed {
+        message: SharedString,
+        retry_label: &'static str,
+        rows: Vec<CompletionPopoverRow>,
+        on_retry: CompletionRowHandler,
+    },
+    Rows(Vec<CompletionPopoverRow>),
+}
+
+struct CompletionPopoverProps {
+    content: CompletionPopoverContent,
+    max_height: f32,
+    scroll: ScrollHandle,
+    tokens: ResolvedTokens,
+}
+
+fn build_slash_command_rows(
+    matches: &[&CommandDescriptor],
+    selected_index: usize,
+    online: bool,
+) -> Vec<CompletionPopoverRow> {
+    let mut name_counts: HashMap<&str, usize> = HashMap::new();
+    for cmd in matches {
+        *name_counts.entry(cmd.name.as_str()).or_insert(0) += 1;
+    }
+    let clamped_selected = if matches.is_empty() {
+        0
+    } else {
+        selected_index.min(matches.len() - 1)
+    };
+    matches
+        .iter()
+        .enumerate()
+        .map(|(index, cmd)| {
+            let clean_name = sanitize_single_line(&cmd.name, MAX_COMMAND_NAME_BYTES);
+            let display_name = if clean_name.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("/{clean_name}")
+            };
+            let hint = cmd
+                .input
+                .as_ref()
+                .map(|input| sanitize_single_line(&input.hint, MAX_COMMAND_HINT_BYTES))
+                .filter(|hint| !hint.is_empty());
+            let description = sanitize_single_line(&cmd.description, MAX_COMMAND_DESC_BYTES);
+            let a11y_label = match (&hint, description.is_empty()) {
+                (Some(hint), false) => format!("{display_name} {hint} — {description}"),
+                (Some(hint), true) => format!("{display_name} {hint}"),
+                (None, false) => format!("{display_name} — {description}"),
+                (None, true) => display_name.clone(),
+            };
+            let id_key = if name_counts.get(cmd.name.as_str()).copied().unwrap_or(0) > 1 {
+                format!("composer-command-item:{}:{index}", cmd.name)
+            } else {
+                format!("composer-command-item:{}", cmd.name)
+            };
+            let descriptor = (*cmd).clone();
+            CompletionPopoverRow {
+                id: id_key.into(),
+                primary: display_name.into(),
+                hint: hint.map(Into::into),
+                description: description.into(),
+                accessibility_label: a11y_label.into(),
+                selected: online && index == clamped_selected,
+                disabled: !online,
+                on_select: Rc::new(move |composer, window, cx| {
+                    composer.accept_slash_completion(&descriptor, window, cx);
+                }),
+            }
+        })
+        .collect()
+}
+
+fn build_slash_command_popover(
+    commands: &SessionCommandState,
+    query: &str,
+    selected_index: usize,
+    online: bool,
+    max_height: f32,
+    scroll: ScrollHandle,
+    tokens: ResolvedTokens,
+) -> Option<CompletionPopoverProps> {
+    let matches = filter_slash_commands(commands.descriptors(), query);
+    let content = if online {
+        match &commands.catalog {
+            CommandCatalogState::Cold | CommandCatalogState::Loading { cached: None } => {
+                CompletionPopoverContent::Loading {
+                    label: "Loading commands…",
+                }
+            }
+            CommandCatalogState::Unsupported => return None,
+            CommandCatalogState::Failed { message, cached } => {
+                let bounded = sanitize_single_line(message, MAX_COMMAND_ERROR_BYTES);
+                let text = if bounded.is_empty() {
+                    "Failed to load commands from the Host.".to_owned()
+                } else {
+                    format!("Failed to load commands: {bounded}")
+                };
+                let rows = cached
+                    .as_ref()
+                    .map_or_default(|_| build_slash_command_rows(&matches, selected_index, true));
+                CompletionPopoverContent::Failed {
+                    message: text.into(),
+                    retry_label: "Retry loading commands",
+                    rows,
+                    on_retry: Rc::new(|composer, window, cx| {
+                        composer.refresh_slash_commands(window, cx);
+                    }),
+                }
+            }
+            CommandCatalogState::Ready(_) | CommandCatalogState::Loading { cached: Some(_) } => {
+                if matches.is_empty() {
+                    CompletionPopoverContent::Empty {
+                        label: "No matching commands",
+                    }
+                } else {
+                    CompletionPopoverContent::Rows(build_slash_command_rows(
+                        &matches,
+                        selected_index,
+                        true,
+                    ))
+                }
+            }
+        }
+    } else {
+        CompletionPopoverContent::Offline {
+            notice: "Host is offline — reconnect to run commands.",
+            rows: build_slash_command_rows(&matches, selected_index, false),
+        }
+    };
+    Some(CompletionPopoverProps {
+        content,
+        max_height,
+        scroll,
+        tokens,
+    })
+}
+
+fn render_completion_row(
+    row: CompletionPopoverRow,
+    tokens: &ResolvedTokens,
+    cx: &mut Context<Composer>,
+) -> gpui_kit::AnyElement {
+    let selected = row.selected;
+    let disabled = row.disabled;
+    let selection = tokens.projected.selection;
+    let on_select = row.on_select;
+    let mut button = BaseButton::new(row.id)
+        .accessibility_label(row.accessibility_label)
+        .selected(selected)
+        .disabled(disabled)
+        .when(!disabled, Styled::cursor_pointer)
+        .w_full()
+        .min_w_0()
+        .min_h(px(COMMAND_ROW_MIN_HEIGHT))
+        .px_2()
+        .py_1()
+        .rounded(tokens.projected.radius)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .when(selected, |item| item.bg(selection))
+        .when(!disabled, |item| {
+            item.hover(move |style| style.bg(selection))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(tokens.projected.mono_font_size)
+                        .text_color(if disabled {
+                            tokens.projected.muted_foreground
+                        } else {
+                            tokens.projected.foreground
+                        })
+                        .child(Label::new(row.primary)),
+                )
+                .children(row.hint.map(|hint| {
+                    div()
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.projected.muted_foreground)
+                        .child(Label::new(hint))
+                })),
+        )
+        .children((!row.description.is_empty()).then(|| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_size(tokens.metis.metadata_font_size)
+                .text_color(if disabled {
+                    tokens.projected.muted_foreground
+                } else {
+                    tokens.metis.foreground_secondary
+                })
+                .child(Label::new(row.description))
+        }));
+    if !disabled {
+        button = button.on_click(cx.listener(move |this, _, window, cx| {
+            on_select(this, window, cx);
+        }));
+    }
+    button.into_any_element()
+}
+
+fn render_completion_rows_list(
+    rows: Vec<CompletionPopoverRow>,
+    max_height: f32,
+    scroll: &ScrollHandle,
+    tokens: &ResolvedTokens,
+    cx: &mut Context<Composer>,
+) -> gpui_kit::AnyElement {
+    div()
+        .id("composer-command-popover-list")
+        .test_support()
+        .w_full()
+        .min_w_0()
+        .max_h(px(max_height))
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .children(
+            rows.into_iter()
+                .map(|row| render_completion_row(row, tokens, cx)),
+        )
+        .into_any_element()
+}
+
+fn render_popover_status_row(
+    id: &'static str,
+    label: &'static str,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    div()
+        .id(id)
+        .test_support()
+        .px_2()
+        .py_1()
+        .min_w_0()
+        .text_color(tokens.metis.foreground_secondary)
+        .child(Label::new(label))
+        .into_any_element()
+}
+
+fn render_popover_error_footer(
+    message: SharedString,
+    retry_label: &'static str,
+    on_retry: CompletionRowHandler,
+    tokens: &ResolvedTokens,
+    cx: &mut Context<Composer>,
+) -> gpui_kit::AnyElement {
+    div()
+        .id("composer-command-popover-error")
+        .test_support()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .text_color(tokens.metis.status_info)
+                .child(Icon::new(IconName::TriangleAlert).xsmall())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_color(tokens.metis.foreground_secondary)
+                        .child(Label::new(message)),
+                ),
+        )
+        .child(
+            Button::new("composer-command-popover-retry")
+                .ghost()
+                .small()
+                .min_h(px(COMMAND_ACTION_MIN_HEIGHT))
+                .label(retry_label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_retry(this, window, cx);
+                })),
+        )
+        .into_any_element()
+}
+
+/// Anchored inline completion popover above the Composer card. Owns a single
+/// vertical scroll region (`LAY-01`) with zero nested cards (`LAY-04`) and is
+/// shared by `/` slash commands and future `@` file-reference completion.
+fn render_completion_popover(
+    props: CompletionPopoverProps,
+    cx: &mut Context<Composer>,
+) -> gpui_kit::AnyElement {
+    let CompletionPopoverProps {
+        content,
+        max_height,
+        scroll,
+        tokens,
+    } = props;
+
+    let mut container = div()
+        .id("composer-command-popover")
+        .test_support()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_1p5()
+        .rounded_md()
+        .border_1()
+        .border_color(tokens.projected.border)
+        .bg(tokens.projected.popover);
+
+    match content {
+        CompletionPopoverContent::Loading { label } => {
+            container = container.child(render_popover_status_row(
+                "composer-command-popover-loading",
+                label,
+                &tokens,
+            ));
+        }
+        CompletionPopoverContent::Empty { label } => {
+            container = container.child(render_popover_status_row(
+                "composer-command-popover-empty",
+                label,
+                &tokens,
+            ));
+        }
+        CompletionPopoverContent::Offline { notice, rows } => {
+            container = container.child(
+                div()
+                    .id("composer-command-popover-offline")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .min_w_0()
+                    .text_color(tokens.metis.status_info)
+                    .child(Icon::new(IconName::CircleAlert).xsmall())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_color(tokens.metis.foreground_secondary)
+                            .child(Label::new(notice)),
+                    ),
+            );
+            if !rows.is_empty() {
+                container = container.child(render_completion_rows_list(
+                    rows, max_height, &scroll, &tokens, cx,
+                ));
+            }
+        }
+        CompletionPopoverContent::Failed {
+            message,
+            retry_label,
+            rows,
+            on_retry,
+        } => {
+            if !rows.is_empty() {
+                container = container.child(render_completion_rows_list(
+                    rows, max_height, &scroll, &tokens, cx,
+                ));
+            }
+            container = container.child(render_popover_error_footer(
+                message,
+                retry_label,
+                on_retry,
+                &tokens,
+                cx,
+            ));
+        }
+        CompletionPopoverContent::Rows(rows) => {
+            container = container.child(render_completion_rows_list(
+                rows, max_height, &scroll, &tokens, cx,
+            ));
+        }
+    }
+
+    container.into_any_element()
+}
+
+fn render_in_flight_commands(
+    in_flight: &[(u64, String)],
+    online: bool,
+    tokens: &ResolvedTokens,
+    cx: &mut Context<Composer>,
+) -> Option<gpui_kit::AnyElement> {
+    if in_flight.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .id("composer-command-in-flight")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(in_flight.iter().map(|(request_id, line)| {
+                let request_id = *request_id;
+                let bounded_line = sanitize_single_line(line, MAX_COMMAND_LINE_BYTES);
+                div()
+                    .id(format!("composer-command-running:{request_id}"))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(tokens.metis.border_subtle)
+                    .bg(tokens.metis.code_surface)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_size(tokens.metis.metadata_font_size)
+                            .text_color(tokens.metis.foreground_secondary)
+                            .child(Label::new(format!("Running {bounded_line}…"))),
+                    )
+                    .child(
+                        Button::new(format!("composer-command-cancel:{request_id}"))
+                            .ghost()
+                            .small()
+                            .min_h(px(COMMAND_ACTION_MIN_HEIGHT))
+                            .label("Cancel command")
+                            .disabled(!online)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.cancel_slash_command(request_id, window, cx);
+                            })),
+                    )
+            }))
+            .into_any_element(),
+    )
+}
+
+fn render_slash_feedback(
+    feedback: &SlashCommandFeedback,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let icon = if feedback.is_error() {
+        IconName::TriangleAlert
+    } else {
+        IconName::CircleAlert
+    };
+    div()
+        .id("composer-slash-feedback")
+        .test_support()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(tokens.metis.border_subtle)
+        .bg(tokens.metis.code_surface)
+        .text_color(tokens.metis.status_info)
+        .child(Icon::new(icon).xsmall())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_color(tokens.metis.foreground_secondary)
+                .child(Label::new(feedback.text().to_owned())),
+        )
+        .into_any_element()
 }
 
 fn split_decision_surface(
@@ -2399,7 +3586,13 @@ impl Render for Composer {
         };
         let input = state.input.clone();
         let queue_scroll = state.queue_scroll.clone();
+        let slash_popover_scroll = state.slash_popover_scroll.clone();
+        let slash_selected_index = state.slash_selected_index;
+        let slash_feedback = state.slash_feedback.clone();
         let draft = input.read(cx).value().to_string();
+        let is_slash_draft = is_slash_command_draft(&draft);
+        let slash_in_flight_duplicate =
+            is_slash_draft && self.is_slash_command_in_flight(draft.trim());
         let selection = self.current_selection();
         let decision_pending = self.has_blocking_approval() || self.has_blocking_question();
         let action_kind = action_kind(self.execution, decision_pending);
@@ -2410,10 +3603,15 @@ impl Render for Composer {
             selection.is_some(),
             &draft,
         );
-        let submit_disabled =
-            action.is_none() || state.pending_submit.is_some() || self.prompt_pending;
-        let can_steer_draft = self.execution == ExecutionState::Running
-            && self.connection == ConnectionState::Online
+        let online = self.connection == ConnectionState::Online;
+        let submit_disabled = if is_slash_draft {
+            !online || slash_in_flight_duplicate
+        } else {
+            action.is_none() || state.pending_submit.is_some() || self.prompt_pending
+        };
+        let can_steer_draft = !is_slash_draft
+            && self.execution == ExecutionState::Running
+            && online
             && selection.is_some()
             && !draft.trim().is_empty()
             && state.pending_submit.is_none()
@@ -2426,7 +3624,6 @@ impl Render for Composer {
         let open_stats = state.open_stats.clone();
         let queue_paused = state.queue_paused;
         let lost_submit = state.lost_submit.clone();
-        let online = self.connection == ConnectionState::Online;
         let running = self.execution == ExecutionState::Running;
         let parent = self.parent.upgrade().expect("composer owner is alive");
         let (host_catalog_ready, catalog_failures) = match parent.read(cx).host.as_ref() {
@@ -2455,6 +3652,27 @@ impl Render for Composer {
         );
         let queue_max_height = (body_cap - COMPOSER_CARD_RESERVE_HEIGHT)
             .clamp(QUEUE_LIST_MIN_HEIGHT, QUEUE_LIST_MAX_HEIGHT);
+        let command_popover_max_height = (body_cap - COMPOSER_CARD_RESERVE_HEIGHT)
+            .clamp(COMMAND_POPOVER_MIN_HEIGHT, COMMAND_POPOVER_MAX_HEIGHT);
+        let active_slash_trigger = self.active_slash_trigger(&draft);
+        let slash_tab_completable = online
+            && active_slash_trigger.as_ref().is_some_and(|trigger| {
+                !filter_slash_commands(self.commands.descriptors(), &trigger.query).is_empty()
+            });
+        let command_popover = active_slash_trigger.and_then(|trigger| {
+            let props = build_slash_command_popover(
+                &self.commands,
+                &trigger.query,
+                slash_selected_index,
+                online,
+                command_popover_max_height,
+                slash_popover_scroll,
+                tokens.clone(),
+            )?;
+            Some(render_completion_popover(props, cx))
+        });
+        let in_flight_commands =
+            render_in_flight_commands(&self.commands.in_flight, online, &tokens, cx);
         let menu_listener = window.listener_for(&parent, |this, open: &bool, window, cx| {
             this.model_menu_changed(*open, window, cx);
         });
@@ -2767,6 +3985,12 @@ impl Render for Composer {
                                     }))
                             }))
                     }))
+                    .children(in_flight_commands)
+                    .children(
+                        slash_feedback
+                            .as_ref()
+                            .map(|notice| render_slash_feedback(notice, &tokens)),
+                    )
                     .children(feedback.map(|feedback| {
                         div()
                             .id("composer-feedback")
@@ -2774,6 +3998,7 @@ impl Render for Composer {
                             .text_color(tokens.metis.foreground_secondary)
                             .child(Label::new(feedback))
                     }))
+                    .children(command_popover)
                     .child(
                         div()
                             .id("composer-card")
@@ -2790,6 +4015,50 @@ impl Render for Composer {
                                 div()
                                     .id("composer-editor")
                                     .test_support()
+                                    .when(slash_tab_completable, |editor| {
+                                        editor.key_context(SLASH_POPOVER_CONTEXT)
+                                    })
+                                    .on_action(cx.listener(
+                                        |this, _: &AcceptSlashCompletion, window, cx| {
+                                            if this.accept_highlighted_slash_command(window, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .capture_action(cx.listener(|this, _: &InputEscape, _, cx| {
+                                        if this.dismiss_slash_popover(cx) {
+                                            cx.stop_propagation();
+                                        }
+                                    }))
+                                    .capture_action(cx.listener(|this, _: &InputMoveUp, _, cx| {
+                                        if this.step_slash_popover(false, cx) {
+                                            cx.stop_propagation();
+                                        }
+                                    }))
+                                    .capture_action(cx.listener(
+                                        |this, _: &InputMoveDown, _, cx| {
+                                            if this.step_slash_popover(true, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .capture_action(cx.listener(
+                                        |this, _: &InputIndent, window, cx| {
+                                            if this.accept_highlighted_slash_command(window, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .capture_action(cx.listener(
+                                        |this, action: &InputEnter, window, cx| {
+                                            if !action.secondary
+                                                && this.handle_slash_enter(window, cx)
+                                            {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .capture_key_down(cx.listener(Self::handle_editor_key_down))
                                     .child(Textarea::new(&input).w_full().bordered(false)),
                             )
                             .child(
@@ -2831,20 +4100,24 @@ impl Render for Composer {
                                             .ghost()
                                             .label("Steer")
                                             .disabled(!can_steer_draft)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.steer_draft(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.steer_draft(window, cx);
                                             }))
                                     }))
                                     .child(
                                         Button::new("composer-submit")
                                             .ghost()
-                                            .label(match action_kind {
-                                                ComposerAction::Send => "Send",
-                                                ComposerAction::Queue => "Queue",
+                                            .label(if is_slash_draft {
+                                                "Run command"
+                                            } else {
+                                                match action_kind {
+                                                    ComposerAction::Send => "Send",
+                                                    ComposerAction::Queue => "Queue",
+                                                }
                                             })
                                             .disabled(submit_disabled)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.submit(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit(window, cx);
                                             })),
                                     ),
                             ),
@@ -2870,6 +4143,10 @@ struct SelectEffort {
     generation: u64,
     selection: ModelSelection,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, gpui_kit::Action)]
+#[action(namespace = metis_workbench, no_json)]
+struct AcceptSlashCompletion;
 
 #[derive(Clone, Debug, Default, PartialEq, gpui_kit::Action)]
 #[action(namespace = metis_workbench, no_json)]

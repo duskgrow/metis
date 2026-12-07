@@ -146,6 +146,13 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 - **`ToolCall <-> Job` 共享身份不变量**：`SessionJobsProjection` 按 `ToolCallKey`（优先 `rootCallId` 回退 `callId`）将后台任务摘要挂载到时间线既有 `ToolCall` 卡片行内（[`tool_call.rs`](../crates/metis/src/workbench/session/tool_call.rs) 与 [`timeline.rs`](../crates/metis/src/workbench/session/timeline.rs)），零重复卡片；行内展示实时七态摘要、`Inspect output`（打开 `JobsRail` 并订阅该任务输出）与 `Stop`（仅 `Running` 且在线时可用，发起 `job/kill` 并乐观进入 `Stopping`）。`JobsRail` 仅对 `tool_call.is_some()` 渲染 `View tool call` 跳转并展开源卡片。
 - **非抢焦点与 `Escape` 恢复**：后台任务到达、状态更新与输出流到达不抢占焦点、选区或滚动位置；存在 `FocusScope::Overlay`（如 `ModelsSettings` `Sheet`）时 `Escape` 只关闭最上层 Overlay 而不关闭底层 `JobsRail`；关闭 `JobsRail` 时若 Composer 未持有焦点，将焦点恢复至触发来源（Header `jobs-rail-entry` 或唤起它的源 `ToolCall` 卡片）。
 
+### 5.9 斜杠命令与时间线 `Command` 节点原生不变量
+
+- **命令目录与执行契约（`commands/list` / `commands/change` / `commands/execute`）**：命令目录按 Session 经 `commands/list` 加载，并随 Host `commands/change` 事件与重连热刷新；刷新期间保留已有缓存列表，加载失败时行内提供 `Retry loading commands` 且不阻塞手工输入提交，Host 不支持该端点时静默隐藏补全浮层。`commands/execute` 路由完全独立于模型目录与当前模型选择，支持非阻塞并发执行与进行中取消（按 `(request_id, line)` 追踪并阻止相同命令行重复提交）；协议层保留 `input.attachments` 与 `submittedAttachments` 能力元数据以统一承载后续文件/图片附件载荷。仅当 `MatchedSuccess` 且草稿未被进一步修改时清空输入；`MatchedError`、`NotMatched`、`Cancelled` 与 `TransportError` 完整保留草稿并给出行内反馈，异步完成回调不抢占焦点。
+- **持久配对与翻页回填（`command/run` ↔ `command/done`）**：持久日志事件 `command/run` 与 `command/done` 按 `commandId` 仅作日志配对并投影为独立 `TimelineItem::Command`，以 `anchor_seq`（优先 `run_seq`）交错落于对话 `TurnSpan` 边界之外，绝不改写 `TurnSpan`、不并入 `ActiveTurn`、也不伪造 `ToolCall` 卡片。通过 `session/events` 向上翻页拉取到被窗口截断的早期 `command/run` 时，按 `commandId` 原地回填对应 `command/done` 的名称、参数与锚点序号，避免重复条目。
+- **`/permission` 降噪与高风险确认连续性**：投影层对 `name == "permission"`、带非空参数且状态非 `Error` 的切换记录执行确定性隐藏（结果已由权限选择器呈现）；无参 `/permission` 查询与任意 `/permission` `Error` 始终保留在时间线。在 Composer 手工提交命中 `danger-full-access` 或动态 `auto` 的 `/permission <preset>` 时，复用权限选择器的居中高风险确认 `Dialog`，未确认前不派发。
+- **时间线 `Command` 节点披露态**：`TimelineItem::Command` 在 [`timeline.rs`](../crates/metis/src/workbench/session/timeline.rs) 中以全宽轻量中性条呈现（零嵌套卡片，仅读语义令牌），以非颜色图标与文本区分 `Running…`、`Done` 与 `Failed`。空输出仅渲染单行完成条；短输出（`≤ 3` 行且 `≤ 280` 字节）直接行内显示；多行或超长输出展示 3 行有界预览与 `Show output` / `Hide output` 折叠按钮（最小 `24×24` 命中区），展开覆盖按 `command_id` 存于 `SessionTimeline` 本地状态（`Success` 默认收起、`Error` 默认展开，淘汰条目同步清理）。切换展开仅重测目标虚拟行，不抢占焦点，也不破坏阅读滚动锚点。
+
 ## 6. 安全边界
 
 安全策略以生产 [`markdown.rs`](../crates/metis/src/workbench/markdown.rs)和[安全测试](../crates/metis/tests/workbench_markdown_security.rs)为正本，本文只保留边界，不维护参数表：

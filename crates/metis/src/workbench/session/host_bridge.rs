@@ -20,8 +20,8 @@ use metis::{
 use tokio::sync::mpsc;
 
 use super::{
-    ConnectionState, EffectResult, QueueItemProjection, SessionIntent, SessionKey,
-    SessionPermissionState, SessionProjection,
+    ConnectionState, EffectResult, QueueItemProjection, SessionCommandState, SessionIntent,
+    SessionKey, SessionPermissionState, SessionProjection,
     host_projection::{
         HostCommandEntry, HostCompactionEntry, HostSessionReducer, JobOutputProjection,
         SessionJobsProjection, UserQuestionProjection,
@@ -102,8 +102,7 @@ pub(super) struct HostPermissionState {
 
 /// Per-Session slash-command catalog state from `commands/list`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command menu.
-pub(super) enum HostCommandCatalogState {
+pub(in crate::workbench) enum HostCommandCatalogState {
     #[default]
     Cold,
     Loading {
@@ -132,8 +131,7 @@ impl HostCommandCatalogState {
 
 /// Outcome of one generic `commands/execute` invocation settled by the bridge.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(dead_code)] // Consumed by Composer slash-command dispatch and real-Host tests.
-pub(super) enum HostCommandOutcome {
+pub(in crate::workbench) enum HostCommandOutcome {
     MatchedSuccess {
         command_id: String,
         text: Option<String>,
@@ -150,8 +148,7 @@ pub(super) enum HostCommandOutcome {
 
 /// Settled completion record for one local slash-command execution.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(dead_code)] // Consumed by Composer slash-command dispatch and real-Host tests.
-pub(super) struct HostCommandCompletion {
+pub(in crate::workbench) struct HostCommandCompletion {
     pub(super) request_id: u64,
     pub(super) line: String,
     pub(super) outcome: HostCommandOutcome,
@@ -390,6 +387,10 @@ impl HostSessionBridge {
             self.permission_state(),
             PermissionCatalogState::Loading,
         );
+        session.commands = SessionCommandState {
+            catalog: self.command_catalog_state(),
+            in_flight: self.in_flight_slash_commands(),
+        };
         if self.observed_state.is_some() {
             session.queue = self
                 .observed_queue
@@ -528,13 +529,11 @@ impl HostSessionBridge {
     }
 
     /// Current per-Session slash-command catalog state from `commands/list`.
-    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command menu.
     pub(super) fn command_catalog_state(&self) -> HostCommandCatalogState {
         self.slash_commands.catalog.clone()
     }
 
     /// Projected durable slash-command entries ordered by `(anchor_seq, command_id)`.
-    #[allow(dead_code)] // Consumed by Workbench helpers and timeline command cards.
     pub(super) fn command_entries(&self) -> Vec<HostCommandEntry> {
         self.reducer.command_entries()
     }
@@ -553,20 +552,20 @@ impl HostSessionBridge {
 
     /// Request a fresh `commands/list` snapshot on the existing transport connection,
     /// preserving any cached descriptors while loading or on transient failure.
-    #[allow(dead_code)] // Consumed by Workbench helpers and HostEvent::CommandsChanged.
     pub(super) fn refresh_commands(&mut self) {
-        self.request_commands_catalog_refresh(true);
+        let _ = self.request_commands_catalog_refresh(true);
     }
 
-    fn request_commands_catalog_refresh(&mut self, report_full_as_failed: bool) {
+    fn request_commands_catalog_refresh(&mut self, report_full_as_failed: bool) -> EffectResult {
         if self.link != LinkState::Online {
-            return;
+            return EffectResult::Unavailable;
         }
         let cached = self.slash_commands.catalog.cached();
         match self.commands.try_send(TransportCommand::RefreshCommands) {
             Ok(()) => {
                 self.slash_commands.catalog = HostCommandCatalogState::Loading { cached };
                 self.dirty = true;
+                EffectResult::Recorded
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 if report_full_as_failed {
@@ -576,14 +575,14 @@ impl HostSessionBridge {
                     };
                     self.dirty = true;
                 }
+                EffectResult::Unavailable
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => EffectResult::Unavailable,
         }
     }
 
     /// Dispatch a generic slash command via `commands/execute`, returning a
     /// monotonic `request_id` correlated with [`Self::take_slash_command_completions`].
-    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command dispatch.
     pub(super) fn execute_slash_command(
         &mut self,
         line: String,
@@ -617,7 +616,6 @@ impl HostSessionBridge {
     }
 
     /// Request cancellation of an in-flight slash command by `request_id`.
-    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command cancellation.
     pub(super) fn cancel_slash_command(&mut self, request_id: u64) -> EffectResult {
         if self.link != LinkState::Online
             || !self.slash_commands.in_flight.contains_key(&request_id)
@@ -636,7 +634,6 @@ impl HostSessionBridge {
     }
 
     /// Currently in-flight local slash-command invocations ordered by `request_id`.
-    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command UI.
     pub(super) fn in_flight_slash_commands(&self) -> Vec<(u64, String)> {
         self.slash_commands
             .in_flight
@@ -646,7 +643,6 @@ impl HostSessionBridge {
     }
 
     /// Drain settled slash-command completions queued since the last poll.
-    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command UI.
     pub(super) fn take_slash_command_completions(&mut self) -> Vec<HostCommandCompletion> {
         self.slash_commands.completions.drain(..).collect()
     }
@@ -1135,7 +1131,7 @@ impl HostSessionBridge {
         self.reducer.replace_generation(self.generation, client_id);
         self.link = LinkState::Online;
         self.dirty = true;
-        self.request_commands_catalog_refresh(false);
+        let _ = self.request_commands_catalog_refresh(false);
     }
 
     fn apply(&mut self, event: TransportEvent) {
@@ -1791,6 +1787,16 @@ impl HostSessionBridge {
                 item_ids,
             } if session == self.session && generation == self.generation => {
                 self.record_cancel(item_ids)
+            }
+            SessionIntent::ExecuteSlashCommand { session, line } if session == self.session => self
+                .execute_slash_command(line, Vec::new())
+                .map_or_else(|error| error, |_| EffectResult::Recorded),
+            SessionIntent::CancelSlashCommand {
+                session,
+                request_id,
+            } if session == self.session => self.cancel_slash_command(request_id),
+            SessionIntent::RefreshSlashCommands { session } if session == self.session => {
+                self.request_commands_catalog_refresh(true)
             }
             SessionIntent::StandaloneApproval {
                 session,
@@ -6575,6 +6581,117 @@ mod tests {
             }
             other => panic!("expected sanitized Failed catalog state, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn slash_command_intents_route_independently_of_model_catalog_and_populate_projection() {
+        let mut fixture = fixture();
+        connect(&fixture);
+        // Model catalog stays Loading (unavailable for prompts), while snapshot is ready.
+        send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
+        let initial = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("initial snapshot");
+        let key = initial.key.clone();
+        drain_refresh_commands(&mut fixture.commands);
+        assert!(initial.models.is_empty());
+        assert!(matches!(
+            initial.commands.catalog,
+            HostCommandCatalogState::Loading { cached: None }
+        ));
+
+        // 1. `RefreshSlashCommands` intent dispatches RefreshCommands.
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .record(SessionIntent::RefreshSlashCommands {
+                    session: key.clone(),
+                }),
+            EffectResult::Recorded
+        );
+        drain_refresh_commands(&mut fixture.commands);
+
+        let descriptors = sample_command_descriptors();
+        send(
+            &fixture,
+            TransportEvent::CommandsCatalog(Ok(descriptors.clone())),
+        );
+        let after_catalog = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("catalog projection");
+        assert_eq!(
+            after_catalog.commands.catalog,
+            HostCommandCatalogState::Ready(Rc::new(descriptors))
+        );
+        assert_eq!(after_catalog.commands.in_flight_count(), 0);
+
+        // 2. `ExecuteSlashCommand` succeeds even though model catalog is NOT Ready!
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .record(SessionIntent::ExecuteSlashCommand {
+                    session: key.clone(),
+                    line: "/compact keep recent".to_owned(),
+                }),
+            EffectResult::Recorded
+        );
+        let request_id = match fixture.commands.try_recv().unwrap() {
+            TransportCommand::ExecuteCommand {
+                request_id,
+                line,
+                attachments,
+            } => {
+                assert_eq!(line, "/compact keep recent");
+                assert_eq!(attachments, Vec::new());
+                request_id
+            }
+            other => panic!("expected ExecuteCommand, got {other:?}"),
+        };
+        let while_running = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("in-flight command projection");
+        assert_eq!(
+            while_running.commands.in_flight,
+            vec![(request_id, "/compact keep recent".to_owned())]
+        );
+        assert_eq!(while_running.commands.in_flight_count(), 1);
+
+        // 3. `CancelSlashCommand` routes to TransportCommand::CancelCommand for the active request.
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .record(SessionIntent::CancelSlashCommand {
+                    session: key.clone(),
+                    request_id,
+                }),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fixture.commands.try_recv().unwrap(),
+            TransportCommand::CancelCommand {
+                request_id: cancelled_id,
+            } if cancelled_id == request_id
+        ));
+        // Unknown request_id fails closed.
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .record(SessionIntent::CancelSlashCommand {
+                    session: key,
+                    request_id: request_id + 99,
+                }),
+            EffectResult::Unavailable
+        );
     }
 
     #[test]

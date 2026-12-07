@@ -17,7 +17,7 @@ mod tool_call;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashSet, hash_map::RandomState},
+    collections::{BTreeMap, HashSet, VecDeque, hash_map::RandomState},
     fmt::Write as _,
     fs,
     hash::{BuildHasher as _, Hasher as _},
@@ -54,7 +54,14 @@ use super::{
 use composer::Composer;
 use diff_review::DiffReview;
 use host_bridge::{GitDiffResult, HistoryPaginationView, HostPermissionState};
-use host_projection::{JobOutputProjection, SessionJobsProjection, UserQuestionProjection};
+pub(super) use host_bridge::{
+    HostCommandCatalogState as CommandCatalogState, HostCommandCompletion as CommandCompletion,
+    HostCommandOutcome as CommandOutcome,
+};
+use host_projection::{
+    HostCommandEntry, HostCommandStatus, JobOutputProjection, SessionJobsProjection,
+    UserQuestionProjection,
+};
 #[cfg(test)]
 use host_projection::{JobProjectionStatus, UserQuestionLifecycle};
 use jobs_rail::{JobsRailState, JobsReturnFocus};
@@ -64,11 +71,11 @@ use local_host::{
 };
 use metis::{
     client::{
-        CatalogModel, CatalogProviderFailure, DiscoveredModel, ModelCatalog, ModelDiscoveryRequest,
-        ModelRoute, ModelSelection, PERMISSION_PRESET_AUTO, PERMISSION_PRESET_CUSTOM,
-        PERMISSION_PRESET_DANGER_FULL_ACCESS, PermissionPresetOption, PermissionSelection,
-        PromptMode, QueuePlacement, SessionQueuedItem, SettingsNamespaceView, SettingsPathOp,
-        UserQuestionOutcome, validate_permission_preset,
+        CatalogModel, CatalogProviderFailure, CommandDescriptor, DiscoveredModel, ModelCatalog,
+        ModelDiscoveryRequest, ModelRoute, ModelSelection, PERMISSION_PRESET_AUTO,
+        PERMISSION_PRESET_CUSTOM, PERMISSION_PRESET_DANGER_FULL_ACCESS, PermissionPresetOption,
+        PermissionSelection, PromptMode, QueuePlacement, SessionQueuedItem, SettingsNamespaceView,
+        SettingsPathOp, UserQuestionOutcome, validate_permission_preset,
     },
     headless::HostMode,
     session_transport::{HostConfigError, LocalHostOwnership},
@@ -355,6 +362,68 @@ pub(super) struct ToolCallProjection {
     pub(super) output: Option<SharedText>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum CommandStatus {
+    Running,
+    Success { text: Option<SharedText> },
+    Error { text: SharedText },
+}
+
+/// Durable slash-command execution projected onto the Session timeline outside
+/// conversation [`TurnSpan`] boundaries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CommandProjection {
+    pub(super) command_id: String,
+    pub(super) name: String,
+    pub(super) args: Option<String>,
+    pub(super) status: CommandStatus,
+    pub(super) source_event_seq: Option<i64>,
+    pub(super) anchor_seq: i64,
+}
+
+impl CommandProjection {
+    pub(in crate::workbench::session) fn from_host_entry(entry: &HostCommandEntry) -> Self {
+        let (status, source_event_seq) = match &entry.status {
+            HostCommandStatus::Running => (CommandStatus::Running, None),
+            HostCommandStatus::Success {
+                text,
+                source_event_seq,
+            } => (
+                CommandStatus::Success {
+                    text: text.as_deref().map(SharedText::from),
+                },
+                *source_event_seq,
+            ),
+            HostCommandStatus::Error { text } => (
+                CommandStatus::Error {
+                    text: SharedText::from(text.as_str()),
+                },
+                None,
+            ),
+        };
+        Self {
+            command_id: entry.command_id.clone(),
+            name: entry.name.clone(),
+            args: entry.args.clone(),
+            status,
+            source_event_seq,
+            anchor_seq: entry.anchor_seq,
+        }
+    }
+
+    /// Formatted `/name args` headline (falling back to `"Command"` when an older
+    /// window-split `command/done` arrived without its preceding `command/run`).
+    pub(super) fn command_line(&self) -> String {
+        if self.name.is_empty() {
+            return "Command".to_owned();
+        }
+        match self.args.as_deref() {
+            Some(args) if !args.is_empty() => format!("/{} {args}", self.name),
+            _ => format!("/{}", self.name),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum TimelineItem {
     #[allow(dead_code)] // Supplied by Host projections.
@@ -363,6 +432,8 @@ pub(super) enum TimelineItem {
     Model { id: String, markdown: SharedText },
     #[allow(dead_code)] // Supplied by Host projections.
     Tool(ToolCallProjection),
+    #[allow(dead_code)] // Supplied by Host projections.
+    Command(CommandProjection),
 }
 
 impl TimelineItem {
@@ -371,6 +442,7 @@ impl TimelineItem {
             Self::User { id, .. } => format!("user:{id}"),
             Self::Model { id, .. } => format!("model:{id}"),
             Self::Tool(call) => format!("tool:{}", call.key.call_id),
+            Self::Command(command) => format!("command:{}", command.command_id),
         }
     }
 }
@@ -592,6 +664,9 @@ pub(super) struct PendingPermissionConfirmation {
     pub(super) display_name: String,
     pub(super) description: Option<String>,
     pub(super) return_focus: Option<FocusHandle>,
+    /// Original Composer slash line when this confirmation originated from
+    /// `/permission <preset>` so confirming clears only that unmodified draft.
+    pub(super) submitted_slash_line: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -618,6 +693,55 @@ pub(super) struct ActiveTurnHeader {
     pub(super) status: SharedString,
 }
 
+/// Per-Session slash-command catalog and in-flight execution state carried on
+/// [`SessionProjection`] for Composer discovery, submission, and cancellation.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct SessionCommandState {
+    /// Current per-Session `commands/list` catalog state (`Cold`, `Loading`, `Ready`,
+    /// `Unsupported`, or `Failed` with optional cached descriptors).
+    pub(super) catalog: CommandCatalogState,
+    /// Currently in-flight local slash-command invocations ordered by `request_id`.
+    pub(super) in_flight: Vec<(u64, String)>,
+}
+
+impl SessionCommandState {
+    #[cfg(test)]
+    pub(super) fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub(super) fn descriptors(&self) -> &[CommandDescriptor] {
+        match &self.catalog {
+            CommandCatalogState::Ready(list)
+            | CommandCatalogState::Loading { cached: Some(list) }
+            | CommandCatalogState::Failed {
+                cached: Some(list), ..
+            } => list.as_slice(),
+            CommandCatalogState::Cold
+            | CommandCatalogState::Loading { cached: None }
+            | CommandCatalogState::Unsupported
+            | CommandCatalogState::Failed { cached: None, .. } => &[],
+        }
+    }
+}
+
+/// If `line` invokes `/permission <preset>` with a preset requiring explicit
+/// high-risk confirmation (`danger-full-access` or live `auto`), return that preset key.
+pub(super) fn parse_risky_permission_slash_command(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix('/')?;
+    let mut parts = rest.split_whitespace();
+    let name = parts.next()?;
+    if !name.eq_ignore_ascii_case("permission") {
+        return None;
+    }
+    let preset = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let normalized = preset.to_ascii_lowercase();
+    SessionPermissionState::requires_confirmation(&normalized).then_some(normalized)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct SessionProjection {
     pub(super) key: SessionKey,
@@ -636,6 +760,7 @@ pub(super) struct SessionProjection {
     pub(super) standalone_approvals: Vec<StandaloneApprovalProjection>,
     pub(super) queue: Vec<QueueItemProjection>,
     pub(super) permission: SessionPermissionState,
+    pub(super) commands: SessionCommandState,
     pub(super) models: Rc<Vec<CatalogModel>>,
     pub(super) initial_selection: Option<ModelSelection>,
     pub(super) loading_models: bool,
@@ -853,6 +978,21 @@ pub(super) enum SessionIntent {
         session: SessionKey,
         generation: u64,
         item_ids: Vec<String>,
+    },
+    /// Execute a slash command line via `commands/execute` independently of
+    /// model selection or model catalog readiness.
+    ExecuteSlashCommand {
+        session: SessionKey,
+        line: String,
+    },
+    /// Request cancellation of an in-flight slash command by `request_id`.
+    CancelSlashCommand {
+        session: SessionKey,
+        request_id: u64,
+    },
+    /// Request a fresh per-Session `commands/list` snapshot on the existing connection.
+    RefreshSlashCommands {
+        session: SessionKey,
     },
 }
 
@@ -1375,6 +1515,11 @@ pub(crate) struct Workbench {
     /// Sessions whose stop request was queued for the shown generation. The
     /// Host's `TurnEnd` (or a failed command) clears the entry.
     stopping: BTreeMap<SessionKey, u64>,
+    /// Bounded buffer of recently settled slash-command completions already
+    /// forwarded to `Composer` during bridge polling, retained so diagnostic
+    /// callers using `take_session_slash_command_completions` never race with
+    /// background bridge draining.
+    recent_slash_command_completions: RefCell<BTreeMap<SessionKey, VecDeque<CommandCompletion>>>,
     quit_subscription: Option<Subscription>,
     close_subscription: Option<Subscription>,
 }
@@ -1498,6 +1643,7 @@ impl Workbench {
             catalog_search_generation: 0,
             pending_catalog_select: None,
             stopping: BTreeMap::new(),
+            recent_slash_command_completions: RefCell::new(BTreeMap::new()),
             quit_subscription: None,
             close_subscription: None,
         }
@@ -2567,11 +2713,12 @@ impl Workbench {
             .and_then(|key| self.projection.session(key))
     }
 
-    /// Current active Session projection with live Host permission state overlaid
-    /// when attached to an `ActiveHost` (or deterministic fixture state otherwise).
+    /// Current active Session projection with live Host permission and command
+    /// state overlaid when attached to an `ActiveHost` (or deterministic fixture state otherwise).
     pub(super) fn active_session_projection(&self) -> Option<SessionProjection> {
         let mut session = self.current_projection()?.clone();
         self.overlay_live_permission(&mut session);
+        self.overlay_live_commands(&mut session);
         Some(session)
     }
 
@@ -2582,6 +2729,171 @@ impl Workbench {
                 host.permission_catalog_state(),
             );
         }
+    }
+
+    fn overlay_live_commands(&self, session: &mut SessionProjection) {
+        if let Some(host) = self.host.as_ref() {
+            session.commands = SessionCommandState {
+                catalog: host.session_command_catalog_state(&session.key),
+                in_flight: host.session_in_flight_slash_commands(&session.key),
+            };
+        }
+    }
+
+    pub(super) fn sync_active_composer_commands(&self, cx: &mut Context<Self>) {
+        let (Some(session), Some(composer)) = (self.active_session_projection(), &self.composer)
+        else {
+            return;
+        };
+        composer.update(cx, |composer, cx| {
+            composer.set_command_state(&session.key, session.commands, cx);
+        });
+    }
+
+    pub(super) fn sync_session_commands_from_host(
+        &mut self,
+        key: &SessionKey,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        let state = SessionCommandState {
+            catalog: host.session_command_catalog_state(key),
+            in_flight: host.session_in_flight_slash_commands(key),
+        };
+        if let Some(session) = self
+            .projection
+            .sessions
+            .iter_mut()
+            .find(|session| &session.key == key)
+        {
+            session.commands = state;
+        }
+        self.sync_active_composer_commands(cx);
+    }
+
+    /// UI entry point for submitting a slash command line from Composer.
+    ///
+    /// Routes `/permission <preset>` for high-risk presets (`danger-full-access`
+    /// or live `auto`) through the shared confirmation Dialog path and fails
+    /// closed when the permission catalog is unavailable so high-risk commands
+    /// can never bypass explicit confirmation; all other slash commands dispatch
+    /// via `SessionIntent::ExecuteSlashCommand` independently of model selection.
+    pub(super) fn dispatch_slash_command(
+        &mut self,
+        key: &SessionKey,
+        line: String,
+        return_focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
+        if line.trim().is_empty() {
+            return EffectResult::Unavailable;
+        }
+        if let Some(preset) = parse_risky_permission_slash_command(&line) {
+            let Some(mut session) = self.projection.session(key).cloned() else {
+                return EffectResult::Unavailable;
+            };
+            self.overlay_live_permission(&mut session);
+            if session.connection != ConnectionState::Online
+                || !session.permission.is_visible()
+                || !session.permission.is_selectable(&preset)
+            {
+                return EffectResult::Unavailable;
+            }
+            let result =
+                self.request_session_permission_preset(key, preset, return_focus, window, cx);
+            if let Some(pending) = self.pending_permission_confirmation.as_mut()
+                && &pending.session == key
+            {
+                pending.submitted_slash_line = Some(line);
+            } else if result == EffectResult::Recorded
+                && let Some(composer) = &self.composer
+            {
+                composer.update(cx, |composer, cx| {
+                    composer.clear_slash_draft_if_unmodified(key, &line, window, cx);
+                });
+            }
+            return result;
+        }
+        if let Some(session) = self.projection.session(key)
+            && session.connection != ConnectionState::Online
+        {
+            return EffectResult::Unavailable;
+        }
+        let result = (self.effects.borrow_mut())(SessionIntent::ExecuteSlashCommand {
+            session: key.clone(),
+            line,
+        });
+        if self.host.is_some() {
+            self.sync_session_commands_from_host(key, cx);
+        }
+        if result == EffectResult::Recorded {
+            cx.notify();
+        }
+        result
+    }
+
+    /// UI entry point for cancelling an in-flight slash command by `request_id`.
+    pub(super) fn cancel_slash_command_intent(
+        &mut self,
+        key: &SessionKey,
+        request_id: u64,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
+        let result = (self.effects.borrow_mut())(SessionIntent::CancelSlashCommand {
+            session: key.clone(),
+            request_id,
+        });
+        if self.host.is_some() {
+            self.sync_session_commands_from_host(key, cx);
+        }
+        if result == EffectResult::Recorded {
+            cx.notify();
+        }
+        result
+    }
+
+    /// UI entry point for refreshing a Session's `commands/list` catalog.
+    pub(super) fn refresh_slash_commands_intent(
+        &mut self,
+        key: &SessionKey,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
+        let result = (self.effects.borrow_mut())(SessionIntent::RefreshSlashCommands {
+            session: key.clone(),
+        });
+        if self.host.is_some() {
+            self.sync_session_commands_from_host(key, cx);
+        }
+        if result == EffectResult::Recorded {
+            cx.notify();
+        }
+        result
+    }
+
+    /// Deliver one settled `HostCommandCompletion` to `Composer` and retain a
+    /// bounded diagnostic copy for `take_session_slash_command_completions`.
+    pub(super) fn deliver_slash_command_completion(
+        &mut self,
+        key: &SessionKey,
+        completion: CommandCompletion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const RECENT_COMPLETION_LIMIT: usize = 32;
+        if let Some(composer) = &self.composer {
+            composer.update(cx, |composer, cx| {
+                composer.settle_slash_command(key, &completion, window, cx);
+            });
+        }
+        let mut map = self.recent_slash_command_completions.borrow_mut();
+        let queue = map.entry(key.clone()).or_default();
+        while queue.len() >= RECENT_COMPLETION_LIMIT {
+            queue.pop_front();
+        }
+        queue.push_back(completion);
     }
 
     pub(super) fn sync_active_composer_permission(&self, cx: &mut Context<Self>) {
@@ -2801,6 +3113,7 @@ impl Workbench {
                 display_name,
                 description,
                 return_focus,
+                submitted_slash_line: None,
             });
             let current = self.current_projection().cloned();
             let question = self.current_user_question();
@@ -2855,10 +3168,31 @@ impl Workbench {
             .as_ref()
             .is_some_and(|session| Self::is_pending_permission_valid(session, &pending));
         if !still_valid {
+            if let Some(line) = pending.submitted_slash_line
+                && let Some(composer) = &self.composer
+            {
+                composer.update(cx, |composer, _| {
+                    composer.clear_pending_slash_draft(&pending.session, &line);
+                });
+            }
             cx.notify();
             return EffectResult::Unavailable;
         }
-        self.set_session_permission_preset(&pending.session, pending.preset, cx)
+        let result = self.set_session_permission_preset(&pending.session, pending.preset, cx);
+        if let Some(line) = pending.submitted_slash_line
+            && let Some(composer) = &self.composer
+        {
+            if result == EffectResult::Unavailable {
+                composer.update(cx, |composer, _| {
+                    composer.clear_pending_slash_draft(&pending.session, &line);
+                });
+            } else {
+                composer.update(cx, |composer, cx| {
+                    composer.clear_slash_draft_if_unmodified(&pending.session, &line, window, cx);
+                });
+            }
+        }
+        result
     }
 
     /// Dismiss the pending high-risk confirmation Dialog without sending a command.
@@ -2883,6 +3217,13 @@ impl Workbench {
         let Some(pending) = self.pending_permission_confirmation.take() else {
             return;
         };
+        if let Some(line) = pending.submitted_slash_line
+            && let Some(composer) = &self.composer
+        {
+            composer.update(cx, |composer, _| {
+                composer.clear_pending_slash_draft(&pending.session, &line);
+            });
+        }
         let current = self.current_projection().cloned();
         let question = self.current_user_question();
         if let Some(controller) = &mut self.controller {

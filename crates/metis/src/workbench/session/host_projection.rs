@@ -21,9 +21,10 @@ use metis::{
 use serde_json::Value;
 
 use super::{
-    ActiveTurn, ApprovalState, ExecutionState, SessionKey, SessionPermissionState,
-    SessionProjection, SharedText, StandaloneApprovalProjection, StandaloneApprovalState,
-    TimelineItem, ToolCallKey, ToolCallProjection, TurnSpan, UnanswerableApprovalReason,
+    ActiveTurn, ApprovalState, CommandProjection, ExecutionState, SessionCommandState, SessionKey,
+    SessionPermissionState, SessionProjection, SharedText, StandaloneApprovalProjection,
+    StandaloneApprovalState, TimelineItem, ToolCallKey, ToolCallProjection, TurnSpan,
+    UnanswerableApprovalReason,
 };
 use crate::workbench::{
     history::ApprovalDecision,
@@ -2429,6 +2430,13 @@ impl HostSessionReducer {
 
     pub(super) fn projection(&mut self) -> SessionProjection {
         self.state.sync_assistant_stream();
+        let base_turns = turn_spans(&self.state.items);
+        let visible_commands: Vec<HostCommandEntry> = self
+            .command_entries()
+            .into_iter()
+            .filter(should_project_command_entry)
+            .collect();
+        let (items, turns) = interleave_commands(&self.state.items, base_turns, &visible_commands);
         SessionProjection {
             key: self.key.clone(),
             connection: super::ConnectionState::Offline,
@@ -2436,14 +2444,8 @@ impl HostSessionReducer {
             title: self.state.title.clone(),
             generation: self.generation,
             execution: self.state.execution,
-            items: Rc::new(
-                self.state
-                    .items
-                    .iter()
-                    .map(|entry| entry.item.clone())
-                    .collect(),
-            ),
-            turns: Rc::new(turn_spans(&self.state.items)),
+            items: Rc::new(items),
+            turns: Rc::new(turns),
             active_turn: self.state.current_turn.map(|number| ActiveTurn {
                 number,
                 steps: self.state.max_step,
@@ -2453,6 +2455,7 @@ impl HostSessionReducer {
             permission: SessionPermissionState::from_selection(
                 self.permission_selection().cloned(),
             ),
+            commands: SessionCommandState::default(),
             models: Rc::default(),
             initial_selection: self.state.selection.clone(),
             loading_models: false,
@@ -3811,6 +3814,89 @@ fn turn_spans(items: &[SourcedItem]) -> Vec<TurnSpan> {
         });
     }
     spans
+}
+
+/// Suppress error-free `/permission <preset>` switch commands that are already
+/// reflected by the Permission Preset selector (matching `dsh-client-ui-chat`),
+/// while preserving no-arg `/permission` queries and any `/permission` `Error`.
+pub(super) fn should_project_command_entry(entry: &HostCommandEntry) -> bool {
+    !(entry.name == "permission"
+        && entry
+            .args
+            .as_deref()
+            .is_some_and(|args| !args.trim().is_empty())
+        && !matches!(entry.status, HostCommandStatus::Error { .. }))
+}
+
+/// Interleave visible durable slash-command entries into the timeline at their
+/// chronological `anchor_seq` boundaries without attributing commands to any
+/// conversation [`TurnSpan`] or splitting a Turn's contiguous item range.
+fn interleave_commands(
+    items: &[SourcedItem],
+    base_turns: Vec<TurnSpan>,
+    commands: &[HostCommandEntry],
+) -> (Vec<TimelineItem>, Vec<TurnSpan>) {
+    if commands.is_empty() {
+        return (
+            items.iter().map(|entry| entry.item.clone()).collect(),
+            base_turns,
+        );
+    }
+
+    let mut out_items = Vec::with_capacity(items.len() + commands.len());
+    let mut out_turns = Vec::with_capacity(base_turns.len());
+    let mut cmd_idx = 0;
+    let mut item_cursor = 0;
+
+    let emit_commands_before =
+        |seq: i64, cmd_idx: &mut usize, out_items: &mut Vec<TimelineItem>| {
+            while *cmd_idx < commands.len() && commands[*cmd_idx].anchor_seq < seq {
+                out_items.push(TimelineItem::Command(CommandProjection::from_host_entry(
+                    &commands[*cmd_idx],
+                )));
+                *cmd_idx += 1;
+            }
+        };
+
+    for span in base_turns {
+        let start = span.start.min(items.len());
+        while item_cursor < start {
+            emit_commands_before(items[item_cursor].seq, &mut cmd_idx, &mut out_items);
+            out_items.push(items[item_cursor].item.clone());
+            item_cursor += 1;
+        }
+        let end = start.saturating_add(span.len).min(items.len());
+        let len = end.saturating_sub(start);
+        if len == 0 {
+            continue;
+        }
+        emit_commands_before(items[start].seq, &mut cmd_idx, &mut out_items);
+        let new_start = out_items.len();
+        for entry in &items[start..end] {
+            out_items.push(entry.item.clone());
+        }
+        out_turns.push(TurnSpan {
+            number: span.number,
+            start: new_start,
+            len,
+        });
+        item_cursor = end;
+    }
+
+    while item_cursor < items.len() {
+        emit_commands_before(items[item_cursor].seq, &mut cmd_idx, &mut out_items);
+        out_items.push(items[item_cursor].item.clone());
+        item_cursor += 1;
+    }
+
+    while cmd_idx < commands.len() {
+        out_items.push(TimelineItem::Command(CommandProjection::from_host_entry(
+            &commands[cmd_idx],
+        )));
+        cmd_idx += 1;
+    }
+
+    (out_items, out_turns)
 }
 
 fn compute_compaction_anchor_seq(entry: &HostCompactionEntry) -> i64 {
@@ -8386,6 +8472,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn slash_command_run_and_done_project_independently_of_turns() {
         let mut reducer = reducer();
         reducer
@@ -8480,7 +8567,15 @@ mod tests {
         );
 
         let projection = reducer.projection();
-        assert_eq!(ids(&projection), ["user:user-1", "model:assistant-1"]);
+        assert_eq!(
+            ids(&projection),
+            [
+                "user:user-1",
+                "model:assistant-1",
+                "command:cmd-1",
+                "command:cmd-2"
+            ]
+        );
         assert_eq!(
             projection.turns.as_ref(),
             &[TurnSpan {
@@ -8489,6 +8584,109 @@ mod tests {
                 len: 2,
             }]
         );
+    }
+
+    #[test]
+    fn slash_command_timeline_interleaves_chronologically_outside_turns_and_suppresses_permission_switches()
+     {
+        use super::super::CommandStatus;
+
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(
+                &[
+                    // Command before Turn 1.
+                    command_run_event(1, "cmd-pre", "permission", None),
+                    command_done_event(
+                        2,
+                        "cmd-pre",
+                        "success",
+                        Some("Current permission preset: workspace-write"),
+                        None,
+                    ),
+                    // Turn 1 (seqs 3..=10), with a mid-turn `/compact` at seq 5..=6 and a
+                    // suppressed `/permission workspace-write` switch at seq 7..=8.
+                    turn_start_at(3, 1),
+                    user(4, "user-1", "first prompt"),
+                    command_run_event(5, "cmd-mid", "compact", None),
+                    command_done_event(6, "cmd-mid", "success", Some("Compacted"), Some(6)),
+                    command_run_event(7, "cmd-perm-ok", "permission", Some("workspace-write")),
+                    command_done_event(8, "cmd-perm-ok", "success", Some("Switched"), None),
+                    assistant_at(9, 1, 1, "assistant-1", "first reply"),
+                    turn_end_at(10, 1, "completed"),
+                    // Suppressed running `/permission read-only` switch and visible `/permission` error
+                    // between Turn 1 and Turn 2.
+                    command_run_event(11, "cmd-perm-run", "permission", Some("read-only")),
+                    command_run_event(12, "cmd-perm-err", "permission", Some("bogus")),
+                    command_done_event(13, "cmd-perm-err", "error", Some("Unknown preset"), None),
+                    // Turn 2 (seqs 14..=17).
+                    turn_start_at(14, 2),
+                    user(15, "user-2", "second prompt"),
+                    assistant_at(16, 2, 1, "assistant-2", "second reply"),
+                    turn_end_at(17, 2, "completed"),
+                    // Running command after Turn 2.
+                    command_run_event(18, "cmd-tail", "goal", Some("ship slice")),
+                ],
+                18,
+                Some("Interleaved commands"),
+                false,
+                false,
+            ))
+            .unwrap();
+
+        let projection = reducer.projection();
+        // `cmd-perm-ok` (Success with args) and `cmd-perm-run` (Running with args) are suppressed;
+        // `cmd-pre` (no-arg `/permission` query) and `cmd-perm-err` (Error with args) remain visible.
+        // Mid-turn `cmd-mid` sits right after Turn 1 without splitting Turn 1 or entering TurnSpan 1.
+        assert_eq!(
+            ids(&projection),
+            [
+                "command:cmd-pre",
+                "user:user-1",
+                "model:assistant-1",
+                "command:cmd-mid",
+                "command:cmd-perm-err",
+                "user:user-2",
+                "model:assistant-2",
+                "command:cmd-tail",
+            ]
+        );
+        assert_eq!(
+            projection.turns.as_ref(),
+            &[
+                TurnSpan {
+                    number: 1,
+                    start: 1,
+                    len: 2,
+                },
+                TurnSpan {
+                    number: 2,
+                    start: 5,
+                    len: 2,
+                },
+            ]
+        );
+        let TimelineItem::Command(pre) = &projection.items[0] else {
+            panic!("expected pre-turn command item");
+        };
+        assert_eq!(pre.command_line(), "/permission");
+        assert!(matches!(
+            pre.status,
+            CommandStatus::Success { text: Some(ref t) } if t.as_ref() == "Current permission preset: workspace-write"
+        ));
+        let TimelineItem::Command(err) = &projection.items[4] else {
+            panic!("expected permission error command item");
+        };
+        assert_eq!(err.command_line(), "/permission bogus");
+        assert!(matches!(
+            err.status,
+            CommandStatus::Error { ref text } if text.as_ref() == "Unknown preset"
+        ));
+        let TimelineItem::Command(tail) = &projection.items[7] else {
+            panic!("expected trailing running command item");
+        };
+        assert_eq!(tail.command_line(), "/goal ship slice");
+        assert_eq!(tail.status, CommandStatus::Running);
     }
 
     #[test]
@@ -8845,7 +9043,7 @@ mod tests {
         assert!(projection.items.iter().all(|item| match item {
             TimelineItem::User { text, .. } => !text.contains("INTERNAL MODEL PROMPT"),
             TimelineItem::Model { markdown, .. } => !markdown.contains("INTERNAL MODEL PROMPT"),
-            TimelineItem::Tool(_) => true,
+            TimelineItem::Tool(_) | TimelineItem::Command(_) => true,
         }));
         assert!(!reducer.has_active_compaction());
         assert_eq!(

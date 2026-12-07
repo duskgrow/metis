@@ -224,6 +224,118 @@ fn active_turn_header_ignores_an_older_turns_stale_decision() {
     assert_eq!(header.status.as_ref(), "Working · 2 steps");
 }
 
+#[gpui_kit::test]
+fn slash_command_workbench_intent_routing_risky_permission_dialog_and_completion_delivery(
+    cx: &mut TestAppContext,
+) {
+    let mut projection = preview();
+    let key = projection.sessions[0].key.clone();
+    Rc::make_mut(&mut projection.sessions[0].items).push(TimelineItem::Command(
+        CommandProjection {
+            command_id: "cmd-preview-1".to_owned(),
+            name: "compact".to_owned(),
+            args: Some("keep 2".to_owned()),
+            status: CommandStatus::Success {
+                text: Some("Compacted 2 turns".into()),
+            },
+            source_event_seq: Some(42),
+            anchor_seq: 42,
+        },
+    ));
+    let (handle, view, intents) = open_preview(cx, projection);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    // 1. Regular slash command routes via `SessionIntent::ExecuteSlashCommand`.
+    let exec_result = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.dispatch_slash_command(&key, "/compact keep 2".to_owned(), None, window, cx)
+        })
+    });
+    assert_eq!(exec_result, EffectResult::Recorded);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::ExecuteSlashCommand {
+            session: key.clone(),
+            line: "/compact keep 2".to_owned(),
+        }]
+    );
+
+    // 2. `/permission danger-full-access` opens the high-risk confirmation Dialog
+    //    instead of immediately dispatching `ExecuteSlashCommand`.
+    let risky_result = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.dispatch_slash_command(
+                &key,
+                "/permission danger-full-access".to_owned(),
+                None,
+                window,
+                cx,
+            )
+        })
+    });
+    assert_eq!(risky_result, EffectResult::Recorded);
+    assert_eq!(
+        intents.borrow().len(),
+        1,
+        "risky `/permission danger-full-access` must open confirmation Dialog instead of dispatching immediately"
+    );
+    view.read_with(&cx, |view, _| {
+        let pending = view
+            .pending_permission_confirmation()
+            .expect("high-risk permission confirmation dialog pending");
+        assert_eq!(pending.preset, "danger-full-access");
+    });
+
+    // 3. Cancel and Refresh intents route cleanly.
+    let cancel_result = cx
+        .update(|_, cx| view.update(cx, |view, cx| view.cancel_slash_command_intent(&key, 7, cx)));
+    assert_eq!(cancel_result, EffectResult::Recorded);
+    let refresh_result =
+        cx.update(|_, cx| view.update(cx, |view, cx| view.refresh_slash_commands_intent(&key, cx)));
+    assert_eq!(refresh_result, EffectResult::Recorded);
+    assert_eq!(
+        &intents.borrow()[1..],
+        &[
+            SessionIntent::CancelSlashCommand {
+                session: key.clone(),
+                request_id: 7,
+            },
+            SessionIntent::RefreshSlashCommands {
+                session: key.clone(),
+            },
+        ]
+    );
+
+    // 4. Settled completions deliver to Composer and stay drainable for diagnostics.
+    let completion = CommandCompletion {
+        request_id: 7,
+        line: "/compact keep 2".to_owned(),
+        outcome: CommandOutcome::NotMatched,
+    };
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.deliver_slash_command_completion(&key, completion.clone(), window, cx);
+        });
+    });
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("composer");
+    composer.read_with(&cx, |composer, _| {
+        assert_eq!(
+            composer.last_slash_command_completion(&key),
+            Some(&completion)
+        );
+        assert_eq!(composer.command_state().in_flight_count(), 0);
+    });
+    view.read_with(&cx, |view, _| {
+        assert_eq!(
+            view.take_session_slash_command_completions(&key),
+            vec![completion]
+        );
+    });
+}
+
 #[test]
 fn session_action_availability_is_explicit_for_send_queue_offline_and_empty_draft() {
     assert_eq!(
@@ -11589,6 +11701,1021 @@ fn standalone_approval_arrival_does_not_steal_focus_and_disappearance_restores_c
         assert!(
             input_focus.is_focused(window),
             "dismissing focused standalone approval must restore Composer input focus"
+        );
+    });
+}
+
+fn sample_slash_commands() -> Rc<Vec<CommandDescriptor>> {
+    use metis::client::CommandInputDescriptor;
+
+    Rc::new(vec![
+        CommandDescriptor {
+            definition_id: Some("builtin:compact".to_owned()),
+            name: "compact".to_owned(),
+            description: "Compact conversation history into a summary".to_owned(),
+            input: None,
+        },
+        CommandDescriptor {
+            definition_id: Some("builtin:permission".to_owned()),
+            name: "permission".to_owned(),
+            description: "Inspect or switch the session permission preset".to_owned(),
+            input: Some(CommandInputDescriptor {
+                hint: "<preset>".to_owned(),
+                attachments: false,
+            }),
+        },
+        CommandDescriptor {
+            definition_id: Some("builtin:clear".to_owned()),
+            name: "clear".to_owned(),
+            description: "Start fresh\n\twith an empty workspace context and very long trailing description text that must be bounded cleanly".to_owned(),
+            input: None,
+        },
+        CommandDescriptor {
+            definition_id: None,
+            name: "status".to_owned(),
+            description: "Show session diagnostics".to_owned(),
+            input: Some(CommandInputDescriptor {
+                hint: "<section\nname>".to_owned(),
+                attachments: false,
+            }),
+        },
+    ])
+}
+
+fn preview_with_slash_commands(commands: SessionCommandState) -> WorkbenchProjection {
+    let mut projection = preview();
+    projection.sessions[0].commands = commands;
+    projection
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn slash_command_popover_discovery_filtering_navigation_tab_click_and_escape(
+    cx: &mut TestAppContext,
+) {
+    let initial = preview_with_slash_commands(SessionCommandState {
+        catalog: CommandCatalogState::Ready(sample_slash_commands()),
+        in_flight: Vec::new(),
+    });
+    let (handle, view, intents) = open_preview_at(cx, initial, 1440., 900.);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    let key = session("one");
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("Composer");
+    let input_focus = composer.read_with(&cx, super::composer::Composer::input_focus);
+    let draft_input = input(&view, &cx);
+
+    // 1. Typing `/` opens the popover while keeping focus strictly inside the Composer input.
+    set_draft(&mut cx, &view, "/", 1..1);
+    cx.update(|window, _| {
+        assert!(input_focus.is_focused(window));
+        assert!(window.find("composer-command-popover").visible());
+        assert!(window.find("composer-command-item:compact").visible());
+        assert!(window.find("composer-command-item:permission").visible());
+        assert!(window.find("composer-command-item:clear").visible());
+        assert!(window.find("composer-command-item:status").visible());
+        let perm_node = window.find("composer-command-item:permission");
+        let perm_label = perm_node.label().expect("permission accessible label");
+        assert!(perm_label.contains("/permission"));
+        assert!(perm_label.contains("<preset>"));
+        let clear_node = window.find("composer-command-item:clear");
+        let clear_label = clear_node.label().expect("clear accessible label");
+        assert!(!clear_label.contains('\n') && !clear_label.contains('\t'));
+        let status_node = window.find("composer-command-item:status");
+        let status_label = status_node.label().expect("status accessible label");
+        assert!(!status_label.contains('\n'));
+    });
+    assert_eq!(
+        composer.read_with(&cx, super::composer::Composer::slash_selected_command_name),
+        Some("compact".to_owned()),
+        "first command should be highlighted initially"
+    );
+
+    // 2. Down / Up cycle selection deterministically without stealing focus or mutating draft.
+    cx.update(|window, cx| window.press("down", cx));
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(input_focus.is_focused(window));
+    });
+    assert_eq!(
+        composer.read_with(&cx, super::composer::Composer::slash_selected_command_name),
+        Some("permission".to_owned())
+    );
+    cx.update(|window, cx| {
+        window.press("up", cx);
+        window.press("up", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(input_focus.is_focused(window));
+    });
+    assert_eq!(
+        composer.read_with(&cx, super::composer::Composer::slash_selected_command_name),
+        Some("status".to_owned()),
+        "Up from first row must wrap to last row"
+    );
+    assert_eq!(draft_input.read_with(&cx, |input, _| input.value()), "/");
+
+    // 3. Filtering `/pe` narrows to `permission`; Tab inserts `/permission ` and closes popover.
+    set_draft(&mut cx, &view, "/pe", 3..3);
+    cx.update(|window, _| {
+        assert!(window.find("composer-command-popover").visible());
+        assert!(
+            window
+                .try_find("composer-command-item:permission")
+                .is_some()
+        );
+        assert!(window.try_find("composer-command-item:compact").is_none());
+    });
+    cx.update(|window, cx| window.press("tab", cx));
+    settle(&mut cx);
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "/permission "
+    );
+    cx.update(|window, _| {
+        assert!(input_focus.is_focused(window));
+        assert!(
+            window.try_find("composer-command-popover").is_none(),
+            "trailing space after command name must close the popover"
+        );
+    });
+
+    // 4. Incomplete prefix `/co`: Enter completes `/compact` (no trailing space) instead of sending `/co`.
+    set_draft(&mut cx, &view, "/co", 3..3);
+    cx.update(|window, cx| window.press("enter", cx));
+    settle(&mut cx);
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "/compact"
+    );
+    assert!(
+        intents.borrow().is_empty(),
+        "Enter on incomplete `/co` must complete rather than submit `/co`"
+    );
+    cx.update(|window, _| {
+        assert!(input_focus.is_focused(window));
+        assert!(window.try_find("composer-command-popover").is_none());
+    });
+
+    // Pressing Enter again on exact `/compact` submits ExecuteSlashCommand.
+    cx.update(|window, cx| window.press("enter", cx));
+    settle(&mut cx);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::ExecuteSlashCommand {
+            session: key,
+            line: "/compact".to_owned(),
+        }]
+    );
+    intents.borrow_mut().clear();
+
+    // 5. Clicking a row inserts `/permission ` and keeps focus in Composer input.
+    set_draft(&mut cx, &view, "/", 1..1);
+    cx.update(|window, cx| window.click("composer-command-item:permission", cx));
+    settle(&mut cx);
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "/permission "
+    );
+    cx.update(|window, _| {
+        assert!(input_focus.is_focused(window));
+        assert!(window.try_find("composer-command-popover").is_none());
+    });
+
+    // 6. Escape dismisses the popover without clearing draft or closing an open ReviewRail.
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.review_rail.is_some()));
+    set_draft(&mut cx, &view, "/cl", 3..3);
+    cx.update(|window, _| {
+        assert!(window.find("composer-command-popover").visible());
+    });
+    cx.update(|window, cx| window.press("escape", cx));
+    settle(&mut cx);
+    assert_eq!(draft_input.read_with(&cx, |input, _| input.value()), "/cl");
+    assert!(
+        view.read_with(&cx, |view, _| view.review_rail.is_some()),
+        "Escape dismissing slash popover must not propagate to close ReviewRail"
+    );
+    cx.update(|window, _| {
+        assert!(input_focus.is_focused(window));
+        assert!(window.try_find("composer-command-popover").is_none());
+    });
+
+    // Second Escape (popover now closed) propagates to close ReviewRail while keeping draft focused.
+    cx.update(|window, cx| window.press("escape", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.review_rail.is_none()));
+    cx.update(|window, _| assert!(input_focus.is_focused(window)));
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn slash_command_submit_independent_of_model_selection_and_draft_settlement(
+    cx: &mut TestAppContext,
+) {
+    let mut initial = preview_with_slash_commands(SessionCommandState {
+        catalog: CommandCatalogState::Ready(sample_slash_commands()),
+        in_flight: Vec::new(),
+    });
+    // Explicitly remove ALL models and clear model selection.
+    initial.sessions[0].models = Rc::new(Vec::new());
+    initial.sessions[0].initial_selection = None;
+
+    let (handle, view, intents) = open_preview(cx, initial);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    let key = session("one");
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("Composer");
+    let draft_input = input(&view, &cx);
+    let input_focus = composer.read_with(&cx, super::composer::Composer::input_focus);
+
+    // 1. Regular prompt is disabled when no model is selected.
+    set_draft(&mut cx, &view, "normal prompt without model", 0..0);
+    cx.update(|window, _| {
+        assert_eq!(window.find("composer-submit").label(), Some("Send"));
+        assert_eq!(window.find("composer-submit").disabled(), Some(true));
+    });
+
+    // 2. Slash command IS enabled without any model selected and routes to ExecuteSlashCommand.
+    set_draft(&mut cx, &view, "/compact", 8..8);
+    cx.update(|window, cx| {
+        assert_eq!(window.find("composer-submit").label(), Some("Run command"));
+        assert_ne!(window.find("composer-submit").disabled(), Some(true));
+        window.click("composer-submit", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::ExecuteSlashCommand {
+            session: key.clone(),
+            line: "/compact".to_owned(),
+        }]
+    );
+    // Draft stays intact until Host confirms settlement.
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "/compact"
+    );
+
+    // 3. MatchedSuccess clears unmodified draft without stealing focus.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.deliver_slash_command_completion(
+                &key,
+                CommandCompletion {
+                    request_id: 1,
+                    line: "/compact".to_owned(),
+                    outcome: CommandOutcome::MatchedSuccess {
+                        command_id: "cmd-1".to_owned(),
+                        text: Some("Compacted 3 turns".to_owned()),
+                        source_event_seq: Some(10),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    assert_eq!(draft_input.read_with(&cx, |input, _| input.value()), "");
+    assert_eq!(
+        composer.read_with(&cx, |c, _| c.slash_feedback().map(str::to_owned)),
+        None
+    );
+    intents.borrow_mut().clear();
+
+    // 4. Editing draft mid-flight prevents MatchedSuccess from clobbering the new draft.
+    set_draft(&mut cx, &view, "/compact", 8..8);
+    cx.update(|window, cx| window.press("enter", cx));
+    settle(&mut cx);
+    set_draft(&mut cx, &view, "new user draft mid-flight", 0..0);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.deliver_slash_command_completion(
+                &key,
+                CommandCompletion {
+                    request_id: 2,
+                    line: "/compact".to_owned(),
+                    outcome: CommandOutcome::MatchedSuccess {
+                        command_id: "cmd-2".to_owned(),
+                        text: None,
+                        source_event_seq: None,
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "new user draft mid-flight"
+    );
+    intents.borrow_mut().clear();
+
+    // 5. Unknown slash command routes to ExecuteSlashCommand (NEVER SessionIntent::Send),
+    //    and non-success outcomes preserve draft + render inline feedback.
+    let failure_cases = [
+        (
+            "/unknown-cmd",
+            CommandOutcome::NotMatched,
+            "Unknown command. Type / to see available commands.",
+        ),
+        (
+            "/permission invalid",
+            CommandOutcome::MatchedError {
+                command_id: "cmd-err".to_owned(),
+                text: "Unknown permission preset: invalid".to_owned(),
+            },
+            "Unknown permission preset: invalid",
+        ),
+        ("/compact", CommandOutcome::Cancelled, "Command cancelled."),
+        (
+            "/compact",
+            CommandOutcome::TransportError("host socket closed".to_owned()),
+            "Could not run command: host socket closed",
+        ),
+    ];
+
+    for (index, (line, outcome, expected_feedback)) in failure_cases.into_iter().enumerate() {
+        intents.borrow_mut().clear();
+        set_draft(&mut cx, &view, line, line.len()..line.len());
+        cx.update(|window, cx| window.press("enter", cx));
+        settle(&mut cx);
+        assert_eq!(
+            intents.borrow().as_slice(),
+            &[SessionIntent::ExecuteSlashCommand {
+                session: key.clone(),
+                line: line.to_owned(),
+            }],
+            "slash line {line:?} must route to ExecuteSlashCommand, never SessionIntent::Send"
+        );
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.deliver_slash_command_completion(
+                    &key,
+                    CommandCompletion {
+                        request_id: 10 + index as u64,
+                        line: line.to_owned(),
+                        outcome,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(&mut cx);
+        assert_eq!(
+            draft_input.read_with(&cx, |input, _| input.value()),
+            line,
+            "draft must be preserved on non-success settlement for {line:?}"
+        );
+        assert_eq!(
+            composer.read_with(&cx, |c, _| c.slash_feedback().map(str::to_owned)),
+            Some(expected_feedback.to_owned())
+        );
+        cx.update(|window, _| {
+            assert!(window.find("composer-slash-feedback").visible());
+        });
+    }
+
+    // 6. High-risk `/permission danger-full-access` opens confirmation Dialog;
+    //    Cancel preserves draft & restores Composer focus; Confirm clears unmodified draft.
+    intents.borrow_mut().clear();
+    set_draft(
+        &mut cx,
+        &view,
+        "/permission danger-full-access",
+        "/permission danger-full-access".len().."/permission danger-full-access".len(),
+    );
+    cx.update(|window, cx| window.press("enter", cx));
+    settle(&mut cx);
+    assert!(intents.borrow().is_empty());
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "/permission danger-full-access"
+    );
+    cx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.click("permission-confirm-cancel", cx);
+    });
+    settle(&mut cx);
+    assert!(intents.borrow().is_empty());
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "/permission danger-full-access"
+    );
+    cx.update(|window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert!(input_focus.is_focused(window));
+    });
+
+    // Re-submit and confirm the Dialog -> dispatches permission switch and clears draft.
+    cx.update(|window, cx| window.press("enter", cx));
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.click("permission-confirm-ack", cx);
+        window.render_frame(cx);
+        window.click("permission-confirm-submit", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::SelectPermissionPreset {
+            session: key,
+            generation: 1,
+            preset: "danger-full-access".to_owned(),
+        }]
+    );
+    assert_eq!(draft_input.read_with(&cx, |input, _| input.value()), "");
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn slash_command_popover_all_states_and_in_flight_cancel(cx: &mut TestAppContext) {
+    let key = session("one");
+    let commands = sample_slash_commands();
+
+    // 1. Loading (no cache) renders honest loading status row.
+    let loading_proj = preview_with_slash_commands(SessionCommandState {
+        catalog: CommandCatalogState::Loading { cached: None },
+        in_flight: Vec::new(),
+    });
+    let (handle, view, intents) = open_preview(cx, loading_proj);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+    set_draft(&mut cx, &view, "/", 1..1);
+    cx.update(|window, _| {
+        assert!(window.find("composer-command-popover-loading").visible());
+        assert!(
+            test_support::texts(window)
+                .iter()
+                .any(|item| item.text() == "Loading commands…")
+        );
+    });
+
+    // 2. Loading with cached descriptors keeps cached commands visible without flicker.
+    let loading_cached = preview_with_slash_commands(SessionCommandState {
+        catalog: CommandCatalogState::Loading {
+            cached: Some(Rc::clone(&commands)),
+        },
+        in_flight: Vec::new(),
+    });
+    replace(&mut cx, &view, loading_cached);
+    cx.update(|window, _| {
+        assert!(
+            window
+                .try_find("composer-command-popover-loading")
+                .is_none()
+        );
+        assert!(window.find("composer-command-item:compact").visible());
+    });
+
+    // 3. Ready with EmptyMatch renders "No matching commands".
+    let ready_proj = preview_with_slash_commands(SessionCommandState {
+        catalog: CommandCatalogState::Ready(Rc::clone(&commands)),
+        in_flight: Vec::new(),
+    });
+    replace(&mut cx, &view, ready_proj);
+    set_draft(&mut cx, &view, "/zzz", 4..4);
+    cx.update(|window, _| {
+        assert!(window.find("composer-command-popover-empty").visible());
+        assert!(
+            test_support::texts(window)
+                .iter()
+                .any(|item| item.text() == "No matching commands")
+        );
+    });
+
+    // 4. Failed without cache renders bounded error + Retry button dispatching RefreshSlashCommands.
+    let failed_no_cache = preview_with_slash_commands(SessionCommandState {
+        catalog: CommandCatalogState::Failed {
+            message: "commands/list timed out".to_owned(),
+            cached: None,
+        },
+        in_flight: Vec::new(),
+    });
+    replace(&mut cx, &view, failed_no_cache);
+    set_draft(&mut cx, &view, "/", 1..1);
+    cx.update(|window, cx| {
+        assert!(window.find("composer-command-popover-error").visible());
+        assert!(window.find("composer-command-popover-retry").visible());
+        window.click("composer-command-popover-retry", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::RefreshSlashCommands {
+            session: key.clone(),
+        }]
+    );
+    intents.borrow_mut().clear();
+
+    // 5. Failed with cache preserves cached rows AND renders inline retry footer.
+    let failed_cached = preview_with_slash_commands(SessionCommandState {
+        catalog: CommandCatalogState::Failed {
+            message: "refresh failed".to_owned(),
+            cached: Some(Rc::clone(&commands)),
+        },
+        in_flight: Vec::new(),
+    });
+    replace(&mut cx, &view, failed_cached);
+    cx.update(|window, _| {
+        assert!(window.find("composer-command-item:compact").visible());
+        assert!(window.find("composer-command-popover-error").visible());
+        assert!(window.find("composer-command-popover-retry").visible());
+    });
+
+    // 6. Unsupported silently hides the popover and does not intercept Escape.
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    assert!(view.read_with(&cx, |view, _| view.review_rail.is_some()));
+    let unsupported = preview_with_slash_commands(SessionCommandState {
+        catalog: CommandCatalogState::Unsupported,
+        in_flight: Vec::new(),
+    });
+    replace(&mut cx, &view, unsupported);
+    set_draft(&mut cx, &view, "/", 1..1);
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("composer-command-popover").is_none(),
+            "Unsupported catalog must silently hide the completion popover"
+        );
+        assert!(
+            window
+                .try_find("composer-command-popover-unsupported")
+                .is_none(),
+            "Unsupported catalog must not render an unsupported popover row"
+        );
+    });
+    cx.update(|window, cx| window.press("escape", cx));
+    settle(&mut cx);
+    assert!(
+        view.read_with(&cx, |view, _| view.review_rail.is_none()),
+        "Escape must not be intercepted when the slash popover is silently hidden"
+    );
+    intents.borrow_mut().clear();
+
+    // 7. Offline shows offline notice, disables click execution & submit, and preserves draft on Enter.
+    let mut offline = preview_with_slash_commands(SessionCommandState {
+        catalog: CommandCatalogState::Ready(Rc::clone(&commands)),
+        in_flight: Vec::new(),
+    });
+    offline.sessions[0].connection = ConnectionState::Offline;
+    replace(&mut cx, &view, offline);
+    set_draft(&mut cx, &view, "/compact", 8..8);
+    cx.update(|window, cx| {
+        assert!(window.find("composer-command-popover-offline").visible());
+        assert_eq!(
+            window.find("composer-command-item:compact").disabled(),
+            Some(true)
+        );
+        assert_eq!(window.find("composer-submit").disabled(), Some(true));
+        window.click("composer-command-item:compact", cx);
+        window.press("enter", cx);
+    });
+    settle(&mut cx);
+    assert!(intents.borrow().is_empty());
+    assert_eq!(
+        input(&view, &cx).read_with(&cx, |input, _| input.value()),
+        "/compact"
+    );
+
+    // 8. In-flight command renders status row + Cancel button dispatching CancelSlashCommand
+    //    and blocks duplicate submission of the identical command line.
+    let in_flight = preview_with_slash_commands(SessionCommandState {
+        catalog: CommandCatalogState::Ready(commands),
+        in_flight: vec![(42, "/compact".to_owned())],
+    });
+    replace(&mut cx, &view, in_flight);
+    set_draft(&mut cx, &view, "/compact", 8..8);
+    cx.update(|window, cx| {
+        assert!(window.find("composer-command-running:42").visible());
+        assert!(
+            test_support::texts(window)
+                .iter()
+                .any(|item| item.text() == "Running /compact…")
+        );
+        let cancel = window.find("composer-command-cancel:42");
+        assert!(cancel.visible());
+        let bounds = cancel.bounds();
+        assert!(
+            bounds.size.width >= px(24.) && bounds.size.height >= px(24.),
+            "Cancel command button below 24x24 hit target: {bounds:?}"
+        );
+        assert_eq!(
+            window.find("composer-submit").disabled(),
+            Some(true),
+            "identical in-flight command must block duplicate submit"
+        );
+        window.click("composer-command-cancel:42", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        intents.borrow().as_slice(),
+        &[SessionIntent::CancelSlashCommand {
+            session: key,
+            request_id: 42,
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn slash_command_risky_permission_fails_closed_when_catalog_unready_and_intercepts_auto(
+    cx: &mut TestAppContext,
+) {
+    let key = session("one");
+
+    // 1. Permission catalog `Loading` must fail closed for `/permission danger-full-access`
+    //    and NEVER fall through to `SessionIntent::ExecuteSlashCommand`.
+    let mut loading_proj = preview();
+    loading_proj.sessions[0].permission.catalog = PermissionCatalogState::Loading;
+    let (handle, view, intents) = open_preview(cx, loading_proj);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    let loading_result = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.dispatch_slash_command(
+                &key,
+                "/permission danger-full-access".to_owned(),
+                None,
+                window,
+                cx,
+            )
+        })
+    });
+    assert_eq!(loading_result, EffectResult::Unavailable);
+    assert!(
+        intents.borrow().is_empty(),
+        "risky /permission must never fall through to ExecuteSlashCommand while catalog is Loading"
+    );
+    view.read_with(&cx, |view, _| {
+        assert!(view.pending_permission_confirmation().is_none());
+    });
+
+    // 2. Permission catalog `Failed` must also fail closed for risky `/permission` commands.
+    let mut failed_proj = preview();
+    failed_proj.sessions[0].permission.catalog =
+        PermissionCatalogState::Failed("catalog unavailable".to_owned());
+    replace(&mut cx, &view, failed_proj);
+    let failed_result = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.dispatch_slash_command(
+                &key,
+                "/permission danger-full-access".to_owned(),
+                None,
+                window,
+                cx,
+            )
+        })
+    });
+    assert_eq!(failed_result, EffectResult::Unavailable);
+    assert!(
+        intents.borrow().is_empty(),
+        "risky /permission must never fall through to ExecuteSlashCommand when catalog Failed"
+    );
+
+    // 3. `/permission auto` when `auto` is absent from Ready catalog also fails closed.
+    let no_auto_proj = preview();
+    replace(&mut cx, &view, no_auto_proj);
+    let absent_auto_result = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.dispatch_slash_command(&key, "/permission auto".to_owned(), None, window, cx)
+        })
+    });
+    assert_eq!(absent_auto_result, EffectResult::Unavailable);
+    assert!(intents.borrow().is_empty());
+
+    // 4. `/permission auto` when `auto` IS selectable in Ready catalog opens the high-risk
+    //    confirmation Dialog instead of dispatching `ExecuteSlashCommand`.
+    replace(&mut cx, &view, permission_preview_with_auto());
+
+    let auto_result = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.dispatch_slash_command(&key, "/permission auto".to_owned(), None, window, cx)
+        })
+    });
+    assert_eq!(auto_result, EffectResult::Recorded);
+    assert!(
+        intents.borrow().is_empty(),
+        "/permission auto must open confirmation Dialog instead of dispatching ExecuteSlashCommand"
+    );
+    view.read_with(&cx, |view, _| {
+        let pending = view
+            .pending_permission_confirmation()
+            .expect("high-risk confirmation dialog pending for /permission auto");
+        assert_eq!(pending.preset, metis::client::PERMISSION_PRESET_AUTO);
+    });
+}
+
+#[gpui_kit::test]
+fn slash_command_enter_prefers_highlighted_item_over_other_exact_match(cx: &mut TestAppContext) {
+    let commands = Rc::new(vec![
+        CommandDescriptor {
+            definition_id: Some("builtin:help".to_owned()),
+            name: "help".to_owned(),
+            description: "Show summary help".to_owned(),
+            input: None,
+        },
+        CommandDescriptor {
+            definition_id: Some("builtin:help-all".to_owned()),
+            name: "help-all".to_owned(),
+            description: "Show full command reference".to_owned(),
+            input: None,
+        },
+    ]);
+    let initial = preview_with_slash_commands(SessionCommandState {
+        catalog: CommandCatalogState::Ready(commands),
+        in_flight: Vec::new(),
+    });
+    let (handle, view, intents) = open_preview_at(cx, initial, 1440., 900.);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    let draft_input = input(&view, &cx);
+    // Type `/help` (exact match for `help`, prefix match for `help-all`),
+    // then move highlight to `help-all` and press Enter -> must complete `/help-all`,
+    // NOT submit `/help`.
+    set_draft(&mut cx, &view, "/help", 5..5);
+    cx.update(|window, cx| {
+        window.press("down", cx);
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        window.press("enter", cx);
+    });
+    settle(&mut cx);
+    assert_eq!(
+        draft_input.read_with(&cx, |input, _| input.value()),
+        "/help-all"
+    );
+    assert!(
+        intents.borrow().is_empty(),
+        "Enter must complete the highlighted `help-all` instead of submitting `/help`"
+    );
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn slash_command_timeline_renders_running_success_collapsible_and_error_states(
+    cx: &mut TestAppContext,
+) {
+    let mut projection = preview();
+    let session = &mut projection.sessions[0];
+    session.active_turn = None;
+    session.items = Rc::new(vec![
+        TimelineItem::User {
+            id: "u-1".to_owned(),
+            text: "First turn prompt".into(),
+        },
+        TimelineItem::Model {
+            id: "m-1".to_owned(),
+            markdown: "First turn reply.".into(),
+        },
+        TimelineItem::Command(CommandProjection {
+            command_id: "cmd-run".to_owned(),
+            name: "compact".to_owned(),
+            args: None,
+            status: CommandStatus::Running,
+            source_event_seq: None,
+            anchor_seq: 10,
+        }),
+        TimelineItem::Command(CommandProjection {
+            command_id: "cmd-empty".to_owned(),
+            name: "clear".to_owned(),
+            args: None,
+            status: CommandStatus::Success { text: None },
+            source_event_seq: None,
+            anchor_seq: 11,
+        }),
+        TimelineItem::Command(CommandProjection {
+            command_id: "cmd-short".to_owned(),
+            name: "permission".to_owned(),
+            args: None,
+            status: CommandStatus::Success {
+                text: Some("Current permission: workspace-write".into()),
+            },
+            source_event_seq: None,
+            anchor_seq: 12,
+        }),
+        TimelineItem::Command(CommandProjection {
+            command_id: "cmd-long".to_owned(),
+            name: "status".to_owned(),
+            args: Some("--verbose".to_owned()),
+            status: CommandStatus::Success {
+                text: Some(
+                    "Line 1: summary\nLine 2: details\nLine 3: stats\nLine 4: hidden-until-expanded\nLine 5: tail-marker"
+                        .into(),
+                ),
+            },
+            source_event_seq: None,
+            anchor_seq: 13,
+        }),
+        TimelineItem::Command(CommandProjection {
+            command_id: "cmd-err".to_owned(),
+            name: "permission".to_owned(),
+            args: Some("invalid-preset".to_owned()),
+            status: CommandStatus::Error {
+                text: "Unknown preset \"invalid-preset\".\nAvailable: read-only, workspace-write.\nCheck host catalog.\nExtra error detail line 4."
+                    .into(),
+            },
+            source_event_seq: None,
+            anchor_seq: 14,
+        }),
+        TimelineItem::User {
+            id: "u-2".to_owned(),
+            text: "Second turn prompt".into(),
+        },
+        TimelineItem::Model {
+            id: "m-2".to_owned(),
+            markdown: "Second turn reply.".into(),
+        },
+    ]);
+    session.turns = Rc::new(vec![
+        TurnSpan {
+            number: 1,
+            start: 0,
+            len: 2,
+        },
+        TurnSpan {
+            number: 2,
+            start: 7,
+            len: 2,
+        },
+    ]);
+
+    let (handle, view, _) = open_preview_at(cx, projection, 1440., 1200.);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("Composer");
+    let input_focus = composer.read_with(&cx, super::composer::Composer::input_focus);
+    cx.update(|window, cx| window.focus(&input_focus, cx));
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        // Interleaved outside conversation TurnSpan without fabricating ToolCall or ActiveTurn cards.
+        assert!(window.try_find("session-active-turn").is_none());
+        for cmd_id in ["cmd-run", "cmd-empty", "cmd-short", "cmd-long", "cmd-err"] {
+            assert!(
+                window.try_find(format!("tool-call-{cmd_id}")).is_none(),
+                "command {cmd_id} must never fabricate a ToolCall card"
+            );
+            assert!(window.find(format!("command-item-{cmd_id}")).visible());
+        }
+        let u1_bounds = window.find("user-message-u-1").bounds();
+        let run_bounds = window.find("command-item-cmd-run").bounds();
+        let err_bounds = window.find("command-item-cmd-err").bounds();
+        let turn2_bounds = window.find("turn-header-2").bounds();
+        assert!(run_bounds.top() >= u1_bounds.bottom() - px(1.));
+        assert!(err_bounds.bottom() <= turn2_bounds.top() + px(1.));
+
+        // 1. Running state: header + spinner/Running status, no output box or toggle.
+        assert!(
+            texts_within(window, "command-line-cmd-run")
+                .iter()
+                .any(|t| t == "/compact")
+        );
+        assert!(
+            texts_within(window, "command-status-cmd-run")
+                .iter()
+                .any(|t| t == "Running…")
+        );
+        assert!(window.try_find("command-output-cmd-run").is_none());
+        assert!(window.try_find("command-toggle-cmd-run").is_none());
+
+        // 2. Empty Success state: compact single-line completion strip, no empty body box.
+        assert!(
+            texts_within(window, "command-line-cmd-empty")
+                .iter()
+                .any(|t| t == "/clear")
+        );
+        assert!(
+            texts_within(window, "command-status-cmd-empty")
+                .iter()
+                .any(|t| t == "Done")
+        );
+        assert!(window.try_find("command-output-cmd-empty").is_none());
+        assert!(window.try_find("command-toggle-cmd-empty").is_none());
+
+        // 3. Short Success state: concise output inline below header, no toggle needed.
+        assert!(
+            texts_within(window, "command-line-cmd-short")
+                .iter()
+                .any(|t| t == "/permission")
+        );
+        assert!(
+            texts_within(window, "command-status-cmd-short")
+                .iter()
+                .any(|t| t == "Done")
+        );
+        assert!(
+            texts_within(window, "command-output-cmd-short")
+                .iter()
+                .any(|t| t == "Current permission: workspace-write")
+        );
+        assert!(window.try_find("command-toggle-cmd-short").is_none());
+
+        // 4. Long multiline Success state: initially collapsed to 3-line preview with Show output.
+        assert!(
+            texts_within(window, "command-line-cmd-long")
+                .iter()
+                .any(|t| t == "/status --verbose")
+        );
+        assert!(
+            texts_within(window, "command-status-cmd-long")
+                .iter()
+                .any(|t| t == "Done")
+        );
+        let collapsed_output = texts_within(window, "command-output-cmd-long").join("\n");
+        assert!(collapsed_output.contains("Line 1: summary"));
+        assert!(collapsed_output.contains("Line 3: stats"));
+        assert!(!collapsed_output.contains("hidden-until-expanded"));
+        let toggle = window.find("command-toggle-cmd-long");
+        assert_eq!(toggle.label(), Some("Show output"));
+        let toggle_bounds = toggle.bounds();
+        assert!(
+            toggle_bounds.size.width >= px(24.) && toggle_bounds.size.height >= px(24.),
+            "Show output toggle below 24x24 hit target: {toggle_bounds:?}"
+        );
+
+        // 5. Error state: clear Failed status + error output expanded by default with Hide output toggle.
+        assert!(
+            texts_within(window, "command-line-cmd-err")
+                .iter()
+                .any(|t| t == "/permission invalid-preset")
+        );
+        assert!(
+            texts_within(window, "command-status-cmd-err")
+                .iter()
+                .any(|t| t == "Failed")
+        );
+        let err_output = texts_within(window, "command-output-cmd-err").join("\n");
+        assert!(err_output.contains("Unknown preset \"invalid-preset\"."));
+        assert!(err_output.contains("Extra error detail line 4."));
+        let err_toggle = window.find("command-toggle-cmd-err");
+        assert_eq!(err_toggle.label(), Some("Hide output"));
+
+        // Click Show output on long Success command.
+        window.click("command-toggle-cmd-long", cx);
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        assert!(
+            input_focus.is_focused(window),
+            "expanding command output must not steal focus from Composer"
+        );
+        let expanded_output = texts_within(window, "command-output-cmd-long").join("\n");
+        assert!(expanded_output.contains("hidden-until-expanded"));
+        assert!(expanded_output.contains("Line 5: tail-marker"));
+        assert_eq!(
+            window.find("command-toggle-cmd-long").label(),
+            Some("Hide output")
+        );
+
+        // Collapse long Success command back to preview, and collapse Error command too.
+        window.click("command-toggle-cmd-long", cx);
+        window.click("command-toggle-cmd-err", cx);
+    });
+    settle(&mut cx);
+
+    cx.update(|window, _| {
+        assert!(
+            input_focus.is_focused(window),
+            "collapsing command output must not steal focus from Composer"
+        );
+        let recollapsed_output = texts_within(window, "command-output-cmd-long").join("\n");
+        assert!(!recollapsed_output.contains("hidden-until-expanded"));
+        assert_eq!(
+            window.find("command-toggle-cmd-long").label(),
+            Some("Show output")
+        );
+
+        let collapsed_err = texts_within(window, "command-output-cmd-err").join("\n");
+        assert!(!collapsed_err.contains("Extra error detail line 4."));
+        assert_eq!(
+            window.find("command-toggle-cmd-err").label(),
+            Some("Show output")
         );
     });
 }
