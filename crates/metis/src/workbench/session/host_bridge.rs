@@ -9,11 +9,12 @@ use std::{
 
 use metis::{
     client::{
-        ApprovalOutcome, CatalogModel, CatalogProviderFailure, ClientError, ClientResult,
-        CommandDescriptor, CommandExecuteOutcome, CommandExecuteResponse, CommandSubmitAttachment,
-        HostEvent, ModelCatalog, ModelSelection, PermissionSelection, PromptMode,
-        QueueUpdateAction, SessionQueuedItem, SessionStateSnapshot, TerminalErrorKind,
-        TransportErrorDisposition, UserQuestionOutcome, validate_permission_preset,
+        ApprovalOutcome, AttachmentErrorReason, CatalogModel, CatalogProviderFailure, ClientError,
+        ClientResult, CommandDescriptor, CommandExecuteOutcome, CommandExecuteResponse,
+        CommandSubmitAttachment, HostEvent, ImageLimitsProjection, ModelCatalog, ModelSelection,
+        PermissionSelection, PromptMode, PromptPart, QueueUpdateAction, SessionQueuedItem,
+        SessionStateSnapshot, TerminalErrorKind, TransportErrorDisposition, UserQuestionOutcome,
+        validate_permission_preset, validate_prompt_parts,
     },
     session_transport::{ProjectionObserveState, TransportCommand, TransportEvent},
 };
@@ -23,8 +24,8 @@ use super::{
     ConnectionState, EffectResult, QueueItemProjection, SessionCommandState, SessionIntent,
     SessionKey, SessionPermissionState, SessionProjection,
     host_projection::{
-        HostCommandEntry, HostCompactionEntry, HostSessionReducer, JobOutputProjection,
-        SessionJobsProjection, UserQuestionProjection,
+        HostCommandEntry, HostCompactionEntry, HostSessionReducer, HostUserAttachment,
+        JobOutputProjection, SessionJobsProjection, UserQuestionProjection,
     },
     local_host::PermissionCatalogState,
 };
@@ -397,7 +398,7 @@ impl HostSessionBridge {
                 .iter()
                 .map(|item| QueueItemProjection {
                     id: item.id.clone(),
-                    text: item.text(),
+                    text: queued_item_projection_text(item),
                 })
                 .collect();
         }
@@ -548,6 +549,20 @@ impl HostSessionBridge {
     #[allow(dead_code)] // Consumed by Workbench helpers and composer maintenance gating.
     pub(super) fn has_active_compaction(&self) -> bool {
         self.reducer.has_active_compaction()
+    }
+
+    /// Current Host-projected `imageLimits`, or `None` when the Host did not
+    /// mount image intake limits (or the payload was malformed).
+    #[allow(dead_code)] // Consumed by ActiveHost/Workbench and Composer attachment intake.
+    pub(super) fn image_limits(&self) -> Option<ImageLimitsProjection> {
+        self.reducer.image_limits().cloned()
+    }
+
+    /// Projected durable image and file attachments keyed by `TimelineItem::User` id,
+    /// with `image/offload` targets resolved onto image blocks.
+    #[allow(dead_code)] // Consumed by ActiveHost/Workbench and timeline user attachment rendering.
+    pub(super) fn user_message_attachments(&self) -> BTreeMap<String, Vec<HostUserAttachment>> {
+        self.reducer.user_message_attachments()
     }
 
     /// Request a fresh `commands/list` snapshot on the existing transport connection,
@@ -722,6 +737,63 @@ impl HostSessionBridge {
         {
             return EffectResult::Unavailable;
         }
+        if !self.materialize_fallback_model_before_prompt() {
+            return EffectResult::Unavailable;
+        }
+        if self
+            .commands
+            .try_send(TransportCommand::Prompt {
+                request_id: request_id.clone(),
+                text,
+                mode,
+            })
+            .is_err()
+        {
+            return EffectResult::Unavailable;
+        }
+        self.pending_prompt = Some(PendingPrompt { request_id });
+        self.dirty = true;
+        EffectResult::PromptSubmitted
+    }
+
+    /// Submit a multi-part prompt (text, staged file receipts, and/or inline images)
+    /// via native `session/prompt` with explicit `mode` (`Queue` or `Steer`) and
+    /// caller-owned `request_id`.
+    #[allow(dead_code)] // Consumed by ActiveHost/Workbench and Composer attachment submission.
+    pub(super) fn prompt_parts_with_mode(
+        &mut self,
+        request_id: String,
+        parts: Vec<PromptPart>,
+        mode: PromptMode,
+    ) -> EffectResult {
+        if self.link != LinkState::Online
+            || !self.has_snapshot
+            || self.pending_prompt.is_some()
+            || request_id.trim().is_empty()
+            || !has_valid_prompt_parts(&parts)
+        {
+            return EffectResult::Unavailable;
+        }
+        if !self.materialize_fallback_model_before_prompt() {
+            return EffectResult::Unavailable;
+        }
+        if self
+            .commands
+            .try_send(TransportCommand::PromptParts {
+                request_id: request_id.clone(),
+                parts,
+                mode,
+            })
+            .is_err()
+        {
+            return EffectResult::Unavailable;
+        }
+        self.pending_prompt = Some(PendingPrompt { request_id });
+        self.dirty = true;
+        EffectResult::PromptSubmitted
+    }
+
+    fn materialize_fallback_model_before_prompt(&mut self) -> bool {
         // If the Session has no authoritative Host modelSelection and the Host's
         // configured default is unavailable, materialize the displayed fallback
         // model on the Host right before submitting the prompt.
@@ -741,7 +813,7 @@ impl HostSessionBridge {
                 .try_send(TransportCommand::SelectModel { selection })
                 .is_err()
             {
-                return EffectResult::Unavailable;
+                return false;
             }
             if let CatalogState::Ready {
                 fallback_selection, ..
@@ -750,20 +822,7 @@ impl HostSessionBridge {
                 *fallback_selection = None;
             }
         }
-        if self
-            .commands
-            .try_send(TransportCommand::Prompt {
-                request_id: request_id.clone(),
-                text,
-                mode,
-            })
-            .is_err()
-        {
-            return EffectResult::Unavailable;
-        }
-        self.pending_prompt = Some(PendingPrompt { request_id });
-        self.dirty = true;
-        EffectResult::PromptSubmitted
+        true
     }
 
     /// Mutate a pending Host queue item (`Edit`, `Remove`, or `Steer`) via `session/updateQueue`.
@@ -1266,16 +1325,20 @@ impl HostSessionBridge {
             _ => None,
         };
         let is_not_found = remote_code.as_deref() == Some("session/queue-item-not-found");
+        let attachment_copy = error
+            .attachment_error_reason()
+            .map(|reason| attachment_error_copy(&reason));
+        let message = attachment_copy.clone().unwrap_or_else(|| error.to_string());
         self.queue_update_error = Some(QueueUpdateError {
             session: self.session.clone(),
             item_id,
             remote_code,
-            message: error.to_string(),
+            message,
         });
         if !is_not_found {
-            self.push_notice(format!(
-                "Could not update queued message on the Host: {error}"
-            ));
+            let notice = attachment_copy
+                .unwrap_or_else(|| format!("Could not update queued message on the Host: {error}"));
+            self.push_notice(notice);
         }
         self.dirty = true;
     }
@@ -1424,6 +1487,12 @@ impl HostSessionBridge {
         {
             self.finish_unacknowledged_prompt();
             self.dirty = true;
+        }
+        if matches!(operation, "session/prompt" | "session/updateQueue")
+            && let Some(reason) = error.attachment_error_reason()
+        {
+            self.push_notice(attachment_error_copy(&reason));
+            return;
         }
         let request = request_id.map_or_else(String::new, |id| format!(" (request {id})"));
         self.push_notice(format!(
@@ -1878,6 +1947,111 @@ fn truncate_utf8(mut text: String, max_bytes: usize) -> String {
     text
 }
 
+fn has_valid_prompt_parts(parts: &[PromptPart]) -> bool {
+    validate_prompt_parts(parts).is_ok()
+}
+
+fn queued_item_projection_text(item: &SessionQueuedItem) -> String {
+    let text = item.text();
+    if !text.trim().is_empty() || !item.has_non_text_parts() {
+        return text;
+    }
+    let count = item.non_text_part_count();
+    if count == 1 {
+        "[1 attachment]".to_owned()
+    } else {
+        format!("[{count} attachments]")
+    }
+}
+
+/// Concise, user-actionable English copy for every typed Host attachment rejection reason.
+pub(super) fn attachment_error_copy(reason: &AttachmentErrorReason) -> String {
+    match reason {
+        AttachmentErrorReason::TooManyImages => {
+            "Too many images attached to this message. Remove some images and try again.".to_owned()
+        }
+        AttachmentErrorReason::ImagesTooLarge => {
+            "The combined size of the attached images exceeds the message limit. Remove or compress images and try again."
+                .to_owned()
+        }
+        AttachmentErrorReason::UnsupportedImageType => {
+            "Unsupported image format. Attach a PNG, JPEG, WebP, or GIF image.".to_owned()
+        }
+        AttachmentErrorReason::InvalidImageBase64 => {
+            "Could not read the attached image data. Re-attach the image and try again.".to_owned()
+        }
+        AttachmentErrorReason::InvalidImage => {
+            "The attached file is not a valid image. Choose a different image and try again."
+                .to_owned()
+        }
+        AttachmentErrorReason::ImageTypeMismatch => {
+            "The image content does not match its declared media type. Re-export or choose another image."
+                .to_owned()
+        }
+        AttachmentErrorReason::ImageTooLarge => {
+            "This image exceeds the maximum file size allowed by the Host. Use a smaller image."
+                .to_owned()
+        }
+        AttachmentErrorReason::ImageTooManyPixels => {
+            "This image has too many pixels for the Host limit. Resize the image and try again."
+                .to_owned()
+        }
+        AttachmentErrorReason::ImageDimensionTooLarge => {
+            "This image exceeds the maximum width or height allowed by the Host. Resize the image and try again."
+                .to_owned()
+        }
+        AttachmentErrorReason::ModelDoesNotSupportImages => {
+            "The selected model does not support image attachments. Switch to a vision-capable model or remove the images."
+                .to_owned()
+        }
+        AttachmentErrorReason::SubagentFileUnsupported => {
+            "File attachments are not supported in subagent Sessions. Remove the file or send it in a primary Session."
+                .to_owned()
+        }
+        AttachmentErrorReason::FileNotStaged => {
+            "One or more attached files are no longer staged on the Host. Re-attach the file and try again."
+                .to_owned()
+        }
+        AttachmentErrorReason::InvalidFileBase64 => {
+            "Could not decode the attached file payload. Re-attach the file and try again."
+                .to_owned()
+        }
+        AttachmentErrorReason::InvalidAttachmentRef => {
+            "The attachment reference is invalid. Re-attach the item and try again.".to_owned()
+        }
+        AttachmentErrorReason::AttachmentCorrupt => {
+            "The stored attachment is corrupted and cannot be read.".to_owned()
+        }
+        AttachmentErrorReason::AttachmentWriteFailed => {
+            "The Host could not save the attachment. Check disk space and try again.".to_owned()
+        }
+        AttachmentErrorReason::AttachmentNotFound => {
+            "The requested attachment could not be found on the Host.".to_owned()
+        }
+        AttachmentErrorReason::AttachmentReadFailed => {
+            "The Host could not read the attachment. Try again.".to_owned()
+        }
+        AttachmentErrorReason::AttachmentFilesUnsupported => {
+            "This Host does not support file attachments for this Session.".to_owned()
+        }
+        AttachmentErrorReason::QueueEditNonText => {
+            "Queued messages with attachments cannot be edited in place. Remove the queued message and send a new one."
+                .to_owned()
+        }
+        AttachmentErrorReason::Other(code) => {
+            let sanitized = sanitize_plain_text(code, 128);
+            if sanitized.is_empty() {
+                "The Host rejected the attachment. Remove or re-attach the item and try again."
+                    .to_owned()
+            } else {
+                format!(
+                    "The Host rejected the attachment ({sanitized}). Remove or re-attach the item and try again."
+                )
+            }
+        }
+    }
+}
+
 fn permission_error_copy(preset: &str, error: &ClientError) -> String {
     let raw = match error {
         ClientError::CommandQueueFull => {
@@ -1898,6 +2072,7 @@ fn permission_error_copy(preset: &str, error: &ClientError) -> String {
         }
         ClientError::Remote { .. }
         | ClientError::Protocol(_)
+        | ClientError::LocalIo { .. }
         | ClientError::ResponseTooLarge { .. }
         | ClientError::HttpStatus { .. }
         | ClientError::Authentication { .. }
@@ -1994,6 +2169,7 @@ fn command_catalog_error_copy(error: &ClientError) -> String {
             }
         }
         ClientError::Protocol(_)
+        | ClientError::LocalIo { .. }
         | ClientError::ResponseTooLarge { .. }
         | ClientError::HttpStatus { .. }
         | ClientError::Authentication { .. }
@@ -2027,6 +2203,7 @@ fn slash_command_error_copy(error: &ClientError) -> String {
             }
         }
         ClientError::Protocol(_)
+        | ClientError::LocalIo { .. }
         | ClientError::ResponseTooLarge { .. }
         | ClientError::HttpStatus { .. }
         | ClientError::Authentication { .. }
@@ -2054,6 +2231,7 @@ fn older_page_error_copy(error: &ClientError) -> String {
                 .to_owned()
         }
         ClientError::Protocol(_)
+        | ClientError::LocalIo { .. }
         | ClientError::Remote { .. }
         | ClientError::HttpStatus { .. }
         | ClientError::Authentication { .. }
@@ -6995,5 +7173,341 @@ mod tests {
                     && compaction.shadowed_item_count == Some(2)
                     && compaction.shadowed_token_count == Some(420)
         ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn attachment_error_copy_maps_all_dsh_reasons_and_prompt_parts_routes_errors() {
+        use metis::client::{
+            FileAttachmentRef, QueuePlacement, SessionProjectionBaseline, SessionProjections,
+        };
+
+        // 1. Exhaustive check over all 21 AttachmentErrorReason variants.
+        let all_reasons = [
+            AttachmentErrorReason::TooManyImages,
+            AttachmentErrorReason::ImagesTooLarge,
+            AttachmentErrorReason::UnsupportedImageType,
+            AttachmentErrorReason::InvalidImageBase64,
+            AttachmentErrorReason::InvalidImage,
+            AttachmentErrorReason::ImageTypeMismatch,
+            AttachmentErrorReason::ImageTooLarge,
+            AttachmentErrorReason::ImageTooManyPixels,
+            AttachmentErrorReason::ImageDimensionTooLarge,
+            AttachmentErrorReason::ModelDoesNotSupportImages,
+            AttachmentErrorReason::SubagentFileUnsupported,
+            AttachmentErrorReason::FileNotStaged,
+            AttachmentErrorReason::InvalidFileBase64,
+            AttachmentErrorReason::InvalidAttachmentRef,
+            AttachmentErrorReason::AttachmentCorrupt,
+            AttachmentErrorReason::AttachmentWriteFailed,
+            AttachmentErrorReason::AttachmentNotFound,
+            AttachmentErrorReason::AttachmentReadFailed,
+            AttachmentErrorReason::AttachmentFilesUnsupported,
+            AttachmentErrorReason::QueueEditNonText,
+            AttachmentErrorReason::Other("CUSTOM_CODE\n\x07".to_owned()),
+        ];
+        for reason in &all_reasons {
+            let copy = attachment_error_copy(reason);
+            assert!(!copy.trim().is_empty(), "empty copy for {reason:?}");
+            assert!(
+                !copy.chars().any(char::is_control),
+                "control character leaked in copy for {reason:?}: {copy:?}"
+            );
+        }
+        assert!(
+            attachment_error_copy(&AttachmentErrorReason::Other(
+                "CUSTOM_CODE\n\x07".to_owned()
+            ))
+            .contains("CUSTOM_CODE")
+        );
+        assert!(
+            !attachment_error_copy(&AttachmentErrorReason::Other("   ".to_owned())).contains("()")
+        );
+
+        let mut fixture = fixture();
+        connect(&fixture);
+        offer_models(&fixture);
+
+        // 2. Snapshot with an attachment-only user message + `imageLimits` projection.
+        let mut attach_user = event(
+            1,
+            "user/message",
+            json!({
+                "id": "u-att-1",
+                "role": "user",
+                "source": { "kind": "user" },
+                "content": [
+                    {
+                        "type": "file",
+                        "attachment": {
+                            "attachmentId": "sha256:file-1",
+                            "name": "report.txt",
+                            "bytes": 64
+                        }
+                    }
+                ]
+            }),
+        );
+        attach_user["surfaceOp"] = json!("append");
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(snapshot(&[attach_user], 1)),
+        );
+        send(
+            &fixture,
+            TransportEvent::ProjectionsSnapshot(SessionProjections::Sequenced(
+                SessionProjectionBaseline {
+                    as_of_seq: 1,
+                    values: std::collections::HashMap::from([(
+                        "imageLimits".to_owned(),
+                        json!({
+                            "mediaTypes": ["image/png", "image/jpeg"],
+                            "maxImageBytes": 5_000_000,
+                            "maxImagesPerMessage": 4,
+                            "maxMessageImageBytes": 10_000_000,
+                            "maxImagePixels": 16_000_000,
+                            "maxImageDimension": 4096,
+                        }),
+                    )]),
+                },
+            )),
+        );
+        let projection = fixture.bridge.borrow_mut().poll().expect("projection");
+        drain_refresh_commands(&mut fixture.commands);
+
+        assert_eq!(
+            fixture.bridge.borrow().image_limits(),
+            Some(ImageLimitsProjection {
+                media_types: vec!["image/png".to_owned(), "image/jpeg".to_owned()],
+                max_image_bytes: 5_000_000,
+                max_images_per_message: 4,
+                max_message_image_bytes: 10_000_000,
+                max_image_pixels: 16_000_000,
+                max_image_dimension: 4096,
+            })
+        );
+        assert_eq!(
+            projection.items.as_ref(),
+            &[super::super::TimelineItem::User {
+                id: "u-att-1".to_owned(),
+                text: std::rc::Rc::from(""),
+            }]
+        );
+        assert_eq!(
+            fixture.bridge.borrow().user_message_attachments(),
+            BTreeMap::from([(
+                "u-att-1".to_owned(),
+                vec![HostUserAttachment::File(FileAttachmentRef {
+                    attachment_id: "sha256:file-1".to_owned(),
+                    name: "report.txt".to_owned(),
+                    bytes: 64,
+                })],
+            )])
+        );
+
+        // 3. `prompt_parts_with_mode` rejects empty / blank parts and submits attachment-only parts.
+        assert_eq!(
+            fixture.bridge.borrow_mut().prompt_parts_with_mode(
+                "metis:dev-1:empty".to_owned(),
+                Vec::new(),
+                PromptMode::Queue,
+            ),
+            EffectResult::Unavailable
+        );
+        assert_eq!(
+            fixture.bridge.borrow_mut().prompt_parts_with_mode(
+                "metis:dev-1:blank".to_owned(),
+                vec![PromptPart::Text("   ".to_owned())],
+                PromptMode::Queue,
+            ),
+            EffectResult::Unavailable
+        );
+        // Mixed valid text with an invalid attachment part must also be rejected.
+        assert!(!has_valid_prompt_parts(&[
+            PromptPart::Text("hello".to_owned()),
+            PromptPart::File {
+                receipt_id: String::new(),
+            },
+        ]));
+        assert!(!has_valid_prompt_parts(&[
+            PromptPart::Text("hello".to_owned()),
+            PromptPart::Image {
+                media_type: "image/png".to_owned(),
+                data: "   ".to_owned(),
+                name: None,
+            },
+        ]));
+        assert_eq!(
+            fixture.bridge.borrow_mut().prompt_parts_with_mode(
+                "metis:dev-1:mixed-invalid".to_owned(),
+                vec![
+                    PromptPart::Text("hello".to_owned()),
+                    PromptPart::File {
+                        receipt_id: "   ".to_owned(),
+                    },
+                ],
+                PromptMode::Queue,
+            ),
+            EffectResult::Unavailable
+        );
+        assert_eq!(
+            fixture.bridge.borrow_mut().prompt_parts_with_mode(
+                "metis:dev-1:att-1".to_owned(),
+                vec![PromptPart::File {
+                    receipt_id: "rcpt-1".to_owned(),
+                }],
+                PromptMode::Queue,
+            ),
+            EffectResult::PromptSubmitted
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::PromptParts {
+                ref request_id,
+                ref parts,
+                mode: PromptMode::Queue,
+            }) if request_id == "metis:dev-1:att-1"
+                && parts == &[PromptPart::File { receipt_id: "rcpt-1".to_owned() }]
+        ));
+
+        // 4. `CommandFailed` on `session/prompt` with `MODEL_DOES_NOT_SUPPORT_IMAGES` uses clean copy.
+        send(
+            &fixture,
+            TransportEvent::CommandFailed {
+                operation: "session/prompt",
+                error: ClientError::Remote {
+                    code: "session/attachment-invalid".to_owned(),
+                    message: "raw host error".to_owned(),
+                    details: json!({ "reason": "MODEL_DOES_NOT_SUPPORT_IMAGES" }),
+                },
+                request_id: Some("metis:dev-1:att-1".to_owned()),
+            },
+        );
+        let _ = fixture.bridge.borrow_mut().poll();
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_notices(),
+            vec![attachment_error_copy(
+                &AttachmentErrorReason::ModelDoesNotSupportImages
+            )]
+        );
+        let receipt = fixture
+            .bridge
+            .borrow_mut()
+            .take_prompt_receipt()
+            .expect("rejected prompt receipt");
+        assert!(!receipt.accepted);
+        assert_eq!(receipt.request_id, "metis:dev-1:att-1");
+
+        // 5. `CommandFailed` on `session/prompt` with `FILE_NOT_STAGED` also uses clean copy.
+        send(
+            &fixture,
+            TransportEvent::CommandFailed {
+                operation: "session/prompt",
+                error: ClientError::Remote {
+                    code: "session/attachment-invalid".to_owned(),
+                    message: "stale receipt".to_owned(),
+                    details: json!({ "reason": "FILE_NOT_STAGED" }),
+                },
+                request_id: Some("metis:dev-1:att-2".to_owned()),
+            },
+        );
+        let _ = fixture.bridge.borrow_mut().poll();
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_notices(),
+            vec![attachment_error_copy(&AttachmentErrorReason::FileNotStaged)]
+        );
+
+        // 6. `QueueUpdateFailed` with `QUEUE_EDIT_NON_TEXT` maps both notice and QueueUpdateError.
+        send(
+            &fixture,
+            TransportEvent::QueueUpdateFailed {
+                item_id: "q-att-1".to_owned(),
+                error: ClientError::Remote {
+                    code: "session/attachment-invalid".to_owned(),
+                    message: "cannot edit non-text".to_owned(),
+                    details: json!({ "reason": "QUEUE_EDIT_NON_TEXT" }),
+                },
+            },
+        );
+        let _ = fixture.bridge.borrow_mut().poll();
+        let queue_err = fixture
+            .bridge
+            .borrow_mut()
+            .take_queue_update_error()
+            .expect("queue update error");
+        assert_eq!(
+            queue_err.message,
+            attachment_error_copy(&AttachmentErrorReason::QueueEditNonText)
+        );
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_notices(),
+            vec![attachment_error_copy(
+                &AttachmentErrorReason::QueueEditNonText
+            )]
+        );
+
+        // 7. Queued items with non-text parts never project blank text when text is empty.
+        let one_att_item = SessionQueuedItem {
+            id: "q-att-1".to_owned(),
+            placement: QueuePlacement::Queued,
+            rpc_id: Some("metis:dev-1:att-3".to_owned()),
+            content: vec![json!({
+                "type": "file",
+                "attachment": { "attachmentId": "sha256:f1", "name": "a.txt", "bytes": 10 }
+            })],
+        };
+        let two_att_item = SessionQueuedItem {
+            id: "q-att-2".to_owned(),
+            placement: QueuePlacement::Steering,
+            rpc_id: None,
+            content: vec![
+                json!({
+                    "type": "file",
+                    "attachment": { "attachmentId": "sha256:f2", "name": "b.txt", "bytes": 12 }
+                }),
+                json!({
+                    "type": "image",
+                    "attachment": {
+                        "attachmentId": "sha256:i1",
+                        "mediaType": "image/png",
+                        "bytes": 70,
+                        "width": 1,
+                        "height": 1
+                    }
+                }),
+            ],
+        };
+        send(
+            &fixture,
+            TransportEvent::StateObserved(SessionStateSnapshot {
+                cursor: 2,
+                active: true,
+                running: true,
+                queue: Some(vec![one_att_item.clone(), two_att_item.clone()]),
+                pending_input: Vec::new(),
+            }),
+        );
+        let queue_proj = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("queue projection");
+        assert_eq!(
+            queue_proj.queue,
+            vec![
+                QueueItemProjection {
+                    id: "q-att-1".to_owned(),
+                    text: "[1 attachment]".to_owned(),
+                },
+                QueueItemProjection {
+                    id: "q-att-2".to_owned(),
+                    text: "[2 attachments]".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            fixture.bridge.borrow().host_queue(),
+            &[one_att_item, two_att_item]
+        );
     }
 }

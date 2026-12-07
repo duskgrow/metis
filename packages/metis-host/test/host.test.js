@@ -3845,3 +3845,239 @@ test(
     assert.equal(status.code, 0);
   },
 );
+
+test(
+  "builtin bundle mounts file-upload, attachments, and fileReferences plugins with exact wire payloads",
+  { timeout: 45_000 },
+  async (t) => {
+    const host = await launch(t, { modelFixture: true });
+    const { webUrl, authUrl } = await waitReady(host);
+    const cookie = await authenticate(authUrl);
+
+    const projectDir = join(host.stateRoot, "attachments-project");
+    await mkdir(join(projectDir, "src"), { recursive: true });
+    await writeFile(join(projectDir, "README.md"), "# Attachments Test\n", "utf8");
+    await writeFile(join(projectDir, "src", "main.rs"), "fn main() {}\n", "utf8");
+
+    const opened = await postRpc(webUrl, cookie, "project/open", {
+      path: projectDir,
+    });
+    assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
+
+    const created = await postRpc(webUrl, cookie, "session/create", {
+      workspaceId: opened.result.value.projectId,
+    });
+    assert.equal(created.result.ok, true, JSON.stringify(created.result));
+    const sessionId = created.result.value.sessionId;
+
+    // 1. session/projections exposes host-wide imageLimits.
+    const projections = await postRpc(webUrl, cookie, "session/projections", {
+      sessionId,
+    });
+    assert.equal(projections.result.ok, true, JSON.stringify(projections.result));
+    assert.equal(projections.result.value?.kind, "sequenced");
+    const imageLimits = projections.result.value.values.imageLimits;
+    assert.ok(imageLimits, "imageLimits projection must be present");
+    assert.deepEqual(Object.keys(imageLimits).sort(), [
+      "maxImageBytes",
+      "maxImageDimension",
+      "maxImagePixels",
+      "maxImagesPerMessage",
+      "maxMessageImageBytes",
+      "mediaTypes",
+    ]);
+    assert.ok(Number.isInteger(imageLimits.maxImageBytes) && imageLimits.maxImageBytes > 0);
+    assert.ok(
+      Number.isInteger(imageLimits.maxImagesPerMessage) && imageLimits.maxImagesPerMessage > 0,
+    );
+    assert.ok(
+      Number.isInteger(imageLimits.maxMessageImageBytes) && imageLimits.maxMessageImageBytes > 0,
+    );
+    assert.ok(Number.isInteger(imageLimits.maxImagePixels) && imageLimits.maxImagePixels > 0);
+    assert.ok(
+      Number.isInteger(imageLimits.maxImageDimension) && imageLimits.maxImageDimension > 0,
+    );
+    assert.ok(Array.isArray(imageLimits.mediaTypes) && imageLimits.mediaTypes.includes("image/png"));
+
+    // 2. Unauthenticated uploadFileBinary is rejected.
+    const unauthUploadUrl = new URL("/api/session/uploadFileBinary", webUrl);
+    unauthUploadUrl.searchParams.set("sessionId", sessionId);
+    unauthUploadUrl.searchParams.set("name", "note.txt");
+    const unauthUpload = await fetch(unauthUploadUrl, {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body: Buffer.from("hello"),
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.ok(
+      unauthUpload.status === 401 || unauthUpload.status === 403,
+      `expected 401/403 for unauthenticated upload, got ${unauthUpload.status}`,
+    );
+
+    // 3. Raw file upload via POST /api/session/uploadFileBinary returns { ok: true, value: { receiptId, file } }.
+    const rawPayload = Buffer.from("attachment-smoke-payload\n", "utf8");
+    const fileUploadUrl = new URL("/api/session/uploadFileBinary", webUrl);
+    fileUploadUrl.searchParams.set("sessionId", sessionId);
+    fileUploadUrl.searchParams.set("name", "notes final.txt");
+    const fileUploadRes = await fetch(fileUploadUrl, {
+      method: "POST",
+      headers: {
+        cookie,
+        "content-type": "application/octet-stream",
+      },
+      body: rawPayload,
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(fileUploadRes.status, 200);
+    const fileUploadBody = await fileUploadRes.json();
+    assert.equal(fileUploadBody.ok, true, JSON.stringify(fileUploadBody));
+    assert.equal(typeof fileUploadBody.value.receiptId, "string");
+    assert.ok(fileUploadBody.value.receiptId.length > 0);
+    assert.equal(typeof fileUploadBody.value.file.attachmentId, "string");
+    assert.ok(fileUploadBody.value.file.attachmentId.length > 0);
+    assert.equal(fileUploadBody.value.file.name, "notes final.txt");
+    assert.equal(fileUploadBody.value.file.bytes, rawPayload.byteLength);
+
+    // 4. session/prompt accepts { type: "file", receiptId } and persists the staged file attachment.
+    const filePrompt = await postRpc(webUrl, cookie, "session/prompt", {
+      requestId: "attach-smoke-file-1",
+      sessionId,
+      mode: "queue",
+      content: [
+        { type: "text", text: "Inspect the uploaded file" },
+        { type: "file", receiptId: fileUploadBody.value.receiptId },
+      ],
+    });
+    assert.equal(filePrompt.result.ok, true, JSON.stringify(filePrompt.result));
+    assert.deepEqual(filePrompt.result.value, { accepted: true });
+
+    const waited = await postRpc(webUrl, cookie, "session/wait", {
+      sessionId,
+      timeoutMs: 10_000,
+    });
+    assert.equal(waited.result.ok, true, JSON.stringify(waited.result));
+
+    const history = await postRpc(webUrl, cookie, "session/events", {
+      address: { kind: "session", sessionId },
+    });
+    assert.equal(history.result.ok, true, JSON.stringify(history.result));
+    const userMsg = history.result.value.records.find(
+      (record) => record.type === "event" && record.event.type === "user/message",
+    );
+    assert.ok(userMsg, "user/message event must be persisted");
+    const persistedFilePart = userMsg.event.data.content.find((part) => part.type === "file");
+    assert.deepEqual(persistedFilePart, {
+      type: "file",
+      attachment: {
+        attachmentId: fileUploadBody.value.file.attachmentId,
+        name: fileUploadBody.value.file.name,
+        bytes: fileUploadBody.value.file.bytes,
+      },
+    });
+
+    // 5. PNG image upload via POST /api/session/uploadFileBinary?mediaType=image/png returns { ok: true, value: { receiptId, image } }.
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const imageUploadUrl = new URL("/api/session/uploadFileBinary", webUrl);
+    imageUploadUrl.searchParams.set("sessionId", sessionId);
+    imageUploadUrl.searchParams.set("name", "pixel.png");
+    imageUploadUrl.searchParams.set("mediaType", "image/png");
+    const imageUploadRes = await fetch(imageUploadUrl, {
+      method: "POST",
+      headers: {
+        cookie,
+        "content-type": "application/octet-stream",
+      },
+      body: tinyPng,
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(imageUploadRes.status, 200);
+    const imageUploadBody = await imageUploadRes.json();
+    assert.equal(imageUploadBody.ok, true, JSON.stringify(imageUploadBody));
+    assert.equal(typeof imageUploadBody.value.receiptId, "string");
+    assert.ok(imageUploadBody.value.receiptId.length > 0);
+    const uploadedImage = imageUploadBody.value.image;
+    assert.equal(typeof uploadedImage.attachmentId, "string");
+    assert.equal(uploadedImage.mediaType, "image/png");
+    assert.equal(uploadedImage.width, 1);
+    assert.equal(uploadedImage.height, 1);
+    assert.equal(uploadedImage.name, "pixel.png");
+    assert.ok(Number.isInteger(uploadedImage.bytes) && uploadedImage.bytes > 0);
+
+    // Unsupported image mediaType returns { ok: false, error } with UNSUPPORTED_IMAGE_TYPE.
+    const badImageUrl = new URL("/api/session/uploadFileBinary", webUrl);
+    badImageUrl.searchParams.set("sessionId", sessionId);
+    badImageUrl.searchParams.set("mediaType", "image/svg+xml");
+    const badImageRes = await fetch(badImageUrl, {
+      method: "POST",
+      headers: {
+        cookie,
+        "content-type": "application/octet-stream",
+      },
+      body: Buffer.from("<svg/>"),
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(badImageRes.status, 200);
+    const badImageBody = await badImageRes.json();
+    assert.equal(badImageBody.ok, false);
+    assert.equal(badImageBody.error.code, "session/attachment-invalid");
+    assert.equal(badImageBody.error.details.reason, "UNSUPPORTED_IMAGE_TYPE");
+
+    // 6. session/attachment reads back the stored PNG attachment as base64.
+    const readBack = await postRpc(webUrl, cookie, "session/attachment", {
+      sessionId,
+      attachment: uploadedImage,
+    });
+    assert.equal(readBack.result.ok, true, JSON.stringify(readBack.result));
+    assert.deepEqual(readBack.result.value.attachment, uploadedImage);
+    const decodedBytes = Buffer.from(readBack.result.value.data, "base64");
+    assert.equal(decodedBytes.byteLength, uploadedImage.bytes);
+    // PNG magic signature: 89 50 4E 47 0D 0A 1A 0A
+    assert.deepEqual(
+      [...decodedBytes.subarray(0, 8)],
+      [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+    );
+
+    // Submitting the staged image receipt to the text-only fixture returns MODEL_DOES_NOT_SUPPORT_IMAGES.
+    const rejectedImagePrompt = await postRpc(webUrl, cookie, "session/prompt", {
+      requestId: "attach-smoke-image-1",
+      sessionId,
+      mode: "queue",
+      content: [{ type: "file", receiptId: imageUploadBody.value.receiptId }],
+    });
+    assert.equal(rejectedImagePrompt.result.ok, false);
+    assert.equal(rejectedImagePrompt.result.error.code, "session/attachment-invalid");
+    assert.equal(
+      rejectedImagePrompt.result.error.details.reason,
+      "MODEL_DOES_NOT_SUPPORT_IMAGES",
+    );
+
+    // 7. fileReferences/list returns deterministic file & directory candidates for the Session cwd.
+    const rootRefs = await postRpcArgs(webUrl, cookie, "fileReferences/list", {
+      agentId: sessionId,
+      query: "",
+    });
+    assert.equal(rootRefs.result.ok, true, JSON.stringify(rootRefs.result));
+    assert.ok(
+      rootRefs.result.value.some((c) => c.path === "README.md" && c.kind === "file"),
+      JSON.stringify(rootRefs.result.value),
+    );
+    assert.ok(
+      rootRefs.result.value.some((c) => c.path === "src" && c.kind === "directory"),
+      JSON.stringify(rootRefs.result.value),
+    );
+
+    const nestedRefs = await postRpcArgs(webUrl, cookie, "fileReferences/list", {
+      agentId: sessionId,
+      query: "main",
+    });
+    assert.equal(nestedRefs.result.ok, true, JSON.stringify(nestedRefs.result));
+    assert.deepEqual(nestedRefs.result.value, [{ path: "src/main.rs", kind: "file" }]);
+
+    host.child.stdin.write("METIS_SHUTDOWN\n");
+    const status = await host.exited;
+    assert.equal(status.code, 0);
+  },
+);

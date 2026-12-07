@@ -11,10 +11,12 @@ use std::{
 
 use metis::{
     client::{
-        ApprovalRequest, ClientError, ClientResult, HostEvent, JobChunk, JobFollowFrame,
-        JobKillOutcome, JobOutputMeta, JobStatus, JobView, ModelSelection, PermissionSelection,
+        ApprovalRequest, ClientError, ClientResult, FileAttachmentRef, HostEvent,
+        ImageAttachmentRef, ImageLimitsProjection, JobChunk, JobFollowFrame, JobKillOutcome,
+        JobOutputMeta, JobStatus, JobView, ModelSelection, PermissionSelection,
         SessionProjectionUpdate, SessionProjections, UserQuestionItem, UserQuestionRequest,
-        UserQuestionWait, parse_job_status, parse_model_selection, parse_permission_selection,
+        UserQuestionWait, parse_file_attachment_ref, parse_image_attachment_ref,
+        parse_image_limits, parse_job_status, parse_model_selection, parse_permission_selection,
     },
     journal::{JournalUpdate, SessionJournal},
 };
@@ -55,6 +57,27 @@ const MAX_COMPACTION_SUMMARY_BYTES: usize = 32 * 1024;
 const MAX_COMPACTION_ERROR_BYTES: usize = 4 * 1024;
 const MAX_OFFLOADED_IMAGE_SEQS: usize = 512;
 const MAX_OFFLOADED_IMAGES_PER_SEQ: usize = 64;
+const MAX_TRACKED_USER_ATTACHMENTS: usize = 512;
+const MAX_ATTACHMENTS_PER_USER_MESSAGE: usize = 64;
+const MAX_USER_ATTACHMENT_NAME_BYTES: usize = 512;
+
+/// Projected durable attachment carried by one `user/message`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Consumed by HostSessionBridge and timeline user attachment rendering.
+pub(super) enum HostUserAttachment {
+    Image {
+        attachment: ImageAttachmentRef,
+        image_index: usize,
+        offloaded: bool,
+    },
+    File(FileAttachmentRef),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TrackedUserAttachments {
+    seq: i64,
+    attachments: Vec<HostUserAttachment>,
+}
 
 /// Summary returned after prepending one older `session/page` into the projection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -688,6 +711,7 @@ struct HostProjectionState {
     context_pressure: Option<ContextPressureInput>,
     context_breakdown: Option<ContextBreakdown>,
     permission_preset: Option<PermissionSelection>,
+    image_limits: Option<ImageLimitsProjection>,
 }
 
 impl HostProjectionState {
@@ -698,6 +722,7 @@ impl HostProjectionState {
         self.context_pressure = None;
         self.context_breakdown = None;
         self.permission_preset = None;
+        self.image_limits = None;
     }
 
     fn stats_input(&self) -> StatsInput {
@@ -711,8 +736,18 @@ impl HostProjectionState {
         }
     }
 
-    fn observable_snapshot(&self) -> (StatsInput, Option<PermissionSelection>) {
-        (self.stats_input(), self.permission_preset.clone())
+    fn observable_snapshot(
+        &self,
+    ) -> (
+        StatsInput,
+        Option<PermissionSelection>,
+        Option<ImageLimitsProjection>,
+    ) {
+        (
+            self.stats_input(),
+            self.permission_preset.clone(),
+            self.image_limits.clone(),
+        )
     }
 
     fn apply_key_value(&mut self, key: &str, value: &Value) {
@@ -732,6 +767,9 @@ impl HostProjectionState {
             "permissions" => {
                 self.permission_preset = parse_permission_selection(value).ok();
             }
+            "imageLimits" => {
+                self.image_limits = parse_image_limits(value).ok();
+            }
             _ => {}
         }
     }
@@ -745,6 +783,7 @@ impl HostProjectionState {
         self.context_pressure = None;
         self.context_breakdown = None;
         self.permission_preset = None;
+        self.image_limits = None;
         for (key, value) in values {
             self.apply_key_value(key, value);
         }
@@ -1488,6 +1527,13 @@ impl HostSessionReducer {
     /// did not mount permission presets (or the payload was malformed).
     pub(super) fn permission_selection(&self) -> Option<&PermissionSelection> {
         self.projections.permission_preset.as_ref()
+    }
+
+    /// Current Host-projected `imageLimits`, or `None` when the Host did not
+    /// mount image intake limits (or the payload was malformed).
+    #[allow(dead_code)] // Consumed by HostSessionBridge and Composer attachment intake.
+    pub(super) fn image_limits(&self) -> Option<&ImageLimitsProjection> {
+        self.projections.image_limits.as_ref()
     }
 
     /// Last applied projection sequence cursor, if any sequenced baseline or
@@ -2413,7 +2459,6 @@ impl HostSessionReducer {
     }
 
     /// True when `image/offload` has recorded `image_index` at `seq` as offloaded.
-    #[allow(dead_code)] // Consumed by image attachment projection.
     pub(super) fn is_image_offloaded(&self, seq: i64, image_index: usize) -> bool {
         self.state
             .offloaded_images
@@ -2422,9 +2467,39 @@ impl HostSessionReducer {
     }
 
     /// Map of durable event sequence to offloaded image block indexes.
-    #[allow(dead_code)] // Consumed by image attachment projection.
+    #[cfg(test)]
     pub(super) fn offloaded_image_targets(&self) -> &BTreeMap<i64, BTreeSet<usize>> {
         &self.state.offloaded_images
+    }
+
+    /// Projected durable image and file attachments keyed by `TimelineItem::User` id,
+    /// with any matching `image/offload` targets merged onto image blocks.
+    #[allow(dead_code)] // Consumed by HostSessionBridge and timeline user attachment rendering.
+    pub(super) fn user_message_attachments(&self) -> BTreeMap<String, Vec<HostUserAttachment>> {
+        self.state
+            .user_attachments
+            .iter()
+            .map(|(message_id, tracked)| {
+                let resolved = tracked
+                    .attachments
+                    .iter()
+                    .map(|attachment| match attachment {
+                        HostUserAttachment::Image {
+                            attachment,
+                            image_index,
+                            offloaded,
+                        } => HostUserAttachment::Image {
+                            attachment: attachment.clone(),
+                            image_index: *image_index,
+                            offloaded: *offloaded
+                                || self.is_image_offloaded(tracked.seq, *image_index),
+                        },
+                        HostUserAttachment::File(file) => HostUserAttachment::File(file.clone()),
+                    })
+                    .collect();
+                (message_id.clone(), resolved)
+            })
+            .collect()
     }
 
     pub(super) fn projection(&mut self) -> SessionProjection {
@@ -2516,6 +2591,7 @@ struct ProjectionState {
     commands: BTreeMap<String, HostCommandEntry>,
     compactions: BTreeMap<String, HostCompactionEntry>,
     offloaded_images: BTreeMap<i64, BTreeSet<usize>>,
+    user_attachments: BTreeMap<String, TrackedUserAttachments>,
 }
 
 impl ProjectionState {
@@ -2541,6 +2617,7 @@ impl ProjectionState {
             commands: BTreeMap::new(),
             compactions: BTreeMap::new(),
             offloaded_images: BTreeMap::new(),
+            user_attachments: BTreeMap::new(),
         }
     }
 
@@ -2584,7 +2661,8 @@ impl ProjectionState {
                 step,
                 surface,
                 item,
-            } => self.apply_message(seq, StepContext { turn, step }, surface, item),
+                attachments,
+            } => self.apply_message(seq, StepContext { turn, step }, surface, item, attachments),
             DomainEvent::ToolCall {
                 seq,
                 turn,
@@ -3259,17 +3337,39 @@ impl ProjectionState {
         }
     }
 
+    fn evict_user_attachments(&mut self) {
+        while self.user_attachments.len() > MAX_TRACKED_USER_ATTACHMENTS {
+            let Some(victim) = self
+                .user_attachments
+                .iter()
+                .min_by(|(a_id, a), (b_id, b)| a.seq.cmp(&b.seq).then_with(|| a_id.cmp(b_id)))
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            self.user_attachments.remove(&victim);
+        }
+    }
+
     fn apply_message(
         &mut self,
         seq: i64,
         step: StepContext,
         surface: SurfaceOp,
         item: Option<TimelineItem>,
+        attachments: Vec<HostUserAttachment>,
     ) {
         self.note_step_opt(step.turn, step.step);
         let item_turn = step.turn.or(self.current_turn);
         // `surfaceOp: replace` only replaces model-side context; never delete
         // earlier human-visible conversation history or tool outputs.
+        if let Some(TimelineItem::User { id, .. }) = item.as_ref()
+            && !attachments.is_empty()
+        {
+            self.user_attachments
+                .insert(id.clone(), TrackedUserAttachments { seq, attachments });
+            self.evict_user_attachments();
+        }
         self.insert_message(seq, item_turn, item);
         if matches!(surface, SurfaceOp::Append)
             && let (Some(turn), Some(step)) = (step.turn, step.step)
@@ -3612,6 +3712,30 @@ impl ProjectionState {
         }
     }
 
+    fn drop_evicted_item(
+        &mut self,
+        item: TimelineItem,
+        live_approvals: Option<&mut BTreeMap<String, ApprovalRequest>>,
+    ) {
+        match item {
+            TimelineItem::Tool(call) => {
+                let call_id = call.key.call_id;
+                self.audits.remove(&call_id);
+                if let Some(live_approvals) = live_approvals {
+                    live_approvals.retain(|_, request| {
+                        request.request.get("callId").and_then(Value::as_str)
+                            != Some(call_id.as_str())
+                    });
+                }
+            }
+            TimelineItem::User { id, .. } => {
+                self.user_attachments.remove(&id);
+            }
+            TimelineItem::Model { .. } | TimelineItem::Command(_) | TimelineItem::Compaction(_) => {
+            }
+        }
+    }
+
     fn evict(&mut self, live_approvals: &mut BTreeMap<String, ApprovalRequest>) {
         if self.items.len() <= self.visible_item_limit {
             return;
@@ -3622,14 +3746,7 @@ impl ProjectionState {
             .collect::<Vec<_>>();
         self.evicted_older_history = true;
         for entry in removed {
-            let TimelineItem::Tool(call) = entry.item else {
-                continue;
-            };
-            let call_id = call.key.call_id;
-            self.audits.remove(&call_id);
-            live_approvals.retain(|_, request| {
-                request.request.get("callId").and_then(Value::as_str) != Some(call_id.as_str())
-            });
+            self.drop_evicted_item(entry.item, Some(live_approvals));
         }
         self.rebuild_indexes();
     }
@@ -3664,6 +3781,13 @@ impl ProjectionState {
                 item => {
                     if self.message_positions.contains_key(&item.stable_id()) {
                         continue;
+                    }
+                    if let TimelineItem::User { id, .. } = item
+                        && let Some(tracked) = older.user_attachments.get(id)
+                    {
+                        self.user_attachments
+                            .entry(id.clone())
+                            .or_insert_with(|| tracked.clone());
                     }
                     older_items.push(entry);
                 }
@@ -3728,11 +3852,10 @@ impl ProjectionState {
                 let removed = self.items.drain(..overflow).collect::<Vec<_>>();
                 self.evicted_older_history = true;
                 for entry in removed {
-                    if let TimelineItem::Tool(call) = entry.item {
-                        self.audits.remove(&call.key.call_id);
-                    }
+                    self.drop_evicted_item(entry.item, None);
                 }
             }
+            self.evict_user_attachments();
             self.rebuild_indexes();
             for call_id in new_call_ids {
                 self.recompute_approval(&call_id, live_approvals);
@@ -4015,6 +4138,7 @@ enum DomainEvent {
         step: Option<u32>,
         surface: SurfaceOp,
         item: Option<TimelineItem>,
+        attachments: Vec<HostUserAttachment>,
     },
     ToolCall {
         seq: i64,
@@ -4281,6 +4405,7 @@ fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent>
                 item: assistant_message(event.pointer("/data/message").ok_or(
                     ClientError::Protocol("Assistant message omitted its message"),
                 )?)?,
+                attachments: Vec::new(),
             })
         }
         Some("tool/call") => parse_tool_call(event, session),
@@ -4355,12 +4480,14 @@ fn parse_user_message(event: &Value) -> ClientResult<DomainEvent> {
             },
         ));
     }
+    let (item, attachments) = human_message(data)?;
     Ok(DomainEvent::Message {
         seq,
         turn: None,
         step: None,
         surface,
-        item: human_message(data)?,
+        item,
+        attachments,
     })
 }
 
@@ -4960,16 +5087,85 @@ fn surface_op(event: &Value) -> ClientResult<SurfaceOp> {
     }
 }
 
-fn human_message(message: &Value) -> ClientResult<Option<TimelineItem>> {
+fn human_message(message: &Value) -> ClientResult<(Option<TimelineItem>, Vec<HostUserAttachment>)> {
     if message.pointer("/source/kind").and_then(Value::as_str) != Some("user") {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     let id = required_string(message, "id", "User message omitted its id")?;
     let text = text_content(message)?;
-    Ok((!text.is_empty()).then(|| TimelineItem::User {
-        id: id.to_owned(),
-        text,
-    }))
+    let attachments = user_message_attachment_blocks(message)?;
+    if text.is_empty() && attachments.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    Ok((
+        Some(TimelineItem::User {
+            id: id.to_owned(),
+            text,
+        }),
+        attachments,
+    ))
+}
+
+fn is_safe_attachment_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_USER_ATTACHMENT_NAME_BYTES
+        && !name.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+}
+
+fn user_message_attachment_blocks(message: &Value) -> ClientResult<Vec<HostUserAttachment>> {
+    let content = message
+        .get("content")
+        .and_then(Value::as_array)
+        .ok_or(ClientError::Protocol("Message omitted its content blocks"))?;
+    let mut attachments = Vec::new();
+    let mut next_image_index = 0usize;
+    for block in content {
+        match block.get("type").and_then(Value::as_str) {
+            Some("image") => {
+                let image_index = next_image_index;
+                next_image_index = next_image_index.saturating_add(1);
+                if attachments.len() < MAX_ATTACHMENTS_PER_USER_MESSAGE
+                    && let Some(raw_attachment) = block.get("attachment")
+                    && let Ok(attachment) = parse_image_attachment_ref(raw_attachment)
+                    && attachment
+                        .name
+                        .as_deref()
+                        .is_none_or(is_safe_attachment_name)
+                {
+                    let offloaded = block
+                        .get("offloaded")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    attachments.push(HostUserAttachment::Image {
+                        attachment,
+                        image_index,
+                        offloaded,
+                    });
+                }
+            }
+            Some("file") => {
+                if attachments.len() < MAX_ATTACHMENTS_PER_USER_MESSAGE
+                    && let Some(raw_attachment) = block.get("attachment")
+                    && let Ok(attachment) = parse_file_attachment_ref(raw_attachment)
+                    && is_safe_attachment_name(&attachment.name)
+                {
+                    attachments.push(HostUserAttachment::File(attachment));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(attachments)
 }
 
 fn assistant_message(message: &Value) -> ClientResult<Option<TimelineItem>> {
@@ -9876,5 +10072,375 @@ mod tests {
             .active_turn_header()
             .expect("active turn header after compaction");
         assert_eq!(header_after.status.as_ref(), "Working · 1 step");
+    }
+
+    fn user_with_content(seq: i64, id: &str, content: &Value) -> Value {
+        surface(
+            seq,
+            "user/message",
+            json!({
+                "id": id,
+                "role": "user",
+                "source": { "kind": "user" },
+                "content": content,
+            }),
+        )
+    }
+
+    fn sample_image_attachment(id: &str, name: Option<&str>) -> Value {
+        json!({
+            "attachmentId": id,
+            "mediaType": "image/png",
+            "bytes": 2048,
+            "width": 320,
+            "height": 240,
+            "name": name,
+        })
+    }
+
+    fn expected_image_attachment(id: &str, name: Option<&str>) -> ImageAttachmentRef {
+        ImageAttachmentRef {
+            attachment_id: id.to_owned(),
+            media_type: "image/png".to_owned(),
+            bytes: 2048,
+            width: 320,
+            height: 240,
+            name: name.map(str::to_owned),
+            original_dimensions: None,
+        }
+    }
+
+    fn sample_file_attachment(id: &str, name: &str, bytes: u64) -> Value {
+        json!({
+            "attachmentId": id,
+            "name": name,
+            "bytes": bytes,
+        })
+    }
+
+    #[test]
+    fn attachment_user_message_preserves_image_and_file_blocks_including_attachment_only() {
+        let mut reducer = reducer();
+        let events = [
+            // Attachment-only user message (empty text, file + image) must NOT be dropped.
+            user_with_content(
+                1,
+                "u-attach-only",
+                &json!([
+                    { "type": "file", "attachment": sample_file_attachment("sha256:f1", "notes.txt", 42) },
+                    { "type": "image", "attachment": sample_image_attachment("sha256:i1", Some("shot.png")) },
+                ]),
+            ),
+            // Mixed text + multiple images (with inline `offloaded: true` on second) + file.
+            user_with_content(
+                2,
+                "u-mixed",
+                &json!([
+                    { "type": "text", "text": "compare these" },
+                    { "type": "image", "attachment": sample_image_attachment("sha256:i2", None) },
+                    { "type": "file", "attachment": sample_file_attachment("sha256:f2", "spec.md", 128) },
+                    { "type": "image", "attachment": sample_image_attachment("sha256:i3", Some("after.png")), "offloaded": true },
+                ]),
+            ),
+            // Empty text + no valid attachments is still omitted.
+            user_with_content(3, "u-empty", &json!([])),
+        ];
+
+        reducer
+            .apply(&snapshot(&events, 3, Some("Attachments"), false, false))
+            .unwrap();
+
+        let projection = reducer.projection();
+        assert_eq!(ids(&projection), ["user:u-attach-only", "user:u-mixed"]);
+        assert_eq!(
+            projection.items[0],
+            TimelineItem::User {
+                id: "u-attach-only".to_owned(),
+                text: Rc::from(""),
+            }
+        );
+        assert_eq!(
+            projection.items[1],
+            TimelineItem::User {
+                id: "u-mixed".to_owned(),
+                text: Rc::from("compare these"),
+            }
+        );
+
+        let attachments = reducer.user_message_attachments();
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(
+            attachments["u-attach-only"],
+            vec![
+                HostUserAttachment::File(FileAttachmentRef {
+                    attachment_id: "sha256:f1".to_owned(),
+                    name: "notes.txt".to_owned(),
+                    bytes: 42,
+                }),
+                HostUserAttachment::Image {
+                    attachment: expected_image_attachment("sha256:i1", Some("shot.png")),
+                    image_index: 0,
+                    offloaded: false,
+                },
+            ]
+        );
+        assert_eq!(
+            attachments["u-mixed"],
+            vec![
+                HostUserAttachment::Image {
+                    attachment: expected_image_attachment("sha256:i2", None),
+                    image_index: 0,
+                    offloaded: false,
+                },
+                HostUserAttachment::File(FileAttachmentRef {
+                    attachment_id: "sha256:f2".to_owned(),
+                    name: "spec.md".to_owned(),
+                    bytes: 128,
+                }),
+                HostUserAttachment::Image {
+                    attachment: expected_image_attachment("sha256:i3", Some("after.png")),
+                    image_index: 1,
+                    offloaded: true,
+                },
+            ]
+        );
+
+        // Replacing snapshot rebuilds user attachments cleanly without leaking prior messages.
+        reducer
+            .apply(&snapshot(
+                &[user(4, "u-text-only", "plain")],
+                4,
+                Some("Clean"),
+                false,
+                false,
+            ))
+            .unwrap();
+        assert!(reducer.user_message_attachments().is_empty());
+    }
+
+    #[test]
+    fn attachment_image_offload_and_older_page_merge_marks_images_offloaded() {
+        let mut reducer = reducer();
+        // Tail window already contains a newer `image/offload` targeting seq 2 imageIndex 1
+        // plus a newer user message at seq 10.
+        let tail_events = [
+            user_with_content(
+                10,
+                "u-new",
+                &json!([
+                    { "type": "image", "attachment": sample_image_attachment("sha256:new0", Some("new.png")) },
+                ]),
+            ),
+            event(
+                11,
+                "image/offload",
+                json!({
+                    "targets": [
+                        { "seq": 8, "imageIndexes": [1] },
+                        { "seq": 10, "imageIndexes": [0] },
+                    ],
+                }),
+            ),
+        ];
+        reducer
+            .apply(&snapshot(
+                &tail_events,
+                11,
+                Some("Offload merge"),
+                false,
+                true,
+            ))
+            .unwrap();
+
+        let tail_attachments = reducer.user_message_attachments();
+        assert!(matches!(
+            tail_attachments["u-new"].as_slice(),
+            [HostUserAttachment::Image {
+                image_index: 0,
+                offloaded: true,
+                ..
+            }]
+        ));
+
+        // Page in an older user message at seq 8 with two images (indexes 0 and 1) and an older
+        // `image/offload` targeting seq 8 imageIndex 0.
+        let older_events = [
+            user_with_content(
+                8,
+                "u-old",
+                &json!([
+                    { "type": "image", "attachment": sample_image_attachment("sha256:old0", Some("a.png")) },
+                    { "type": "image", "attachment": sample_image_attachment("sha256:old1", Some("b.png")) },
+                ]),
+            ),
+            event(
+                9,
+                "image/offload",
+                json!({
+                    "targets": [{ "seq": 8, "imageIndexes": [0] }],
+                }),
+            ),
+        ];
+        reducer
+            .apply_older_page(&history_page(&older_events, 11, false))
+            .unwrap();
+
+        let projection = reducer.projection();
+        assert_eq!(ids(&projection), ["user:u-old", "user:u-new"]);
+
+        let merged = reducer.user_message_attachments();
+        assert_eq!(merged["u-old"].len(), 2);
+        assert!(matches!(
+            merged["u-old"][0],
+            HostUserAttachment::Image {
+                image_index: 0,
+                offloaded: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            merged["u-old"][1],
+            HostUserAttachment::Image {
+                image_index: 1,
+                offloaded: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn attachment_image_limits_projection_parses_updates_and_resets() {
+        let mut reducer = reducer();
+        assert_eq!(reducer.image_limits(), None);
+
+        // 1. Follow snapshot with `imageLimits` populates the projection.
+        let mut snap = snapshot(&[user(1, "u-1", "hi")], 1, Some("Limits"), false, false);
+        snap["projections"] = json!({
+            "asOfSeq": 1,
+            "values": {
+                "imageLimits": {
+                    "mediaTypes": ["image/png", "image/jpeg"],
+                    "maxImageBytes": 5_000_000,
+                    "maxImagesPerMessage": 4,
+                    "maxMessageImageBytes": 10_000_000,
+                    "maxImagePixels": 16_000_000,
+                    "maxImageDimension": 4096,
+                }
+            }
+        });
+        reducer.apply(&snap).unwrap();
+        let expected_v1 = ImageLimitsProjection {
+            media_types: vec!["image/png".to_owned(), "image/jpeg".to_owned()],
+            max_image_bytes: 5_000_000,
+            max_images_per_message: 4,
+            max_message_image_bytes: 10_000_000,
+            max_image_pixels: 16_000_000,
+            max_image_dimension: 4096,
+        };
+        assert_eq!(reducer.image_limits(), Some(&expected_v1));
+
+        // 2. Authoritative `SessionProjections` snapshot updates `imageLimits` and returns true.
+        let baseline = SessionProjections::Sequenced(metis::client::SessionProjectionBaseline {
+            as_of_seq: 2,
+            values: std::collections::HashMap::from([(
+                "imageLimits".to_owned(),
+                json!({
+                    "mediaTypes": ["image/png", "image/webp"],
+                    "maxImageBytes": 8_000_000,
+                    "maxImagesPerMessage": 6,
+                    "maxMessageImageBytes": 16_000_000,
+                    "maxImagePixels": 20_000_000,
+                    "maxImageDimension": 8192,
+                }),
+            )]),
+        });
+        assert!(reducer.apply_projections_snapshot(&baseline));
+        let expected_v2 = ImageLimitsProjection {
+            media_types: vec!["image/png".to_owned(), "image/webp".to_owned()],
+            max_image_bytes: 8_000_000,
+            max_images_per_message: 6,
+            max_message_image_bytes: 16_000_000,
+            max_image_pixels: 20_000_000,
+            max_image_dimension: 8192,
+        };
+        assert_eq!(reducer.image_limits(), Some(&expected_v2));
+
+        // 3. Incremental `ProjectionUpdated` with malformed `imageLimits` degrades cleanly to None.
+        let malformed_update = SessionProjectionUpdate {
+            seq: 3,
+            changes: vec![metis::client::SessionProjectionChange {
+                key: "imageLimits".to_owned(),
+                val: json!({ "mediaTypes": [] }),
+            }],
+        };
+        assert!(reducer.apply_projection_update(&malformed_update));
+        assert_eq!(reducer.image_limits(), None);
+
+        // 4. Valid update restores `imageLimits`, and `replace_generation` resets it to None.
+        let restored_update = SessionProjectionUpdate {
+            seq: 4,
+            changes: vec![metis::client::SessionProjectionChange {
+                key: "imageLimits".to_owned(),
+                val: json!({
+                    "mediaTypes": ["image/png"],
+                    "maxImageBytes": 1_000_000,
+                    "maxImagesPerMessage": 2,
+                    "maxMessageImageBytes": 2_000_000,
+                    "maxImagePixels": 4_000_000,
+                    "maxImageDimension": 2048,
+                }),
+            }],
+        };
+        assert!(reducer.apply_projection_update(&restored_update));
+        assert!(reducer.image_limits().is_some());
+
+        reducer.replace_generation(2, "client-2");
+        assert_eq!(reducer.image_limits(), None);
+    }
+
+    #[test]
+    fn attachment_user_message_rejects_control_bidi_oversized_and_zero_byte_images() {
+        let mut reducer = reducer();
+        let oversized = "x".repeat(MAX_USER_ATTACHMENT_NAME_BYTES + 1);
+        let events = [user_with_content(
+            1,
+            "u-sanitized",
+            &json!([
+                { "type": "text", "text": "check" },
+                { "type": "file", "attachment": sample_file_attachment("sha256:bad1", "evil\nname.txt", 10) },
+                { "type": "file", "attachment": sample_file_attachment("sha256:bad2", "spoof\u{202E}txt.exe", 10) },
+                { "type": "file", "attachment": sample_file_attachment("sha256:bad3", &oversized, 10) },
+                { "type": "image", "attachment": {
+                    "attachmentId": "sha256:zero",
+                    "mediaType": "image/png",
+                    "bytes": 0,
+                    "width": 10,
+                    "height": 10,
+                    "name": "zero.png"
+                }},
+                { "type": "image", "attachment": sample_image_attachment("sha256:bad-img", Some("bad\x1b.png")) },
+                { "type": "image", "attachment": sample_image_attachment("sha256:empty-name", Some("")) },
+                { "type": "file", "attachment": sample_file_attachment("sha256:good-file", "clean.rs", 25) },
+            ]),
+        )];
+        reducer
+            .apply(&snapshot(&events, 1, Some("Sanitized"), false, false))
+            .unwrap();
+        let attachments = reducer.user_message_attachments();
+        assert_eq!(
+            attachments["u-sanitized"],
+            vec![
+                HostUserAttachment::Image {
+                    attachment: expected_image_attachment("sha256:empty-name", None),
+                    image_index: 2,
+                    offloaded: false,
+                },
+                HostUserAttachment::File(FileAttachmentRef {
+                    attachment_id: "sha256:good-file".to_owned(),
+                    name: "clean.rs".to_owned(),
+                    bytes: 25,
+                }),
+            ]
+        );
     }
 }

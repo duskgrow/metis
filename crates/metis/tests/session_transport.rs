@@ -11,10 +11,11 @@ use std::{
 
 use metis::{
     client::{
-        ApprovalOutcome, ApprovalRequest, ClientError, CommandDescriptor, CommandExecuteOutcome,
-        CommandExecuteResponse, DshClientConfig, HostEvent, ModelRoute, ModelSelection,
-        PERMISSION_PRESET_CUSTOM, PermissionSelection, PromptMode, SessionProjections,
-        parse_permission_selection,
+        ApprovalOutcome, ApprovalRequest, AttachmentErrorReason, ClientError, CommandDescriptor,
+        CommandExecuteOutcome, CommandExecuteResponse, CommandSubmitAttachment, DshClientConfig,
+        FileReferenceKind, HostEvent, ModelRoute, ModelSelection, PERMISSION_PRESET_CUSTOM,
+        PermissionSelection, PromptMode, PromptPart, SessionProjections, UploadedAttachment,
+        parse_file_attachment_ref, parse_image_attachment_ref, parse_permission_selection,
     },
     journal::SessionJournal,
     runtime::DshSupervisor,
@@ -1959,4 +1960,504 @@ fn real_host_compaction_manual_compact_busy_cancel_and_pagination() {
         .local
         .shutdown()
         .expect("stop compaction transport test Host");
+}
+
+// Valid 1x1 RGBA PNG (70 bytes).
+const TINY_PNG_BYTES: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x64, 0xF8, 0xCF, 0x50,
+    0x0F, 0x00, 0x03, 0x86, 0x01, 0x80, 0x5A, 0x34, 0x7D, 0x6B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+const ATTACHMENT_TRANSPORT_FIXTURE_JS: &str = r#"const provider = "metis-attach-fixture";
+const model = {
+  id: "metis-attach-vision",
+  name: "Metis Attachment Vision Fixture",
+  inputModalities: ["text", "image"],
+};
+
+class AttachmentFixtureAdapter {
+  providerInfo(id) {
+    return { id, name: "Metis Attachment Fixture" };
+  }
+
+  providerRetryPolicy() {
+    return undefined;
+  }
+
+  imageRequestPricing() {
+    return undefined;
+  }
+
+  imageRequestTarget(_provider, _model, image) {
+    return { width: image.width, height: image.height, maxBytes: image.bytes };
+  }
+
+  async listModels(providerId) {
+    return [{ provider: providerId, ...model }];
+  }
+
+  async resolveModel(providerId, modelId, signal) {
+    signal?.throwIfAborted();
+    if (modelId !== model.id) throw new Error(`Unknown fixture model: ${modelId}`);
+    return {
+      provider: providerId,
+      ...model,
+      context: { contextWindow: 128_000 },
+    };
+  }
+
+  async prepareCall(providerId, modelId, signal) {
+    return {
+      model: await this.resolveModel(providerId, modelId, signal),
+      stream: (options) => this.stream(options),
+    };
+  }
+
+  async *stream(options) {
+    const { signal } = options;
+    signal?.throwIfAborted();
+    if (options.purpose !== undefined) {
+      yield { type: "finish", reason: { kind: "stop" } };
+      return;
+    }
+    const text = "Attachment fixture acknowledged.";
+    yield { type: "block-start", index: 0, blockType: "text" };
+    yield { type: "text-delta", index: 0, text };
+    yield { type: "block-end", index: 0, block: { type: "text", text } };
+    yield { type: "usage", usage: { inputTokens: 16, outputTokens: 6, totalTokens: 22 } };
+    yield { type: "finish", reason: { kind: "stop" } };
+  }
+}
+
+export const inject = ["llm"];
+
+export function apply(ctx) {
+  ctx.llm.registerAdapter([provider], new AttachmentFixtureAdapter());
+}
+"#;
+
+fn start_attachment_fixture_transport(directory: TestDirectory) -> TransportFixture {
+    let mut runtime = runtime_config(&directory, real_dsh_entrypoint());
+    fs::create_dir_all(&runtime.home).expect("create attachment fixture DSH_HOME");
+    let fixture_js = directory.write(
+        "attachment-transport-fixture.mjs",
+        ATTACHMENT_TRANSPORT_FIXTURE_JS,
+    );
+    let patch = json!([
+        { "id": "llm-deepseek", "disabled": true },
+        { "id": "llm-deepseek-account", "disabled": true },
+        { "id": "llm-pi-ai", "disabled": true },
+        { "id": "session-title-llm", "disabled": true },
+        { "id": "agent-default-model", "config": {
+            "provider": "metis-attach-fixture", "model": "metis-attach-vision"
+        } },
+        { "insert": [{ "id": "metis-test-attachment-model", "name": fixture_js }] }
+    ]);
+    fs::write(runtime.home.join("cordis.patch.yml"), patch.to_string())
+        .expect("write attachment fixture cordis.patch.yml");
+    runtime.startup_timeout = WAIT;
+
+    let local = LocalSession::start(
+        &DshSupervisor::system(),
+        &LocalSessionConfig {
+            runtime,
+            client: DshClientConfig::default(),
+            project_path: directory.path.clone(),
+            started_at: UNIX_EPOCH,
+        },
+    )
+    .expect("prepare local attachment fixture Session");
+    let mut transport = local.spawn_transport();
+    let events = transport.take_events().expect("take transport events");
+    TransportFixture {
+        _directory: directory,
+        local,
+        transport,
+        events,
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // End-to-end real-Host attachment scenario: imageLimits, fileReferences/list, binary uploads, multipart prompts, durable blocks, image readback, and slash-command attachments.
+fn real_host_attachment_upload_prompt_readback_limits_and_file_references() {
+    let directory = TestDirectory::new("attachment-transport");
+    let nested_dir = directory.path.join("src/nested");
+    fs::create_dir_all(&nested_dir).expect("create workspace nested dir");
+    fs::write(nested_dir.join("guide.txt"), "workspace reference guide\n")
+        .expect("write workspace guide.txt");
+    let upload_source_path = directory.write("upload-source.txt", "uploaded file payload\n");
+
+    let mut fixture = start_attachment_fixture_transport(directory);
+    let session_id = fixture.local.session_id().to_owned();
+    let project_client = fixture.local.project_client();
+
+    expect_connected(&mut fixture);
+
+    // 1. Wait for both opening follow snapshot and synced ProjectionsSnapshot with imageLimits.
+    let mut saw_snapshot = false;
+    let mut image_limits = None;
+    let init_deadline = Instant::now() + WAIT;
+    while !saw_snapshot || image_limits.is_none() {
+        assert!(
+            Instant::now() < init_deadline,
+            "timed out waiting for snapshot and imageLimits projection"
+        );
+        match next_event(
+            &mut fixture.events,
+            fixture.transport.wake(),
+            "opening snapshot and ProjectionsSnapshot",
+        ) {
+            TransportEvent::FollowFrame(frame)
+                if frame.get("type").and_then(Value::as_str) == Some("snapshot") =>
+            {
+                saw_snapshot = true;
+            }
+            TransportEvent::ProjectionsSnapshot(projections) => {
+                image_limits = projections
+                    .image_limits()
+                    .expect("parse real Host imageLimits projection");
+            }
+            TransportEvent::Closed { reason } => {
+                panic!("transport closed during attachment setup: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    let limits = image_limits.expect("real Host must project imageLimits");
+    assert!(
+        limits.media_types.iter().any(|media| media == "image/png"),
+        "expected image/png in imageLimits: {limits:?}"
+    );
+    assert!(limits.max_image_bytes > 0);
+    assert!(limits.max_images_per_message > 0);
+    assert!(limits.max_message_image_bytes >= limits.max_image_bytes);
+    assert!(limits.max_image_pixels > 0);
+    assert!(limits.max_image_dimension > 0);
+
+    let async_runtime = tokio::runtime::Runtime::new().expect("create async test runtime");
+
+    // 2. Query `fileReferences/list` via LocalProjectClient and verify real file + directory.
+    let references = async_runtime
+        .block_on(project_client.list_file_references(&session_id, "src"))
+        .expect("list_file_references against real Host");
+    assert!(
+        references
+            .iter()
+            .any(|candidate| candidate.kind == FileReferenceKind::Directory
+                && (candidate.path == "src" || candidate.path == "src/nested")),
+        "expected directory candidate under src, got {references:?}"
+    );
+    assert!(
+        references
+            .iter()
+            .any(|candidate| candidate.kind == FileReferenceKind::File
+                && candidate.path == "src/nested/guide.txt"),
+        "expected src/nested/guide.txt file candidate, got {references:?}"
+    );
+
+    // 3. Reject unsupported image MIME types with typed AttachmentErrorReason on HostConfigError.
+    let unsupported_err = async_runtime
+        .block_on(project_client.upload_file_bytes(
+            &session_id,
+            Some("bad.svg"),
+            Some("image/svg+xml"),
+            b"<svg/>".to_vec(),
+        ))
+        .expect_err("image/svg+xml must be rejected by real Host");
+    assert_eq!(
+        unsupported_err.attachment_error_reason(),
+        Some(AttachmentErrorReason::UnsupportedImageType),
+        "unexpected upload error: {unsupported_err:?}"
+    );
+
+    // 4. Upload a local file by path, submit a multipart prompt, and verify durable `user/message` `file` block.
+    let uploaded_file = async_runtime
+        .block_on(project_client.upload_file_path(&session_id, &upload_source_path, None, None))
+        .expect("upload_file_path against real Host");
+    let UploadedAttachment::File(file_receipt) = uploaded_file else {
+        panic!("expected File receipt for plain file upload, got {uploaded_file:?}");
+    };
+    assert_eq!(file_receipt.file.name, "upload-source.txt");
+    assert_eq!(
+        file_receipt.file.bytes,
+        u64::try_from("uploaded file payload\n".len()).expect("len fits u64")
+    );
+
+    fixture
+        .transport
+        .prompt_parts_with_mode(
+            "attach-file-prompt-1",
+            vec![
+                PromptPart::Text("Inspect uploaded file".to_owned()),
+                PromptPart::File {
+                    receipt_id: file_receipt.receipt_id.clone(),
+                },
+            ],
+            PromptMode::Queue,
+        )
+        .expect("enqueue file multipart prompt");
+
+    let mut file_prompt_accepted = false;
+    let mut durable_file_ref = None;
+    let mut follow_events: Vec<Value> = Vec::new();
+    let file_turn_deadline = Instant::now() + WAIT;
+    while !file_prompt_accepted || durable_file_ref.is_none() {
+        assert!(
+            Instant::now() < file_turn_deadline,
+            "timed out waiting for file prompt acceptance and durable user/message file block"
+        );
+        match next_event(
+            &mut fixture.events,
+            fixture.transport.wake(),
+            "file prompt acceptance and durable file block",
+        ) {
+            TransportEvent::PromptAccepted { request_id }
+                if request_id == "attach-file-prompt-1" =>
+            {
+                file_prompt_accepted = true;
+            }
+            TransportEvent::CommandFailed {
+                operation,
+                error,
+                request_id,
+            } => {
+                panic!("{operation} ({request_id:?}) failed during file prompt: {error}");
+            }
+            TransportEvent::FollowFrame(frame) => {
+                let start_idx = follow_events.len();
+                collect_follow_events(&frame, &mut follow_events);
+                for ev in &follow_events[start_idx..] {
+                    if ev.get("type").and_then(Value::as_str) != Some("user/message") {
+                        continue;
+                    }
+                    if let Some(parts) = ev.pointer("/data/content").and_then(Value::as_array) {
+                        for part in parts {
+                            if part.get("type").and_then(Value::as_str) == Some("file") {
+                                let attachment = part
+                                    .get("attachment")
+                                    .expect("durable file attachment object");
+                                let parsed = parse_file_attachment_ref(attachment)
+                                    .expect("parse durable file block");
+                                if parsed.attachment_id == file_receipt.file.attachment_id {
+                                    durable_file_ref = Some(parsed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TransportEvent::Closed { reason } => {
+                panic!("transport closed during file prompt: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        durable_file_ref.expect("durable file ref"),
+        file_receipt.file
+    );
+
+    // 5. Upload a valid 1x1 PNG, submit it in a multipart prompt, and verify `session/attachment` readback.
+    let uploaded_image = async_runtime
+        .block_on(project_client.upload_file_bytes(
+            &session_id,
+            Some("pixel.png"),
+            Some("image/png"),
+            TINY_PNG_BYTES.to_vec(),
+        ))
+        .expect("upload PNG via upload_file_bytes");
+    let UploadedAttachment::Image(image_receipt) = uploaded_image else {
+        panic!("expected Image receipt for PNG upload, got {uploaded_image:?}");
+    };
+    assert_eq!(image_receipt.image.media_type, "image/png");
+    assert_eq!(image_receipt.image.width, 1);
+    assert_eq!(image_receipt.image.height, 1);
+    assert_eq!(image_receipt.image.name.as_deref(), Some("pixel.png"));
+
+    fixture
+        .transport
+        .prompt_parts_with_mode(
+            "attach-image-prompt-2",
+            vec![
+                PromptPart::Text("Inspect uploaded PNG".to_owned()),
+                PromptPart::File {
+                    receipt_id: image_receipt.receipt_id.clone(),
+                },
+            ],
+            PromptMode::Queue,
+        )
+        .expect("enqueue image multipart prompt");
+
+    let mut image_prompt_accepted = false;
+    let mut durable_image_ref = None;
+    let image_turn_deadline = Instant::now() + WAIT;
+    while !image_prompt_accepted || durable_image_ref.is_none() {
+        assert!(
+            Instant::now() < image_turn_deadline,
+            "timed out waiting for image prompt acceptance and durable user/message image block"
+        );
+        match next_event(
+            &mut fixture.events,
+            fixture.transport.wake(),
+            "image prompt acceptance and durable image block",
+        ) {
+            TransportEvent::PromptAccepted { request_id }
+                if request_id == "attach-image-prompt-2" =>
+            {
+                image_prompt_accepted = true;
+            }
+            TransportEvent::CommandFailed {
+                operation,
+                error,
+                request_id,
+            } => {
+                panic!("{operation} ({request_id:?}) failed during image prompt: {error}");
+            }
+            TransportEvent::FollowFrame(frame) => {
+                let start_idx = follow_events.len();
+                collect_follow_events(&frame, &mut follow_events);
+                for ev in &follow_events[start_idx..] {
+                    if ev.get("type").and_then(Value::as_str) != Some("user/message") {
+                        continue;
+                    }
+                    if let Some(parts) = ev.pointer("/data/content").and_then(Value::as_array) {
+                        for part in parts {
+                            if part.get("type").and_then(Value::as_str) == Some("image") {
+                                let attachment = part
+                                    .get("attachment")
+                                    .expect("durable image attachment object");
+                                let parsed = parse_image_attachment_ref(attachment)
+                                    .expect("parse durable image block");
+                                if parsed.attachment_id == image_receipt.image.attachment_id {
+                                    durable_image_ref = Some(parsed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TransportEvent::Closed { reason } => {
+                panic!("transport closed during image prompt: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    let durable_image_ref = durable_image_ref.expect("durable image ref");
+    let readback = async_runtime
+        .block_on(project_client.session_attachment(&session_id, &durable_image_ref))
+        .expect("session_attachment readback for stored PNG");
+    assert_eq!(readback.attachment, durable_image_ref);
+    assert_eq!(
+        u64::try_from(readback.bytes.len()).expect("len fits u64"),
+        durable_image_ref.bytes
+    );
+    assert!(
+        readback.bytes.starts_with(&TINY_PNG_BYTES[..8]),
+        "expected decoded PNG header bytes, got {:?}",
+        &readback.bytes[..readback.bytes.len().min(8)]
+    );
+
+    // 6. Verify `commands/execute` with `submittedAttachments`: accepted on `/goal`, rejected on `/compact`.
+    let goal_upload = async_runtime
+        .block_on(project_client.upload_file_bytes(
+            &session_id,
+            Some("goal-spec.md"),
+            None,
+            b"Goal specification attachment\n".to_vec(),
+        ))
+        .expect("upload /goal attachment");
+    let compact_upload = async_runtime
+        .block_on(project_client.upload_file_bytes(
+            &session_id,
+            Some("compact-rejected.txt"),
+            None,
+            b"Should be rejected on /compact\n".to_vec(),
+        ))
+        .expect("upload /compact attachment");
+
+    fixture
+        .transport
+        .execute_command(
+            101,
+            "/goal review attached spec",
+            vec![CommandSubmitAttachment::File {
+                receipt_id: goal_upload.receipt_id().to_owned(),
+            }],
+        )
+        .expect("enqueue /goal with attachment");
+    fixture
+        .transport
+        .execute_command(
+            102,
+            "/compact",
+            vec![CommandSubmitAttachment::File {
+                receipt_id: compact_upload.receipt_id().to_owned(),
+            }],
+        )
+        .expect("enqueue /compact with attachment");
+
+    let mut goal_result = None;
+    let mut compact_result = None;
+    let cmd_deadline = Instant::now() + WAIT;
+    while goal_result.is_none() || compact_result.is_none() {
+        assert!(
+            Instant::now() < cmd_deadline,
+            "timed out waiting for /goal and /compact attachment command results"
+        );
+        match next_event(
+            &mut fixture.events,
+            fixture.transport.wake(),
+            "slash command attachment results",
+        ) {
+            TransportEvent::CommandExecuted {
+                request_id: 101,
+                result,
+                ..
+            } => {
+                goal_result = Some(result);
+            }
+            TransportEvent::CommandExecuted {
+                request_id: 102,
+                result,
+                ..
+            } => {
+                compact_result = Some(result);
+            }
+            TransportEvent::Closed { reason } => {
+                panic!("transport closed during slash command attachment check: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+    match goal_result.expect("/goal result").expect("/goal RPC ok") {
+        CommandExecuteResponse::Matched {
+            command_id,
+            result: CommandExecuteOutcome::Success { .. },
+        } => {
+            assert_ne!(command_id, "");
+        }
+        other => panic!("expected /goal with attachment to succeed, got {other:?}"),
+    }
+    match compact_result.expect("/compact result") {
+        Ok(CommandExecuteResponse::Matched {
+            result: CommandExecuteOutcome::Error { text },
+            ..
+        }) => {
+            assert_ne!(text, "");
+        }
+        Err(ClientError::Remote { code, .. }) => {
+            assert_ne!(code, "");
+        }
+        other => panic!("expected /compact with attachment to be rejected, got {other:?}"),
+    }
+
+    drop(fixture.events);
+    fixture.transport.close_and_join();
+    fixture
+        .local
+        .shutdown()
+        .expect("stop attachment transport test Host");
 }

@@ -13,11 +13,13 @@ use gpui_kit::{BackgroundExecutor, Context, FocusHandle, SharedString, Task, Win
 use metis::{
     client::{
         ClientError, ClientResult, CommandSubmitAttachment, ConfigurableProvider, CredentialInfo,
-        DiscoveredModel, ModelDiscoveryRequest, ModelSelection, PermissionCatalog, Project,
-        PromptMode, QueueUpdateAction, SessionControlEvent, SessionControlStream,
+        DiscoveredModel, FileReferenceCandidate, ImageAttachmentData, ImageAttachmentRef,
+        ImageLimitsProjection, ModelDiscoveryRequest, ModelSelection, PermissionCatalog, Project,
+        PromptMode, PromptPart, QueueUpdateAction, SessionControlEvent, SessionControlStream,
         SessionForkResult, SessionQueuedItem, SessionSummary, SettingsDescription,
         SettingsNamespaceView, SettingsPathOp, TerminalErrorKind, TransportErrorDisposition,
-        WorkspaceFollowEvent, WorkspaceFollowStream, validate_permission_preset,
+        UploadedAttachment, WorkspaceFollowEvent, WorkspaceFollowStream,
+        validate_permission_preset,
     },
     runtime::DshSupervisor,
     session_transport::{
@@ -36,7 +38,7 @@ use super::{
         GitDiffResult, HostCommandCatalogState, HostCommandCompletion, HostPermissionState,
         HostSessionBridge, PromptReceipt, QueueUpdateError,
     },
-    host_projection::{HostCommandEntry, HostCompactionEntry},
+    host_projection::{HostCommandEntry, HostCompactionEntry, HostUserAttachment},
     session_catalog::{DEFAULT_MAX_ACTIVE_SESSIONS, LocalSessionUpsert},
 };
 use crate::workbench::identity::{ProjectKey, WorktreeKey};
@@ -436,6 +438,47 @@ impl ActiveHost {
             .borrow()
             .get(key)
             .is_some_and(|active| active.bridge.has_active_compaction())
+    }
+
+    /// Snapshot of one active Session's Host-projected `imageLimits`.
+    #[allow(dead_code)] // Consumed by Workbench helpers and Composer attachment intake.
+    pub(super) fn session_image_limits(&self, key: &SessionKey) -> Option<ImageLimitsProjection> {
+        self.sessions
+            .borrow()
+            .get(key)
+            .and_then(|active| active.bridge.image_limits())
+    }
+
+    /// Snapshot of one active Session's projected durable user-message attachments.
+    #[allow(dead_code)] // Consumed by Workbench helpers and timeline user attachment rendering.
+    pub(super) fn session_user_attachments(
+        &self,
+        key: &SessionKey,
+    ) -> BTreeMap<String, Vec<HostUserAttachment>> {
+        self.sessions
+            .borrow()
+            .get(key)
+            .map_or_else(BTreeMap::new, |active| {
+                active.bridge.user_message_attachments()
+            })
+    }
+
+    /// Submit a multi-part prompt onto one active Session's transport bridge.
+    #[allow(dead_code)] // Consumed by Workbench helpers and Composer attachment submission.
+    pub(super) fn prompt_session_parts(
+        &self,
+        key: &SessionKey,
+        request_id: String,
+        parts: Vec<PromptPart>,
+        mode: PromptMode,
+    ) -> EffectResult {
+        let mut sessions = self.sessions.borrow_mut();
+        let Some(active) = sessions.get_mut(key) else {
+            return EffectResult::Unavailable;
+        };
+        active
+            .bridge
+            .prompt_parts_with_mode(request_id, parts, mode)
     }
 
     /// Execute one generic slash command on an active Session's transport bridge.
@@ -2536,6 +2579,152 @@ impl Workbench {
             .is_some_and(|host| host.session_has_active_compaction(key))
     }
 
+    /// Current Host-projected `imageLimits` for one active Session.
+    #[allow(dead_code)] // Consumed by Composer attachment intake and real-Host tests.
+    pub(super) fn session_image_limits(&self, key: &SessionKey) -> Option<ImageLimitsProjection> {
+        self.host
+            .as_ref()
+            .and_then(|host| host.session_image_limits(key))
+    }
+
+    /// Projected durable user-message attachments for one active Session, keyed by
+    /// `TimelineItem::User` id with `image/offload` state merged in.
+    #[allow(dead_code)] // Consumed by timeline user attachment rendering and real-Host tests.
+    pub(super) fn session_user_attachments(
+        &self,
+        key: &SessionKey,
+    ) -> BTreeMap<String, Vec<HostUserAttachment>> {
+        self.host
+            .as_ref()
+            .map_or_else(BTreeMap::new, |host| host.session_user_attachments(key))
+    }
+
+    /// Submit a multi-part prompt (text, staged file receipts, and/or inline images)
+    /// via native `session/prompt` using a freshly minted device-scoped `request_id`.
+    #[allow(dead_code)] // Consumed by Composer attachment submission and real-Host tests.
+    pub(super) fn prompt_session_parts(
+        &self,
+        key: &SessionKey,
+        parts: Vec<PromptPart>,
+        mode: PromptMode,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
+        let Some(host) = self.host.as_ref() else {
+            return EffectResult::Unavailable;
+        };
+        let nonce = (self.request_nonce)();
+        let request_id = format!("metis:{}:{nonce}", self.device_id);
+        let result = host.prompt_session_parts(key, request_id, parts, mode);
+        if result == EffectResult::PromptSubmitted {
+            cx.notify();
+        }
+        result
+    }
+
+    /// Shared `LocalProjectClient` for the currently attached local Host, if any.
+    #[allow(dead_code)] // Consumed by attachment uploads, image previews, and @-file completion.
+    pub(super) fn local_project_client(&self) -> Option<LocalProjectClient> {
+        self.host.as_ref().map(ActiveHost::client)
+    }
+
+    /// Upload in-memory attachment bytes off the UI thread via `POST /api/session/uploadFileBinary`.
+    #[allow(dead_code)] // Consumed by Composer attachment staging and real-Host tests.
+    pub(super) fn upload_session_file_bytes(
+        &self,
+        session_id: String,
+        name: Option<String>,
+        media_type: Option<String>,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<UploadedAttachment, HostConfigError>> {
+        self.run_host_config(
+            "session/uploadFileBinary",
+            false,
+            move |client| {
+                block_on_host_rpc(|| async move {
+                    client
+                        .upload_file_bytes(
+                            &session_id,
+                            name.as_deref(),
+                            media_type.as_deref(),
+                            bytes,
+                        )
+                        .await
+                })
+            },
+            cx,
+        )
+    }
+
+    /// Stream a local file path off the UI thread via `POST /api/session/uploadFileBinary`.
+    #[allow(dead_code)] // Consumed by Composer file picker/drop staging and real-Host tests.
+    pub(super) fn upload_session_file_path(
+        &self,
+        session_id: String,
+        path: PathBuf,
+        name: Option<String>,
+        media_type: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<UploadedAttachment, HostConfigError>> {
+        self.run_host_config(
+            "session/uploadFileBinary",
+            false,
+            move |client| {
+                block_on_host_rpc(|| async move {
+                    client
+                        .upload_file_path(
+                            &session_id,
+                            &path,
+                            name.as_deref(),
+                            media_type.as_deref(),
+                        )
+                        .await
+                })
+            },
+            cx,
+        )
+    }
+
+    /// Fetch and decode one stored image attachment off the UI thread via `session/attachment`.
+    #[allow(dead_code)] // Consumed by timeline image previews and real-Host tests.
+    pub(super) fn fetch_session_attachment(
+        &self,
+        session_id: String,
+        attachment: ImageAttachmentRef,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ImageAttachmentData, HostConfigError>> {
+        self.run_host_config(
+            "session/attachment",
+            false,
+            move |client| {
+                block_on_host_rpc(|| async move {
+                    client.session_attachment(&session_id, &attachment).await
+                })
+            },
+            cx,
+        )
+    }
+
+    /// Query workspace file and directory candidates for `@` completion via `fileReferences/list`.
+    #[allow(dead_code)] // Consumed by Composer @-file reference completion and real-Host tests.
+    pub(super) fn list_session_file_references(
+        &self,
+        session_id: String,
+        query: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<FileReferenceCandidate>, HostConfigError>> {
+        self.run_host_config(
+            "fileReferences/list",
+            false,
+            move |client| {
+                block_on_host_rpc(|| async move {
+                    client.list_file_references(&session_id, &query).await
+                })
+            },
+            cx,
+        )
+    }
+
     /// Dispatch a generic slash command via `commands/execute` on one active Session.
     #[allow(dead_code)] // Consumed by Composer slash-command dispatch and real-Host tests.
     pub(super) fn execute_session_slash_command(
@@ -3545,6 +3734,17 @@ impl Workbench {
         })
         .detach();
     }
+}
+
+fn block_on_host_rpc<T, F>(call: F) -> Result<T, HostConfigError>
+where
+    F: AsyncFnOnce() -> Result<T, HostConfigError>,
+{
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(HostConfigError::Executor)?;
+    executor.block_on(call())
 }
 
 fn format_permission_catalog_error(error: &HostConfigError) -> String {
