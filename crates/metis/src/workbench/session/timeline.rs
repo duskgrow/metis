@@ -63,6 +63,8 @@ const ATTACHMENT_FOCUS_RING_SPREAD: f32 = 2.;
 const ATTACHMENT_THUMB_HOVER_OPACITY: f32 = 0.92;
 const ATTACHMENT_NAME_MAX_BYTES: usize = 48;
 const ATTACHMENT_ERROR_MAX_BYTES: usize = 160;
+const MAX_USER_FILE_REF_CHIPS: usize = 64;
+const USER_FILE_REF_PATH_MAX_BYTES: usize = 80;
 const TOP_LOAD_THRESHOLD: f32 = 0.;
 
 /// One virtual-list row. Completed Turns stay item-per-row so long histories
@@ -1662,6 +1664,174 @@ fn render_item(
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct UserFileReference<'a> {
+    path: &'a str,
+    is_dir: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum UserTextSegment<'a> {
+    Text(&'a str),
+    FileRef(UserFileReference<'a>),
+}
+
+/// Parses `@path` and `@"path with spaces"` workspace references in user text,
+/// matching the Host's `(?<!\S)(@"[^"\n]+"|@[^\s]+)` grammar while ignoring
+/// unclosed/empty quotes, bare `@`, and email addresses, and bounding chip count.
+fn parse_user_file_references(text: &str) -> Vec<UserTextSegment<'_>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let bytes = text.as_bytes();
+    let mut segments = Vec::new();
+    let mut plain_start = 0usize;
+    let mut chip_count = 0usize;
+    let mut idx = 0usize;
+
+    while idx < text.len() && chip_count < MAX_USER_FILE_REF_CHIPS {
+        if bytes[idx] != b'@' {
+            let ch = text[idx..].chars().next().expect("idx < text.len()");
+            idx += ch.len_utf8();
+            continue;
+        }
+
+        let preceded_by_boundary = idx == 0
+            || text[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        if !preceded_by_boundary {
+            idx += 1;
+            continue;
+        }
+
+        let after_at = idx + 1;
+        if after_at >= text.len() {
+            idx += 1;
+            continue;
+        }
+
+        let matched = if bytes[after_at] == b'"' {
+            let inner_start = after_at + 1;
+            let mut scan = inner_start;
+            let mut close_idx = None;
+            while scan < text.len() {
+                match bytes[scan] {
+                    b'"' => {
+                        close_idx = Some(scan);
+                        break;
+                    }
+                    b'\n' => break,
+                    _ => scan += 1,
+                }
+            }
+            close_idx.and_then(|close| {
+                let inner = &text[inner_start..close];
+                (!inner.trim().is_empty()).then_some((
+                    UserFileReference {
+                        path: inner,
+                        is_dir: inner.ends_with('/'),
+                    },
+                    close + 1,
+                ))
+            })
+        } else {
+            let first = text[after_at..]
+                .chars()
+                .next()
+                .expect("after_at < text.len()");
+            if first.is_whitespace() {
+                None
+            } else {
+                let mut end = after_at + first.len_utf8();
+                while end < text.len() {
+                    let next = text[end..].chars().next().expect("end < text.len()");
+                    if next.is_whitespace() {
+                        break;
+                    }
+                    end += next.len_utf8();
+                }
+                let inner = &text[after_at..end];
+                Some((
+                    UserFileReference {
+                        path: inner,
+                        is_dir: inner.ends_with('/'),
+                    },
+                    end,
+                ))
+            }
+        };
+
+        if let Some((file_ref, next_idx)) = matched {
+            if plain_start < idx {
+                segments.push(UserTextSegment::Text(&text[plain_start..idx]));
+            }
+            segments.push(UserTextSegment::FileRef(file_ref));
+            chip_count += 1;
+            plain_start = next_idx;
+            idx = next_idx;
+        } else {
+            idx += 1;
+        }
+    }
+
+    if plain_start < text.len() {
+        segments.push(UserTextSegment::Text(&text[plain_start..]));
+    }
+    segments
+}
+
+fn render_user_file_ref_chip(
+    message_id: &str,
+    index: usize,
+    file_ref: &UserFileReference<'_>,
+    display_path: &str,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let chip_id = if file_ref.is_dir {
+        format!("user-file-ref-dir:{message_id}:{index}")
+    } else {
+        format!("user-file-ref-file:{message_id}:{index}")
+    };
+    let icon = if file_ref.is_dir {
+        Icon::new(AssetIconName::Folder).xsmall()
+    } else {
+        Icon::new(AssetIconName::File).xsmall()
+    };
+    div()
+        .id(chip_id)
+        .test_support()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_0p5()
+        .max_w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .rounded_md()
+        .bg(tokens.metis.code_surface)
+        .border_1()
+        .border_color(tokens.metis.border_subtle)
+        .child(
+            div()
+                .flex_none()
+                .text_color(tokens.metis.foreground_secondary)
+                .child(icon),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(tokens.metis.metadata_font_size)
+                .text_color(tokens.projected.foreground)
+                .child(Label::new(format!("@{display_path}"))),
+        )
+        .into_any_element()
+}
+
 fn attachment_focus_key(message_id: &str, index: usize, attachment_id: &str) -> String {
     format!("{message_id}:{index}:{attachment_id}")
 }
@@ -1680,6 +1850,18 @@ fn render_user_item(
     cx: &mut App,
 ) -> gpui_kit::AnyElement {
     let show_text = !text.is_empty() || attachments.is_empty();
+    let segments = parse_user_file_references(text);
+    let file_refs: Vec<(&UserFileReference<'_>, String)> = segments
+        .iter()
+        .filter_map(|segment| match segment {
+            UserTextSegment::FileRef(file_ref) => {
+                let display_path =
+                    sanitize_attachment_display_text(file_ref.path, USER_FILE_REF_PATH_MAX_BYTES);
+                (!display_path.is_empty()).then_some((file_ref, display_path))
+            }
+            UserTextSegment::Text(_) => None,
+        })
+        .collect();
     let mut bubble = div()
         .id(format!("user-message-{id}"))
         .test_support()
@@ -1701,6 +1883,25 @@ fn render_user_item(
                 .test_support()
                 .min_w_0()
                 .child(Label::new(text)),
+        );
+    }
+
+    if !file_refs.is_empty() {
+        bubble = bubble.child(
+            div()
+                .id(format!("user-file-refs:{id}"))
+                .test_support()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .w_full()
+                .min_w_0()
+                .children(file_refs.into_iter().enumerate().map(
+                    |(index, (file_ref, display_path))| {
+                        render_user_file_ref_chip(id, index, file_ref, &display_path, tokens)
+                    },
+                )),
         );
     }
 
@@ -3441,5 +3642,110 @@ mod tests {
             item_at_row(&after_rows, 2).map(|idx| after.items[idx].stable_id()),
             Some("compaction:cmp-split".to_owned())
         );
+    }
+
+    #[test]
+    fn file_reference_parser_handles_quoted_unquoted_dirs_ignores_emails_and_bounds_count() {
+        assert_eq!(parse_user_file_references(""), Vec::new());
+
+        let non_matches = [
+            "plain text without mentions",
+            "Contact alice@example.com or bob@sub.domain.org",
+            "bare @ and trailing @",
+            "(@src/main.rs) mid-word foo@bar.rs",
+            "empty @\"\" and whitespace @\"   \"",
+            "unclosed @\"docs/my file.md without end",
+            "multiline @\"docs/my\nfile.md\" quote",
+        ];
+        for sample in non_matches {
+            assert_eq!(
+                parse_user_file_references(sample),
+                vec![UserTextSegment::Text(sample)],
+                "sample must remain plain text: {sample:?}"
+            );
+        }
+
+        let mixed = "Compare @src/main.rs\twith @\"docs/my file.md\".\nCheck @packages/metis-host/ and @\"docs/api specs/\" cc alice@example.com\u{3000}@src/中文.rs";
+        assert_eq!(
+            parse_user_file_references(mixed),
+            vec![
+                UserTextSegment::Text("Compare "),
+                UserTextSegment::FileRef(UserFileReference {
+                    path: "src/main.rs",
+                    is_dir: false,
+                }),
+                UserTextSegment::Text("\twith "),
+                UserTextSegment::FileRef(UserFileReference {
+                    path: "docs/my file.md",
+                    is_dir: false,
+                }),
+                UserTextSegment::Text(".\nCheck "),
+                UserTextSegment::FileRef(UserFileReference {
+                    path: "packages/metis-host/",
+                    is_dir: true,
+                }),
+                UserTextSegment::Text(" and "),
+                UserTextSegment::FileRef(UserFileReference {
+                    path: "docs/api specs/",
+                    is_dir: true,
+                }),
+                UserTextSegment::Text(" cc alice@example.com\u{3000}"),
+                UserTextSegment::FileRef(UserFileReference {
+                    path: "src/中文.rs",
+                    is_dir: false,
+                }),
+            ]
+        );
+
+        // Immediately following `@` after a closing quote lacks a whitespace boundary.
+        assert_eq!(
+            parse_user_file_references("@\"docs/a b.md\"@src/c.rs"),
+            vec![
+                UserTextSegment::FileRef(UserFileReference {
+                    path: "docs/a b.md",
+                    is_dir: false,
+                }),
+                UserTextSegment::Text("@src/c.rs"),
+            ]
+        );
+
+        // Unclosed quote stays plain text while a later whitespace-delimited `@` ref still parses.
+        assert_eq!(
+            parse_user_file_references("@\"unclosed @src/main.rs"),
+            vec![
+                UserTextSegment::Text("@\"unclosed "),
+                UserTextSegment::FileRef(UserFileReference {
+                    path: "src/main.rs",
+                    is_dir: false,
+                }),
+            ]
+        );
+
+        // Adversarial input with more than `MAX_USER_FILE_REF_CHIPS` references is bounded cleanly.
+        let many = (0..(MAX_USER_FILE_REF_CHIPS + 20))
+            .map(|idx| format!("@src/file_{idx}.rs"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let parsed = parse_user_file_references(&many);
+        let ref_count = parsed
+            .iter()
+            .filter(|seg| matches!(seg, UserTextSegment::FileRef(_)))
+            .count();
+        assert_eq!(ref_count, MAX_USER_FILE_REF_CHIPS);
+        assert!(matches!(
+            parsed.last(),
+            Some(UserTextSegment::Text(tail)) if tail.contains("@src/file_64.rs") && tail.contains("@src/file_83.rs")
+        ));
+
+        // Display sanitization strips bidi/control characters and bounds length safely.
+        let sanitized_bidi = sanitize_attachment_display_text(
+            "src/\u{202E}secret\u{0007}.rs",
+            USER_FILE_REF_PATH_MAX_BYTES,
+        );
+        assert_eq!(sanitized_bidi, "src/secret.rs");
+        let long_utf8 = format!("docs/{}.md", "路径段/".repeat(40));
+        let sanitized_long =
+            sanitize_attachment_display_text(&long_utf8, USER_FILE_REF_PATH_MAX_BYTES);
+        assert!(sanitized_long.len() <= USER_FILE_REF_PATH_MAX_BYTES + '…'.len_utf8());
     }
 }

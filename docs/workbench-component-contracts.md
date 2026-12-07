@@ -166,6 +166,12 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 - **`imageLimits` 投影、卸载归并与队列只读保护**：[`host_projection.rs`](../crates/metis/src/workbench/session/host_projection.rs) 维护 Session 级 `imageLimits` 投影供上传/提交前诚实预检，并将持久 `user/message`（`image` / `file` 块）与 `image/offload`（含向上翻页历史归并）合成为 `UserAttachmentProjection`，区分模型上下文卸载（`offloaded`）与人类时间线保留。含非文本附件的待执行队列项通过 `QueueItemProjection.has_attachments` 在渲染层禁用原地编辑以规避 `QUEUE_EDIT_NON_TEXT`，同时保留 `Steer` 与 `Remove`。
 - **鉴权回读、64 项安全位图缓存与时间线/预览弹窗**：[`session.rs`](../crates/metis/src/workbench/session.rs) 维护按 `(SessionKey, attachment_id)` 索引的 64 项有界 LRU 缓存与在途请求去重表，通过鉴权 `session/attachment`（12 MiB 上限）回读字节并严格仅解码 PNG / JPEG / WebP / GIF 安全位图（显式拒绝 SVG）。[`timeline.rs`](../crates/metis/src/workbench/session/timeline.rs) 独立于 `AgentMarkdown` 渲染用户气泡内的图片缩略图（`Loading` / `Ready` / `Failed` + `Retry` / `Offloaded from context`）与只读文件卡，纯附件消息省略空正文块；点击就绪缩略图打开居中 Layer-4 预览 `Dialog`，切 Session 或 Session 关闭时失败关闭，经 `Close` / `Escape` / 遮罩关闭时恢复焦点至触发缩略图且不穿透关闭底层伴随栏。
 
+### 5.12 `@` 工作区文件引用原生不变量
+
+- **复用补全浮层与防乱序查询（`fileReferences/list`）**：[`composer.rs`](../crates/metis/src/workbench/session/composer.rs) 复用统一的 `Composer` 补全浮层基础设施，在光标处于 `@` / `@"` 触发段（仅在字符串起点或空白后触发，忽略邮箱）时调用 Host `fileReferences/list`，并通过按 Session 递增的 `(session, request_seq)` 校验丢弃迟到响应，切换 Session 或重连时自动取消在途请求。浮层显式区分加载中、空结果、失败重试（保留既有缓存列表）与离线禁用态；当 Host 返回端点不支持时静默隐藏，且不拦截 `Escape`。
+- **目录/文件插入与纯文本发送语义**：选择目录候选时插入 `@dir/` 或开放引号 `@"dir/`（无尾随空格）并立即续查下级条目；选择文件候选时插入 `@path ` 或 `@"path with spaces" ` 完成当前引用。所有 `@` 引用以纯文本保留在草稿中，随标准 `session/prompt`（或斜杠命令参数）发送给 Host，不引入额外上传或附件协议载荷。
+- **时间线受限解析与可区分芯片**：[`timeline.rs`](../crates/metis/src/workbench/session/timeline.rs) 仅对用户消息正文按 `(?<!\S)(@"[^"\n]+"|@[^\s]+)` 语法执行零依赖确定性解析（要求前置空白边界、闭合非空引号、无换行，忽略邮箱与孤立 `@`），并对单条消息的芯片数量与单条展示路径长度实施硬上限与双向/控制字符净化。解析命中的引用以 `Folder`（尾随 `/` 目录）与 `File`（文件）图标芯片呈现在用户气泡内，在 `1120×760` 及 `125%` / `150%` 文本缩放下不溢出或遮挡附件；无引用的普通用户消息保持原有渲染树不变。
+
 ## 6. 安全边界
 
 安全策略以生产 [`markdown.rs`](../crates/metis/src/workbench/markdown.rs)和[安全测试](../crates/metis/tests/workbench_markdown_security.rs)为正本，本文只保留边界，不维护参数表：

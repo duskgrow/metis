@@ -6219,3 +6219,187 @@ fn attachment_real_host_workbench_upload_prompt_projection_limits_and_file_refs(
         &readback.bytes[..readback.bytes.len().min(8)]
     );
 }
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // End-to-end real Host test covering Composer `@` query, directory drill-down, spaced-file insertion, prompt submission, and timeline chip rendering.
+fn file_reference_real_host_composer_query_insert_send_and_timeline_chips(cx: &mut TestAppContext) {
+    use metis::client::FileReferenceKind;
+
+    use super::composer::FileReferenceState;
+
+    let directory = TestDirectory::new("file-ref-e2e");
+    let guides_dir = directory.path.join("guides");
+    fs::create_dir_all(&guides_dir).expect("create guides dir");
+    fs::write(
+        guides_dir.join("architecture notes.md"),
+        "# Architecture Notes\n",
+    )
+    .expect("write spaced guide file");
+
+    let config = attachment_fixture_config(&directory);
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+
+    // 1. Wait until the real Host session is online and ready to send prompts.
+    wait_for(&mut cx, "session online and ready", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_projection()
+                .is_some_and(|session| session.connection == ConnectionState::Online)
+        })
+    });
+
+    let composer = view.read_with(&cx, |view, _| view.composer.clone().expect("Composer"));
+    let input = composer.read_with(&cx, super::composer::Composer::input_state);
+
+    // 2. Type `@gui` in Composer and wait for real Host `fileReferences/list` to return `guides`.
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_value("Inspect @gui", window, cx);
+            input.set_selected_range(12..12, cx);
+            input.focus(window, cx);
+        });
+    });
+    render(&mut cx);
+
+    wait_for(
+        &mut cx,
+        "real Host returns guides directory candidate for @gui",
+        |cx| {
+            composer.read_with(cx, |composer, _| {
+                matches!(
+                    composer.file_ref_state(),
+                    Some(FileReferenceState::Ready { candidates, .. })
+                        if candidates.iter().any(|candidate| {
+                            candidate.kind == FileReferenceKind::Directory
+                                && candidate.path == "guides"
+                        })
+                )
+            })
+        },
+    );
+    render(&mut cx);
+
+    // 3. Click `guides` to drill down without trailing space and wait for the file with spaces.
+    cx.update(|window, cx| {
+        assert!(window.find("composer-file-ref-item:guides").visible());
+        window.click("composer-file-ref-item:guides", cx);
+    });
+    render(&mut cx);
+    assert_eq!(
+        input.read_with(&cx, |input, _| input.value()),
+        "Inspect @guides/"
+    );
+
+    wait_for(
+        &mut cx,
+        "real Host returns spaced file candidate inside guides/",
+        |cx| {
+            composer.read_with(cx, |composer, _| {
+                matches!(
+                    composer.file_ref_state(),
+                    Some(FileReferenceState::Ready { candidates, .. })
+                        if candidates.iter().any(|candidate| {
+                            candidate.kind == FileReferenceKind::File
+                                && candidate.path == "guides/architecture notes.md"
+                        })
+                )
+            })
+        },
+    );
+    render(&mut cx);
+
+    // 4. Select the spaced file candidate and verify auto-quoting + trailing space.
+    cx.update(|window, cx| {
+        assert!(
+            window
+                .find("composer-file-ref-item:guides/architecture notes.md")
+                .visible()
+        );
+        window.click("composer-file-ref-item:guides/architecture notes.md", cx);
+    });
+    render(&mut cx);
+    assert_eq!(
+        input.read_with(&cx, |input, _| input.value()),
+        "Inspect @\"guides/architecture notes.md\" "
+    );
+
+    // 5. Append a directory reference, send the prompt, and verify timeline chips render.
+    let expected_prompt = "Inspect @\"guides/architecture notes.md\" and @guides/";
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_value(expected_prompt, window, cx);
+            input.set_selected_range(expected_prompt.len()..expected_prompt.len(), cx);
+        });
+    });
+    render(&mut cx);
+    cx.update(|window, cx| window.click("composer-submit", cx));
+
+    wait_for(
+        &mut cx,
+        "real Host projects user message with @ file & directory references",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection().is_some_and(|session| {
+                    let has_user = session.items.iter().any(|item| {
+                        matches!(
+                            item,
+                            TimelineItem::User { text, .. } if text.as_ref() == expected_prompt
+                        )
+                    });
+                    let has_reply = session
+                        .items
+                        .iter()
+                        .any(|item| matches!(item, TimelineItem::Model { .. }));
+                    has_user && has_reply && !session.prompt_pending
+                })
+            })
+        },
+    );
+    render(&mut cx);
+
+    let user_id = view.read_with(&cx, |view, _| {
+        view.current_projection()
+            .expect("active projection")
+            .items
+            .iter()
+            .find_map(|item| match item {
+                TimelineItem::User { id, text, .. } if text.as_ref() == expected_prompt => {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .expect("projected user message id")
+    });
+
+    cx.update(|window, _| {
+        let strip_id = format!("user-file-refs:{user_id}");
+        let file_chip_id = format!("user-file-ref-file:{user_id}:0");
+        let dir_chip_id = format!("user-file-ref-dir:{user_id}:1");
+        assert!(window.find(strip_id).visible());
+        assert!(window.find(file_chip_id.clone()).visible());
+        assert!(window.find(dir_chip_id.clone()).visible());
+
+        let painted = test_support::texts(window);
+        assert!(
+            painted.iter().any(|text| {
+                text.text() == "@guides/architecture notes.md"
+                    && text
+                        .path()
+                        .iter()
+                        .any(|id| format!("{id:?}").contains(&file_chip_id))
+            }),
+            "expected file chip label in timeline: {painted:?}"
+        );
+        assert!(
+            painted.iter().any(|text| {
+                text.text() == "@guides/"
+                    && text
+                        .path()
+                        .iter()
+                        .any(|id| format!("{id:?}").contains(&dir_chip_id))
+            }),
+            "expected directory chip label in timeline: {painted:?}"
+        );
+    });
+}

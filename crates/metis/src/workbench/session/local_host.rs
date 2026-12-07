@@ -2707,7 +2707,6 @@ impl Workbench {
     }
 
     /// Query workspace file and directory candidates for `@` completion via `fileReferences/list`.
-    #[allow(dead_code)] // Consumed by Composer @-file reference completion and real-Host tests.
     pub(super) fn list_session_file_references(
         &self,
         session_id: String,
