@@ -681,6 +681,7 @@ impl ActiveHost {
                 SessionIntent::SelectModel { session, .. }
                 | SessionIntent::SelectPermissionPreset { session, .. }
                 | SessionIntent::Send { session, .. }
+                | SessionIntent::SendParts { session, .. }
                 | SessionIntent::EditQueued { session, .. }
                 | SessionIntent::RemoveQueued { session, .. }
                 | SessionIntent::SteerQueued { session, .. }
@@ -3756,6 +3757,17 @@ fn format_permission_catalog_error(error: &HostConfigError) -> String {
             bounded_status(format!("Could not load Host permission presets: {other}")).to_string()
         }
     }
+}
+
+pub(super) fn format_attachment_fetch_error(error: &HostConfigError) -> String {
+    if let Some(reason) = error.attachment_error_reason() {
+        return super::host_bridge::attachment_error_copy(&reason);
+    }
+    if error.is_offline() {
+        return "Could not load this image while the Host is offline. Reconnect and try again."
+            .to_owned();
+    }
+    bounded_status(format!("Could not load this image: {error}")).to_string()
 }
 
 fn format_catalog_rpc_error(action: &str, error: &HostConfigError) -> String {

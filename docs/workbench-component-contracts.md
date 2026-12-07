@@ -160,13 +160,19 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 - **跨窗口切分回填与滚动锚点保活**：当初始事件窗口起点落在 `compaction/summary` 之后时，已完成的 `TimelineItem::Compaction` 以 `summary: None` 呈现为不可展开的诚实提示（`Summary in earlier history`），缺失统计字段省略不补零。通过 `session/events` 向上翻页（`load_older`）拉取更早事件页时，归并层以同一稳定身份（`compaction:{compaction_id}`）原位回填摘要与覆盖统计并前置压缩前历史消息，[`timeline.rs`](../crates/metis/src/workbench/session/timeline.rs) 的 `plan_scroll_anchor` 通过稳定行身份维持当前阅读滚动锚点与行内偏移不漂移。
 - **时间线 `Compaction` 节点披露态**：`TimelineItem::Compaction` 在 [`timeline.rs`](../crates/metis/src/workbench/session/timeline.rs) 中以全宽 `border_subtle` 水平分隔标记呈现（零嵌套卡片，仅读语义令牌，非颜色状态图标 + 文本区分 `Running`、`Completed`、`Failed` 与 `Auto` / `/compact` 来源）。含摘要的完成态默认折叠，提供最小 `24×24` 命中区的 `Show summary` / `Hide summary` 切换按钮，展开状态按 `compaction_id` 存于 `SessionTimeline` 的 `open_compactions` 并随条目淘汰清理；切换展开仅重测目标虚拟行，不抢占 Composer 焦点，并在 `1120×760` 与 `125%` / `150%` 文本缩放下无横向溢出或裁切。
 
+### 5.11 图片与文件附件原生不变量
+
+- **暂存上传与多部分提交**：Composer 通过文件选择器、拖拽 `ExternalPaths` 或剪贴板粘贴获取本地内容，经 Host `POST /api/session/uploadFileBinary` 流式暂存并获取图片/文件回执；发送时将文本与已暂存附件编码为 `session/prompt` 的多部分 `PromptPart`（含纯附件消息），带附件的斜杠命令经 `commands/execute` 携带 `submittedAttachments` 并在本地按 `CommandDescriptor::accepts_attachments()`（`input.attachments`）预检，不支持时行内说明原因并保留草稿与附件。
+- **`imageLimits` 投影、卸载归并与队列只读保护**：[`host_projection.rs`](../crates/metis/src/workbench/session/host_projection.rs) 维护 Session 级 `imageLimits` 投影供上传/提交前诚实预检，并将持久 `user/message`（`image` / `file` 块）与 `image/offload`（含向上翻页历史归并）合成为 `UserAttachmentProjection`，区分模型上下文卸载（`offloaded`）与人类时间线保留。含非文本附件的待执行队列项通过 `QueueItemProjection.has_attachments` 在渲染层禁用原地编辑以规避 `QUEUE_EDIT_NON_TEXT`，同时保留 `Steer` 与 `Remove`。
+- **鉴权回读、64 项安全位图缓存与时间线/预览弹窗**：[`session.rs`](../crates/metis/src/workbench/session.rs) 维护按 `(SessionKey, attachment_id)` 索引的 64 项有界 LRU 缓存与在途请求去重表，通过鉴权 `session/attachment`（12 MiB 上限）回读字节并严格仅解码 PNG / JPEG / WebP / GIF 安全位图（显式拒绝 SVG）。[`timeline.rs`](../crates/metis/src/workbench/session/timeline.rs) 独立于 `AgentMarkdown` 渲染用户气泡内的图片缩略图（`Loading` / `Ready` / `Failed` + `Retry` / `Offloaded from context`）与只读文件卡，纯附件消息省略空正文块；点击就绪缩略图打开居中 Layer-4 预览 `Dialog`，切 Session 或 Session 关闭时失败关闭，经 `Close` / `Escape` / 遮罩关闭时恢复焦点至触发缩略图且不穿透关闭底层伴随栏。
+
 ## 6. 安全边界
 
 安全策略以生产 [`markdown.rs`](../crates/metis/src/workbench/markdown.rs)和[安全测试](../crates/metis/tests/workbench_markdown_security.rs)为正本，本文只保留边界，不维护参数表：
 
 - `AgentMarkdown` 是智能体和工具 Markdown 的统一入口；raw HTML 只按文本呈现，不依赖上游默认值。
 - 链接不得自动打开；只有完整 `https` 目标在用户显式激活并确认后才可打开。其他 scheme、相对链接、取消确认或截断目标均不得打开。
-- 本切片拒绝所有 Markdown 图片，不得触发网络、文件或 `data:` 解码，也不得回退到不可信来源；后续放行策略另行评审。
+- `AgentMarkdown` 仍严格拒绝全部 Markdown 图片（不得触发网络、本地路径或 `data:` 解码，也不得回退到不可信来源）；用户消息中的 `ImageBlock` 仅经独立鉴权的本地 Host `session/attachment` 通道（`sha256` 寻址、仅限 PNG/JPEG/WebP/GIF 安全位图，显式拒绝 SVG）渲染，绝不经过 `AgentMarkdown`。
 - Diff、cwd、command、结构化参数、reason 和审批 ID 都按不可信输入处理；校验数据、归属和代际，不把显示文本拼接成新的 shell 命令。
 - Git patch 和文件能力沿用真实 Host 边界。测试输入不得成为放宽路径、授权、图片、链接或队列规则的后门。
 - 模型设置的 API Key 凭据只在内存中短暂停留于掩码密码框，阻止 `Undo` / `Redo` 重放，在日志、`Debug` 与 `design_probe`（[`design_probe.rs`](../crates/metis/src/design_probe.rs)）中强制脱敏，并在提交、放弃、切换或关闭时清空草稿与撤销栈（见 [`models_settings.rs`](../crates/metis/src/workbench/session/models_settings.rs)）。

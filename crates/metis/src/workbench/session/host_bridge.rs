@@ -399,6 +399,8 @@ impl HostSessionBridge {
                 .map(|item| QueueItemProjection {
                     id: item.id.clone(),
                     text: queued_item_projection_text(item),
+                    has_attachments: item.has_non_text_parts(),
+                    attachment_count: item.non_text_part_count(),
                 })
                 .collect();
         }
@@ -1793,6 +1795,10 @@ impl HostSessionBridge {
         self.record_online(intent)
     }
 
+    fn has_ready_model_catalog(&self) -> bool {
+        matches!(self.catalog, CatalogState::Ready { ref models, .. } if !models.is_empty())
+    }
+
     fn record_online(&mut self, intent: SessionIntent) -> EffectResult {
         match intent {
             SessionIntent::SelectModel {
@@ -1809,6 +1815,49 @@ impl HostSessionBridge {
             } if session == self.session && generation == self.generation => {
                 self.set_permission_preset(preset)
             }
+            SessionIntent::ExecuteSlashCommand {
+                session,
+                line,
+                attachments,
+            } if session == self.session => self
+                .execute_slash_command(line, attachments)
+                .map_or_else(|error| error, |_| EffectResult::Recorded),
+            SessionIntent::CancelSlashCommand {
+                session,
+                request_id,
+            } if session == self.session => self.cancel_slash_command(request_id),
+            SessionIntent::RefreshSlashCommands { session } if session == self.session => {
+                self.request_commands_catalog_refresh(true)
+            }
+            SessionIntent::StandaloneApproval {
+                session,
+                approval_id,
+                decision,
+                generation,
+            } if session == self.session => {
+                self.answer_standalone_approval(&approval_id, decision, generation)
+            }
+            SessionIntent::GitDiff { request_id, origin } if origin == self.session => {
+                self.dispatch_git_diff(request_id)
+            }
+            SessionIntent::Approval {
+                call,
+                decision,
+                generation,
+            } => {
+                let Some(command) = self.approval_command(&call, decision, generation) else {
+                    return EffectResult::Unavailable;
+                };
+                self.commands
+                    .try_send(command)
+                    .map_or(EffectResult::Unavailable, |()| EffectResult::Recorded)
+            }
+            other => self.record_prompt_or_queue_intent(other),
+        }
+    }
+
+    fn record_prompt_or_queue_intent(&mut self, intent: SessionIntent) -> EffectResult {
+        match intent {
             SessionIntent::Send {
                 session,
                 generation,
@@ -1816,11 +1865,24 @@ impl HostSessionBridge {
                 text,
                 mode,
             } if session == self.session && generation == self.generation => {
-                if !matches!(self.catalog, CatalogState::Ready { ref models, .. } if !models.is_empty())
-                {
-                    return EffectResult::Unavailable;
+                if self.has_ready_model_catalog() {
+                    self.prompt_with_mode(request_id, text, mode)
+                } else {
+                    EffectResult::Unavailable
                 }
-                self.prompt_with_mode(request_id, text, mode)
+            }
+            SessionIntent::SendParts {
+                session,
+                generation,
+                request_id,
+                parts,
+                mode,
+            } if session == self.session && generation == self.generation => {
+                if self.has_ready_model_catalog() {
+                    self.prompt_parts_with_mode(request_id, parts, mode)
+                } else {
+                    EffectResult::Unavailable
+                }
             }
             SessionIntent::EditQueued {
                 session,
@@ -1856,39 +1918,6 @@ impl HostSessionBridge {
                 item_ids,
             } if session == self.session && generation == self.generation => {
                 self.record_cancel(item_ids)
-            }
-            SessionIntent::ExecuteSlashCommand { session, line } if session == self.session => self
-                .execute_slash_command(line, Vec::new())
-                .map_or_else(|error| error, |_| EffectResult::Recorded),
-            SessionIntent::CancelSlashCommand {
-                session,
-                request_id,
-            } if session == self.session => self.cancel_slash_command(request_id),
-            SessionIntent::RefreshSlashCommands { session } if session == self.session => {
-                self.request_commands_catalog_refresh(true)
-            }
-            SessionIntent::StandaloneApproval {
-                session,
-                approval_id,
-                decision,
-                generation,
-            } if session == self.session => {
-                self.answer_standalone_approval(&approval_id, decision, generation)
-            }
-            SessionIntent::GitDiff { request_id, origin } if origin == self.session => {
-                self.dispatch_git_diff(request_id)
-            }
-            SessionIntent::Approval {
-                call,
-                decision,
-                generation,
-            } => {
-                let Some(command) = self.approval_command(&call, decision, generation) else {
-                    return EffectResult::Unavailable;
-                };
-                self.commands
-                    .try_send(command)
-                    .map_or(EffectResult::Unavailable, |()| EffectResult::Recorded)
             }
             _ => EffectResult::Unavailable,
         }
@@ -4727,6 +4756,8 @@ mod tests {
             vec![QueueItemProjection {
                 id: "q-1".to_owned(),
                 text: "follow-up prompt".to_owned(),
+                has_attachments: false,
+                attachment_count: 0,
             }]
         );
         assert_bridge_direct_queue_and_model_commands(&mut fixture);
@@ -6816,6 +6847,7 @@ mod tests {
                 .record(SessionIntent::ExecuteSlashCommand {
                     session: key.clone(),
                     line: "/compact keep recent".to_owned(),
+                    attachments: Vec::new(),
                 }),
             EffectResult::Recorded
         );
@@ -7275,22 +7307,31 @@ mod tests {
         let projection = fixture.bridge.borrow_mut().poll().expect("projection");
         drain_refresh_commands(&mut fixture.commands);
 
+        let expected_limits = ImageLimitsProjection {
+            media_types: vec!["image/png".to_owned(), "image/jpeg".to_owned()],
+            max_image_bytes: 5_000_000,
+            max_images_per_message: 4,
+            max_message_image_bytes: 10_000_000,
+            max_image_pixels: 16_000_000,
+            max_image_dimension: 4096,
+        };
         assert_eq!(
             fixture.bridge.borrow().image_limits(),
-            Some(ImageLimitsProjection {
-                media_types: vec!["image/png".to_owned(), "image/jpeg".to_owned()],
-                max_image_bytes: 5_000_000,
-                max_images_per_message: 4,
-                max_message_image_bytes: 10_000_000,
-                max_image_pixels: 16_000_000,
-                max_image_dimension: 4096,
-            })
+            Some(expected_limits.clone())
         );
+        assert_eq!(projection.image_limits, Some(expected_limits));
         assert_eq!(
             projection.items.as_ref(),
             &[super::super::TimelineItem::User {
                 id: "u-att-1".to_owned(),
                 text: std::rc::Rc::from(""),
+                attachments: vec![super::super::UserAttachmentProjection::File(
+                    FileAttachmentRef {
+                        attachment_id: "sha256:file-1".to_owned(),
+                        name: "report.txt".to_owned(),
+                        bytes: 64,
+                    },
+                )],
             }]
         );
         assert_eq!(
@@ -7498,10 +7539,14 @@ mod tests {
                 QueueItemProjection {
                     id: "q-att-1".to_owned(),
                     text: "[1 attachment]".to_owned(),
+                    has_attachments: true,
+                    attachment_count: 1,
                 },
                 QueueItemProjection {
                     id: "q-att-2".to_owned(),
                     text: "[2 attachments]".to_owned(),
+                    has_attachments: true,
+                    attachment_count: 2,
                 },
             ]
         );
@@ -7509,5 +7554,109 @@ mod tests {
             fixture.bridge.borrow().host_queue(),
             &[one_att_item, two_att_item]
         );
+    }
+
+    #[test]
+    fn attachment_send_parts_and_slash_command_attachments_route_through_record() {
+        let mut fixture = fixture();
+        connect(&fixture);
+        send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
+        let projection = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("snapshot projection");
+        let generation = projection.generation;
+        drain_refresh_commands(&mut fixture.commands);
+        let key = session_key();
+
+        // 1. `SendParts` fails closed while online with snapshot until model catalog is Ready.
+        let file_parts = vec![PromptPart::File {
+            receipt_id: "rcpt-42".to_owned(),
+        }];
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .record(SessionIntent::SendParts {
+                    session: key.clone(),
+                    generation,
+                    request_id: "metis:dev-1:pre-catalog".to_owned(),
+                    parts: file_parts.clone(),
+                    mode: PromptMode::Queue,
+                }),
+            EffectResult::Unavailable
+        );
+
+        offer_models(&fixture);
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+
+        // 2. Stale generation or foreign session is rejected.
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .record(SessionIntent::SendParts {
+                    session: key.clone(),
+                    generation: generation + 1,
+                    request_id: "metis:dev-1:stale-gen".to_owned(),
+                    parts: file_parts.clone(),
+                    mode: PromptMode::Queue,
+                }),
+            EffectResult::Unavailable
+        );
+
+        // 3. Valid `SendParts` routes directly to `TransportCommand::PromptParts`.
+        let mixed_parts = vec![
+            PromptPart::Text("Check this screenshot".to_owned()),
+            PromptPart::File {
+                receipt_id: "rcpt-42".to_owned(),
+            },
+        ];
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .record(SessionIntent::SendParts {
+                    session: key.clone(),
+                    generation,
+                    request_id: "metis:dev-1:parts-1".to_owned(),
+                    parts: mixed_parts.clone(),
+                    mode: PromptMode::Steer,
+                }),
+            EffectResult::PromptSubmitted
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::PromptParts {
+                ref request_id,
+                ref parts,
+                mode: PromptMode::Steer,
+            }) if request_id == "metis:dev-1:parts-1" && parts == &mixed_parts
+        ));
+
+        // 4. `ExecuteSlashCommand` with staged attachments forwards them verbatim.
+        let cmd_attachments = vec![CommandSubmitAttachment::File {
+            receipt_id: "rcpt-cmd-1".to_owned(),
+        }];
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .record(SessionIntent::ExecuteSlashCommand {
+                    session: key,
+                    line: "/review".to_owned(),
+                    attachments: cmd_attachments.clone(),
+                }),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::ExecuteCommand {
+                ref line,
+                ref attachments,
+                ..
+            }) if line == "/review" && attachments == &cmd_attachments
+        ));
     }
 }

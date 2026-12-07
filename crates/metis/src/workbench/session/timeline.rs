@@ -5,10 +5,11 @@ use std::{
 };
 
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Entity, FocusHandle, InteractiveElement as _,
-    ListOffset, Pixels, Render, RenderOnce, Role, StatefulInteractiveElement as _, StyleRefinement,
-    Subscription, WeakEntity, Window,
-    base::{Disableable as _, TestSupportExt as _},
+    App, AppContext as _, Bounds, BoxShadow, Context, Entity, FocusHandle, ImageSource,
+    InteractiveElement as _, ListOffset, ObjectFit, Pixels, Point, Render, RenderOnce, Role,
+    StatefulInteractiveElement as _, StyleRefinement, Subscription, WeakEntity, Window,
+    assets::IconName as AssetIconName,
+    base::{Button as BaseButton, Disableable as _, TestSupportExt as _},
     component::{
         Icon, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -17,18 +18,20 @@ use gpui_kit::{
         spinner::Spinner,
         text::TextViewState,
     },
-    div,
+    div, img,
     prelude::*,
     px, relative, rems,
 };
+use metis::client::{FileAttachmentRef, ImageAttachmentRef};
 
 use super::{
-    ActiveTurnHeader, CommandProjection, CommandStatus, CompactionProjection, CompactionStatus,
-    ConnectionState, FocusAnchor, MainView, Region, ResolvedTokens, SessionKey, SessionProjection,
-    TimelineItem, ToolCallProjection, TurnSpan, Workbench,
+    ActiveTurnHeader, AspectBoxBounds, AttachmentLoadState, CommandProjection, CommandStatus,
+    CompactionProjection, CompactionStatus, ConnectionState, FocusAnchor, MainView, Region,
+    ResolvedTokens, SessionKey, SessionProjection, TimelineItem, ToolCallProjection, TurnSpan,
+    UserAttachmentProjection, Workbench, fit_aspect_box, format_byte_size,
     host_bridge::HistoryPaginationView,
     host_projection::{JobSummary, SessionJobsProjection},
-    session_id,
+    sanitize_attachment_display_text, session_id,
     tool_call::{self, ToolCardContext, ToolJobAction, ToolToggleHandler},
 };
 use crate::workbench::markdown::{AgentMarkdown, LinkConfirmation};
@@ -46,6 +49,20 @@ const COMPACTION_SUMMARY_MAX_BYTES: usize = 8192;
 const COMPACTION_ERROR_MAX_BYTES: usize = 2048;
 const COMPACTION_ERROR_PREVIEW_MAX_LINES: usize = 3;
 const COMPACTION_ERROR_PREVIEW_MAX_BYTES: usize = 280;
+const ATTACHMENT_THUMB_MAX_WIDTH: f32 = 220.;
+const ATTACHMENT_THUMB_MAX_HEIGHT: f32 = 160.;
+const ATTACHMENT_THUMB_MIN_WIDTH: f32 = 120.;
+const ATTACHMENT_THUMB_MIN_HEIGHT: f32 = 88.;
+const ATTACHMENT_THUMB_DEFAULT_WIDTH: f32 = 180.;
+const ATTACHMENT_THUMB_DEFAULT_HEIGHT: f32 = 120.;
+const ATTACHMENT_TILE_WIDTH: f32 = 220.;
+const ATTACHMENT_CARD_MAX_WIDTH: f32 = 260.;
+const ATTACHMENT_ACTION_MIN_HIT_TARGET: f32 = 24.;
+const ATTACHMENT_FOCUS_RING_BLUR: f32 = 0.;
+const ATTACHMENT_FOCUS_RING_SPREAD: f32 = 2.;
+const ATTACHMENT_THUMB_HOVER_OPACITY: f32 = 0.92;
+const ATTACHMENT_NAME_MAX_BYTES: usize = 48;
+const ATTACHMENT_ERROR_MAX_BYTES: usize = 160;
 const TOP_LOAD_THRESHOLD: f32 = 0.;
 
 /// One virtual-list row. Completed Turns stay item-per-row so long histories
@@ -421,6 +438,7 @@ struct TimelineSession {
     item_ids: Vec<String>,
     rows: Rc<Vec<TimelineRow>>,
     tool_focus: BTreeMap<String, FocusHandle>,
+    attachment_focus: BTreeMap<String, FocusHandle>,
     open_tools: BTreeSet<String>,
     /// Per-command disclosure overrides keyed by `command_id` (absent uses default:
     /// collapsed for `Success`, expanded for `Error`).
@@ -542,9 +560,19 @@ impl SessionTimeline {
                         .entry(call.key.call_id.clone())
                         .or_insert_with(|| cx.focus_handle());
                 }
-                TimelineItem::User { .. }
-                | TimelineItem::Command(_)
-                | TimelineItem::Compaction(_) => {}
+                TimelineItem::User {
+                    id, attachments, ..
+                } => {
+                    for (index, attachment) in attachments.iter().enumerate() {
+                        if let UserAttachmentProjection::Image { attachment, .. } = attachment {
+                            state
+                                .attachment_focus
+                                .entry(attachment_focus_key(id, index, &attachment.attachment_id))
+                                .or_insert_with(|| cx.focus_handle());
+                        }
+                    }
+                }
+                TimelineItem::Command(_) | TimelineItem::Compaction(_) => {}
             }
         }
         sync_scroller(state, &previous_rows, &previous_items, &self.items, cx);
@@ -573,6 +601,7 @@ impl SessionTimeline {
                 item_ids: Vec::new(),
                 rows: Rc::new(Vec::new()),
                 tool_focus: BTreeMap::new(),
+                attachment_focus: BTreeMap::new(),
                 open_tools: BTreeSet::new(),
                 open_commands: BTreeMap::new(),
                 open_compactions: BTreeMap::new(),
@@ -581,6 +610,57 @@ impl SessionTimeline {
                 _scroll_subscription: scroll_subscription,
             },
         );
+    }
+
+    pub(super) fn notify_attachment_image_changed(
+        &mut self,
+        session: &SessionKey,
+        attachment_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.states.get_mut(session) else {
+            return;
+        };
+        let mut changed_rows = BTreeSet::new();
+        for (index, item) in state.items.iter().enumerate() {
+            if let TimelineItem::User { attachments, .. } = item
+                && attachments.iter().any(|att| {
+                    matches!(
+                        att,
+                        UserAttachmentProjection::Image { attachment, .. }
+                            if attachment.attachment_id == attachment_id
+                    )
+                })
+                && let Some(row) = row_for_item(&state.rows, index)
+            {
+                changed_rows.insert(row);
+            }
+        }
+        for row in changed_rows {
+            state.scroller.update(cx, |scroller, cx| {
+                scroller.remeasure_items(row..row + 1, cx);
+            });
+        }
+        if &self.session == session {
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn attachment_focus(
+        &self,
+        message_id: &str,
+        index: usize,
+        attachment_id: &str,
+    ) -> Option<FocusHandle> {
+        self.states
+            .get(&self.session)
+            .and_then(|state| {
+                state
+                    .attachment_focus
+                    .get(&attachment_focus_key(message_id, index, attachment_id))
+            })
+            .cloned()
     }
 
     pub(super) fn set_jobs(
@@ -931,6 +1011,27 @@ fn retain_visible_state(state: &mut TimelineSession, items: &[TimelineItem], ite
         .collect::<BTreeSet<_>>();
     state.tool_focus.retain(|id, _| calls.contains(id.as_str()));
     state.open_tools.retain(|id| calls.contains(id.as_str()));
+    let attachment_keys = items
+        .iter()
+        .flat_map(|item| match item {
+            TimelineItem::User {
+                id, attachments, ..
+            } => attachments
+                .iter()
+                .enumerate()
+                .filter_map(|(index, attachment)| match attachment {
+                    UserAttachmentProjection::Image { attachment, .. } => {
+                        Some(attachment_focus_key(id, index, &attachment.attachment_id))
+                    }
+                    UserAttachmentProjection::File(_) => None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect::<BTreeSet<_>>();
+    state
+        .attachment_focus
+        .retain(|key, _| attachment_keys.contains(key));
     let commands = items
         .iter()
         .filter_map(|item| match item {
@@ -1028,6 +1129,7 @@ impl Render for SessionTimeline {
         let rows = Rc::clone(&state.rows);
         let markdown = state.markdown.clone();
         let tool_focus = state.tool_focus.clone();
+        let attachment_focus = state.attachment_focus.clone();
         let open_tools = state.open_tools.clone();
         let open_commands = state.open_commands.clone();
         let open_compactions = state.open_compactions.clone();
@@ -1052,6 +1154,7 @@ impl Render for SessionTimeline {
                     &jobs,
                     &markdown,
                     &tool_focus,
+                    &attachment_focus,
                     &open_tools,
                     &open_commands,
                     &open_compactions,
@@ -1116,6 +1219,7 @@ fn render_row(
     jobs: &SessionJobsProjection,
     markdown: &BTreeMap<String, Entity<TextViewState>>,
     tool_focus: &BTreeMap<String, FocusHandle>,
+    attachment_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
     open_commands: &BTreeMap<String, bool>,
     open_compactions: &BTreeMap<String, bool>,
@@ -1136,11 +1240,13 @@ fn render_row(
             .px_3()
             .child(render_item(
                 items[index].clone(),
+                session,
                 entity,
                 parent,
                 jobs,
                 markdown,
                 tool_focus,
+                attachment_focus,
                 open_tools,
                 open_commands,
                 open_compactions,
@@ -1161,12 +1267,14 @@ fn render_row(
             start,
             len,
             header,
+            session,
             items,
             entity,
             parent,
             jobs,
             markdown,
             tool_focus,
+            attachment_focus,
             open_tools,
             open_commands,
             open_compactions,
@@ -1350,12 +1458,14 @@ fn render_active_turn(
     start: usize,
     len: usize,
     header: ActiveTurnHeader,
+    session: &SessionKey,
     items: &[TimelineItem],
     entity: &Entity<SessionTimeline>,
     parent: &WeakEntity<Workbench>,
     jobs: &SessionJobsProjection,
     markdown: &BTreeMap<String, Entity<TextViewState>>,
     tool_focus: &BTreeMap<String, FocusHandle>,
+    attachment_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
     open_commands: &BTreeMap<String, bool>,
     open_compactions: &BTreeMap<String, bool>,
@@ -1421,11 +1531,13 @@ fn render_active_turn(
                         .when(offset + 1 < len, gpui_kit::Styled::pb_8)
                         .child(render_item(
                             items[index].clone(),
+                            session,
                             entity,
                             parent,
                             jobs,
                             markdown,
                             tool_focus,
+                            attachment_focus,
                             open_tools,
                             open_commands,
                             open_compactions,
@@ -1452,11 +1564,13 @@ fn render_active_turn(
 #[allow(clippy::too_many_arguments)]
 fn render_item(
     item: TimelineItem,
+    session: &SessionKey,
     entity: &Entity<SessionTimeline>,
     parent: &WeakEntity<Workbench>,
     jobs: &SessionJobsProjection,
     markdown: &BTreeMap<String, Entity<TextViewState>>,
     tool_focus: &BTreeMap<String, FocusHandle>,
+    attachment_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
     open_commands: &BTreeMap<String, bool>,
     open_compactions: &BTreeMap<String, bool>,
@@ -1464,29 +1578,26 @@ fn render_item(
     connection: ConnectionState,
     pending_link: &Arc<Mutex<Option<String>>>,
     tokens: &ResolvedTokens,
-    _window: &mut Window,
-    _cx: &mut App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> gpui_kit::AnyElement {
     match item {
-        TimelineItem::User { id, text } => div()
-            .id(format!("user-message-row-{id}"))
-            .test_support()
-            .flex()
-            .w_full()
-            .justify_end()
-            .child(
-                div()
-                    .id(format!("user-message-{id}"))
-                    .test_support()
-                    .max_w(relative(0.8))
-                    .rounded_lg()
-                    .bg(tokens.projected.selection)
-                    .text_color(tokens.projected.foreground)
-                    .px_3()
-                    .py_2()
-                    .child(Label::new(text.as_ref())),
-            )
-            .into_any_element(),
+        TimelineItem::User {
+            id,
+            text,
+            attachments,
+        } => render_user_item(
+            &id,
+            text.as_ref(),
+            &attachments,
+            session,
+            parent,
+            attachment_focus,
+            connection,
+            tokens,
+            window,
+            cx,
+        ),
         TimelineItem::Model { id, .. } => {
             let key = format!("model:{id}");
             let Some(state) = markdown.get(&key) else {
@@ -1549,6 +1660,554 @@ fn render_item(
             render_compaction_item(&compaction, entity, open_compactions, tokens)
         }
     }
+}
+
+fn attachment_focus_key(message_id: &str, index: usize, attachment_id: &str) -> String {
+    format!("{message_id}:{index}:{attachment_id}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_user_item(
+    id: &str,
+    text: &str,
+    attachments: &[UserAttachmentProjection],
+    session: &SessionKey,
+    parent: &WeakEntity<Workbench>,
+    attachment_focus: &BTreeMap<String, FocusHandle>,
+    connection: ConnectionState,
+    tokens: &ResolvedTokens,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::AnyElement {
+    let show_text = !text.is_empty() || attachments.is_empty();
+    let mut bubble = div()
+        .id(format!("user-message-{id}"))
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .max_w(relative(0.8))
+        .min_w_0()
+        .rounded_lg()
+        .bg(tokens.projected.selection)
+        .text_color(tokens.projected.foreground)
+        .px_3()
+        .py_2();
+
+    if show_text {
+        bubble = bubble.child(
+            div()
+                .id(format!("user-message-text-{id}"))
+                .test_support()
+                .min_w_0()
+                .child(Label::new(text)),
+        );
+    }
+
+    if !attachments.is_empty() {
+        bubble = bubble.child(
+            div()
+                .id(format!("user-message-attachments-{id}"))
+                .test_support()
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .gap_2()
+                .w_full()
+                .min_w_0()
+                .children(attachments.iter().enumerate().map(
+                    |(index, attachment)| match attachment {
+                        UserAttachmentProjection::Image {
+                            attachment,
+                            image_index,
+                            offloaded,
+                        } => render_user_image_attachment(
+                            id,
+                            index,
+                            attachment,
+                            *image_index,
+                            *offloaded,
+                            session,
+                            parent,
+                            attachment_focus,
+                            connection,
+                            tokens,
+                            window,
+                            cx,
+                        ),
+                        UserAttachmentProjection::File(file) => {
+                            render_user_file_attachment(id, index, file, tokens)
+                        }
+                    },
+                )),
+        );
+    }
+
+    div()
+        .id(format!("user-message-row-{id}"))
+        .test_support()
+        .flex()
+        .w_full()
+        .justify_end()
+        .child(bubble)
+        .into_any_element()
+}
+
+fn format_user_image_meta(attachment: &ImageAttachmentRef) -> Option<String> {
+    let dims = (attachment.width > 0 && attachment.height > 0)
+        .then(|| format!("{}×{}", attachment.width, attachment.height));
+    let size = (attachment.bytes > 0).then(|| format_byte_size(attachment.bytes));
+    match (dims, size) {
+        (Some(dims), Some(size)) => Some(format!("{dims} · {size}")),
+        (Some(dims), None) => Some(dims),
+        (None, Some(size)) => Some(size),
+        (None, None) => None,
+    }
+}
+
+fn user_image_display_name(attachment: &ImageAttachmentRef, image_index: usize) -> String {
+    let sanitized = attachment.name.as_deref().map_or_else(String::new, |name| {
+        sanitize_attachment_display_text(name, ATTACHMENT_NAME_MAX_BYTES)
+    });
+    if sanitized.is_empty() {
+        format!("Image {}", image_index + 1)
+    } else {
+        sanitized
+    }
+}
+
+fn maybe_defer_attachment_image_fetch(
+    load_state: Option<&AttachmentLoadState>,
+    connection: ConnectionState,
+    session: &SessionKey,
+    attachment: &ImageAttachmentRef,
+    parent: &WeakEntity<Workbench>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if load_state.is_none() && connection == ConnectionState::Online {
+        let fetch_parent = parent.clone();
+        let fetch_session = session.clone();
+        let fetch_attachment = attachment.clone();
+        window.defer(cx, move |_, cx| {
+            if let Some(wb) = fetch_parent.upgrade() {
+                wb.update(cx, |workbench, cx| {
+                    workbench.request_attachment_image(&fetch_session, fetch_attachment, cx);
+                });
+            }
+        });
+    }
+}
+
+fn sanitized_attachment_error(error: &str) -> String {
+    let sanitized = sanitize_attachment_display_text(error, ATTACHMENT_ERROR_MAX_BYTES);
+    if sanitized.is_empty() {
+        "Could not load this image.".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_user_image_attachment(
+    message_id: &str,
+    index: usize,
+    attachment: &ImageAttachmentRef,
+    image_index: usize,
+    offloaded: bool,
+    session: &SessionKey,
+    parent: &WeakEntity<Workbench>,
+    attachment_focus: &BTreeMap<String, FocusHandle>,
+    connection: ConnectionState,
+    tokens: &ResolvedTokens,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::AnyElement {
+    let display_name = user_image_display_name(attachment, image_index);
+    let meta = format_user_image_meta(attachment);
+    let (thumb_w, thumb_h) = fit_aspect_box(
+        attachment.width,
+        attachment.height,
+        AspectBoxBounds {
+            max_width: ATTACHMENT_THUMB_MAX_WIDTH,
+            max_height: ATTACHMENT_THUMB_MAX_HEIGHT,
+            min_width: ATTACHMENT_THUMB_MIN_WIDTH,
+            min_height: ATTACHMENT_THUMB_MIN_HEIGHT,
+            fallback_width: ATTACHMENT_THUMB_DEFAULT_WIDTH,
+            fallback_height: ATTACHMENT_THUMB_DEFAULT_HEIGHT,
+        },
+    );
+    let load_state = parent.upgrade().and_then(|wb| {
+        wb.read(cx)
+            .attachment_image_state(session, &attachment.attachment_id)
+    });
+    maybe_defer_attachment_image_fetch(
+        load_state.as_ref(),
+        connection,
+        session,
+        attachment,
+        parent,
+        window,
+        cx,
+    );
+
+    let focus_handle = attachment_focus.get(&attachment_focus_key(
+        message_id,
+        index,
+        &attachment.attachment_id,
+    ));
+    let media = match load_state {
+        Some(AttachmentLoadState::Ready(image)) => render_user_image_ready_slot(
+            message_id,
+            index,
+            &display_name,
+            image,
+            thumb_w,
+            thumb_h,
+            offloaded,
+            session,
+            attachment,
+            parent,
+            focus_handle,
+            tokens,
+        ),
+        Some(AttachmentLoadState::Loading) => {
+            render_user_image_loading_slot(message_id, index, thumb_w, thumb_h, tokens)
+        }
+        None if connection == ConnectionState::Online => {
+            render_user_image_loading_slot(message_id, index, thumb_w, thumb_h, tokens)
+        }
+        Some(AttachmentLoadState::Failed(error)) => render_user_image_failed_slot(
+            message_id,
+            index,
+            &display_name,
+            sanitized_attachment_error(&error),
+            session,
+            attachment,
+            parent,
+            connection == ConnectionState::Online,
+            tokens,
+        ),
+        None => render_user_image_failed_slot(
+            message_id,
+            index,
+            &display_name,
+            "Host offline. Reconnect to load this image.".to_owned(),
+            session,
+            attachment,
+            parent,
+            false,
+            tokens,
+        ),
+    };
+
+    div()
+        .id(format!("user-attachment-image:{message_id}:{index}"))
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .w(px(ATTACHMENT_TILE_WIDTH))
+        .max_w_full()
+        .min_w_0()
+        .child(media)
+        .child(render_user_image_caption(
+            message_id,
+            index,
+            display_name,
+            meta,
+            offloaded,
+            tokens,
+        ))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_user_image_ready_slot(
+    message_id: &str,
+    index: usize,
+    display_name: &str,
+    image: Arc<gpui_kit::Image>,
+    thumb_w: f32,
+    thumb_h: f32,
+    offloaded: bool,
+    session: &SessionKey,
+    attachment: &ImageAttachmentRef,
+    parent: &WeakEntity<Workbench>,
+    focus_handle: Option<&FocusHandle>,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let preview_parent = parent.clone();
+    let preview_session = session.clone();
+    let preview_attachment = attachment.clone();
+    let return_focus = focus_handle.cloned();
+    let ring = tokens.projected.ring;
+    let mut trigger = BaseButton::new(format!(
+        "user-attachment-image-preview:{message_id}:{index}"
+    ))
+    .accessibility_label(format!("Preview image: {display_name}"))
+    .cursor_pointer()
+    .w(px(thumb_w))
+    .h(px(thumb_h))
+    .min_w(px(ATTACHMENT_ACTION_MIN_HIT_TARGET))
+    .min_h(px(ATTACHMENT_ACTION_MIN_HIT_TARGET))
+    .max_w_full()
+    .rounded_md()
+    .overflow_hidden()
+    .bg(tokens.metis.code_surface)
+    .hover(|style| style.opacity(ATTACHMENT_THUMB_HOVER_OPACITY))
+    .focus_visible(move |style| {
+        let mut style = style;
+        style.box_shadow.get_or_insert_default().push(BoxShadow {
+            color: ring,
+            offset: Point::default(),
+            blur_radius: px(ATTACHMENT_FOCUS_RING_BLUR),
+            spread_radius: px(ATTACHMENT_FOCUS_RING_SPREAD),
+            inset: false,
+        });
+        style
+    })
+    .on_click(move |_, window, cx| {
+        if let Some(wb) = preview_parent.upgrade() {
+            wb.update(cx, |workbench, cx| {
+                workbench.open_image_preview(
+                    preview_session.clone(),
+                    preview_attachment.clone(),
+                    offloaded,
+                    return_focus.clone(),
+                    window,
+                    cx,
+                );
+            });
+        }
+    })
+    .child(
+        img(ImageSource::Image(image))
+            .w_full()
+            .h_full()
+            .object_fit(ObjectFit::Contain),
+    );
+    if let Some(focus) = focus_handle {
+        trigger = trigger.track_focus(focus);
+    }
+    trigger.into_any_element()
+}
+
+fn render_user_image_caption(
+    message_id: &str,
+    index: usize,
+    display_name: String,
+    meta: Option<String>,
+    offloaded: bool,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .w_full()
+        .min_w_0()
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(tokens.metis.metadata_font_size)
+                .text_color(tokens.projected.foreground)
+                .child(Label::new(display_name)),
+        )
+        .children(meta.map(|caption| {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(tokens.metis.metadata_font_size)
+                .text_color(tokens.metis.foreground_secondary)
+                .child(Label::new(caption))
+        }))
+        .when(offloaded, |caption| {
+            caption.child(
+                div()
+                    .id(format!(
+                        "user-attachment-image-offloaded:{message_id}:{index}"
+                    ))
+                    .test_support()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(tokens.metis.metadata_font_size)
+                    .text_color(tokens.metis.foreground_secondary)
+                    .child(Icon::new(IconName::Info).xsmall())
+                    .child(Label::new("Offloaded from context")),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_user_image_loading_slot(
+    message_id: &str,
+    index: usize,
+    thumb_w: f32,
+    thumb_h: f32,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    div()
+        .id(format!(
+            "user-attachment-image-loading:{message_id}:{index}"
+        ))
+        .test_support()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .w(px(thumb_w))
+        .h(px(thumb_h))
+        .max_w_full()
+        .min_w_0()
+        .rounded_md()
+        .bg(tokens.metis.code_surface)
+        .px_2()
+        .py_2()
+        .text_size(tokens.metis.metadata_font_size)
+        .text_color(tokens.metis.foreground_secondary)
+        .child(Spinner::new().xsmall())
+        .child(Label::new("Loading image…"))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_user_image_failed_slot(
+    message_id: &str,
+    index: usize,
+    display_name: &str,
+    message: String,
+    session: &SessionKey,
+    attachment: &ImageAttachmentRef,
+    parent: &WeakEntity<Workbench>,
+    can_retry: bool,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let retry_parent = parent.clone();
+    let retry_session = session.clone();
+    let retry_attachment = attachment.clone();
+    div()
+        .id(format!("user-attachment-image-failed:{message_id}:{index}"))
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .w_full()
+        .max_w_full()
+        .min_w_0()
+        .rounded_md()
+        .bg(tokens.metis.code_surface)
+        .p_2()
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap_1p5()
+                .w_full()
+                .min_w_0()
+                .text_color(tokens.metis.status_info)
+                .child(Icon::new(IconName::TriangleAlert).xsmall())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.projected.foreground)
+                        .child(Label::new(message)),
+                ),
+        )
+        .child(
+            div().flex().items_center().child(
+                Button::new(format!("user-attachment-image-retry:{message_id}:{index}"))
+                    .ghost()
+                    .small()
+                    .label("Retry")
+                    .accessibility_label(format!("Retry loading image: {display_name}"))
+                    .min_h(px(ATTACHMENT_ACTION_MIN_HIT_TARGET))
+                    .min_w(px(ATTACHMENT_ACTION_MIN_HIT_TARGET))
+                    .disabled(!can_retry)
+                    .on_click(move |_, window, cx| {
+                        if let Some(wb) = retry_parent.upgrade() {
+                            wb.update(cx, |workbench, cx| {
+                                workbench.retry_attachment_image(
+                                    &retry_session,
+                                    retry_attachment.clone(),
+                                    cx,
+                                );
+                            });
+                            window.refresh();
+                        }
+                    }),
+            ),
+        )
+        .into_any_element()
+}
+
+fn render_user_file_attachment(
+    message_id: &str,
+    index: usize,
+    file: &FileAttachmentRef,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let display_name = {
+        let sanitized = sanitize_attachment_display_text(&file.name, ATTACHMENT_NAME_MAX_BYTES);
+        if sanitized.is_empty() {
+            "Attached file".to_owned()
+        } else {
+            sanitized
+        }
+    };
+    let size_text = format_byte_size(file.bytes);
+    div()
+        .id(format!("user-attachment-file:{message_id}:{index}"))
+        .test_support()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2p5()
+        .py_1p5()
+        .max_w(px(ATTACHMENT_CARD_MAX_WIDTH))
+        .min_w_0()
+        .rounded_md()
+        .bg(tokens.metis.code_surface)
+        .border_1()
+        .border_color(tokens.metis.border_subtle)
+        .child(
+            div()
+                .flex_none()
+                .text_color(tokens.metis.foreground_secondary)
+                .child(Icon::new(AssetIconName::File).xsmall()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.projected.foreground)
+                        .child(Label::new(display_name)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.metis.foreground_secondary)
+                        .child(Label::new(size_text)),
+                ),
+        )
+        .into_any_element()
 }
 
 fn format_compact_tokens(tokens: i64) -> Option<String> {
@@ -2231,6 +2890,7 @@ mod tests {
         TimelineItem::User {
             id: id.to_owned(),
             text: text.into(),
+            attachments: Vec::new(),
         }
     }
 

@@ -6086,8 +6086,12 @@ fn attachment_real_host_workbench_upload_prompt_projection_limits_and_file_refs(
                 let has_user_with_file = session.items.iter().any(|item| {
                     matches!(
                         item,
-                        TimelineItem::User { id, text }
+                        TimelineItem::User { id, text, attachments: item_attachments }
                             if text.is_empty()
+                                && item_attachments
+                                    == &[super::UserAttachmentProjection::File(
+                                        file_receipt.file.clone(),
+                                    )]
                                 && attachments.get(id).is_some_and(|list| {
                                     list == &[HostUserAttachment::File(file_receipt.file.clone())]
                                 })
@@ -6156,8 +6160,16 @@ fn attachment_real_host_workbench_upload_prompt_projection_limits_and_file_refs(
                 session.items.iter().any(|item| {
                     matches!(
                         item,
-                        TimelineItem::User { id, text }
+                        TimelineItem::User { id, text, attachments: item_attachments }
                             if text.as_ref() == "Inspect tiny png"
+                                && item_attachments.iter().any(|att| matches!(
+                                    att,
+                                    super::UserAttachmentProjection::Image {
+                                        attachment,
+                                        image_index: 0,
+                                        offloaded: false,
+                                    } if attachment.attachment_id == image_receipt.image.attachment_id
+                                ))
                                 && attachments.get(id).is_some_and(|list| {
                                     list.iter().any(|att| matches!(
                                         att,

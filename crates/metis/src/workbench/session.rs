@@ -23,20 +23,24 @@ use std::{
     hash::{BuildHasher as _, Hasher as _},
     path::Path,
     rc::Rc,
+    sync::Arc,
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Decorations, Entity, FocusHandle, Render,
-    ScrollHandle, SharedString, Subscription, Task, WeakEntity, Window,
+    AnyWindowHandle, App, AppContext as _, Context, Decorations, Entity, FocusHandle, Image,
+    ImageFormat, ImageSource, ObjectFit, Render, ScrollHandle, SharedString, Subscription, Task,
+    WeakEntity, Window,
     base::{Disableable as _, StyledExt as _, TestSupportExt as _},
     component::{
-        Placement, ThemeMode, WindowExt as _,
-        button::Button,
+        Icon, IconName, Placement, Sizable as _, ThemeMode, WindowExt as _,
+        button::{Button, ButtonVariants as _},
+        dialog::{Dialog, DialogEntrance, DialogFooter},
         diff::{DiffFile, DiffFileStatus},
         label::Label,
+        spinner::Spinner,
         tree::TreeState,
     },
-    div,
+    div, img,
     prelude::*,
     px,
 };
@@ -60,7 +64,7 @@ pub(super) use host_bridge::{
 };
 use host_projection::{
     HostCommandEntry, HostCommandStatus, HostCompactionEntry, HostCompactionStatus,
-    JobOutputProjection, SessionJobsProjection, UserQuestionProjection,
+    HostUserAttachment, JobOutputProjection, SessionJobsProjection, UserQuestionProjection,
 };
 #[cfg(test)]
 use host_projection::{JobProjectionStatus, UserQuestionLifecycle};
@@ -68,14 +72,17 @@ use jobs_rail::{JobsRailState, JobsReturnFocus};
 pub(super) use local_host::PermissionCatalogState;
 use local_host::{
     ActiveHost, ColdStartTarget, ProjectOpen, SessionRecoveryState, StartupRecoveryState,
+    format_attachment_fetch_error,
 };
 use metis::{
     client::{
-        CatalogModel, CatalogProviderFailure, CommandDescriptor, DiscoveredModel, ModelCatalog,
-        ModelDiscoveryRequest, ModelRoute, ModelSelection, PERMISSION_PRESET_AUTO,
-        PERMISSION_PRESET_CUSTOM, PERMISSION_PRESET_DANGER_FULL_ACCESS, PermissionPresetOption,
-        PermissionSelection, PromptMode, QueuePlacement, SessionQueuedItem, SettingsNamespaceView,
-        SettingsPathOp, UserQuestionOutcome, validate_permission_preset,
+        CatalogModel, CatalogProviderFailure, CommandDescriptor, CommandSubmitAttachment,
+        DiscoveredModel, FileAttachmentRef, ImageAttachmentData, ImageAttachmentRef,
+        ImageLimitsProjection, ModelCatalog, ModelDiscoveryRequest, ModelRoute, ModelSelection,
+        PERMISSION_PRESET_AUTO, PERMISSION_PRESET_CUSTOM, PERMISSION_PRESET_DANGER_FULL_ACCESS,
+        PermissionPresetOption, PermissionSelection, PromptMode, PromptPart, QueuePlacement,
+        SessionQueuedItem, SettingsNamespaceView, SettingsPathOp, UserQuestionOutcome,
+        validate_permission_preset,
     },
     headless::HostMode,
     session_transport::{HostConfigError, LocalHostOwnership},
@@ -149,7 +156,21 @@ const JOBS_ENTRY_ITEM_ID: &str = "jobs-rail-entry";
 const MODELS_ENTRY_ITEM_ID: &str = "models-settings-entry";
 const MODELS_OVERLAY_ID: &str = "models-settings";
 const PERMISSION_MENU_OVERLAY_ID: &str = "permission-preset";
-const PERMISSION_CONFIRM_OVERLAY_ID: &str = "permission-confirm";
+const PERMISSION_CONFIRM_OVERLAY_ID: &str = "permission-confirm-dialog";
+const IMAGE_PREVIEW_OVERLAY_ID: &str = "image-preview-dialog";
+const IMAGE_PREVIEW_DIALOG_WIDTH: f32 = 640.;
+const IMAGE_PREVIEW_DIALOG_MIN_WIDTH: f32 = 320.;
+const IMAGE_PREVIEW_DIALOG_MAX_WIDTH_MARGIN: f32 = 64.;
+const IMAGE_PREVIEW_MEDIA_MAX_HEIGHT: f32 = 420.;
+const IMAGE_PREVIEW_MEDIA_MIN_HEIGHT: f32 = 160.;
+const IMAGE_PREVIEW_MEDIA_VIEWPORT_CHROME: f32 = 260.;
+const IMAGE_PREVIEW_MEDIA_HORIZONTAL_CHROME: f32 = 64.;
+const IMAGE_PREVIEW_FALLBACK_WIDTH: f32 = 360.;
+const IMAGE_PREVIEW_FALLBACK_HEIGHT: f32 = 240.;
+const IMAGE_PREVIEW_ACTION_MIN_HIT_TARGET: f32 = 24.;
+const IMAGE_PREVIEW_MAX_NAME_BYTES: usize = 64;
+const IMAGE_PREVIEW_MAX_ERROR_BYTES: usize = 200;
+const MAX_CACHED_ATTACHMENT_IMAGES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum ConnectionState {
@@ -467,10 +488,59 @@ impl CompactionProjection {
     }
 }
 
+/// UI-facing durable attachment carried by one `TimelineItem::User`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum UserAttachmentProjection {
+    Image {
+        attachment: ImageAttachmentRef,
+        image_index: usize,
+        offloaded: bool,
+    },
+    File(FileAttachmentRef),
+}
+
+impl From<HostUserAttachment> for UserAttachmentProjection {
+    fn from(value: HostUserAttachment) -> Self {
+        match value {
+            HostUserAttachment::Image {
+                attachment,
+                image_index,
+                offloaded,
+            } => Self::Image {
+                attachment,
+                image_index,
+                offloaded,
+            },
+            HostUserAttachment::File(file) => Self::File(file),
+        }
+    }
+}
+
+impl From<&HostUserAttachment> for UserAttachmentProjection {
+    fn from(value: &HostUserAttachment) -> Self {
+        match value {
+            HostUserAttachment::Image {
+                attachment,
+                image_index,
+                offloaded,
+            } => Self::Image {
+                attachment: attachment.clone(),
+                image_index: *image_index,
+                offloaded: *offloaded,
+            },
+            HostUserAttachment::File(file) => Self::File(file.clone()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum TimelineItem {
     #[allow(dead_code)] // Supplied by Host projections.
-    User { id: String, text: SharedText },
+    User {
+        id: String,
+        text: SharedText,
+        attachments: Vec<UserAttachmentProjection>,
+    },
     #[allow(dead_code)] // Supplied by Host projections.
     Model { id: String, markdown: SharedText },
     #[allow(dead_code)] // Supplied by Host projections.
@@ -497,6 +567,8 @@ impl TimelineItem {
 pub(super) struct QueueItemProjection {
     pub(super) id: String,
     pub(super) text: String,
+    pub(super) has_attachments: bool,
+    pub(super) attachment_count: usize,
 }
 
 /// Host-observed queue metadata carried alongside `SessionProjection.queue` so
@@ -516,11 +588,28 @@ impl HostQueueSnapshot {
             observed: false,
             items: queue
                 .iter()
-                .map(|item| SessionQueuedItem {
-                    id: item.id.clone(),
-                    placement: QueuePlacement::Queued,
-                    rpc_id: None,
-                    content: vec![serde_json::json!({ "type": "text", "text": item.text })],
+                .map(|item| {
+                    let non_text_count = if item.has_attachments {
+                        item.attachment_count.max(1)
+                    } else {
+                        item.attachment_count
+                    };
+                    let mut content = Vec::with_capacity(1 + non_text_count);
+                    if !item.text.is_empty() || non_text_count == 0 {
+                        content.push(serde_json::json!({ "type": "text", "text": item.text }));
+                    }
+                    for idx in 0..non_text_count {
+                        content.push(serde_json::json!({
+                            "type": "file",
+                            "attachment": { "attachmentId": format!("preview:{}:{idx}", item.id) }
+                        }));
+                    }
+                    SessionQueuedItem {
+                        id: item.id.clone(),
+                        placement: QueuePlacement::Queued,
+                        rpc_id: None,
+                        content,
+                    }
                 })
                 .collect(),
             paused: false,
@@ -807,6 +896,7 @@ pub(super) struct SessionProjection {
     pub(super) queue: Vec<QueueItemProjection>,
     pub(super) permission: SessionPermissionState,
     pub(super) commands: SessionCommandState,
+    pub(super) image_limits: Option<ImageLimitsProjection>,
     pub(super) models: Rc<Vec<CatalogModel>>,
     pub(super) initial_selection: Option<ModelSelection>,
     pub(super) loading_models: bool,
@@ -990,6 +1080,16 @@ pub(super) enum SessionIntent {
         text: String,
         mode: PromptMode,
     },
+    /// Submit a multi-part prompt (text, staged file receipts, and/or inline images)
+    /// directly to the Host via native `session/prompt` with a caller-owned `request_id`.
+    #[allow(dead_code)] // Dispatched by Composer attachment submission and host bridge tests.
+    SendParts {
+        session: SessionKey,
+        generation: u64,
+        request_id: String,
+        parts: Vec<PromptPart>,
+        mode: PromptMode,
+    },
     /// Edit a still-pending Host queue item via `session/updateQueue`.
     EditQueued {
         session: SessionKey,
@@ -1044,6 +1144,7 @@ pub(super) enum SessionIntent {
     ExecuteSlashCommand {
         session: SessionKey,
         line: String,
+        attachments: Vec<CommandSubmitAttachment>,
     },
     /// Request cancellation of an in-flight slash command by `request_id`.
     CancelSlashCommand {
@@ -1418,6 +1519,42 @@ impl MainViewController {
         self.sync_topology(session, question);
     }
 
+    fn image_preview_changed(
+        &mut self,
+        open: bool,
+        session: Option<&SessionProjection>,
+        question: Option<&UserQuestionProjection>,
+    ) {
+        let intent = if open {
+            while matches!(self.focus.current().scope, FocusScope::Overlay(ref id) if id != IMAGE_PREVIEW_OVERLAY_ID)
+            {
+                let _ = self.focus.escape();
+            }
+            if matches!(
+                self.focus.current().scope,
+                FocusScope::Overlay(ref id) if id == IMAGE_PREVIEW_OVERLAY_ID
+            ) {
+                FocusIntent::Noop
+            } else {
+                self.focus.open_overlay(
+                    IMAGE_PREVIEW_OVERLAY_ID,
+                    Some(IMAGE_PREVIEW_OVERLAY_ID.to_owned()),
+                )
+            }
+        } else if matches!(
+            self.focus.current().scope,
+            FocusScope::Overlay(ref id) if id == IMAGE_PREVIEW_OVERLAY_ID
+        ) {
+            self.focus.escape()
+        } else {
+            FocusIntent::Noop
+        };
+        if intent != FocusIntent::Noop {
+            self.pending_focus = Some(intent);
+        }
+        self.sync_topology(session, question);
+    }
+
     fn has_pending_overlay_close(&self, overlay_id: &str) -> bool {
         matches!(
             &self.pending_focus,
@@ -1505,6 +1642,279 @@ struct ReviewRail {
     review: Entity<DiffReview>,
 }
 
+/// Cache key isolating stored attachment images by Session and `attachment_id`.
+pub(super) type AttachmentCacheKey = (SessionKey, String);
+
+/// Load lifecycle for one authenticated `session/attachment` image preview.
+#[derive(Clone, PartialEq)]
+pub(super) enum AttachmentLoadState {
+    Loading,
+    Ready(Arc<Image>),
+    Failed(String),
+}
+
+impl std::fmt::Debug for AttachmentLoadState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Loading => f.write_str("AttachmentLoadState::Loading"),
+            Self::Ready(image) => f
+                .debug_struct("AttachmentLoadState::Ready")
+                .field("format", &image.format())
+                .field("bytes", &image.bytes().len())
+                .finish(),
+            Self::Failed(message) => f
+                .debug_tuple("AttachmentLoadState::Failed")
+                .field(message)
+                .finish(),
+        }
+    }
+}
+
+/// Strictly allowlist normalized raster formats for authenticated user image attachments.
+/// SVG and arbitrary image codecs are intentionally excluded.
+pub(super) fn attachment_image_format(media_type: &str) -> Option<ImageFormat> {
+    match media_type.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" | "image/jpg" => Some(ImageFormat::Jpeg),
+        "image/webp" => Some(ImageFormat::Webp),
+        "image/gif" => Some(ImageFormat::Gif),
+        _ => None,
+    }
+}
+
+/// Wrap verified `session/attachment` bytes in a renderable `gpui_kit::Image`.
+pub(super) fn decode_attachment_image(data: ImageAttachmentData) -> Result<Arc<Image>, String> {
+    if data.bytes.is_empty() {
+        return Err("Stored image attachment was empty.".to_owned());
+    }
+    let Some(format) = attachment_image_format(&data.attachment.media_type) else {
+        return Err(format!(
+            "Unsupported image attachment format ({}).",
+            bounded_status(data.attachment.media_type)
+        ));
+    };
+    Ok(Arc::new(Image::from_bytes(format, data.bytes)))
+}
+
+/// Memory-bounded LRU cache and in-flight deduplicator for `session/attachment` images.
+pub(super) struct AttachmentImageCache {
+    max_ready: usize,
+    next_generation: u64,
+    entries: BTreeMap<AttachmentCacheKey, AttachmentLoadState>,
+    in_flight: BTreeMap<AttachmentCacheKey, u64>,
+    tasks: BTreeMap<AttachmentCacheKey, Task<()>>,
+    ready_lru: VecDeque<AttachmentCacheKey>,
+    failed_lru: VecDeque<AttachmentCacheKey>,
+}
+
+impl Default for AttachmentImageCache {
+    fn default() -> Self {
+        Self::new(MAX_CACHED_ATTACHMENT_IMAGES)
+    }
+}
+
+impl AttachmentImageCache {
+    pub(super) fn new(max_ready: usize) -> Self {
+        Self {
+            max_ready: max_ready.max(1),
+            next_generation: 0,
+            entries: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
+            tasks: BTreeMap::new(),
+            ready_lru: VecDeque::new(),
+            failed_lru: VecDeque::new(),
+        }
+    }
+
+    pub(super) fn get(
+        &self,
+        session: &SessionKey,
+        attachment_id: &str,
+    ) -> Option<&AttachmentLoadState> {
+        self.entries
+            .get(&(session.clone(), attachment_id.to_owned()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn ready_len(&self) -> usize {
+        self.ready_lru.len()
+    }
+
+    /// Begin a fetch if not already `Loading`, `Ready`, or (when `!force_retry`) `Failed`.
+    /// Returns a fresh generation token when the caller should dispatch `session/attachment`.
+    pub(super) fn begin_request(
+        &mut self,
+        key: AttachmentCacheKey,
+        force_retry: bool,
+    ) -> Option<u64> {
+        match self.entries.get(&key) {
+            Some(AttachmentLoadState::Loading) => return None,
+            Some(AttachmentLoadState::Ready(_)) => {
+                Self::touch_deque(&mut self.ready_lru, &key);
+                return None;
+            }
+            Some(AttachmentLoadState::Failed(_)) if !force_retry => return None,
+            Some(AttachmentLoadState::Failed(_)) => {
+                Self::remove_from_deque(&mut self.failed_lru, &key);
+            }
+            None => {}
+        }
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        let generation = self.next_generation;
+        self.in_flight.insert(key.clone(), generation);
+        self.entries.insert(key, AttachmentLoadState::Loading);
+        Some(generation)
+    }
+
+    pub(super) fn set_task(&mut self, key: AttachmentCacheKey, generation: u64, task: Task<()>) {
+        if self.in_flight.get(&key) == Some(&generation) {
+            self.tasks.insert(key, task);
+        }
+    }
+
+    /// Settle one in-flight fetch if its `generation` is still current.
+    pub(super) fn finish_load(
+        &mut self,
+        key: &AttachmentCacheKey,
+        generation: u64,
+        outcome: Result<Arc<Image>, String>,
+    ) -> bool {
+        if self.in_flight.get(key) != Some(&generation) {
+            return false;
+        }
+        self.in_flight.remove(key);
+        self.tasks.remove(key);
+        match outcome {
+            Ok(image) => {
+                Self::remove_from_deque(&mut self.failed_lru, key);
+                self.entries
+                    .insert(key.clone(), AttachmentLoadState::Ready(image));
+                Self::touch_deque(&mut self.ready_lru, key);
+                self.evict_ready();
+            }
+            Err(error) => {
+                Self::remove_from_deque(&mut self.ready_lru, key);
+                self.entries.insert(
+                    key.clone(),
+                    AttachmentLoadState::Failed(bounded_status(error).to_string()),
+                );
+                Self::touch_deque(&mut self.failed_lru, key);
+                self.evict_failed();
+            }
+        }
+        true
+    }
+
+    /// Record an immediate failure without spawning a background fetch (e.g. Host offline).
+    pub(super) fn set_failed_immediate(&mut self, key: AttachmentCacheKey, message: String) {
+        self.in_flight.remove(&key);
+        self.tasks.remove(&key);
+        Self::remove_from_deque(&mut self.ready_lru, &key);
+        Self::touch_deque(&mut self.failed_lru, &key);
+        self.entries.insert(
+            key,
+            AttachmentLoadState::Failed(bounded_status(message).to_string()),
+        );
+        self.evict_failed();
+    }
+
+    #[cfg(any(test, feature = "design-probe"))]
+    #[cfg_attr(feature = "design-probe", allow(dead_code))]
+    pub(super) fn set_state_for_test(
+        &mut self,
+        key: AttachmentCacheKey,
+        state: AttachmentLoadState,
+    ) {
+        self.in_flight.remove(&key);
+        self.tasks.remove(&key);
+        Self::remove_from_deque(&mut self.ready_lru, &key);
+        Self::remove_from_deque(&mut self.failed_lru, &key);
+        match &state {
+            AttachmentLoadState::Loading => {}
+            AttachmentLoadState::Ready(_) => {
+                self.ready_lru.push_back(key.clone());
+            }
+            AttachmentLoadState::Failed(_) => {
+                self.failed_lru.push_back(key.clone());
+            }
+        }
+        self.entries.insert(key, state);
+        self.evict_ready();
+        self.evict_failed();
+    }
+
+    fn touch_deque(deque: &mut VecDeque<AttachmentCacheKey>, key: &AttachmentCacheKey) {
+        Self::remove_from_deque(deque, key);
+        deque.push_back(key.clone());
+    }
+
+    fn remove_from_deque(deque: &mut VecDeque<AttachmentCacheKey>, key: &AttachmentCacheKey) {
+        if let Some(pos) = deque.iter().position(|existing| existing == key) {
+            deque.remove(pos);
+        }
+    }
+
+    fn evict_ready(&mut self) {
+        while self.ready_lru.len() > self.max_ready {
+            if let Some(evicted) = self.ready_lru.pop_front()
+                && matches!(
+                    self.entries.get(&evicted),
+                    Some(AttachmentLoadState::Ready(_))
+                )
+            {
+                self.entries.remove(&evicted);
+            }
+        }
+    }
+
+    /// Drop cached images, LRU bookkeeping, and in-flight fetch tasks for closed Sessions.
+    pub(super) fn prune(&mut self, live: &std::collections::BTreeSet<SessionKey>) {
+        self.entries
+            .retain(|(session, _), _| live.contains(session));
+        self.in_flight
+            .retain(|(session, _), _| live.contains(session));
+        self.tasks.retain(|(session, _), _| live.contains(session));
+        self.ready_lru.retain(|(session, _)| live.contains(session));
+        self.failed_lru
+            .retain(|(session, _)| live.contains(session));
+    }
+
+    /// Drop all cached entries and in-flight fetch tasks when no Sessions remain.
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.in_flight.clear();
+        self.tasks.clear();
+        self.ready_lru.clear();
+        self.failed_lru.clear();
+    }
+
+    fn evict_failed(&mut self) {
+        while self.failed_lru.len() > self.max_ready {
+            if let Some(evicted) = self.failed_lru.pop_front()
+                && matches!(
+                    self.entries.get(&evicted),
+                    Some(AttachmentLoadState::Failed(_))
+                )
+            {
+                self.entries.remove(&evicted);
+            }
+        }
+    }
+}
+
+/// Active Layer-4 centered image preview Dialog state.
+#[derive(Clone)]
+pub(super) struct ActiveImagePreview {
+    pub(super) session: SessionKey,
+    pub(super) attachment: ImageAttachmentRef,
+    pub(super) offloaded: bool,
+    pub(super) return_focus: Option<FocusHandle>,
+}
+
+#[cfg(test)]
+pub(super) type TestAttachmentImageFetchHandler =
+    Rc<dyn Fn(&SessionKey, &ImageAttachmentRef, bool) -> Option<AttachmentLoadState>>;
+
 pub(crate) struct Workbench {
     theme: ThemeController,
     projection: WorkbenchProjection,
@@ -1526,8 +1936,13 @@ pub(crate) struct Workbench {
     permission_confirm_acknowledged: bool,
     permission_confirm_dialog_seq: u64,
     active_permission_dialog_seq: Option<u64>,
+    active_image_preview: Option<ActiveImagePreview>,
+    image_preview_dialog_seq: u64,
+    active_image_preview_dialog_seq: Option<u64>,
     #[cfg(any(test, feature = "design-probe"))]
     models_settings_backend_override: Option<Rc<dyn ModelsSettingsBackend>>,
+    #[cfg(test)]
+    attachment_image_fetch_override: Option<TestAttachmentImageFetchHandler>,
     #[cfg(test)]
     permission_catalog_retry_override: Option<Rc<dyn Fn()>>,
     #[cfg(test)]
@@ -1580,6 +1995,9 @@ pub(crate) struct Workbench {
     /// callers using `take_session_slash_command_completions` never race with
     /// background bridge draining.
     recent_slash_command_completions: RefCell<BTreeMap<SessionKey, VecDeque<CommandCompletion>>>,
+    /// Memory-bounded LRU cache and in-flight deduplicator for user-message image
+    /// attachments fetched via authenticated `session/attachment`.
+    attachment_images: AttachmentImageCache,
     quit_subscription: Option<Subscription>,
     close_subscription: Option<Subscription>,
 }
@@ -1661,8 +2079,13 @@ impl Workbench {
             permission_confirm_acknowledged: false,
             permission_confirm_dialog_seq: 0,
             active_permission_dialog_seq: None,
+            active_image_preview: None,
+            image_preview_dialog_seq: 0,
+            active_image_preview_dialog_seq: None,
             #[cfg(any(test, feature = "design-probe"))]
             models_settings_backend_override: None,
+            #[cfg(test)]
+            attachment_image_fetch_override: None,
             #[cfg(test)]
             permission_catalog_retry_override: None,
             #[cfg(test)]
@@ -1704,6 +2127,7 @@ impl Workbench {
             pending_catalog_select: None,
             stopping: BTreeMap::new(),
             recent_slash_command_completions: RefCell::new(BTreeMap::new()),
+            attachment_images: AttachmentImageCache::default(),
             quit_subscription: None,
             close_subscription: None,
         }
@@ -2840,6 +3264,7 @@ impl Workbench {
     /// closed when the permission catalog is unavailable so high-risk commands
     /// can never bypass explicit confirmation; all other slash commands dispatch
     /// via `SessionIntent::ExecuteSlashCommand` independently of model selection.
+    #[cfg(test)]
     pub(super) fn dispatch_slash_command(
         &mut self,
         key: &SessionKey,
@@ -2848,10 +3273,34 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> EffectResult {
+        self.dispatch_slash_command_with_attachments(
+            key,
+            line,
+            Vec::new(),
+            return_focus,
+            window,
+            cx,
+        )
+    }
+
+    /// UI entry point for submitting a slash command line with optional staged
+    /// attachments via `SessionIntent::ExecuteSlashCommand`.
+    pub(super) fn dispatch_slash_command_with_attachments(
+        &mut self,
+        key: &SessionKey,
+        line: String,
+        attachments: Vec<CommandSubmitAttachment>,
+        return_focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
         if line.trim().is_empty() {
             return EffectResult::Unavailable;
         }
         if let Some(preset) = parse_risky_permission_slash_command(&line) {
+            if !attachments.is_empty() {
+                return EffectResult::Unavailable;
+            }
             let Some(mut session) = self.projection.session(key).cloned() else {
                 return EffectResult::Unavailable;
             };
@@ -2885,6 +3334,7 @@ impl Workbench {
         let result = (self.effects.borrow_mut())(SessionIntent::ExecuteSlashCommand {
             session: key.clone(),
             line,
+            attachments,
         });
         if self.host.is_some() {
             self.sync_session_commands_from_host(key, cx);
@@ -2893,6 +3343,314 @@ impl Workbench {
             cx.notify();
         }
         result
+    }
+
+    /// Submit a multi-part prompt (text, staged file receipts, and/or inline images)
+    /// through the shared `SessionIntent::SendParts` effect boundary.
+    #[allow(dead_code)] // Consumed by Composer attachment submission and tests.
+    pub(super) fn dispatch_prompt_parts(
+        &mut self,
+        key: &SessionKey,
+        generation: u64,
+        request_id: String,
+        parts: Vec<PromptPart>,
+        mode: PromptMode,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
+        let result = (self.effects.borrow_mut())(SessionIntent::SendParts {
+            session: key.clone(),
+            generation,
+            request_id,
+            parts,
+            mode,
+        });
+        if result == EffectResult::PromptSubmitted {
+            cx.notify();
+        }
+        result
+    }
+
+    /// Look up the cached load state of one user-message image attachment.
+    pub(super) fn attachment_image_state(
+        &self,
+        session: &SessionKey,
+        attachment_id: &str,
+    ) -> Option<AttachmentLoadState> {
+        self.attachment_images.get(session, attachment_id).cloned()
+    }
+
+    /// Request one stored image attachment via authenticated `session/attachment`,
+    /// deduplicating in-flight requests and reusing cached images.
+    pub(super) fn request_attachment_image(
+        &mut self,
+        session: &SessionKey,
+        attachment: ImageAttachmentRef,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_attachment_image(session, attachment, false, cx);
+    }
+
+    /// Retry loading a failed or uncached stored image attachment via `session/attachment`.
+    pub(super) fn retry_attachment_image(
+        &mut self,
+        session: &SessionKey,
+        attachment: ImageAttachmentRef,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_attachment_image(session, attachment, true, cx);
+    }
+
+    fn notify_attachment_image_changed(
+        &self,
+        session: &SessionKey,
+        attachment_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(timeline) = &self.timeline {
+            timeline.update(cx, |timeline, cx| {
+                timeline.notify_attachment_image_changed(session, attachment_id, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn load_attachment_image(
+        &mut self,
+        session: &SessionKey,
+        attachment: ImageAttachmentRef,
+        force_retry: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (session.clone(), attachment.attachment_id.clone());
+        #[cfg(test)]
+        if let Some(handler) = self.attachment_image_fetch_override.clone() {
+            if let Some(next_state) = handler(session, &attachment, force_retry) {
+                self.attachment_images.set_state_for_test(key, next_state);
+                self.notify_attachment_image_changed(session, &attachment.attachment_id, cx);
+            }
+            return;
+        }
+        if self.host.is_none() {
+            if force_retry
+                || self
+                    .attachment_images
+                    .get(session, &attachment.attachment_id)
+                    .is_none()
+            {
+                self.attachment_images.set_failed_immediate(
+                    key,
+                    "Could not load this image while the Host is offline. Reconnect and try again."
+                        .to_owned(),
+                );
+                self.notify_attachment_image_changed(session, &attachment.attachment_id, cx);
+            }
+            return;
+        }
+        let Some(generation) = self
+            .attachment_images
+            .begin_request(key.clone(), force_retry)
+        else {
+            return;
+        };
+        let attachment_id = attachment.attachment_id.clone();
+        self.notify_attachment_image_changed(session, &attachment_id, cx);
+        let fetch_task = self.fetch_session_attachment(session.session_id.clone(), attachment, cx);
+        let task_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let outcome = match fetch_task.await {
+                Ok(data) => decode_attachment_image(data),
+                Err(error) => Err(format_attachment_fetch_error(&error)),
+            };
+            let _ = this.update(cx, |workbench, cx| {
+                if workbench
+                    .attachment_images
+                    .finish_load(&task_key, generation, outcome)
+                {
+                    workbench.notify_attachment_image_changed(&task_key.0, &task_key.1, cx);
+                    if workbench
+                        .active_image_preview
+                        .as_ref()
+                        .is_some_and(|preview| {
+                            preview.session == task_key.0
+                                && preview.attachment.attachment_id == task_key.1
+                        })
+                    {
+                        let _ = workbench.window_handle.update(cx, |_, window, _| {
+                            window.refresh();
+                        });
+                    }
+                }
+            });
+        });
+        self.attachment_images.set_task(key, generation, task);
+    }
+
+    #[cfg(any(test, feature = "design-probe"))]
+    #[cfg_attr(feature = "design-probe", allow(dead_code))]
+    pub(in crate::workbench::session) fn set_attachment_image_state_for_test(
+        &mut self,
+        session: &SessionKey,
+        attachment_id: impl Into<String>,
+        state: AttachmentLoadState,
+        cx: &mut Context<Self>,
+    ) {
+        let attachment_id = attachment_id.into();
+        self.attachment_images
+            .set_state_for_test((session.clone(), attachment_id.clone()), state);
+        self.notify_attachment_image_changed(session, &attachment_id, cx);
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn set_attachment_image_fetch_for_test(
+        &mut self,
+        handler: Option<TestAttachmentImageFetchHandler>,
+    ) {
+        self.attachment_image_fetch_override = handler;
+    }
+
+    pub(super) fn active_image_preview(&self) -> Option<&ActiveImagePreview> {
+        self.active_image_preview.as_ref()
+    }
+
+    pub(super) const fn active_image_preview_dialog_seq(&self) -> Option<u64> {
+        self.active_image_preview_dialog_seq
+    }
+
+    pub(super) fn clear_active_image_preview_dialog_seq(&mut self, seq: u64) {
+        if self.active_image_preview_dialog_seq == Some(seq) {
+            self.active_image_preview_dialog_seq = None;
+        }
+    }
+
+    const fn has_any_active_dialog(&self) -> bool {
+        self.pending_permission_confirmation.is_some()
+            || self.active_permission_dialog_seq.is_some()
+            || self.active_image_preview.is_some()
+            || self.active_image_preview_dialog_seq.is_some()
+    }
+
+    /// Open the centered Layer-4 image preview `Dialog` for a user message image attachment.
+    pub(super) fn open_image_preview(
+        &mut self,
+        session: SessionKey,
+        attachment: ImageAttachmentRef,
+        offloaded: bool,
+        return_focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current) = self.active_session_projection() else {
+            return;
+        };
+        if current.key != session {
+            return;
+        }
+        if self
+            .attachment_image_state(&session, &attachment.attachment_id)
+            .is_none()
+            && current.connection == ConnectionState::Online
+        {
+            self.request_attachment_image(&session, attachment.clone(), cx);
+        }
+        // Clear any pending permission confirmation cleanly before opening the
+        // image preview Dialog so the two Layer-4 dialogs stay mutually exclusive.
+        self.clear_pending_permission_confirmation(false, window, cx);
+        if let Some(controller) = &mut self.controller {
+            controller.clear_pending_overlay_close(PERMISSION_CONFIRM_OVERLAY_ID);
+        }
+        self.image_preview_dialog_seq = self.image_preview_dialog_seq.wrapping_add(1);
+        let seq = self.image_preview_dialog_seq;
+        // Replace any superseded or stale Dialog before opening the new one so
+        // its `on_close` hook ignores the cleared sequence number.
+        let _ = self.active_image_preview_dialog_seq.take();
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+        if let Some(focus) = return_focus.as_ref() {
+            focus.focus(window, cx);
+        }
+        self.active_image_preview = Some(ActiveImagePreview {
+            session,
+            attachment,
+            offloaded,
+            return_focus,
+        });
+        self.active_image_preview_dialog_seq = Some(seq);
+        let question = self.current_user_question();
+        if let Some(controller) = &mut self.controller {
+            controller.image_preview_changed(true, Some(&current), question.as_ref());
+        }
+        let workbench = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            build_image_preview_dialog(dialog, workbench.clone(), seq, window, cx)
+        });
+        cx.notify();
+    }
+
+    /// Close the centered Layer-4 image preview `Dialog` and restore focus when requested.
+    pub(super) fn close_image_preview(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = self.active_image_preview.take();
+        self.close_image_preview_dialog_window(window, cx);
+        let Some(preview) = preview else {
+            return;
+        };
+        let current = self.current_projection().cloned();
+        let question = self.current_user_question();
+        if let Some(controller) = &mut self.controller {
+            controller.image_preview_changed(false, current.as_ref(), question.as_ref());
+        }
+        if restore_focus && !self.has_any_active_dialog() {
+            if let Some(focus) = preview.return_focus.as_ref() {
+                if let Some(controller) = &mut self.controller {
+                    controller.clear_pending_overlay_close(IMAGE_PREVIEW_OVERLAY_ID);
+                }
+                focus.focus(window, cx);
+            } else {
+                self.apply_pending_focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_image_preview_dialog_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_image_preview_dialog_seq.take().is_some()
+            && !self.has_any_active_dialog()
+            && window.has_active_dialog(cx)
+        {
+            window.close_dialog(cx);
+        }
+    }
+
+    fn sync_image_preview_dialog_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_image_preview.is_none() {
+            self.close_image_preview_dialog_window(window, cx);
+        }
+    }
+
+    /// Fail-closed cleanup when switching Sessions or closing the Session that owns
+    /// the open image preview Dialog.
+    fn reconcile_active_image_preview(&mut self) -> bool {
+        let Some(preview) = self.active_image_preview.as_ref() else {
+            return false;
+        };
+        let still_valid = self
+            .active_session_projection()
+            .is_some_and(|session| session.key == preview.session);
+        if still_valid {
+            return false;
+        }
+        self.active_image_preview = None;
+        let current = self.current_projection().cloned();
+        let question = self.current_user_question();
+        if let Some(controller) = &mut self.controller {
+            controller.image_preview_changed(false, current.as_ref(), question.as_ref());
+        }
+        true
     }
 
     /// UI entry point for cancelling an in-flight slash command by `request_id`.
@@ -3074,12 +3832,24 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Clear any active image preview state cleanly before opening the permission
+        // confirmation Dialog so its `on_close` hook ignores the cleared sequence number.
+        let _ = self.active_image_preview_dialog_seq.take();
+        if self.active_image_preview.take().is_some() {
+            let current = self.current_projection().cloned();
+            let question = self.current_user_question();
+            if let Some(controller) = &mut self.controller {
+                controller.image_preview_changed(false, current.as_ref(), question.as_ref());
+                controller.clear_pending_overlay_close(IMAGE_PREVIEW_OVERLAY_ID);
+            }
+        }
         self.permission_confirm_acknowledged = false;
         self.permission_confirm_dialog_seq = self.permission_confirm_dialog_seq.wrapping_add(1);
         let seq = self.permission_confirm_dialog_seq;
-        // Replace any superseded confirmation dialog before opening the new one so
+        // Replace any superseded or stale Dialog before opening the new one so
         // its `on_close` hook does not cancel the newly recorded pending state.
-        if self.active_permission_dialog_seq.take().is_some() && window.has_active_dialog(cx) {
+        let _ = self.active_permission_dialog_seq.take();
+        if window.has_active_dialog(cx) {
             window.close_dialog(cx);
         }
         self.active_permission_dialog_seq = Some(seq);
@@ -3097,7 +3867,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_permission_dialog_seq.take().is_some() && window.has_active_dialog(cx) {
+        if self.active_permission_dialog_seq.take().is_some()
+            && !self.has_any_active_dialog()
+            && window.has_active_dialog(cx)
+        {
             window.close_dialog(cx);
         }
     }
@@ -3273,8 +4046,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.permission_confirm_acknowledged = false;
+        let pending = self.pending_permission_confirmation.take();
         self.close_permission_confirm_dialog_window(window, cx);
-        let Some(pending) = self.pending_permission_confirmation.take() else {
+        let Some(pending) = pending else {
             return;
         };
         if let Some(line) = pending.submitted_slash_line
@@ -3289,7 +4063,7 @@ impl Workbench {
         if let Some(controller) = &mut self.controller {
             controller.permission_confirm_changed(false, None, current.as_ref(), question.as_ref());
         }
-        if restore_focus {
+        if restore_focus && !self.has_any_active_dialog() {
             if let Some(focus) = pending.return_focus.as_ref() {
                 focus.focus(window, cx);
             } else {
@@ -3682,6 +4456,8 @@ impl Workbench {
                 .map(|item| QueueItemProjection {
                     id: item.id.clone(),
                     text: item.text(),
+                    has_attachments: item.has_non_text_parts(),
+                    attachment_count: item.non_text_part_count(),
                 })
                 .collect();
         }
@@ -3710,6 +4486,8 @@ impl Workbench {
         }
         let _ = self.reconcile_pending_permission_confirmation();
         self.sync_permission_confirm_dialog_window(window, cx);
+        let _ = self.reconcile_active_image_preview();
+        self.sync_image_preview_dialog_window(window, cx);
         self.active_session_lru.touch(&projection.key.session_id);
         self.replace_review_rail_source(&projection, cx);
         self.retarget_jobs_rail(&projection.key, cx);
@@ -4131,6 +4909,8 @@ impl Workbench {
         self.cancel_project_auto_selection();
         let _ = self.reconcile_pending_permission_confirmation();
         self.sync_permission_confirm_dialog_window(window, cx);
+        let _ = self.reconcile_active_image_preview();
+        self.sync_image_preview_dialog_window(window, cx);
         if let Some(projection) = self.active_session_projection() {
             self.retarget_jobs_rail(&projection.key, cx);
             let question = self.active_user_question_for(&projection.key);
@@ -4522,8 +5302,11 @@ impl Workbench {
         }
         let _ = self.reconcile_pending_permission_confirmation();
         self.sync_permission_confirm_dialog_window(window, cx);
+        let _ = self.reconcile_active_image_preview();
+        self.sync_image_preview_dialog_window(window, cx);
         if navigation_changed {
             if empty {
+                self.attachment_images.clear();
                 self.navigation.update(cx, |navigation, cx| {
                     navigation.replace_projection(&self.projection, None, false, cx);
                 });
@@ -4534,6 +5317,7 @@ impl Workbench {
                     .iter()
                     .map(|session| session.key.clone())
                     .collect::<BTreeSet<_>>();
+                self.attachment_images.prune(&live);
                 if let Some(timeline) = &self.timeline {
                     timeline.update(cx, |timeline, _| timeline.prune(&live));
                 }
@@ -4783,9 +5567,7 @@ impl Render for Workbench {
             });
         if close_stale_permission_dialog || has_stale_permission_focus {
             cx.defer_in(window, move |this, window, cx| {
-                if this.pending_permission_confirmation.is_none()
-                    && this.active_permission_dialog_seq.is_none()
-                {
+                if !this.has_any_active_dialog() {
                     let closed_dialog =
                         if close_stale_permission_dialog && window.has_active_dialog(cx) {
                             window.close_dialog(cx);
@@ -4797,6 +5579,30 @@ impl Render for Workbench {
                         this.apply_pending_focus(window, cx);
                     } else if let Some(controller) = &mut this.controller {
                         controller.clear_pending_overlay_close(PERMISSION_CONFIRM_OVERLAY_ID);
+                    }
+                }
+            });
+        }
+        let close_stale_image_preview_dialog = self.active_image_preview.is_none()
+            && self.active_image_preview_dialog_seq.take().is_some();
+        let has_stale_image_preview_focus = self.active_image_preview.is_none()
+            && self.controller.as_ref().is_some_and(|controller| {
+                controller.has_pending_overlay_close(IMAGE_PREVIEW_OVERLAY_ID)
+            });
+        if close_stale_image_preview_dialog || has_stale_image_preview_focus {
+            cx.defer_in(window, move |this, window, cx| {
+                if !this.has_any_active_dialog() {
+                    let closed_dialog =
+                        if close_stale_image_preview_dialog && window.has_active_dialog(cx) {
+                            window.close_dialog(cx);
+                            true
+                        } else {
+                            false
+                        };
+                    if closed_dialog && !this.shell_input_is_focused(window, cx) {
+                        this.apply_pending_focus(window, cx);
+                    } else if let Some(controller) = &mut this.controller {
+                        controller.clear_pending_overlay_close(IMAGE_PREVIEW_OVERLAY_ID);
                     }
                 }
             });
@@ -4907,6 +5713,7 @@ impl Render for Workbench {
                         || !this.has_companion_rail()
                         || this.models_settings_panel.is_some()
                         || this.pending_permission_confirmation.is_some()
+                        || this.active_image_preview.is_some()
                     {
                         return;
                     }
@@ -5190,6 +5997,428 @@ impl Render for Workbench {
                     }),
             )
     }
+}
+
+pub(super) fn format_byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes < KIB {
+        format!("{bytes} B")
+    } else if bytes < MIB {
+        if bytes.is_multiple_of(KIB) {
+            format!("{} KB", bytes / KIB)
+        } else {
+            let tenths = (bytes * 10 + KIB / 2) / KIB;
+            format!("{}.{} KB", tenths / 10, tenths % 10)
+        }
+    } else if bytes.is_multiple_of(MIB) {
+        format!("{} MB", bytes / MIB)
+    } else {
+        let tenths = bytes.saturating_mul(10).saturating_add(MIB / 2) / MIB;
+        format!("{}.{} MB", tenths / 10, tenths % 10)
+    }
+}
+
+pub(super) fn sanitize_attachment_display_text(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control() && !is_bidi_or_format_control(*ch))
+        .collect();
+    composer::sanitize_single_line(&cleaned, max_bytes)
+}
+
+fn is_bidi_or_format_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct AspectBoxBounds {
+    pub(super) max_width: f32,
+    pub(super) max_height: f32,
+    pub(super) min_width: f32,
+    pub(super) min_height: f32,
+    pub(super) fallback_width: f32,
+    pub(super) fallback_height: f32,
+}
+
+#[allow(clippy::cast_possible_truncation)]
+pub(super) fn fit_aspect_box(width: u32, height: u32, bounds: AspectBoxBounds) -> (f32, f32) {
+    if width == 0 || height == 0 {
+        return (
+            bounds
+                .fallback_width
+                .min(bounds.max_width)
+                .max(bounds.min_width.min(bounds.max_width)),
+            bounds
+                .fallback_height
+                .min(bounds.max_height)
+                .max(bounds.min_height.min(bounds.max_height)),
+        );
+    }
+    let w = f64::from(width);
+    let h = f64::from(height);
+    let max_w = f64::from(bounds.max_width);
+    let max_h = f64::from(bounds.max_height);
+    let min_w = f64::from(bounds.min_width).min(max_w);
+    let min_h = f64::from(bounds.min_height).min(max_h);
+    let scale = (max_w / w).min(max_h / h).min(1.);
+    let fitted_w = (w * scale).clamp(min_w, max_w) as f32;
+    let fitted_h = (h * scale).clamp(min_h, max_h) as f32;
+    (fitted_w, fitted_h)
+}
+
+fn format_image_meta_caption(attachment: &ImageAttachmentRef) -> Option<String> {
+    let dims = (attachment.width > 0 && attachment.height > 0)
+        .then(|| format!("{}×{}", attachment.width, attachment.height));
+    let size = (attachment.bytes > 0).then(|| format_byte_size(attachment.bytes));
+    match (dims, size) {
+        (Some(dims), Some(size)) => Some(format!("{dims} · {size}")),
+        (Some(dims), None) => Some(dims),
+        (None, Some(size)) => Some(size),
+        (None, None) => None,
+    }
+}
+
+fn image_preview_display_name(attachment: &ImageAttachmentRef) -> String {
+    let sanitized = attachment.name.as_deref().map_or_else(String::new, |name| {
+        sanitize_attachment_display_text(name, IMAGE_PREVIEW_MAX_NAME_BYTES)
+    });
+    if sanitized.is_empty() {
+        "Image attachment".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+fn render_image_preview_header(
+    preview: &ActiveImagePreview,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let display_name = image_preview_display_name(&preview.attachment);
+    let meta_caption = format_image_meta_caption(&preview.attachment);
+    div()
+        .id("image-preview-header")
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .w_full()
+        .min_w_0()
+        .child(
+            div()
+                .id("image-preview-title")
+                .test_support()
+                .min_w_0()
+                .truncate()
+                .text_color(tokens.projected.foreground)
+                .child(Label::new(display_name)),
+        )
+        .when(meta_caption.is_some() || preview.offloaded, |header| {
+            header.child(
+                div()
+                    .id("image-preview-meta")
+                    .test_support()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .text_size(tokens.metis.metadata_font_size)
+                    .text_color(tokens.metis.foreground_secondary)
+                    .children(meta_caption.map(Label::new))
+                    .when(preview.offloaded, |row| {
+                        row.child(
+                            div()
+                                .id("image-preview-offloaded")
+                                .test_support()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(tokens.metis.code_surface)
+                                .border_1()
+                                .border_color(tokens.metis.border_subtle)
+                                .text_size(tokens.metis.metadata_font_size)
+                                .text_color(tokens.metis.foreground_secondary)
+                                .child(Icon::new(IconName::Info).xsmall())
+                                .child(Label::new("Offloaded from context")),
+                        )
+                    }),
+            )
+        })
+        .into_any_element()
+}
+
+fn build_image_preview_dialog(
+    dialog: Dialog,
+    workbench: WeakEntity<Workbench>,
+    seq: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Dialog {
+    let viewport = window.viewport_size();
+    let dialog_width = (f32::from(viewport.width) - IMAGE_PREVIEW_DIALOG_MAX_WIDTH_MARGIN)
+        .clamp(IMAGE_PREVIEW_DIALOG_MIN_WIDTH, IMAGE_PREVIEW_DIALOG_WIDTH);
+    let max_media_height = (f32::from(viewport.height) - IMAGE_PREVIEW_MEDIA_VIEWPORT_CHROME)
+        .clamp(
+            IMAGE_PREVIEW_MEDIA_MIN_HEIGHT,
+            IMAGE_PREVIEW_MEDIA_MAX_HEIGHT,
+        );
+    let max_media_width =
+        (dialog_width - IMAGE_PREVIEW_MEDIA_HORIZONTAL_CHROME).max(IMAGE_PREVIEW_MEDIA_MIN_HEIGHT);
+
+    let snapshot = workbench.upgrade().and_then(|wb| {
+        let view = wb.read(cx);
+        if view.active_image_preview_dialog_seq() != Some(seq) {
+            return None;
+        }
+        let preview = view.active_image_preview()?.clone();
+        let load_state =
+            view.attachment_image_state(&preview.session, &preview.attachment.attachment_id);
+        let online = view
+            .active_session_projection()
+            .is_some_and(|session| session.connection == ConnectionState::Online);
+        let tokens = view.tokens();
+        Some((preview, load_state, online, tokens))
+    });
+
+    let Some((preview, load_state, online, tokens)) = snapshot else {
+        return dialog
+            .centered()
+            .w(px(dialog_width))
+            .entrance(DialogEntrance::None)
+            .overlay(true)
+            .overlay_closable(true)
+            .keyboard(true);
+    };
+
+    let header = render_image_preview_header(&preview, &tokens);
+    let body = render_image_preview_body(
+        &preview,
+        load_state,
+        online,
+        max_media_width,
+        max_media_height,
+        &tokens,
+        workbench.clone(),
+    );
+
+    let wb_close_btn = workbench.clone();
+    let footer = DialogFooter::new().child(
+        Button::new("image-preview-close")
+            .ghost()
+            .label("Close")
+            .min_h(px(IMAGE_PREVIEW_ACTION_MIN_HIT_TARGET))
+            .min_w(px(IMAGE_PREVIEW_ACTION_MIN_HIT_TARGET))
+            .on_click(move |_, window, cx| {
+                if let Some(wb) = wb_close_btn.upgrade() {
+                    wb.update(cx, |this, cx| {
+                        if this.active_image_preview_dialog_seq() == Some(seq) {
+                            this.close_image_preview(true, window, cx);
+                        }
+                    });
+                }
+            }),
+    );
+
+    let wb_on_close = workbench;
+    dialog
+        .centered()
+        .w(px(dialog_width))
+        .entrance(DialogEntrance::None)
+        .overlay(true)
+        .overlay_closable(true)
+        .keyboard(true)
+        .close_button(true)
+        .title(header)
+        .child(body)
+        .footer(footer)
+        .on_close(move |_, window, cx| {
+            if let Some(wb) = wb_on_close.upgrade() {
+                wb.update(cx, |this, cx| {
+                    if this.active_image_preview_dialog_seq() == Some(seq) {
+                        // Escape / backdrop / close icon already closes the Dialog; clear seq
+                        // first so close_image_preview does not invoke `window.close_dialog` twice.
+                        this.clear_active_image_preview_dialog_seq(seq);
+                        this.close_image_preview(true, window, cx);
+                    }
+                });
+            }
+        })
+}
+
+fn render_image_preview_body(
+    preview: &ActiveImagePreview,
+    load_state: Option<AttachmentLoadState>,
+    online: bool,
+    max_media_width: f32,
+    max_media_height: f32,
+    tokens: &ResolvedTokens,
+    workbench: WeakEntity<Workbench>,
+) -> gpui_kit::AnyElement {
+    let mut frame = div()
+        .id("image-preview-body")
+        .test_support()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .w_full()
+        .min_w_0()
+        .min_h(px(IMAGE_PREVIEW_MEDIA_MIN_HEIGHT))
+        .max_h(px(max_media_height))
+        .rounded_md()
+        .bg(tokens.metis.code_surface)
+        .overflow_hidden()
+        .p_2();
+
+    match load_state {
+        Some(AttachmentLoadState::Ready(image)) => {
+            let (fit_w, fit_h) = fit_aspect_box(
+                preview.attachment.width,
+                preview.attachment.height,
+                AspectBoxBounds {
+                    max_width: max_media_width,
+                    max_height: max_media_height,
+                    min_width: IMAGE_PREVIEW_MEDIA_MIN_HEIGHT,
+                    min_height: IMAGE_PREVIEW_MEDIA_MIN_HEIGHT,
+                    fallback_width: IMAGE_PREVIEW_FALLBACK_WIDTH,
+                    fallback_height: IMAGE_PREVIEW_FALLBACK_HEIGHT,
+                },
+            );
+            frame = frame.child(
+                div()
+                    .id("image-preview-image")
+                    .test_support()
+                    .w(px(fit_w))
+                    .h(px(fit_h))
+                    .max_w_full()
+                    .max_h(px(max_media_height))
+                    .overflow_hidden()
+                    .child(
+                        img(ImageSource::Image(image))
+                            .w_full()
+                            .h_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            );
+        }
+        Some(AttachmentLoadState::Loading) => {
+            frame = frame.child(render_image_preview_loading(tokens));
+        }
+        None if online => {
+            frame = frame.child(render_image_preview_loading(tokens));
+        }
+        Some(AttachmentLoadState::Failed(error)) => {
+            let sanitized = sanitize_attachment_display_text(&error, IMAGE_PREVIEW_MAX_ERROR_BYTES);
+            let message = if sanitized.is_empty() {
+                "Could not load this image.".to_owned()
+            } else {
+                sanitized
+            };
+            frame = frame.child(render_image_preview_failed(
+                message,
+                preview.session.clone(),
+                preview.attachment.clone(),
+                online,
+                tokens,
+                workbench,
+            ));
+        }
+        None => {
+            frame = frame.child(render_image_preview_failed(
+                "Host offline. Reconnect to load this image.".to_owned(),
+                preview.session.clone(),
+                preview.attachment.clone(),
+                false,
+                tokens,
+                workbench,
+            ));
+        }
+    }
+
+    frame.into_any_element()
+}
+
+fn render_image_preview_loading(tokens: &ResolvedTokens) -> gpui_kit::AnyElement {
+    div()
+        .id("image-preview-loading")
+        .test_support()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_color(tokens.metis.foreground_secondary)
+        .child(Spinner::new().small())
+        .child(Label::new("Loading image…"))
+        .into_any_element()
+}
+
+fn render_image_preview_failed(
+    message: String,
+    session: SessionKey,
+    attachment: ImageAttachmentRef,
+    online: bool,
+    tokens: &ResolvedTokens,
+    workbench: WeakEntity<Workbench>,
+) -> gpui_kit::AnyElement {
+    let display_name = image_preview_display_name(&attachment);
+    div()
+        .id("image-preview-failed")
+        .test_support()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_2()
+        .max_w_full()
+        .min_w_0()
+        .px_3()
+        .py_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .max_w_full()
+                .min_w_0()
+                .text_color(tokens.metis.status_info)
+                .child(Icon::new(IconName::TriangleAlert).small())
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(tokens.metis.metadata_font_size)
+                        .text_color(tokens.projected.foreground)
+                        .child(Label::new(message)),
+                ),
+        )
+        .child(
+            Button::new("image-preview-retry")
+                .ghost()
+                .small()
+                .label("Retry")
+                .accessibility_label(format!("Retry loading image: {display_name}"))
+                .min_h(px(IMAGE_PREVIEW_ACTION_MIN_HIT_TARGET))
+                .min_w(px(IMAGE_PREVIEW_ACTION_MIN_HIT_TARGET))
+                .disabled(!online)
+                .on_click(move |_, window, cx| {
+                    if let Some(wb) = workbench.upgrade() {
+                        wb.update(cx, |this, cx| {
+                            this.retry_attachment_image(&session, attachment.clone(), cx);
+                        });
+                        window.refresh();
+                    }
+                }),
+        )
+        .into_any_element()
 }
 
 pub(super) type RequestNonceGenerator = Rc<dyn Fn() -> String>;
@@ -6000,5 +7229,144 @@ mod host_access_tests {
             assert_eq!(session.connection, ConnectionState::Online);
             assert_eq!(session.standalone_approvals, []);
         });
+    }
+
+    #[test]
+    fn attachment_image_format_and_decode_allowlist() {
+        use gpui_kit::ImageFormat;
+        use metis::client::{ImageAttachmentData, ImageAttachmentRef};
+
+        use super::{attachment_image_format, decode_attachment_image};
+
+        assert_eq!(attachment_image_format("image/png"), Some(ImageFormat::Png));
+        assert_eq!(
+            attachment_image_format("IMAGE/JPEG"),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(
+            attachment_image_format("image/webp"),
+            Some(ImageFormat::Webp)
+        );
+        assert_eq!(attachment_image_format("image/gif"), Some(ImageFormat::Gif));
+        assert_eq!(attachment_image_format("image/svg+xml"), None);
+        assert_eq!(attachment_image_format("application/octet-stream"), None);
+
+        let sample_ref = |id: &str, media_type: &str| ImageAttachmentRef {
+            attachment_id: id.to_owned(),
+            media_type: media_type.to_owned(),
+            bytes: 4,
+            width: 1,
+            height: 1,
+            name: None,
+            original_dimensions: None,
+        };
+        assert!(
+            decode_attachment_image(ImageAttachmentData {
+                attachment: sample_ref("sha256:svg", "image/svg+xml"),
+                bytes: b"<svg/>".to_vec(),
+            })
+            .is_err()
+        );
+        assert!(
+            decode_attachment_image(ImageAttachmentData {
+                attachment: sample_ref("sha256:empty", "image/png"),
+                bytes: Vec::new(),
+            })
+            .is_err()
+        );
+        let decoded = decode_attachment_image(ImageAttachmentData {
+            attachment: sample_ref("sha256:png", "image/png"),
+            bytes: vec![1, 2, 3, 4],
+        })
+        .expect("png decodes into gpui_kit::Image");
+        assert_eq!(decoded.format(), ImageFormat::Png);
+        assert_eq!(decoded.bytes(), &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn attachment_image_cache_enforces_lru_cap_deduplicates_and_guards_retries() {
+        use std::sync::Arc;
+
+        use gpui_kit::{Image, ImageFormat};
+
+        use super::{AttachmentImageCache, AttachmentLoadState};
+        use crate::workbench::identity::{ProjectKey, SessionKey, WorktreeKey};
+
+        let session = SessionKey::new(
+            WorktreeKey::new(ProjectKey::new("local", "proj"), "main"),
+            "sess-cache",
+        );
+        let img1 = Arc::new(Image::from_bytes(ImageFormat::Png, vec![1, 2, 3, 4]));
+        let img2 = Arc::new(Image::from_bytes(ImageFormat::Webp, vec![5, 6, 7, 8]));
+        let img3 = Arc::new(Image::from_bytes(ImageFormat::Jpeg, vec![9, 10, 11, 12]));
+
+        let mut cache = AttachmentImageCache::new(2);
+        let k1 = (session.clone(), "sha256:1".to_owned());
+        let k2 = (session.clone(), "sha256:2".to_owned());
+        let k3 = (session.clone(), "sha256:3".to_owned());
+
+        let gen1 = cache.begin_request(k1.clone(), false).expect("first load");
+        assert_eq!(
+            cache.get(&session, "sha256:1"),
+            Some(&AttachmentLoadState::Loading)
+        );
+        assert_eq!(cache.begin_request(k1.clone(), false), None);
+        assert_eq!(cache.begin_request(k1.clone(), true), None);
+
+        assert!(!cache.finish_load(&k1, gen1 + 99, Ok(Arc::clone(&img1))));
+        assert_eq!(
+            cache.get(&session, "sha256:1"),
+            Some(&AttachmentLoadState::Loading)
+        );
+
+        assert!(cache.finish_load(&k1, gen1, Err("network blip".to_owned())));
+        assert_eq!(
+            cache.get(&session, "sha256:1"),
+            Some(&AttachmentLoadState::Failed("network blip".to_owned()))
+        );
+        assert_eq!(cache.begin_request(k1.clone(), false), None);
+        let gen1_retry = cache
+            .begin_request(k1.clone(), true)
+            .expect("explicit retry starts");
+        assert!(gen1_retry > gen1);
+        assert!(cache.finish_load(&k1, gen1_retry, Ok(Arc::clone(&img1))));
+
+        // LRU cap = 2: insert k2, touch k1 via cache hit, insert k3 -> evicts k2, keeps k1 & k3.
+        let gen2 = cache.begin_request(k2.clone(), false).expect("load k2");
+        assert!(cache.finish_load(&k2, gen2, Ok(img2)));
+        assert_eq!(cache.ready_len(), 2);
+        assert_eq!(cache.begin_request(k1.clone(), false), None);
+
+        let gen3 = cache.begin_request(k3.clone(), false).expect("load k3");
+        assert!(cache.finish_load(&k3, gen3, Ok(img3)));
+        assert_eq!(cache.ready_len(), 2);
+        assert!(cache.get(&session, "sha256:1").is_some());
+        assert!(cache.get(&session, "sha256:2").is_none());
+        assert!(cache.get(&session, "sha256:3").is_some());
+    }
+
+    #[test]
+    fn attachment_queue_projection_preserves_has_attachments_round_trip() {
+        use super::{HostQueueSnapshot, QueueItemProjection};
+
+        let snapshot = HostQueueSnapshot::from_projection_queue(&[
+            QueueItemProjection {
+                id: "q-text".to_owned(),
+                text: "plain follow-up".to_owned(),
+                has_attachments: false,
+                attachment_count: 0,
+            },
+            QueueItemProjection {
+                id: "q-att".to_owned(),
+                text: "[2 attachments]".to_owned(),
+                has_attachments: true,
+                attachment_count: 2,
+            },
+        ]);
+        assert_eq!(snapshot.items.len(), 2);
+        assert!(!snapshot.items[0].has_non_text_parts());
+        assert_eq!(snapshot.items[0].non_text_part_count(), 0);
+        assert!(snapshot.items[1].has_non_text_parts());
+        assert_eq!(snapshot.items[1].non_text_part_count(), 2);
     }
 }

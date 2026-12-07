@@ -1690,6 +1690,7 @@ mod tests {
             queue: Vec::new(),
             permission: SessionPermissionState::default(),
             commands: SessionCommandState::default(),
+            image_limits: None,
             models: Rc::default(),
             initial_selection: None,
             loading_models: false,
