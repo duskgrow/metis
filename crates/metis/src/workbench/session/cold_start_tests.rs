@@ -6515,3 +6515,267 @@ fn diff_budget_real_host_workbench_overview_file_diff_and_preview(cx: &mut TestA
     assert!(preview.total_bytes > LIMIT_BYTES);
     assert!(preview.content.len() <= 2048);
 }
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // End-to-end real Host test for ReviewRail budget fallback, untracked files, and on-demand per-file diff loading.
+fn review_rail_diff_budget_real_host_fallback_untracked_and_per_file_load(cx: &mut TestAppContext) {
+    use super::diff_review::{BudgetFallbackMeta, FileDiffLoadState, LoadedFileDiff};
+
+    const LIMIT_BYTES: u64 = 524_288;
+    const LIMIT_BYTES_USIZE: usize = 524_288;
+    const BINARY_BYTES: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02, 0x03, 0xFF, 0xFE, 0x00,
+        0x42,
+    ];
+
+    let host_dir = TestDirectory::new("review-rail-budget-host");
+    let repo_dir = TestDirectory::new("review-rail-budget-repo");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(["--no-pager", "--no-optional-locks"])
+            .args(args)
+            .current_dir(&repo_dir.path)
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("run git fixture command");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "--quiet"]);
+    git(&["config", "user.name", "Metis ReviewRail Test"]);
+    git(&["config", "user.email", "metis@example.invalid"]);
+    fs::write(repo_dir.path.join("small.rs"), "const VALUE: i32 = 1;\n").expect("write small.rs");
+    fs::write(repo_dir.path.join("huge.txt"), "seed\n").expect("write huge.txt");
+    git(&["add", "small.rs", "huge.txt"]);
+    git(&["commit", "--quiet", "-m", "initial"]);
+
+    // 1. Small modified tracked file, >512 KiB modified tracked file, small untracked text file,
+    //    and untracked binary file.
+    fs::write(repo_dir.path.join("small.rs"), "const VALUE: i32 = 42;\n").expect("modify small.rs");
+    let huge_body =
+        "review-rail-real-host-budget-line-0123456789abcdef0123456789abcdef\n".repeat(9_000);
+    assert!(huge_body.len() > LIMIT_BYTES_USIZE);
+    fs::write(repo_dir.path.join("huge.txt"), &huge_body).expect("modify huge.txt");
+    fs::write(
+        repo_dir.path.join("new_note.md"),
+        "# Untracked Note\nAdded on disk.\n",
+    )
+    .expect("write new_note.md");
+    fs::write(repo_dir.path.join("blob.bin"), BINARY_BYTES).expect("write blob.bin");
+
+    let mut config = cold_start_config(&host_dir);
+    config.project_path = repo_dir.path.clone();
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+    wait_for(
+        &mut cx,
+        "session online for ReviewRail real-Host test",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection()
+                    .is_some_and(|session| session.connection == ConnectionState::Online)
+            })
+        },
+    );
+
+    // 2. Open ReviewRail and wait for BudgetFallback overview with all 4 files.
+    render(&mut cx);
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    wait_for(
+        &mut cx,
+        "ReviewRail BudgetFallback overview with 4 files",
+        |cx| {
+            view.read_with(cx, |view, cx| {
+                view.review_rail.as_ref().is_some_and(|rail| {
+                    let review = rail.review.read(cx);
+                    review.budget_fallback()
+                        == Some(BudgetFallbackMeta {
+                            limit_bytes: LIMIT_BYTES,
+                        })
+                        && review.entries().len() == 4
+                })
+            })
+        },
+    );
+    render(&mut cx);
+
+    let review = view.read_with(&cx, |view, _| {
+        view.review_rail
+            .as_ref()
+            .expect("ReviewRail")
+            .review
+            .clone()
+    });
+    let ordered: Vec<(String, bool)> = review.read_with(&cx, |review, _| {
+        review
+            .entries()
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.untracked))
+            .collect()
+    });
+    assert_eq!(
+        ordered,
+        vec![
+            ("huge.txt".to_owned(), false),
+            ("small.rs".to_owned(), false),
+            ("blob.bin".to_owned(), true),
+            ("new_note.md".to_owned(), true),
+        ]
+    );
+    cx.update(|window, _| {
+        assert!(window.find("review-rail-budget-banner").visible());
+        assert!(window.try_find("worktree-diff-error").is_none());
+        assert!(
+            test_support::texts(window)
+                .iter()
+                .any(|item| item.text() == "Worktree · 4 files (2 untracked)")
+        );
+    });
+
+    // 3. Auto-selected `huge.txt` (index 0) loads on demand with `truncated: true`.
+    wait_for(&mut cx, "huge.txt finishes on-demand load", |cx| {
+        review.read_with(cx, |review, _| {
+            !matches!(
+                review.file_load_state("huge.txt"),
+                FileDiffLoadState::NotLoaded | FileDiffLoadState::Loading
+            )
+        })
+    });
+    review.read_with(&cx, |review, _| match review.file_load_state("huge.txt") {
+        FileDiffLoadState::Loaded(LoadedFileDiff::Patch {
+            truncated: true,
+            untracked: false,
+            ..
+        }) => {}
+        FileDiffLoadState::Error(err) => {
+            panic!("huge.txt failed to load truncated diff: {err}");
+        }
+        FileDiffLoadState::Loaded(LoadedFileDiff::Patch {
+            truncated,
+            untracked,
+            ..
+        }) => {
+            panic!("huge.txt unexpected patch flags: truncated={truncated}, untracked={untracked}");
+        }
+        FileDiffLoadState::Loaded(LoadedFileDiff::Binary { .. }) => {
+            panic!("huge.txt unexpectedly classified as Binary");
+        }
+        FileDiffLoadState::Loaded(LoadedFileDiff::TruncatedWithoutPreview { .. }) => {
+            panic!("huge.txt unexpectedly classified as TruncatedWithoutPreview");
+        }
+        FileDiffLoadState::Loaded(LoadedFileDiff::Empty { .. }) => {
+            panic!("huge.txt unexpectedly classified as Empty");
+        }
+        FileDiffLoadState::NotLoaded | FileDiffLoadState::Loading => unreachable!(),
+    });
+    render(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("worktree-diff-truncated-banner").visible());
+        assert!(window.find("worktree-diff-content").visible());
+        assert!(window.find("review-copy-path").visible());
+    });
+
+    // 4. Select `small.rs` (index 1) -> loads full non-truncated tracked diff on demand.
+    cx.update(|window, cx| window.click("review-file-1", cx));
+    wait_for(&mut cx, "small.rs loads full diff on demand", |cx| {
+        review.read_with(cx, |review, _| {
+            matches!(
+                review.file_load_state("small.rs"),
+                FileDiffLoadState::Loaded(LoadedFileDiff::Patch {
+                    truncated: false,
+                    untracked: false,
+                    ..
+                })
+            )
+        })
+    });
+    render(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("worktree-diff-content").visible());
+        assert!(window.try_find("worktree-diff-truncated-banner").is_none());
+        let mut file = window.within(("diff-file", 0_usize));
+        assert_eq!(
+            file.within(("old", 0_usize)).find("source").label(),
+            Some("const VALUE: i32 = 1;")
+        );
+        assert_eq!(
+            file.within(("new", 0_usize)).find("source").label(),
+            Some("const VALUE: i32 = 42;")
+        );
+    });
+
+    // 5. Select `new_note.md` (index 3) -> loads synthesized untracked diff (`untracked: true`).
+    cx.update(|window, cx| window.click("review-file-3", cx));
+    wait_for(
+        &mut cx,
+        "new_note.md loads synthesized untracked diff on demand",
+        |cx| {
+            review.read_with(cx, |review, _| {
+                matches!(
+                    review.file_load_state("new_note.md"),
+                    FileDiffLoadState::Loaded(LoadedFileDiff::Patch {
+                        truncated: false,
+                        untracked: true,
+                        ..
+                    })
+                )
+            })
+        },
+    );
+    render(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("worktree-diff-content").visible());
+        assert!(window.find("worktree-diff-untracked-badge").visible());
+        let mut file = window.within(("diff-file", 0_usize));
+        assert_eq!(
+            file.within(("new", 0_usize)).find("source").label(),
+            Some("# Untracked Note")
+        );
+    });
+
+    // 6. Select `blob.bin` (index 2) -> loads untracked binary metadata (`binary: true`).
+    cx.update(|window, cx| window.click("review-file-2", cx));
+    wait_for(
+        &mut cx,
+        "blob.bin loads untracked binary metadata on demand",
+        |cx| {
+            review.read_with(cx, |review, _| {
+                matches!(
+                    review.file_load_state("blob.bin"),
+                    FileDiffLoadState::Loaded(LoadedFileDiff::Binary {
+                        untracked: true,
+                        total_bytes: Some(bytes),
+                    }) if usize::try_from(*bytes).ok() == Some(BINARY_BYTES.len())
+                )
+            })
+        },
+    );
+    render(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.find("worktree-diff-binary").visible());
+        let texts = test_support::texts(window);
+        assert!(
+            texts
+                .iter()
+                .any(|item| item.text() == "Untracked binary file")
+        );
+        assert!(texts.iter().any(|item| item.text() == "blob.bin · 16 B"));
+        window.click("review-copy-path", cx);
+    });
+    render(&mut cx);
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert!(
+        copied
+            .as_deref()
+            .is_some_and(|path| path.ends_with("blob.bin")),
+        "expected copied path to resolve blob.bin, got {copied:?}"
+    );
+}

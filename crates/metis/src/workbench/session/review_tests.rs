@@ -2765,3 +2765,260 @@ fn file_reference_timeline_narrow_window_and_scaled_text_stay_within_bounds(
         });
     }
 }
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn review_rail_diff_budget_narrow_window_and_scaled_text_stay_within_bounds(
+    cx: &mut TestAppContext,
+) {
+    use metis::{
+        client::{GitDiffFileResponse, GitStatusEntry},
+        session_transport::{WorkspaceDiffMode, WorkspaceDiffOverview},
+    };
+
+    let tracked_path =
+        "crates/metis/src/workbench/session/large_generated_diff_module_for_narrow_check.rs";
+    let untracked_binary_path =
+        "assets/fixtures/untracked_binary_snapshot_artifact_for_narrow_check.bin";
+    let untracked_text_path =
+        "docs/untracked_notes/new_architecture_draft_for_narrow_viewport_verification.md";
+    let truncated_patch = format!(
+        concat!(
+            "diff --git a/{p} b/{p}\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/{p}\n",
+            "+++ b/{p}\n",
+            "@@ -1 +1,2 @@\n",
+            "-const PREVIOUS_LIMIT: usize = 512;\n",
+            "+const CURRENT_LIMIT: usize = 1024;\n",
+            "+const PREVIEW_ONLY: bool = true;\n",
+        ),
+        p = tracked_path
+    );
+
+    for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+        let (handle, view, intents) =
+            open_preview_at_scaled(cx, preview(), 1120., 760., text_scale);
+        let mut cx = visual(handle, cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&mut cx);
+
+        cx.update(|window, cx| window.click("worktree-diff", cx));
+        settle(&mut cx);
+        let request_id = match intents.borrow().as_slice() {
+            [SessionIntent::GitDiff { request_id, .. }] => *request_id,
+            intents => panic!("scale {text_scale}: expected one GitDiff intent, got {intents:?}"),
+        };
+
+        let review = view.read_with(&cx, |view, _| {
+            view.review_rail
+                .as_ref()
+                .expect("ReviewRail")
+                .review
+                .clone()
+        });
+        let overview = WorkspaceDiffOverview {
+            mode: WorkspaceDiffMode::BudgetFallback {
+                limit_bytes: 524_288,
+                actual_bytes: Some(917_504),
+            },
+            entries: vec![
+                GitStatusEntry {
+                    path: tracked_path.to_owned(),
+                    index_status: ' ',
+                    worktree_status: 'M',
+                    orig_path: None,
+                },
+                GitStatusEntry {
+                    path: untracked_binary_path.to_owned(),
+                    index_status: '?',
+                    worktree_status: '?',
+                    orig_path: None,
+                },
+                GitStatusEntry {
+                    path: untracked_text_path.to_owned(),
+                    index_status: '?',
+                    worktree_status: '?',
+                    orig_path: None,
+                },
+            ],
+        };
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let _ = review.complete_overview(request_id, Ok(overview), cx);
+                review.complete_file_diff(
+                    request_id,
+                    tracked_path,
+                    Ok(GitDiffFileResponse {
+                        patch: truncated_patch.clone(),
+                        truncated: true,
+                        binary: false,
+                        untracked: false,
+                        total_bytes: Some(917_504),
+                        limit_bytes: Some(524_288),
+                    }),
+                    cx,
+                );
+            });
+        });
+        settle(&mut cx);
+
+        // 1. Verify BudgetFallback banner + untracked file rows + truncated diff banner + Copy path
+        //    stay within 1120x760 and ReviewRail bounds without overflow, overlap, or sub-24x24 buttons.
+        cx.update(|window, cx| {
+            let navigation = window.find("session-navigation").bounds();
+            let chat = window.find("session-chat-region").bounds();
+            let rail = window.find("session-review-rail").bounds();
+            let header = window.find("review-rail-header").bounds();
+            let close_btn = window.find("review-rail-close").bounds();
+            let budget = window.find("review-rail-budget-banner").bounds();
+            let files = window.find("review-rail-files").bounds();
+            let diff = window.find("review-rail-diff").bounds();
+            let truncated = window.find("worktree-diff-truncated-banner").bounds();
+            let copy_btn = window.find("review-copy-path").bounds();
+            let content = window.find("worktree-diff-content").bounds();
+
+            assert_eq!(navigation.size.width, px(240.));
+            assert!(
+                chat.size.width >= px(480.),
+                "scale {text_scale}: chat width dropped below 480px floor: {chat:?}"
+            );
+            assert_eq!(rail.size.width, px(360.));
+            assert_eq!(rail.origin.x, chat.right() + px(16.));
+            assert!(
+                rail.left() >= px(0.)
+                    && rail.top() >= px(0.)
+                    && rail.right() <= px(1120.5)
+                    && rail.bottom() <= px(760.5),
+                "scale {text_scale}: ReviewRail overflows 1120x760: {rail:?}"
+            );
+
+            assert!(
+                header.bottom() <= budget.top() + px(1.)
+                    && budget.bottom() <= files.top() + px(1.)
+                    && files.bottom() <= diff.top() + px(1.)
+                    && truncated.bottom() <= content.top() + px(1.),
+                "scale {text_scale}: ReviewRail sections overlapped vertically: header={header:?}, budget={budget:?}, files={files:?}, diff={diff:?}, truncated={truncated:?}, content={content:?}"
+            );
+
+            for (name, bounds) in [
+                ("review-rail-header", header),
+                ("review-rail-close", close_btn),
+                ("review-rail-budget-banner", budget),
+                ("review-rail-files", files),
+                ("review-rail-diff", diff),
+                ("worktree-diff-truncated-banner", truncated),
+                ("review-copy-path", copy_btn),
+                ("worktree-diff-content", content),
+            ] {
+                assert!(
+                    bounds.left() >= rail.left() - px(1.)
+                        && bounds.right() <= rail.right() + px(1.)
+                        && bounds.right() <= px(1120.5)
+                        && bounds.bottom() <= px(760.5),
+                    "scale {text_scale}: {name} overflowed ReviewRail at 1120x760: {bounds:?} vs rail={rail:?}"
+                );
+            }
+
+            // Check tracked + untracked file rows for horizontal containment, non-overlap, and >= 24x24 hit target.
+            for (index, trailing_id) in [
+                (0usize, "review-file-0-counts"),
+                (1usize, "review-file-1-untracked"),
+                (2usize, "review-file-2-untracked"),
+            ] {
+                let row = window.find(format!("review-file-{index}")).bounds();
+                let status = window.find(format!("review-file-{index}-status")).bounds();
+                let path = window.find(format!("review-file-{index}-path")).bounds();
+                let trailing = window.find(trailing_id).bounds();
+                assert!(
+                    row.left() >= files.left() - px(1.)
+                        && row.right() <= files.right() + px(1.)
+                        && row.right() <= rail.right() + px(1.),
+                    "scale {text_scale}: review-file-{index} overflowed rail: row={row:?}, files={files:?}"
+                );
+                assert!(
+                    status.right() <= path.left() + px(1.)
+                        && path.right() <= trailing.left() + px(1.)
+                        && trailing.right() <= row.right() + px(1.),
+                    "scale {text_scale}: review-file-{index} cells overlapped or clipped: status={status:?}, path={path:?}, trailing={trailing:?}, row={row:?}"
+                );
+                assert!(
+                    row.size.width >= px(24.) && row.size.height >= px(24.),
+                    "scale {text_scale}: review-file-{index} below 24x24 hit target: {row:?}"
+                );
+            }
+
+            for (name, btn) in [
+                ("review-rail-close", close_btn),
+                ("review-copy-path", copy_btn),
+            ] {
+                assert!(
+                    btn.size.width >= px(24.) && btn.size.height >= px(24.),
+                    "scale {text_scale}: {name} below 24x24 hit target: {btn:?}"
+                );
+            }
+
+            // 2. Switch to untracked binary file and inspect binary panel bounds.
+            window.click("review-file-1", cx);
+        });
+        settle(&mut cx);
+
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                review.complete_file_diff(
+                    request_id,
+                    untracked_binary_path,
+                    Ok(GitDiffFileResponse {
+                        patch: String::new(),
+                        truncated: false,
+                        binary: true,
+                        untracked: true,
+                        total_bytes: Some(262_144),
+                        limit_bytes: Some(524_288),
+                    }),
+                    cx,
+                );
+            });
+        });
+        settle(&mut cx);
+
+        cx.update(|window, cx| {
+            let rail = window.find("session-review-rail").bounds();
+            let files = window.find("review-rail-files").bounds();
+            let binary = window.find("worktree-diff-binary").bounds();
+            let copy_btn = window.find("review-copy-path").bounds();
+
+            assert!(
+                binary.top() >= files.bottom() - px(1.)
+                    && binary.left() >= rail.left() - px(1.)
+                    && binary.right() <= rail.right() + px(1.)
+                    && binary.right() <= px(1120.5)
+                    && binary.bottom() <= px(760.5),
+                "scale {text_scale}: binary panel overflowed ReviewRail or overlapped files: binary={binary:?}, files={files:?}, rail={rail:?}"
+            );
+            assert!(
+                copy_btn.left() >= binary.left() - px(1.)
+                    && copy_btn.right() <= binary.right() + px(1.)
+                    && copy_btn.bottom() <= binary.bottom() + px(1.)
+                    && copy_btn.size.width >= px(24.)
+                    && copy_btn.size.height >= px(24.),
+                "scale {text_scale}: binary Copy path button clipped or below 24x24: copy={copy_btn:?}, binary={binary:?}"
+            );
+
+            window.click("review-copy-path", cx);
+        });
+        settle(&mut cx);
+
+        cx.update(|window, _| {
+            let rail = window.find("session-review-rail").bounds();
+            let copy_btn = window.find("review-copy-path").bounds();
+            let feedback = window.find("review-copy-path-feedback").bounds();
+            assert!(
+                copy_btn.right() <= feedback.left() + px(1.)
+                    && feedback.right() <= rail.right() + px(1.)
+                    && feedback.bottom() <= px(760.5),
+                "scale {text_scale}: Path copied feedback overlapped or overflowed ReviewRail: copy={copy_btn:?}, feedback={feedback:?}, rail={rail:?}"
+            );
+        });
+    }
+}

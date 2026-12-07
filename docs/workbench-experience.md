@@ -97,6 +97,8 @@ Composer 的辅助统计分为 Activity、Usage、Context 三个独立数据域�
 
 Diff 是 Session 右侧的 review rail，不是与 Session 平级的持久页或 tab。rail 属于 Worktree，打开它的 Session 只是来源；关闭后恢复来源 Session 的草稿、选区、滚动和 Diff 入口焦点。开关与宽度是设备本地布局偏好：同一 Worktree 的 Session 切换保留 rail，切到其他 Worktree 关闭 rail。窗口足够宽时 chat 与 rail 并排并留出 gutter；宽度不足时先缩为 360px rail + 240px sidebar 的紧凑并排，仍不足才让 rail 覆盖 chat，避免把主阅读轴压到 480px 以下。
 
+rail 统一呈现当前工作区的全部文件改动，包括已跟踪修改与未跟踪新建文件（在文件列表计数中一并统计，并以非颜色 `Untracked` 标识显式区分，不因仅有未跟踪文件而误报无改动）。当整仓补丁超过 512 KiB 文本预算时，rail 以明确横幅优雅降级为按需单文件浏览，保留完整文件清单并按选中项逐个拉取差异，不将整个面板折叠为 `Diff unavailable`。单文件补丁超限时展示有界预览与显式截断提示，二进制文件展示类型与字节大小元数据，二者均提供 `Copy path` 以便在外部编辑器或工具中查看完整内容；单文件加载失败仅隔离于当前文件并提供 `Retry`。
+
 rail 当前只呈现补丁和文件状态，不伪造 reviewed 或 feedback；审查动作接入前不改变这些事实。
 
 Mark reviewed、Feedback 和 Approval 是独立事实与动作。Mark reviewed 只改变审查状态，不发送 Feedback，也不改变验证或 Approval；发送 Feedback 不自动标记 reviewed 或作出 Approval。三者不得互相补齐结果。

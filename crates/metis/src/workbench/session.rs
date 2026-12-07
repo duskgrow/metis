@@ -27,15 +27,14 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Decorations, Entity, FocusHandle, Image,
-    ImageFormat, ImageSource, ObjectFit, Render, ScrollHandle, SharedString, Subscription, Task,
-    WeakEntity, Window,
-    base::{Disableable as _, StyledExt as _, TestSupportExt as _},
+    AnyWindowHandle, App, AppContext as _, BoxShadow, Context, Decorations, Entity, FocusHandle,
+    Image, ImageFormat, ImageSource, ObjectFit, Point, Render, ScrollHandle, SharedString,
+    Subscription, Task, WeakEntity, Window,
+    base::{Button as BaseButton, Disableable as _, StyledExt as _, TestSupportExt as _},
     component::{
         Icon, IconName, Placement, Sizable as _, ThemeMode, WindowExt as _,
         button::{Button, ButtonVariants as _},
         dialog::{Dialog, DialogEntrance, DialogFooter},
-        diff::{DiffFile, DiffFileStatus},
         label::Label,
         spinner::Spinner,
         tree::TreeState,
@@ -55,9 +54,14 @@ use super::{
     stats::StatsInput,
     theme::{ResolvedTokens, ThemeController},
 };
-use composer::Composer;
-use diff_review::DiffReview;
-use host_bridge::{GitDiffResult, HistoryPaginationView, HostPermissionState};
+use composer::{Composer, sanitize_single_line};
+use diff_review::{
+    BudgetFallbackMeta, DiffReview, DiffReviewCallbacks, FileDiffLoadState, LoadedFileDiff,
+    ReviewFileEntry, format_diff_byte_size,
+};
+use host_bridge::{
+    GitDiffResult, HistoryPaginationView, HostPermissionState, text_budget_error_copy,
+};
 pub(super) use host_bridge::{
     HostCommandCatalogState as CommandCatalogState, HostCommandCompletion as CommandCompletion,
     HostCommandOutcome as CommandOutcome,
@@ -77,15 +81,15 @@ use local_host::{
 use metis::{
     client::{
         CatalogModel, CatalogProviderFailure, CommandDescriptor, CommandSubmitAttachment,
-        DiscoveredModel, FileAttachmentRef, ImageAttachmentData, ImageAttachmentRef,
-        ImageLimitsProjection, ModelCatalog, ModelDiscoveryRequest, ModelRoute, ModelSelection,
-        PERMISSION_PRESET_AUTO, PERMISSION_PRESET_CUSTOM, PERMISSION_PRESET_DANGER_FULL_ACCESS,
-        PermissionPresetOption, PermissionSelection, PromptMode, PromptPart, QueuePlacement,
-        SessionQueuedItem, SettingsNamespaceView, SettingsPathOp, UserQuestionOutcome,
-        validate_permission_preset,
+        DiscoveredModel, FileAttachmentRef, GitDiffFileResponse, ImageAttachmentData,
+        ImageAttachmentRef, ImageLimitsProjection, ModelCatalog, ModelDiscoveryRequest, ModelRoute,
+        ModelSelection, PERMISSION_PRESET_AUTO, PERMISSION_PRESET_CUSTOM,
+        PERMISSION_PRESET_DANGER_FULL_ACCESS, PermissionPresetOption, PermissionSelection,
+        PromptMode, PromptPart, QueuePlacement, SessionQueuedItem, SettingsNamespaceView,
+        SettingsPathOp, UserQuestionOutcome, validate_permission_preset,
     },
     headless::HostMode,
-    session_transport::{HostConfigError, LocalHostOwnership},
+    session_transport::{HostConfigError, LocalHostOwnership, WorkspaceDiffOverview},
 };
 use models_settings::{
     CloseRequestCallback, HostBannerState, ModelsSettingsBackend, ModelsSettingsPanel,
@@ -109,6 +113,10 @@ const REVIEW_RAIL_GUTTER: f32 = 16.;
 const REVIEW_RAIL_FILES_MAX_HEIGHT: f32 = 180.;
 const REVIEW_RAIL_FILE_LIST_MAX: usize = 100;
 const REVIEW_FILE_STATUS_WIDTH: f32 = 16.;
+const REVIEW_FILE_ROW_MIN_HEIGHT: f32 = 24.;
+const REVIEW_FOCUS_RING_BLUR: f32 = 0.;
+const REVIEW_FOCUS_RING_SPREAD: f32 = 2.;
+const MAX_REVIEW_ERROR_BYTES: usize = 512;
 const SESSION_CHAT_MIN_WIDTH: f32 = 480.;
 
 #[cfg(feature = "design-probe")]
@@ -1639,7 +1647,10 @@ enum ResolvedFocus {
 
 struct ReviewRail {
     source: SessionKey,
+    overview_generation: u64,
     review: Entity<DiffReview>,
+    overview_task: Option<Task<()>>,
+    file_diff_tasks: BTreeMap<String, Task<()>>,
 }
 
 /// Cache key isolating stored attachment images by Session and `attachment_id`.
@@ -2159,7 +2170,8 @@ impl Workbench {
             return;
         };
         self.close_jobs_rail_silently(cx);
-        let review = cx.new(|cx| DiffReview::new(Some((1, EffectResult::Recorded)), cx));
+        let callbacks = Self::review_callbacks(&session.key, cx);
+        let review = cx.new(|cx| DiffReview::new(Some((1, EffectResult::Recorded)), callbacks, cx));
         review.update(cx, |review, cx| {
             review.complete(
                 GitDiffResult {
@@ -2171,7 +2183,10 @@ impl Workbench {
         });
         self.review_rail = Some(ReviewRail {
             source: session.key,
+            overview_generation: 1,
             review,
+            overview_task: None,
+            file_diff_tasks: BTreeMap::new(),
         });
         cx.notify();
     }
@@ -2369,8 +2384,8 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The rail derives its summary and file list from the current
-    /// `DiffState`; review actions land with the review-actions slice.
+    /// The rail derives its summary and unified file list (tracked + untracked)
+    /// from `DiffReview`; per-file diffs load on demand when not preloaded.
     fn review_rail(
         &self,
         tokens: &ResolvedTokens,
@@ -2381,15 +2396,23 @@ impl Workbench {
             return div().into_any_element();
         };
         let review = rail.review.clone();
-        let summary = review.read(cx).rail_summary(cx);
-        let files = review.read(cx).files(cx);
-        let visible_files = files.len().min(REVIEW_RAIL_FILE_LIST_MAX);
-        let hidden_files = files.len().saturating_sub(visible_files);
-        let file_rows = files
-            .iter()
-            .take(visible_files)
-            .enumerate()
-            .map(|(index, file)| rail_file_row(tokens, index, file));
+        let (summary, budget_fallback, entries, selected_path, load_states) = {
+            let view = review.read(cx);
+            let entries = view.entries().to_vec();
+            let load_states: Vec<FileDiffLoadState> = entries
+                .iter()
+                .map(|entry| view.file_load_state(&entry.path).clone())
+                .collect();
+            (
+                view.rail_summary(),
+                view.budget_fallback(),
+                entries,
+                view.selected_path().map(str::to_owned),
+                load_states,
+            )
+        };
+        let files_panel =
+            render_review_files_panel(tokens, &entries, &load_states, selected_path.as_deref(), cx);
         div()
             .id("session-review-rail")
             .test_support()
@@ -2414,17 +2437,23 @@ impl Workbench {
                     .border_b_1()
                     .border_color(tokens.metis.border_subtle)
                     .child(
-                        div().flex_col().gap_1().child(Label::new("Review")).child(
-                            div()
-                                .id("review-rail-summary")
-                                .test_support()
-                                .text_size(tokens.metis.metadata_font_size)
-                                .text_color(tokens.metis.foreground_secondary)
-                                .child(
-                                    Label::new(summary)
-                                        .text_color(tokens.metis.foreground_secondary),
-                                ),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .gap_1()
+                            .child(Label::new("Review"))
+                            .child(
+                                div()
+                                    .id("review-rail-summary")
+                                    .test_support()
+                                    .text_size(tokens.metis.metadata_font_size)
+                                    .text_color(tokens.metis.foreground_secondary)
+                                    .child(
+                                        Label::new(summary)
+                                            .text_color(tokens.metis.foreground_secondary),
+                                    ),
+                            ),
                     )
                     .child(
                         Button::new("review-rail-close")
@@ -2434,31 +2463,8 @@ impl Workbench {
                             })),
                     ),
             )
-            .children((!files.is_empty()).then(|| {
-                div()
-                    .id("review-rail-files")
-                    .test_support()
-                    .flex_shrink_0()
-                    .max_h(px(REVIEW_RAIL_FILES_MAX_HEIGHT))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(tokens.metis.border_subtle)
-                    .children(file_rows)
-                    .children((hidden_files > 0).then(|| {
-                        div()
-                            .id("review-rail-files-more")
-                            .test_support()
-                            .px_3()
-                            .py_1()
-                            .child(
-                                Label::new(format!("+{hidden_files} more files"))
-                                    .text_color(tokens.metis.foreground_secondary),
-                            )
-                    }))
-            }))
+            .children(budget_fallback.map(|meta| render_review_budget_banner(tokens, meta)))
+            .children(files_panel)
             .child(
                 div()
                     .id("review-rail-diff")
@@ -4356,6 +4362,9 @@ impl Workbench {
         if let Some(timeline) = &self.timeline {
             timeline.update(cx, SessionTimeline::remeasure);
         }
+        if let Some(rail) = &self.review_rail {
+            rail.review.update(cx, |_, cx| cx.notify());
+        }
         let current = self.current_projection().cloned();
         let question = self.current_user_question();
         if let Some(controller) = &mut self.controller {
@@ -4515,6 +4524,296 @@ impl Workbench {
         cx.notify();
     }
 
+    fn review_callbacks(source: &SessionKey, cx: &Context<Self>) -> DiffReviewCallbacks {
+        let workbench_for_tokens = cx.weak_entity();
+        let tokens: TokensProvider = Rc::new(move |cx| {
+            workbench_for_tokens.upgrade().map_or_else(
+                || crate::workbench::theme::theme_definition(ThemeMode::Light).resolved,
+                |workbench| workbench.read(cx).tokens(),
+            )
+        });
+        let workbench_for_file_retry = cx.weak_entity();
+        let on_retry_file = Rc::new(move |path: String, _: &mut Window, cx: &mut App| {
+            let _ = workbench_for_file_retry.update(cx, |workbench, cx| {
+                workbench.request_review_file_diff(path, true, cx);
+            });
+        });
+        let workbench_for_overview_retry = cx.weak_entity();
+        let on_retry_overview = Rc::new(move |_: &mut Window, cx: &mut App| {
+            let _ = workbench_for_overview_retry.update(cx, |workbench, cx| {
+                workbench.refresh_worktree_diff(cx);
+            });
+        });
+        let workbench_for_copy = cx.weak_entity();
+        let copy_source = source.clone();
+        let resolve_copy_path = Rc::new(move |relative_path: &str, cx: &App| {
+            workbench_for_copy.upgrade().map_or_else(
+                || relative_path.to_owned(),
+                |workbench| {
+                    workbench
+                        .read(cx)
+                        .resolve_review_copy_path(&copy_source, relative_path)
+                },
+            )
+        });
+        DiffReviewCallbacks {
+            tokens,
+            on_retry_file: Some(on_retry_file),
+            on_retry_overview: Some(on_retry_overview),
+            resolve_copy_path: Some(resolve_copy_path),
+        }
+    }
+
+    fn resolve_review_copy_path(&self, source: &SessionKey, relative_path: &str) -> String {
+        let project_id = &source.worktree.project.project_id;
+        let workspace_root = self
+            .session_catalog
+            .workspace_metadata(project_id)
+            .map(|(_, path)| path)
+            .filter(|path| !path.is_empty())
+            .or_else(|| {
+                self.host
+                    .as_ref()
+                    .map(|host| host.local.project())
+                    .filter(|project| project.project_id == *project_id)
+                    .map(|project| project.path.as_str())
+                    .filter(|path| !path.is_empty())
+            });
+        match workspace_root {
+            Some(root) => Path::new(root).join(relative_path).display().to_string(),
+            None => relative_path.to_owned(),
+        }
+    }
+
+    fn start_review_rail(
+        &mut self,
+        source: SessionKey,
+        connection: ConnectionState,
+        cx: &mut Context<Self>,
+    ) {
+        let callbacks = Self::review_callbacks(&source, cx);
+        if connection != ConnectionState::Online {
+            let review = cx.new(|cx| DiffReview::new(None, callbacks, cx));
+            self.review_rail = Some(ReviewRail {
+                source,
+                overview_generation: 0,
+                review,
+                overview_task: None,
+                file_diff_tasks: BTreeMap::new(),
+            });
+            return;
+        }
+        if self.host.is_some() {
+            self.next_diff_request += 1;
+            let generation = self.next_diff_request;
+            let review = cx.new(|cx| {
+                DiffReview::new(Some((generation, EffectResult::Recorded)), callbacks, cx)
+            });
+            let project_id = source.worktree.project.project_id.clone();
+            let task = self.spawn_workspace_diff_overview_task(project_id, generation, cx);
+            self.review_rail = Some(ReviewRail {
+                source,
+                overview_generation: generation,
+                review,
+                overview_task: Some(task),
+                file_diff_tasks: BTreeMap::new(),
+            });
+            return;
+        }
+        self.next_diff_request += 1;
+        let request_id = self.next_diff_request;
+        let effect = (self.effects.borrow_mut())(SessionIntent::GitDiff {
+            request_id,
+            origin: source.clone(),
+        });
+        let review = cx.new(|cx| DiffReview::new(Some((request_id, effect)), callbacks, cx));
+        self.review_rail = Some(ReviewRail {
+            source,
+            overview_generation: request_id,
+            review,
+            overview_task: None,
+            file_diff_tasks: BTreeMap::new(),
+        });
+    }
+
+    fn spawn_workspace_diff_overview_task(
+        &self,
+        project_id: String,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let fetch_task = self.fetch_workspace_diff_overview(project_id.clone(), cx);
+        cx.spawn(async move |this, cx| {
+            let outcome = fetch_task.await;
+            let _ = this.update(cx, |workbench, cx| {
+                workbench.finish_workspace_diff_overview(&project_id, generation, outcome, cx);
+            });
+        })
+    }
+
+    fn refresh_worktree_diff(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = self.review_rail.as_ref().map(|rail| rail.source.clone()) else {
+            return;
+        };
+        let connection = self
+            .projection
+            .session(&source)
+            .map_or(ConnectionState::Offline, |session| session.connection);
+        if connection != ConnectionState::Online {
+            if let Some(rail) = &mut self.review_rail {
+                rail.overview_task = None;
+                rail.file_diff_tasks.clear();
+                rail.review.update(cx, DiffReview::disconnect);
+            }
+            cx.notify();
+            return;
+        }
+        if self.host.is_some() {
+            self.next_diff_request += 1;
+            let generation = self.next_diff_request;
+            let project_id = source.worktree.project.project_id.clone();
+            let task = self.spawn_workspace_diff_overview_task(project_id, generation, cx);
+            if let Some(rail) = &mut self.review_rail {
+                rail.overview_generation = generation;
+                rail.overview_task = Some(task);
+                rail.file_diff_tasks.clear();
+                rail.review.update(cx, |review, cx| {
+                    review.begin_overview_load(generation, cx);
+                });
+            }
+            cx.notify();
+            return;
+        }
+        self.start_review_rail(source, connection, cx);
+        cx.notify();
+    }
+
+    fn finish_workspace_diff_overview(
+        &mut self,
+        project_id: &str,
+        generation: u64,
+        outcome: Result<WorkspaceDiffOverview, HostConfigError>,
+        cx: &mut Context<Self>,
+    ) {
+        let mapped = outcome.map_err(|error| format_review_host_error(&error));
+        let Some(rail) = &mut self.review_rail else {
+            return;
+        };
+        if rail.overview_generation != generation
+            || rail.source.worktree.project.project_id != project_id
+        {
+            return;
+        }
+        rail.overview_task = None;
+        let auto_fetch = rail.review.update(cx, |review, cx| {
+            review.complete_overview(generation, mapped, cx)
+        });
+        if let Some(path) = auto_fetch {
+            self.request_review_file_diff(path, false, cx);
+        }
+        cx.notify();
+    }
+
+    fn select_review_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(review) = self.review_rail.as_ref().map(|rail| rail.review.clone()) else {
+            return;
+        };
+        let needs_fetch = review.update(cx, |review, cx| review.select_file(&path, cx));
+        if needs_fetch {
+            self.request_review_file_diff(path, false, cx);
+        }
+        cx.notify();
+    }
+
+    fn request_review_file_diff(
+        &mut self,
+        path: String,
+        force_retry: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((source, generation, review)) = self.review_rail.as_ref().map(|rail| {
+            (
+                rail.source.clone(),
+                rail.overview_generation,
+                rail.review.clone(),
+            )
+        }) else {
+            return;
+        };
+        let online = self
+            .projection
+            .session(&source)
+            .is_some_and(|session| session.connection == ConnectionState::Online);
+        if !online {
+            review.update(cx, |review, cx| {
+                review.fail_file_diff_immediate(
+                    generation,
+                    &path,
+                    "Host is offline. Reconnect and retry to load this file diff.",
+                    cx,
+                );
+            });
+            cx.notify();
+            return;
+        }
+        if force_retry
+            && !review.update(cx, |review, cx| {
+                review.begin_file_diff_load(generation, &path, cx)
+            })
+        {
+            return;
+        }
+        if self.host.is_none() {
+            cx.notify();
+            return;
+        }
+        let project_id = source.worktree.project.project_id.clone();
+        let fetch_task = self.fetch_project_file_diff(project_id.clone(), path.clone(), true, cx);
+        let task_path = path.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let outcome = fetch_task.await;
+            let _ = this.update(cx, |workbench, cx| {
+                workbench.finish_project_file_diff(
+                    &project_id,
+                    generation,
+                    &task_path,
+                    outcome,
+                    cx,
+                );
+            });
+        });
+        if let Some(rail) = &mut self.review_rail
+            && rail.overview_generation == generation
+        {
+            rail.file_diff_tasks.insert(path, task);
+        }
+        cx.notify();
+    }
+
+    fn finish_project_file_diff(
+        &mut self,
+        project_id: &str,
+        generation: u64,
+        path: &str,
+        outcome: Result<GitDiffFileResponse, HostConfigError>,
+        cx: &mut Context<Self>,
+    ) {
+        let mapped = outcome.map_err(|error| format_review_host_error(&error));
+        let Some(rail) = &mut self.review_rail else {
+            return;
+        };
+        if rail.overview_generation != generation
+            || rail.source.worktree.project.project_id != project_id
+        {
+            return;
+        }
+        rail.file_diff_tasks.remove(path);
+        rail.review.update(cx, |review, cx| {
+            review.complete_file_diff(generation, path, mapped, cx);
+        });
+        cx.notify();
+    }
+
     /// A same-Worktree Session switch keeps the rail open but re-owns its
     /// request to the newly selected Session; a different Worktree closes it.
     fn replace_review_rail_source(&mut self, session: &SessionProjection, cx: &mut Context<Self>) {
@@ -4528,18 +4827,7 @@ impl Workbench {
         if rail.source == session.key {
             return;
         }
-        let source = session.key.clone();
-        let request = (session.connection == ConnectionState::Online).then(|| {
-            self.next_diff_request += 1;
-            let request_id = self.next_diff_request;
-            let effect = (self.effects.borrow_mut())(SessionIntent::GitDiff {
-                request_id,
-                origin: source.clone(),
-            });
-            (request_id, effect)
-        });
-        let review = cx.new(|cx| DiffReview::new(request, cx));
-        self.review_rail = Some(ReviewRail { source, review });
+        self.start_review_rail(session.key.clone(), session.connection, cx);
     }
 
     fn open_worktree_diff(&mut self, cx: &mut Context<Self>) {
@@ -4567,22 +4855,7 @@ impl Workbench {
         }
         self.cancel_project_auto_selection();
 
-        let connection = session.connection;
-        let source = session.key.clone();
-        let request = (connection == ConnectionState::Online).then(|| {
-            self.next_diff_request += 1;
-            let request_id = self.next_diff_request;
-            let effect = (self.effects.borrow_mut())(SessionIntent::GitDiff {
-                request_id,
-                origin: source.clone(),
-            });
-            (request_id, effect)
-        });
-        let review = cx.new(|cx| DiffReview::new(request, cx));
-        self.review_rail = Some(ReviewRail {
-            source: session.key.clone(),
-            review,
-        });
+        self.start_review_rail(session.key.clone(), session.connection, cx);
         self.note_focus(
             FocusAnchor::new(MainView::Session(session.key), Region::Header)
                 .with_item(DIFF_ENTRY_ITEM_ID),
@@ -5206,8 +5479,11 @@ impl Workbench {
             return;
         }
         if session.connection == ConnectionState::Offline
-            && let Some(review) = self.review_rail.as_ref().map(|rail| rail.review.clone())
+            && let Some(rail) = self.review_rail.as_mut()
         {
+            rail.overview_task = None;
+            rail.file_diff_tasks.clear();
+            let review = rail.review.clone();
             review.update(cx, DiffReview::disconnect);
         }
     }
@@ -6547,62 +6823,234 @@ fn navigation_snapshot(
     snapshot
 }
 
-fn rail_file_row(tokens: &ResolvedTokens, index: usize, file: &DiffFile) -> gpui_kit::AnyElement {
+fn format_review_host_error(error: &HostConfigError) -> String {
+    if let Some(budget) = error.text_budget_error() {
+        return text_budget_error_copy(&budget);
+    }
+    match error {
+        HostConfigError::Offline { .. } => {
+            "Host is offline. Reconnect and retry to load the diff.".to_owned()
+        }
+        HostConfigError::ReadOnly { message, .. } => {
+            let bounded = sanitize_single_line(message, MAX_REVIEW_ERROR_BYTES);
+            if bounded.is_empty() {
+                "Host rejected the diff request in read-only mode.".to_owned()
+            } else {
+                bounded
+            }
+        }
+        HostConfigError::Client { source, .. } => {
+            let bounded = sanitize_single_line(&source.user_message(), MAX_REVIEW_ERROR_BYTES);
+            if bounded.is_empty() {
+                "Host git/diff request failed.".to_owned()
+            } else {
+                bounded
+            }
+        }
+        other => {
+            let bounded = sanitize_single_line(&other.to_string(), MAX_REVIEW_ERROR_BYTES);
+            if bounded.is_empty() {
+                "Host git/diff request failed.".to_owned()
+            } else {
+                bounded
+            }
+        }
+    }
+}
+
+fn render_review_files_panel(
+    tokens: &ResolvedTokens,
+    entries: &[ReviewFileEntry],
+    load_states: &[FileDiffLoadState],
+    selected_path: Option<&str>,
+    cx: &mut Context<Workbench>,
+) -> Option<gpui_kit::AnyElement> {
+    if entries.is_empty() {
+        return None;
+    }
+    let visible_files = entries.len().min(REVIEW_RAIL_FILE_LIST_MAX);
+    let hidden_files = entries.len().saturating_sub(visible_files);
+    let file_rows: Vec<gpui_kit::AnyElement> = entries
+        .iter()
+        .zip(load_states.iter())
+        .take(visible_files)
+        .enumerate()
+        .map(|(index, (entry, load_state))| {
+            let selected = selected_path == Some(entry.path.as_str());
+            rail_file_row(tokens, index, entry, load_state, selected, cx)
+        })
+        .collect();
+    Some(
+        div()
+            .id("review-rail-files")
+            .test_support()
+            .flex_shrink_0()
+            .max_h(px(REVIEW_RAIL_FILES_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py_1()
+            .border_b_1()
+            .border_color(tokens.metis.border_subtle)
+            .children(file_rows)
+            .children((hidden_files > 0).then(|| {
+                div()
+                    .id("review-rail-files-more")
+                    .test_support()
+                    .px_3()
+                    .py_1()
+                    .child(
+                        Label::new(format!("+{hidden_files} more files"))
+                            .text_color(tokens.metis.foreground_secondary),
+                    )
+            }))
+            .into_any_element(),
+    )
+}
+
+fn render_review_budget_banner(
+    tokens: &ResolvedTokens,
+    meta: BudgetFallbackMeta,
+) -> gpui_kit::AnyElement {
+    let limit = format_diff_byte_size(meta.limit_bytes);
+    let copy = format!(
+        "Workspace diff exceeds {limit}. Select any file below to load its diff on demand."
+    );
     div()
-        .id(format!("review-file-{index}"))
+        .id("review-rail-budget-banner")
         .test_support()
         .flex()
-        .items_center()
+        .items_start()
         .gap_2()
         .px_3()
-        .py_1()
-        .text_size(tokens.projected.mono_font_size)
+        .py_2()
+        .border_b_1()
+        .border_color(tokens.metis.border_subtle)
+        .bg(tokens.metis.code_surface)
+        .text_size(tokens.metis.metadata_font_size)
+        .text_color(tokens.metis.status_info)
         .child(
             div()
-                .id(format!("review-file-{index}-status"))
-                .test_support()
-                .w(px(REVIEW_FILE_STATUS_WIDTH))
                 .flex_none()
-                .text_color(tokens.metis.foreground_secondary)
-                .child(
-                    Label::new(rail_status_letter(file.status()))
-                        .text_color(tokens.metis.foreground_secondary),
-                ),
+                .text_color(tokens.metis.status_info)
+                .child(Icon::new(IconName::TriangleAlert).xsmall()),
         )
         .child(
             div()
-                .id(format!("review-file-{index}-path"))
-                .test_support()
                 .flex_1()
                 .min_w_0()
-                .overflow_hidden()
-                .child(Label::new(file.path().clone())),
-        )
-        .child(
-            div()
-                .id(format!("review-file-{index}-counts"))
-                .test_support()
-                .flex_none()
-                .text_color(tokens.metis.foreground_secondary)
-                .child(
-                    Label::new(format!("+{} −{}", file.additions(), file.deletions()))
-                        .text_color(tokens.metis.foreground_secondary),
-                ),
+                .child(Label::new(copy).text_color(tokens.metis.status_info)),
         )
         .into_any_element()
 }
 
-fn rail_status_letter(status: DiffFileStatus) -> &'static str {
-    match status {
-        DiffFileStatus::Added => "A",
-        DiffFileStatus::Deleted => "D",
-        DiffFileStatus::Modified => "M",
-        DiffFileStatus::Renamed => "R",
-        DiffFileStatus::Copied => "C",
-        DiffFileStatus::Unchanged => "U",
-        DiffFileStatus::Conflicted => "!",
-        _ => "?",
-    }
+fn rail_file_row(
+    tokens: &ResolvedTokens,
+    index: usize,
+    entry: &ReviewFileEntry,
+    load_state: &FileDiffLoadState,
+    selected: bool,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::AnyElement {
+    let selection = tokens.projected.selection;
+    let ring = tokens.projected.ring;
+    let raw_path = entry.path.clone();
+    let status_word = entry.kind.status_label();
+    let row_a11y = format!("Inspect diff for {} ({status_word})", entry.display_path);
+    let trailing: gpui_kit::AnyElement = if entry.untracked {
+        div()
+            .id(format!("review-file-{index}-untracked"))
+            .test_support()
+            .flex_none()
+            .px_1()
+            .rounded(tokens.projected.radius)
+            .bg(tokens.metis.code_surface)
+            .text_size(tokens.metis.metadata_font_size)
+            .text_color(tokens.metis.status_info)
+            .child(Label::new("Untracked").text_color(tokens.metis.status_info))
+            .into_any_element()
+    } else if let Some((additions, deletions)) = entry.counts {
+        div()
+            .id(format!("review-file-{index}-counts"))
+            .test_support()
+            .flex_none()
+            .text_color(tokens.metis.foreground_secondary)
+            .child(
+                Label::new(format!("+{additions} −{deletions}"))
+                    .text_color(tokens.metis.foreground_secondary),
+            )
+            .into_any_element()
+    } else {
+        let cue = match load_state {
+            FileDiffLoadState::Loaded(LoadedFileDiff::Binary { .. }) => "Binary",
+            _ => status_word,
+        };
+        div()
+            .id(format!("review-file-{index}-counts"))
+            .test_support()
+            .flex_none()
+            .text_size(tokens.metis.metadata_font_size)
+            .text_color(tokens.metis.foreground_secondary)
+            .child(Label::new(cue).text_color(tokens.metis.foreground_secondary))
+            .into_any_element()
+    };
+
+    BaseButton::new(format!("review-file-{index}"))
+        .accessibility_label(row_a11y)
+        .selected(selected)
+        .cursor_pointer()
+        .w_full()
+        .min_h(px(REVIEW_FILE_ROW_MIN_HEIGHT))
+        .px_3()
+        .py_1()
+        .when(selected, |row| row.bg(selection))
+        .hover(move |style| style.bg(selection))
+        .focus_visible(move |style| {
+            let mut style = style.bg(selection);
+            style.box_shadow.get_or_insert_default().push(BoxShadow {
+                color: ring,
+                offset: Point::default(),
+                blur_radius: px(REVIEW_FOCUS_RING_BLUR),
+                spread_radius: px(REVIEW_FOCUS_RING_SPREAD),
+                inset: false,
+            });
+            style
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.select_review_file(raw_path.clone(), cx);
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .min_w_0()
+                .text_size(tokens.projected.mono_font_size)
+                .child(
+                    div()
+                        .id(format!("review-file-{index}-status"))
+                        .test_support()
+                        .w(px(REVIEW_FILE_STATUS_WIDTH))
+                        .flex_none()
+                        .text_color(tokens.metis.foreground_secondary)
+                        .child(
+                            Label::new(entry.kind.status_letter())
+                                .text_color(tokens.metis.foreground_secondary),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(format!("review-file-{index}-path"))
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(Label::new(entry.display_path.clone())),
+                )
+                .child(trailing),
+        )
+        .into_any_element()
 }
 
 fn bounded_status(mut notice: String) -> SharedString {

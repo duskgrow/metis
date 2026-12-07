@@ -15217,5 +15217,510 @@ fn file_reference_timeline_renders_distinct_file_and_directory_chips_without_mat
     });
 }
 
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn review_rail_diff_budget_fallback_untracked_truncated_binary_and_copy_path(
+    cx: &mut TestAppContext,
+) {
+    use metis::{
+        client::{GitDiffFileResponse, GitStatusEntry},
+        session_transport::{WorkspaceDiffMode, WorkspaceDiffOverview},
+    };
+
+    let (handle, view, intents) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    let request_id = match intents.borrow().as_slice() {
+        [SessionIntent::GitDiff { request_id, .. }] => *request_id,
+        intents => panic!("expected one Worktree diff request, got {intents:?}"),
+    };
+
+    let review = view.read_with(&cx, |view, _| {
+        view.review_rail
+            .as_ref()
+            .expect("ReviewRail")
+            .review
+            .clone()
+    });
+    let overview = WorkspaceDiffOverview {
+        mode: WorkspaceDiffMode::BudgetFallback {
+            limit_bytes: 524_288,
+            actual_bytes: None,
+        },
+        entries: vec![
+            GitStatusEntry {
+                path: "notes/new_file.rs".to_owned(),
+                index_status: '?',
+                worktree_status: '?',
+                orig_path: None,
+            },
+            GitStatusEntry {
+                path: "src/alpha_huge.rs".to_owned(),
+                index_status: ' ',
+                worktree_status: 'M',
+                orig_path: None,
+            },
+            GitStatusEntry {
+                path: "assets/logo.bin".to_owned(),
+                index_status: '?',
+                worktree_status: '?',
+                orig_path: None,
+            },
+            GitStatusEntry {
+                path: "src/zeta_broken.rs".to_owned(),
+                index_status: ' ',
+                worktree_status: 'M',
+                orig_path: None,
+            },
+        ],
+    };
+
+    let auto_fetch = cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.complete_overview(request_id, Ok(overview), cx)
+        })
+    });
+    assert_eq!(auto_fetch.as_deref(), Some("src/alpha_huge.rs"));
+    settle(&mut cx);
+
+    // 1. Budget fallback banner renders (NOT "Diff unavailable"), summary counts include untracked,
+    //    untracked badges render, and the initial selected file starts in Loading state.
+    let ordered_paths: Vec<String> = review.read_with(&cx, |review, _| {
+        assert_eq!(
+            review.budget_fallback(),
+            Some(BudgetFallbackMeta {
+                limit_bytes: 524_288
+            })
+        );
+        assert!(matches!(
+            review.file_load_state("src/alpha_huge.rs"),
+            FileDiffLoadState::Loading
+        ));
+        review.entries().iter().map(|e| e.path.clone()).collect()
+    });
+    assert_eq!(
+        ordered_paths,
+        vec![
+            "src/alpha_huge.rs",
+            "src/zeta_broken.rs",
+            "assets/logo.bin",
+            "notes/new_file.rs",
+        ]
+    );
+    cx.update(|window, _| {
+        assert!(window.find("review-rail-budget-banner").visible());
+        assert!(window.try_find("worktree-diff-error").is_none());
+        assert!(window.find("worktree-diff-file-loading").visible());
+
+        let banner_texts = texts_within(window, "review-rail-budget-banner").join(" ");
+        assert!(
+            banner_texts.contains("512 KiB"),
+            "budget banner must state 512 KiB limit: {banner_texts:?}"
+        );
+        assert_eq!(
+            label_text_in(window, "review-rail-summary").as_deref(),
+            Some("Worktree · 4 files (2 untracked)")
+        );
+        assert_eq!(
+            label_text_in(window, "review-file-2-untracked").as_deref(),
+            Some("Untracked")
+        );
+        assert_eq!(
+            label_text_in(window, "review-file-3-untracked").as_deref(),
+            Some("Untracked")
+        );
+        assert!(
+            !test_support::texts(window)
+                .iter()
+                .any(|item| item.text().contains("Diff unavailable")),
+            "budget fallback must never collapse ReviewRail into Diff unavailable"
+        );
+    });
+
+    // 2. Tracked oversized file transitions Loading -> Loaded(Patch { truncated: true }) with
+    //    truncated banner + Copy path -> clipboard write + "Path copied" feedback.
+    let truncated_tracked_patch = concat!(
+        "diff --git a/src/alpha_huge.rs b/src/alpha_huge.rs\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/src/alpha_huge.rs\n",
+        "+++ b/src/alpha_huge.rs\n",
+        "@@ -1 +1 @@\n",
+        "-const OLD: usize = 1;\n",
+        "+const NEW: usize = 2;\n",
+    );
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.complete_file_diff(
+                request_id,
+                "src/alpha_huge.rs",
+                Ok(GitDiffFileResponse {
+                    patch: truncated_tracked_patch.to_owned(),
+                    truncated: true,
+                    binary: false,
+                    untracked: false,
+                    total_bytes: Some(786_432),
+                    limit_bytes: Some(524_288),
+                }),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.find("worktree-diff-truncated-banner").visible());
+        assert!(window.find("worktree-diff-content").visible());
+        assert!(window.find("review-copy-path").visible());
+        assert!(window.try_find("review-copy-path-feedback").is_none());
+        let banner_text = texts_within(window, "worktree-diff-truncated-banner").join(" ");
+        assert!(
+            banner_text.contains("512 KiB") && banner_text.contains("768 KiB"),
+            "truncated banner must report limit and total file size: {banner_text:?}"
+        );
+        assert!(
+            window
+                .find("review-copy-path")
+                .label()
+                .is_some_and(|label| label.contains("Copy path")),
+            "truncated banner must show Copy path button"
+        );
+        window.click("review-copy-path", cx);
+    });
+    settle(&mut cx);
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("src/alpha_huge.rs"));
+    cx.update(|window, _| {
+        assert_eq!(
+            label_text_in(window, "review-copy-path-feedback").as_deref(),
+            Some("Path copied")
+        );
+    });
+
+    // 3. Selecting untracked text file transitions Loading -> Loaded(Patch { truncated: true, untracked: true }),
+    //    showing Untracked badge, truncated banner, and Copy path.
+    cx.update(|window, cx| window.click("review-file-3", cx));
+    settle(&mut cx);
+    review.read_with(&cx, |review, _| {
+        assert_eq!(review.selected_path(), Some("notes/new_file.rs"));
+        assert!(matches!(
+            review.file_load_state("notes/new_file.rs"),
+            FileDiffLoadState::Loading
+        ));
+    });
+    cx.update(|window, _| {
+        assert!(window.find("worktree-diff-file-loading").visible());
+    });
+    let truncated_untracked_patch = concat!(
+        "diff --git a/notes/new_file.rs b/notes/new_file.rs\n",
+        "new file mode 100644\n",
+        "--- /dev/null\n",
+        "+++ b/notes/new_file.rs\n",
+        "@@ -0,0 +1,2 @@\n",
+        "+pub fn added_one() {}\n",
+        "+pub fn added_two() {}\n",
+    );
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.complete_file_diff(
+                request_id,
+                "notes/new_file.rs",
+                Ok(GitDiffFileResponse {
+                    patch: truncated_untracked_patch.to_owned(),
+                    truncated: true,
+                    binary: false,
+                    untracked: true,
+                    total_bytes: Some(614_400),
+                    limit_bytes: Some(524_288),
+                }),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.find("worktree-diff-truncated-banner").visible());
+        assert_eq!(
+            label_text_in(window, "worktree-diff-untracked-badge").as_deref(),
+            Some("Untracked")
+        );
+        assert!(window.find("worktree-diff-content").visible());
+        assert!(window.try_find("review-copy-path-feedback").is_none());
+        window.click("review-copy-path", cx);
+    });
+    settle(&mut cx);
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("notes/new_file.rs"));
+    cx.update(|window, _| {
+        assert_eq!(
+            label_text_in(window, "review-copy-path-feedback").as_deref(),
+            Some("Path copied")
+        );
+    });
+
+    // 4. Selecting untracked binary file transitions Loading -> Binary panel with byte size + Copy path.
+    cx.update(|window, cx| window.click("review-file-2", cx));
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("worktree-diff-file-loading").visible());
+    });
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.complete_file_diff(
+                request_id,
+                "assets/logo.bin",
+                Ok(GitDiffFileResponse {
+                    patch: String::new(),
+                    truncated: false,
+                    binary: true,
+                    untracked: true,
+                    total_bytes: Some(12_288),
+                    limit_bytes: Some(524_288),
+                }),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.find("worktree-diff-binary").visible());
+        let binary_text = texts_within(window, "worktree-diff-binary").join(" ");
+        assert!(
+            binary_text.contains("Untracked binary file")
+                && binary_text.contains("assets/logo.bin · 12 KiB"),
+            "binary panel must include title and path + byte size: {binary_text:?}"
+        );
+        assert!(
+            window
+                .find("review-copy-path")
+                .label()
+                .is_some_and(|label| label.contains("Copy path")),
+            "binary panel must expose Copy path button"
+        );
+        window.click("review-copy-path", cx);
+    });
+    settle(&mut cx);
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("assets/logo.bin"));
+    cx.update(|window, _| {
+        assert_eq!(
+            label_text_in(window, "review-copy-path-feedback").as_deref(),
+            Some("Path copied")
+        );
+    });
+
+    // 5. Selecting a failing file renders isolated per-file error with Retry button, and Retry
+    //    re-enters Loading without discarding other cached files.
+    cx.update(|window, cx| window.click("review-file-1", cx));
+    settle(&mut cx);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.complete_file_diff(
+                request_id,
+                "src/zeta_broken.rs",
+                Err("Host git/diff timed out for src/zeta_broken.rs.".to_owned()),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, cx| {
+        assert!(window.find("worktree-diff-file-error").visible());
+        let error_text = texts_within(window, "worktree-diff-file-error").join(" ");
+        assert!(
+            error_text.contains("Host git/diff timed out"),
+            "file error panel must explain failure: {error_text:?}"
+        );
+        let retry_btn = window.find("review-file-retry");
+        assert!(retry_btn.visible());
+        assert!(
+            retry_btn
+                .label()
+                .is_some_and(|label| label.contains("Retry")),
+            "file error panel must render Retry button"
+        );
+        window.click("review-file-retry", cx);
+    });
+    settle(&mut cx);
+    review.read_with(&cx, |review, _| {
+        assert!(matches!(
+            review.file_load_state("src/zeta_broken.rs"),
+            FileDiffLoadState::Loading
+        ));
+        assert!(matches!(
+            review.file_load_state("assets/logo.bin"),
+            FileDiffLoadState::Loaded(LoadedFileDiff::Binary { .. })
+        ));
+    });
+    cx.update(|window, _| {
+        assert!(window.find("worktree-diff-file-loading").visible());
+    });
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn review_rail_full_patch_includes_untracked_files_without_hiding_them(cx: &mut TestAppContext) {
+    use metis::{
+        client::{GitDiffFileResponse, GitStatusEntry},
+        session_transport::{WorkspaceDiffMode, WorkspaceDiffOverview},
+    };
+
+    let (handle, view, intents) = open_preview_at(cx, preview(), 1440., 900.);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    cx.update(|window, cx| window.click("worktree-diff", cx));
+    settle(&mut cx);
+    let request_id = match intents.borrow().as_slice() {
+        [SessionIntent::GitDiff { request_id, .. }] => *request_id,
+        intents => panic!("expected one Worktree diff request, got {intents:?}"),
+    };
+
+    let review = view.read_with(&cx, |view, _| {
+        view.review_rail
+            .as_ref()
+            .expect("ReviewRail")
+            .review
+            .clone()
+    });
+    let overview = WorkspaceDiffOverview {
+        mode: WorkspaceDiffMode::FullPatch(String::new()),
+        entries: vec![
+            GitStatusEntry {
+                path: "new_a.rs".to_owned(),
+                index_status: '?',
+                worktree_status: '?',
+                orig_path: None,
+            },
+            GitStatusEntry {
+                path: "new_b.bin".to_owned(),
+                index_status: '?',
+                worktree_status: '?',
+                orig_path: None,
+            },
+        ],
+    };
+
+    let auto_fetch = cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.complete_overview(request_id, Ok(overview), cx)
+        })
+    });
+    assert_eq!(auto_fetch.as_deref(), Some("new_a.rs"));
+    settle(&mut cx);
+
+    cx.update(|window, _| {
+        assert!(window.try_find("review-rail-budget-banner").is_none());
+        assert!(window.try_find("worktree-diff-empty").is_none());
+        assert!(window.find("worktree-diff-file-loading").visible());
+        assert_eq!(
+            label_text_in(window, "review-rail-summary").as_deref(),
+            Some("Worktree · 2 files (2 untracked)")
+        );
+        assert_eq!(
+            label_text_in(window, "review-file-0-path").as_deref(),
+            Some("new_a.rs")
+        );
+        assert_eq!(
+            label_text_in(window, "review-file-0-untracked").as_deref(),
+            Some("Untracked")
+        );
+        assert_eq!(
+            label_text_in(window, "review-file-1-path").as_deref(),
+            Some("new_b.bin")
+        );
+        assert_eq!(
+            label_text_in(window, "review-file-1-untracked").as_deref(),
+            Some("Untracked")
+        );
+        let all_texts = test_support::texts(window);
+        assert!(
+            !all_texts.iter().any(|item| {
+                item.text().contains("No tracked file changes")
+                    || item.text().contains("No file changes")
+            }),
+            "untracked-only workspace must never say No tracked file changes / No file changes"
+        );
+    });
+
+    let synthesized_patch = concat!(
+        "diff --git a/new_a.rs b/new_a.rs\n",
+        "new file mode 100644\n",
+        "--- /dev/null\n",
+        "+++ b/new_a.rs\n",
+        "@@ -0,0 +1,2 @@\n",
+        "+pub fn greet() {}\n",
+        "+pub fn farewell() {}\n",
+    );
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.complete_file_diff(
+                request_id,
+                "new_a.rs",
+                Ok(GitDiffFileResponse {
+                    patch: synthesized_patch.to_owned(),
+                    truncated: false,
+                    binary: false,
+                    untracked: true,
+                    total_bytes: Some(39),
+                    limit_bytes: Some(524_288),
+                }),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        assert!(window.find("worktree-diff-content").visible());
+        assert!(window.try_find("worktree-diff-truncated-banner").is_none());
+        assert_eq!(
+            label_text_in(window, "worktree-diff-untracked-badge").as_deref(),
+            Some("Untracked")
+        );
+        let mut file = window.within(("diff-file", 0_usize));
+        assert!(
+            file.find("collapse-file")
+                .label()
+                .is_some_and(|label| label.contains("new_a.rs"))
+        );
+        assert_eq!(
+            file.within(("new", 0_usize)).find("source").label(),
+            Some("pub fn greet() {}")
+        );
+        window.click("review-file-1", cx);
+    });
+    settle(&mut cx);
+
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.complete_file_diff(
+                request_id,
+                "new_b.bin",
+                Ok(GitDiffFileResponse {
+                    patch: String::new(),
+                    truncated: false,
+                    binary: true,
+                    untracked: true,
+                    total_bytes: Some(256),
+                    limit_bytes: Some(524_288),
+                }),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("worktree-diff-binary").visible());
+        let binary_text = texts_within(window, "worktree-diff-binary").join(" ");
+        assert!(
+            binary_text.contains("Untracked binary file")
+                && binary_text.contains("new_b.bin · 256 B"),
+            "expected untracked binary metadata for new_b.bin, got {binary_text:?}"
+        );
+    });
+}
+
 #[path = "review_tests.rs"]
 mod review_tests;
