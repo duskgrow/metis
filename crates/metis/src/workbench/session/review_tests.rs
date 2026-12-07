@@ -2000,3 +2000,177 @@ fn slash_command_timeline_narrow_window_and_scaled_text_stay_within_bounds(
         });
     }
 }
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn compaction_timeline_narrow_window_and_scaled_text_stay_within_bounds(cx: &mut TestAppContext) {
+    let multiline_summary = [
+        "Summarized Turn 1 tool outputs and workspace exploration.",
+        "Kept active file paths and verification steps intact.",
+        "Preserved_a_long_unbroken_summary_identifier_segment_to_verify_horizontal_containment",
+        "Ready to continue implementation without losing prior context.",
+    ]
+    .join("\n");
+
+    for text_scale in [1.0_f32, 1.25_f32, 1.5_f32] {
+        let mut projection = preview();
+        let session = &mut projection.sessions[0];
+        session.active_turn = None;
+        session.items = Rc::new(vec![
+            TimelineItem::User {
+                id: "u-narrow-pre".to_owned(),
+                text: "Pre-compaction message".into(),
+            },
+            TimelineItem::Compaction(CompactionProjection {
+                compaction_id: "cmp-narrow-run".to_owned(),
+                source_command_id: Some("cmd-compact-run".to_owned()),
+                is_manual: true,
+                status: CompactionStatus::Running,
+                summary: None,
+                shadowed_item_count: None,
+                shadowed_token_count: None,
+                anchor_seq: 10,
+            }),
+            TimelineItem::Compaction(CompactionProjection {
+                compaction_id: "cmp-narrow-done".to_owned(),
+                source_command_id: Some("cmd-compact-done".to_owned()),
+                is_manual: true,
+                status: CompactionStatus::Completed,
+                summary: Some(multiline_summary.as_str().into()),
+                shadowed_item_count: Some(14),
+                shadowed_token_count: Some(24_600),
+                anchor_seq: 11,
+            }),
+            TimelineItem::Compaction(CompactionProjection {
+                compaction_id: "cmp-narrow-split".to_owned(),
+                source_command_id: None,
+                is_manual: false,
+                status: CompactionStatus::Completed,
+                summary: None,
+                shadowed_item_count: None,
+                shadowed_token_count: None,
+                anchor_seq: 12,
+            }),
+            TimelineItem::Compaction(CompactionProjection {
+                compaction_id: "cmp-narrow-fail".to_owned(),
+                source_command_id: None,
+                is_manual: false,
+                status: CompactionStatus::Failed {
+                    error: "Compaction request timed out while generating summary. Conversation history remains intact."
+                        .to_owned(),
+                },
+                summary: None,
+                shadowed_item_count: None,
+                shadowed_token_count: None,
+                anchor_seq: 13,
+            }),
+        ]);
+        session.turns = Rc::new(vec![TurnSpan {
+            number: 1,
+            start: 0,
+            len: 1,
+        }]);
+
+        let (handle, _view, _) = open_preview_at_scaled(cx, projection, 1120., 760., text_scale);
+        let mut cx = visual(handle, cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&mut cx);
+
+        cx.update(|window, cx| {
+            let timeline = window.find("session-timeline-content").bounds();
+            let run_item = window.find("compaction-item-cmp-narrow-run").bounds();
+            let done_item = window.find("compaction-item-cmp-narrow-done").bounds();
+            let done_header = window.find("compaction-header-cmp-narrow-done").bounds();
+            let done_status = window.find("compaction-status-cmp-narrow-done").bounds();
+            let done_metrics = window.find("compaction-metrics-cmp-narrow-done").bounds();
+            let done_toggle = window.find("compaction-toggle-cmp-narrow-done").bounds();
+            let split_item = window.find("compaction-item-cmp-narrow-split").bounds();
+            let split_hint = window.find("compaction-hint-cmp-narrow-split").bounds();
+            let fail_item = window.find("compaction-item-cmp-narrow-fail").bounds();
+            let fail_error = window.find("compaction-error-cmp-narrow-fail").bounds();
+
+            assert!(
+                timeline.size.height >= px(MIN_TIMELINE_HEIGHT - 1.),
+                "scale {text_scale}: timeline below MIN_TIMELINE_HEIGHT: {timeline:?}"
+            );
+            for (name, bounds) in [
+                ("compaction-run", run_item),
+                ("compaction-done", done_item),
+                ("compaction-done-header", done_header),
+                ("compaction-done-status", done_status),
+                ("compaction-done-metrics", done_metrics),
+                ("compaction-done-toggle", done_toggle),
+                ("compaction-split", split_item),
+                ("compaction-split-hint", split_hint),
+                ("compaction-fail", fail_item),
+                ("compaction-fail-error", fail_error),
+            ] {
+                assert!(
+                    bounds.left() >= timeline.left() - px(1.)
+                        && bounds.right() <= timeline.right() + px(1.)
+                        && bounds.right() <= px(1120.5),
+                    "scale {text_scale}: {name} overflows timeline at 1120x760: {bounds:?}, timeline={timeline:?}"
+                );
+            }
+            assert!(
+                done_toggle.size.width >= px(24.) && done_toggle.size.height >= px(24.),
+                "scale {text_scale}: Show summary toggle below 24x24 hit target: {done_toggle:?}"
+            );
+            assert!(
+                done_item.top() >= run_item.bottom() - px(1.)
+                    && split_item.top() >= done_item.bottom() - px(1.)
+                    && fail_item.top() >= split_item.bottom() - px(1.),
+                "scale {text_scale}: compaction markers overlapped vertically: run={run_item:?}, done={done_item:?}, split={split_item:?}, fail={fail_item:?}"
+            );
+            assert!(window.try_find("compaction-toggle-cmp-narrow-split").is_none());
+
+            window.click("compaction-toggle-cmp-narrow-done", cx);
+        });
+        settle(&mut cx);
+
+        cx.update(|window, _| {
+            let timeline = window.find("session-timeline-content").bounds();
+            let done_item = window.find("compaction-item-cmp-narrow-done").bounds();
+            let done_header = window.find("compaction-header-cmp-narrow-done").bounds();
+            let done_summary = window.find("compaction-summary-cmp-narrow-done").bounds();
+            let done_toggle = window.find("compaction-toggle-cmp-narrow-done");
+            let done_toggle_bounds = done_toggle.bounds();
+            let card = window.find("composer-card").bounds();
+            let stats = window.find("composer-stats").bounds();
+
+            assert_eq!(done_toggle.label(), Some("Hide summary"));
+            assert!(
+                texts_within(window, "compaction-summary-cmp-narrow-done")
+                    .join("\n")
+                    .contains("Ready to continue implementation without losing prior context."),
+                "scale {text_scale}: expanded compaction summary must render full bounded text"
+            );
+            for (name, bounds) in [
+                ("expanded-compaction-item", done_item),
+                ("expanded-compaction-header", done_header),
+                ("expanded-compaction-summary", done_summary),
+                ("expanded-compaction-toggle", done_toggle_bounds),
+            ] {
+                assert!(
+                    bounds.left() >= timeline.left() - px(1.)
+                        && bounds.right() <= timeline.right() + px(1.)
+                        && bounds.right() <= px(1120.5),
+                    "scale {text_scale}: {name} overflows timeline after expand: {bounds:?}, timeline={timeline:?}"
+                );
+            }
+            assert!(
+                done_summary.top() >= done_header.bottom() - px(1.),
+                "scale {text_scale}: expanded summary overlapped compaction header: header={done_header:?}, summary={done_summary:?}"
+            );
+            assert!(
+                done_toggle_bounds.size.width >= px(24.)
+                    && done_toggle_bounds.size.height >= px(24.),
+                "scale {text_scale}: Hide summary toggle below 24x24 hit target: {done_toggle_bounds:?}"
+            );
+            assert!(
+                card.bottom() <= px(760.5) && stats.bottom() <= px(760.5),
+                "scale {text_scale}: expanded compaction pushed Composer/stats out of 1120x760 viewport: card={card:?}, stats={stats:?}"
+            );
+        });
+    }
+}

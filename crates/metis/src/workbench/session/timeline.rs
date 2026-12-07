@@ -23,9 +23,9 @@ use gpui_kit::{
 };
 
 use super::{
-    ActiveTurnHeader, CommandProjection, CommandStatus, ConnectionState, FocusAnchor, MainView,
-    Region, ResolvedTokens, SessionKey, SessionProjection, TimelineItem, ToolCallProjection,
-    TurnSpan, Workbench,
+    ActiveTurnHeader, CommandProjection, CommandStatus, CompactionProjection, CompactionStatus,
+    ConnectionState, FocusAnchor, MainView, Region, ResolvedTokens, SessionKey, SessionProjection,
+    TimelineItem, ToolCallProjection, TurnSpan, Workbench,
     host_bridge::HistoryPaginationView,
     host_projection::{JobSummary, SessionJobsProjection},
     session_id,
@@ -40,6 +40,12 @@ const COMMAND_LINE_MAX_BYTES: usize = 160;
 const COMMAND_PREVIEW_MAX_LINES: usize = 3;
 const COMMAND_PREVIEW_MAX_BYTES: usize = 280;
 const COMMAND_OUTPUT_MAX_BYTES: usize = 8192;
+const COMPACTION_TOGGLE_MIN_HIT_TARGET: f32 = 24.;
+const COMPACTION_DIVIDER_MIN_WIDTH: f32 = 12.;
+const COMPACTION_SUMMARY_MAX_BYTES: usize = 8192;
+const COMPACTION_ERROR_MAX_BYTES: usize = 2048;
+const COMPACTION_ERROR_PREVIEW_MAX_LINES: usize = 3;
+const COMPACTION_ERROR_PREVIEW_MAX_BYTES: usize = 280;
 const TOP_LOAD_THRESHOLD: f32 = 0.;
 
 /// One virtual-list row. Completed Turns stay item-per-row so long histories
@@ -155,6 +161,9 @@ fn same_item_identity(previous: &TimelineItem, current: &TimelineItem) -> bool {
         }
         (TimelineItem::Command(previous), TimelineItem::Command(current)) => {
             previous.command_id == current.command_id
+        }
+        (TimelineItem::Compaction(previous), TimelineItem::Compaction(current)) => {
+            previous.compaction_id == current.compaction_id
         }
         _ => false,
     }
@@ -416,6 +425,9 @@ struct TimelineSession {
     /// Per-command disclosure overrides keyed by `command_id` (absent uses default:
     /// collapsed for `Success`, expanded for `Error`).
     open_commands: BTreeMap<String, bool>,
+    /// Per-compaction disclosure overrides keyed by `compaction_id` (absent uses
+    /// default: collapsed for `Completed` summaries, expanded for long `Failed` errors).
+    open_compactions: BTreeMap<String, bool>,
     tool_bounds: Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
     active_card_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     _scroll_subscription: Subscription,
@@ -530,7 +542,9 @@ impl SessionTimeline {
                         .entry(call.key.call_id.clone())
                         .or_insert_with(|| cx.focus_handle());
                 }
-                TimelineItem::User { .. } | TimelineItem::Command(_) => {}
+                TimelineItem::User { .. }
+                | TimelineItem::Command(_)
+                | TimelineItem::Compaction(_) => {}
             }
         }
         sync_scroller(state, &previous_rows, &previous_items, &self.items, cx);
@@ -561,6 +575,7 @@ impl SessionTimeline {
                 tool_focus: BTreeMap::new(),
                 open_tools: BTreeSet::new(),
                 open_commands: BTreeMap::new(),
+                open_compactions: BTreeMap::new(),
                 tool_bounds: Arc::new(Mutex::new(BTreeMap::new())),
                 active_card_bounds: Arc::new(Mutex::new(None)),
                 _scroll_subscription: scroll_subscription,
@@ -882,10 +897,28 @@ impl SessionTimeline {
         }
         cx.notify();
     }
+
+    fn toggle_compaction(&mut self, compaction_id: &str, open: bool, cx: &mut Context<Self>) {
+        let Some(state) = self.states.get_mut(&self.session) else {
+            return;
+        };
+        state
+            .open_compactions
+            .insert(compaction_id.to_owned(), open);
+        let stable_id = format!("compaction:{compaction_id}");
+        if let Some(index) = state.item_ids.iter().position(|id| id == &stable_id)
+            && let Some(row) = row_for_item(&state.rows, index)
+        {
+            state.scroller.update(cx, |scroller, cx| {
+                scroller.remeasure_items(row..row + 1, cx);
+            });
+        }
+        cx.notify();
+    }
 }
 
 /// Evicted journal rows must not keep parsed Markdown, tool state, or command
-/// disclosure overrides alive.
+/// / compaction disclosure overrides alive.
 fn retain_visible_state(state: &mut TimelineSession, items: &[TimelineItem], item_ids: &[String]) {
     let visible = item_ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
     state.markdown.retain(|id, _| visible.contains(id.as_str()));
@@ -908,6 +941,16 @@ fn retain_visible_state(state: &mut TimelineSession, items: &[TimelineItem], ite
     state
         .open_commands
         .retain(|id, _| commands.contains(id.as_str()));
+    let compactions = items
+        .iter()
+        .filter_map(|item| match item {
+            TimelineItem::Compaction(compaction) => Some(compaction.compaction_id.as_str()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    state
+        .open_compactions
+        .retain(|id, _| compactions.contains(id.as_str()));
     state
         .tool_bounds
         .lock()
@@ -987,6 +1030,7 @@ impl Render for SessionTimeline {
         let tool_focus = state.tool_focus.clone();
         let open_tools = state.open_tools.clone();
         let open_commands = state.open_commands.clone();
+        let open_compactions = state.open_compactions.clone();
         let tool_bounds = Arc::clone(&state.tool_bounds);
         let active_card_bounds = Arc::clone(&state.active_card_bounds);
         let connection = state.connection;
@@ -1010,6 +1054,7 @@ impl Render for SessionTimeline {
                     &tool_focus,
                     &open_tools,
                     &open_commands,
+                    &open_compactions,
                     &tool_bounds,
                     &active_card_bounds,
                     connection,
@@ -1073,6 +1118,7 @@ fn render_row(
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
     open_commands: &BTreeMap<String, bool>,
+    open_compactions: &BTreeMap<String, bool>,
     tool_bounds: &Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
     active_card_bounds: &Arc<Mutex<Option<Bounds<Pixels>>>>,
     connection: ConnectionState,
@@ -1097,6 +1143,7 @@ fn render_row(
                 tool_focus,
                 open_tools,
                 open_commands,
+                open_compactions,
                 tool_bounds,
                 connection,
                 pending_link,
@@ -1122,6 +1169,7 @@ fn render_row(
             tool_focus,
             open_tools,
             open_commands,
+            open_compactions,
             tool_bounds,
             active_card_bounds,
             connection,
@@ -1310,6 +1358,7 @@ fn render_active_turn(
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
     open_commands: &BTreeMap<String, bool>,
+    open_compactions: &BTreeMap<String, bool>,
     tool_bounds: &Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
     active_card_bounds: &Arc<Mutex<Option<Bounds<Pixels>>>>,
     connection: ConnectionState,
@@ -1379,6 +1428,7 @@ fn render_active_turn(
                             tool_focus,
                             open_tools,
                             open_commands,
+                            open_compactions,
                             tool_bounds,
                             connection,
                             pending_link,
@@ -1409,6 +1459,7 @@ fn render_item(
     tool_focus: &BTreeMap<String, FocusHandle>,
     open_tools: &BTreeSet<String>,
     open_commands: &BTreeMap<String, bool>,
+    open_compactions: &BTreeMap<String, bool>,
     tool_bounds: &Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
     connection: ConnectionState,
     pending_link: &Arc<Mutex<Option<String>>>,
@@ -1494,7 +1545,315 @@ fn render_item(
         TimelineItem::Command(command) => {
             render_command_item(&command, entity, open_commands, tokens)
         }
+        TimelineItem::Compaction(compaction) => {
+            render_compaction_item(&compaction, entity, open_compactions, tokens)
+        }
     }
+}
+
+fn format_compact_tokens(tokens: i64) -> Option<String> {
+    let count = u64::try_from(tokens).ok().filter(|&n| n > 0)?;
+    if count == 1 {
+        return Some("1 token".to_owned());
+    }
+    if count < 1_000 {
+        return Some(format!("{count} tokens"));
+    }
+    // Promote at 999_500 so rounding in the `k` scale never emits `~1000k tokens`.
+    let (unit, suffix) = if count < 999_500 {
+        (1_000_u64, "k")
+    } else {
+        (1_000_000_u64, "M")
+    };
+    let rounded_div =
+        |value: u64, divisor: u64| value / divisor + u64::from(value % divisor >= divisor / 2);
+    if count / unit < 100 {
+        let tenths = rounded_div(count, unit / 10);
+        if tenths.is_multiple_of(10) {
+            Some(format!("~{}{suffix} tokens", tenths / 10))
+        } else {
+            Some(format!("~{}.{}{suffix} tokens", tenths / 10, tenths % 10))
+        }
+    } else {
+        Some(format!("~{}{suffix} tokens", rounded_div(count, unit)))
+    }
+}
+
+fn format_compaction_metrics(compaction: &CompactionProjection) -> Option<String> {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(count) = compaction.shadowed_item_count.filter(|&count| count > 0) {
+        if count == 1 {
+            parts.push("1 item".to_owned());
+        } else {
+            parts.push(format!("{count} items"));
+        }
+    }
+    if let Some(tokens) = compaction
+        .shadowed_token_count
+        .and_then(format_compact_tokens)
+    {
+        parts.push(tokens);
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn compaction_headline(compaction: &CompactionProjection) -> String {
+    let provenance = if compaction.is_manual {
+        "/compact"
+    } else {
+        "Auto"
+    };
+    match &compaction.status {
+        CompactionStatus::Running => format!("Compacting context… · {provenance}"),
+        CompactionStatus::Completed => format!("Context compacted · {provenance}"),
+        CompactionStatus::Failed { .. } => format!("Context compaction failed · {provenance}"),
+    }
+}
+
+fn render_compaction_toggle(
+    compaction_id: &str,
+    expanded: bool,
+    show_label: &'static str,
+    hide_label: &'static str,
+    entity: &Entity<SessionTimeline>,
+) -> gpui_kit::AnyElement {
+    let next_open = !expanded;
+    let toggle_entity = entity.clone();
+    let toggle_id = compaction_id.to_owned();
+    let label = if expanded { hide_label } else { show_label };
+    let icon = if expanded {
+        IconName::ChevronUp
+    } else {
+        IconName::ChevronDown
+    };
+    Button::new(format!("compaction-toggle-{compaction_id}"))
+        .ghost()
+        .small()
+        .flex_none()
+        .icon(Icon::new(icon).xsmall())
+        .label(label)
+        .min_h(px(COMPACTION_TOGGLE_MIN_HIT_TARGET))
+        .min_w(px(COMPACTION_TOGGLE_MIN_HIT_TARGET))
+        .on_click(move |_, _, cx| {
+            toggle_entity.update(cx, |timeline, cx| {
+                timeline.toggle_compaction(&toggle_id, next_open, cx);
+            });
+        })
+        .into_any_element()
+}
+
+fn render_compaction_status(
+    compaction: &CompactionProjection,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let headline = compaction_headline(compaction);
+    let base = div()
+        .id(format!("compaction-status-{}", compaction.compaction_id))
+        .test_support()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_1p5();
+    match &compaction.status {
+        CompactionStatus::Running => base
+            .text_color(tokens.metis.status_info)
+            .child(div().flex_none().child(Spinner::new().xsmall()))
+            .child(div().min_w_0().child(Label::new(headline)))
+            .into_any_element(),
+        CompactionStatus::Completed => base
+            .text_color(tokens.metis.foreground_secondary)
+            .child(
+                div()
+                    .flex_none()
+                    .child(Icon::new(IconName::CircleCheck).xsmall()),
+            )
+            .child(div().min_w_0().child(Label::new(headline)))
+            .into_any_element(),
+        CompactionStatus::Failed { .. } => base
+            .text_color(tokens.metis.status_info)
+            .child(
+                div()
+                    .flex_none()
+                    .child(Icon::new(IconName::TriangleAlert).xsmall()),
+            )
+            .child(div().min_w_0().child(Label::new(headline)))
+            .into_any_element(),
+    }
+}
+
+fn render_compaction_disclosure(
+    compaction: &CompactionProjection,
+    entity: &Entity<SessionTimeline>,
+    open_compactions: &BTreeMap<String, bool>,
+    tokens: &ResolvedTokens,
+) -> (Option<gpui_kit::AnyElement>, Option<gpui_kit::AnyElement>) {
+    let compaction_id = &compaction.compaction_id;
+    match &compaction.status {
+        CompactionStatus::Running => (None, None),
+        CompactionStatus::Completed => {
+            let summary = compaction
+                .summary
+                .as_deref()
+                .map(|raw| sanitize_command_output(raw, COMPACTION_SUMMARY_MAX_BYTES))
+                .filter(|text| !text.is_empty());
+            let Some(summary_text) = summary else {
+                let hint = div()
+                    .id(format!("compaction-hint-{compaction_id}"))
+                    .test_support()
+                    .min_w_0()
+                    .text_color(tokens.projected.muted_foreground)
+                    .child(Label::new("Summary in earlier history"))
+                    .into_any_element();
+                return (Some(hint), None);
+            };
+            let expanded = open_compactions
+                .get(compaction_id)
+                .copied()
+                .unwrap_or(false);
+            let toggle = render_compaction_toggle(
+                compaction_id,
+                expanded,
+                "Show summary",
+                "Hide summary",
+                entity,
+            );
+            let body = expanded.then(|| {
+                div()
+                    .id(format!("compaction-summary-{compaction_id}"))
+                    .test_support()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .px_3()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(tokens.metis.border_subtle)
+                    .text_size(tokens.metis.metadata_font_size)
+                    .text_color(tokens.metis.foreground_secondary)
+                    .child(Label::new(summary_text))
+                    .into_any_element()
+            });
+            (Some(toggle), body)
+        }
+        CompactionStatus::Failed { error } => {
+            let error_display = prepare_bounded_text(
+                error,
+                COMPACTION_ERROR_MAX_BYTES,
+                COMPACTION_ERROR_PREVIEW_MAX_LINES,
+                COMPACTION_ERROR_PREVIEW_MAX_BYTES,
+            )
+            .unwrap_or_else(|| CommandOutputDisplay {
+                full:
+                    "Context compaction did not complete. Your conversation history is unchanged."
+                        .to_owned(),
+                preview:
+                    "Context compaction did not complete. Your conversation history is unchanged."
+                        .to_owned(),
+                collapsible: false,
+            });
+            let expanded = open_compactions.get(compaction_id).copied().unwrap_or(true);
+            let toggle = error_display.collapsible.then(|| {
+                render_compaction_toggle(
+                    compaction_id,
+                    expanded,
+                    "Show details",
+                    "Hide details",
+                    entity,
+                )
+            });
+            let visible_error = if error_display.collapsible && !expanded {
+                error_display.preview
+            } else {
+                error_display.full
+            };
+            let body = div()
+                .id(format!("compaction-error-{compaction_id}"))
+                .test_support()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .px_3()
+                .pb_2()
+                .border_b_1()
+                .border_color(tokens.metis.border_subtle)
+                .text_size(tokens.metis.metadata_font_size)
+                .text_color(tokens.projected.foreground)
+                .child(Label::new(visible_error))
+                .into_any_element();
+            (toggle, Some(body))
+        }
+    }
+}
+
+fn render_compaction_item(
+    compaction: &CompactionProjection,
+    entity: &Entity<SessionTimeline>,
+    open_compactions: &BTreeMap<String, bool>,
+    tokens: &ResolvedTokens,
+) -> gpui_kit::AnyElement {
+    let compaction_id = &compaction.compaction_id;
+    let status_chip = render_compaction_status(compaction, tokens);
+    let (header_action, body) =
+        render_compaction_disclosure(compaction, entity, open_compactions, tokens);
+    let metrics_chip = format_compaction_metrics(compaction).map(|text| {
+        div()
+            .id(format!("compaction-metrics-{compaction_id}"))
+            .test_support()
+            .min_w_0()
+            .text_color(tokens.projected.muted_foreground)
+            .child(Label::new(text))
+    });
+
+    div()
+        .id(format!("compaction-item-{compaction_id}"))
+        .test_support()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .my_2()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .id(format!("compaction-header-{compaction_id}"))
+                .test_support()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(COMPACTION_DIVIDER_MIN_WIDTH))
+                        .border_t_1()
+                        .border_color(tokens.metis.border_subtle),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .gap_x_2()
+                        .gap_y_1()
+                        .text_size(tokens.metis.metadata_font_size)
+                        .child(status_chip)
+                        .children(metrics_chip)
+                        .children(header_action),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(COMPACTION_DIVIDER_MIN_WIDTH))
+                        .border_t_1()
+                        .border_color(tokens.metis.border_subtle),
+                ),
+        )
+        .children(body)
+        .into_any_element()
 }
 
 fn truncate_utf8_with_ellipsis(text: &str, max_bytes: usize) -> String {
@@ -1565,14 +1924,18 @@ struct CommandOutputDisplay {
     collapsible: bool,
 }
 
-fn prepare_command_output(raw: &str) -> Option<CommandOutputDisplay> {
-    let full = sanitize_command_output(raw, COMMAND_OUTPUT_MAX_BYTES);
+fn prepare_bounded_text(
+    raw: &str,
+    max_bytes: usize,
+    preview_max_lines: usize,
+    preview_max_bytes: usize,
+) -> Option<CommandOutputDisplay> {
+    let full = sanitize_command_output(raw, max_bytes);
     if full.is_empty() {
         return None;
     }
     let line_count = full.lines().count();
-    let collapsible =
-        line_count > COMMAND_PREVIEW_MAX_LINES || full.len() > COMMAND_PREVIEW_MAX_BYTES;
+    let collapsible = line_count > preview_max_lines || full.len() > preview_max_bytes;
     if !collapsible {
         return Some(CommandOutputDisplay {
             preview: full.clone(),
@@ -1582,11 +1945,11 @@ fn prepare_command_output(raw: &str) -> Option<CommandOutputDisplay> {
     }
     let head = full
         .lines()
-        .take(COMMAND_PREVIEW_MAX_LINES)
+        .take(preview_max_lines)
         .collect::<Vec<_>>()
         .join("\n");
-    let preview = if head.len() > COMMAND_PREVIEW_MAX_BYTES {
-        truncate_utf8_with_ellipsis(&head, COMMAND_PREVIEW_MAX_BYTES)
+    let preview = if head.len() > preview_max_bytes {
+        truncate_utf8_with_ellipsis(&head, preview_max_bytes)
     } else {
         let mut out = head.trim_end().to_owned();
         out.push('…');
@@ -1597,6 +1960,15 @@ fn prepare_command_output(raw: &str) -> Option<CommandOutputDisplay> {
         preview,
         collapsible: true,
     })
+}
+
+fn prepare_command_output(raw: &str) -> Option<CommandOutputDisplay> {
+    prepare_bounded_text(
+        raw,
+        COMMAND_OUTPUT_MAX_BYTES,
+        COMMAND_PREVIEW_MAX_LINES,
+        COMMAND_PREVIEW_MAX_BYTES,
+    )
 }
 
 fn render_command_status(
@@ -2274,6 +2646,140 @@ mod tests {
             &timeline_scroller,
             &session_key,
             &initial,
+        );
+    }
+
+    #[test]
+    fn compaction_metrics_omit_missing_or_zero_counts() {
+        let mut split = CompactionProjection {
+            compaction_id: "cmp-split".to_owned(),
+            source_command_id: None,
+            is_manual: false,
+            status: CompactionStatus::Completed,
+            summary: None,
+            shadowed_item_count: None,
+            shadowed_token_count: None,
+            anchor_seq: 15,
+        };
+        assert_eq!(format_compaction_metrics(&split), None);
+
+        split.shadowed_item_count = Some(0);
+        split.shadowed_token_count = Some(0);
+        assert_eq!(format_compaction_metrics(&split), None);
+
+        split.shadowed_item_count = Some(1);
+        split.shadowed_token_count = None;
+        assert_eq!(format_compaction_metrics(&split).as_deref(), Some("1 item"));
+
+        split.shadowed_item_count = Some(12);
+        split.shadowed_token_count = Some(18_400);
+        assert_eq!(
+            format_compaction_metrics(&split).as_deref(),
+            Some("12 items · ~18.4k tokens")
+        );
+        assert_eq!(format_compact_tokens(420).as_deref(), Some("420 tokens"));
+        assert_eq!(
+            format_compact_tokens(125_400).as_deref(),
+            Some("~125k tokens")
+        );
+        assert_eq!(
+            format_compact_tokens(999_499).as_deref(),
+            Some("~999k tokens")
+        );
+        assert_eq!(
+            format_compact_tokens(999_500).as_deref(),
+            Some("~1M tokens")
+        );
+        assert_eq!(
+            format_compact_tokens(999_999).as_deref(),
+            Some("~1M tokens")
+        );
+        assert_eq!(
+            format_compact_tokens(1_000_000).as_deref(),
+            Some("~1M tokens")
+        );
+        assert_eq!(
+            format_compact_tokens(1_250_000).as_deref(),
+            Some("~1.3M tokens")
+        );
+    }
+
+    #[test]
+    fn compaction_scroll_anchor_preserves_identity_on_older_backfill() {
+        let mut before = preview().sessions.remove(0);
+        before.active_turn = None;
+        let window_split_compaction = CompactionProjection {
+            compaction_id: "cmp-split".to_owned(),
+            source_command_id: None,
+            is_manual: false,
+            status: CompactionStatus::Completed,
+            summary: None,
+            shadowed_item_count: None,
+            shadowed_token_count: None,
+            anchor_seq: 15,
+        };
+        before.items = Rc::new(vec![
+            TimelineItem::Compaction(window_split_compaction.clone()),
+            user_item("u-20", "post-compaction turn 2"),
+        ]);
+        before.turns = Rc::new(vec![TurnSpan {
+            number: 2,
+            start: 1,
+            len: 1,
+        }]);
+        let before_pagination = HistoryPaginationView {
+            can_load_older: true,
+            ..HistoryPaginationView::default()
+        };
+        let before_rows = timeline_rows(&before, &before.items, &before_pagination);
+        assert_eq!(before_rows.len(), 4);
+
+        let mut backfilled = window_split_compaction;
+        backfilled.summary = Some("Backfilled summary from older history page.".into());
+        backfilled.shadowed_item_count = Some(2);
+        backfilled.shadowed_token_count = Some(1_500);
+
+        let mut after = before.clone();
+        after.items = Rc::new(vec![
+            user_item("u-10", "pre-compaction prompt"),
+            user_item("u-11", "pre-compaction follow-up"),
+            TimelineItem::Compaction(backfilled),
+            user_item("u-20", "post-compaction turn 2"),
+        ]);
+        after.turns = Rc::new(vec![
+            TurnSpan {
+                number: 1,
+                start: 0,
+                len: 2,
+            },
+            TurnSpan {
+                number: 2,
+                start: 3,
+                len: 1,
+            },
+        ]);
+        let after_pagination = HistoryPaginationView::default();
+        let after_rows = timeline_rows(&after, &after.items, &after_pagination);
+        assert_eq!(after_rows.len(), 5);
+
+        assert_eq!(
+            plan_scroll_anchor(
+                false,
+                1,
+                before_rows.len(),
+                &before_rows,
+                &before.items,
+                &after_rows,
+                &after.items,
+            ),
+            ScrollAnchorPlan::PreserveExactRow {
+                old_anchor_ix: 1,
+                new_anchor_ix: 2,
+            }
+        );
+        assert_eq!(
+            item_at_row(&after_rows, 2).map(|idx| after.items[idx].stable_id()),
+            Some("compaction:cmp-split".to_owned())
         );
     }
 }

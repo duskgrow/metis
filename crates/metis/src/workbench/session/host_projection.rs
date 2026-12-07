@@ -21,10 +21,10 @@ use metis::{
 use serde_json::Value;
 
 use super::{
-    ActiveTurn, ApprovalState, CommandProjection, ExecutionState, SessionCommandState, SessionKey,
-    SessionPermissionState, SessionProjection, SharedText, StandaloneApprovalProjection,
-    StandaloneApprovalState, TimelineItem, ToolCallKey, ToolCallProjection, TurnSpan,
-    UnanswerableApprovalReason,
+    ActiveTurn, ApprovalState, CommandProjection, CompactionProjection, ExecutionState,
+    SessionCommandState, SessionKey, SessionPermissionState, SessionProjection, SharedText,
+    StandaloneApprovalProjection, StandaloneApprovalState, TimelineItem, ToolCallKey,
+    ToolCallProjection, TurnSpan, UnanswerableApprovalReason,
 };
 use crate::workbench::{
     history::ApprovalDecision,
@@ -2391,7 +2391,6 @@ impl HostSessionReducer {
 
     /// Projected durable compaction entries ordered deterministically by
     /// `(anchor_seq, compaction_id)`.
-    #[allow(dead_code)] // Consumed by HostSessionBridge and timeline compaction cards.
     pub(super) fn compaction_entries(&self) -> Vec<HostCompactionEntry> {
         let mut entries: Vec<HostCompactionEntry> =
             self.state.compactions.values().cloned().collect();
@@ -2431,12 +2430,25 @@ impl HostSessionReducer {
     pub(super) fn projection(&mut self) -> SessionProjection {
         self.state.sync_assistant_stream();
         let base_turns = turn_spans(&self.state.items);
+        let compactions = self.compaction_entries();
+        let claimed_command_ids: BTreeSet<&str> = compactions
+            .iter()
+            .filter_map(|entry| entry.source_command_id.as_deref())
+            .collect();
         let visible_commands: Vec<HostCommandEntry> = self
             .command_entries()
             .into_iter()
-            .filter(should_project_command_entry)
+            .filter(|entry| {
+                should_project_command_entry(entry)
+                    && !claimed_command_ids.contains(entry.command_id.as_str())
+            })
             .collect();
-        let (items, turns) = interleave_commands(&self.state.items, base_turns, &visible_commands);
+        let (items, turns) = interleave_out_of_turn_items(
+            &self.state.items,
+            base_turns,
+            &visible_commands,
+            &compactions,
+        );
         SessionProjection {
             key: self.key.clone(),
             connection: super::ConnectionState::Offline,
@@ -3828,40 +3840,70 @@ pub(super) fn should_project_command_entry(entry: &HostCommandEntry) -> bool {
         && !matches!(entry.status, HostCommandStatus::Error { .. }))
 }
 
-/// Interleave visible durable slash-command entries into the timeline at their
-/// chronological `anchor_seq` boundaries without attributing commands to any
-/// conversation [`TurnSpan`] or splitting a Turn's contiguous item range.
-fn interleave_commands(
+struct OutOfTurnItem {
+    anchor_seq: i64,
+    kind_rank: u8,
+    sort_id: String,
+    item: TimelineItem,
+}
+
+/// Interleave visible durable slash-command and compaction entries into the
+/// timeline at their chronological `anchor_seq` boundaries without attributing
+/// them to any conversation [`TurnSpan`] or splitting a Turn's contiguous item range.
+fn interleave_out_of_turn_items(
     items: &[SourcedItem],
     base_turns: Vec<TurnSpan>,
     commands: &[HostCommandEntry],
+    compactions: &[HostCompactionEntry],
 ) -> (Vec<TimelineItem>, Vec<TurnSpan>) {
-    if commands.is_empty() {
+    if commands.is_empty() && compactions.is_empty() {
         return (
             items.iter().map(|entry| entry.item.clone()).collect(),
             base_turns,
         );
     }
 
-    let mut out_items = Vec::with_capacity(items.len() + commands.len());
+    let mut extras = Vec::with_capacity(commands.len() + compactions.len());
+    for entry in commands {
+        extras.push(OutOfTurnItem {
+            anchor_seq: entry.anchor_seq,
+            kind_rank: 0,
+            sort_id: entry.command_id.clone(),
+            item: TimelineItem::Command(CommandProjection::from_host_entry(entry)),
+        });
+    }
+    for entry in compactions {
+        extras.push(OutOfTurnItem {
+            anchor_seq: entry.anchor_seq,
+            kind_rank: 1,
+            sort_id: entry.compaction_id.clone(),
+            item: TimelineItem::Compaction(CompactionProjection::from_host_entry(entry)),
+        });
+    }
+    extras.sort_by(|a, b| {
+        a.anchor_seq
+            .cmp(&b.anchor_seq)
+            .then_with(|| a.kind_rank.cmp(&b.kind_rank))
+            .then_with(|| a.sort_id.cmp(&b.sort_id))
+    });
+
+    let mut out_items = Vec::with_capacity(items.len() + extras.len());
     let mut out_turns = Vec::with_capacity(base_turns.len());
-    let mut cmd_idx = 0;
+    let mut extra_idx = 0;
     let mut item_cursor = 0;
 
-    let emit_commands_before =
-        |seq: i64, cmd_idx: &mut usize, out_items: &mut Vec<TimelineItem>| {
-            while *cmd_idx < commands.len() && commands[*cmd_idx].anchor_seq < seq {
-                out_items.push(TimelineItem::Command(CommandProjection::from_host_entry(
-                    &commands[*cmd_idx],
-                )));
-                *cmd_idx += 1;
+    let emit_extras_before =
+        |seq: i64, extra_idx: &mut usize, out_items: &mut Vec<TimelineItem>| {
+            while *extra_idx < extras.len() && extras[*extra_idx].anchor_seq < seq {
+                out_items.push(extras[*extra_idx].item.clone());
+                *extra_idx += 1;
             }
         };
 
     for span in base_turns {
         let start = span.start.min(items.len());
         while item_cursor < start {
-            emit_commands_before(items[item_cursor].seq, &mut cmd_idx, &mut out_items);
+            emit_extras_before(items[item_cursor].seq, &mut extra_idx, &mut out_items);
             out_items.push(items[item_cursor].item.clone());
             item_cursor += 1;
         }
@@ -3870,7 +3912,7 @@ fn interleave_commands(
         if len == 0 {
             continue;
         }
-        emit_commands_before(items[start].seq, &mut cmd_idx, &mut out_items);
+        emit_extras_before(items[start].seq, &mut extra_idx, &mut out_items);
         let new_start = out_items.len();
         for entry in &items[start..end] {
             out_items.push(entry.item.clone());
@@ -3884,16 +3926,14 @@ fn interleave_commands(
     }
 
     while item_cursor < items.len() {
-        emit_commands_before(items[item_cursor].seq, &mut cmd_idx, &mut out_items);
+        emit_extras_before(items[item_cursor].seq, &mut extra_idx, &mut out_items);
         out_items.push(items[item_cursor].item.clone());
         item_cursor += 1;
     }
 
-    while cmd_idx < commands.len() {
-        out_items.push(TimelineItem::Command(CommandProjection::from_host_entry(
-            &commands[cmd_idx],
-        )));
-        cmd_idx += 1;
+    while extra_idx < extras.len() {
+        out_items.push(extras[extra_idx].item.clone());
+        extra_idx += 1;
     }
 
     (out_items, out_turns)
@@ -9035,7 +9075,13 @@ mod tests {
         let projection = reducer.projection();
         assert_eq!(
             ids(&projection),
-            ["user:user-1", "tool:call-1", "model:model-1", "user:user-2"]
+            [
+                "user:user-1",
+                "tool:call-1",
+                "model:model-1",
+                "compaction:cmp-1",
+                "user:user-2"
+            ]
         );
         let call = tool(&projection, "call-1");
         assert_eq!(call.execution, ExecutionState::Succeeded);
@@ -9043,7 +9089,7 @@ mod tests {
         assert!(projection.items.iter().all(|item| match item {
             TimelineItem::User { text, .. } => !text.contains("INTERNAL MODEL PROMPT"),
             TimelineItem::Model { markdown, .. } => !markdown.contains("INTERNAL MODEL PROMPT"),
-            TimelineItem::Tool(_) | TimelineItem::Command(_) => true,
+            TimelineItem::Tool(_) | TimelineItem::Command(_) | TimelineItem::Compaction(_) => true,
         }));
         assert!(!reducer.has_active_compaction());
         assert_eq!(
@@ -9107,7 +9153,13 @@ mod tests {
         let projection = reducer.projection();
         assert_eq!(
             ids(&projection),
-            ["user:user-1", "model:model-1", "user:user-2"]
+            [
+                "user:user-1",
+                "model:model-1",
+                "user:user-2",
+                "compaction:cmp-1",
+                "compaction:cmp-2"
+            ]
         );
         let entries = reducer.compaction_entries();
         assert_eq!(entries.len(), 2);
@@ -9232,6 +9284,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn compaction_older_page_backfills_split_summary_and_preserves_pre_compaction_messages() {
         let mut reducer = reducer();
         // Initial snapshot starts mid-compaction at compact-checkpoint + compaction/end.
@@ -9251,6 +9304,17 @@ mod tests {
             .unwrap();
 
         assert!(!reducer.has_active_compaction());
+        let split_projection = reducer.projection();
+        assert_eq!(
+            ids(&split_projection),
+            ["compaction:cmp-split", "user:user-2"]
+        );
+        let TimelineItem::Compaction(split_item) = &split_projection.items[0] else {
+            panic!("expected window-split TimelineItem::Compaction");
+        };
+        assert_eq!(split_item.compaction_id, "cmp-split");
+        assert_eq!(split_item.summary, None);
+        assert!(!split_item.is_manual);
         assert_eq!(
             reducer.compaction_entries(),
             vec![HostCompactionEntry {
@@ -9304,9 +9368,29 @@ mod tests {
                 "user:user-1",
                 "tool:call-old",
                 "model:model-1",
+                "compaction:cmp-split",
                 "user:user-2"
             ]
         );
+        let TimelineItem::Compaction(backfilled_item) = &projection.items[3] else {
+            panic!("expected backfilled TimelineItem::Compaction");
+        };
+        assert_eq!(backfilled_item.compaction_id, "cmp-split");
+        assert_eq!(
+            projection.items[3].stable_id(),
+            split_projection.items[0].stable_id()
+        );
+        assert!(backfilled_item.is_manual);
+        assert_eq!(
+            backfilled_item.source_command_id.as_deref(),
+            Some("cmd-split")
+        );
+        assert_eq!(
+            backfilled_item.summary.as_deref(),
+            Some("Backfilled summary\nWith details")
+        );
+        assert_eq!(backfilled_item.shadowed_item_count, Some(4));
+        assert_eq!(backfilled_item.shadowed_token_count, Some(2048));
         let old_call = tool(&projection, "call-old");
         assert_eq!(old_call.execution, ExecutionState::Succeeded);
         assert_eq!(old_call.output.as_deref(), Some("older full output"));
@@ -9529,5 +9613,268 @@ mod tests {
         );
         assert!(!bounded.is_image_offloaded(0, 0) && !bounded.is_image_offloaded(3, 0));
         assert!(bounded.is_image_offloaded(4, 0) && bounded.is_image_offloaded(total_seqs - 1, 0));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn compaction_manual_compact_merges_by_source_command_id_and_preserves_noop_or_busy_commands() {
+        use super::super::{CommandStatus, CompactionStatus};
+
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(
+                &[
+                    turn_start_at(1, 1),
+                    user(2, "user-1", "initial prompt"),
+                    assistant_at(3, 1, 1, "model-1", "initial reply"),
+                    turn_end_at(4, 1, "completed"),
+                ],
+                4,
+                Some("Compact merge"),
+                false,
+                false,
+            ))
+            .unwrap();
+
+        // 1. `/compact` returning no-op (no `compaction/*`) stays a standard TimelineItem::Command.
+        reducer
+            .apply(&frame(command_run_event(5, "cmd-noop", "compact", None)))
+            .unwrap();
+        reducer
+            .apply(&frame(command_done_event(
+                6,
+                "cmd-noop",
+                "success",
+                Some("No compactable history yet."),
+                None,
+            )))
+            .unwrap();
+
+        // 2. `/compact` failing with busy error (no `compaction/*`) stays a TimelineItem::Command.
+        reducer
+            .apply(&frame(command_run_event(7, "cmd-busy", "compact", None)))
+            .unwrap();
+        reducer
+            .apply(&frame(command_done_event(
+                8,
+                "cmd-busy",
+                "error",
+                Some("Compaction is unavailable because the agent is busy."),
+                None,
+            )))
+            .unwrap();
+
+        // 3. Manual `/compact` brief window: `command/run` alone shows as Command until `compaction/start` lands.
+        reducer
+            .apply(&frame(command_run_event(9, "cmd-manual", "compact", None)))
+            .unwrap();
+        let brief = reducer.projection();
+        assert!(!brief.has_active_compaction());
+        assert_eq!(
+            ids(&brief),
+            [
+                "user:user-1",
+                "model:model-1",
+                "command:cmd-noop",
+                "command:cmd-busy",
+                "command:cmd-manual",
+            ]
+        );
+
+        // 4. Once `compaction/start` lands with `sourceCommandId == "cmd-manual"`, the duplicate
+        //    Command disappears immediately and ONE single `TimelineItem::Compaction` renders.
+        reducer
+            .apply(&frame(compaction_start_event(
+                10,
+                "cmp-manual",
+                Some("cmd-manual"),
+                None,
+            )))
+            .unwrap();
+        let running = reducer.projection();
+        assert!(running.has_active_compaction());
+        assert_eq!(
+            ids(&running),
+            [
+                "user:user-1",
+                "model:model-1",
+                "command:cmd-noop",
+                "command:cmd-busy",
+                "compaction:cmp-manual",
+            ]
+        );
+        let TimelineItem::Compaction(running_item) = &running.items[4] else {
+            panic!("expected merged running TimelineItem::Compaction");
+        };
+        assert_eq!(running_item.compaction_id, "cmp-manual");
+        assert_eq!(
+            running_item.source_command_id.as_deref(),
+            Some("cmd-manual")
+        );
+        assert!(running_item.is_manual);
+        assert_eq!(running_item.status, CompactionStatus::Running);
+        assert_eq!(running_item.summary, None);
+
+        // 5. Compaction completes and `command/done` lands: still ZERO duplicate `Command` for `cmd-manual`.
+        for ev in [
+            compaction_summary_event(
+                11,
+                "cmp-manual",
+                Some("cmd-manual"),
+                "Merged manual compaction summary",
+                Some((2, 3)),
+                Some(&[2, 3]),
+                Some(640),
+            ),
+            compact_checkpoint_event(12, "cmp-manual", Some("cmd-manual"), 2, 3),
+            compaction_end_event(13, "cmp-manual", Some("cmd-manual"), None, None),
+            command_done_event(
+                14,
+                "cmd-manual",
+                "success",
+                Some("Compacted 2 items"),
+                Some(11),
+            ),
+        ] {
+            reducer.apply(&frame(ev)).unwrap();
+        }
+        let completed = reducer.projection();
+        assert!(!completed.has_active_compaction());
+        assert_eq!(
+            ids(&completed),
+            [
+                "user:user-1",
+                "model:model-1",
+                "command:cmd-noop",
+                "command:cmd-busy",
+                "compaction:cmp-manual",
+            ]
+        );
+        let TimelineItem::Command(noop_cmd) = &completed.items[2] else {
+            panic!("expected noop TimelineItem::Command");
+        };
+        assert!(matches!(
+            &noop_cmd.status,
+            CommandStatus::Success { text: Some(text) } if text.as_ref() == "No compactable history yet."
+        ));
+        let TimelineItem::Command(busy_cmd) = &completed.items[3] else {
+            panic!("expected busy TimelineItem::Command");
+        };
+        assert!(matches!(
+            &busy_cmd.status,
+            CommandStatus::Error { text } if text.contains("busy")
+        ));
+        let TimelineItem::Compaction(done_item) = &completed.items[4] else {
+            panic!("expected completed TimelineItem::Compaction");
+        };
+        assert_eq!(done_item.status, CompactionStatus::Completed);
+        assert!(done_item.is_manual);
+        assert_eq!(
+            done_item.summary.as_deref(),
+            Some("Merged manual compaction summary")
+        );
+        assert_eq!(done_item.shadowed_item_count, Some(2));
+        assert_eq!(done_item.shadowed_token_count, Some(640));
+        assert_eq!(done_item.anchor_seq, 12);
+    }
+
+    #[test]
+    fn compaction_interleaves_outside_turn_spans_and_updates_active_turn_header() {
+        use super::super::{CompactionStatus, ConnectionState};
+
+        let mut reducer = reducer();
+        let events = [
+            turn_start_at(1, 1),
+            user(2, "user-1", "turn 1 prompt"),
+            assistant_at(3, 1, 1, "model-1", "turn 1 reply"),
+            turn_end_at(4, 1, "completed"),
+            command_run_event(5, "cmd-compact-1", "compact", None),
+            compaction_start_event(6, "cmp-between", Some("cmd-compact-1"), None),
+            compaction_summary_event(
+                7,
+                "cmp-between",
+                Some("cmd-compact-1"),
+                "Between turns summary",
+                Some((2, 3)),
+                Some(&[2, 3]),
+                Some(320),
+            ),
+            compact_checkpoint_event(8, "cmp-between", Some("cmd-compact-1"), 2, 3),
+            compaction_end_event(9, "cmp-between", Some("cmd-compact-1"), None, None),
+            command_done_event(
+                10,
+                "cmd-compact-1",
+                "success",
+                Some("Compacted 2 items"),
+                Some(7),
+            ),
+            turn_start_at(11, 2),
+            user(12, "user-2", "turn 2 prompt"),
+            compaction_start_event(13, "cmp-in-turn", None, Some(2)),
+            assistant_at(14, 2, 1, "model-2", "turn 2 partial"),
+        ];
+        reducer
+            .apply(&snapshot(&events, 14, Some("Interleave"), true, false))
+            .unwrap();
+
+        let mut projection = reducer.projection();
+        projection.connection = ConnectionState::Online;
+        assert_eq!(
+            ids(&projection),
+            [
+                "user:user-1",
+                "model:model-1",
+                "compaction:cmp-between",
+                "user:user-2",
+                "model:model-2",
+                "compaction:cmp-in-turn",
+            ]
+        );
+        // Both TurnSpans stay contiguous and exclude Compaction nodes.
+        assert_eq!(
+            projection.turns.as_ref(),
+            &vec![
+                TurnSpan {
+                    number: 1,
+                    start: 0,
+                    len: 2,
+                },
+                TurnSpan {
+                    number: 2,
+                    start: 3,
+                    len: 2,
+                },
+            ]
+        );
+        assert!(projection.has_active_compaction());
+        let header = projection
+            .active_turn_header()
+            .expect("active turn header during auto compaction");
+        assert_eq!(header.number, 2);
+        assert_eq!(header.status.as_ref(), "Compacting context · 1 step");
+
+        let TimelineItem::Compaction(in_turn) = &projection.items[5] else {
+            panic!("expected in-turn auto compaction item");
+        };
+        assert!(!in_turn.is_manual);
+        assert_eq!(in_turn.status, CompactionStatus::Running);
+
+        // Once auto compaction completes while Turn 2 is still running, header returns to Working.
+        reducer
+            .apply(&frame(compaction_end_event(
+                15,
+                "cmp-in-turn",
+                None,
+                Some(2),
+                None,
+            )))
+            .unwrap();
+        let mut after_compaction = reducer.projection();
+        after_compaction.connection = ConnectionState::Online;
+        assert!(!after_compaction.has_active_compaction());
+        let header_after = after_compaction
+            .active_turn_header()
+            .expect("active turn header after compaction");
+        assert_eq!(header_after.status.as_ref(), "Working · 1 step");
     }
 }

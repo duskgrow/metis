@@ -59,8 +59,8 @@ pub(super) use host_bridge::{
     HostCommandOutcome as CommandOutcome,
 };
 use host_projection::{
-    HostCommandEntry, HostCommandStatus, JobOutputProjection, SessionJobsProjection,
-    UserQuestionProjection,
+    HostCommandEntry, HostCommandStatus, HostCompactionEntry, HostCompactionStatus,
+    JobOutputProjection, SessionJobsProjection, UserQuestionProjection,
 };
 #[cfg(test)]
 use host_projection::{JobProjectionStatus, UserQuestionLifecycle};
@@ -424,6 +424,49 @@ impl CommandProjection {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum CompactionStatus {
+    Running,
+    Completed,
+    Failed { error: String },
+}
+
+/// Durable context-compaction marker projected onto the Session timeline outside
+/// conversation [`TurnSpan`] boundaries without deleting pre-compaction history.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CompactionProjection {
+    pub(super) compaction_id: String,
+    pub(super) source_command_id: Option<String>,
+    pub(super) is_manual: bool,
+    pub(super) status: CompactionStatus,
+    pub(super) summary: Option<SharedText>,
+    pub(super) shadowed_item_count: Option<usize>,
+    pub(super) shadowed_token_count: Option<i64>,
+    pub(super) anchor_seq: i64,
+}
+
+impl CompactionProjection {
+    pub(in crate::workbench::session) fn from_host_entry(entry: &HostCompactionEntry) -> Self {
+        let status = match &entry.status {
+            HostCompactionStatus::Running => CompactionStatus::Running,
+            HostCompactionStatus::Completed => CompactionStatus::Completed,
+            HostCompactionStatus::Failed { error } => CompactionStatus::Failed {
+                error: error.clone(),
+            },
+        };
+        Self {
+            compaction_id: entry.compaction_id.clone(),
+            source_command_id: entry.source_command_id.clone(),
+            is_manual: entry.source_command_id.is_some(),
+            status,
+            summary: entry.summary.as_deref().map(SharedText::from),
+            shadowed_item_count: entry.shadowed_item_count,
+            shadowed_token_count: entry.shadowed_token_count,
+            anchor_seq: entry.anchor_seq,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum TimelineItem {
     #[allow(dead_code)] // Supplied by Host projections.
@@ -434,6 +477,8 @@ pub(super) enum TimelineItem {
     Tool(ToolCallProjection),
     #[allow(dead_code)] // Supplied by Host projections.
     Command(CommandProjection),
+    #[allow(dead_code)] // Supplied by Host projections.
+    Compaction(CompactionProjection),
 }
 
 impl TimelineItem {
@@ -443,6 +488,7 @@ impl TimelineItem {
             Self::Model { id, .. } => format!("model:{id}"),
             Self::Tool(call) => format!("tool:{}", call.key.call_id),
             Self::Command(command) => format!("command:{}", command.command_id),
+            Self::Compaction(compaction) => format!("compaction:{}", compaction.compaction_id),
         }
     }
 }
@@ -834,6 +880,18 @@ impl SessionProjection {
             })
     }
 
+    /// True while any projected compaction marker on this Session's timeline is
+    /// still `Running` (before `compaction/end` closes the maintenance phase).
+    pub(super) fn has_active_compaction(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(
+                item,
+                TimelineItem::Compaction(compaction)
+                    if matches!(compaction.status, CompactionStatus::Running)
+            )
+        })
+    }
+
     /// Why the active Turn stays open as a bounded card, if it still is. The
     /// card only exists while the Host turn is running, blocked on a decision,
     /// or unreachable; a finished Turn returns to the document flow.
@@ -858,6 +916,8 @@ impl SessionProjection {
                 StandaloneApprovalState::Pending => "Waiting for approval",
                 StandaloneApprovalState::Unanswerable { .. } => return None,
             }
+        } else if self.has_active_compaction() {
+            "Compacting context"
         } else if self.execution == ExecutionState::Running
             || self.active_turn_items().is_some_and(|items| {
                 items.iter().any(|item| {

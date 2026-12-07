@@ -5324,7 +5324,7 @@ fn compaction_real_host_manual_compact_second_pass_and_older_pagination(cx: &mut
     use metis::client::PromptMode;
 
     use super::{
-        EffectResult,
+        CompactionStatus, EffectResult,
         host_bridge::{HostCommandCatalogState, HostCommandCompletion, HostCommandOutcome},
         host_projection::{HostCommandStatus, HostCompactionStatus},
     };
@@ -5374,47 +5374,78 @@ fn compaction_real_host_manual_compact_second_pass_and_older_pagination(cx: &mut
         settled.expect("settled completion")
     };
 
-    let run_turn =
-        |cx: &mut VisualTestContext, req_id: &str, prompt: String, expected_items: usize| {
-            let submitted = view.read_with(cx, |view, _| {
-                view.submit_session_prompt(&key, req_id.to_owned(), prompt, PromptMode::Queue)
-            });
-            assert_eq!(submitted, EffectResult::PromptSubmitted);
-            wait_for(cx, req_id, |cx| {
-                view.read_with(cx, |view, _| {
-                    view.current_projection().is_some_and(|session| {
-                        let conversation_items = session
-                            .items
-                            .iter()
-                            .filter(|item| !matches!(item, TimelineItem::Command(_)))
-                            .count();
-                        session.connection == ConnectionState::Online
-                            && session.execution == ExecutionState::Succeeded
-                            && conversation_items >= expected_items
-                    })
+    let run_turn = |cx: &mut VisualTestContext,
+                    req_id: &str,
+                    prompt: String,
+                    expected_items: usize| {
+        let submitted = view.read_with(cx, |view, _| {
+            view.submit_session_prompt(&key, req_id.to_owned(), prompt, PromptMode::Queue)
+        });
+        assert_eq!(submitted, EffectResult::PromptSubmitted);
+        wait_for(cx, req_id, |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection().is_some_and(|session| {
+                    let conversation_items = session
+                        .items
+                        .iter()
+                        .filter(|item| {
+                            !matches!(item, TimelineItem::Command(_) | TimelineItem::Compaction(_))
+                        })
+                        .count();
+                    session.connection == ConnectionState::Online
+                        && session.execution == ExecutionState::Succeeded
+                        && conversation_items >= expected_items
                 })
-            });
-        };
+            })
+        });
+    };
 
-    // 1. Fresh Session with no turns: `/compact` returns "No compactable history yet." and zero compaction entries.
+    // 1. Fresh Session with no turns: `/compact` returns "No compactable history yet." and zero compaction entries,
+    //    and remains a standard `TimelineItem::Command` node (not a `TimelineItem::Compaction`).
     let noop = run_command(&mut cx, "/compact");
-    match &noop.outcome {
+    let noop_command_id = match &noop.outcome {
         HostCommandOutcome::MatchedSuccess {
+            command_id,
             text,
             source_event_seq,
-            ..
         } => {
             assert_eq!(text.as_deref(), Some("No compactable history yet."));
             assert_eq!(*source_event_seq, None);
+            command_id.clone()
         }
         other => panic!("expected MatchedSuccess no-op for `/compact`, got {other:?}"),
-    }
+    };
+    wait_for(
+        &mut cx,
+        "no-op `/compact` remains a visible TimelineItem::Command",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection().is_some_and(|session| {
+                    session.items.iter().any(|item| {
+                        matches!(
+                            item,
+                            TimelineItem::Command(cmd)
+                                if cmd.command_id == noop_command_id && cmd.name == "compact"
+                        )
+                    })
+                })
+            })
+        },
+    );
     view.read_with(&cx, |view, _| {
         assert_eq!(
             view.session_compaction_entries(&key),
             Vec::<super::host_projection::HostCompactionEntry>::new()
         );
         assert!(!view.session_has_active_compaction(&key));
+        let session = view.current_projection().expect("active projection");
+        assert!(!session.has_active_compaction());
+        assert!(
+            session
+                .items
+                .iter()
+                .all(|item| !matches!(item, TimelineItem::Compaction(_)))
+        );
     });
 
     // 2. Run two real turns with enough content so manual `/compact` compacts history.
@@ -5503,12 +5534,40 @@ fn compaction_real_host_manual_compact_second_pass_and_older_pagination(cx: &mut
         );
 
         let session = view.current_projection().expect("active projection");
+        assert!(!session.has_active_compaction());
         let conversation_items = session
             .items
             .iter()
-            .filter(|item| !matches!(item, TimelineItem::Command(_)))
+            .filter(|item| {
+                !matches!(
+                    item,
+                    TimelineItem::Command(_) | TimelineItem::Compaction(_)
+                )
+            })
             .count();
         assert_eq!(conversation_items, 4);
+        // Manual `/compact` merges `command/run`+`command/done` with `compaction/*` into ONE `TimelineItem::Compaction`.
+        assert!(
+            !session.items.iter().any(|item| matches!(
+                item,
+                TimelineItem::Command(cmd) if cmd.command_id == cmd1_id
+            )),
+            "merged manual `/compact` must not produce a duplicate TimelineItem::Command"
+        );
+        assert!(
+            session.items.iter().any(|item| matches!(
+                item,
+                TimelineItem::Compaction(compaction)
+                    if compaction.source_command_id.as_deref() == Some(cmd1_id.as_str())
+                        && compaction.is_manual
+                        && compaction.status == CompactionStatus::Completed
+                        && compaction
+                            .summary
+                            .as_deref()
+                            .is_some_and(|summary| summary.contains("Deterministic compaction checkpoint"))
+            )),
+            "expected merged manual TimelineItem::Compaction for first `/compact`"
+        );
         assert!(session.items.iter().any(|item| matches!(
             item,
             TimelineItem::User { text, .. } if text.contains("COMPACT_TURN_1_ALPHA")
@@ -5584,9 +5643,36 @@ fn compaction_real_host_manual_compact_second_pass_and_older_pagination(cx: &mut
         let conversation_items = session
             .items
             .iter()
-            .filter(|item| !matches!(item, TimelineItem::Command(_)))
+            .filter(|item| {
+                !matches!(
+                    item,
+                    TimelineItem::Command(_) | TimelineItem::Compaction(_)
+                )
+            })
             .count();
         assert_eq!(conversation_items, 8);
+        assert!(
+            !session.items.iter().any(|item| matches!(
+                item,
+                TimelineItem::Command(cmd)
+                    if cmd.command_id == cmd1_id || cmd.command_id == cmd2_id
+            )),
+            "merged manual `/compact` commands must never duplicate as TimelineItem::Command"
+        );
+        assert!(
+            session.items.iter().any(|item| matches!(
+                item,
+                TimelineItem::Compaction(compaction)
+                    if compaction.source_command_id.as_deref() == Some(cmd2_id.as_str())
+                        && compaction.is_manual
+                        && compaction.status == CompactionStatus::Completed
+                        && compaction
+                            .summary
+                            .as_deref()
+                            .is_some_and(|summary| summary.contains("Deterministic compaction checkpoint"))
+            )),
+            "expected merged manual TimelineItem::Compaction for second `/compact`"
+        );
         for marker in [
             "COMPACT_TURN_1_ALPHA",
             "COMPACT_TURN_2_BETA",
@@ -5679,15 +5765,10 @@ fn compaction_real_host_manual_compact_second_pass_and_older_pagination(cx: &mut
         full_cursor,
         &records[split_index..],
     );
-    view.read_with(&cx, |view, _| {
+    let split_compaction_stable_id = view.read_with(&cx, |view, _| {
         assert!(view.history_pagination_for(&key).can_load_older);
-        assert!(
-            view.current_projection()
-                .expect("tail projection")
-                .items
-                .len()
-                < full_item_ids.len()
-        );
+        let tail_projection = view.current_projection().expect("tail projection");
+        assert!(tail_projection.items.len() < full_item_ids.len());
         let split_entry = view
             .session_compaction_entries(&key)
             .into_iter()
@@ -5697,6 +5778,23 @@ fn compaction_real_host_manual_compact_second_pass_and_older_pagination(cx: &mut
             split_entry.summary.is_none(),
             "tail window starting after summary_seq_2 should not yet have summary text"
         );
+        let split_timeline_item = tail_projection
+            .items
+            .iter()
+            .find(|item| {
+                matches!(
+                    item,
+                    TimelineItem::Compaction(compaction)
+                        if compaction.source_command_id.as_deref() == Some(cmd2_id.as_str())
+                )
+            })
+            .expect("tail projection includes window-split TimelineItem::Compaction");
+        let TimelineItem::Compaction(split_compaction) = split_timeline_item else {
+            unreachable!();
+        };
+        assert_eq!(split_compaction.summary, None);
+        assert_eq!(split_compaction.status, CompactionStatus::Completed);
+        split_timeline_item.stable_id()
     });
 
     // Paginate upward until all older pages are loaded from the real Host.
@@ -5724,14 +5822,29 @@ fn compaction_real_host_manual_compact_second_pass_and_older_pagination(cx: &mut
             view.history_pagination_for(&key),
             HistoryPaginationView::default()
         );
-        let restored_ids: Vec<String> = view
-            .current_projection()
-            .expect("restored projection")
+        let restored_projection = view.current_projection().expect("restored projection");
+        let restored_ids: Vec<String> = restored_projection
             .items
             .iter()
             .map(TimelineItem::stable_id)
             .collect();
         assert_eq!(restored_ids, full_item_ids);
+        let upgraded = restored_projection
+            .items
+            .iter()
+            .find(|item| item.stable_id() == split_compaction_stable_id)
+            .expect("backfilled TimelineItem::Compaction preserves stable_id");
+        assert!(
+            matches!(
+                upgraded,
+                TimelineItem::Compaction(compaction)
+                    if compaction
+                        .summary
+                        .as_deref()
+                        .is_some_and(|summary| summary.contains("Deterministic compaction checkpoint"))
+            ),
+            "load_older must upgrade window-split CompactionProjection summary in place"
+        );
         assert_eq!(view.session_compaction_entries(&key), full_compactions);
     });
 }

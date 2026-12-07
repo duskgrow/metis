@@ -12720,5 +12720,393 @@ fn slash_command_timeline_renders_running_success_collapsible_and_error_states(
     });
 }
 
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn compaction_timeline_renders_all_states_summary_disclosure_and_older_backfill(
+    cx: &mut TestAppContext,
+) {
+    let mut projection = preview();
+    let session = &mut projection.sessions[0];
+    session.active_turn = None;
+    let initial_items = vec![
+        TimelineItem::User {
+            id: "u-pre-1".to_owned(),
+            text: "Pre-compaction prompt stays visible".into(),
+        },
+        TimelineItem::Model {
+            id: "m-pre-1".to_owned(),
+            markdown: "Pre-compaction reply stays readable above the divider.".into(),
+        },
+        TimelineItem::Compaction(CompactionProjection {
+            compaction_id: "cmp-run-auto".to_owned(),
+            source_command_id: None,
+            is_manual: false,
+            status: CompactionStatus::Running,
+            summary: None,
+            shadowed_item_count: None,
+            shadowed_token_count: None,
+            anchor_seq: 10,
+        }),
+        TimelineItem::Compaction(CompactionProjection {
+            compaction_id: "cmp-done-manual".to_owned(),
+            source_command_id: Some("cmd-compact-1".to_owned()),
+            is_manual: true,
+            status: CompactionStatus::Completed,
+            summary: Some(
+                "Compacted Turn 1 findings.\nRetained architecture invariants and test notes."
+                    .into(),
+            ),
+            shadowed_item_count: Some(12),
+            shadowed_token_count: Some(18_400),
+            anchor_seq: 11,
+        }),
+        TimelineItem::Compaction(CompactionProjection {
+            compaction_id: "cmp-split".to_owned(),
+            source_command_id: None,
+            is_manual: false,
+            status: CompactionStatus::Completed,
+            summary: None,
+            shadowed_item_count: None,
+            shadowed_token_count: None,
+            anchor_seq: 12,
+        }),
+        TimelineItem::Compaction(CompactionProjection {
+            compaction_id: "cmp-failed".to_owned(),
+            source_command_id: Some("cmd-compact-err".to_owned()),
+            is_manual: true,
+            status: CompactionStatus::Failed {
+                error: "Provider timed out while summarizing context.".to_owned(),
+            },
+            summary: None,
+            shadowed_item_count: None,
+            shadowed_token_count: None,
+            anchor_seq: 13,
+        }),
+        TimelineItem::User {
+            id: "u-post-1".to_owned(),
+            text: "Post-compaction prompt".into(),
+        },
+        TimelineItem::Model {
+            id: "m-post-1".to_owned(),
+            markdown: "Post-compaction reply.".into(),
+        },
+    ];
+    session.items = Rc::new(initial_items);
+    session.turns = Rc::new(vec![
+        TurnSpan {
+            number: 1,
+            start: 0,
+            len: 2,
+        },
+        TurnSpan {
+            number: 2,
+            start: 6,
+            len: 2,
+        },
+    ]);
+
+    let (handle, view, _) = open_preview_at(cx, projection.clone(), 1440., 1200.);
+    let mut cx = visual(handle, cx);
+    cx.update(|window, _| window.activate_window());
+    settle(&mut cx);
+
+    let composer = view
+        .read_with(&cx, |view, _| view.composer.clone())
+        .expect("Composer");
+    let input_focus = composer.read_with(&cx, super::composer::Composer::input_focus);
+    cx.update(|window, cx| window.focus(&input_focus, cx));
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        // Pre-compaction messages stay fully visible above the compaction dividers.
+        let pre_user_bounds = window.find("user-message-u-pre-1").bounds();
+        let run_bounds = window.find("compaction-item-cmp-run-auto").bounds();
+        let fail_bounds = window.find("compaction-item-cmp-failed").bounds();
+        let turn2_bounds = window.find("turn-header-2").bounds();
+        assert!(run_bounds.top() >= pre_user_bounds.bottom() - px(1.));
+        assert!(fail_bounds.bottom() <= turn2_bounds.top() + px(1.));
+
+        // Manual `/compact` merged node renders a single Compaction marker with zero duplicate
+        // Command or ToolCall cards.
+        assert!(window.try_find("command-item-cmd-compact-1").is_none());
+        assert!(window.try_find("command-item-cmd-compact-err").is_none());
+        for compaction_id in ["cmp-run-auto", "cmp-done-manual", "cmp-split", "cmp-failed"] {
+            assert!(
+                window
+                    .try_find(format!("tool-call-{compaction_id}"))
+                    .is_none()
+            );
+            assert!(
+                window
+                    .find(format!("compaction-item-{compaction_id}"))
+                    .visible()
+            );
+        }
+
+        // 1. Running state: spinner + non-blocking automatic label, no toggle/summary/hint.
+        assert!(
+            texts_within(window, "compaction-status-cmp-run-auto")
+                .iter()
+                .any(|t| t == "Compacting context… · Auto")
+        );
+        assert!(window.try_find("compaction-toggle-cmp-run-auto").is_none());
+        assert!(window.try_find("compaction-summary-cmp-run-auto").is_none());
+        assert!(window.try_find("compaction-hint-cmp-run-auto").is_none());
+
+        // 2. Completed with summary (manual `/compact`): collapsed by default, metrics shown,
+        //    toggle >= 24x24.
+        assert!(
+            texts_within(window, "compaction-status-cmp-done-manual")
+                .iter()
+                .any(|t| t == "Context compacted · /compact")
+        );
+        assert!(
+            texts_within(window, "compaction-metrics-cmp-done-manual")
+                .iter()
+                .any(|t| t == "12 items · ~18.4k tokens")
+        );
+        assert!(
+            window
+                .try_find("compaction-summary-cmp-done-manual")
+                .is_none()
+        );
+        let done_toggle = window.find("compaction-toggle-cmp-done-manual");
+        assert_eq!(done_toggle.label(), Some("Show summary"));
+        let done_toggle_bounds = done_toggle.bounds();
+        assert!(
+            done_toggle_bounds.size.width >= px(24.) && done_toggle_bounds.size.height >= px(24.),
+            "Show summary toggle below 24x24 hit target: {done_toggle_bounds:?}"
+        );
+
+        // 3. Completed without summary (window-split): no toggle, no zero-padded metrics,
+        //    honest earlier-history hint.
+        assert!(
+            texts_within(window, "compaction-status-cmp-split")
+                .iter()
+                .any(|t| t == "Context compacted · Auto")
+        );
+        assert!(window.try_find("compaction-toggle-cmp-split").is_none());
+        assert!(window.try_find("compaction-summary-cmp-split").is_none());
+        assert!(window.try_find("compaction-metrics-cmp-split").is_none());
+        assert!(
+            texts_within(window, "compaction-hint-cmp-split")
+                .iter()
+                .any(|t| t == "Summary in earlier history")
+        );
+
+        // 4. Failed state: warning icon + failure headline + bounded error text.
+        assert!(
+            texts_within(window, "compaction-status-cmp-failed")
+                .iter()
+                .any(|t| t == "Context compaction failed · /compact")
+        );
+        let error_text = texts_within(window, "compaction-error-cmp-failed").join("\n");
+        assert!(error_text.contains("Provider timed out while summarizing context."));
+
+        // Expand completed manual summary.
+        window.click("compaction-toggle-cmp-done-manual", cx);
+    });
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        assert!(
+            input_focus.is_focused(window),
+            "expanding compaction summary must not steal Composer focus"
+        );
+        assert_eq!(
+            window.find("compaction-toggle-cmp-done-manual").label(),
+            Some("Hide summary")
+        );
+        let summary_text = texts_within(window, "compaction-summary-cmp-done-manual").join("\n");
+        assert!(summary_text.contains("Compacted Turn 1 findings."));
+        assert!(summary_text.contains("Retained architecture invariants and test notes."));
+
+        // Collapse completed manual summary again.
+        window.click("compaction-toggle-cmp-done-manual", cx);
+    });
+    settle(&mut cx);
+
+    cx.update(|window, _| {
+        assert!(
+            input_focus.is_focused(window),
+            "collapsing compaction summary must not steal Composer focus"
+        );
+        assert!(
+            window
+                .try_find("compaction-summary-cmp-done-manual")
+                .is_none()
+        );
+        assert_eq!(
+            window.find("compaction-toggle-cmp-done-manual").label(),
+            Some("Show summary")
+        );
+    });
+
+    // 5. Simulate `load_older` on a tall scrollable timeline: anchor onto `cmp-split`, prepend
+    //    earlier pre-compaction messages, and backfill `cmp-split`'s summary in place.
+    let mut tall = preview();
+    let session_key = tall.sessions[0].key.clone();
+    tall.sessions[0].active_turn = None;
+    let mut tall_items = vec![TimelineItem::Compaction(CompactionProjection {
+        compaction_id: "cmp-split".to_owned(),
+        source_command_id: None,
+        is_manual: false,
+        status: CompactionStatus::Completed,
+        summary: None,
+        shadowed_item_count: None,
+        shadowed_token_count: None,
+        anchor_seq: 12,
+    })];
+    for idx in 0..24 {
+        tall_items.push(TimelineItem::User {
+            id: format!("u-post-{idx}"),
+            text: format!("Post-compaction message {idx}").into(),
+        });
+    }
+    tall.sessions[0].items = Rc::new(tall_items);
+    tall.sessions[0].turns = Rc::new(vec![TurnSpan {
+        number: 2,
+        start: 1,
+        len: 24,
+    }]);
+    replace(&mut cx, &view, tall.clone());
+
+    let timeline_scroller = scroller(&view, &cx);
+    // Row 0 is `cmp-split`; scroll up to anchor directly on it.
+    timeline_scroller.update(&mut cx, |state, cx| {
+        assert!(state.scroll_to_item(0, cx));
+    });
+    settle(&mut cx);
+    let anchor_before = timeline_scroller.read_with(&cx, |state, _| state.logical_scroll_top());
+    assert_eq!(anchor_before.item_ix, 0);
+    cx.update(|window, _| {
+        assert!(window.try_find("compaction-toggle-cmp-split").is_none());
+        assert!(
+            texts_within(window, "compaction-hint-cmp-split")
+                .iter()
+                .any(|t| t == "Summary in earlier history")
+        );
+    });
+
+    // Prepend 4 pre-compaction messages (Turn 1) and backfill `cmp-split`'s summary + item count.
+    let mut backfilled = tall;
+    let mut combined = (0..4)
+        .map(|idx| TimelineItem::User {
+            id: format!("u-older-{idx}"),
+            text: format!("Earlier pre-compaction message {idx}").into(),
+        })
+        .collect::<Vec<_>>();
+    combined.push(TimelineItem::Compaction(CompactionProjection {
+        compaction_id: "cmp-split".to_owned(),
+        source_command_id: None,
+        is_manual: false,
+        status: CompactionStatus::Completed,
+        summary: Some("Backfilled summary recovered from earlier history page.".into()),
+        shadowed_item_count: Some(4),
+        shadowed_token_count: None,
+        anchor_seq: 12,
+    }));
+    for idx in 0..24 {
+        combined.push(TimelineItem::User {
+            id: format!("u-post-{idx}"),
+            text: format!("Post-compaction message {idx}").into(),
+        });
+    }
+    backfilled.sessions[0].items = Rc::new(combined);
+    backfilled.sessions[0].turns = Rc::new(vec![
+        TurnSpan {
+            number: 1,
+            start: 0,
+            len: 4,
+        },
+        TurnSpan {
+            number: 2,
+            start: 5,
+            len: 24,
+        },
+    ]);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.replace_projection(backfilled.clone(), Some(&session_key), window, cx);
+        });
+    });
+    settle(&mut cx);
+
+    let anchor_after = timeline_scroller.read_with(&cx, |state, _| state.logical_scroll_top());
+    assert_eq!(
+        anchor_after.item_ix, 4,
+        "scroll anchor must shift by the 4 prepended pre-compaction rows so cmp-split stays in place"
+    );
+    assert_eq!(anchor_after.offset_in_item, anchor_before.offset_in_item);
+
+    cx.update(|window, cx| {
+        assert!(
+            input_focus.is_focused(window),
+            "load_older summary backfill must not steal Composer focus"
+        );
+        assert!(window.try_find("compaction-hint-cmp-split").is_none());
+        assert!(
+            texts_within(window, "compaction-metrics-cmp-split")
+                .iter()
+                .any(|t| t == "4 items"),
+            "item count should render without padding missing token count with 0"
+        );
+        let split_toggle = window.find("compaction-toggle-cmp-split");
+        assert_eq!(split_toggle.label(), Some("Show summary"));
+        window.click("compaction-toggle-cmp-split", cx);
+    });
+    settle(&mut cx);
+
+    cx.update(|window, _| {
+        assert!(
+            input_focus.is_focused(window),
+            "expanding backfilled compaction summary must not steal Composer focus"
+        );
+        assert_eq!(
+            window.find("compaction-toggle-cmp-split").label(),
+            Some("Hide summary")
+        );
+        let summary_text = texts_within(window, "compaction-summary-cmp-split").join("\n");
+        assert!(summary_text.contains("Backfilled summary recovered from earlier history page."));
+    });
+
+    // Scroll to top to confirm prepended pre-compaction messages are fully readable above `cmp-split`.
+    timeline_scroller.update(&mut cx, |state, cx| {
+        assert!(state.scroll_to_item(0, cx));
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.find("user-message-u-older-0").visible());
+        assert!(
+            texts_within(window, "user-message-u-older-0")
+                .iter()
+                .any(|t| t == "Earlier pre-compaction message 0")
+        );
+    });
+
+    // Evicting `cmp-split` cleans up its open disclosure state so a later reappearance starts collapsed.
+    let mut evicted = backfilled.clone();
+    Rc::make_mut(&mut evicted.sessions[0].items)
+        .retain(|item| !matches!(item, TimelineItem::Compaction(_)));
+    evicted.sessions[0].turns = Rc::new(vec![TurnSpan {
+        number: 1,
+        start: 0,
+        len: 28,
+    }]);
+    replace(&mut cx, &view, evicted);
+    replace(&mut cx, &view, backfilled);
+    timeline_scroller.update(&mut cx, |state, cx| {
+        assert!(state.scroll_to_item(4, cx));
+    });
+    settle(&mut cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("compaction-summary-cmp-split").is_none());
+        assert_eq!(
+            window.find("compaction-toggle-cmp-split").label(),
+            Some("Show summary")
+        );
+    });
+}
+
 #[path = "review_tests.rs"]
 mod review_tests;
