@@ -6,7 +6,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     fmt,
+    io::Read as _,
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -14,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::{SinkExt as _, StreamExt as _, stream};
 use reqwest::{
     StatusCode, Url,
     header::{CONTENT_TYPE, COOKIE, SET_COOKIE},
@@ -37,6 +40,12 @@ use tokio_tungstenite::{
 };
 
 const MAX_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+// A 4 MiB normalized image base64-encodes to ~5.33 MiB plus JSON envelope overhead.
+const MAX_ATTACHMENT_RPC_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
+const FILE_UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_ATTACHMENT_NAME_BYTES: usize = 512;
+const MAX_FILE_REFERENCE_PATH_BYTES: usize = 4096;
+const MAX_FILE_REFERENCE_CANDIDATES: usize = 256;
 const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MUX_COMMAND_CAPACITY: usize = 64;
 // `dsh-api-settings-controller` enforces `MAX_DESCRIBE_REFS = 64` per RPC call.
@@ -87,6 +96,13 @@ pub enum ClientError {
     /// A transport operation failed. The source is intentionally not exposed.
     #[error("dsh {operation} failed")]
     Transport { operation: &'static str },
+    /// A local file validation or read failed before sending bytes to the Host.
+    #[error("dsh {operation} local file error: {message}")]
+    LocalIo {
+        operation: &'static str,
+        kind: std::io::ErrorKind,
+        message: String,
+    },
     /// An RPC endpoint returned a non-success HTTP status.
     #[error("dsh RPC request returned HTTP status {status}")]
     HttpStatus { status: StatusCode },
@@ -179,6 +195,9 @@ impl ClientError {
             Self::Protocol(_) | Self::ResponseTooLarge { .. } => {
                 TransportErrorDisposition::Terminal(TerminalErrorKind::ProtocolError)
             }
+            Self::LocalIo { .. } => {
+                TransportErrorDisposition::Terminal(TerminalErrorKind::Rejected)
+            }
             Self::Remote { code, .. } => match code.as_str() {
                 "session/not-found" | "session/disposed" => {
                     TransportErrorDisposition::Terminal(TerminalErrorKind::SessionNotFound)
@@ -229,6 +248,24 @@ impl ClientError {
         matches!(self, Self::Remote { code, .. } if code == "gateway/cancelled")
     }
 
+    /// Typed attachment rejection reason when the Host returned
+    /// `session/attachment-invalid` or `subagent/attachment-invalid` with a
+    /// string `details.reason`.
+    #[must_use]
+    pub fn attachment_error_reason(&self) -> Option<AttachmentErrorReason> {
+        let Self::Remote { code, details, .. } = self else {
+            return None;
+        };
+        if code != "session/attachment-invalid" && code != "subagent/attachment-invalid" {
+            return None;
+        }
+        let reason = details
+            .get("reason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())?;
+        Some(AttachmentErrorReason::from_wire(reason))
+    }
+
     /// Concise, user-actionable description suitable for status notices without
     /// exposing raw internal transport or protocol dumps.
     #[must_use]
@@ -258,6 +295,10 @@ impl ClientError {
                 Self::Remote { message, .. } if !message.trim().is_empty() => {
                     format!("Host rejected the request: {}", message.trim())
                 }
+                Self::LocalIo { message, .. } if !message.trim().is_empty() => {
+                    format!("Could not read local file: {}", message.trim())
+                }
+                Self::LocalIo { .. } => "Could not read the selected local file.".to_owned(),
                 _ => "The Host rejected the request.".to_owned(),
             },
         }
@@ -473,6 +514,369 @@ impl CommandDescriptor {
     pub fn accepts_attachments(&self) -> bool {
         self.input.as_ref().is_some_and(|input| input.attachments)
     }
+}
+
+/// Machine-readable reason carried inside `session/attachment-invalid` and
+/// `subagent/attachment-invalid` Remote error details (`details.reason`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AttachmentErrorReason {
+    TooManyImages,
+    ImagesTooLarge,
+    UnsupportedImageType,
+    InvalidImageBase64,
+    InvalidImage,
+    ImageTypeMismatch,
+    ImageTooLarge,
+    ImageTooManyPixels,
+    ImageDimensionTooLarge,
+    ModelDoesNotSupportImages,
+    SubagentFileUnsupported,
+    FileNotStaged,
+    InvalidFileBase64,
+    InvalidAttachmentRef,
+    AttachmentCorrupt,
+    AttachmentWriteFailed,
+    AttachmentNotFound,
+    AttachmentReadFailed,
+    AttachmentFilesUnsupported,
+    QueueEditNonText,
+    Other(String),
+}
+
+impl AttachmentErrorReason {
+    fn from_wire(reason: &str) -> Self {
+        match reason {
+            "TOO_MANY_IMAGES" => Self::TooManyImages,
+            "IMAGES_TOO_LARGE" => Self::ImagesTooLarge,
+            "UNSUPPORTED_IMAGE_TYPE" => Self::UnsupportedImageType,
+            "INVALID_IMAGE_BASE64" => Self::InvalidImageBase64,
+            "INVALID_IMAGE" => Self::InvalidImage,
+            "IMAGE_TYPE_MISMATCH" => Self::ImageTypeMismatch,
+            "IMAGE_TOO_LARGE" => Self::ImageTooLarge,
+            "IMAGE_TOO_MANY_PIXELS" => Self::ImageTooManyPixels,
+            "IMAGE_DIMENSION_TOO_LARGE" => Self::ImageDimensionTooLarge,
+            "MODEL_DOES_NOT_SUPPORT_IMAGES" => Self::ModelDoesNotSupportImages,
+            "SUBAGENT_FILE_UNSUPPORTED" => Self::SubagentFileUnsupported,
+            "FILE_NOT_STAGED" => Self::FileNotStaged,
+            "INVALID_FILE_BASE64" => Self::InvalidFileBase64,
+            "INVALID_ATTACHMENT_REF" => Self::InvalidAttachmentRef,
+            "ATTACHMENT_CORRUPT" => Self::AttachmentCorrupt,
+            "ATTACHMENT_WRITE_FAILED" => Self::AttachmentWriteFailed,
+            "ATTACHMENT_NOT_FOUND" => Self::AttachmentNotFound,
+            "ATTACHMENT_READ_FAILED" => Self::AttachmentReadFailed,
+            "ATTACHMENT_FILES_UNSUPPORTED" => Self::AttachmentFilesUnsupported,
+            "QUEUE_EDIT_NON_TEXT" => Self::QueueEditNonText,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+}
+
+/// One prompt content part submitted to `session/prompt`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PromptPart {
+    /// Plain user text.
+    Text(String),
+    /// Opaque receipt returned by `POST /api/session/uploadFileBinary` for this Session.
+    File { receipt_id: String },
+    /// Canonical base64-encoded image upload (`image/png`, `image/jpeg`, `image/webp`, or `image/gif`).
+    Image {
+        media_type: String,
+        data: String,
+        name: Option<String>,
+    },
+}
+
+/// Durable reference to one normalized image attachment stored by the Host.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImageAttachmentRef {
+    pub attachment_id: String,
+    pub media_type: String,
+    pub bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub name: Option<String>,
+    pub original_dimensions: Option<(u32, u32)>,
+}
+
+/// Durable reference to one verbatim file attachment stored by the Host.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileAttachmentRef {
+    pub attachment_id: String,
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// Staged file-upload receipt returned by `POST /api/session/uploadFileBinary` without `mediaType`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UploadedFileReceipt {
+    pub receipt_id: String,
+    pub file: FileAttachmentRef,
+}
+
+/// Staged image-upload receipt returned by `POST /api/session/uploadFileBinary` with `mediaType`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UploadedImageReceipt {
+    pub receipt_id: String,
+    pub image: ImageAttachmentRef,
+}
+
+/// Staged attachment receipt returned by `POST /api/session/uploadFileBinary`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UploadedAttachment {
+    File(UploadedFileReceipt),
+    Image(UploadedImageReceipt),
+}
+
+impl UploadedAttachment {
+    /// Opaque receipt id bound to the target Session for use in [`PromptPart::File`].
+    #[must_use]
+    pub fn receipt_id(&self) -> &str {
+        match self {
+            Self::File(receipt) => &receipt.receipt_id,
+            Self::Image(receipt) => &receipt.receipt_id,
+        }
+    }
+}
+
+/// Verified image attachment reference and decoded raw bytes from `session/attachment`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImageAttachmentData {
+    pub attachment: ImageAttachmentRef,
+    pub bytes: Vec<u8>,
+}
+
+/// Host-wide image-intake limits projected under `imageLimits`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImageLimitsProjection {
+    pub media_types: Vec<String>,
+    pub max_image_bytes: u64,
+    pub max_images_per_message: usize,
+    pub max_message_image_bytes: u64,
+    pub max_image_pixels: u64,
+    pub max_image_dimension: u32,
+}
+
+/// Entry kind returned by `fileReferences/list`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileReferenceKind {
+    File,
+    Directory,
+}
+
+/// One workspace path candidate returned by `fileReferences/list`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileReferenceCandidate {
+    pub path: String,
+    pub kind: FileReferenceKind,
+}
+
+/// Parse the `imageLimits` Session projection value.
+pub fn parse_image_limits(value: &Value) -> ClientResult<ImageLimitsProjection> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "imageLimits projection value must be an object",
+    ))?;
+    let media_types = object
+        .get("mediaTypes")
+        .and_then(Value::as_array)
+        .ok_or(ClientError::Protocol(
+            "imageLimits projection omitted mediaTypes",
+        ))?
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .filter(|media_type| !media_type.is_empty())
+                .map(str::to_owned)
+                .ok_or(ClientError::Protocol(
+                    "imageLimits mediaTypes entry must be a non-empty string",
+                ))
+        })
+        .collect::<ClientResult<Vec<_>>>()?;
+    let max_image_bytes = required_positive_u64(
+        object,
+        "maxImageBytes",
+        "imageLimits projection had invalid maxImageBytes",
+    )?;
+    let max_images_per_message = usize::try_from(required_positive_u64(
+        object,
+        "maxImagesPerMessage",
+        "imageLimits projection had invalid maxImagesPerMessage",
+    )?)
+    .map_err(|_| ClientError::Protocol("imageLimits maxImagesPerMessage exceeded usize"))?;
+    let max_message_image_bytes = required_positive_u64(
+        object,
+        "maxMessageImageBytes",
+        "imageLimits projection had invalid maxMessageImageBytes",
+    )?;
+    let max_image_pixels = required_positive_u64(
+        object,
+        "maxImagePixels",
+        "imageLimits projection had invalid maxImagePixels",
+    )?;
+    let max_image_dimension = required_positive_u32(
+        object,
+        "maxImageDimension",
+        "imageLimits projection had invalid maxImageDimension",
+    )?;
+    Ok(ImageLimitsProjection {
+        media_types,
+        max_image_bytes,
+        max_images_per_message,
+        max_message_image_bytes,
+        max_image_pixels,
+        max_image_dimension,
+    })
+}
+
+/// Parse one Host [`ImageAttachmentRef`] object.
+pub fn parse_image_attachment_ref(value: &Value) -> ClientResult<ImageAttachmentRef> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "image attachment reference must be an object",
+    ))?;
+    let attachment_id = required_string_with_message(
+        value,
+        "attachmentId",
+        "image attachment reference omitted attachmentId",
+    )?;
+    let media_type = required_string_with_message(
+        value,
+        "mediaType",
+        "image attachment reference omitted mediaType",
+    )?;
+    let bytes = required_positive_u64(
+        object,
+        "bytes",
+        "image attachment reference had invalid bytes",
+    )?;
+    let width = required_positive_u32(
+        object,
+        "width",
+        "image attachment reference had invalid width",
+    )?;
+    let height = required_positive_u32(
+        object,
+        "height",
+        "image attachment reference had invalid height",
+    )?;
+    let name = match parse_optional_string(
+        object.get("name"),
+        "image attachment reference had invalid name",
+    )? {
+        None => None,
+        Some(name) if name.is_empty() => None,
+        Some(name) => {
+            validate_wire_label(
+                &name,
+                MAX_ATTACHMENT_NAME_BYTES,
+                "image attachment reference had invalid name",
+            )?;
+            Some(name)
+        }
+    };
+    let original_dimensions = match object.get("originalDimensions") {
+        None | Some(Value::Null) => None,
+        Some(dims) => {
+            let dims_obj = dims.as_object().ok_or(ClientError::Protocol(
+                "image attachment originalDimensions must be an object",
+            ))?;
+            let orig_w = required_positive_u32(
+                dims_obj,
+                "width",
+                "image attachment originalDimensions had invalid width",
+            )?;
+            let orig_h = required_positive_u32(
+                dims_obj,
+                "height",
+                "image attachment originalDimensions had invalid height",
+            )?;
+            Some((orig_w, orig_h))
+        }
+    };
+    Ok(ImageAttachmentRef {
+        attachment_id,
+        media_type,
+        bytes,
+        width,
+        height,
+        name,
+        original_dimensions,
+    })
+}
+
+/// Parse one Host [`FileAttachmentRef`] object.
+pub fn parse_file_attachment_ref(value: &Value) -> ClientResult<FileAttachmentRef> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "file attachment reference must be an object",
+    ))?;
+    let attachment_id = required_string_with_message(
+        value,
+        "attachmentId",
+        "file attachment reference omitted attachmentId",
+    )?;
+    let name =
+        required_string_with_message(value, "name", "file attachment reference omitted name")?;
+    validate_wire_label(
+        &name,
+        MAX_ATTACHMENT_NAME_BYTES,
+        "file attachment reference had invalid name",
+    )?;
+    let bytes = object
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .ok_or(ClientError::Protocol(
+            "file attachment reference had invalid bytes",
+        ))?;
+    Ok(FileAttachmentRef {
+        attachment_id,
+        name,
+        bytes,
+    })
+}
+
+/// Validate prompt content parts before sending `session/prompt`.
+///
+/// Requires a non-empty list where every file and image part carries non-blank
+/// wire fields and at least one non-blank text or attachment part is present.
+pub fn validate_prompt_parts(parts: &[PromptPart]) -> ClientResult<()> {
+    if parts.is_empty() {
+        return Err(ClientError::Protocol(
+            "session/prompt requires at least one part",
+        ));
+    }
+    let mut has_content = false;
+    for part in parts {
+        match part {
+            PromptPart::Text(text) => {
+                if !text.trim().is_empty() {
+                    has_content = true;
+                }
+            }
+            PromptPart::File { receipt_id } => {
+                if receipt_id.trim().is_empty() {
+                    return Err(ClientError::Protocol(
+                        "session/prompt file part requires a non-empty receiptId",
+                    ));
+                }
+                has_content = true;
+            }
+            PromptPart::Image {
+                media_type, data, ..
+            } => {
+                if media_type.trim().is_empty() || data.trim().is_empty() {
+                    return Err(ClientError::Protocol(
+                        "session/prompt image part requires non-empty mediaType and data",
+                    ));
+                }
+                has_content = true;
+            }
+        }
+    }
+    if !has_content {
+        return Err(ClientError::Protocol(
+            "session/prompt requires at least one non-empty text or attachment part",
+        ));
+    }
+    Ok(())
 }
 
 /// One attachment submitted alongside a `commands/execute` invocation.
@@ -979,6 +1383,16 @@ impl SessionProjections {
             .map(parse_permission_selection)
             .transpose()
     }
+
+    /// Parse the `imageLimits` projection when the Host advertises image-intake limits.
+    ///
+    /// Returns `Ok(None)` when the `imageLimits` key is absent.
+    pub fn image_limits(&self) -> ClientResult<Option<ImageLimitsProjection>> {
+        self.values()
+            .get("imageLimits")
+            .map(parse_image_limits)
+            .transpose()
+    }
 }
 
 /// One changed projection key/value entry inside a projection update.
@@ -1094,6 +1508,47 @@ impl SessionQueuedItem {
             text.push_str(part);
         }
         text
+    }
+
+    /// Whether any content block is not a `"text"` block (for example, an image or file attachment).
+    ///
+    /// Queued items with non-text parts cannot be edited in place (`QUEUE_EDIT_NON_TEXT`).
+    #[must_use]
+    pub fn has_non_text_parts(&self) -> bool {
+        self.content
+            .iter()
+            .any(|block| block.get("type").and_then(Value::as_str) != Some("text"))
+    }
+
+    /// Count of non-`"text"` content blocks carried by this queued item.
+    #[must_use]
+    pub fn non_text_part_count(&self) -> usize {
+        self.content
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) != Some("text"))
+            .count()
+    }
+
+    /// Extract durable file references from `"file"` content blocks.
+    #[must_use]
+    pub fn file_attachments(&self) -> Vec<FileAttachmentRef> {
+        self.content
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("file"))
+            .filter_map(|block| block.get("attachment"))
+            .filter_map(|attachment| parse_file_attachment_ref(attachment).ok())
+            .collect()
+    }
+
+    /// Extract durable image references from `"image"` content blocks.
+    #[must_use]
+    pub fn image_attachments(&self) -> Vec<ImageAttachmentRef> {
+        self.content
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("image"))
+            .filter_map(|block| block.get("attachment"))
+            .filter_map(|attachment| parse_image_attachment_ref(attachment).ok())
+            .collect()
     }
 }
 
@@ -1947,13 +2402,174 @@ impl DshClient {
         text: &str,
         mode: PromptMode,
     ) -> ClientResult<()> {
+        self.prompt_parts(
+            session_id,
+            request_id,
+            &[PromptPart::Text(text.to_owned())],
+            mode,
+        )
+        .await
+    }
+
+    /// Submit a multi-part prompt (text, staged file receipts, or inline images) via `session/prompt`.
+    /// The caller owns `request_id`; retries of an unconfirmed submission can reuse it unchanged.
+    pub async fn prompt_parts(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        parts: &[PromptPart],
+        mode: PromptMode,
+    ) -> ClientResult<()> {
+        validate_prompt_parts(parts)?;
         let value = self
             .rpc(
                 "session/prompt",
-                prompt_args(session_id, request_id, text, mode),
+                prompt_parts_args(session_id, request_id, parts, mode),
             )
             .await?;
         expect_accepted(&value, "session/prompt response was not accepted")
+    }
+
+    /// Upload a raw binary payload to `POST /api/session/uploadFileBinary` for `session_id`.
+    ///
+    /// Supplying `media_type` stages the body as a normalized prompt image; omitting it stores
+    /// the bytes verbatim as a staged file receipt.
+    pub async fn upload_file_binary(
+        &self,
+        session_id: &str,
+        name: Option<&str>,
+        media_type: Option<&str>,
+        body: reqwest::Body,
+    ) -> ClientResult<UploadedAttachment> {
+        self.upload_file_binary_with_timeout(
+            session_id,
+            name,
+            media_type,
+            body,
+            self.config.request_timeout,
+        )
+        .await
+    }
+
+    /// Upload a raw binary payload to `POST /api/session/uploadFileBinary` with an explicit deadline.
+    pub async fn upload_file_binary_with_timeout(
+        &self,
+        session_id: &str,
+        name: Option<&str>,
+        media_type: Option<&str>,
+        body: reqwest::Body,
+        deadline: Duration,
+    ) -> ClientResult<UploadedAttachment> {
+        let name = name.filter(|value| !value.is_empty());
+        let media_type = media_type.filter(|value| !value.is_empty());
+        let url = build_upload_file_binary_url(&self.base_url, session_id, name, media_type)?;
+        let expect_image = media_type.is_some();
+        let request = self
+            .http
+            .post(url)
+            .header(COOKIE, self.cookie.0.clone())
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(body);
+        timeout(deadline, async {
+            let response = request.send().await.map_err(|_| ClientError::Transport {
+                operation: "file upload request",
+            })?;
+            if response.status() != StatusCode::OK {
+                return Err(ClientError::HttpStatus {
+                    status: response.status(),
+                });
+            }
+            let body =
+                read_http_body(response, "file upload response", MAX_RPC_RESPONSE_BYTES).await?;
+            parse_upload_response(&body, expect_image, &self.sensitive)
+        })
+        .await
+        .map_err(|_| ClientError::Timeout {
+            operation: "file upload request",
+            timeout: deadline,
+        })?
+    }
+
+    /// Upload an in-memory byte buffer to `POST /api/session/uploadFileBinary`.
+    pub async fn upload_file_bytes(
+        &self,
+        session_id: &str,
+        name: Option<&str>,
+        media_type: Option<&str>,
+        bytes: Vec<u8>,
+    ) -> ClientResult<UploadedAttachment> {
+        self.upload_file_binary(session_id, name, media_type, reqwest::Body::from(bytes))
+            .await
+    }
+
+    /// Stream a local file from `path` to `POST /api/session/uploadFileBinary` without buffering
+    /// the entire file in memory. When `name` is `None`, the filename leaf of `path` is used if
+    /// it is valid UTF-8.
+    pub async fn upload_file_path(
+        &self,
+        session_id: &str,
+        path: &Path,
+        name: Option<&str>,
+        media_type: Option<&str>,
+    ) -> ClientResult<UploadedAttachment> {
+        let deadline = self.config.request_timeout;
+        let owned_path = path.to_path_buf();
+        let file = timeout(
+            deadline,
+            tokio::task::spawn_blocking(move || open_regular_upload_file(&owned_path)),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout {
+            operation: "file upload open",
+            timeout: deadline,
+        })?
+        .map_err(|_| ClientError::LocalIo {
+            operation: "file upload open",
+            kind: std::io::ErrorKind::Other,
+            message: "blocking file open task terminated".to_owned(),
+        })??;
+        let leaf_name = name
+            .filter(|value| !value.is_empty())
+            .or_else(|| path.file_name().and_then(OsStr::to_str));
+        let body = stream_file_body(file);
+        self.upload_file_binary_with_timeout(session_id, leaf_name, media_type, body, deadline)
+            .await
+    }
+
+    /// Read back a stored image attachment via `session/attachment` and decode its base64 bytes.
+    ///
+    /// Uses a dedicated response body limit larger than the standard unary RPC cap so normalized
+    /// images up to 4 MiB round-trip cleanly after base64 expansion.
+    pub async fn session_attachment(
+        &self,
+        session_id: &str,
+        attachment: &ImageAttachmentRef,
+    ) -> ClientResult<ImageAttachmentData> {
+        let value = self
+            .rpc_with_options(
+                "session/attachment",
+                session_attachment_args(session_id, attachment),
+                self.config.request_timeout,
+                &[],
+                MAX_ATTACHMENT_RPC_RESPONSE_BYTES,
+            )
+            .await?;
+        parse_session_attachment_value(&value, &attachment.attachment_id)
+    }
+
+    /// Query workspace file and directory candidates for `@` completion via `fileReferences/list`.
+    pub async fn list_file_references(
+        &self,
+        session_id: &str,
+        query: &str,
+    ) -> ClientResult<Vec<FileReferenceCandidate>> {
+        let value = self
+            .rpc(
+                "fileReferences/list",
+                json!({ "agentId": session_id, "query": query }),
+            )
+            .await?;
+        parse_file_reference_candidates(&value)
     }
 
     /// Mutate one still-pending Host queue item (`edit`, `remove`, or `steer`) via
@@ -2333,6 +2949,24 @@ impl DshClient {
         deadline: Duration,
         extra_secrets: &[&str],
     ) -> ClientResult<Value> {
+        self.rpc_with_options(
+            method,
+            args,
+            deadline,
+            extra_secrets,
+            MAX_RPC_RESPONSE_BYTES,
+        )
+        .await
+    }
+
+    async fn rpc_with_options(
+        &self,
+        method: &str,
+        args: Value,
+        deadline: Duration,
+        extra_secrets: &[&str],
+        response_limit: usize,
+    ) -> ClientResult<Value> {
         let rpc_id = next_wire_id(&self.next_id, "rpc");
         let url = self
             .base_url
@@ -2359,7 +2993,7 @@ impl DshClient {
                     status: response.status(),
                 });
             }
-            let body = read_rpc_body(response).await?;
+            let body = read_http_body(response, "RPC response", response_limit).await?;
             parse_rpc_response(&body, &rpc_id, &sensitive)
         })
         .await
@@ -2370,31 +3004,89 @@ impl DshClient {
     }
 }
 
+#[cfg(test)]
 async fn read_rpc_body(response: reqwest::Response) -> ClientResult<Vec<u8>> {
+    read_http_body(response, "RPC response", MAX_RPC_RESPONSE_BYTES).await
+}
+
+async fn read_http_body(
+    response: reqwest::Response,
+    operation: &'static str,
+    limit: usize,
+) -> ClientResult<Vec<u8>> {
     if response
         .content_length()
-        .is_some_and(|length| length > MAX_RPC_RESPONSE_BYTES as u64)
+        .is_some_and(|length| length > limit as u64)
     {
-        return Err(ClientError::ResponseTooLarge {
-            operation: "RPC response",
-            limit: MAX_RPC_RESPONSE_BYTES,
-        });
+        return Err(ClientError::ResponseTooLarge { operation, limit });
     }
     let mut body = Vec::new();
     let mut chunks = response.bytes_stream();
     while let Some(chunk) = chunks.next().await {
-        let chunk = chunk.map_err(|_| ClientError::Transport {
-            operation: "RPC response read",
-        })?;
-        if chunk.len() > MAX_RPC_RESPONSE_BYTES.saturating_sub(body.len()) {
-            return Err(ClientError::ResponseTooLarge {
-                operation: "RPC response",
-                limit: MAX_RPC_RESPONSE_BYTES,
-            });
+        let chunk = chunk.map_err(|_| ClientError::Transport { operation })?;
+        if chunk.len() > limit.saturating_sub(body.len()) {
+            return Err(ClientError::ResponseTooLarge { operation, limit });
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+fn open_regular_upload_file(path: &Path) -> ClientResult<std::fs::File> {
+    let meta = std::fs::metadata(path).map_err(|error| ClientError::LocalIo {
+        operation: "file upload open",
+        kind: error.kind(),
+        message: error.to_string(),
+    })?;
+    if !meta.is_file() {
+        return Err(ClientError::LocalIo {
+            operation: "file upload open",
+            kind: std::io::ErrorKind::InvalidInput,
+            message: "path is not a regular file".to_owned(),
+        });
+    }
+    let file = std::fs::File::open(path).map_err(|error| ClientError::LocalIo {
+        operation: "file upload open",
+        kind: error.kind(),
+        message: error.to_string(),
+    })?;
+    let opened_meta = file.metadata().map_err(|error| ClientError::LocalIo {
+        operation: "file upload open",
+        kind: error.kind(),
+        message: error.to_string(),
+    })?;
+    if !opened_meta.is_file() {
+        return Err(ClientError::LocalIo {
+            operation: "file upload open",
+            kind: std::io::ErrorKind::InvalidInput,
+            message: "path is not a regular file".to_owned(),
+        });
+    }
+    Ok(file)
+}
+
+fn stream_file_body(mut file: std::fs::File) -> reqwest::Body {
+    let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(4);
+    tokio::task::spawn_blocking(move || {
+        let mut buffer = vec![0_u8; FILE_UPLOAD_CHUNK_BYTES];
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    if tx.blocking_send(Ok(buffer[..read].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.blocking_send(Err(error));
+                    break;
+                }
+            }
+        }
+    });
+    reqwest::Body::wrap_stream(stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }))
 }
 
 impl Drop for DshClient {
@@ -3464,13 +4156,364 @@ fn select_model_args(session_id: &str, selection: &ModelSelection) -> Value {
     json!({ "request": request })
 }
 
-fn prompt_args(session_id: &str, request_id: &str, text: &str, mode: PromptMode) -> Value {
+fn prompt_part_to_value(part: &PromptPart) -> Value {
+    match part {
+        PromptPart::Text(text) => json!({ "type": "text", "text": text }),
+        PromptPart::File { receipt_id } => json!({ "type": "file", "receiptId": receipt_id }),
+        PromptPart::Image {
+            media_type,
+            data,
+            name,
+        } => {
+            let mut object = serde_json::Map::with_capacity(4);
+            object.insert("type".to_owned(), Value::String("image".to_owned()));
+            object.insert("mediaType".to_owned(), Value::String(media_type.clone()));
+            object.insert("data".to_owned(), Value::String(data.clone()));
+            if let Some(name) = name {
+                object.insert("name".to_owned(), Value::String(name.clone()));
+            }
+            Value::Object(object)
+        }
+    }
+}
+
+fn prompt_parts_args(
+    session_id: &str,
+    request_id: &str,
+    parts: &[PromptPart],
+    mode: PromptMode,
+) -> Value {
+    let content: Vec<Value> = parts.iter().map(prompt_part_to_value).collect();
     json!({ "request": {
         "requestId": request_id,
         "sessionId": session_id,
         "mode": mode.as_str(),
-        "content": [{ "type": "text", "text": text }],
+        "content": content,
     }})
+}
+
+#[cfg(test)]
+fn prompt_args(session_id: &str, request_id: &str, text: &str, mode: PromptMode) -> Value {
+    prompt_parts_args(
+        session_id,
+        request_id,
+        &[PromptPart::Text(text.to_owned())],
+        mode,
+    )
+}
+
+fn build_upload_file_binary_url(
+    base_url: &Url,
+    session_id: &str,
+    name: Option<&str>,
+    media_type: Option<&str>,
+) -> ClientResult<Url> {
+    if session_id.is_empty() {
+        return Err(ClientError::Protocol("upload sessionId must not be empty"));
+    }
+    let mut url = base_url
+        .join("/api/session/uploadFileBinary")
+        .map_err(|_| ClientError::Protocol("invalid file upload URL"))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("sessionId", session_id);
+        if let Some(name) = name.filter(|value| !value.is_empty()) {
+            pairs.append_pair("name", name);
+        }
+        if let Some(media_type) = media_type.filter(|value| !value.is_empty()) {
+            pairs.append_pair("mediaType", media_type);
+        }
+    }
+    Ok(url)
+}
+
+fn parse_upload_response(
+    body: &[u8],
+    expect_image: bool,
+    sensitive: &Sensitive,
+) -> ClientResult<UploadedAttachment> {
+    let envelope: Value = serde_json::from_slice(body)
+        .map_err(|_| ClientError::Protocol("file upload response is not valid JSON"))?;
+    let object = envelope.as_object().ok_or(ClientError::Protocol(
+        "file upload response must be an object",
+    ))?;
+    match object.get("ok").and_then(Value::as_bool) {
+        Some(true) => {
+            let value = object
+                .get("value")
+                .ok_or(ClientError::Protocol("file upload response omitted value"))?;
+            parse_uploaded_attachment_value(value, expect_image)
+        }
+        Some(false) => Err(remote_failure(
+            object.get("error").ok_or(ClientError::Protocol(
+                "failed file upload response omitted error",
+            ))?,
+            sensitive,
+        )?),
+        None => Err(ClientError::Protocol("file upload response omitted ok")),
+    }
+}
+
+fn parse_uploaded_attachment_value(
+    value: &Value,
+    expect_image: bool,
+) -> ClientResult<UploadedAttachment> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "file upload result value must be an object",
+    ))?;
+    let receipt_id =
+        required_string_with_message(value, "receiptId", "file upload result omitted receiptId")?;
+    if expect_image {
+        let image = parse_image_attachment_ref(
+            object
+                .get("image")
+                .ok_or(ClientError::Protocol("image upload result omitted image"))?,
+        )?;
+        Ok(UploadedAttachment::Image(UploadedImageReceipt {
+            receipt_id,
+            image,
+        }))
+    } else {
+        let file = parse_file_attachment_ref(
+            object
+                .get("file")
+                .ok_or(ClientError::Protocol("file upload result omitted file"))?,
+        )?;
+        Ok(UploadedAttachment::File(UploadedFileReceipt {
+            receipt_id,
+            file,
+        }))
+    }
+}
+
+fn image_attachment_ref_to_value(attachment: &ImageAttachmentRef) -> Value {
+    let mut object = serde_json::Map::with_capacity(7);
+    object.insert(
+        "attachmentId".to_owned(),
+        Value::String(attachment.attachment_id.clone()),
+    );
+    object.insert(
+        "mediaType".to_owned(),
+        Value::String(attachment.media_type.clone()),
+    );
+    object.insert("bytes".to_owned(), json!(attachment.bytes));
+    object.insert("width".to_owned(), json!(attachment.width));
+    object.insert("height".to_owned(), json!(attachment.height));
+    if let Some(name) = &attachment.name {
+        object.insert("name".to_owned(), Value::String(name.clone()));
+    }
+    if let Some((width, height)) = attachment.original_dimensions {
+        object.insert(
+            "originalDimensions".to_owned(),
+            json!({ "width": width, "height": height }),
+        );
+    }
+    Value::Object(object)
+}
+
+fn session_attachment_args(session_id: &str, attachment: &ImageAttachmentRef) -> Value {
+    json!({
+        "request": {
+            "sessionId": session_id,
+            "attachment": image_attachment_ref_to_value(attachment),
+        }
+    })
+}
+
+fn parse_session_attachment_value(
+    value: &Value,
+    expected_attachment_id: &str,
+) -> ClientResult<ImageAttachmentData> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "session/attachment response must be an object",
+    ))?;
+    let attachment = parse_image_attachment_ref(object.get("attachment").ok_or(
+        ClientError::Protocol("session/attachment response omitted attachment"),
+    )?)?;
+    if attachment.attachment_id != expected_attachment_id {
+        return Err(ClientError::Protocol(
+            "session/attachment response attachmentId did not match request",
+        ));
+    }
+    let encoded = object
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or(ClientError::Protocol(
+            "session/attachment response omitted data",
+        ))?;
+    let bytes = decode_base64(encoded)?;
+    if u64::try_from(bytes.len()).ok() != Some(attachment.bytes) {
+        return Err(ClientError::Protocol(
+            "session/attachment decoded byte length did not match attachment.bytes",
+        ));
+    }
+    Ok(ImageAttachmentData { attachment, bytes })
+}
+
+fn is_disallowed_wire_label_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn validate_wire_label(
+    value: &str,
+    max_bytes: usize,
+    invalid_message: &'static str,
+) -> ClientResult<()> {
+    if value.is_empty()
+        || value.len() > max_bytes
+        || value.chars().any(is_disallowed_wire_label_char)
+    {
+        return Err(ClientError::Protocol(invalid_message));
+    }
+    Ok(())
+}
+
+fn parse_file_reference_candidates(value: &Value) -> ClientResult<Vec<FileReferenceCandidate>> {
+    let entries = value.as_array().ok_or(ClientError::Protocol(
+        "fileReferences/list response must be an array",
+    ))?;
+    entries
+        .iter()
+        .take(MAX_FILE_REFERENCE_CANDIDATES)
+        .map(|entry| {
+            let object = entry.as_object().ok_or(ClientError::Protocol(
+                "fileReferences/list entry must be an object",
+            ))?;
+            let path = required_string_with_message(
+                entry,
+                "path",
+                "fileReferences/list entry omitted path",
+            )?;
+            validate_wire_label(
+                &path,
+                MAX_FILE_REFERENCE_PATH_BYTES,
+                "fileReferences/list entry had invalid path",
+            )?;
+            let kind = match object.get("kind").and_then(Value::as_str) {
+                Some("file") => FileReferenceKind::File,
+                Some("directory") => FileReferenceKind::Directory,
+                _ => {
+                    return Err(ClientError::Protocol(
+                        "fileReferences/list entry had an invalid kind",
+                    ));
+                }
+            };
+            Ok(FileReferenceCandidate { path, kind })
+        })
+        .collect()
+}
+
+fn required_positive_u64(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    message: &'static str,
+) -> ClientResult<u64> {
+    object
+        .get(key)
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .ok_or(ClientError::Protocol(message))
+}
+
+fn required_positive_u32(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    message: &'static str,
+) -> ClientResult<u32> {
+    let value = required_positive_u64(object, key, message)?;
+    u32::try_from(value).map_err(|_| ClientError::Protocol(message))
+}
+
+fn b64_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Decode standard RFC 4648 base64 (padded or unpadded) with strict alphabet,
+/// padding placement, and canonical trailing-bit validation.
+fn decode_base64(input: &str) -> ClientResult<Vec<u8>> {
+    const INVALID: ClientError = ClientError::Protocol("attachment data is not valid base64");
+    let raw = input.as_bytes();
+    let bytes = if raw.ends_with(b"==") {
+        if !raw.len().is_multiple_of(4) {
+            return Err(INVALID);
+        }
+        &raw[..raw.len() - 2]
+    } else if raw.ends_with(b"=") {
+        if !raw.len().is_multiple_of(4) {
+            return Err(INVALID);
+        }
+        &raw[..raw.len() - 1]
+    } else {
+        raw
+    };
+    let rem = bytes.len() % 4;
+    if rem == 1 {
+        return Err(INVALID);
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3 + rem.saturating_sub(1));
+    let (full, tail) = bytes.as_chunks::<4>();
+    for chunk in full {
+        let a = b64_val(chunk[0]).ok_or(INVALID)?;
+        let b = b64_val(chunk[1]).ok_or(INVALID)?;
+        let c = b64_val(chunk[2]).ok_or(INVALID)?;
+        let d = b64_val(chunk[3]).ok_or(INVALID)?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+    }
+    if tail.len() == 2 {
+        let a = b64_val(tail[0]).ok_or(INVALID)?;
+        let b = b64_val(tail[1]).ok_or(INVALID)?;
+        if b & 0x0f != 0 {
+            return Err(INVALID);
+        }
+        out.push((a << 2) | (b >> 4));
+    } else if tail.len() == 3 {
+        let a = b64_val(tail[0]).ok_or(INVALID)?;
+        let b = b64_val(tail[1]).ok_or(INVALID)?;
+        let c = b64_val(tail[2]).ok_or(INVALID)?;
+        if c & 0x03 != 0 {
+            return Err(INVALID);
+        }
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+fn encode_base64(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(ALPHABET[usize::from(b0 >> 2)] as char);
+        out.push(ALPHABET[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[usize::from(b2 & 0x3f)] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn update_queue_args(session_id: &str, item_id: &str, action: &QueueUpdateAction) -> Value {
@@ -9122,5 +10165,1233 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    fn attachment_test_client(base_url: Url) -> DshClient {
+        let (commands, _rx) = mpsc::channel(1);
+        DshClient {
+            http: reqwest::Client::builder()
+                .redirect(Policy::none())
+                .build()
+                .expect("build http client"),
+            base_url,
+            cookie: Cookie("dsh_session=secret-cookie".to_owned()),
+            sensitive: Arc::new(sensitive()),
+            config: DshClientConfig {
+                request_timeout: Duration::from_secs(5),
+                stream_open_timeout: Duration::from_secs(1),
+            },
+            next_id: AtomicU64::new(1),
+            commands,
+            shared: Arc::new(MuxShared::new()),
+            events: None,
+            client_id: "test-client".to_owned(),
+            task: None,
+        }
+    }
+
+    async fn read_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> (String, Vec<(String, String)>, Vec<u8>) {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.expect("read request headers");
+            assert!(n > 0, "unexpected EOF reading HTTP headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut lines = header_text.split("\r\n");
+        let request_line = lines.next().expect("request line").to_owned();
+        let mut headers = Vec::new();
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                let lower = name.trim().to_ascii_lowercase();
+                let val = value.trim().to_owned();
+                if lower == "content-length" {
+                    content_length = val.parse().ok();
+                } else if lower == "transfer-encoding"
+                    && val.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                }
+                headers.push((lower, val));
+            }
+        }
+        let mut body = buf[header_end + 4..].to_vec();
+        if let Some(expected) = content_length {
+            while body.len() < expected {
+                let n = stream.read(&mut chunk).await.expect("read request body");
+                assert!(n > 0, "unexpected EOF reading fixed-length body");
+                body.extend_from_slice(&chunk[..n]);
+            }
+            body.truncate(expected);
+        } else if chunked {
+            let mut decoded = Vec::new();
+            let mut cursor = 0;
+            loop {
+                while !body[cursor..].windows(2).any(|w| w == b"\r\n") {
+                    let n = stream.read(&mut chunk).await.expect("read chunk size");
+                    assert!(n > 0, "unexpected EOF reading chunk size");
+                    body.extend_from_slice(&chunk[..n]);
+                }
+                let line_rel = body[cursor..]
+                    .windows(2)
+                    .position(|w| w == b"\r\n")
+                    .expect("chunk size crlf");
+                let size_str = std::str::from_utf8(&body[cursor..cursor + line_rel])
+                    .expect("utf8 chunk size")
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let size = usize::from_str_radix(size_str, 16).expect("hex chunk size");
+                cursor += line_rel + 2;
+                if size == 0 {
+                    break;
+                }
+                while body.len() < cursor + size + 2 {
+                    let n = stream.read(&mut chunk).await.expect("read chunk payload");
+                    assert!(n > 0, "unexpected EOF reading chunk payload");
+                    body.extend_from_slice(&chunk[..n]);
+                }
+                decoded.extend_from_slice(&body[cursor..cursor + size]);
+                cursor += size + 2;
+            }
+            body = decoded;
+        }
+        (request_line, headers, body)
+    }
+
+    #[test]
+    fn attachment_base64_decode_validates_padded_unpadded_and_malformed_inputs() {
+        assert_eq!(decode_base64("").expect("empty"), b"");
+        assert_eq!(decode_base64("Zg==").expect("1 byte padded"), b"f");
+        assert_eq!(decode_base64("Zm8=").expect("2 bytes padded"), b"fo");
+        assert_eq!(decode_base64("Zm9v").expect("3 bytes"), b"foo");
+        assert_eq!(decode_base64("Zm9vYmFy").expect("6 bytes"), b"foobar");
+        // Unpadded RFC 4648 forms.
+        assert_eq!(decode_base64("Zg").expect("1 byte unpadded"), b"f");
+        assert_eq!(decode_base64("Zm8").expect("2 bytes unpadded"), b"fo");
+
+        // Full byte spectrum round-trip across every remainder length (0, 1, 2).
+        let all_bytes: Vec<u8> = (0_u8..=255_u8).collect();
+        for len in [0, 1, 2, 3, 4, 254, 255, 256] {
+            let slice = &all_bytes[..len];
+            let encoded = encode_base64(slice);
+            assert_eq!(decode_base64(&encoded).expect("round-trip"), slice);
+            let unpadded = encoded.trim_end_matches('=');
+            assert_eq!(decode_base64(unpadded).expect("unpadded round-trip"), slice);
+        }
+
+        for invalid in [
+            "A",      // rem == 1
+            "AAAAA",  // rem == 1
+            "==",     // padding without multiple-of-4 length
+            "QQ=",    // padding without multiple-of-4 length
+            "====",   // padding in first quad position
+            "A===",   // 3 padding chars
+            "AA=A",   // interior padding
+            "Zg===",  // excess padding
+            "Zh==",   // non-zero trailing bits (rem == 2)
+            "Zm9=",   // non-zero trailing bits (rem == 3)
+            "Zh",     // non-zero trailing bits unpadded
+            "Zm9",    // non-zero trailing bits unpadded
+            "Zm 9v",  // whitespace
+            "Zm\n9v", // newline
+            "Zm_v",   // base64url char rejected by standard alphabet
+            "Zm-v",   // base64url char rejected by standard alphabet
+            "Zm\u{00e9}v",
+        ] {
+            assert!(
+                matches!(decode_base64(invalid), Err(ClientError::Protocol(_))),
+                "expected invalid base64 to be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attachment_upload_url_encodes_query_params_and_rejects_empty_session() {
+        let base = Url::parse("http://127.0.0.1:8080/").expect("base url");
+        let encoded_url = build_upload_file_binary_url(
+            &base,
+            "sess/1&2",
+            Some("my report #1.png"),
+            Some("image/png"),
+        )
+        .expect("build url");
+        assert_eq!(encoded_url.path(), "/api/session/uploadFileBinary");
+        let query_pairs: HashMap<String, String> = encoded_url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            query_pairs.get("sessionId").map(String::as_str),
+            Some("sess/1&2")
+        );
+        assert_eq!(
+            query_pairs.get("name").map(String::as_str),
+            Some("my report #1.png")
+        );
+        assert_eq!(
+            query_pairs.get("mediaType").map(String::as_str),
+            Some("image/png")
+        );
+        assert!(matches!(
+            build_upload_file_binary_url(&base, "", Some("a.txt"), None),
+            Err(ClientError::Protocol(_))
+        ));
+        let normalized_url = build_upload_file_binary_url(&base, "sess-1", Some(""), Some(""))
+            .expect("empty optional params normalize to omitted");
+        let normalized_pairs: HashMap<String, String> = normalized_url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(normalized_pairs.len(), 1);
+        assert_eq!(
+            normalized_pairs.get("sessionId").map(String::as_str),
+            Some("sess-1")
+        );
+    }
+
+    async fn spawn_upload_mock_server() -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
+        JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind upload mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String, Vec<u8>)>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let recorded_req = Arc::clone(&recorded_srv);
+                tokio::spawn(async move {
+                    let (request_line, headers, body) = read_http_request(&mut stream).await;
+                    let cookie = headers
+                        .iter()
+                        .find(|(k, _)| k == "cookie")
+                        .map_or_default(|(_, v)| v.clone());
+                    let content_type = headers
+                        .iter()
+                        .find(|(k, _)| k == "content-type")
+                        .map_or_default(|(_, v)| v.clone());
+                    assert_eq!(cookie, "dsh_session=secret-cookie");
+                    assert_eq!(content_type, "application/octet-stream");
+
+                    let target = request_line.split_whitespace().nth(1).unwrap_or("");
+                    recorded_req.lock().expect("lock recorded").push((
+                        target.to_owned(),
+                        content_type,
+                        body.clone(),
+                    ));
+                    let full_url = Url::parse(&format!("http://localhost{target}")).expect("url");
+                    let params: HashMap<String, String> = full_url
+                        .query_pairs()
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect();
+                    let name = params.get("name").cloned().unwrap_or_default();
+
+                    let (status, json_body) = match params.get("mediaType").map(String::as_str) {
+                        None => (
+                            "200 OK",
+                            json!({
+                                "ok": true,
+                                "value": {
+                                    "receiptId": "rcpt-file-1",
+                                    "file": { "attachmentId": "sha256:filehash", "name": name, "bytes": body.len() }
+                                }
+                            }),
+                        ),
+                        Some("image/png") => (
+                            "200 OK",
+                            json!({
+                                "ok": true,
+                                "value": {
+                                    "receiptId": "rcpt-img-1",
+                                    "image": {
+                                        "attachmentId": "sha256:imghash",
+                                        "mediaType": "image/png",
+                                        "bytes": body.len(),
+                                        "width": 640,
+                                        "height": 480,
+                                        "name": name,
+                                        "originalDimensions": { "width": 1280, "height": 960 }
+                                    }
+                                }
+                            }),
+                        ),
+                        Some("image/svg+xml") => (
+                            "200 OK",
+                            json!({
+                                "ok": false,
+                                "error": {
+                                    "code": "session/attachment-invalid",
+                                    "message": "bad type secret-token",
+                                    "details": { "reason": "UNSUPPORTED_IMAGE_TYPE" }
+                                }
+                            }),
+                        ),
+                        Some("image/wrong-shape") => (
+                            "200 OK",
+                            json!({
+                                "ok": true,
+                                "value": {
+                                    "receiptId": "rcpt-mismatch",
+                                    "file": { "attachmentId": "sha256:x", "name": "a", "bytes": 1 }
+                                }
+                            }),
+                        ),
+                        _ => ("415 Unsupported Media Type", json!({})),
+                    };
+                    let body_str = json_body.to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                        body_str.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, recorded, server)
+    }
+
+    #[tokio::test]
+    async fn attachment_upload_file_binary_parses_file_image_and_errors() {
+        let (addr, recorded, server) = spawn_upload_mock_server().await;
+        let client = attachment_test_client(Url::parse(&format!("http://{addr}/")).expect("url"));
+
+        let uploaded_file = client
+            .upload_file_bytes(
+                "sess-1",
+                Some("notes & more.txt"),
+                None,
+                b"hello file".to_vec(),
+            )
+            .await
+            .expect("raw file upload");
+        assert_eq!(uploaded_file.receipt_id(), "rcpt-file-1");
+        assert_eq!(
+            uploaded_file,
+            UploadedAttachment::File(UploadedFileReceipt {
+                receipt_id: "rcpt-file-1".to_owned(),
+                file: FileAttachmentRef {
+                    attachment_id: "sha256:filehash".to_owned(),
+                    name: "notes & more.txt".to_owned(),
+                    bytes: 10,
+                },
+            })
+        );
+
+        let uploaded_image = client
+            .upload_file_bytes(
+                "sess-1",
+                Some("shot.png"),
+                Some("image/png"),
+                vec![0x89, 0x50, 0x4e, 0x47],
+            )
+            .await
+            .expect("image upload");
+        assert_eq!(uploaded_image.receipt_id(), "rcpt-img-1");
+        assert_eq!(
+            uploaded_image,
+            UploadedAttachment::Image(UploadedImageReceipt {
+                receipt_id: "rcpt-img-1".to_owned(),
+                image: ImageAttachmentRef {
+                    attachment_id: "sha256:imghash".to_owned(),
+                    media_type: "image/png".to_owned(),
+                    bytes: 4,
+                    width: 640,
+                    height: 480,
+                    name: Some("shot.png".to_owned()),
+                    original_dimensions: Some((1280, 960)),
+                },
+            })
+        );
+
+        let rejected = client
+            .upload_file_bytes("sess-1", None, Some("image/svg+xml"), b"<svg/>".to_vec())
+            .await
+            .expect_err("unsupported image type must error");
+        assert_eq!(
+            rejected.attachment_error_reason(),
+            Some(AttachmentErrorReason::UnsupportedImageType)
+        );
+        assert!(!rejected.to_string().contains("secret-token"));
+
+        let wrong_shape = client
+            .upload_file_bytes("sess-1", None, Some("image/wrong-shape"), vec![1])
+            .await
+            .expect_err("mismatched receipt shape must error");
+        assert!(matches!(wrong_shape, ClientError::Protocol(_)));
+
+        let status_err = client
+            .upload_file_bytes("sess-1", None, Some("application/x-bad"), vec![1])
+            .await
+            .expect_err("non-200 status must error");
+        assert_eq!(
+            status_err,
+            ClientError::HttpStatus {
+                status: StatusCode::UNSUPPORTED_MEDIA_TYPE
+            }
+        );
+
+        let seen = recorded.lock().expect("lock recorded").clone();
+        assert_eq!(seen[0].2, b"hello file");
+        assert_eq!(seen[1].2, vec![0x89, 0x50, 0x4e, 0x47]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn attachment_upload_file_binary_normalizes_empty_name_and_media_type() {
+        let (addr, _recorded, server) = spawn_upload_mock_server().await;
+        let client = attachment_test_client(Url::parse(&format!("http://{addr}/")).expect("url"));
+
+        let empty_media_type_file = client
+            .upload_file_bytes(
+                "sess-1",
+                Some("plain.txt"),
+                Some(""),
+                b"plain bytes".to_vec(),
+            )
+            .await
+            .expect("empty mediaType must normalize to file upload");
+        assert!(matches!(
+            empty_media_type_file,
+            UploadedAttachment::File(UploadedFileReceipt { ref receipt_id, .. })
+                if receipt_id == "rcpt-file-1"
+        ));
+
+        let empty_name_image = client
+            .upload_file_bytes(
+                "sess-1",
+                Some(""),
+                Some("image/png"),
+                vec![0x89, 0x50, 0x4e, 0x47],
+            )
+            .await
+            .expect("empty image name normalizes to None");
+        assert!(matches!(
+            empty_name_image,
+            UploadedAttachment::Image(UploadedImageReceipt {
+                image: ImageAttachmentRef { name: None, .. },
+                ..
+            })
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn attachment_upload_file_path_streams_file_bytes() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("metis-upload-stream-test-{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let file_path = temp_dir.join("stream sample.bin");
+        let payload: Vec<u8> = (0..(FILE_UPLOAD_CHUNK_BYTES * 2 + 137))
+            .map(|i| u8::try_from(i % 251).expect("mod 251 fits u8"))
+            .collect();
+        std::fs::write(&file_path, &payload).expect("write temp file");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stream upload server");
+        let addr = listener.local_addr().expect("local addr");
+        let received = Arc::new(Mutex::new((String::new(), Vec::<u8>::new())));
+        let received_srv = Arc::clone(&received);
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept upload");
+            let (request_line, _, body) = read_http_request(&mut stream).await;
+            let target = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .to_owned();
+            *received_srv.lock().expect("lock received") = (target, body.clone());
+            let body_str = json!({
+                "ok": true,
+                "value": {
+                    "receiptId": "rcpt-stream-1",
+                    "file": {
+                        "attachmentId": "sha256:streamed",
+                        "name": "stream sample.bin",
+                        "bytes": body.len(),
+                    }
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                body_str.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+
+        let client = attachment_test_client(Url::parse(&format!("http://{addr}/")).expect("url"));
+        let receipt = client
+            .upload_file_path("sess-stream", &file_path, None, None)
+            .await
+            .expect("stream file upload");
+        assert_eq!(receipt.receipt_id(), "rcpt-stream-1");
+
+        let (target, got_bytes) = received.lock().expect("lock received").clone();
+        let parsed = Url::parse(&format!("http://localhost{target}")).expect("url");
+        let name_param = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "name")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(name_param.as_deref(), Some("stream sample.bin"));
+        assert_eq!(got_bytes, payload);
+
+        let missing = client
+            .upload_file_path(
+                "sess-stream",
+                &temp_dir.join("does-not-exist.bin"),
+                None,
+                None,
+            )
+            .await
+            .expect_err("missing file must fail");
+        assert!(matches!(
+            missing,
+            ClientError::LocalIo {
+                operation: "file upload open",
+                kind: std::io::ErrorKind::NotFound,
+                ..
+            }
+        ));
+        assert_eq!(
+            missing.classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::Rejected)
+        );
+
+        let directory_err = client
+            .upload_file_path("sess-stream", &temp_dir, None, None)
+            .await
+            .expect_err("directory must be rejected before open");
+        assert!(matches!(
+            directory_err,
+            ClientError::LocalIo {
+                operation: "file upload open",
+                kind: std::io::ErrorKind::InvalidInput,
+                ..
+            }
+        ));
+        assert_eq!(
+            directory_err.classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::Rejected)
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        server.abort();
+    }
+
+    async fn spawn_attachment_readback_server(
+        large_b64: Arc<String>,
+        large_len: usize,
+    ) -> (std::net::SocketAddr, JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind attachment server");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let large_b64_req = Arc::clone(&large_b64);
+                tokio::spawn(async move {
+                    let (_, _, body) = read_http_request(&mut stream).await;
+                    let envelope: Value = serde_json::from_slice(&body).expect("json rpc");
+                    let rpc_id = envelope["rpcId"].as_str().unwrap_or("").to_owned();
+                    let req = &envelope["payload"]["args"]["request"];
+                    let att_id = req["attachment"]["attachmentId"].as_str().unwrap_or("");
+                    if att_id == "sha256:oversize" {
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            MAX_ATTACHMENT_RPC_RESPONSE_BYTES + 1
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        return;
+                    }
+                    let result = match att_id {
+                        "sha256:large" => json!({
+                            "ok": true,
+                            "value": {
+                                "attachment": {
+                                    "attachmentId": "sha256:large",
+                                    "mediaType": "image/png",
+                                    "bytes": large_len,
+                                    "width": 2048,
+                                    "height": 1536,
+                                    "name": "big.png",
+                                    "originalDimensions": { "width": 4096, "height": 3072 }
+                                },
+                                "data": *large_b64_req,
+                            }
+                        }),
+                        "sha256:bad-b64" => json!({
+                            "ok": true,
+                            "value": {
+                                "attachment": req["attachment"].clone(),
+                                "data": "not!valid=base64",
+                            }
+                        }),
+                        "sha256:wrong-id" => json!({
+                            "ok": true,
+                            "value": {
+                                "attachment": {
+                                    "attachmentId": "sha256:other",
+                                    "mediaType": "image/png",
+                                    "bytes": 3,
+                                    "width": 1,
+                                    "height": 1,
+                                },
+                                "data": "Zm9v",
+                            }
+                        }),
+                        _ => json!({
+                            "ok": true,
+                            "value": {
+                                "attachment": {
+                                    "attachmentId": "sha256:mismatch",
+                                    "mediaType": "image/png",
+                                    "bytes": 999,
+                                    "width": 1,
+                                    "height": 1,
+                                },
+                                "data": "Zm9v",
+                            }
+                        }),
+                    };
+                    let body_str = json!({
+                        "type": "server-response",
+                        "rpcId": rpc_id,
+                        "result": result,
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                        body_str.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, server)
+    }
+
+    #[tokio::test]
+    async fn attachment_session_attachment_reads_over_4mib_payload_and_rejects_bad_base64() {
+        // 3.5 MiB raw bytes -> ~4.67 MiB base64, exceeding the 4 MiB normal RPC cap.
+        let large_bytes: Vec<u8> = (0..3_500_000_usize)
+            .map(|i| u8::try_from((i * 31) % 256).expect("fits u8"))
+            .collect();
+        let large_b64 = Arc::new(encode_base64(&large_bytes));
+        assert!(large_b64.len() > MAX_RPC_RESPONSE_BYTES);
+        assert!(large_b64.len() < MAX_ATTACHMENT_RPC_RESPONSE_BYTES);
+
+        let (addr, server) = spawn_attachment_readback_server(large_b64, large_bytes.len()).await;
+        let client = attachment_test_client(Url::parse(&format!("http://{addr}/")).expect("url"));
+
+        let large_ref = ImageAttachmentRef {
+            attachment_id: "sha256:large".to_owned(),
+            media_type: "image/png".to_owned(),
+            bytes: u64::try_from(large_bytes.len()).expect("usize fits u64"),
+            width: 2048,
+            height: 1536,
+            name: Some("big.png".to_owned()),
+            original_dimensions: Some((4096, 3072)),
+        };
+        let fetched = client
+            .session_attachment("sess-1", &large_ref)
+            .await
+            .expect("over-4MiB image readback must succeed");
+        assert_eq!(fetched.attachment, large_ref);
+        assert_eq!(fetched.bytes, large_bytes);
+
+        let make_ref = |id: &str, bytes: u64| ImageAttachmentRef {
+            attachment_id: id.to_owned(),
+            media_type: "image/png".to_owned(),
+            bytes,
+            width: 1,
+            height: 1,
+            name: None,
+            original_dimensions: None,
+        };
+        assert!(matches!(
+            client
+                .session_attachment("sess-1", &make_ref("sha256:bad-b64", 4))
+                .await,
+            Err(ClientError::Protocol(_))
+        ));
+        assert!(matches!(
+            client
+                .session_attachment("sess-1", &make_ref("sha256:mismatch", 999))
+                .await,
+            Err(ClientError::Protocol(_))
+        ));
+        assert_eq!(
+            client
+                .session_attachment("sess-1", &make_ref("sha256:wrong-id", 3))
+                .await,
+            Err(ClientError::Protocol(
+                "session/attachment response attachmentId did not match request"
+            ))
+        );
+        assert_eq!(
+            client
+                .session_attachment("sess-1", &make_ref("sha256:oversize", 1))
+                .await,
+            Err(ClientError::ResponseTooLarge {
+                operation: "RPC response",
+                limit: MAX_ATTACHMENT_RPC_RESPONSE_BYTES,
+            })
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn attachment_image_limits_projection_parses_and_validates() {
+        let limits_json = json!({
+            "mediaTypes": ["image/png", "image/jpeg", "image/webp", "image/gif"],
+            "maxImageBytes": 4_194_304,
+            "maxImagesPerMessage": 8,
+            "maxMessageImageBytes": 16_777_216,
+            "maxImagePixels": 16_777_216,
+            "maxImageDimension": 4096
+        });
+        let limits = parse_image_limits(&limits_json).expect("parse imageLimits");
+        assert_eq!(
+            limits,
+            ImageLimitsProjection {
+                media_types: vec![
+                    "image/png".to_owned(),
+                    "image/jpeg".to_owned(),
+                    "image/webp".to_owned(),
+                    "image/gif".to_owned(),
+                ],
+                max_image_bytes: 4_194_304,
+                max_images_per_message: 8,
+                max_message_image_bytes: 16_777_216,
+                max_image_pixels: 16_777_216,
+                max_image_dimension: 4096,
+            }
+        );
+        let projections = SessionProjections::Sequenced(SessionProjectionBaseline {
+            as_of_seq: 1,
+            values: HashMap::from([("imageLimits".to_owned(), limits_json)]),
+        });
+        assert_eq!(projections.image_limits().expect("accessor"), Some(limits));
+        let empty_projections = SessionProjections::Sequenced(SessionProjectionBaseline {
+            as_of_seq: 0,
+            values: HashMap::new(),
+        });
+        assert_eq!(empty_projections.image_limits().expect("absent"), None);
+        assert!(parse_image_limits(&json!({ "mediaTypes": [] })).is_err());
+        assert!(
+            parse_image_limits(&json!({
+                "mediaTypes": ["image/png"],
+                "maxImageBytes": 0,
+                "maxImagesPerMessage": 1,
+                "maxMessageImageBytes": 1,
+                "maxImagePixels": 1,
+                "maxImageDimension": 1
+            }))
+            .is_err()
+        );
+    }
+
+    async fn spawn_prompt_and_refs_mock_server() -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<(String, Value)>>>,
+        JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind rpc mock");
+        let addr = listener.local_addr().expect("local addr");
+        let recorded = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let recorded_req = Arc::clone(&recorded_srv);
+                tokio::spawn(async move {
+                    let (_, _, body) = read_http_request(&mut stream).await;
+                    let envelope: Value = serde_json::from_slice(&body).expect("json rpc");
+                    let rpc_id = envelope["rpcId"].as_str().unwrap_or("").to_owned();
+                    let method = envelope["method"].as_str().unwrap_or("").to_owned();
+                    let args = envelope["payload"]["args"].clone();
+                    recorded_req
+                        .lock()
+                        .expect("lock recorded")
+                        .push((method.clone(), args.clone()));
+
+                    let result = match method.as_str() {
+                        "session/prompt" => json!({ "ok": true, "value": { "accepted": true } }),
+                        "fileReferences/list" if args["query"] == "bad-kind" => {
+                            json!({ "ok": true, "value": [{ "path": "a", "kind": "symlink" }] })
+                        }
+                        "fileReferences/list" => json!({
+                            "ok": true,
+                            "value": [
+                                { "path": "src", "kind": "directory" },
+                                { "path": "src/client.rs", "kind": "file" }
+                            ]
+                        }),
+                        _ => json!({
+                            "ok": false,
+                            "error": { "code": "gateway/not-found", "message": "unknown", "details": {} }
+                        }),
+                    };
+                    let body_str = json!({
+                        "type": "server-response",
+                        "rpcId": rpc_id,
+                        "result": result,
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                        body_str.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, recorded, server)
+    }
+
+    #[tokio::test]
+    async fn attachment_prompt_parts_and_file_references_round_trip() {
+        let (addr, recorded, server) = spawn_prompt_and_refs_mock_server().await;
+        let client = attachment_test_client(Url::parse(&format!("http://{addr}/")).expect("url"));
+        client
+            .prompt_parts(
+                "sess-9",
+                "req-9",
+                &[
+                    PromptPart::Text("Check these".to_owned()),
+                    PromptPart::File {
+                        receipt_id: "rcpt-42".to_owned(),
+                    },
+                    PromptPart::Image {
+                        media_type: "image/png".to_owned(),
+                        data: "Zm9v".to_owned(),
+                        name: Some("inline.png".to_owned()),
+                    },
+                ],
+                PromptMode::Steer,
+            )
+            .await
+            .expect("prompt_parts accepted");
+
+        let refs = client
+            .list_file_references("sess-9", "src")
+            .await
+            .expect("file references");
+        assert_eq!(
+            refs,
+            vec![
+                FileReferenceCandidate {
+                    path: "src".to_owned(),
+                    kind: FileReferenceKind::Directory,
+                },
+                FileReferenceCandidate {
+                    path: "src/client.rs".to_owned(),
+                    kind: FileReferenceKind::File,
+                },
+            ]
+        );
+        assert!(matches!(
+            client.list_file_references("sess-9", "bad-kind").await,
+            Err(ClientError::Protocol(_))
+        ));
+
+        let calls = recorded.lock().expect("lock recorded").clone();
+        assert_eq!(calls[0].0, "session/prompt");
+        assert_eq!(
+            calls[0].1,
+            json!({
+                "request": {
+                    "requestId": "req-9",
+                    "sessionId": "sess-9",
+                    "mode": "steer",
+                    "content": [
+                        { "type": "text", "text": "Check these" },
+                        { "type": "file", "receiptId": "rcpt-42" },
+                        { "type": "image", "mediaType": "image/png", "data": "Zm9v", "name": "inline.png" }
+                    ]
+                }
+            })
+        );
+        assert_eq!(calls[1].0, "fileReferences/list");
+        assert_eq!(calls[1].1, json!({ "agentId": "sess-9", "query": "src" }));
+
+        server.abort();
+    }
+
+    #[test]
+    fn attachment_error_reason_maps_all_dsh_codes() {
+        let cases = [
+            ("TOO_MANY_IMAGES", AttachmentErrorReason::TooManyImages),
+            ("IMAGES_TOO_LARGE", AttachmentErrorReason::ImagesTooLarge),
+            (
+                "UNSUPPORTED_IMAGE_TYPE",
+                AttachmentErrorReason::UnsupportedImageType,
+            ),
+            (
+                "INVALID_IMAGE_BASE64",
+                AttachmentErrorReason::InvalidImageBase64,
+            ),
+            ("INVALID_IMAGE", AttachmentErrorReason::InvalidImage),
+            (
+                "IMAGE_TYPE_MISMATCH",
+                AttachmentErrorReason::ImageTypeMismatch,
+            ),
+            ("IMAGE_TOO_LARGE", AttachmentErrorReason::ImageTooLarge),
+            (
+                "IMAGE_TOO_MANY_PIXELS",
+                AttachmentErrorReason::ImageTooManyPixels,
+            ),
+            (
+                "IMAGE_DIMENSION_TOO_LARGE",
+                AttachmentErrorReason::ImageDimensionTooLarge,
+            ),
+            (
+                "MODEL_DOES_NOT_SUPPORT_IMAGES",
+                AttachmentErrorReason::ModelDoesNotSupportImages,
+            ),
+            (
+                "SUBAGENT_FILE_UNSUPPORTED",
+                AttachmentErrorReason::SubagentFileUnsupported,
+            ),
+            ("FILE_NOT_STAGED", AttachmentErrorReason::FileNotStaged),
+            (
+                "INVALID_FILE_BASE64",
+                AttachmentErrorReason::InvalidFileBase64,
+            ),
+            (
+                "INVALID_ATTACHMENT_REF",
+                AttachmentErrorReason::InvalidAttachmentRef,
+            ),
+            (
+                "ATTACHMENT_CORRUPT",
+                AttachmentErrorReason::AttachmentCorrupt,
+            ),
+            (
+                "ATTACHMENT_WRITE_FAILED",
+                AttachmentErrorReason::AttachmentWriteFailed,
+            ),
+            (
+                "ATTACHMENT_NOT_FOUND",
+                AttachmentErrorReason::AttachmentNotFound,
+            ),
+            (
+                "ATTACHMENT_READ_FAILED",
+                AttachmentErrorReason::AttachmentReadFailed,
+            ),
+            (
+                "ATTACHMENT_FILES_UNSUPPORTED",
+                AttachmentErrorReason::AttachmentFilesUnsupported,
+            ),
+            (
+                "QUEUE_EDIT_NON_TEXT",
+                AttachmentErrorReason::QueueEditNonText,
+            ),
+            (
+                "FUTURE_NEW_REASON",
+                AttachmentErrorReason::Other("FUTURE_NEW_REASON".to_owned()),
+            ),
+        ];
+
+        for (wire, expected) in cases {
+            for code in ["session/attachment-invalid", "subagent/attachment-invalid"] {
+                let err = ClientError::Remote {
+                    code: code.to_owned(),
+                    message: "rejected".to_owned(),
+                    details: json!({ "reason": wire }),
+                };
+                assert_eq!(err.attachment_error_reason(), Some(expected.clone()));
+            }
+        }
+
+        let other_code = ClientError::Remote {
+            code: "session/agent-busy".to_owned(),
+            message: "busy".to_owned(),
+            details: json!({ "reason": "TOO_MANY_IMAGES" }),
+        };
+        assert_eq!(other_code.attachment_error_reason(), None);
+        let missing_reason = ClientError::Remote {
+            code: "session/attachment-invalid".to_owned(),
+            message: "missing".to_owned(),
+            details: json!({}),
+        };
+        assert_eq!(missing_reason.attachment_error_reason(), None);
+        assert_eq!(
+            ClientError::ConnectionClosed.attachment_error_reason(),
+            None
+        );
+    }
+
+    #[test]
+    fn attachment_queued_item_detects_non_text_parts_and_extracts_refs() {
+        let text_only = SessionQueuedItem {
+            id: "msg-1".to_owned(),
+            placement: QueuePlacement::Queued,
+            rpc_id: Some("req-1".to_owned()),
+            content: vec![
+                json!({ "type": "text", "text": "line 1" }),
+                json!({ "type": "text", "text": "line 2" }),
+            ],
+        };
+        assert!(!text_only.has_non_text_parts());
+        assert_eq!(text_only.non_text_part_count(), 0);
+        assert_eq!(text_only.file_attachments(), Vec::new());
+        assert_eq!(text_only.image_attachments(), Vec::new());
+        assert_eq!(text_only.text(), "line 1\nline 2");
+
+        let mixed = SessionQueuedItem {
+            id: "msg-2".to_owned(),
+            placement: QueuePlacement::Queued,
+            rpc_id: Some("req-2".to_owned()),
+            content: vec![
+                json!({ "type": "text", "text": "see attached" }),
+                json!({
+                    "type": "file",
+                    "attachment": {
+                        "attachmentId": "sha256:f1",
+                        "name": "log.txt",
+                        "bytes": 42
+                    }
+                }),
+                json!({
+                    "type": "image",
+                    "attachment": {
+                        "attachmentId": "sha256:i1",
+                        "mediaType": "image/png",
+                        "bytes": 128,
+                        "width": 16,
+                        "height": 16,
+                        "name": "icon.png"
+                    }
+                }),
+            ],
+        };
+        assert!(mixed.has_non_text_parts());
+        assert_eq!(mixed.non_text_part_count(), 2);
+        assert_eq!(
+            mixed.file_attachments(),
+            vec![FileAttachmentRef {
+                attachment_id: "sha256:f1".to_owned(),
+                name: "log.txt".to_owned(),
+                bytes: 42,
+            }]
+        );
+        assert_eq!(
+            mixed.image_attachments(),
+            vec![ImageAttachmentRef {
+                attachment_id: "sha256:i1".to_owned(),
+                media_type: "image/png".to_owned(),
+                bytes: 128,
+                width: 16,
+                height: 16,
+                name: Some("icon.png".to_owned()),
+                original_dimensions: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn attachment_wire_parsers_reject_control_bidi_oversized_and_cap_candidates() {
+        let bad_labels = [
+            "bad\nname.txt",
+            "bad\rname.txt",
+            "bad\0name.txt",
+            "bad\x1b[31mname.txt",
+            "bad\u{202E}gpj.exe",
+            "bad\u{2066}name.txt",
+        ];
+        for bad in bad_labels {
+            assert!(
+                parse_file_attachment_ref(&json!({
+                    "attachmentId": "sha256:f1",
+                    "name": bad,
+                    "bytes": 12
+                }))
+                .is_err(),
+                "file name should reject {bad:?}"
+            );
+            assert!(
+                parse_image_attachment_ref(&json!({
+                    "attachmentId": "sha256:i1",
+                    "mediaType": "image/png",
+                    "bytes": 12,
+                    "width": 1,
+                    "height": 1,
+                    "name": bad
+                }))
+                .is_err(),
+                "image name should reject {bad:?}"
+            );
+            assert!(
+                parse_file_reference_candidates(&json!([
+                    { "path": bad, "kind": "file" }
+                ]))
+                .is_err(),
+                "file reference path should reject {bad:?}"
+            );
+        }
+
+        let oversized_name = "a".repeat(MAX_ATTACHMENT_NAME_BYTES + 1);
+        assert!(
+            parse_file_attachment_ref(&json!({
+                "attachmentId": "sha256:f1",
+                "name": oversized_name,
+                "bytes": 12
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_image_attachment_ref(&json!({
+                "attachmentId": "sha256:i1",
+                "mediaType": "image/png",
+                "bytes": 12,
+                "width": 1,
+                "height": 1,
+                "name": oversized_name
+            }))
+            .is_err()
+        );
+
+        let oversized_path = "p".repeat(MAX_FILE_REFERENCE_PATH_BYTES + 1);
+        assert!(
+            parse_file_reference_candidates(&json!([
+                { "path": oversized_path, "kind": "file" }
+            ]))
+            .is_err()
+        );
+
+        // Empty image name normalizes to None, and zero-byte images are rejected.
+        let empty_name_img = parse_image_attachment_ref(&json!({
+            "attachmentId": "sha256:i2",
+            "mediaType": "image/png",
+            "bytes": 16,
+            "width": 2,
+            "height": 2,
+            "name": ""
+        }))
+        .expect("empty image name normalizes to None");
+        assert_eq!(empty_name_img.name, None);
+        assert!(
+            parse_image_attachment_ref(&json!({
+                "attachmentId": "sha256:i3",
+                "mediaType": "image/png",
+                "bytes": 0,
+                "width": 2,
+                "height": 2
+            }))
+            .is_err()
+        );
+
+        // Candidate list is capped at MAX_FILE_REFERENCE_CANDIDATES.
+        let many: Vec<Value> = (0..(MAX_FILE_REFERENCE_CANDIDATES + 40))
+            .map(|i| json!({ "path": format!("src/file_{i}.rs"), "kind": "file" }))
+            .collect();
+        let parsed = parse_file_reference_candidates(&Value::Array(many))
+            .expect("oversized candidate list should cap cleanly");
+        assert_eq!(parsed.len(), MAX_FILE_REFERENCE_CANDIDATES);
+        assert_eq!(parsed[0].path, "src/file_0.rs");
+        assert_eq!(
+            parsed[MAX_FILE_REFERENCE_CANDIDATES - 1].path,
+            format!("src/file_{}.rs", MAX_FILE_REFERENCE_CANDIDATES - 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn attachment_prompt_parts_validation_rejects_mixed_invalid_parts() {
+        let invalid_cases = [
+            vec![],
+            vec![PromptPart::Text("   \n\t ".to_owned())],
+            vec![
+                PromptPart::Text("valid text".to_owned()),
+                PromptPart::File {
+                    receipt_id: String::new(),
+                },
+            ],
+            vec![
+                PromptPart::Text("valid text".to_owned()),
+                PromptPart::File {
+                    receipt_id: "   ".to_owned(),
+                },
+            ],
+            vec![
+                PromptPart::Text("valid text".to_owned()),
+                PromptPart::Image {
+                    media_type: "  ".to_owned(),
+                    data: "Zm9v".to_owned(),
+                    name: None,
+                },
+            ],
+            vec![
+                PromptPart::Text("valid text".to_owned()),
+                PromptPart::Image {
+                    media_type: "image/png".to_owned(),
+                    data: "   ".to_owned(),
+                    name: None,
+                },
+            ],
+        ];
+        // Unreachable port confirms client-side validation fails before any network call.
+        let client = attachment_test_client(Url::parse("http://127.0.0.1:1/").expect("url"));
+        for parts in &invalid_cases {
+            assert!(
+                matches!(validate_prompt_parts(parts), Err(ClientError::Protocol(_))),
+                "expected validate_prompt_parts to reject {parts:?}"
+            );
+            assert!(
+                matches!(
+                    client
+                        .prompt_parts("sess-1", "req-1", parts, PromptMode::Queue)
+                        .await,
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected prompt_parts to reject {parts:?} before transport"
+            );
+        }
+
+        assert!(
+            validate_prompt_parts(&[PromptPart::File {
+                receipt_id: "rcpt-1".to_owned(),
+            }])
+            .is_ok()
+        );
+        assert!(
+            validate_prompt_parts(&[
+                PromptPart::Text(String::new()),
+                PromptPart::File {
+                    receipt_id: "rcpt-1".to_owned(),
+                },
+            ])
+            .is_ok()
+        );
     }
 }

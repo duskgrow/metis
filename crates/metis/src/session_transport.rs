@@ -33,16 +33,18 @@ pub use host_discovery::LocalHostRegistry;
 
 use crate::{
     client::{
-        ApprovalOutcome, ApprovalRequest, ClientError, ClientResult, CommandDescriptor,
-        CommandExecuteResponse, CommandSubmitAttachment, ConfigurableProvider, CredentialInfo,
-        DiscoveredModel, DshClient, DshClientConfig, DshStream, HostEvent, HostEvents,
+        ApprovalOutcome, ApprovalRequest, AttachmentErrorReason, ClientError, ClientResult,
+        CommandDescriptor, CommandExecuteResponse, CommandSubmitAttachment, ConfigurableProvider,
+        CredentialInfo, DiscoveredModel, DshClient, DshClientConfig, DshStream,
+        FileReferenceCandidate, HostEvent, HostEvents, ImageAttachmentData, ImageAttachmentRef,
         JobFollowFrame, JobFollowStream, JobKillOutcome, JobListFrame, JobListStream, JobView,
         ModelCatalog, ModelDiscoveryRequest, ModelSelection, PermissionCatalog, Project,
-        PromptMode, QueueUpdateAction, SessionForkResult, SessionObserveProjectionsStream,
-        SessionObserveStateStream, SessionProjectionUpdate, SessionProjections,
-        SessionSearchResult, SessionStateSnapshot, SessionSummary, SettingsDescription,
-        SettingsNamespaceView, SettingsPathOp, TerminalErrorKind, TransportErrorDisposition,
-        UserQuestionOutcome, UserQuestionRequest, validate_permission_preset,
+        PromptMode, PromptPart, QueueUpdateAction, SessionForkResult,
+        SessionObserveProjectionsStream, SessionObserveStateStream, SessionProjectionUpdate,
+        SessionProjections, SessionSearchResult, SessionStateSnapshot, SessionSummary,
+        SettingsDescription, SettingsNamespaceView, SettingsPathOp, TerminalErrorKind,
+        TransportErrorDisposition, UploadedAttachment, UserQuestionOutcome, UserQuestionRequest,
+        validate_permission_preset, validate_prompt_parts,
     },
     headless::{HostMode, HostState},
     runtime::{
@@ -718,6 +720,25 @@ impl HostConfigError {
     pub fn is_endpoint_unsupported(&self) -> bool {
         matches!(self, Self::Client { source, .. } if source.is_endpoint_unsupported())
     }
+
+    /// Whether the failure came from a local file validation or read error before upload.
+    #[must_use]
+    pub fn is_local_io(&self) -> bool {
+        matches!(
+            self,
+            Self::Client { source, .. } if matches!(source.as_ref(), ClientError::LocalIo { .. })
+        )
+    }
+
+    /// Typed attachment rejection reason when the Host returned
+    /// `session/attachment-invalid` or `subagent/attachment-invalid`.
+    #[must_use]
+    pub fn attachment_error_reason(&self) -> Option<AttachmentErrorReason> {
+        match self {
+            Self::Client { source, .. } => source.attachment_error_reason(),
+            _ => None,
+        }
+    }
 }
 
 fn is_read_only_message(message: &str) -> bool {
@@ -1163,6 +1184,83 @@ impl LocalProjectClient {
         DshClient::connect(&auth_url, self.config).await
     }
 
+    /// Upload an in-memory attachment payload to `POST /api/session/uploadFileBinary`
+    /// without blocking the session transport command worker.
+    ///
+    /// Supplying `media_type` stages the payload as a normalized prompt image; omitting it
+    /// stores the bytes verbatim as a staged file receipt.
+    pub async fn upload_file_bytes(
+        &self,
+        session_id: &str,
+        name: Option<&str>,
+        media_type: Option<&str>,
+        bytes: Vec<u8>,
+    ) -> Result<UploadedAttachment, HostConfigError> {
+        const OP: &str = "session/uploadFileBinary";
+        let client = self.connect_classified(OP).await?;
+        let result = client
+            .upload_file_bytes(session_id, name, media_type, bytes)
+            .await;
+        let _ = client.close().await;
+        result.map_err(|error| classify_host_config_error(OP, None, None, error))
+    }
+
+    /// Stream a local file from `path` to `POST /api/session/uploadFileBinary`
+    /// without buffering the entire file in memory or blocking the session worker.
+    pub async fn upload_file_path(
+        &self,
+        session_id: &str,
+        path: &Path,
+        name: Option<&str>,
+        media_type: Option<&str>,
+    ) -> Result<UploadedAttachment, HostConfigError> {
+        const OP: &str = "session/uploadFileBinary";
+        let client = self.connect_classified(OP).await?;
+        let result = client
+            .upload_file_path(session_id, path, name, media_type)
+            .await;
+        let _ = client.close().await;
+        result.map_err(|error| classify_host_config_error(OP, None, None, error))
+    }
+
+    /// Read back a stored image attachment via `session/attachment` and decode its raw bytes
+    /// without blocking the session transport command worker.
+    pub async fn session_attachment(
+        &self,
+        session_id: &str,
+        attachment: &ImageAttachmentRef,
+    ) -> Result<ImageAttachmentData, HostConfigError> {
+        const OP: &str = "session/attachment";
+        let client = self.connect_classified(OP).await?;
+        let result = client.session_attachment(session_id, attachment).await;
+        let _ = client.close().await;
+        result.map_err(|error| classify_host_config_error(OP, None, None, error))
+    }
+
+    /// Query workspace file and directory candidates for `@` completion via `fileReferences/list`
+    /// without blocking the session transport command worker.
+    pub async fn list_file_references(
+        &self,
+        session_id: &str,
+        query: &str,
+    ) -> Result<Vec<FileReferenceCandidate>, HostConfigError> {
+        const OP: &str = "fileReferences/list";
+        let client = self.connect_classified(OP).await?;
+        let result = client.list_file_references(session_id, query).await;
+        let _ = client.close().await;
+        result.map_err(|error| classify_host_config_error(OP, None, None, error))
+    }
+
+    async fn connect_classified(
+        &self,
+        operation: &'static str,
+    ) -> Result<DshClient, HostConfigError> {
+        let auth_url = self.current_auth_url();
+        DshClient::connect(&auth_url, self.config)
+            .await
+            .map_err(|error| classify_host_config_error(operation, None, None, error))
+    }
+
     /// Read all visible Session summaries without activating an Agent (`session/list`).
     /// This is blocking; graphical callers run it on a background executor.
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, HostConfigError> {
@@ -1337,6 +1435,13 @@ pub enum TransportCommand {
     Prompt {
         request_id: String,
         text: String,
+        mode: PromptMode,
+    },
+    /// Submit a multi-part prompt (text, staged file receipts, or inline images) via
+    /// `session/prompt` with explicit delivery mode (`queue` or `steer`).
+    PromptParts {
+        request_id: String,
+        parts: Vec<PromptPart>,
         mode: PromptMode,
     },
     /// Update the Session's shared model and optional reasoning effort via `session/selectModel`.
@@ -1778,6 +1883,29 @@ impl SessionTransport {
             })
     }
 
+    /// Submit a multi-part prompt (text, staged file receipts, or inline images) with
+    /// explicit delivery mode (`queue` or `steer`) via `session/prompt`.
+    ///
+    /// Rejects empty `parts` immediately without queuing onto the worker.
+    pub fn prompt_parts_with_mode(
+        &self,
+        request_id: impl Into<String>,
+        parts: Vec<PromptPart>,
+        mode: PromptMode,
+    ) -> ClientResult<()> {
+        validate_prompt_parts(&parts)?;
+        self.commands
+            .try_send(TransportCommand::PromptParts {
+                request_id: request_id.into(),
+                parts,
+                mode,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
+            })
+    }
+
     /// Mutate a pending Host queue item via `session/updateQueue`.
     pub fn update_queue(
         &self,
@@ -2082,11 +2210,11 @@ trait SessionCommands: Send + Sync + 'static {
         line: &str,
         attachments: &[CommandSubmitAttachment],
     ) -> impl std::future::Future<Output = ClientResult<CommandExecuteResponse>> + Send;
-    fn prompt(
+    fn prompt_parts(
         &self,
         session_id: &str,
         request_id: &str,
-        text: &str,
+        parts: &[PromptPart],
         mode: PromptMode,
     ) -> impl std::future::Future<Output = ClientResult<()>> + Send;
     fn update_queue(
@@ -2192,14 +2320,14 @@ impl SessionCommands for DshClient {
         DshClient::execute_command_with_attachments(self, session_id, line, attachments).await
     }
 
-    async fn prompt(
+    async fn prompt_parts(
         &self,
         session_id: &str,
         request_id: &str,
-        text: &str,
+        parts: &[PromptPart],
         mode: PromptMode,
     ) -> ClientResult<()> {
-        DshClient::prompt_with_mode(self, session_id, request_id, text, mode).await
+        DshClient::prompt_parts(self, session_id, request_id, parts, mode).await
     }
 
     async fn update_queue(
@@ -2710,7 +2838,8 @@ fn overflow_event_for_command(
     error: ClientError,
 ) -> Option<TransportEvent> {
     match command {
-        TransportCommand::Prompt { request_id, .. } => Some(TransportEvent::CommandFailed {
+        TransportCommand::Prompt { request_id, .. }
+        | TransportCommand::PromptParts { request_id, .. } => Some(TransportEvent::CommandFailed {
             operation: "prompt submission",
             error,
             request_id: Some(request_id),
@@ -3774,7 +3903,15 @@ async fn execute_command<C: SessionCommands>(
             request_id,
             text,
             mode,
-        } => Some(submit_prompt(client, session_id, request_id, &text, mode).await),
+        } => {
+            let parts = [PromptPart::Text(text)];
+            Some(submit_prompt_parts(client, session_id, request_id, &parts, mode).await)
+        }
+        TransportCommand::PromptParts {
+            request_id,
+            parts,
+            mode,
+        } => Some(submit_prompt_parts(client, session_id, request_id, &parts, mode).await),
         TransportCommand::SelectModel { selection } => {
             Some(match client.select_model(session_id, &selection).await {
                 Ok(selected) => TransportEvent::ModelSelected(selected),
@@ -3795,28 +3932,10 @@ async fn execute_command<C: SessionCommands>(
             },
         ),
         TransportCommand::Answer { request, outcome } => {
-            let event_id = request.event_id.clone();
-            Some(match client.answer(&request, outcome).await {
-                Ok(()) => TransportEvent::ApprovalAnswered { event_id },
-                Err(error) => TransportEvent::CommandFailed {
-                    operation: "$events/result",
-                    error,
-                    request_id: Some(event_id),
-                },
-            })
+            Some(submit_approval_answer(client, &request, outcome).await)
         }
         TransportCommand::AnswerUserQuestion { request, outcome } => {
-            let event_id = request.event_id.clone();
-            Some(
-                match client.answer_user_question(&request, &outcome).await {
-                    Ok(()) => TransportEvent::UserQuestionAnswered { event_id },
-                    Err(error) => TransportEvent::CommandFailed {
-                        operation: "$events/result",
-                        error,
-                        request_id: Some(event_id),
-                    },
-                },
-            )
+            Some(submit_user_question_answer(client, &request, &outcome).await)
         }
         TransportCommand::Cancel => {
             client
@@ -3868,6 +3987,38 @@ async fn execute_command<C: SessionCommands>(
     }
 }
 
+async fn submit_approval_answer<C: SessionCommands>(
+    client: &C,
+    request: &ApprovalRequest,
+    outcome: ApprovalOutcome,
+) -> TransportEvent {
+    let event_id = request.event_id.clone();
+    match client.answer(request, outcome).await {
+        Ok(()) => TransportEvent::ApprovalAnswered { event_id },
+        Err(error) => TransportEvent::CommandFailed {
+            operation: "$events/result",
+            error,
+            request_id: Some(event_id),
+        },
+    }
+}
+
+async fn submit_user_question_answer<C: SessionCommands>(
+    client: &C,
+    request: &UserQuestionRequest,
+    outcome: &UserQuestionOutcome,
+) -> TransportEvent {
+    let event_id = request.event_id.clone();
+    match client.answer_user_question(request, outcome).await {
+        Ok(()) => TransportEvent::UserQuestionAnswered { event_id },
+        Err(error) => TransportEvent::CommandFailed {
+            operation: "$events/result",
+            error,
+            request_id: Some(event_id),
+        },
+    }
+}
+
 async fn submit_permission_preset<C: SessionCommands>(
     client: &C,
     session_id: &str,
@@ -3885,14 +4036,22 @@ async fn submit_permission_preset<C: SessionCommands>(
     }
 }
 
-async fn submit_prompt<C: SessionCommands>(
+async fn submit_prompt_parts<C: SessionCommands>(
     client: &C,
     session_id: &str,
     request_id: String,
-    text: &str,
+    parts: &[PromptPart],
     mode: PromptMode,
 ) -> TransportEvent {
-    match client.prompt(session_id, &request_id, text, mode).await {
+    let result = match validate_prompt_parts(parts) {
+        Ok(()) => {
+            client
+                .prompt_parts(session_id, &request_id, parts, mode)
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(()) => TransportEvent::PromptAccepted { request_id },
         Err(error) => TransportEvent::CommandFailed {
             operation: "session/prompt",
@@ -4004,12 +4163,14 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         calls: Vec<String>,
+        prompt_parts: Vec<(String, Vec<PromptPart>, PromptMode)>,
         closed: bool,
     }
 
     struct FakeCommands {
         state: Arc<Mutex<FakeState>>,
         prompt_error: bool,
+        prompt_attachment_error_reason: Option<&'static str>,
 
         answer_error: bool,
         expected_client_id: Option<String>,
@@ -4023,6 +4184,7 @@ mod tests {
                 Self {
                     state: Arc::clone(&state),
                     prompt_error: false,
+                    prompt_attachment_error_reason: None,
 
                     answer_error: false,
                     expected_client_id: None,
@@ -4177,25 +4339,36 @@ mod tests {
             std::future::ready(Ok(CommandExecuteResponse::NotMatched))
         }
 
-        fn prompt(
+        fn prompt_parts(
             &self,
             _session_id: &str,
             request_id: &str,
-            _text: &str,
+            parts: &[PromptPart],
             mode: PromptMode,
         ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
-            self.state
-                .lock()
-                .expect("fake state")
-                .calls
-                .push(format!("prompt:{request_id}:{}", mode.as_str()));
+            {
+                let mut state = self.state.lock().expect("fake state");
+                state
+                    .calls
+                    .push(format!("prompt:{request_id}:{}", mode.as_str()));
+                state
+                    .prompt_parts
+                    .push((request_id.to_owned(), parts.to_vec(), mode));
+            }
             let error = self.prompt_error;
+            let attachment_reason = self.prompt_attachment_error_reason;
             let pending = self.pending;
             async move {
                 if pending {
                     std::future::pending::<()>().await;
                 }
-                if error {
+                if let Some(reason) = attachment_reason {
+                    Err(ClientError::Remote {
+                        code: "session/attachment-invalid".to_owned(),
+                        message: format!("rejected attachment: {reason}"),
+                        details: json!({ "reason": reason }),
+                    })
+                } else if error {
                     Err(ClientError::Protocol("scripted prompt failure"))
                 } else {
                     Ok(())
@@ -5307,11 +5480,11 @@ mod tests {
             std::future::ready(Ok(CommandExecuteResponse::NotMatched))
         }
 
-        fn prompt(
+        fn prompt_parts(
             &self,
             _session_id: &str,
             _request_id: &str,
-            _text: &str,
+            _parts: &[PromptPart],
             _mode: PromptMode,
         ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
             if let Some(started) = &self.prompt_started {
@@ -5967,11 +6140,11 @@ mod tests {
             std::future::ready(Ok(CommandExecuteResponse::NotMatched))
         }
 
-        fn prompt(
+        fn prompt_parts(
             &self,
             _session_id: &str,
             request_id: &str,
-            _text: &str,
+            _parts: &[PromptPart],
             _mode: PromptMode,
         ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
             self.state
@@ -6655,11 +6828,11 @@ mod tests {
             std::future::ready(Ok(CommandExecuteResponse::NotMatched))
         }
 
-        fn prompt(
+        fn prompt_parts(
             &self,
             _session_id: &str,
             request_id: &str,
-            _text: &str,
+            _parts: &[PromptPart],
             mode: PromptMode,
         ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
             self.state
@@ -7098,11 +7271,11 @@ mod tests {
             std::future::ready(Ok(CommandExecuteResponse::NotMatched))
         }
 
-        fn prompt(
+        fn prompt_parts(
             &self,
             _session_id: &str,
             request_id: &str,
-            _text: &str,
+            _parts: &[PromptPart],
             mode: PromptMode,
         ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
             self.state
@@ -7742,11 +7915,11 @@ mod tests {
             }
         }
 
-        fn prompt(
+        fn prompt_parts(
             &self,
             _session_id: &str,
             request_id: &str,
-            _text: &str,
+            _parts: &[PromptPart],
             mode: PromptMode,
         ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
             self.calls
@@ -8420,5 +8593,278 @@ mod tests {
         );
         pool.finish_inflight(new_settled.request_id, new_settled.slot_token);
         assert!(pool.is_idle());
+    }
+
+    #[tokio::test]
+    async fn attachment_prompt_parts_forwards_parts_correlates_failures_and_rejects_empty() {
+        assert!(matches!(
+            validate_prompt_parts(&[]),
+            Err(ClientError::Protocol(_))
+        ));
+        assert!(matches!(
+            validate_prompt_parts(&[
+                PromptPart::Text("keep this".to_owned()),
+                PromptPart::File {
+                    receipt_id: "   ".to_owned(),
+                },
+            ]),
+            Err(ClientError::Protocol(_))
+        ));
+
+        let (commands, state) = FakeCommands::recording();
+        let (outbox, mut events, _wake) = outbox_channels(8);
+        let (command_sender, command_receiver) = mpsc::channel(8);
+        let (_refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (_job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
+        let (close_sender, close_receiver) = watch::channel(false);
+
+        let worker = tokio::spawn(run_worker(
+            commands,
+            "session-1".to_owned(),
+            command_receiver,
+            refresh_rx,
+            None,
+            job_follow_rx,
+            outbox,
+            close_receiver,
+        ));
+
+        let multipart = vec![
+            PromptPart::Text("Inspect attachment".to_owned()),
+            PromptPart::File {
+                receipt_id: "rcpt-file-1".to_owned(),
+            },
+            PromptPart::Image {
+                media_type: "image/png".to_owned(),
+                data: "iVBORw0KGgo=".to_owned(),
+                name: Some("diagram.png".to_owned()),
+            },
+        ];
+        command_sender
+            .send(TransportCommand::PromptParts {
+                request_id: "parts-ok".to_owned(),
+                parts: multipart.clone(),
+                mode: PromptMode::Steer,
+            })
+            .await
+            .expect("send valid multipart prompt");
+        command_sender
+            .send(TransportCommand::PromptParts {
+                request_id: "parts-empty".to_owned(),
+                parts: Vec::new(),
+                mode: PromptMode::Queue,
+            })
+            .await
+            .expect("send empty multipart prompt");
+
+        let accepted = recv_event(&mut events, "PromptAccepted for multipart prompt").await;
+        assert!(matches!(
+            accepted,
+            TransportEvent::PromptAccepted { ref request_id } if request_id == "parts-ok"
+        ));
+
+        let rejected = recv_event(&mut events, "CommandFailed for empty multipart prompt").await;
+        assert!(matches!(
+            rejected,
+            TransportEvent::CommandFailed {
+                operation: "session/prompt",
+                error: ClientError::Protocol(_),
+                request_id: Some(ref id),
+            } if id == "parts-empty"
+        ));
+
+        {
+            let recorded = state.lock().expect("fake state");
+            assert_eq!(
+                recorded.prompt_parts,
+                vec![("parts-ok".to_owned(), multipart, PromptMode::Steer)]
+            );
+        }
+
+        let _ = close_sender.send(true);
+        drop(command_sender);
+        worker.await.expect("worker finishes");
+    }
+
+    #[tokio::test]
+    async fn attachment_prompt_parts_correlates_remote_attachment_error_reason() {
+        let (mut failing, _fail_state) = FakeCommands::recording();
+        failing.prompt_attachment_error_reason = Some("MODEL_DOES_NOT_SUPPORT_IMAGES");
+        let (outbox, mut events, _wake) = outbox_channels(8);
+        let (command_sender, command_receiver) = mpsc::channel(8);
+        let (_refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (_job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
+        let (close_sender, close_receiver) = watch::channel(false);
+
+        let worker = tokio::spawn(run_worker(
+            failing,
+            "session-1".to_owned(),
+            command_receiver,
+            refresh_rx,
+            None,
+            job_follow_rx,
+            outbox,
+            close_receiver,
+        ));
+        command_sender
+            .send(TransportCommand::PromptParts {
+                request_id: "parts-fail".to_owned(),
+                parts: vec![PromptPart::File {
+                    receipt_id: "rcpt-img-1".to_owned(),
+                }],
+                mode: PromptMode::Queue,
+            })
+            .await
+            .expect("send failing multipart prompt");
+        let failed = recv_event(&mut events, "CommandFailed for attachment rejection").await;
+        match failed {
+            TransportEvent::CommandFailed {
+                operation: "session/prompt",
+                error,
+                request_id: Some(id),
+            } => {
+                assert_eq!(id, "parts-fail");
+                assert_eq!(
+                    error.attachment_error_reason(),
+                    Some(AttachmentErrorReason::ModelDoesNotSupportImages)
+                );
+            }
+            other => panic!("expected CommandFailed for parts-fail, got {other:?}"),
+        }
+        let _ = close_sender.send(true);
+        drop(command_sender);
+        worker.await.expect("failing worker finishes");
+    }
+
+    #[test]
+    fn attachment_prompt_parts_overflow_correlates_request_id() {
+        let (full_sender, _full_receiver) = mpsc::channel(1);
+        full_sender
+            .try_send(TransportCommand::Cancel)
+            .expect("fill bounded channel");
+        let (refresh_tx, _refresh_rx) = watch::channel(0u64);
+        let (job_follow_tx, _job_follow_rx) = watch::channel(JobFollowState::default());
+        let overflow = route_pump_command(
+            TransportCommand::PromptParts {
+                request_id: "attach-overflow-1".to_owned(),
+                parts: vec![PromptPart::File {
+                    receipt_id: "rcpt-1".to_owned(),
+                }],
+                mode: PromptMode::Queue,
+            },
+            &full_sender,
+            &refresh_tx,
+            &job_follow_tx,
+        );
+        assert!(matches!(
+            overflow,
+            Some(TransportEvent::CommandFailed {
+                operation: "prompt submission",
+                error: ClientError::CommandQueueFull,
+                request_id: Some(ref id),
+            }) if id == "attach-overflow-1"
+        ));
+    }
+
+    #[test]
+    fn attachment_host_config_error_classifies_attachment_error_reasons() {
+        let cases = [
+            (
+                "session/attachment-invalid",
+                "MODEL_DOES_NOT_SUPPORT_IMAGES",
+                AttachmentErrorReason::ModelDoesNotSupportImages,
+            ),
+            (
+                "session/attachment-invalid",
+                "UNSUPPORTED_IMAGE_TYPE",
+                AttachmentErrorReason::UnsupportedImageType,
+            ),
+            (
+                "session/attachment-invalid",
+                "IMAGE_TOO_LARGE",
+                AttachmentErrorReason::ImageTooLarge,
+            ),
+            (
+                "session/attachment-invalid",
+                "FILE_NOT_STAGED",
+                AttachmentErrorReason::FileNotStaged,
+            ),
+            (
+                "session/attachment-invalid",
+                "QUEUE_EDIT_NON_TEXT",
+                AttachmentErrorReason::QueueEditNonText,
+            ),
+            (
+                "subagent/attachment-invalid",
+                "SUBAGENT_FILE_UNSUPPORTED",
+                AttachmentErrorReason::SubagentFileUnsupported,
+            ),
+        ];
+        for (code, wire_reason, expected) in cases {
+            let err = classify_host_config_error(
+                "session/uploadFileBinary",
+                None,
+                None,
+                ClientError::Remote {
+                    code: code.to_owned(),
+                    message: format!("attachment error: {wire_reason}"),
+                    details: json!({ "reason": wire_reason }),
+                },
+            );
+            assert_eq!(
+                err.attachment_error_reason(),
+                Some(expected),
+                "code={code} reason={wire_reason}"
+            );
+        }
+
+        let offline = classify_host_config_error(
+            "session/uploadFileBinary",
+            None,
+            None,
+            ClientError::ConnectionClosed,
+        );
+        assert_eq!(offline.attachment_error_reason(), None);
+
+        let unrelated_remote = classify_host_config_error(
+            "fileReferences/list",
+            None,
+            None,
+            ClientError::Remote {
+                code: "session/not-found".to_owned(),
+                message: "missing".to_owned(),
+                details: json!({}),
+            },
+        );
+        assert_eq!(unrelated_remote.attachment_error_reason(), None);
+    }
+
+    #[test]
+    fn attachment_local_io_error_is_terminal_and_not_offline() {
+        let local_io = ClientError::LocalIo {
+            operation: "file upload open",
+            kind: std::io::ErrorKind::InvalidInput,
+            message: "path is not a regular file".to_owned(),
+        };
+        assert_eq!(
+            local_io.classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::Rejected)
+        );
+        assert_ne!(
+            local_io.classify(),
+            TransportErrorDisposition::RetryTransient
+        );
+
+        let classified =
+            classify_host_config_error("session/uploadFileBinary", None, None, local_io);
+        assert!(!classified.is_offline());
+        assert!(classified.is_local_io());
+        assert!(matches!(
+            classified,
+            HostConfigError::Client {
+                operation: "session/uploadFileBinary",
+                ..
+            }
+        ));
     }
 }

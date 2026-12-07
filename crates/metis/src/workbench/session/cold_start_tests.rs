@@ -5848,3 +5848,362 @@ fn compaction_real_host_manual_compact_second_pass_and_older_pagination(cx: &mut
         assert_eq!(view.session_compaction_entries(&key), full_compactions);
     });
 }
+
+// Valid 1x1 RGBA PNG (70 bytes).
+const TINY_PNG_BYTES: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x64, 0xF8, 0xCF, 0x50,
+    0x0F, 0x00, 0x03, 0x86, 0x01, 0x80, 0x5A, 0x34, 0x7D, 0x6B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+const ATTACHMENT_WORKBENCH_FIXTURE_JS: &str = r#"const provider = "metis-attach-wb-fixture";
+const model = {
+  id: "metis-attach-wb-vision",
+  name: "Metis Attachment Workbench Fixture",
+  inputModalities: ["text", "image"],
+};
+
+class AttachmentWorkbenchFixtureAdapter {
+  providerInfo(id) {
+    return { id, name: "Metis Attachment Workbench Fixture" };
+  }
+
+  providerRetryPolicy() {
+    return undefined;
+  }
+
+  imageRequestPricing() {
+    return undefined;
+  }
+
+  imageRequestTarget(_provider, _model, image) {
+    return { width: image.width, height: image.height, maxBytes: image.bytes };
+  }
+
+  async listModels(providerId) {
+    return [{ provider: providerId, ...model }];
+  }
+
+  async resolveModel(providerId, modelId, signal) {
+    signal?.throwIfAborted();
+    if (modelId !== model.id) throw new Error(`Unknown fixture model: ${modelId}`);
+    return {
+      provider: providerId,
+      ...model,
+      context: { contextWindow: 128_000 },
+    };
+  }
+
+  async prepareCall(providerId, modelId, signal) {
+    return {
+      model: await this.resolveModel(providerId, modelId, signal),
+      stream: (options) => this.stream(options),
+    };
+  }
+
+  async *stream(options) {
+    const { signal } = options;
+    signal?.throwIfAborted();
+    if (options.purpose !== undefined) {
+      yield { type: "finish", reason: { kind: "stop" } };
+      return;
+    }
+    const text = "Workbench attachment fixture acknowledged.";
+    yield { type: "block-start", index: 0, blockType: "text" };
+    yield { type: "text-delta", index: 0, text };
+    yield { type: "block-end", index: 0, block: { type: "text", text } };
+    yield { type: "usage", usage: { inputTokens: 16, outputTokens: 6, totalTokens: 22 } };
+    yield { type: "finish", reason: { kind: "stop" } };
+  }
+}
+
+export const inject = ["llm"];
+
+export function apply(ctx) {
+  ctx.llm.registerAdapter([provider], new AttachmentWorkbenchFixtureAdapter());
+}
+"#;
+
+fn attachment_fixture_config(directory: &TestDirectory) -> LocalSessionConfig {
+    let mut config = cold_start_config(directory);
+    let fixture = directory.path.join("attachment-workbench-fixture.mjs");
+    fs::write(&fixture, ATTACHMENT_WORKBENCH_FIXTURE_JS)
+        .expect("write attachment workbench fixture plugin");
+    let patch = json!([
+        { "id": "llm-deepseek", "disabled": true },
+        { "id": "llm-deepseek-account", "disabled": true },
+        { "id": "llm-pi-ai", "disabled": true },
+        { "id": "session-title-llm", "disabled": true },
+        { "id": "agent-default-model", "config": {
+            "provider": "metis-attach-wb-fixture", "model": "metis-attach-wb-vision"
+        } },
+        { "insert": [{ "id": "metis-test-attachment-workbench-model", "name": fixture }] }
+    ]);
+    let wrapper = directory.path.join("start-attachment-host.mjs");
+    fs::write(
+        &wrapper,
+        format!(
+            r"import {{ writeFile }} from 'node:fs/promises';
+import {{ join }} from 'node:path';
+import {{ pathToFileURL }} from 'node:url';
+await writeFile(join(process.env.DSH_HOME, 'cordis.patch.yml'), JSON.stringify({patch}));
+await import(pathToFileURL({entrypoint}));
+",
+            entrypoint = json!(config.runtime.host_entrypoint),
+        ),
+    )
+    .expect("write attachment workbench Host wrapper");
+    config.runtime.host_entrypoint = wrapper;
+    config
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // End-to-end real Host Workbench test covering imageLimits, fileReferences/list, attachment-only prompt preservation, PNG upload, and session/attachment readback.
+fn attachment_real_host_workbench_upload_prompt_projection_limits_and_file_refs(
+    cx: &mut TestAppContext,
+) {
+    use metis::client::{FileReferenceKind, PromptMode, PromptPart, UploadedAttachment};
+
+    use super::{EffectResult, host_projection::HostUserAttachment};
+
+    let directory = TestDirectory::new("attachment-workbench");
+    let nested_dir = directory.path.join("src/nested");
+    fs::create_dir_all(&nested_dir).expect("create workspace nested dir");
+    fs::write(nested_dir.join("guide.txt"), "workspace reference guide\n")
+        .expect("write workspace guide.txt");
+    let upload_source_path = directory.path.join("sample-upload.txt");
+    let upload_payload = "workbench uploaded file payload\n";
+    fs::write(&upload_source_path, upload_payload).expect("write upload source file");
+
+    let config = attachment_fixture_config(&directory);
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+
+    // 1. Wait for Session online + Host-projected `imageLimits`.
+    wait_for(
+        &mut cx,
+        "session online and imageLimits projection available",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection().is_some_and(|session| {
+                    session.connection == ConnectionState::Online
+                        && view.session_image_limits(&session.key).is_some()
+                })
+            })
+        },
+    );
+
+    let key = current_key(&view, &cx);
+    let session_id = key.session_id.clone();
+
+    view.read_with(&cx, |view, _| {
+        assert!(view.local_project_client().is_some());
+        let limits = view
+            .session_image_limits(&key)
+            .expect("imageLimits projection must be populated");
+        assert!(
+            limits.media_types.iter().any(|media| media == "image/png"),
+            "expected image/png in imageLimits: {limits:?}"
+        );
+        assert!(limits.max_image_bytes > 0);
+        assert!(limits.max_images_per_message > 0);
+        assert!(limits.max_message_image_bytes >= limits.max_image_bytes);
+        assert!(limits.max_image_pixels > 0);
+        assert!(limits.max_image_dimension > 0);
+    });
+
+    // 2. Query `@` file references through the Workbench wrapper.
+    let refs_task = cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.list_session_file_references(session_id.clone(), "src".to_owned(), cx)
+        })
+    });
+    let references = await_workbench_task(&mut cx, "list_session_file_references", refs_task)
+        .expect("list_session_file_references succeeds against real Host");
+    assert!(
+        references
+            .iter()
+            .any(|candidate| candidate.kind == FileReferenceKind::Directory
+                && (candidate.path == "src" || candidate.path == "src/nested")),
+        "expected directory candidate under src, got {references:?}"
+    );
+    assert!(
+        references
+            .iter()
+            .any(|candidate| candidate.kind == FileReferenceKind::File
+                && candidate.path == "src/nested/guide.txt"),
+        "expected src/nested/guide.txt candidate, got {references:?}"
+    );
+
+    // 3. Upload a file by path and submit an attachment-only prompt; verify it is NOT dropped.
+    let file_upload_task = cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.upload_session_file_path(
+                session_id.clone(),
+                upload_source_path.clone(),
+                None,
+                None,
+                cx,
+            )
+        })
+    });
+    let uploaded_file = await_workbench_task(&mut cx, "upload_session_file_path", file_upload_task)
+        .expect("upload_session_file_path succeeds against real Host");
+    let UploadedAttachment::File(file_receipt) = uploaded_file else {
+        panic!("expected File receipt for plain file upload, got {uploaded_file:?}");
+    };
+    assert_eq!(file_receipt.file.name, "sample-upload.txt");
+    assert_eq!(
+        file_receipt.file.bytes,
+        u64::try_from(upload_payload.len()).expect("len fits u64")
+    );
+
+    let file_submit = cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.prompt_session_parts(
+                &key,
+                vec![PromptPart::File {
+                    receipt_id: file_receipt.receipt_id.clone(),
+                }],
+                PromptMode::Queue,
+                cx,
+            )
+        })
+    });
+    assert_eq!(file_submit, EffectResult::PromptSubmitted);
+
+    wait_for(
+        &mut cx,
+        "attachment-only user message projected with FileAttachmentRef and turn completes",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                let Some(session) = view.current_projection() else {
+                    return false;
+                };
+                let attachments = view.session_user_attachments(&key);
+                let has_user_with_file = session.items.iter().any(|item| {
+                    matches!(
+                        item,
+                        TimelineItem::User { id, text }
+                            if text.is_empty()
+                                && attachments.get(id).is_some_and(|list| {
+                                    list == &[HostUserAttachment::File(file_receipt.file.clone())]
+                                })
+                    )
+                });
+                let has_reply = session
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, TimelineItem::Model { .. }));
+                has_user_with_file && has_reply && !session.prompt_pending
+            })
+        },
+    );
+    // Ensure rendering an attachment-only `TimelineItem::User` with empty text never panics.
+    render(&mut cx);
+
+    // 4. Upload a 1x1 PNG via `upload_session_file_bytes`, submit it, verify projected image ref,
+    //    and verify `fetch_session_attachment` decodes the stored PNG bytes.
+    let image_upload_task = cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.upload_session_file_bytes(
+                session_id.clone(),
+                Some("pixel.png".to_owned()),
+                Some("image/png".to_owned()),
+                TINY_PNG_BYTES.to_vec(),
+                cx,
+            )
+        })
+    });
+    let uploaded_image =
+        await_workbench_task(&mut cx, "upload_session_file_bytes", image_upload_task)
+            .expect("upload_session_file_bytes succeeds against real Host");
+    let UploadedAttachment::Image(image_receipt) = uploaded_image else {
+        panic!("expected Image receipt for PNG upload, got {uploaded_image:?}");
+    };
+    assert_eq!(image_receipt.image.media_type, "image/png");
+    assert_eq!(image_receipt.image.width, 1);
+    assert_eq!(image_receipt.image.height, 1);
+
+    let image_submit = cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.prompt_session_parts(
+                &key,
+                vec![
+                    PromptPart::Text("Inspect tiny png".to_owned()),
+                    PromptPart::File {
+                        receipt_id: image_receipt.receipt_id.clone(),
+                    },
+                ],
+                PromptMode::Queue,
+                cx,
+            )
+        })
+    });
+    assert_eq!(image_submit, EffectResult::PromptSubmitted);
+
+    wait_for(
+        &mut cx,
+        "image user message projected with ImageAttachmentRef",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                let Some(session) = view.current_projection() else {
+                    return false;
+                };
+                let attachments = view.session_user_attachments(&key);
+                session.items.iter().any(|item| {
+                    matches!(
+                        item,
+                        TimelineItem::User { id, text }
+                            if text.as_ref() == "Inspect tiny png"
+                                && attachments.get(id).is_some_and(|list| {
+                                    list.iter().any(|att| matches!(
+                                        att,
+                                        HostUserAttachment::Image {
+                                            attachment,
+                                            image_index: 0,
+                                            offloaded: false,
+                                        } if attachment.attachment_id == image_receipt.image.attachment_id
+                                    ))
+                                })
+                    )
+                })
+            })
+        },
+    );
+
+    let projected_image_ref = view.read_with(&cx, |view, _| {
+        view.session_user_attachments(&key)
+            .into_values()
+            .flatten()
+            .find_map(|att| match att {
+                HostUserAttachment::Image { attachment, .. }
+                    if attachment.attachment_id == image_receipt.image.attachment_id =>
+                {
+                    Some(attachment)
+                }
+                _ => None,
+            })
+            .expect("projected ImageAttachmentRef")
+    });
+
+    let readback_task = cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.fetch_session_attachment(session_id.clone(), projected_image_ref.clone(), cx)
+        })
+    });
+    let readback = await_workbench_task(&mut cx, "fetch_session_attachment", readback_task)
+        .expect("fetch_session_attachment decodes stored PNG");
+    assert_eq!(readback.attachment, projected_image_ref);
+    assert_eq!(
+        u64::try_from(readback.bytes.len()).expect("len fits u64"),
+        projected_image_ref.bytes
+    );
+    assert!(
+        readback.bytes.starts_with(&TINY_PNG_BYTES[..8]),
+        "expected PNG header signature in readback bytes, got {:?}",
+        &readback.bytes[..readback.bytes.len().min(8)]
+    );
+}
