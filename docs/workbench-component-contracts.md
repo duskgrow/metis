@@ -8,10 +8,10 @@
 
 - 纯行为与本地状态：[`identity.rs`](../crates/metis/src/workbench/identity.rs)、[`stats.rs`](../crates/metis/src/workbench/stats.rs)、[`history.rs`](../crates/metis/src/workbench/history.rs)、[`focus.rs`](../crates/metis/src/workbench/focus.rs)。
 - 主题与基础适配：[`theme.rs`](../crates/metis/src/workbench/theme.rs)、[`markdown.rs`](../crates/metis/src/workbench/markdown.rs)、[`disclosure.rs`](../crates/metis/src/workbench/disclosure.rs)。
-- 原生 Session 纵切：[`session.rs`](../crates/metis/src/workbench/session.rs)及其 `session/` 子模块（含审批条 [`approval_dock.rs`](../crates/metis/src/workbench/session/approval_dock.rs)、用户询问分步决策区 [`question_dock.rs`](../crates/metis/src/workbench/session/question_dock.rs)、后台任务伴随 rail [`jobs_rail.rs`](../crates/metis/src/workbench/session/jobs_rail.rs) 以及容器解耦的模型设置面板 [`models_settings.rs`](../crates/metis/src/workbench/session/models_settings.rs)）；Host 快照与有序事件的纯适配位于 [`host_projection.rs`](../crates/metis/src/workbench/session/host_projection.rs)，交互覆盖从 [Session 测试](../crates/metis/src/workbench/session/tests.rs)和 [review 测试](../crates/metis/src/workbench/session/review_tests.rs)进入。
+- 原生 Session 纵切：[`session.rs`](../crates/metis/src/workbench/session.rs)及其 `session/` 子模块（含 Worktree 差异审查 [`diff_review.rs`](../crates/metis/src/workbench/session/diff_review.rs)、审批条 [`approval_dock.rs`](../crates/metis/src/workbench/session/approval_dock.rs)、用户询问分步决策区 [`question_dock.rs`](../crates/metis/src/workbench/session/question_dock.rs)、后台任务伴随 rail [`jobs_rail.rs`](../crates/metis/src/workbench/session/jobs_rail.rs) 以及容器解耦的模型设置面板 [`models_settings.rs`](../crates/metis/src/workbench/session/models_settings.rs)）；Host 快照与有序事件的纯适配位于 [`host_projection.rs`](../crates/metis/src/workbench/session/host_projection.rs)，交互覆盖从 [Session 测试](../crates/metis/src/workbench/session/tests.rs)和 [review 测试](../crates/metis/src/workbench/session/review_tests.rs)进入。
 - Host 接入：[`local_host.rs`](../crates/metis/src/workbench/session/local_host.rs)管理 desktop 共享的 Host 接入和各 Session 的传输，接入侧栏的项目操作；[`host_bridge.rs`](../crates/metis/src/workbench/session/host_bridge.rs)生成单个 Session 的投影并转发动作。提示词与审批闭环见 [Session 传输集成测试](../crates/metis/tests/session_transport.rs)，产品冷启动流程见 [Workbench 冷启动测试](../crates/metis/src/workbench/session/cold_start_tests.rs)。
 
-Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型与 Effort。Workbench 通过来源 Session 的连接读取其所属 Worktree 的 `git/diff` 补丁，只显示当前审查请求的结果；补丁呈现在 Session 右侧的 review rail，文件状态与计数从同一 `DiffState` 派生。Subagent 暂为返回占位。`FocusTopology` 的方向移动待绑定产品键位。
+Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型与 Effort。Workbench 通过来源 Session 所属项目组合获取 `git/status` 与 `git/diff`（`WorkspaceDiffOverview`），只显示当前审查代际的结果；补丁呈现在 Session 右侧的 review rail，统一列出已跟踪与未跟踪文件并在超出 512 KiB 文本预算时降级为按需单文件差异加载。Subagent 暂为返回占位。`FocusTopology` 的方向移动待绑定产品键位。
 
 本文保持 Draft。纯行为测试、生产组件的 GPUI 无头验证和真实 Host 集成的覆盖范围见第 7 节。
 
@@ -76,7 +76,7 @@ Back/Forward 只恢复视图和本地导航上下文，不回滚 Host 连接、S
 
 最小 Session 切片由 `Workbench` 组合 Navigation、Timeline 与 Composer。`MainViewController` 只拥有本地导航和焦点，Host projection 与 effect 从外部注入，renderer 不伪造领域事实。Navigation 持有三套展开状态；原生 Textarea/MessageScroller 是 draft、selection 与 scroll 实际恢复的唯一 owner，生产路径的 `NavigationState` 只保存视图历史及按 Session 的 FocusAnchor，不复制这些原生状态。具体组件树见 [`session.rs`](../crates/metis/src/workbench/session.rs)。
 
-Worktree Diff 已从 Session Header 接入右侧 review rail：打开/关闭、`Esc` 与关闭按钮的入口焦点恢复、真实 Host patch 的 Unified/Split 查看、由 `DiffState` 派生的文件状态与计数，以及离线、空改动和错误状态。窗口足够宽时 chat 与 rail 并排并留出 gutter；1120 最小窗口改用 360px rail + 240px sidebar 的紧凑并排，更窄才覆盖 chat。同一 Worktree 的 Session 切换保留 rail 并把请求重绑到新来源，切换到其他 Worktree 关闭 rail。独立 [Editor](../crates/metis/tests/workbench_editor.rs)/[Diff](../crates/metis/tests/workbench_diff.rs) probe 仍只验证组件边界，不代表完整冷启动或 OS 原生验收已经完成。逐文件 reviewed、Feedback 与全局 Mark reviewed 动作仍待接入。Subagent transcript 尚无 Host 投影，因此继续保留不可交互的返回占位。
+Worktree Diff 已从 Session Header 接入右侧 review rail：打开/关闭、`Esc` 与关闭按钮的入口焦点恢复、真实 Host 补丁的 Unified/Split 查看、覆盖已跟踪与未跟踪文件的统一文件清单与计数、超出 512 KiB 整仓预算时的按需单文件浏览（含截断预览、二进制元数据、`Copy path` 与单文件重试），以及离线、空改动和错误状态。窗口足够宽时 chat 与 rail 并排并留出 gutter；1120 最小窗口改用 360px rail + 240px sidebar 的紧凑并排，更窄才覆盖 chat。同一 Worktree 的 Session 切换保留 rail 并把请求重绑到新来源，切换到其他 Worktree 关闭 rail。独立 [Editor](../crates/metis/tests/workbench_editor.rs)/[Diff](../crates/metis/tests/workbench_diff.rs) probe 仍只验证组件边界，不代表完整冷启动或 OS 原生验收已经完成。逐文件 reviewed、Feedback 与全局 Mark reviewed 动作仍待接入。Subagent transcript 尚无 Host 投影，因此继续保留不可交互的返回占位。
 
 ## 5. 关键行为契约
 
@@ -119,11 +119,14 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 
 零分母不得伪造为 0、NaN 或 Infinity；Usage 不得把部分 cache hit 显示成 100%，Context 不得从累计 Usage 反推，也不得强制分类和等于 projected tokens。精确公式、负值钳制、舍入、单位和显示格式以 [`stats.rs` 的 rustdoc 与同文件测试](../crates/metis/src/workbench/stats.rs)为正本，本文不再复制。
 
-### 5.5 Diff 与只读 Subagent 原生不变量
+### 5.5 Diff、文本预算与只读 Subagent 原生不变量
 
-- Diff 和 reviewed/Feedback/Approval 的体验关系遵循体验正本；原生输入中的 patch、路径、行号和 annotation 目标必须来自当前 Worktree 的有效数据，reducer 不得互相补齐这些事实。
-- review rail 的开关是设备本地布局状态，不写入 `MainView` 历史；打开不改变选中的 Session，关闭恢复来源 Session 的草稿、选区、滚动和 Diff 入口焦点。文件行、状态和计数只从当前 `DiffState` 派生，不以 fixture 或另一份 patch 文本补齐；reviewed/Feedback 未接入时不得显示成已完成。
-- 只读 Subagent 的组件组合只包含 Transcript 投影与来源导航，不创建 Session 动作区；continuable 等投影字段不得改变这个约束。
+- **结构化文本预算错误（512 KiB）**：Host 的 `git/budget-exceeded` 与 `project/budget-exceeded` 返回结构化错误详情（`limitBytes` / `actualBytes` / `operation` / `path`），客户端解析为 [`TextBudgetError`](../crates/metis/src/client.rs)，供上层精确降级而不落回不透明错误文本。
+- **`WorkspaceDiffOverview`（`git/status` + `git/diff`）**：[`LocalProjectClient::workspace_diff_overview`](../crates/metis/src/session_transport.rs) 组合 `git/status`（`--porcelain=v1 -z`，并对子目录项目按 `repoPrefix` 归一化为工作区相对路径）与整仓 `git/diff`。整仓补丁在 512 KiB 预算内时返回 `FullPatch` 并与未跟踪状态条目去重合并（未跟踪文件显式标注 `Untracked` 与 `?`，即使已跟踪补丁为空也不误报无改动）；触发 `git/budget-exceeded` 时返回 `BudgetFallback`，保留完整文件清单并渲染预算横幅，不把整个 `ReviewRail` 折叠成 `Diff unavailable`。
+- **按需单文件 `git/diff`（`allowTruncated: true`）**：[`DiffReview`](../crates/metis/src/workbench/session/diff_review.rs) 按审查代际隔离缓存单文件加载态（`NotLoaded` / `Loading` / `Loaded` / `Error`），选中未预加载的已跟踪或未跟踪文件时发起带 `allowTruncated: true` 的单文件 `git/diff`。Host 返回有界 UTF-8 按行补丁预览（`truncated`、`totalBytes`、`limitBytes`，客户端修复截断末 hunk 的声明行数以正常解析且不以截断结果覆写增删计数）、二进制元数据（`binary`、`totalBytes`）或未跟踪文件合成 unified diff（`untracked`）；截断横幅、二进制与空文件面板均提供 `Copy path`（将解析后的工作区路径写入剪贴板并反馈 `Path copied`），单文件错误隔离在当前文件并提供 `Retry`。
+- **`project/read` 有界预览**：[`DshClient::read_project_file_preview`](../crates/metis/src/client.rs) 以 `allowTruncated: true`（及可选字节上限）返回 `ProjectReadPreview`（`content`、`truncated`、`total_bytes`、`limit_bytes`、`binary`），与 `git/diff` 共享同一 512 KiB 文本预算契约。
+- **独立审查事实与本地布局边界**：Diff 和 reviewed/Feedback/Approval 的体验关系遵循体验正本；原生输入中的 patch、路径、行号和 annotation 目标必须来自当前 Worktree 的有效数据，reducer 不得互相补齐这些事实。review rail 的开关是设备本地布局状态，不写入 `MainView` 历史；打开不改变选中的 Session，关闭恢复来源 Session 的草稿、选区、滚动和 Diff 入口焦点；reviewed/Feedback 未接入时不得显示成已完成。
+- **只读 Subagent**：组件组合只包含 Transcript 投影与来源导航，不创建 Session 动作区；continuable 等投影字段不得改变这个约束。
 
 ### 5.6 模型设置面板原生不变量
 
@@ -213,7 +216,7 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 7. **真实辅助技术**：未完成。先做语义快照，再在目标平台用真实辅助技术验证核心任务、非颜色状态、焦点事件及 Transcript／状态／通知的分离。
 8. **有界历史、流式与大文件性能**：参考平台、输入规模、warmed baseline 和延迟／内存／重建预算已预登记在[性能验收测试定义](../crates/metis/tests/workbench_performance.rs)；实际测量未完成。常规 CI 只编译并跳过这些定义，签署前必须实现测量体、在参考平台运行并记录结果，不得以“交互可用”等主观表述代替记录。大文件定义只覆盖 Editor 组件，不能据此关闭受当前 Host 文本上限约束的产品流程验收。
 9. **少量受控原生视觉证据**：局部 Session 已完成，完整原生视觉验收仍未完成。2026-11-26 在 NixOS 的隔离 Sway headless Wayland 会话中，使用 Mesa lavapipe Vulkan、固定 CJK 字体和 1 倍缩放，先运行 `direnv exec . cargo build -p metis --bin metis`，再以 `direnv exec . node target/native-workbench-visual.mjs` 启动未入库的一次性 harness（环境变量选择状态和尺寸），由其调用 `grim -o HEADLESS-1 <临时 PNG>`。人工对照已确认原型，覆盖 1440×900 的 Dark/Light Session、1120×760 的审批加 Queue、以及 Offline/Stale；导航层级、审批 cwd/reason/来源入口、Queue、Composer 工具行与统计均可见，Offline 动作禁用。未覆盖原生弹层、成功/拒绝展开、多 Worktree、Subagent、Queue 空闲派发、焦点环视觉和真实输入；review rail 已在 1440×900、1120×760 与 1120×760 / 150% 采到运行态帧并人工对照，但尚未写入 golden，125% 仍待补。一次性 harness 与 PNG 在审查后删除，headless 断言未充当视觉证据。
-10. **冷启动到差异审查**：在 Linux 的 GPUI 无头环境下，真实 Host 测试覆盖打开含中文和空格路径的第二个项目、从 Session Header 打开该 Worktree 的 review rail 并检查 Git 补丁、切回原 Session 恢复草稿、重复打开复用 Session，以及关闭窗口清理传输与 Host。无效路径可重试，结果不会覆盖晚于请求的视图切换。验证入口：`cargo nextest run -p metis cold_start_tests`。桌面端的完整流程仍待验收。
+10. **冷启动到差异审查**：在 Linux 的 GPUI 无头环境下，真实 Host 测试覆盖打开含中文和空格路径的第二个项目、从 Session Header 打开该 Worktree 的 review rail 并检查 Git 补丁、整仓超 512 KiB 预算时的 `BudgetFallback` 降级与未跟踪/截断/二进制按需单文件加载、切回原 Session 恢复草稿、重复打开复用 Session，以及关闭窗口清理传输与 Host。无效路径可重试，结果不会覆盖晚于请求的视图切换。验证入口：`cargo nextest run -p metis cold_start_tests`、`cargo nextest run -p metis diff_budget`、`cargo nextest run -p metis review_rail`。桌面端的完整流程仍待验收。
 11. **模型与 Provider 设置回归**：`just models-settings-smoke` 覆盖通用 Schemastery 表单引擎（含无硬编码合成命名空间）、双入口与 `Escape` 焦点恢复、掩码密钥输入/`Undo`/`Redo` 拦截/`design_probe` `PasswordInput` 脱敏与草稿清空、离线/只读/修订冲突/未保存草稿拦截、`1120×760` 及 `125%` / `150%` 文本缩放，以及真实 Host 下的增删、模型发现、默认模型保存与 `ModelCatalog` 热刷新。桌面端视觉采集与 `design promote` 仍待完成。
 12. **用户询问（Composer Question Dock）回归**：验证入口 `cargo nextest run -p metis user_question`，覆盖多题分步（`1 / N` 单选/多选 + `Other`/自由文本/跳过）、`Cancel`（`ASK_CANCELLED`）与非抢焦点/消失恢复焦点语义、`Pending` / `Submitting` / `Failed`（保留草稿重试）/ `Cancelled` / `Stale` / `Offline` 与 `Dismiss`、`plan-review`（`AgentMarkdown` 渲染、`intent.approve` 主按钮、`View plan call`）、`intent: "approval"`（无 `Other`、忽略 `subject.icon`）、Composer 队列阻塞与 `ApprovalDock` 共存、`1120×760` 及 `125%` / `150%` 缩放几何，以及真实 Host 下的回答与取消往返。桌面端视觉采集仍待完成。
 13. **后台任务（Jobs Rail 与 ToolCall 协同）回归**：验证入口 `cargo nextest run -p metis jobs_rail`，覆盖 Session Header `Jobs (N)` 低打扰计数、与 `ReviewRail` 的单槽互斥、`Escape` 与 `ModelsSettings` Overlay 的分层焦点恢复、按需单流 `follow`/`unfollow` 与跨 Session 清理、诚实七态（含 `Completed` 非零退出码、`Unknown`、`Offline`）与输出通道/截断/`lossy`/`gap_detected`/`spill_paths` 提示、`ToolCall` 共享身份与双向跳转、`1440×900` 与 `1120×760`（`1.0×` / `1.25×` / `1.5×`）缩放布局及最小命中区，以及真实 Host 下的实时输出流与终止闭环。桌面端视觉采集仍待完成。

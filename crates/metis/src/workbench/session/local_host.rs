@@ -2726,7 +2726,6 @@ impl Workbench {
     }
 
     /// Fetch a composite workspace diff overview (`git/status` + `git/diff`) off the UI thread.
-    #[allow(dead_code)] // Consumed by ReviewRail workspace diff loading and real-Host tests.
     pub(super) fn fetch_workspace_diff_overview(
         &self,
         project_id: String,
@@ -2745,7 +2744,6 @@ impl Workbench {
     }
 
     /// Fetch one file's Git diff patch and metadata off the UI thread via `git/diff`.
-    #[allow(dead_code)] // Consumed by ReviewRail per-file diff loading and real-Host tests.
     pub(super) fn fetch_project_file_diff(
         &self,
         project_id: String,
