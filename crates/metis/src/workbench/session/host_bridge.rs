@@ -23,8 +23,8 @@ use super::{
     ConnectionState, EffectResult, QueueItemProjection, SessionIntent, SessionKey,
     SessionPermissionState, SessionProjection,
     host_projection::{
-        HostCommandEntry, HostSessionReducer, JobOutputProjection, SessionJobsProjection,
-        UserQuestionProjection,
+        HostCommandEntry, HostCompactionEntry, HostSessionReducer, JobOutputProjection,
+        SessionJobsProjection, UserQuestionProjection,
     },
     local_host::PermissionCatalogState,
 };
@@ -537,6 +537,18 @@ impl HostSessionBridge {
     #[allow(dead_code)] // Consumed by Workbench helpers and timeline command cards.
     pub(super) fn command_entries(&self) -> Vec<HostCommandEntry> {
         self.reducer.command_entries()
+    }
+
+    /// Projected durable context-compaction entries ordered by `(anchor_seq, compaction_id)`.
+    #[allow(dead_code)] // Consumed by Workbench helpers and timeline compaction cards.
+    pub(super) fn compaction_entries(&self) -> Vec<HostCompactionEntry> {
+        self.reducer.compaction_entries()
+    }
+
+    /// True while any projected compaction entry is still `Running` (before `compaction/end`).
+    #[allow(dead_code)] // Consumed by Workbench helpers and composer maintenance gating.
+    pub(super) fn has_active_compaction(&self) -> bool {
+        self.reducer.has_active_compaction()
     }
 
     /// Request a fresh `commands/list` snapshot on the existing transport connection,
@@ -6563,5 +6575,284 @@ mod tests {
             }
             other => panic!("expected sanitized Failed catalog state, got {other:?}"),
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn compaction_bridge_exposes_entries_active_flag_and_manual_compact_outcomes() {
+        use super::super::host_projection::HostCompactionStatus;
+
+        let mut fixture = fixture();
+        connect(&fixture);
+        let mut user_ev = event(
+            0,
+            "user/message",
+            json!({
+                "id": "u-1",
+                "role": "user",
+                "content": [{ "type": "text", "text": "first prompt" }],
+                "source": { "kind": "user" },
+            }),
+        );
+        user_ev["surfaceOp"] = json!("append");
+        let mut assistant_ev = event(
+            1,
+            "assistant/message",
+            json!({
+                "turn": 1,
+                "step": 1,
+                "message": {
+                    "id": "a-1",
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "first answer" }],
+                    "source": { "kind": "model", "provider": "provider", "model": "model" },
+                },
+                "stream": [],
+            }),
+        );
+        assistant_ev["surfaceOp"] = json!("append");
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(snapshot(&[user_ev, assistant_ev], 1)),
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        drain_refresh_commands(&mut fixture.commands);
+        assert_eq!(
+            fixture.bridge.borrow().compaction_entries(),
+            Vec::<HostCompactionEntry>::new()
+        );
+        assert!(!fixture.bridge.borrow().has_active_compaction());
+
+        // 1. `/compact` with no compactable history settles cleanly without adding entries.
+        let req_noop = fixture
+            .bridge
+            .borrow_mut()
+            .execute_slash_command("/compact".to_owned(), Vec::new())
+            .expect("req_noop queued");
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::ExecuteCommand { request_id, line, .. })
+                if request_id == req_noop && line == "/compact"
+        ));
+        send(
+            &fixture,
+            TransportEvent::CommandExecuted {
+                request_id: req_noop,
+                line: "/compact".to_owned(),
+                result: Ok(CommandExecuteResponse::Matched {
+                    command_id: "cmd-noop".to_owned(),
+                    result: CommandExecuteOutcome::Success {
+                        text: Some("No compactable history yet.".to_owned()),
+                        source_event_seq: None,
+                    },
+                }),
+            },
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_slash_command_completions(),
+            vec![HostCommandCompletion {
+                request_id: req_noop,
+                line: "/compact".to_owned(),
+                outcome: HostCommandOutcome::MatchedSuccess {
+                    command_id: "cmd-noop".to_owned(),
+                    text: Some("No compactable history yet.".to_owned()),
+                    source_event_seq: None,
+                },
+            }]
+        );
+        assert_eq!(
+            fixture.bridge.borrow().compaction_entries(),
+            Vec::<HostCompactionEntry>::new()
+        );
+        assert!(!fixture.bridge.borrow().has_active_compaction());
+
+        // 2. `/compact` while busy returns Host `MatchedError` cleanly.
+        let req_busy = fixture
+            .bridge
+            .borrow_mut()
+            .execute_slash_command("/compact".to_owned(), Vec::new())
+            .expect("req_busy queued");
+        let _ = fixture.commands.try_recv();
+        let busy_text = "Compaction is unavailable because this process has an active compaction, or the agent is not idle.";
+        send(
+            &fixture,
+            TransportEvent::CommandExecuted {
+                request_id: req_busy,
+                line: "/compact".to_owned(),
+                result: Ok(CommandExecuteResponse::Matched {
+                    command_id: "cmd-busy".to_owned(),
+                    result: CommandExecuteOutcome::Error {
+                        text: busy_text.to_owned(),
+                    },
+                }),
+            },
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_slash_command_completions(),
+            vec![HostCommandCompletion {
+                request_id: req_busy,
+                line: "/compact".to_owned(),
+                outcome: HostCommandOutcome::MatchedError {
+                    command_id: "cmd-busy".to_owned(),
+                    text: busy_text.to_owned(),
+                },
+            }]
+        );
+
+        // 3. Cancelling an in-flight `/compact` emits `CancelCommand` and settles cleanly.
+        let req_cancel = fixture
+            .bridge
+            .borrow_mut()
+            .execute_slash_command("/compact".to_owned(), Vec::new())
+            .expect("req_cancel queued");
+        let _ = fixture.commands.try_recv();
+        assert_eq!(
+            fixture.bridge.borrow_mut().cancel_slash_command(req_cancel),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::CancelCommand { request_id }) if request_id == req_cancel
+        ));
+        send(
+            &fixture,
+            TransportEvent::CommandExecuted {
+                request_id: req_cancel,
+                line: "/compact".to_owned(),
+                result: Err(ClientError::Remote {
+                    code: "gateway/cancelled".to_owned(),
+                    message: "cancelled".to_owned(),
+                    details: Value::Null,
+                }),
+            },
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_slash_command_completions(),
+            vec![HostCommandCompletion {
+                request_id: req_cancel,
+                line: "/compact".to_owned(),
+                outcome: HostCommandOutcome::Cancelled,
+            }]
+        );
+
+        // 4. Durable compaction lifecycle toggles `has_active_compaction()` and projects
+        //    entries while preserving pre-compaction timeline items and hiding the checkpoint.
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(json!({
+                "type": "event",
+                "event": event(
+                    2,
+                    "compaction/start",
+                    json!({
+                        "compactionId": "cmp-1",
+                        "sourceCommandId": "cmd-compact-1",
+                        "turn": null,
+                    }),
+                ),
+            })),
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert!(fixture.bridge.borrow().has_active_compaction());
+        let running = fixture.bridge.borrow().compaction_entries();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].compaction_id, "cmp-1");
+        assert_eq!(
+            running[0].source_command_id.as_deref(),
+            Some("cmd-compact-1")
+        );
+        assert_eq!(running[0].status, HostCompactionStatus::Running);
+        assert_eq!(running[0].start_seq, Some(2));
+
+        let mut checkpoint = event(
+            4,
+            "user/message",
+            json!({
+                "id": "u-checkpoint",
+                "role": "user",
+                "content": [{ "type": "text", "text": "preamble <compacted-summary>summary</compacted-summary>" }],
+                "source": {
+                    "kind": "compact-checkpoint",
+                    "compactionId": "cmp-1",
+                    "sourceCommandId": "cmd-compact-1",
+                },
+            }),
+        );
+        checkpoint["surfaceOp"] = json!({
+            "op": "replace",
+            "startSeq": 0,
+            "endSeq": 1,
+        });
+        for frame_event in [
+            event(
+                3,
+                "compaction/summary",
+                json!({
+                    "compactionId": "cmp-1",
+                    "sourceCommandId": "cmd-compact-1",
+                    "summary": [{ "type": "text", "text": "Concise compacted summary" }],
+                    "shadowedRange": { "start": 0, "end": 1 },
+                    "shadowedSeqs": [0, 1],
+                    "shadowedTokenCount": 420,
+                }),
+            ),
+            checkpoint,
+            event(
+                5,
+                "compaction/end",
+                json!({
+                    "compactionId": "cmp-1",
+                    "sourceCommandId": "cmd-compact-1",
+                    "turn": null,
+                }),
+            ),
+        ] {
+            send(
+                &fixture,
+                TransportEvent::FollowFrame(json!({
+                    "type": "event",
+                    "event": frame_event,
+                })),
+            );
+        }
+        let projection = fixture
+            .bridge
+            .borrow_mut()
+            .poll()
+            .expect("compaction completion updates projection");
+        assert!(!fixture.bridge.borrow().has_active_compaction());
+        let completed = fixture.bridge.borrow().compaction_entries();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].compaction_id, "cmp-1");
+        assert_eq!(
+            completed[0].source_command_id.as_deref(),
+            Some("cmd-compact-1")
+        );
+        assert_eq!(completed[0].status, HostCompactionStatus::Completed);
+        assert_eq!(
+            completed[0].summary.as_deref(),
+            Some("Concise compacted summary")
+        );
+        assert_eq!(completed[0].shadowed_item_count, Some(2));
+        assert_eq!(completed[0].shadowed_token_count, Some(420));
+        assert_eq!(completed[0].shadowed_range, Some((0, 1)));
+        assert_eq!(completed[0].start_seq, Some(2));
+        assert_eq!(completed[0].summary_seq, Some(3));
+        assert_eq!(completed[0].checkpoint_seq, Some(4));
+        assert_eq!(completed[0].end_seq, Some(5));
+
+        // Pre-compaction messages stay visible and the compact checkpoint is not a User item.
+        assert_eq!(projection.items.len(), 2);
+        assert!(matches!(
+            &projection.items[0],
+            TimelineItem::User { text, .. } if text.as_ref() == "first prompt"
+        ));
+        assert!(matches!(
+            &projection.items[1],
+            TimelineItem::Model { markdown, .. } if markdown.as_ref() == "first answer"
+        ));
     }
 }

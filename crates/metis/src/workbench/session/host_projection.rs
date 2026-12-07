@@ -48,6 +48,12 @@ const MAX_COMMAND_ID_BYTES: usize = 256;
 const MAX_COMMAND_NAME_BYTES: usize = 128;
 const MAX_COMMAND_ARGS_BYTES: usize = 1024;
 const MAX_COMMAND_TEXT_BYTES: usize = 16 * 1024;
+const MAX_TRACKED_COMPACTIONS: usize = 128;
+const MAX_COMPACTION_ID_BYTES: usize = 256;
+const MAX_COMPACTION_SUMMARY_BYTES: usize = 32 * 1024;
+const MAX_COMPACTION_ERROR_BYTES: usize = 4 * 1024;
+const MAX_OFFLOADED_IMAGE_SEQS: usize = 512;
+const MAX_OFFLOADED_IMAGES_PER_SEQ: usize = 64;
 
 /// Summary returned after prepending one older `session/page` into the projection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,6 +104,34 @@ pub(super) struct HostCommandEntry {
     pub(super) status: HostCommandStatus,
     pub(super) run_seq: Option<i64>,
     pub(super) done_seq: Option<i64>,
+    pub(super) anchor_seq: i64,
+}
+
+/// Lifecycle status of one durable Host context-compaction entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Consumed by HostSessionBridge and timeline compaction cards.
+pub(super) enum HostCompactionStatus {
+    Running,
+    Completed,
+    Failed { error: String },
+}
+
+/// Projected durable context-compaction entry tracked independently of turns.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Consumed by HostSessionBridge and timeline compaction cards.
+pub(super) struct HostCompactionEntry {
+    pub(super) compaction_id: String,
+    pub(super) source_command_id: Option<String>,
+    pub(super) turn: Option<i64>,
+    pub(super) status: HostCompactionStatus,
+    pub(super) summary: Option<String>,
+    pub(super) shadowed_item_count: Option<usize>,
+    pub(super) shadowed_token_count: Option<i64>,
+    pub(super) shadowed_range: Option<(i64, i64)>,
+    pub(super) start_seq: Option<i64>,
+    pub(super) summary_seq: Option<i64>,
+    pub(super) checkpoint_seq: Option<i64>,
+    pub(super) end_seq: Option<i64>,
     pub(super) anchor_seq: i64,
 }
 
@@ -2354,6 +2388,45 @@ impl HostSessionReducer {
         entries
     }
 
+    /// Projected durable compaction entries ordered deterministically by
+    /// `(anchor_seq, compaction_id)`.
+    #[allow(dead_code)] // Consumed by HostSessionBridge and timeline compaction cards.
+    pub(super) fn compaction_entries(&self) -> Vec<HostCompactionEntry> {
+        let mut entries: Vec<HostCompactionEntry> =
+            self.state.compactions.values().cloned().collect();
+        entries.sort_by(|a, b| {
+            a.anchor_seq
+                .cmp(&b.anchor_seq)
+                .then_with(|| a.compaction_id.cmp(&b.compaction_id))
+        });
+        entries
+    }
+
+    /// True while any durable compaction lifecycle is still `Running` (before
+    /// its matching `compaction/end` closes the maintenance lock).
+    #[allow(dead_code)] // Consumed by HostSessionBridge and composer maintenance gating.
+    pub(super) fn has_active_compaction(&self) -> bool {
+        self.state
+            .compactions
+            .values()
+            .any(|entry| matches!(entry.status, HostCompactionStatus::Running))
+    }
+
+    /// True when `image/offload` has recorded `image_index` at `seq` as offloaded.
+    #[allow(dead_code)] // Consumed by image attachment projection.
+    pub(super) fn is_image_offloaded(&self, seq: i64, image_index: usize) -> bool {
+        self.state
+            .offloaded_images
+            .get(&seq)
+            .is_some_and(|indexes| indexes.contains(&image_index))
+    }
+
+    /// Map of durable event sequence to offloaded image block indexes.
+    #[allow(dead_code)] // Consumed by image attachment projection.
+    pub(super) fn offloaded_image_targets(&self) -> &BTreeMap<i64, BTreeSet<usize>> {
+        &self.state.offloaded_images
+    }
+
     pub(super) fn projection(&mut self) -> SessionProjection {
         self.state.sync_assistant_stream();
         SessionProjection {
@@ -2422,11 +2495,12 @@ struct ProjectionState {
     audits: BTreeMap<String, ApprovalAudit>,
     standalone_audits: BTreeMap<String, StandaloneApprovalAudit>,
     standalone_decided: BTreeMap<String, String>,
-    results: BTreeMap<String, SourcedResult>,
     assistant_stream: Option<AssistantStream>,
     durable_jobs: BTreeMap<String, DurableJobRecord>,
     turn_checkpoints: BTreeMap<u32, i64>,
     commands: BTreeMap<String, HostCommandEntry>,
+    compactions: BTreeMap<String, HostCompactionEntry>,
+    offloaded_images: BTreeMap<i64, BTreeSet<usize>>,
 }
 
 impl ProjectionState {
@@ -2446,11 +2520,12 @@ impl ProjectionState {
             audits: BTreeMap::new(),
             standalone_audits: BTreeMap::new(),
             standalone_decided: BTreeMap::new(),
-            results: BTreeMap::new(),
             assistant_stream: None,
             durable_jobs: BTreeMap::new(),
             turn_checkpoints: BTreeMap::new(),
             commands: BTreeMap::new(),
+            compactions: BTreeMap::new(),
+            offloaded_images: BTreeMap::new(),
         }
     }
 
@@ -2461,7 +2536,9 @@ impl ProjectionState {
     ) -> Option<ResolvedStandaloneAudit> {
         let mut resolved_standalone = None;
         match event {
-            DomainEvent::Ignored => {}
+            // `CompactionPrune` only shrinks model-side context and never
+            // removes or overwrites human-visible tool outputs.
+            DomainEvent::Ignored | DomainEvent::CompactionPrune => {}
             DomainEvent::Title(title) => self.title = title,
             DomainEvent::ModelSelected(selection) => self.selection = Some(selection),
             DomainEvent::TurnStart { turn } => {
@@ -2500,7 +2577,6 @@ impl ProjectionState {
                 call,
             } => self.apply_tool_call(seq, StepContext { turn, step }, call),
             DomainEvent::ToolResult {
-                seq,
                 turn,
                 step,
                 surface,
@@ -2508,7 +2584,6 @@ impl ProjectionState {
                 execution,
                 output,
             } => self.apply_tool_result(
-                seq,
                 StepContext { turn, step },
                 surface,
                 &call_id,
@@ -2549,6 +2624,13 @@ impl ProjectionState {
             DomainEvent::JobSettled(settled) => self.apply_job_settled(*settled),
             DomainEvent::CommandRun(run) => self.apply_command_run(run),
             DomainEvent::CommandDone(done) => self.apply_command_done(done),
+            DomainEvent::CompactionStart(start) => self.apply_compaction_start(start),
+            DomainEvent::CompactionSummary(summary) => self.apply_compaction_summary(summary),
+            DomainEvent::CompactionCheckpoint(checkpoint) => {
+                self.apply_compaction_checkpoint(checkpoint);
+            }
+            DomainEvent::CompactionEnd(end) => self.apply_compaction_end(end),
+            DomainEvent::ImageOffload(targets) => self.apply_image_offload(targets),
         }
         self.evict(live_approvals);
         resolved_standalone
@@ -2865,6 +2947,303 @@ impl ProjectionState {
         }
     }
 
+    fn apply_compaction_start(&mut self, event: CompactionStartEvent) {
+        let CompactionStartEvent {
+            seq,
+            compaction_id,
+            source_command_id,
+            turn,
+        } = event;
+        self.compactions
+            .entry(compaction_id.clone())
+            .and_modify(|existing| {
+                if existing.source_command_id.is_none() && source_command_id.is_some() {
+                    existing.source_command_id.clone_from(&source_command_id);
+                }
+                if existing.turn.is_none() && turn.is_some() {
+                    existing.turn = turn;
+                }
+                let start_seq = existing.start_seq.map_or(seq, |prev| prev.min(seq));
+                existing.start_seq = Some(start_seq);
+                existing.anchor_seq = compute_compaction_anchor_seq(existing);
+            })
+            .or_insert_with(|| HostCompactionEntry {
+                compaction_id,
+                source_command_id,
+                turn,
+                status: HostCompactionStatus::Running,
+                summary: None,
+                shadowed_item_count: None,
+                shadowed_token_count: None,
+                shadowed_range: None,
+                start_seq: Some(seq),
+                summary_seq: None,
+                checkpoint_seq: None,
+                end_seq: None,
+                anchor_seq: seq,
+            });
+        self.evict_compactions();
+    }
+
+    fn apply_compaction_summary(&mut self, event: CompactionSummaryEvent) {
+        let CompactionSummaryEvent {
+            seq,
+            compaction_id,
+            source_command_id,
+            summary,
+            shadowed_item_count,
+            shadowed_token_count,
+            shadowed_range,
+        } = event;
+        self.compactions
+            .entry(compaction_id.clone())
+            .and_modify(|existing| {
+                if existing.source_command_id.is_none() && source_command_id.is_some() {
+                    existing.source_command_id.clone_from(&source_command_id);
+                }
+                if existing.summary_seq.is_none_or(|prev| seq >= prev) {
+                    existing.summary_seq = Some(seq);
+                    if summary.is_some() {
+                        existing.summary.clone_from(&summary);
+                    }
+                    if shadowed_item_count.is_some() {
+                        existing.shadowed_item_count = shadowed_item_count;
+                    }
+                    if shadowed_token_count.is_some() {
+                        existing.shadowed_token_count = shadowed_token_count;
+                    }
+                    if shadowed_range.is_some() {
+                        existing.shadowed_range = shadowed_range;
+                    }
+                }
+                existing.anchor_seq = compute_compaction_anchor_seq(existing);
+            })
+            .or_insert_with(|| HostCompactionEntry {
+                compaction_id,
+                source_command_id,
+                turn: None,
+                status: HostCompactionStatus::Running,
+                summary,
+                shadowed_item_count,
+                shadowed_token_count,
+                shadowed_range,
+                start_seq: None,
+                summary_seq: Some(seq),
+                checkpoint_seq: None,
+                end_seq: None,
+                anchor_seq: seq,
+            });
+        self.evict_compactions();
+    }
+
+    fn apply_compaction_checkpoint(&mut self, event: CompactionCheckpointEvent) {
+        let CompactionCheckpointEvent {
+            seq,
+            compaction_id,
+            source_command_id,
+        } = event;
+        self.compactions
+            .entry(compaction_id.clone())
+            .and_modify(|existing| {
+                if existing.source_command_id.is_none() && source_command_id.is_some() {
+                    existing.source_command_id.clone_from(&source_command_id);
+                }
+                if existing.checkpoint_seq.is_none_or(|prev| seq >= prev) {
+                    existing.checkpoint_seq = Some(seq);
+                }
+                if existing.start_seq.is_none()
+                    && existing.end_seq.is_none()
+                    && matches!(existing.status, HostCompactionStatus::Running)
+                {
+                    existing.status = HostCompactionStatus::Completed;
+                }
+                existing.anchor_seq = compute_compaction_anchor_seq(existing);
+            })
+            .or_insert_with(|| HostCompactionEntry {
+                compaction_id,
+                source_command_id,
+                turn: None,
+                status: HostCompactionStatus::Completed,
+                summary: None,
+                shadowed_item_count: None,
+                shadowed_token_count: None,
+                shadowed_range: None,
+                start_seq: None,
+                summary_seq: None,
+                checkpoint_seq: Some(seq),
+                end_seq: None,
+                anchor_seq: seq,
+            });
+        self.evict_compactions();
+    }
+
+    fn apply_compaction_end(&mut self, event: CompactionEndEvent) {
+        let CompactionEndEvent {
+            seq,
+            compaction_id,
+            source_command_id,
+            turn,
+            error,
+        } = event;
+        let status = match error {
+            Some(error) => HostCompactionStatus::Failed { error },
+            None => HostCompactionStatus::Completed,
+        };
+        self.compactions
+            .entry(compaction_id.clone())
+            .and_modify(|existing| {
+                if existing.source_command_id.is_none() && source_command_id.is_some() {
+                    existing.source_command_id.clone_from(&source_command_id);
+                }
+                if existing.turn.is_none() && turn.is_some() {
+                    existing.turn = turn;
+                }
+                if existing.end_seq.is_none_or(|prev| seq >= prev) {
+                    existing.end_seq = Some(seq);
+                    existing.status = status.clone();
+                }
+                existing.anchor_seq = compute_compaction_anchor_seq(existing);
+            })
+            .or_insert_with(|| HostCompactionEntry {
+                compaction_id,
+                source_command_id,
+                turn,
+                status,
+                summary: None,
+                shadowed_item_count: None,
+                shadowed_token_count: None,
+                shadowed_range: None,
+                start_seq: None,
+                summary_seq: None,
+                checkpoint_seq: None,
+                end_seq: Some(seq),
+                anchor_seq: seq,
+            });
+        self.evict_compactions();
+    }
+
+    fn merge_older_compactions(&mut self, older: BTreeMap<String, HostCompactionEntry>) {
+        // Backfill window-split compaction entries when their earlier
+        // `compaction/start`, `compaction/summary`, or `compact-checkpoint`
+        // events arrive from an older page without duplicating entries or
+        // downgrading terminal status.
+        for (compaction_id, older_entry) in older {
+            self.compactions
+                .entry(compaction_id)
+                .and_modify(|existing| {
+                    if existing.source_command_id.is_none()
+                        && older_entry.source_command_id.is_some()
+                    {
+                        existing
+                            .source_command_id
+                            .clone_from(&older_entry.source_command_id);
+                    }
+                    if existing.turn.is_none() && older_entry.turn.is_some() {
+                        existing.turn = older_entry.turn;
+                    }
+                    if let Some(older_start) = older_entry.start_seq {
+                        existing.start_seq = Some(
+                            existing
+                                .start_seq
+                                .map_or(older_start, |current| current.min(older_start)),
+                        );
+                    }
+                    if let Some(older_summary_seq) = older_entry.summary_seq
+                        && existing
+                            .summary_seq
+                            .is_none_or(|current| older_summary_seq > current)
+                    {
+                        existing.summary_seq = Some(older_summary_seq);
+                    }
+                    if existing.summary.is_none() && older_entry.summary.is_some() {
+                        existing.summary.clone_from(&older_entry.summary);
+                    }
+                    if existing.shadowed_item_count.is_none()
+                        && older_entry.shadowed_item_count.is_some()
+                    {
+                        existing.shadowed_item_count = older_entry.shadowed_item_count;
+                    }
+                    if existing.shadowed_token_count.is_none()
+                        && older_entry.shadowed_token_count.is_some()
+                    {
+                        existing.shadowed_token_count = older_entry.shadowed_token_count;
+                    }
+                    if existing.shadowed_range.is_none() && older_entry.shadowed_range.is_some() {
+                        existing.shadowed_range = older_entry.shadowed_range;
+                    }
+                    if let Some(older_checkpoint) = older_entry.checkpoint_seq {
+                        existing.checkpoint_seq = Some(
+                            existing
+                                .checkpoint_seq
+                                .map_or(older_checkpoint, |current| current.max(older_checkpoint)),
+                        );
+                    }
+                    if existing.end_seq.is_none()
+                        && let Some(older_end) = older_entry.end_seq
+                    {
+                        existing.end_seq = Some(older_end);
+                        if matches!(existing.status, HostCompactionStatus::Running) {
+                            existing.status = older_entry.status.clone();
+                        }
+                    }
+                    existing.anchor_seq = compute_compaction_anchor_seq(existing);
+                })
+                .or_insert(older_entry);
+        }
+        self.evict_compactions();
+    }
+
+    fn evict_compactions(&mut self) {
+        while self.compactions.len() > MAX_TRACKED_COMPACTIONS {
+            let victim = self
+                .compactions
+                .iter()
+                .min_by(|(id_a, entry_a), (id_b, entry_b)| {
+                    entry_a
+                        .anchor_seq
+                        .cmp(&entry_b.anchor_seq)
+                        .then_with(|| id_a.cmp(id_b))
+                })
+                .map(|(id, _)| id.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.compactions.remove(&victim);
+        }
+    }
+
+    fn apply_image_offload(&mut self, targets: Vec<(i64, Vec<usize>)>) {
+        for (target_seq, indexes) in targets {
+            let entry = self.offloaded_images.entry(target_seq).or_default();
+            for index in indexes {
+                if entry.len() >= MAX_OFFLOADED_IMAGES_PER_SEQ {
+                    break;
+                }
+                entry.insert(index);
+            }
+        }
+        self.evict_offloaded_images();
+    }
+
+    fn merge_older_offloaded_images(&mut self, older: BTreeMap<i64, BTreeSet<usize>>) {
+        for (target_seq, indexes) in older {
+            let entry = self.offloaded_images.entry(target_seq).or_default();
+            for index in indexes {
+                if entry.len() >= MAX_OFFLOADED_IMAGES_PER_SEQ {
+                    break;
+                }
+                entry.insert(index);
+            }
+        }
+        self.evict_offloaded_images();
+    }
+
+    fn evict_offloaded_images(&mut self) {
+        while self.offloaded_images.len() > MAX_OFFLOADED_IMAGE_SEQS {
+            self.offloaded_images.pop_first();
+        }
+    }
+
     fn apply_message(
         &mut self,
         seq: i64,
@@ -2874,8 +3253,9 @@ impl ProjectionState {
     ) {
         self.note_step_opt(step.turn, step.step);
         let item_turn = step.turn.or(self.current_turn);
-        let replacement = self.replace_surface(surface);
-        self.insert_message(replacement, seq, item_turn, item);
+        // `surfaceOp: replace` only replaces model-side context; never delete
+        // earlier human-visible conversation history or tool outputs.
+        self.insert_message(seq, item_turn, item);
         if matches!(surface, SurfaceOp::Append)
             && let (Some(turn), Some(step)) = (step.turn, step.step)
         {
@@ -3055,7 +3435,6 @@ impl ProjectionState {
         let turn = stream.turn;
         let id = format!("stream:{}", stream.attempt_id);
         self.insert_message(
-            None,
             seq,
             Some(turn),
             Some(TimelineItem::Model {
@@ -3107,7 +3486,6 @@ impl ProjectionState {
 
     fn apply_tool_result(
         &mut self,
-        seq: i64,
         step: StepContext,
         surface: SurfaceOp,
         call_id: &str,
@@ -3115,14 +3493,16 @@ impl ProjectionState {
         output: SharedText,
     ) {
         self.note_step_opt(step.turn, step.step);
-        self.replace_surface(surface);
-        if self.tool_positions.contains_key(call_id) {
-            self.results
-                .insert(call_id.to_owned(), SourcedResult { seq });
-            if let Some(call) = self.tool_mut(call_id) {
-                call.execution = execution;
-                call.output = Some(output);
+        // A `surfaceOp: replace` tool result (e.g. `tool-result-pruner`) only
+        // shrinks model-side context. Preserve any already-projected
+        // human-visible output; only fall back to the replacement when no prior
+        // output exists in the visible window.
+        if let Some(call) = self.tool_mut(call_id) {
+            if matches!(surface, SurfaceOp::Replace) && call.output.is_some() {
+                return;
             }
+            call.execution = execution;
+            call.output = Some(output);
         }
     }
 
@@ -3175,60 +3555,11 @@ impl ProjectionState {
         }
     }
 
-    fn replace_surface(&mut self, surface: SurfaceOp) -> Option<usize> {
-        let SurfaceOp::Replace { start, end } = surface else {
-            return None;
-        };
-        let index = self
-            .items
-            .iter()
-            .position(|entry| {
-                entry.seq >= start
-                    && entry.seq <= end
-                    && !matches!(entry.item, TimelineItem::Tool(_))
-            })
-            .or_else(|| {
-                self.items
-                    .iter()
-                    .rposition(|entry| entry.seq < start)
-                    .map(|index| index + 1)
-            })
-            .unwrap_or(self.items.len());
-        self.items.retain(|entry| {
-            entry.seq < start || entry.seq > end || matches!(entry.item, TimelineItem::Tool(_))
-        });
-        let replaced_results = self
-            .results
-            .iter()
-            .filter(|(_, result)| result.seq >= start && result.seq <= end)
-            .map(|(call_id, _)| call_id.clone())
-            .collect::<Vec<_>>();
-        self.results
-            .retain(|_, result| result.seq < start || result.seq > end);
-        for call_id in replaced_results {
-            if let Some(call) = self.tool_mut(&call_id) {
-                call.execution = ExecutionState::Unknown;
-                call.output = None;
-            }
-        }
-        self.rebuild_indexes();
-        Some(index)
-    }
-
-    fn insert_message(
-        &mut self,
-        replacement: Option<usize>,
-        seq: i64,
-        turn: Option<u32>,
-        item: Option<TimelineItem>,
-    ) {
+    fn insert_message(&mut self, seq: i64, turn: Option<u32>, item: Option<TimelineItem>) {
         let Some(item) = item else {
             return;
         };
-        if let Some(index) = replacement {
-            self.items.insert(index, SourcedItem { seq, turn, item });
-            self.rebuild_indexes();
-        } else if let Some(index) = self.message_positions.get(&item.stable_id()).copied() {
+        if let Some(index) = self.message_positions.get(&item.stable_id()).copied() {
             self.items[index].item = item;
             self.items[index].turn = turn.or(self.items[index].turn);
         } else {
@@ -3281,7 +3612,6 @@ impl ProjectionState {
             };
             let call_id = call.key.call_id;
             self.audits.remove(&call_id);
-            self.results.remove(&call_id);
             live_approvals.retain(|_, request| {
                 request.request.get("callId").and_then(Value::as_str) != Some(call_id.as_str())
             });
@@ -3312,11 +3642,6 @@ impl ProjectionState {
                         self.audits
                             .entry(call_id.clone())
                             .or_insert_with(|| audit.clone());
-                    }
-                    if let Some(result) = older.results.get(&call_id) {
-                        self.results
-                            .entry(call_id.clone())
-                            .or_insert(SourcedResult { seq: result.seq });
                     }
                     new_call_ids.push(call_id);
                     older_items.push(entry);
@@ -3368,6 +3693,8 @@ impl ProjectionState {
             self.turn_checkpoints.entry(turn).or_insert(seq);
         }
         self.merge_older_commands(older.commands);
+        self.merge_older_compactions(older.compactions);
+        self.merge_older_offloaded_images(older.offloaded_images);
 
         let mut inserted = older_items.len();
         if inserted > 0 {
@@ -3388,7 +3715,6 @@ impl ProjectionState {
                 for entry in removed {
                     if let TimelineItem::Tool(call) = entry.item {
                         self.audits.remove(&call.key.call_id);
-                        self.results.remove(&call.key.call_id);
                     }
                 }
             }
@@ -3487,8 +3813,13 @@ fn turn_spans(items: &[SourcedItem]) -> Vec<TurnSpan> {
     spans
 }
 
-struct SourcedResult {
-    seq: i64,
+fn compute_compaction_anchor_seq(entry: &HostCompactionEntry) -> i64 {
+    entry
+        .checkpoint_seq
+        .or(entry.start_seq)
+        .or(entry.summary_seq)
+        .or(entry.end_seq)
+        .unwrap_or(entry.anchor_seq)
 }
 
 #[derive(Clone)]
@@ -3525,7 +3856,7 @@ struct StepContext {
 #[derive(Clone, Copy)]
 enum SurfaceOp {
     Append,
-    Replace { start: i64, end: i64 },
+    Replace,
 }
 
 enum DomainEvent {
@@ -3566,7 +3897,6 @@ enum DomainEvent {
         call: ToolCallProjection,
     },
     ToolResult {
-        seq: i64,
         turn: Option<u32>,
         step: Option<u32>,
         surface: SurfaceOp,
@@ -3594,6 +3924,43 @@ enum DomainEvent {
     JobSettled(Box<JobSettledEvent>),
     CommandRun(CommandRunEvent),
     CommandDone(CommandDoneEvent),
+    CompactionStart(CompactionStartEvent),
+    CompactionSummary(CompactionSummaryEvent),
+    CompactionCheckpoint(CompactionCheckpointEvent),
+    CompactionEnd(CompactionEndEvent),
+    CompactionPrune,
+    ImageOffload(Vec<(i64, Vec<usize>)>),
+}
+
+struct CompactionStartEvent {
+    seq: i64,
+    compaction_id: String,
+    source_command_id: Option<String>,
+    turn: Option<i64>,
+}
+
+struct CompactionSummaryEvent {
+    seq: i64,
+    compaction_id: String,
+    source_command_id: Option<String>,
+    summary: Option<String>,
+    shadowed_item_count: Option<usize>,
+    shadowed_token_count: Option<i64>,
+    shadowed_range: Option<(i64, i64)>,
+}
+
+struct CompactionCheckpointEvent {
+    seq: i64,
+    compaction_id: String,
+    source_command_id: Option<String>,
+}
+
+struct CompactionEndEvent {
+    seq: i64,
+    compaction_id: String,
+    source_command_id: Option<String>,
+    turn: Option<i64>,
+    error: Option<String>,
 }
 
 struct CommandRunEvent {
@@ -3777,17 +4144,7 @@ fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent>
             turn: required_event_turn(event, "Turn start omitted its turn")?,
         }),
         Some("turn/end") => parse_turn_end(event),
-        Some("user/message") => Ok(DomainEvent::Message {
-            seq: event_seq(event)?,
-            turn: None,
-            step: None,
-            surface: surface_op(event)?,
-            item: human_message(
-                event
-                    .get("data")
-                    .ok_or(ClientError::Protocol("User message omitted its payload"))?,
-            )?,
-        }),
+        Some("user/message") => parse_user_message(event),
         Some("assistant/message") => {
             let (turn, step) = event_turn_step(event)?;
             Ok(DomainEvent::Message {
@@ -3835,8 +4192,235 @@ fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent>
         Some("job/settled") => parse_job_settled(event),
         Some("command/run") => parse_command_run(event),
         Some("command/done") => parse_command_done(event),
+        Some("compaction/start") => parse_compaction_start(event),
+        Some("compaction/summary") => parse_compaction_summary(event),
+        Some("compaction/end") => parse_compaction_end(event),
+        Some("compaction/prune") => parse_compaction_prune(event),
+        Some("image/offload") => parse_image_offload(event),
         _ => Ok(DomainEvent::Ignored),
     }
+}
+
+fn parse_user_message(event: &Value) -> ClientResult<DomainEvent> {
+    let seq = event_seq(event)?;
+    let surface = surface_op(event)?;
+    let data = event
+        .get("data")
+        .ok_or(ClientError::Protocol("User message omitted its payload"))?;
+    if data.pointer("/source/kind").and_then(Value::as_str) == Some("compact-checkpoint") {
+        let Some(compaction_id) = data
+            .pointer("/source/compactionId")
+            .and_then(Value::as_str)
+            .map(|id| sanitize_plain_text(id, MAX_COMPACTION_ID_BYTES))
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(DomainEvent::Ignored);
+        };
+        let source_command_id = data
+            .pointer("/source/sourceCommandId")
+            .and_then(Value::as_str)
+            .map(|id| sanitize_plain_text(id, MAX_COMMAND_ID_BYTES))
+            .filter(|id| !id.is_empty());
+        return Ok(DomainEvent::CompactionCheckpoint(
+            CompactionCheckpointEvent {
+                seq,
+                compaction_id,
+                source_command_id,
+            },
+        ));
+    }
+    Ok(DomainEvent::Message {
+        seq,
+        turn: None,
+        step: None,
+        surface,
+        item: human_message(data)?,
+    })
+}
+
+fn parse_compaction_id(data: &Value) -> Option<String> {
+    data.get("compactionId")
+        .and_then(Value::as_str)
+        .map(|id| sanitize_plain_text(id, MAX_COMPACTION_ID_BYTES))
+        .filter(|id| !id.is_empty())
+}
+
+fn parse_compaction_source_command_id(data: &Value) -> Option<String> {
+    data.get("sourceCommandId")
+        .and_then(Value::as_str)
+        .map(|id| sanitize_plain_text(id, MAX_COMMAND_ID_BYTES))
+        .filter(|id| !id.is_empty())
+}
+
+fn parse_compaction_turn(data: &Value) -> Option<i64> {
+    data.get("turn")
+        .and_then(Value::as_i64)
+        .filter(|turn| *turn >= 0)
+}
+
+fn parse_shadowed_range(data: &Value) -> Option<(i64, i64)> {
+    let range = data.get("shadowedRange")?.as_object()?;
+    let start = range
+        .get("start")
+        .and_then(Value::as_i64)
+        .filter(|seq| *seq >= 0)?;
+    let end = range
+        .get("end")
+        .and_then(Value::as_i64)
+        .filter(|seq| *seq >= 0)?;
+    Some((start, end))
+}
+
+fn parse_shadowed_item_count(data: &Value) -> Option<usize> {
+    data.get("shadowedSeqs")
+        .and_then(Value::as_array)
+        .map(|seqs| {
+            seqs.iter()
+                .filter(|value| value.as_i64().is_some_and(|seq| seq >= 0))
+                .count()
+        })
+}
+
+fn parse_shadowed_token_count(data: &Value) -> Option<i64> {
+    data.get("shadowedTokenCount")
+        .and_then(Value::as_i64)
+        .filter(|tokens| *tokens >= 0)
+}
+
+fn extract_compaction_summary(data: &Value) -> Option<String> {
+    let raw = match data.get("summary")? {
+        Value::Array(blocks) => {
+            let mut text = String::new();
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) != Some("text") {
+                    continue;
+                }
+                let Some(part) = block.get("text").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(part);
+            }
+            text
+        }
+        Value::String(text) => text.clone(),
+        _ => return None,
+    };
+    let sanitized = sanitize_multiline_text(&raw, MAX_COMPACTION_SUMMARY_BYTES);
+    (!sanitized.is_empty()).then_some(sanitized)
+}
+
+fn parse_compaction_start(event: &Value) -> ClientResult<DomainEvent> {
+    let seq = event_seq(event)?;
+    let Some(data) = event.get("data").filter(|value| value.is_object()) else {
+        return Ok(DomainEvent::Ignored);
+    };
+    let Some(compaction_id) = parse_compaction_id(data) else {
+        return Ok(DomainEvent::Ignored);
+    };
+    Ok(DomainEvent::CompactionStart(CompactionStartEvent {
+        seq,
+        compaction_id,
+        source_command_id: parse_compaction_source_command_id(data),
+        turn: parse_compaction_turn(data),
+    }))
+}
+
+fn parse_compaction_summary(event: &Value) -> ClientResult<DomainEvent> {
+    let seq = event_seq(event)?;
+    let Some(data) = event.get("data").filter(|value| value.is_object()) else {
+        return Ok(DomainEvent::Ignored);
+    };
+    let Some(compaction_id) = parse_compaction_id(data) else {
+        return Ok(DomainEvent::Ignored);
+    };
+    Ok(DomainEvent::CompactionSummary(CompactionSummaryEvent {
+        seq,
+        compaction_id,
+        source_command_id: parse_compaction_source_command_id(data),
+        summary: extract_compaction_summary(data),
+        shadowed_item_count: parse_shadowed_item_count(data),
+        shadowed_token_count: parse_shadowed_token_count(data),
+        shadowed_range: parse_shadowed_range(data),
+    }))
+}
+
+fn parse_compaction_end(event: &Value) -> ClientResult<DomainEvent> {
+    let seq = event_seq(event)?;
+    let Some(data) = event.get("data").filter(|value| value.is_object()) else {
+        return Ok(DomainEvent::Ignored);
+    };
+    let Some(compaction_id) = parse_compaction_id(data) else {
+        return Ok(DomainEvent::Ignored);
+    };
+    let error = data
+        .get("error")
+        .filter(|value| !matches!(value, Value::Null | Value::Bool(false)))
+        .map(|value| {
+            value
+                .as_str()
+                .or_else(|| value.get("message").and_then(Value::as_str))
+                .map_or_default(|raw| sanitize_multiline_text(raw, MAX_COMPACTION_ERROR_BYTES))
+        });
+    Ok(DomainEvent::CompactionEnd(CompactionEndEvent {
+        seq,
+        compaction_id,
+        source_command_id: parse_compaction_source_command_id(data),
+        turn: parse_compaction_turn(data),
+        error,
+    }))
+}
+
+fn parse_compaction_prune(event: &Value) -> ClientResult<DomainEvent> {
+    let _seq = event_seq(event)?;
+    if !event.get("data").is_some_and(Value::is_object) {
+        return Ok(DomainEvent::Ignored);
+    }
+    Ok(DomainEvent::CompactionPrune)
+}
+
+fn parse_image_offload(event: &Value) -> ClientResult<DomainEvent> {
+    let _seq = event_seq(event)?;
+    let Some(data) = event.get("data").filter(|value| value.is_object()) else {
+        return Ok(DomainEvent::Ignored);
+    };
+    let Some(raw_targets) = data.get("targets").and_then(Value::as_array) else {
+        return Ok(DomainEvent::Ignored);
+    };
+    let mut targets = Vec::new();
+    for raw_target in raw_targets {
+        let Some(target) = raw_target.as_object() else {
+            continue;
+        };
+        let Some(target_seq) = target
+            .get("seq")
+            .and_then(Value::as_i64)
+            .filter(|seq| *seq >= 0)
+        else {
+            continue;
+        };
+        let Some(raw_indexes) = target.get("imageIndexes").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut indexes = Vec::new();
+        for raw_index in raw_indexes {
+            if indexes.len() >= MAX_OFFLOADED_IMAGES_PER_SEQ {
+                break;
+            }
+            if let Some(index) = raw_index
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+            {
+                indexes.push(index);
+            }
+        }
+        if !indexes.is_empty() {
+            targets.push((target_seq, indexes));
+        }
+    }
+    Ok(DomainEvent::ImageOffload(targets))
 }
 
 fn parse_command_run(event: &Value) -> ClientResult<DomainEvent> {
@@ -4098,8 +4682,8 @@ fn parse_tool_result(event: &Value) -> ClientResult<DomainEvent> {
         _ if is_error => ExecutionState::Failed,
         _ => ExecutionState::Succeeded,
     };
+    let _seq = event_seq(event)?;
     Ok(DomainEvent::ToolResult {
-        seq: event_seq(event)?,
         turn,
         step,
         surface: surface_op(event)?,
@@ -4224,21 +4808,25 @@ fn surface_op(event: &Value) -> ClientResult<SurfaceOp> {
         Some(Value::Object(operation))
             if operation.get("op").and_then(Value::as_str) == Some("replace") =>
         {
-            let start =
-                operation
-                    .get("startSeq")
-                    .and_then(Value::as_i64)
-                    .ok_or(ClientError::Protocol(
-                        "Surface replacement omitted startSeq",
-                    ))?;
-            let end = operation
+            // `startSeq`/`endSeq` address positions on the model-side surface;
+            // a later compaction replacing a high-seq checkpoint legitimately
+            // produces `startSeq > endSeq`, so validate both as non-negative
+            // integers without enforcing monotonic ordering.
+            let _start = operation
+                .get("startSeq")
+                .and_then(Value::as_i64)
+                .filter(|seq| *seq >= 0)
+                .ok_or(ClientError::Protocol(
+                    "Surface replacement omitted valid startSeq",
+                ))?;
+            let _end = operation
                 .get("endSeq")
                 .and_then(Value::as_i64)
-                .filter(|end| *end >= start)
+                .filter(|seq| *seq >= 0)
                 .ok_or(ClientError::Protocol(
-                    "Surface replacement had an invalid range",
+                    "Surface replacement omitted valid endSeq",
                 ))?;
-            Ok(SurfaceOp::Replace { start, end })
+            Ok(SurfaceOp::Replace)
         }
         _ => Err(ClientError::Protocol(
             "Surface event omitted a valid surfaceOp",
@@ -5436,18 +6024,18 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_approval_is_stale_and_surface_replacement_drops_stale_output() {
+    fn unavailable_approval_is_stale_and_surface_replacement_preserves_history() {
         let mut replacement = assistant(4, "replacement", "replacement");
         replacement["surfaceOp"] = json!({ "op": "replace", "startSeq": 0, "endSeq": 1 });
-        let mut result_replacement = assistant(5, "result-replacement", "result replaced");
-        result_replacement["surfaceOp"] = json!({ "op": "replace", "startSeq": 3, "endSeq": 3 });
+        let mut pruned_result = tool_result(5, "call-1", "[pruned]", None);
+        pruned_result["surfaceOp"] = json!({ "op": "replace", "startSeq": 3, "endSeq": 3 });
         let events = [
             user(0, "old-user", "old"),
             assistant(1, "old-model", "old"),
             tool_call(2, "call-1"),
             tool_result(3, "call-1", "old output", None),
             replacement,
-            result_replacement,
+            pruned_result,
             approval_asked(6, "approval-1", "call-1"),
             approval_decided(7, "approval-1", "unavailable"),
             turn_end(8, "interrupted"),
@@ -5464,23 +6052,20 @@ mod tests {
         assert_eq!(
             ids(&projection),
             [
-                "model:replacement",
+                "user:old-user",
+                "model:old-model",
                 "tool:call-1",
-                "model:result-replacement"
+                "model:replacement",
             ]
         );
         let call = tool(&projection, "call-1");
         assert_eq!(call.approval, ApprovalState::Stale);
-        assert_eq!(call.execution, ExecutionState::Unknown);
-        assert_eq!(call.output, None);
+        assert_eq!(call.execution, ExecutionState::Succeeded);
+        assert_eq!(call.output.as_deref(), Some("old output"));
         assert!(reducer.approval_request(&call.key, 1).is_none());
         assert!(projection.items.iter().any(|item| matches!(
             item,
             TimelineItem::Model { id, markdown } if id == "replacement" && markdown.as_ref() == "replacement"
-        )));
-        assert!(projection.items.iter().any(|item| matches!(
-            item,
-            TimelineItem::Model { id, markdown } if id == "result-replacement" && markdown.as_ref() == "result replaced"
         )));
     }
 
@@ -8126,5 +8711,625 @@ mod tests {
             bounded[MAX_TRACKED_COMMANDS - 1].command_id,
             format!("cmd-{:03}", MAX_TRACKED_COMMANDS - 1)
         );
+    }
+
+    fn compaction_start_event(
+        seq: i64,
+        compaction_id: &str,
+        source_command_id: Option<&str>,
+        turn: Option<i64>,
+    ) -> Value {
+        let mut data = json!({
+            "compactionId": compaction_id,
+            "turn": turn,
+        });
+        if let Some(source_command_id) = source_command_id {
+            data["sourceCommandId"] = json!(source_command_id);
+        }
+        event(seq, "compaction/start", data)
+    }
+
+    fn compaction_summary_event(
+        seq: i64,
+        compaction_id: &str,
+        source_command_id: Option<&str>,
+        summary: &str,
+        shadowed_range: Option<(i64, i64)>,
+        shadowed_seqs: Option<&[i64]>,
+        shadowed_token_count: Option<i64>,
+    ) -> Value {
+        let mut data = json!({
+            "compactionId": compaction_id,
+            "summary": [{ "type": "text", "text": summary }],
+        });
+        if let Some(source_command_id) = source_command_id {
+            data["sourceCommandId"] = json!(source_command_id);
+        }
+        if let Some((start, end)) = shadowed_range {
+            data["shadowedRange"] = json!({ "start": start, "end": end });
+        }
+        if let Some(seqs) = shadowed_seqs {
+            data["shadowedSeqs"] = json!(seqs);
+        }
+        if let Some(tokens) = shadowed_token_count {
+            data["shadowedTokenCount"] = json!(tokens);
+        }
+        event(seq, "compaction/summary", data)
+    }
+
+    fn compact_checkpoint_event(
+        seq: i64,
+        compaction_id: &str,
+        source_command_id: Option<&str>,
+        start_seq: i64,
+        end_seq: i64,
+    ) -> Value {
+        let mut source = json!({
+            "kind": "compact-checkpoint",
+            "compactionId": compaction_id,
+        });
+        if let Some(source_command_id) = source_command_id {
+            source["sourceCommandId"] = json!(source_command_id);
+        }
+        let mut ev = event(
+            seq,
+            "user/message",
+            json!({
+                "id": format!("checkpoint-{compaction_id}-{seq}"),
+                "role": "user",
+                "content": [{ "type": "text", "text": "<compaction-envelope>INTERNAL MODEL PROMPT</compaction-envelope>" }],
+                "source": source,
+            }),
+        );
+        ev["surfaceOp"] = json!({ "op": "replace", "startSeq": start_seq, "endSeq": end_seq });
+        ev
+    }
+
+    fn compaction_end_event(
+        seq: i64,
+        compaction_id: &str,
+        source_command_id: Option<&str>,
+        turn: Option<i64>,
+        error: Option<&str>,
+    ) -> Value {
+        let mut data = json!({
+            "compactionId": compaction_id,
+            "turn": turn,
+        });
+        if let Some(source_command_id) = source_command_id {
+            data["sourceCommandId"] = json!(source_command_id);
+        }
+        if let Some(error) = error {
+            data["error"] = json!(error);
+        }
+        event(seq, "compaction/end", data)
+    }
+
+    #[test]
+    fn compaction_checkpoint_preserves_prior_history_and_never_renders_model_envelope() {
+        let mut reducer = reducer();
+        let events = [
+            turn_start_at(1, 1),
+            user(2, "user-1", "first question"),
+            tool_call(3, "call-1"),
+            tool_result(4, "call-1", "full bash output", None),
+            assistant_at(5, 1, 1, "model-1", "first answer"),
+            turn_end_at(6, 1, "completed"),
+            compaction_start_event(7, "cmp-1", Some("cmd-1"), None),
+            compaction_summary_event(
+                8,
+                "cmp-1",
+                Some("cmd-1"),
+                "Kept summary line 1\nKept summary line 2",
+                Some((2, 5)),
+                Some(&[2, 3, 4, 5]),
+                Some(1280),
+            ),
+            compact_checkpoint_event(9, "cmp-1", Some("cmd-1"), 2, 5),
+            compaction_end_event(10, "cmp-1", Some("cmd-1"), None, None),
+            turn_start_at(11, 2),
+            user(12, "user-2", "follow-up question"),
+        ];
+        reducer
+            .apply(&snapshot(&events, 12, Some("Compacted"), false, false))
+            .unwrap();
+
+        let projection = reducer.projection();
+        assert_eq!(
+            ids(&projection),
+            ["user:user-1", "tool:call-1", "model:model-1", "user:user-2"]
+        );
+        let call = tool(&projection, "call-1");
+        assert_eq!(call.execution, ExecutionState::Succeeded);
+        assert_eq!(call.output.as_deref(), Some("full bash output"));
+        assert!(projection.items.iter().all(|item| match item {
+            TimelineItem::User { text, .. } => !text.contains("INTERNAL MODEL PROMPT"),
+            TimelineItem::Model { markdown, .. } => !markdown.contains("INTERNAL MODEL PROMPT"),
+            TimelineItem::Tool(_) => true,
+        }));
+        assert!(!reducer.has_active_compaction());
+        assert_eq!(
+            reducer.compaction_entries(),
+            vec![HostCompactionEntry {
+                compaction_id: "cmp-1".to_owned(),
+                source_command_id: Some("cmd-1".to_owned()),
+                turn: None,
+                status: HostCompactionStatus::Completed,
+                summary: Some("Kept summary line 1\nKept summary line 2".to_owned()),
+                shadowed_item_count: Some(4),
+                shadowed_token_count: Some(1280),
+                shadowed_range: Some((2, 5)),
+                start_seq: Some(7),
+                summary_seq: Some(8),
+                checkpoint_seq: Some(9),
+                end_seq: Some(10),
+                anchor_seq: 9,
+            }]
+        );
+    }
+
+    #[test]
+    fn compaction_second_pass_accepts_start_seq_greater_than_end_seq() {
+        let mut reducer = reducer();
+        // Second compaction replaces a surface span starting at the earlier
+        // high-seq checkpoint (seq 5) through an older/lower seq (seq 2).
+        let events = [
+            user(1, "user-1", "turn 1"),
+            assistant(2, "model-1", "reply 1"),
+            compaction_start_event(3, "cmp-1", None, Some(1)),
+            compaction_summary_event(
+                4,
+                "cmp-1",
+                None,
+                "first summary",
+                Some((1, 2)),
+                Some(&[1, 2]),
+                Some(200),
+            ),
+            compact_checkpoint_event(5, "cmp-1", None, 1, 2),
+            compaction_end_event(6, "cmp-1", None, Some(1), None),
+            user(7, "user-2", "turn 2"),
+            compaction_start_event(8, "cmp-2", None, Some(2)),
+            compaction_summary_event(
+                9,
+                "cmp-2",
+                None,
+                "second summary",
+                Some((5, 2)),
+                Some(&[5, 7]),
+                Some(400),
+            ),
+            compact_checkpoint_event(10, "cmp-2", None, 5, 2),
+            compaction_end_event(11, "cmp-2", None, Some(2), None),
+        ];
+        reducer
+            .apply(&snapshot(&events, 11, Some("Multi-compact"), false, false))
+            .unwrap();
+
+        let projection = reducer.projection();
+        assert_eq!(
+            ids(&projection),
+            ["user:user-1", "model:model-1", "user:user-2"]
+        );
+        let entries = reducer.compaction_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].compaction_id, "cmp-1");
+        assert_eq!(entries[0].anchor_seq, 5);
+        assert_eq!(entries[1].compaction_id, "cmp-2");
+        assert_eq!(entries[1].anchor_seq, 10);
+        assert_eq!(entries[1].shadowed_range, Some((5, 2)));
+
+        // Negative startSeq/endSeq must still be rejected as protocol errors.
+        let mut bad_checkpoint = compact_checkpoint_event(12, "cmp-bad", None, -1, 2);
+        assert!(reducer.apply(&frame(bad_checkpoint.clone())).is_err());
+        bad_checkpoint["surfaceOp"] = json!({ "op": "replace", "startSeq": 5, "endSeq": -2 });
+        assert!(reducer.apply(&frame(bad_checkpoint)).is_err());
+    }
+
+    #[test]
+    fn compaction_running_completed_failed_and_manual_source_command_id_projection() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(&[], -1, Some("Live compaction"), true, false))
+            .unwrap();
+        assert!(!reducer.has_active_compaction());
+
+        // Manual `/compact` (turn == null) starts compaction while session execution stays idle.
+        reducer
+            .apply(&frame(command_run_event(0, "cmd-compact", "compact", None)))
+            .unwrap();
+        reducer
+            .apply(&frame(compaction_start_event(
+                1,
+                "cmp-manual",
+                Some("cmd-compact"),
+                None,
+            )))
+            .unwrap();
+        assert!(reducer.has_active_compaction());
+        let running = &reducer.compaction_entries()[0];
+        assert_eq!(
+            (
+                running.compaction_id.as_str(),
+                running.source_command_id.as_deref(),
+                running.turn,
+                &running.status,
+                running.start_seq,
+                running.anchor_seq,
+            ),
+            (
+                "cmp-manual",
+                Some("cmd-compact"),
+                None,
+                &HostCompactionStatus::Running,
+                Some(1),
+                1,
+            )
+        );
+
+        // Summary + checkpoint keep lock active until compaction/end closes it.
+        let oversized_summary = format!("Line 1\r\n\x00Line 2\n{}", "文".repeat(12_000));
+        for ev in [
+            compaction_summary_event(
+                2,
+                "cmp-manual",
+                Some("cmd-compact"),
+                &oversized_summary,
+                Some((0, 1)),
+                Some(&[0, 1]),
+                Some(512),
+            ),
+            compact_checkpoint_event(3, "cmp-manual", Some("cmd-compact"), 0, 1),
+        ] {
+            reducer.apply(&frame(ev)).unwrap();
+        }
+        assert!(reducer.has_active_compaction());
+        reducer
+            .apply(&frame(compaction_end_event(
+                4,
+                "cmp-manual",
+                Some("cmd-compact"),
+                None,
+                None,
+            )))
+            .unwrap();
+        assert!(!reducer.has_active_compaction());
+
+        // Automatic in-turn compaction (turn == Some(3)) that fails with a sanitized error.
+        let fail_start = compaction_start_event(5, "cmp-auto-fail", None, Some(3));
+        reducer.apply(&frame(fail_start)).unwrap();
+        assert!(reducer.has_active_compaction());
+        let fail_end = compaction_end_event(
+            6,
+            "cmp-auto-fail",
+            None,
+            Some(3),
+            Some("Model timeout\r\n\x1bretry later"),
+        );
+        reducer.apply(&frame(fail_end)).unwrap();
+        assert!(!reducer.has_active_compaction());
+
+        let entries = reducer.compaction_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].compaction_id, "cmp-manual");
+        assert_eq!(entries[0].status, HostCompactionStatus::Completed);
+        assert_eq!(entries[0].source_command_id.as_deref(), Some("cmd-compact"));
+        assert_eq!(entries[0].turn, None);
+        let summary = entries[0].summary.as_deref().unwrap();
+        assert!(summary.starts_with("Line 1\nLine 2\n"));
+        assert!(!summary.contains('\r') && !summary.contains('\0'));
+        assert!(summary.ends_with('…'));
+        assert!(summary.len() <= MAX_COMPACTION_SUMMARY_BYTES + '…'.len_utf8());
+
+        assert_eq!(entries[1].compaction_id, "cmp-auto-fail");
+        assert_eq!(entries[1].source_command_id, None);
+        assert_eq!(entries[1].turn, Some(3));
+        assert_eq!(
+            entries[1].status,
+            HostCompactionStatus::Failed {
+                error: "Model timeout\nretry later".to_owned(),
+            }
+        );
+        assert_eq!(entries[1].anchor_seq, 5);
+    }
+
+    #[test]
+    fn compaction_older_page_backfills_split_summary_and_preserves_pre_compaction_messages() {
+        let mut reducer = reducer();
+        // Initial snapshot starts mid-compaction at compact-checkpoint + compaction/end.
+        reducer
+            .apply(&snapshot(
+                &[
+                    compact_checkpoint_event(9, "cmp-split", None, 2, 5),
+                    compaction_end_event(10, "cmp-split", None, None, None),
+                    turn_start_at(11, 2),
+                    user(12, "user-2", "after compaction"),
+                ],
+                12,
+                Some("Split compaction"),
+                false,
+                true,
+            ))
+            .unwrap();
+
+        assert!(!reducer.has_active_compaction());
+        assert_eq!(
+            reducer.compaction_entries(),
+            vec![HostCompactionEntry {
+                compaction_id: "cmp-split".to_owned(),
+                source_command_id: None,
+                turn: None,
+                status: HostCompactionStatus::Completed,
+                summary: None,
+                shadowed_item_count: None,
+                shadowed_token_count: None,
+                shadowed_range: None,
+                start_seq: None,
+                summary_seq: None,
+                checkpoint_seq: Some(9),
+                end_seq: Some(10),
+                anchor_seq: 9,
+            }]
+        );
+
+        // Older page brings pre-compaction messages + tool result plus start & summary for `cmp-split`.
+        let page = history_page(
+            &[
+                turn_start_at(1, 1),
+                user(2, "user-1", "before compaction"),
+                tool_call(3, "call-old"),
+                tool_result(4, "call-old", "older full output", None),
+                assistant_at(5, 1, 1, "model-1", "older answer"),
+                turn_end_at(6, 1, "completed"),
+                compaction_start_event(7, "cmp-split", Some("cmd-split"), Some(1)),
+                compaction_summary_event(
+                    8,
+                    "cmp-split",
+                    Some("cmd-split"),
+                    "Backfilled summary\nWith details",
+                    Some((2, 5)),
+                    Some(&[2, 3, 4, 5]),
+                    Some(2048),
+                ),
+            ],
+            12,
+            false,
+        );
+        let summary = reducer.apply_older_page(&page).unwrap();
+        assert_eq!(summary.event_count, 8);
+        assert_eq!(summary.inserted_items, 3);
+
+        let projection = reducer.projection();
+        assert_eq!(
+            ids(&projection),
+            [
+                "user:user-1",
+                "tool:call-old",
+                "model:model-1",
+                "user:user-2"
+            ]
+        );
+        let old_call = tool(&projection, "call-old");
+        assert_eq!(old_call.execution, ExecutionState::Succeeded);
+        assert_eq!(old_call.output.as_deref(), Some("older full output"));
+
+        // Single deduplicated entry backfilled with summary, counts, and metadata; status stays Completed.
+        assert!(!reducer.has_active_compaction());
+        assert_eq!(
+            reducer.compaction_entries(),
+            vec![HostCompactionEntry {
+                compaction_id: "cmp-split".to_owned(),
+                source_command_id: Some("cmd-split".to_owned()),
+                turn: Some(1),
+                status: HostCompactionStatus::Completed,
+                summary: Some("Backfilled summary\nWith details".to_owned()),
+                shadowed_item_count: Some(4),
+                shadowed_token_count: Some(2048),
+                shadowed_range: Some((2, 5)),
+                start_seq: Some(7),
+                summary_seq: Some(8),
+                checkpoint_seq: Some(9),
+                end_seq: Some(10),
+                anchor_seq: 9,
+            }]
+        );
+    }
+
+    #[test]
+    fn compaction_prune_and_image_offload_preserve_visible_tool_output_and_track_offloads() {
+        let mut reducer = reducer();
+        let mut pruned_existing = tool_result(5, "call-1", "[pruned by tool-result-pruner]", None);
+        pruned_existing["surfaceOp"] = json!({ "op": "replace", "startSeq": 3, "endSeq": 3 });
+        let mut pruned_fallback = tool_result(7, "call-2", "[pruned fallback output]", None);
+        pruned_fallback["surfaceOp"] = json!({ "op": "replace", "startSeq": 6, "endSeq": 6 });
+
+        let mut pruned_empty = tool_result(10, "call-3", "[pruned empty output]", None);
+        pruned_empty["surfaceOp"] = json!({ "op": "replace", "startSeq": 9, "endSeq": 9 });
+
+        let events = [
+            user(1, "user-1", "inspect screenshot"),
+            tool_call(2, "call-1"),
+            tool_result(3, "call-1", "full untruncated tool output", None),
+            event(
+                4,
+                "compaction/prune",
+                json!({
+                    "shadowedRange": { "start": 3, "end": 3 },
+                    "shadowedSeqs": [3],
+                    "shadowedTokenCount": 900,
+                }),
+            ),
+            pruned_existing,
+            tool_call(6, "call-2"),
+            pruned_fallback,
+            tool_call(8, "call-3"),
+            tool_result(9, "call-3", "", None),
+            pruned_empty,
+            event(
+                11,
+                "image/offload",
+                json!({
+                    "targets": [
+                        { "seq": 1, "imageIndexes": [0, 2] },
+                        { "seq": 3, "imageIndexes": [1] },
+                    ],
+                }),
+            ),
+        ];
+        reducer
+            .apply(&snapshot(
+                &events,
+                11,
+                Some("Prune and offload"),
+                false,
+                false,
+            ))
+            .unwrap();
+
+        let projection = reducer.projection();
+        assert_eq!(
+            ids(&projection),
+            ["user:user-1", "tool:call-1", "tool:call-2", "tool:call-3"]
+        );
+
+        // Existing full tool output is preserved despite compaction/prune + replace tool/result.
+        let call_1 = tool(&projection, "call-1");
+        assert_eq!(call_1.execution, ExecutionState::Succeeded);
+        assert_eq!(
+            call_1.output.as_deref(),
+            Some("full untruncated tool output")
+        );
+
+        // When no prior output existed in the visible window, the replacement fallback is used.
+        let call_2 = tool(&projection, "call-2");
+        assert_eq!(call_2.execution, ExecutionState::Succeeded);
+        assert_eq!(call_2.output.as_deref(), Some("[pruned fallback output]"));
+
+        // A legitimate empty tool output is also preserved instead of overwritten by replace.
+        let call_3 = tool(&projection, "call-3");
+        assert_eq!(call_3.execution, ExecutionState::Succeeded);
+        assert_eq!(call_3.output.as_deref(), Some(""));
+
+        // Offloaded image targets are tracked by `(seq, image_index)`.
+        assert!(reducer.is_image_offloaded(1, 0));
+        assert!(!reducer.is_image_offloaded(1, 1));
+        assert!(reducer.is_image_offloaded(1, 2));
+        assert!(reducer.is_image_offloaded(3, 1));
+        assert!(!reducer.is_image_offloaded(99, 0));
+        assert_eq!(
+            reducer.offloaded_image_targets(),
+            &BTreeMap::from([(1, BTreeSet::from([0, 2])), (3, BTreeSet::from([1])),])
+        );
+    }
+
+    #[test]
+    fn compaction_eviction_empty_error_and_older_image_offload_merge() {
+        use HostCompactionStatus::{Completed, Failed};
+        let end = |seq, id, err| {
+            event(
+                seq,
+                "compaction/end",
+                json!({ "compactionId": id, "error": err }),
+            )
+        };
+        let offload = |seq, targets| event(seq, "image/offload", json!({ "targets": targets }));
+        let failed = |msg: &str| Failed {
+            error: msg.to_owned(),
+        };
+
+        // 1. Empty string and message-less object errors still mark compaction Failed,
+        // while `null` and `false` remain Completed.
+        let mut errors = reducer();
+        let error_events = [
+            end(1, "cmp-empty-str", json!("")),
+            end(2, "cmp-obj-no-msg", json!({ "code": "E_FAIL" })),
+            end(3, "cmp-obj-msg", json!({ "message": "rate limited" })),
+            end(4, "cmp-null", Value::Null),
+            end(5, "cmp-false", json!(false)),
+        ];
+        errors
+            .apply(&snapshot(&error_events, 5, Some("Errors"), false, false))
+            .unwrap();
+        let statuses: Vec<_> = errors
+            .compaction_entries()
+            .into_iter()
+            .map(|e| e.status)
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                failed(""),
+                failed(""),
+                failed("rate limited"),
+                Completed,
+                Completed
+            ]
+        );
+
+        // 2. Older-page `image/offload` merges into existing targets without losing newer indexes.
+        let mut paged = reducer();
+        let new_events = [
+            user(10, "user-new", "later"),
+            offload(
+                11,
+                json!([{ "seq": 5, "imageIndexes": [2] }, { "seq": 10, "imageIndexes": [0] }]),
+            ),
+        ];
+        paged
+            .apply(&snapshot(&new_events, 11, Some("Paged"), false, true))
+            .unwrap();
+        let old_events = [
+            user(8, "user-old", "earlier"),
+            offload(
+                9,
+                json!([{ "seq": 5, "imageIndexes": [0, 1] }, { "seq": 2, "imageIndexes": [3] }]),
+            ),
+        ];
+        paged
+            .apply_older_page(&history_page(&old_events, 11, false))
+            .unwrap();
+        let expected = BTreeMap::from([
+            (2, BTreeSet::from([3])),
+            (5, BTreeSet::from([0, 1, 2])),
+            (10, BTreeSet::from([0])),
+        ]);
+        assert_eq!(paged.offloaded_image_targets(), &expected);
+
+        // 3. Compaction and offloaded-image tracking stay bounded by their respective caps.
+        let mut bounded = reducer();
+        let total_cmp = i64::try_from(MAX_TRACKED_COMPACTIONS + 4).unwrap();
+        let cmp_events: Vec<_> = (0..total_cmp)
+            .map(|i| compaction_end_event(i, &format!("cmp-{i:03}"), None, None, None))
+            .collect();
+        bounded
+            .apply(&snapshot(
+                &cmp_events,
+                total_cmp - 1,
+                Some("Bounded"),
+                false,
+                false,
+            ))
+            .unwrap();
+        let entries = bounded.compaction_entries();
+        assert_eq!(entries.len(), MAX_TRACKED_COMPACTIONS);
+        assert_eq!(entries[0].compaction_id, "cmp-004");
+        assert_eq!(
+            entries.last().unwrap().compaction_id,
+            format!("cmp-{:03}", total_cmp - 1)
+        );
+
+        let total_seqs = i64::try_from(MAX_OFFLOADED_IMAGE_SEQS + 4).unwrap();
+        let targets: Vec<_> = (0..total_seqs)
+            .map(|s| json!({ "seq": s, "imageIndexes": [0] }))
+            .collect();
+        bounded
+            .apply(&frame(offload(total_cmp, json!(targets))))
+            .unwrap();
+        assert_eq!(
+            bounded.offloaded_image_targets().len(),
+            MAX_OFFLOADED_IMAGE_SEQS
+        );
+        assert!(!bounded.is_image_offloaded(0, 0) && !bounded.is_image_offloaded(3, 0));
+        assert!(bounded.is_image_offloaded(4, 0) && bounded.is_image_offloaded(total_seqs - 1, 0));
     }
 }

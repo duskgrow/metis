@@ -36,7 +36,7 @@ use super::{
         GitDiffResult, HostCommandCatalogState, HostCommandCompletion, HostPermissionState,
         HostSessionBridge, PromptReceipt, QueueUpdateError,
     },
-    host_projection::HostCommandEntry,
+    host_projection::{HostCommandEntry, HostCompactionEntry},
     session_catalog::{DEFAULT_MAX_ACTIVE_SESSIONS, LocalSessionUpsert},
 };
 use crate::workbench::identity::{ProjectKey, WorktreeKey};
@@ -418,6 +418,24 @@ impl ActiveHost {
             .borrow()
             .get(key)
             .map_or_else(Vec::new, |active| active.bridge.command_entries())
+    }
+
+    /// Snapshot of one active Session's projected durable context-compaction entries.
+    #[allow(dead_code)] // Consumed by Workbench helpers and timeline compaction cards.
+    pub(super) fn session_compaction_entries(&self, key: &SessionKey) -> Vec<HostCompactionEntry> {
+        self.sessions
+            .borrow()
+            .get(key)
+            .map_or_else(Vec::new, |active| active.bridge.compaction_entries())
+    }
+
+    /// True while one active Session has a `Running` durable compaction entry.
+    #[allow(dead_code)] // Consumed by Workbench helpers and composer maintenance gating.
+    pub(super) fn session_has_active_compaction(&self, key: &SessionKey) -> bool {
+        self.sessions
+            .borrow()
+            .get(key)
+            .is_some_and(|active| active.bridge.has_active_compaction())
     }
 
     /// Execute one generic slash command on an active Session's transport bridge.
@@ -2473,6 +2491,22 @@ impl Workbench {
         self.host
             .as_ref()
             .map_or_else(Vec::new, |host| host.session_command_entries(key))
+    }
+
+    /// Projected durable context-compaction entries for one active Session.
+    #[allow(dead_code)] // Consumed by timeline compaction cards and real-Host tests.
+    pub(super) fn session_compaction_entries(&self, key: &SessionKey) -> Vec<HostCompactionEntry> {
+        self.host
+            .as_ref()
+            .map_or_else(Vec::new, |host| host.session_compaction_entries(key))
+    }
+
+    /// True while one active Session has a `Running` durable compaction entry.
+    #[allow(dead_code)] // Consumed by composer maintenance gating and real-Host tests.
+    pub(super) fn session_has_active_compaction(&self, key: &SessionKey) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.session_has_active_compaction(key))
     }
 
     /// Dispatch a generic slash command via `commands/execute` on one active Session.
