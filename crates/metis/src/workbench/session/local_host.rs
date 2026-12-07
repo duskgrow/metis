@@ -12,12 +12,12 @@ use std::{
 use gpui_kit::{BackgroundExecutor, Context, FocusHandle, SharedString, Task, Window};
 use metis::{
     client::{
-        ClientError, ClientResult, ConfigurableProvider, CredentialInfo, DiscoveredModel,
-        ModelDiscoveryRequest, ModelSelection, PermissionCatalog, Project, PromptMode,
-        QueueUpdateAction, SessionControlEvent, SessionControlStream, SessionForkResult,
-        SessionQueuedItem, SessionSummary, SettingsDescription, SettingsNamespaceView,
-        SettingsPathOp, TerminalErrorKind, TransportErrorDisposition, WorkspaceFollowEvent,
-        WorkspaceFollowStream, validate_permission_preset,
+        ClientError, ClientResult, CommandSubmitAttachment, ConfigurableProvider, CredentialInfo,
+        DiscoveredModel, ModelDiscoveryRequest, ModelSelection, PermissionCatalog, Project,
+        PromptMode, QueueUpdateAction, SessionControlEvent, SessionControlStream,
+        SessionForkResult, SessionQueuedItem, SessionSummary, SettingsDescription,
+        SettingsNamespaceView, SettingsPathOp, TerminalErrorKind, TransportErrorDisposition,
+        WorkspaceFollowEvent, WorkspaceFollowStream, validate_permission_preset,
     },
     runtime::DshSupervisor,
     session_transport::{
@@ -33,8 +33,10 @@ use super::{
     ConnectionState, EffectHandler, EffectResult, ExecutionState, HostAccessState, SessionIntent,
     SessionKey, SessionProjection, Workbench, WorkbenchProjection, bounded_status,
     host_bridge::{
-        GitDiffResult, HostPermissionState, HostSessionBridge, PromptReceipt, QueueUpdateError,
+        GitDiffResult, HostCommandCatalogState, HostCommandCompletion, HostPermissionState,
+        HostSessionBridge, PromptReceipt, QueueUpdateError,
     },
+    host_projection::HostCommandEntry,
     session_catalog::{DEFAULT_MAX_ACTIVE_SESSIONS, LocalSessionUpsert},
 };
 use crate::workbench::identity::{ProjectKey, WorktreeKey};
@@ -393,6 +395,89 @@ impl ActiveHost {
             return EffectResult::Unavailable;
         };
         active.bridge.set_permission_preset(preset)
+    }
+
+    /// Snapshot of one active Session's slash-command catalog state (`commands/list`).
+    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command menu.
+    pub(super) fn session_command_catalog_state(
+        &self,
+        key: &SessionKey,
+    ) -> HostCommandCatalogState {
+        self.sessions
+            .borrow()
+            .get(key)
+            .map_or(HostCommandCatalogState::Cold, |active| {
+                active.bridge.command_catalog_state()
+            })
+    }
+
+    /// Snapshot of one active Session's projected durable slash-command entries.
+    #[allow(dead_code)] // Consumed by Workbench helpers and timeline command cards.
+    pub(super) fn session_command_entries(&self, key: &SessionKey) -> Vec<HostCommandEntry> {
+        self.sessions
+            .borrow()
+            .get(key)
+            .map_or_else(Vec::new, |active| active.bridge.command_entries())
+    }
+
+    /// Execute one generic slash command on an active Session's transport bridge.
+    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command dispatch.
+    pub(super) fn execute_session_slash_command(
+        &self,
+        key: &SessionKey,
+        line: String,
+        attachments: Vec<CommandSubmitAttachment>,
+    ) -> Result<u64, EffectResult> {
+        let mut sessions = self.sessions.borrow_mut();
+        let Some(active) = sessions.get_mut(key) else {
+            return Err(EffectResult::Unavailable);
+        };
+        active.bridge.execute_slash_command(line, attachments)
+    }
+
+    /// Request cancellation of an in-flight slash command on an active Session's bridge.
+    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command cancellation.
+    pub(super) fn cancel_session_slash_command(
+        &self,
+        key: &SessionKey,
+        request_id: u64,
+    ) -> EffectResult {
+        let mut sessions = self.sessions.borrow_mut();
+        let Some(active) = sessions.get_mut(key) else {
+            return EffectResult::Unavailable;
+        };
+        active.bridge.cancel_slash_command(request_id)
+    }
+
+    /// Request a fresh `commands/list` snapshot on one active Session's bridge.
+    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command refresh.
+    pub(super) fn refresh_session_commands(&self, key: &SessionKey) {
+        let mut sessions = self.sessions.borrow_mut();
+        if let Some(active) = sessions.get_mut(key) {
+            active.bridge.refresh_commands();
+        }
+    }
+
+    /// In-flight local slash-command invocations for one active Session.
+    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command UI.
+    pub(super) fn session_in_flight_slash_commands(&self, key: &SessionKey) -> Vec<(u64, String)> {
+        self.sessions
+            .borrow()
+            .get(key)
+            .map_or_else(Vec::new, |active| active.bridge.in_flight_slash_commands())
+    }
+
+    /// Drain settled slash-command completions for one active Session.
+    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command UI.
+    pub(super) fn take_session_slash_command_completions(
+        &self,
+        key: &SessionKey,
+    ) -> Vec<HostCommandCompletion> {
+        let mut sessions = self.sessions.borrow_mut();
+        let Some(active) = sessions.get_mut(key) else {
+            return Vec::new();
+        };
+        active.bridge.take_slash_command_completions()
     }
 
     /// Ask every live Session bridge owned by this window to re-read the Host
@@ -2367,6 +2452,92 @@ impl Workbench {
             .map_or_else(HostPermissionState::default, |host| {
                 host.session_permission_state(key)
             })
+    }
+
+    /// Current per-Session slash-command catalog state from `commands/list`.
+    #[allow(dead_code)] // Consumed by Composer slash-command menu and real-Host tests.
+    pub(super) fn session_command_catalog_state(
+        &self,
+        key: &SessionKey,
+    ) -> HostCommandCatalogState {
+        self.host
+            .as_ref()
+            .map_or(HostCommandCatalogState::Cold, |host| {
+                host.session_command_catalog_state(key)
+            })
+    }
+
+    /// Projected durable slash-command entries for one active Session.
+    #[allow(dead_code)] // Consumed by timeline command cards and real-Host tests.
+    pub(super) fn session_command_entries(&self, key: &SessionKey) -> Vec<HostCommandEntry> {
+        self.host
+            .as_ref()
+            .map_or_else(Vec::new, |host| host.session_command_entries(key))
+    }
+
+    /// Dispatch a generic slash command via `commands/execute` on one active Session.
+    #[allow(dead_code)] // Consumed by Composer slash-command dispatch and real-Host tests.
+    pub(super) fn execute_session_slash_command(
+        &self,
+        key: &SessionKey,
+        line: String,
+        attachments: Vec<CommandSubmitAttachment>,
+        cx: &mut Context<Self>,
+    ) -> Result<u64, EffectResult> {
+        let Some(host) = self.host.as_ref() else {
+            return Err(EffectResult::Unavailable);
+        };
+        let result = host.execute_session_slash_command(key, line, attachments);
+        if result.is_ok() {
+            cx.notify();
+        }
+        result
+    }
+
+    /// Request cancellation of an in-flight slash command on one active Session.
+    #[allow(dead_code)] // Consumed by Composer slash-command cancellation and real-Host tests.
+    pub(super) fn cancel_session_slash_command(
+        &self,
+        key: &SessionKey,
+        request_id: u64,
+        cx: &mut Context<Self>,
+    ) -> EffectResult {
+        let Some(host) = self.host.as_ref() else {
+            return EffectResult::Unavailable;
+        };
+        let result = host.cancel_session_slash_command(key, request_id);
+        if result == EffectResult::Recorded {
+            cx.notify();
+        }
+        result
+    }
+
+    /// Request a fresh `commands/list` snapshot on one active Session.
+    #[allow(dead_code)] // Consumed by Composer slash-command refresh and real-Host tests.
+    pub(super) fn refresh_session_commands(&self, key: &SessionKey, cx: &mut Context<Self>) {
+        if let Some(host) = self.host.as_ref() {
+            host.refresh_session_commands(key);
+            cx.notify();
+        }
+    }
+
+    /// Currently in-flight local slash-command invocations for one active Session.
+    #[allow(dead_code)] // Consumed by Composer slash-command UI and real-Host tests.
+    pub(super) fn session_in_flight_slash_commands(&self, key: &SessionKey) -> Vec<(u64, String)> {
+        self.host
+            .as_ref()
+            .map_or_else(Vec::new, |host| host.session_in_flight_slash_commands(key))
+    }
+
+    /// Drain settled slash-command completions for one active Session.
+    #[allow(dead_code)] // Consumed by Composer slash-command UI and real-Host tests.
+    pub(super) fn take_session_slash_command_completions(
+        &self,
+        key: &SessionKey,
+    ) -> Vec<HostCommandCompletion> {
+        self.host.as_ref().map_or_else(Vec::new, |host| {
+            host.take_session_slash_command_completions(key)
+        })
     }
 
     /// Switch one active Session's permission preset via `/permission <preset>`.

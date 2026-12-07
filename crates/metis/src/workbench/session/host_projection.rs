@@ -43,6 +43,11 @@ const MAX_STANDALONE_ERROR_BYTES: usize = 512;
 const LIVE_USER_QUESTION_LIMIT: usize = 32;
 const JOB_HISTORY_LIMIT: usize = 256;
 pub(super) const JOB_OUTPUT_BUFFER_BYTES: usize = 128 * 1024;
+const MAX_TRACKED_COMMANDS: usize = 256;
+const MAX_COMMAND_ID_BYTES: usize = 256;
+const MAX_COMMAND_NAME_BYTES: usize = 128;
+const MAX_COMMAND_ARGS_BYTES: usize = 1024;
+const MAX_COMMAND_TEXT_BYTES: usize = 16 * 1024;
 
 /// Summary returned after prepending one older `session/page` into the projection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,6 +72,33 @@ pub(super) struct HistoryPaginationState {
     pub(super) through_seq: Option<i64>,
     pub(super) visible_item_limit: usize,
     pub(super) reached_visible_limit: bool,
+}
+
+/// Lifecycle status of one durable Host slash-command entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Consumed by HostSessionBridge and timeline command cards.
+pub(super) enum HostCommandStatus {
+    Running,
+    Success {
+        text: Option<String>,
+        source_event_seq: Option<i64>,
+    },
+    Error {
+        text: String,
+    },
+}
+
+/// Projected durable slash-command execution tracked independently of conversation turns.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Consumed by HostSessionBridge and timeline command cards.
+pub(super) struct HostCommandEntry {
+    pub(super) command_id: String,
+    pub(super) name: String,
+    pub(super) args: Option<String>,
+    pub(super) status: HostCommandStatus,
+    pub(super) run_seq: Option<i64>,
+    pub(super) done_seq: Option<i64>,
+    pub(super) anchor_seq: i64,
 }
 
 /// Cause of a durable `job/settled` record (`@deepseek-ai/dsh-jobs/types`).
@@ -987,6 +1019,7 @@ impl HostSessionReducer {
             HostEvent::Cancelled { event_id } => Ok(self.apply_host_cancelled_event(&event_id)),
             HostEvent::Emit { .. }
             | HostEvent::PermissionPresetsCatalogChanged
+            | HostEvent::CommandsChanged
             | HostEvent::Waterfall { .. } => Ok(false),
         }
     }
@@ -2308,6 +2341,19 @@ impl HostSessionReducer {
             .map(JobOutputBuffer::projection)
     }
 
+    /// Projected durable slash-command entries ordered deterministically by
+    /// `(anchor_seq, command_id)`.
+    #[allow(dead_code)] // Consumed by HostSessionBridge and timeline command cards.
+    pub(super) fn command_entries(&self) -> Vec<HostCommandEntry> {
+        let mut entries: Vec<HostCommandEntry> = self.state.commands.values().cloned().collect();
+        entries.sort_by(|a, b| {
+            a.anchor_seq
+                .cmp(&b.anchor_seq)
+                .then_with(|| a.command_id.cmp(&b.command_id))
+        });
+        entries
+    }
+
     pub(super) fn projection(&mut self) -> SessionProjection {
         self.state.sync_assistant_stream();
         SessionProjection {
@@ -2380,6 +2426,7 @@ struct ProjectionState {
     assistant_stream: Option<AssistantStream>,
     durable_jobs: BTreeMap<String, DurableJobRecord>,
     turn_checkpoints: BTreeMap<u32, i64>,
+    commands: BTreeMap<String, HostCommandEntry>,
 }
 
 impl ProjectionState {
@@ -2403,6 +2450,7 @@ impl ProjectionState {
             assistant_stream: None,
             durable_jobs: BTreeMap::new(),
             turn_checkpoints: BTreeMap::new(),
+            commands: BTreeMap::new(),
         }
     }
 
@@ -2499,6 +2547,8 @@ impl ProjectionState {
             }
             DomainEvent::JobRegistered(registered) => self.apply_job_registered(*registered),
             DomainEvent::JobSettled(settled) => self.apply_job_settled(*settled),
+            DomainEvent::CommandRun(run) => self.apply_command_run(run),
+            DomainEvent::CommandDone(done) => self.apply_command_done(done),
         }
         self.evict(live_approvals);
         resolved_standalone
@@ -2701,6 +2751,117 @@ impl ProjectionState {
                 break;
             };
             self.durable_jobs.remove(&victim);
+        }
+    }
+
+    fn apply_command_run(&mut self, event: CommandRunEvent) {
+        let CommandRunEvent {
+            seq,
+            command_id,
+            name,
+            args,
+        } = event;
+        self.commands
+            .entry(command_id.clone())
+            .and_modify(|existing| {
+                if existing.run_seq.is_none() || existing.name.is_empty() {
+                    existing.name.clone_from(&name);
+                    existing.args.clone_from(&args);
+                }
+                let run_seq = existing.run_seq.map_or(seq, |prev| prev.min(seq));
+                existing.run_seq = Some(run_seq);
+                existing.anchor_seq = run_seq;
+            })
+            .or_insert_with(|| HostCommandEntry {
+                command_id,
+                name,
+                args,
+                status: HostCommandStatus::Running,
+                run_seq: Some(seq),
+                done_seq: None,
+                anchor_seq: seq,
+            });
+        self.evict_commands();
+    }
+
+    fn apply_command_done(&mut self, event: CommandDoneEvent) {
+        let CommandDoneEvent {
+            seq,
+            command_id,
+            status,
+        } = event;
+        self.commands
+            .entry(command_id.clone())
+            .and_modify(|existing| {
+                if existing.done_seq.is_none_or(|prev| seq >= prev) {
+                    existing.status = status.clone();
+                    existing.done_seq = Some(seq);
+                    existing.anchor_seq = existing.run_seq.unwrap_or(seq);
+                }
+            })
+            .or_insert_with(|| HostCommandEntry {
+                command_id,
+                name: String::new(),
+                args: None,
+                status,
+                run_seq: None,
+                done_seq: Some(seq),
+                anchor_seq: seq,
+            });
+        self.evict_commands();
+    }
+
+    fn merge_older_commands(&mut self, older: BTreeMap<String, HostCommandEntry>) {
+        // Backfill window-split `command/done` entries when their matching
+        // `command/run` arrives from an older page without duplicating entries.
+        for (command_id, older_entry) in older {
+            self.commands
+                .entry(command_id)
+                .and_modify(|existing| {
+                    if existing.name.is_empty() && !older_entry.name.is_empty() {
+                        existing.name.clone_from(&older_entry.name);
+                    }
+                    if existing.args.is_none() && older_entry.args.is_some() {
+                        existing.args.clone_from(&older_entry.args);
+                    }
+                    if let Some(older_run_seq) = older_entry.run_seq {
+                        let run_seq = existing
+                            .run_seq
+                            .map_or(older_run_seq, |current| current.min(older_run_seq));
+                        existing.run_seq = Some(run_seq);
+                        existing.anchor_seq = run_seq;
+                    }
+                    if existing.done_seq.is_none()
+                        && let Some(older_done_seq) = older_entry.done_seq
+                    {
+                        existing.done_seq = Some(older_done_seq);
+                        existing.status = older_entry.status.clone();
+                        if existing.run_seq.is_none() {
+                            existing.anchor_seq = older_done_seq;
+                        }
+                    }
+                })
+                .or_insert(older_entry);
+        }
+        self.evict_commands();
+    }
+
+    fn evict_commands(&mut self) {
+        while self.commands.len() > MAX_TRACKED_COMMANDS {
+            let victim = self
+                .commands
+                .iter()
+                .min_by(|(id_a, entry_a), (id_b, entry_b)| {
+                    entry_a
+                        .anchor_seq
+                        .cmp(&entry_b.anchor_seq)
+                        .then_with(|| id_a.cmp(id_b))
+                })
+                .map(|(id, _)| id.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.commands.remove(&victim);
         }
     }
 
@@ -3206,6 +3367,7 @@ impl ProjectionState {
         for (turn, seq) in older.turn_checkpoints {
             self.turn_checkpoints.entry(turn).or_insert(seq);
         }
+        self.merge_older_commands(older.commands);
 
         let mut inserted = older_items.len();
         if inserted > 0 {
@@ -3430,6 +3592,21 @@ enum DomainEvent {
     },
     JobRegistered(Box<JobRegisteredEvent>),
     JobSettled(Box<JobSettledEvent>),
+    CommandRun(CommandRunEvent),
+    CommandDone(CommandDoneEvent),
+}
+
+struct CommandRunEvent {
+    seq: i64,
+    command_id: String,
+    name: String,
+    args: Option<String>,
+}
+
+struct CommandDoneEvent {
+    seq: i64,
+    command_id: String,
+    status: HostCommandStatus,
 }
 
 struct JobRegisteredEvent {
@@ -3656,8 +3833,86 @@ fn parse_event(event: &Value, session: &SessionKey) -> ClientResult<DomainEvent>
         }
         Some("job/registered") => parse_job_registered(event),
         Some("job/settled") => parse_job_settled(event),
+        Some("command/run") => parse_command_run(event),
+        Some("command/done") => parse_command_done(event),
         _ => Ok(DomainEvent::Ignored),
     }
+}
+
+fn parse_command_run(event: &Value) -> ClientResult<DomainEvent> {
+    let seq = event_seq(event)?;
+    let Some(data) = event.get("data").filter(|value| value.is_object()) else {
+        return Ok(DomainEvent::Ignored);
+    };
+    let Some(command_id) = data
+        .get("commandId")
+        .and_then(Value::as_str)
+        .map(|id| sanitize_plain_text(id, MAX_COMMAND_ID_BYTES))
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(DomainEvent::Ignored);
+    };
+    let Some(name) = data
+        .get("name")
+        .and_then(Value::as_str)
+        .map(|name| sanitize_plain_text(name, MAX_COMMAND_NAME_BYTES))
+        .filter(|name| !name.is_empty())
+    else {
+        return Ok(DomainEvent::Ignored);
+    };
+    let args = data
+        .get("args")
+        .and_then(Value::as_str)
+        .map(|raw| sanitize_plain_text(raw, MAX_COMMAND_ARGS_BYTES))
+        .filter(|raw| !raw.is_empty());
+    Ok(DomainEvent::CommandRun(CommandRunEvent {
+        seq,
+        command_id,
+        name,
+        args,
+    }))
+}
+
+fn parse_command_done(event: &Value) -> ClientResult<DomainEvent> {
+    let seq = event_seq(event)?;
+    let Some(data) = event.get("data").filter(|value| value.is_object()) else {
+        return Ok(DomainEvent::Ignored);
+    };
+    let Some(command_id) = data
+        .get("commandId")
+        .and_then(Value::as_str)
+        .map(|id| sanitize_plain_text(id, MAX_COMMAND_ID_BYTES))
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(DomainEvent::Ignored);
+    };
+    let Some(kind) = data.get("kind").and_then(Value::as_str) else {
+        return Ok(DomainEvent::Ignored);
+    };
+    let text = data
+        .get("text")
+        .and_then(Value::as_str)
+        .map(|raw| sanitize_multiline_text(raw, MAX_COMMAND_TEXT_BYTES))
+        .filter(|raw| !raw.is_empty());
+    let source_event_seq = data
+        .get("sourceEventSeq")
+        .and_then(Value::as_i64)
+        .filter(|seq| *seq >= 0);
+    let status = match kind {
+        "success" => HostCommandStatus::Success {
+            text,
+            source_event_seq,
+        },
+        "error" => HostCommandStatus::Error {
+            text: text.unwrap_or_default(),
+        },
+        _ => return Ok(DomainEvent::Ignored),
+    };
+    Ok(DomainEvent::CommandDone(CommandDoneEvent {
+        seq,
+        command_id,
+        status,
+    }))
 }
 
 fn parse_approval_asked(event: &Value) -> ClientResult<DomainEvent> {
@@ -3887,6 +4142,37 @@ fn sanitize_plain_text(text: &str, max_bytes: usize) -> String {
     normalized.truncate(boundary);
     normalized.push('…');
     normalized
+}
+
+fn sanitize_multiline_text(text: &str, max_bytes: usize) -> String {
+    let mut sanitized = String::new();
+    let mut chars = text.chars().peekable();
+    let mut truncated = false;
+    while let Some(ch) = chars.next() {
+        let normalized = match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                '\n'
+            }
+            '\n' | '\t' => ch,
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if sanitized.len() + normalized.len_utf8() > max_bytes {
+            truncated = true;
+            break;
+        }
+        sanitized.push(normalized);
+    }
+    if sanitized.trim().is_empty() {
+        return String::new();
+    }
+    if truncated {
+        sanitized.push('…');
+    }
+    sanitized
 }
 
 fn extract_standalone_tool_name(request: &Value) -> String {
@@ -7479,6 +7765,366 @@ mod tests {
         assert_eq!(
             future.standalone_approvals[0].approval_id,
             "audit:ask-future"
+        );
+    }
+
+    fn command_run_event(seq: i64, command_id: &str, name: &str, args: Option<&str>) -> Value {
+        let mut data = json!({
+            "commandId": command_id,
+            "name": name,
+            "source": { "kind": "user" },
+        });
+        if let Some(args) = args {
+            data["args"] = json!(args);
+        }
+        event(seq, "command/run", data)
+    }
+
+    fn command_done_event(
+        seq: i64,
+        command_id: &str,
+        kind: &str,
+        text: Option<&str>,
+        source_event_seq: Option<i64>,
+    ) -> Value {
+        let mut data = json!({
+            "commandId": command_id,
+            "kind": kind,
+        });
+        if let Some(text) = text {
+            data["text"] = json!(text);
+        }
+        if let Some(source_event_seq) = source_event_seq {
+            data["sourceEventSeq"] = json!(source_event_seq);
+        }
+        event(seq, "command/done", data)
+    }
+
+    #[test]
+    fn slash_command_run_and_done_project_independently_of_turns() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(
+                &[
+                    turn_start_at(1, 1),
+                    user(2, "user-1", "hello"),
+                    assistant_at(3, 1, 1, "assistant-1", "hi there"),
+                    turn_end_at(4, 1, "completed"),
+                ],
+                4,
+                Some("Session"),
+                false,
+                false,
+            ))
+            .unwrap();
+
+        // Live command/run starts in Running state without touching timeline items or turns.
+        reducer
+            .apply(&frame(command_run_event(
+                5,
+                "cmd-1",
+                "compact",
+                Some("keep 3"),
+            )))
+            .unwrap();
+        assert_eq!(
+            reducer.command_entries(),
+            vec![HostCommandEntry {
+                command_id: "cmd-1".to_owned(),
+                name: "compact".to_owned(),
+                args: Some("keep 3".to_owned()),
+                status: HostCommandStatus::Running,
+                run_seq: Some(5),
+                done_seq: None,
+                anchor_seq: 5,
+            }]
+        );
+
+        // Matching command/done updates the single entry in place and preserves anchor_seq = run_seq.
+        reducer
+            .apply(&frame(command_done_event(
+                6,
+                "cmd-1",
+                "success",
+                Some("Compacted history.\nRetained 3 turns."),
+                Some(6),
+            )))
+            .unwrap();
+
+        // Second command settles with an error.
+        reducer
+            .apply(&frame(command_run_event(7, "cmd-2", "unknown", None)))
+            .unwrap();
+        reducer
+            .apply(&frame(command_done_event(
+                8,
+                "cmd-2",
+                "error",
+                Some("Unknown command: /unknown"),
+                None,
+            )))
+            .unwrap();
+
+        assert_eq!(
+            reducer.command_entries(),
+            vec![
+                HostCommandEntry {
+                    command_id: "cmd-1".to_owned(),
+                    name: "compact".to_owned(),
+                    args: Some("keep 3".to_owned()),
+                    status: HostCommandStatus::Success {
+                        text: Some("Compacted history.\nRetained 3 turns.".to_owned()),
+                        source_event_seq: Some(6),
+                    },
+                    run_seq: Some(5),
+                    done_seq: Some(6),
+                    anchor_seq: 5,
+                },
+                HostCommandEntry {
+                    command_id: "cmd-2".to_owned(),
+                    name: "unknown".to_owned(),
+                    args: None,
+                    status: HostCommandStatus::Error {
+                        text: "Unknown command: /unknown".to_owned(),
+                    },
+                    run_seq: Some(7),
+                    done_seq: Some(8),
+                    anchor_seq: 7,
+                },
+            ]
+        );
+
+        let projection = reducer.projection();
+        assert_eq!(ids(&projection), ["user:user-1", "model:assistant-1"]);
+        assert_eq!(
+            projection.turns.as_ref(),
+            &[TurnSpan {
+                number: 1,
+                start: 0,
+                len: 2,
+            }]
+        );
+    }
+
+    #[test]
+    fn slash_command_older_page_backfills_window_split_done_entry() {
+        let mut reducer = reducer();
+        // Initial window starts mid-command: only `command/done` is in the snapshot.
+        reducer
+            .apply(&snapshot(
+                &[
+                    command_done_event(5, "cmd-split", "success", Some("Line 1\nLine 2"), Some(5)),
+                    turn_start_at(6, 2),
+                    user(7, "user-2", "after command"),
+                ],
+                7,
+                Some("Paged session"),
+                false,
+                true,
+            ))
+            .unwrap();
+
+        assert_eq!(
+            reducer.command_entries(),
+            vec![HostCommandEntry {
+                command_id: "cmd-split".to_owned(),
+                name: String::new(),
+                args: None,
+                status: HostCommandStatus::Success {
+                    text: Some("Line 1\nLine 2".to_owned()),
+                    source_event_seq: Some(5),
+                },
+                run_seq: None,
+                done_seq: Some(5),
+                anchor_seq: 5,
+            }]
+        );
+
+        // Older page brings an earlier complete command plus the matching `command/run` for `cmd-split`.
+        let summary = reducer
+            .apply_older_page(&history_page(
+                &[
+                    command_run_event(2, "cmd-earlier", "status", None),
+                    command_done_event(3, "cmd-earlier", "success", Some("OK"), None),
+                    command_run_event(4, "cmd-split", "compact", Some("--force")),
+                ],
+                7,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(summary.event_count, 3);
+        assert_eq!(summary.inserted_items, 0);
+
+        assert_eq!(
+            reducer.command_entries(),
+            vec![
+                HostCommandEntry {
+                    command_id: "cmd-earlier".to_owned(),
+                    name: "status".to_owned(),
+                    args: None,
+                    status: HostCommandStatus::Success {
+                        text: Some("OK".to_owned()),
+                        source_event_seq: None,
+                    },
+                    run_seq: Some(2),
+                    done_seq: Some(3),
+                    anchor_seq: 2,
+                },
+                HostCommandEntry {
+                    command_id: "cmd-split".to_owned(),
+                    name: "compact".to_owned(),
+                    args: Some("--force".to_owned()),
+                    status: HostCommandStatus::Success {
+                        text: Some("Line 1\nLine 2".to_owned()),
+                        source_event_seq: Some(5),
+                    },
+                    run_seq: Some(4),
+                    done_seq: Some(5),
+                    anchor_seq: 4,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn slash_command_replace_snapshot_rebuilds_cleanly() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(
+                &[
+                    command_run_event(1, "cmd-stale", "help", None),
+                    command_done_event(2, "cmd-stale", "success", Some("Old help"), None),
+                ],
+                2,
+                Some("Before reconnect"),
+                false,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(reducer.command_entries().len(), 1);
+        assert_eq!(reducer.command_entries()[0].command_id, "cmd-stale");
+
+        // Authoritative reconnect snapshot replaces the window; stale commands must not leak.
+        reducer
+            .apply(&snapshot(
+                &[
+                    command_run_event(10, "cmd-fresh", "model", Some("gpt-5")),
+                    command_done_event(11, "cmd-fresh", "success", Some("Switched model"), None),
+                ],
+                11,
+                Some("After reconnect"),
+                false,
+                false,
+            ))
+            .unwrap();
+
+        assert_eq!(
+            reducer.command_entries(),
+            vec![HostCommandEntry {
+                command_id: "cmd-fresh".to_owned(),
+                name: "model".to_owned(),
+                args: Some("gpt-5".to_owned()),
+                status: HostCommandStatus::Success {
+                    text: Some("Switched model".to_owned()),
+                    source_event_seq: None,
+                },
+                run_seq: Some(10),
+                done_seq: Some(11),
+                anchor_seq: 10,
+            }]
+        );
+    }
+
+    #[test]
+    fn slash_command_malformed_payloads_sanitization_and_eviction_stay_bounded() {
+        let mut reducer = reducer();
+        reducer
+            .apply(&snapshot(&[], -1, Some("Bounded"), true, false))
+            .unwrap();
+
+        // Malformed command payloads are ignored gracefully without failing the session.
+        let malformed = [
+            event(0, "command/run", json!({ "name": "compact" })),
+            event(
+                1,
+                "command/run",
+                json!({ "commandId": "   ", "name": "compact" }),
+            ),
+            event(
+                2,
+                "command/run",
+                json!({ "commandId": "cmd-bad", "name": "" }),
+            ),
+            event(3, "command/done", json!({ "commandId": "cmd-bad" })),
+            event(
+                4,
+                "command/done",
+                json!({ "commandId": "cmd-bad", "kind": "mystery" }),
+            ),
+            event(5, "command/done", json!("not-an-object")),
+        ];
+        for ev in malformed {
+            reducer.apply(&frame(ev)).unwrap();
+        }
+        assert_eq!(reducer.command_entries(), []);
+
+        // Control chars are stripped, CRLF normalized, newlines preserved, and oversized UTF-8 bounded.
+        let huge = format!("line1\r\n\x00\x1bline2\n{}", "你".repeat(6_000));
+        reducer
+            .apply(&frame(command_run_event(
+                6,
+                "cmd-sanitized",
+                "help\x07\nnow",
+                Some("  --all\t\x1b "),
+            )))
+            .unwrap();
+        reducer
+            .apply(&frame(command_done_event(
+                7,
+                "cmd-sanitized",
+                "success",
+                Some(&huge),
+                None,
+            )))
+            .unwrap();
+
+        let entries = reducer.command_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "help now");
+        assert_eq!(entries[0].args.as_deref(), Some("--all"));
+        let HostCommandStatus::Success {
+            text: Some(ref text),
+            ..
+        } = entries[0].status
+        else {
+            panic!("expected sanitized success text");
+        };
+        assert!(text.starts_with("line1\nline2\n"));
+        assert!(!text.contains('\r'));
+        assert!(!text.contains('\0'));
+        assert!(!text.contains('\x1b'));
+        assert!(text.ends_with('…'));
+        assert!(text.len() <= MAX_COMMAND_TEXT_BYTES + '…'.len_utf8());
+
+        // Exceeding MAX_TRACKED_COMMANDS evicts the oldest entries by anchor_seq.
+        for (seq, idx) in (8_i64..).zip(0..MAX_TRACKED_COMMANDS) {
+            let id = format!("cmd-{idx:03}");
+            reducer
+                .apply(&frame(command_run_event(seq, &id, "ping", None)))
+                .unwrap();
+        }
+        let bounded = reducer.command_entries();
+        assert_eq!(bounded.len(), MAX_TRACKED_COMMANDS);
+        assert!(
+            bounded
+                .iter()
+                .all(|entry| entry.command_id != "cmd-sanitized"),
+            "oldest entry should have been evicted"
+        );
+        assert_eq!(bounded[0].command_id, "cmd-000");
+        assert_eq!(
+            bounded[MAX_TRACKED_COMMANDS - 1].command_id,
+            format!("cmd-{:03}", MAX_TRACKED_COMMANDS - 1)
         );
     }
 }

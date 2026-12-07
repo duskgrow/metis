@@ -7,9 +7,12 @@
 //! accident: streams and the independent close signal always keep progress.
 
 use std::{
-    collections::HashMap,
-    fmt, io,
+    collections::{HashMap, VecDeque},
+    fmt,
+    future::Future,
+    io,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
         atomic::{AtomicU64, Ordering},
@@ -18,7 +21,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use serde_json::Value;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
+use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -29,10 +33,11 @@ pub use host_discovery::LocalHostRegistry;
 
 use crate::{
     client::{
-        ApprovalOutcome, ApprovalRequest, ClientError, ClientResult, ConfigurableProvider,
-        CredentialInfo, DiscoveredModel, DshClient, DshClientConfig, DshStream, HostEvent,
-        HostEvents, JobFollowFrame, JobFollowStream, JobKillOutcome, JobListFrame, JobListStream,
-        JobView, ModelCatalog, ModelDiscoveryRequest, ModelSelection, PermissionCatalog, Project,
+        ApprovalOutcome, ApprovalRequest, ClientError, ClientResult, CommandDescriptor,
+        CommandExecuteResponse, CommandSubmitAttachment, ConfigurableProvider, CredentialInfo,
+        DiscoveredModel, DshClient, DshClientConfig, DshStream, HostEvent, HostEvents,
+        JobFollowFrame, JobFollowStream, JobKillOutcome, JobListFrame, JobListStream, JobView,
+        ModelCatalog, ModelDiscoveryRequest, ModelSelection, PermissionCatalog, Project,
         PromptMode, QueueUpdateAction, SessionForkResult, SessionObserveProjectionsStream,
         SessionObserveStateStream, SessionProjectionUpdate, SessionProjections,
         SessionSearchResult, SessionStateSnapshot, SessionSummary, SettingsDescription,
@@ -1140,6 +1145,17 @@ impl LocalProjectClient {
         })
     }
 
+    /// List the effective slash-command descriptors for `session_id` (`commands/list`).
+    /// This is blocking; graphical callers run it on a background executor.
+    pub fn list_commands(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<CommandDescriptor>, HostConfigError> {
+        self.run_config_rpc("commands/list", None, None, async move |client| {
+            client.list_commands(session_id).await
+        })
+    }
+
     /// Connect a standalone [`DshClient`] against this Host's current auth endpoint.
     /// Intended for background sidebar stream workers (`workspace/follow`, `session/control`).
     pub async fn connect_client(&self) -> ClientResult<DshClient> {
@@ -1327,6 +1343,21 @@ pub enum TransportCommand {
     SelectModel { selection: ModelSelection },
     /// Switch the Session's active permission preset via `/permission <preset>` (`commands/execute`).
     SetPermissionPreset { request_id: u64, preset: String },
+    /// Re-fetch the active Session's slash-command descriptors via `commands/list`
+    /// and emit a fresh [`TransportEvent::CommandsCatalog`].
+    RefreshCommands,
+    /// Execute one slash-command line against this Session via `commands/execute`.
+    /// Runs concurrently with other unary RPCs so long-running handlers (such as
+    /// `/compact`) never block prompts, cancellations, approvals, or pagination.
+    ExecuteCommand {
+        request_id: u64,
+        line: String,
+        attachments: Vec<CommandSubmitAttachment>,
+    },
+    /// Cancel an in-flight or queued [`TransportCommand::ExecuteCommand`] by `request_id`.
+    /// Dropping the in-flight HTTP request closes the connection so the Host triggers
+    /// the handler's `AbortSignal`.
+    CancelCommand { request_id: u64 },
     /// Mutate a still-pending Host queue item (`edit`, `remove`, or `steer`) via `session/updateQueue`.
     UpdateQueue {
         item_id: String,
@@ -1447,6 +1478,16 @@ pub enum TransportEvent {
         request_id: u64,
         preset: String,
         result: ClientResult<()>,
+    },
+    /// Effective slash-command descriptors for the active Session from `commands/list`,
+    /// delivered on [`TransportCommand::RefreshCommands`].
+    CommandsCatalog(ClientResult<Vec<CommandDescriptor>>),
+    /// Completion (or cancellation / queue-full rejection) of a generic slash command
+    /// dispatched via [`TransportCommand::ExecuteCommand`].
+    CommandExecuted {
+        request_id: u64,
+        line: String,
+        result: ClientResult<CommandExecuteResponse>,
     },
     /// Host acknowledgment from `session/prompt`.
     PromptAccepted {
@@ -1671,6 +1712,47 @@ impl SessionTransport {
         validate_permission_preset(&preset)?;
         self.commands
             .try_send(TransportCommand::SetPermissionPreset { request_id, preset })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
+            })
+    }
+
+    /// Re-fetch the active Session's slash-command descriptors via `commands/list`
+    /// without reconnecting.
+    pub fn refresh_commands(&self) -> ClientResult<()> {
+        self.commands
+            .try_send(TransportCommand::RefreshCommands)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
+            })
+    }
+
+    /// Execute one slash-command line with optional submitted attachments via
+    /// `commands/execute` without blocking other transport commands.
+    pub fn execute_command(
+        &self,
+        request_id: u64,
+        line: impl Into<String>,
+        attachments: Vec<CommandSubmitAttachment>,
+    ) -> ClientResult<()> {
+        self.commands
+            .try_send(TransportCommand::ExecuteCommand {
+                request_id,
+                line: line.into(),
+                attachments,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
+                mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
+            })
+    }
+
+    /// Cancel an in-flight or queued [`SessionTransport::execute_command`] by `request_id`.
+    pub fn cancel_command(&self, request_id: u64) -> ClientResult<()> {
+        self.commands
+            .try_send(TransportCommand::CancelCommand { request_id })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => ClientError::CommandQueueFull,
                 mpsc::error::TrySendError::Closed(_) => ClientError::ConnectionClosed,
@@ -1990,6 +2072,16 @@ trait SessionCommands: Send + Sync + 'static {
         session_id: &str,
         preset: &str,
     ) -> impl std::future::Future<Output = ClientResult<()>> + Send;
+    fn list_commands(
+        &self,
+        session_id: &str,
+    ) -> impl std::future::Future<Output = ClientResult<Vec<CommandDescriptor>>> + Send;
+    fn execute_command(
+        &self,
+        session_id: &str,
+        line: &str,
+        attachments: &[CommandSubmitAttachment],
+    ) -> impl std::future::Future<Output = ClientResult<CommandExecuteResponse>> + Send;
     fn prompt(
         &self,
         session_id: &str,
@@ -2085,6 +2177,19 @@ impl SessionCommands for DshClient {
 
     async fn set_permission_preset(&self, session_id: &str, preset: &str) -> ClientResult<()> {
         DshClient::set_permission_preset(self, session_id, preset).await
+    }
+
+    async fn list_commands(&self, session_id: &str) -> ClientResult<Vec<CommandDescriptor>> {
+        DshClient::list_commands(self, session_id).await
+    }
+
+    async fn execute_command(
+        &self,
+        session_id: &str,
+        line: &str,
+        attachments: &[CommandSubmitAttachment],
+    ) -> ClientResult<CommandExecuteResponse> {
+        DshClient::execute_command_with_attachments(self, session_id, line, attachments).await
     }
 
     async fn prompt(
@@ -2247,6 +2352,13 @@ async fn close_with_reason(outbox: &Outbox, close: &mut watch::Receiver<bool>, e
         .await;
 }
 
+/// Maximum number of slash commands executing concurrently per Session transport.
+/// Additional queued requests wait in FIFO order and remain cancellable while queued.
+const MAX_INFLIGHT_SLASH_COMMANDS: usize = 8;
+/// Bounded FIFO capacity for combined slash-command signals (`Execute` + `Cancel`),
+/// preserving strict execution/cancellation ordering without an unbounded queue.
+const SLASH_SIGNAL_CAPACITY: usize = COMMAND_CAPACITY * 2;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct JobFollowState {
     generation: u64,
@@ -2258,6 +2370,51 @@ struct JobFollowTarget {
     job_id: String,
     follow_id: u64,
     from: Option<u64>,
+}
+
+enum SlashCommandSignal {
+    Execute {
+        request_id: u64,
+        line: String,
+        attachments: Vec<CommandSubmitAttachment>,
+    },
+    Cancel {
+        request_id: u64,
+    },
+}
+
+struct SlashCommandRequest {
+    request_id: u64,
+    line: String,
+    attachments: Vec<CommandSubmitAttachment>,
+}
+
+struct SlashCommandSettlement {
+    slot_token: u64,
+    request_id: u64,
+    line: String,
+    result: ClientResult<CommandExecuteResponse>,
+}
+
+struct PumpRouter {
+    rpc: mpsc::Sender<TransportCommand>,
+    refresh_catalog: watch::Sender<u64>,
+    refresh_commands: Option<watch::Sender<u64>>,
+    job_follow: watch::Sender<JobFollowState>,
+    slash_signals: Option<mpsc::Sender<SlashCommandSignal>>,
+}
+
+struct DirectSlashForwarders {
+    refresh_commands: watch::Sender<u64>,
+    slash_signals: mpsc::Sender<SlashCommandSignal>,
+}
+
+fn command_cancelled_error() -> ClientError {
+    ClientError::Remote {
+        code: "gateway/cancelled".to_owned(),
+        message: "slash command execution was cancelled".to_owned(),
+        details: json!({}),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2285,24 +2442,34 @@ async fn run(
     };
     let (rpc_sender, rpc_receiver) = mpsc::channel(COMMAND_CAPACITY);
     let (refresh_tx, refresh_rx) = watch::channel(0u64);
+    let (commands_refresh_tx, commands_refresh_rx) = watch::channel(0u64);
     let (job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
-    let worker = tokio::spawn(run_worker(
+    let (slash_tx, slash_rx) = mpsc::channel(SLASH_SIGNAL_CAPACITY);
+    let worker = tokio::spawn(run_worker_routed(
         opened.client,
         session_id.to_owned(),
         rpc_receiver,
         refresh_rx,
         host_refresh,
+        commands_refresh_rx,
         job_follow_rx,
+        slash_rx,
+        None,
         outbox.clone(),
         close.clone(),
     ));
-    let reason = pump(
+    let router = PumpRouter {
+        rpc: rpc_sender.clone(),
+        refresh_catalog: refresh_tx,
+        refresh_commands: Some(commands_refresh_tx),
+        job_follow: job_follow_tx,
+        slash_signals: Some(slash_tx),
+    };
+    let reason = pump_routed(
         opened.follow,
         opened.host_events,
         commands,
-        rpc_sender.clone(),
-        refresh_tx,
-        job_follow_tx,
+        router,
         outbox,
         &mut close,
     )
@@ -2315,14 +2482,33 @@ async fn run(
 
 /// Forward frames, events, and commands without ever awaiting an RPC: command
 /// execution lives only in the worker, by ownership.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 async fn pump<F: FrameStream, E: EventStream>(
-    mut follow: F,
-    mut host_events: Option<E>,
-    mut commands: mpsc::Receiver<TransportCommand>,
+    follow: F,
+    host_events: Option<E>,
+    commands: mpsc::Receiver<TransportCommand>,
     rpc_sender: mpsc::Sender<TransportCommand>,
     refresh_catalog: watch::Sender<u64>,
     job_follow: watch::Sender<JobFollowState>,
+    outbox: &Outbox,
+    close: &mut watch::Receiver<bool>,
+) -> Option<ClientError> {
+    let router = PumpRouter {
+        rpc: rpc_sender,
+        refresh_catalog,
+        refresh_commands: None,
+        job_follow,
+        slash_signals: None,
+    };
+    pump_routed(follow, host_events, commands, router, outbox, close).await
+}
+
+async fn pump_routed<F: FrameStream, E: EventStream>(
+    mut follow: F,
+    mut host_events: Option<E>,
+    mut commands: mpsc::Receiver<TransportCommand>,
+    router: PumpRouter,
     outbox: &Outbox,
     close: &mut watch::Receiver<bool>,
 ) -> Option<ClientError> {
@@ -2332,12 +2518,8 @@ async fn pump<F: FrameStream, E: EventStream>(
                 match command {
                     None => break None,
                     Some(command) => {
-                        if let Some(overflow) = route_pump_command(
-                            command,
-                            &rpc_sender,
-                            &refresh_catalog,
-                            &job_follow,
-                        ) && outbox.publish(overflow, close).await.is_err()
+                        if let Some(overflow) = route_pump_command_with_router(command, &router)
+                            && outbox.publish(overflow, close).await.is_err()
                         {
                             break None;
                         }
@@ -2380,18 +2562,108 @@ async fn pump<F: FrameStream, E: EventStream>(
     reason
 }
 
+#[cfg(test)]
 fn route_pump_command(
     command: TransportCommand,
     rpc_sender: &mpsc::Sender<TransportCommand>,
     refresh_catalog: &watch::Sender<u64>,
     job_follow: &watch::Sender<JobFollowState>,
 ) -> Option<TransportEvent> {
+    let router = PumpRouter {
+        rpc: rpc_sender.clone(),
+        refresh_catalog: refresh_catalog.clone(),
+        refresh_commands: None,
+        job_follow: job_follow.clone(),
+        slash_signals: None,
+    };
+    route_pump_command_with_router(command, &router)
+}
+
+fn try_send_slash_execute(
+    slash_sender: &mpsc::Sender<SlashCommandSignal>,
+    request_id: u64,
+    line: String,
+    attachments: Vec<CommandSubmitAttachment>,
+) -> Option<TransportEvent> {
+    let Err(full) = slash_sender.try_send(SlashCommandSignal::Execute {
+        request_id,
+        line,
+        attachments,
+    }) else {
+        return None;
+    };
+    match full.into_inner() {
+        SlashCommandSignal::Execute {
+            request_id, line, ..
+        } => Some(TransportEvent::CommandExecuted {
+            request_id,
+            line,
+            result: Err(ClientError::CommandQueueFull),
+        }),
+        SlashCommandSignal::Cancel { .. } => {
+            unreachable!("sent Execute signal into slash_signals")
+        }
+    }
+}
+
+fn route_pump_command_with_router(
+    command: TransportCommand,
+    router: &PumpRouter,
+) -> Option<TransportEvent> {
     match command {
         // Coalesce catalog refreshes directly into the watch channel so
         // they never wait behind slow RPCs or fail with CommandQueueFull.
         TransportCommand::RefreshModelCatalog => {
-            refresh_catalog.send_modify(|version| *version = version.wrapping_add(1));
+            router
+                .refresh_catalog
+                .send_modify(|version| *version = version.wrapping_add(1));
             None
+        }
+        TransportCommand::RefreshCommands => {
+            if let Some(refresh_commands) = &router.refresh_commands {
+                refresh_commands.send_modify(|version| *version = version.wrapping_add(1));
+                None
+            } else {
+                let Err(full) = router.rpc.try_send(TransportCommand::RefreshCommands) else {
+                    return None;
+                };
+                overflow_event_for_command(full.into_inner(), ClientError::CommandQueueFull)
+            }
+        }
+        // Route slash commands and cancellations through one bounded FIFO signal
+        // channel so long-running handlers (such as `/compact`) never block unary
+        // RPCs and a Cancel can never overtake an earlier Execute.
+        TransportCommand::ExecuteCommand {
+            request_id,
+            line,
+            attachments,
+        } => {
+            if let Some(slash_sender) = &router.slash_signals {
+                try_send_slash_execute(slash_sender, request_id, line, attachments)
+            } else {
+                let Err(full) = router.rpc.try_send(TransportCommand::ExecuteCommand {
+                    request_id,
+                    line,
+                    attachments,
+                }) else {
+                    return None;
+                };
+                overflow_event_for_command(full.into_inner(), ClientError::CommandQueueFull)
+            }
+        }
+        TransportCommand::CancelCommand { request_id } => {
+            if let Some(slash_sender) = &router.slash_signals {
+                let _ = slash_sender.try_send(SlashCommandSignal::Cancel { request_id });
+                None
+            } else {
+                let Err(full) = router
+                    .rpc
+                    .try_send(TransportCommand::CancelCommand { request_id })
+                else {
+                    return None;
+                };
+                overflow_event_for_command(full.into_inner(), ClientError::CommandQueueFull)
+            }
         }
         // Route job/follow stream switches independently of unary RPCs so
         // inspecting or collapsing a job never stalls behind a slow prompt/diff.
@@ -2400,7 +2672,7 @@ fn route_pump_command(
             follow_id,
             from,
         } => {
-            job_follow.send_modify(|state| {
+            router.job_follow.send_modify(|state| {
                 state.generation = state.generation.wrapping_add(1);
                 state.target = Some(JobFollowTarget {
                     job_id,
@@ -2411,7 +2683,7 @@ fn route_pump_command(
             None
         }
         TransportCommand::UnfollowJobOutput { job_id, follow_id } => {
-            job_follow.send_if_modified(|state| {
+            router.job_follow.send_if_modified(|state| {
                 if state.target.as_ref().is_some_and(|target| {
                     target.job_id == job_id && follow_id.is_none_or(|id| target.follow_id == id)
                 }) {
@@ -2425,7 +2697,7 @@ fn route_pump_command(
             None
         }
         other => {
-            let Err(full) = rpc_sender.try_send(other) else {
+            let Err(full) = router.rpc.try_send(other) else {
                 return None;
             };
             overflow_event_for_command(full.into_inner(), ClientError::CommandQueueFull)
@@ -2455,6 +2727,14 @@ fn overflow_event_for_command(
                 result: Err(error),
             })
         }
+        TransportCommand::ExecuteCommand {
+            request_id, line, ..
+        } => Some(TransportEvent::CommandExecuted {
+            request_id,
+            line,
+            result: Err(error),
+        }),
+        TransportCommand::CancelCommand { .. } | TransportCommand::RefreshCommands => None,
         TransportCommand::UpdateQueue { item_id, .. } => {
             Some(TransportEvent::QueueUpdateFailed { item_id, error })
         }
@@ -2509,8 +2789,10 @@ async fn shutdown_worker(
     let _ = worker.await;
 }
 
-/// Model discovery and background job observation run concurrently with unary
-/// commands so neither blocks prompts, approvals, questions, or Git diffs.
+/// Model discovery, slash-command execution, and background job observation run
+/// concurrently with unary commands so none blocks prompts, approvals, questions,
+/// or Git diffs.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 async fn run_worker<C: SessionCommands>(
     client: C,
@@ -2520,21 +2802,79 @@ async fn run_worker<C: SessionCommands>(
     host_refresh: Option<watch::Receiver<u64>>,
     job_follow: watch::Receiver<JobFollowState>,
     outbox: Outbox,
+    close: watch::Receiver<bool>,
+) {
+    let (commands_refresh_tx, commands_refresh_rx) = watch::channel(0u64);
+    let (slash_tx, slash_rx) = mpsc::channel(SLASH_SIGNAL_CAPACITY);
+    run_worker_routed(
+        client,
+        session_id,
+        commands,
+        local_refresh,
+        host_refresh,
+        commands_refresh_rx,
+        job_follow,
+        slash_rx,
+        Some(DirectSlashForwarders {
+            refresh_commands: commands_refresh_tx,
+            slash_signals: slash_tx,
+        }),
+        outbox,
+        close,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker_routed<C: SessionCommands>(
+    client: C,
+    session_id: String,
+    commands: mpsc::Receiver<TransportCommand>,
+    local_refresh: watch::Receiver<u64>,
+    host_refresh: Option<watch::Receiver<u64>>,
+    commands_refresh: watch::Receiver<u64>,
+    job_follow: watch::Receiver<JobFollowState>,
+    slash_signals: mpsc::Receiver<SlashCommandSignal>,
+    direct_slash_forwarders: Option<DirectSlashForwarders>,
+    outbox: Outbox,
     mut close: watch::Receiver<bool>,
 ) {
     let mut catalog_close = close.clone();
+    let mut commands_catalog_close = close.clone();
+    let mut slash_close = close.clone();
     let mut job_list_close = close.clone();
     let mut job_follow_close = close.clone();
     let mut state_observe_close = close.clone();
     let mut projections_observe_close = close.clone();
     {
-        let work = run_commands(&client, &session_id, commands, &outbox, &mut close);
+        let work = run_commands(
+            &client,
+            &session_id,
+            commands,
+            direct_slash_forwarders,
+            &outbox,
+            &mut close,
+        );
         let catalog = run_catalog_loop(
             &client,
             local_refresh,
             host_refresh,
             &outbox,
             &mut catalog_close,
+        );
+        let commands_catalog = run_commands_catalog_loop(
+            &client,
+            &session_id,
+            commands_refresh,
+            &outbox,
+            &mut commands_catalog_close,
+        );
+        let slash = run_slash_commands_loop(
+            &client,
+            &session_id,
+            slash_signals,
+            &outbox,
+            &mut slash_close,
         );
         let job_list = run_job_list_loop(&client, &session_id, &outbox, &mut job_list_close);
         let job_follow = run_job_follow_loop(
@@ -2555,6 +2895,8 @@ async fn run_worker<C: SessionCommands>(
         tokio::select! {
             () = work => {},
             () = catalog => {},
+            () = commands_catalog => {},
+            () = slash => {},
             () = job_list => {},
             () = job_follow => {},
             () = state_observe => {},
@@ -3032,10 +3374,279 @@ async fn run_catalog_loop<C: SessionCommands>(
     }
 }
 
+/// Fetches `commands/list` on demand whenever [`TransportCommand::RefreshCommands`]
+/// advances `commands_refresh`, superseding any stale in-flight read when a newer
+/// refresh arrives.
+async fn run_commands_catalog_loop<C: SessionCommands>(
+    client: &C,
+    session_id: &str,
+    mut commands_refresh: watch::Receiver<u64>,
+    outbox: &Outbox,
+    close: &mut watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            () = closed(close) => return,
+            changed = commands_refresh.changed() => {
+                if changed.is_err() {
+                    closed(close).await;
+                    return;
+                }
+            }
+        }
+        loop {
+            let version = *commands_refresh.borrow_and_update();
+            let fetch = client.list_commands(session_id);
+            tokio::pin!(fetch);
+            let result = tokio::select! {
+                biased;
+                () = closed(close) => return,
+                changed = commands_refresh.changed() => {
+                    if changed.is_err() {
+                        closed(close).await;
+                        return;
+                    }
+                    None
+                }
+                result = &mut fetch => Some(result),
+            };
+            let Some(result) = result else {
+                continue;
+            };
+            if *commands_refresh.borrow() != version {
+                continue;
+            }
+            if outbox
+                .publish(TransportEvent::CommandsCatalog(result), close)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            break;
+        }
+    }
+}
+
+type InFlightSlashFuture<'a> = Pin<Box<dyn Future<Output = SlashCommandSettlement> + Send + 'a>>;
+
+struct ActiveSlashCancel {
+    slot_token: u64,
+    cancel_tx: oneshot::Sender<()>,
+}
+
+struct SlashCommandPool<'a> {
+    inflight: FuturesUnordered<InFlightSlashFuture<'a>>,
+    cancel_handles: HashMap<u64, ActiveSlashCancel>,
+    queued: VecDeque<SlashCommandRequest>,
+    next_slot_token: u64,
+}
+
+impl<'a> SlashCommandPool<'a> {
+    fn new() -> Self {
+        Self {
+            inflight: FuturesUnordered::new(),
+            cancel_handles: HashMap::new(),
+            queued: VecDeque::new(),
+            next_slot_token: 1,
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.inflight.is_empty() && self.queued.is_empty()
+    }
+
+    fn allocate_slot_token(&mut self) -> u64 {
+        let token = self.next_slot_token;
+        self.next_slot_token = self.next_slot_token.wrapping_add(1);
+        token
+    }
+
+    fn start<C: SessionCommands>(
+        &mut self,
+        client: &'a C,
+        session_id: &'a str,
+        req: SlashCommandRequest,
+    ) {
+        let slot_token = self.allocate_slot_token();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        self.cancel_handles.insert(
+            req.request_id,
+            ActiveSlashCancel {
+                slot_token,
+                cancel_tx,
+            },
+        );
+        let request_id = req.request_id;
+        let line = req.line;
+        let attachments = req.attachments;
+        self.inflight.push(Box::pin(async move {
+            let result = tokio::select! {
+                biased;
+                _ = cancel_rx => Err(command_cancelled_error()),
+                result = client.execute_command(session_id, &line, &attachments) => result,
+            };
+            SlashCommandSettlement {
+                slot_token,
+                request_id,
+                line,
+                result,
+            }
+        }));
+    }
+
+    /// Removes the cancel handle only when `slot_token` matches, so an older
+    /// cancelled future settling after `request_id` reuse can never evict the
+    /// newer request's cancel handle.
+    fn finish_inflight(&mut self, request_id: u64, slot_token: u64) {
+        if self
+            .cancel_handles
+            .get(&request_id)
+            .is_some_and(|handle| handle.slot_token == slot_token)
+        {
+            self.cancel_handles.remove(&request_id);
+        }
+    }
+
+    fn enqueue<C: SessionCommands>(
+        &mut self,
+        client: &'a C,
+        session_id: &'a str,
+        req: SlashCommandRequest,
+    ) -> Option<TransportEvent> {
+        let duplicate = self.cancel_handles.contains_key(&req.request_id)
+            || self
+                .queued
+                .iter()
+                .any(|pending| pending.request_id == req.request_id);
+        if duplicate {
+            return Some(TransportEvent::CommandExecuted {
+                request_id: req.request_id,
+                line: req.line,
+                result: Err(ClientError::Protocol(
+                    "duplicate in-flight slash command request_id",
+                )),
+            });
+        }
+        if self.inflight.len() < MAX_INFLIGHT_SLASH_COMMANDS {
+            self.start(client, session_id, req);
+            None
+        } else if self.queued.len() < COMMAND_CAPACITY {
+            self.queued.push_back(req);
+            None
+        } else {
+            Some(TransportEvent::CommandExecuted {
+                request_id: req.request_id,
+                line: req.line,
+                result: Err(ClientError::CommandQueueFull),
+            })
+        }
+    }
+
+    fn promote_queued<C: SessionCommands>(&mut self, client: &'a C, session_id: &'a str) {
+        while self.inflight.len() < MAX_INFLIGHT_SLASH_COMMANDS {
+            let Some(next_req) = self.queued.pop_front() else {
+                break;
+            };
+            self.start(client, session_id, next_req);
+        }
+    }
+
+    fn cancel(&mut self, request_id: u64) -> Option<TransportEvent> {
+        if let Some(handle) = self.cancel_handles.remove(&request_id) {
+            let _ = handle.cancel_tx.send(());
+            return None;
+        }
+        let pos = self
+            .queued
+            .iter()
+            .position(|pending| pending.request_id == request_id)?;
+        let removed = self.queued.remove(pos)?;
+        Some(TransportEvent::CommandExecuted {
+            request_id: removed.request_id,
+            line: removed.line,
+            result: Err(command_cancelled_error()),
+        })
+    }
+}
+
+/// Executes slash commands (`commands/execute`) concurrently with `run_commands`
+/// so long-running handlers such as `/compact` never block prompts, cancellations,
+/// approvals, or pagination. Dropping an in-flight future on `CancelCommand` or
+/// transport close aborts the HTTP request so the Host triggers `AbortSignal`.
+async fn run_slash_commands_loop<C: SessionCommands>(
+    client: &C,
+    session_id: &str,
+    mut signals: mpsc::Receiver<SlashCommandSignal>,
+    outbox: &Outbox,
+    close: &mut watch::Receiver<bool>,
+) {
+    let mut pool = SlashCommandPool::new();
+    let mut signals_closed = false;
+
+    loop {
+        if signals_closed && pool.is_idle() {
+            closed(close).await;
+            return;
+        }
+
+        tokio::select! {
+            biased;
+            () = closed(close) => return,
+            Some(settlement) = pool.inflight.next(), if !pool.inflight.is_empty() => {
+                pool.finish_inflight(settlement.request_id, settlement.slot_token);
+                if outbox
+                    .publish(
+                        TransportEvent::CommandExecuted {
+                            request_id: settlement.request_id,
+                            line: settlement.line,
+                            result: settlement.result,
+                        },
+                        close,
+                    )
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                pool.promote_queued(client, session_id);
+            }
+            maybe_signal = signals.recv(), if !signals_closed => {
+                let Some(signal) = maybe_signal else {
+                    signals_closed = true;
+                    continue;
+                };
+                let immediate = match signal {
+                    SlashCommandSignal::Execute {
+                        request_id,
+                        line,
+                        attachments,
+                    } => pool.enqueue(
+                        client,
+                        session_id,
+                        SlashCommandRequest {
+                            request_id,
+                            line,
+                            attachments,
+                        },
+                    ),
+                    SlashCommandSignal::Cancel { request_id } => pool.cancel(request_id),
+                };
+                if let Some(event) = immediate
+                    && outbox.publish(event, close).await.is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 async fn run_commands<C: SessionCommands>(
     client: &C,
     session_id: &str,
     mut commands: mpsc::Receiver<TransportCommand>,
+    direct_slash_forwarders: Option<DirectSlashForwarders>,
     outbox: &Outbox,
     close: &mut watch::Receiver<bool>,
 ) {
@@ -3048,6 +3659,37 @@ async fn run_commands<C: SessionCommands>(
             break;
         };
         match command {
+            TransportCommand::RefreshCommands => {
+                if let Some(forwarders) = &direct_slash_forwarders {
+                    forwarders
+                        .refresh_commands
+                        .send_modify(|version| *version = version.wrapping_add(1));
+                }
+            }
+            TransportCommand::ExecuteCommand {
+                request_id,
+                line,
+                attachments,
+            } => {
+                if let Some(forwarders) = &direct_slash_forwarders
+                    && let Some(overflow) = try_send_slash_execute(
+                        &forwarders.slash_signals,
+                        request_id,
+                        line,
+                        attachments,
+                    )
+                    && outbox.publish(overflow, close).await.is_err()
+                {
+                    return;
+                }
+            }
+            TransportCommand::CancelCommand { request_id } => {
+                if let Some(forwarders) = &direct_slash_forwarders {
+                    let _ = forwarders
+                        .slash_signals
+                        .try_send(SlashCommandSignal::Cancel { request_id });
+                }
+            }
             TransportCommand::CancelAndClearQueue { item_ids } => {
                 if !execute_cancel_and_clear_queue(client, session_id, item_ids, outbox, close)
                     .await
@@ -3217,6 +3859,9 @@ async fn execute_command<C: SessionCommands>(
             None
         }
         TransportCommand::RefreshModelCatalog
+        | TransportCommand::RefreshCommands
+        | TransportCommand::ExecuteCommand { .. }
+        | TransportCommand::CancelCommand { .. }
         | TransportCommand::FollowJobOutput { .. }
         | TransportCommand::UnfollowJobOutput { .. }
         | TransportCommand::CancelAndClearQueue { .. } => None,
@@ -3512,6 +4157,24 @@ mod tests {
                 Ok(())
             };
             std::future::ready(result)
+        }
+
+        fn list_commands(
+            &self,
+            _session_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<Vec<CommandDescriptor>>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn execute_command(
+            &self,
+            _session_id: &str,
+            _line: &str,
+            _attachments: &[CommandSubmitAttachment],
+        ) -> impl std::future::Future<Output = ClientResult<CommandExecuteResponse>> + Send
+        {
+            std::future::ready(Ok(CommandExecuteResponse::NotMatched))
         }
 
         fn prompt(
@@ -4626,6 +5289,24 @@ mod tests {
             std::future::ready(Ok(()))
         }
 
+        fn list_commands(
+            &self,
+            _session_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<Vec<CommandDescriptor>>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn execute_command(
+            &self,
+            _session_id: &str,
+            _line: &str,
+            _attachments: &[CommandSubmitAttachment],
+        ) -> impl std::future::Future<Output = ClientResult<CommandExecuteResponse>> + Send
+        {
+            std::future::ready(Ok(CommandExecuteResponse::NotMatched))
+        }
+
         fn prompt(
             &self,
             _session_id: &str,
@@ -5266,6 +5947,24 @@ mod tests {
             _preset: &str,
         ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
             std::future::ready(Ok(()))
+        }
+
+        fn list_commands(
+            &self,
+            _session_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<Vec<CommandDescriptor>>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn execute_command(
+            &self,
+            _session_id: &str,
+            _line: &str,
+            _attachments: &[CommandSubmitAttachment],
+        ) -> impl std::future::Future<Output = ClientResult<CommandExecuteResponse>> + Send
+        {
+            std::future::ready(Ok(CommandExecuteResponse::NotMatched))
         }
 
         fn prompt(
@@ -5938,6 +6637,24 @@ mod tests {
             std::future::ready(Ok(()))
         }
 
+        fn list_commands(
+            &self,
+            _session_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<Vec<CommandDescriptor>>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn execute_command(
+            &self,
+            _session_id: &str,
+            _line: &str,
+            _attachments: &[CommandSubmitAttachment],
+        ) -> impl std::future::Future<Output = ClientResult<CommandExecuteResponse>> + Send
+        {
+            std::future::ready(Ok(CommandExecuteResponse::NotMatched))
+        }
+
         fn prompt(
             &self,
             _session_id: &str,
@@ -6361,6 +7078,24 @@ mod tests {
             _preset: &str,
         ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
             std::future::ready(Ok(()))
+        }
+
+        fn list_commands(
+            &self,
+            _session_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<Vec<CommandDescriptor>>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn execute_command(
+            &self,
+            _session_id: &str,
+            _line: &str,
+            _attachments: &[CommandSubmitAttachment],
+        ) -> impl std::future::Future<Output = ClientResult<CommandExecuteResponse>> + Send
+        {
+            std::future::ready(Ok(CommandExecuteResponse::NotMatched))
         }
 
         fn prompt(
@@ -6818,5 +7553,872 @@ mod tests {
                 result: Err(ClientError::CommandQueueFull),
             }) if preset == "workspace-write"
         ));
+    }
+
+    struct SlashTestCommands {
+        calls: Arc<Mutex<Vec<String>>>,
+        list_calls: Arc<Mutex<u32>>,
+        first_list_started: Arc<tokio::sync::Notify>,
+        first_list_gate: Option<Arc<tokio::sync::Notify>>,
+        slow_started: Arc<tokio::sync::Notify>,
+        slow_dropped: Arc<tokio::sync::Notify>,
+        slow_release: Arc<tokio::sync::Notify>,
+        hold_started_count: Arc<std::sync::atomic::AtomicUsize>,
+        hold_started: Arc<tokio::sync::Notify>,
+        hold_release: watch::Receiver<bool>,
+    }
+
+    struct DropNotify(Arc<tokio::sync::Notify>);
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    impl SlashTestCommands {
+        fn new(first_list_gate: Option<Arc<tokio::sync::Notify>>) -> Self {
+            let (_hold_tx, hold_release) = watch::channel(false);
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                list_calls: Arc::new(Mutex::new(0)),
+                first_list_started: Arc::new(tokio::sync::Notify::new()),
+                first_list_gate,
+                slow_started: Arc::new(tokio::sync::Notify::new()),
+                slow_dropped: Arc::new(tokio::sync::Notify::new()),
+                slow_release: Arc::new(tokio::sync::Notify::new()),
+                hold_started_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                hold_started: Arc::new(tokio::sync::Notify::new()),
+                hold_release,
+            }
+        }
+
+        fn with_hold_gate() -> (Self, watch::Sender<bool>) {
+            let (hold_tx, hold_release) = watch::channel(false);
+            let mut commands = Self::new(None);
+            commands.hold_release = hold_release;
+            (commands, hold_tx)
+        }
+    }
+
+    impl SessionCommands for SlashTestCommands {
+        type JobList = PendingJobList;
+        type JobFollow = PendingJobFollow;
+        type StateStream = PendingStateObserve;
+        type ProjectionsStream = PendingProjectionsObserve;
+
+        async fn model_catalog(&self) -> ClientResult<ModelCatalog> {
+            std::future::pending().await
+        }
+
+        async fn open_job_list(&self, _session_id: &str) -> ClientResult<PendingJobList> {
+            std::future::pending().await
+        }
+
+        async fn open_job_follow(
+            &self,
+            _session_id: Option<&str>,
+            _job_id: &str,
+            _from: Option<u64>,
+        ) -> ClientResult<PendingJobFollow> {
+            std::future::pending().await
+        }
+
+        async fn observe_state(&self, _session_id: &str) -> ClientResult<PendingStateObserve> {
+            std::future::pending().await
+        }
+
+        async fn session_projections(
+            &self,
+            _session_id: &str,
+        ) -> ClientResult<Option<SessionProjections>> {
+            std::future::pending().await
+        }
+
+        async fn observe_projections(
+            &self,
+            _session_id: &str,
+        ) -> ClientResult<PendingProjectionsObserve> {
+            std::future::pending().await
+        }
+
+        fn kill_job(
+            &self,
+            _session_id: &str,
+            _job_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<JobKillOutcome>> + Send {
+            std::future::ready(Ok(JobKillOutcome::NotFound))
+        }
+
+        fn select_model(
+            &self,
+            _session_id: &str,
+            selection: &ModelSelection,
+        ) -> impl std::future::Future<Output = ClientResult<ModelSelection>> + Send {
+            std::future::ready(Ok(selection.clone()))
+        }
+
+        fn set_permission_preset(
+            &self,
+            _session_id: &str,
+            preset: &str,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(format!("set-permission-preset:{preset}"));
+            std::future::ready(Ok(()))
+        }
+
+        async fn list_commands(&self, _session_id: &str) -> ClientResult<Vec<CommandDescriptor>> {
+            let call_num = {
+                let mut guard = self.list_calls.lock().expect("list calls");
+                *guard += 1;
+                *guard
+            };
+            if call_num == 1 {
+                self.first_list_started.notify_one();
+                if let Some(gate) = &self.first_list_gate {
+                    gate.notified().await;
+                }
+            }
+            Ok(vec![CommandDescriptor {
+                definition_id: Some("@deepseek-ai/dsh-command-compact".into()),
+                name: format!("cmd-{call_num}"),
+                description: format!("Catalog revision {call_num}"),
+                input: None,
+            }])
+        }
+
+        async fn execute_command(
+            &self,
+            _session_id: &str,
+            line: &str,
+            attachments: &[CommandSubmitAttachment],
+        ) -> ClientResult<CommandExecuteResponse> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(format!("exec:{line}:attachments={}", attachments.len()));
+            match line {
+                "/compact" => {
+                    let _drop_guard = DropNotify(Arc::clone(&self.slow_dropped));
+                    self.slow_started.notify_one();
+                    self.slow_release.notified().await;
+                    Ok(CommandExecuteResponse::Matched {
+                        command_id: "cmd-compact-1".into(),
+                        result: crate::client::CommandExecuteOutcome::Success {
+                            text: Some("compacted".into()),
+                            source_event_seq: Some(42),
+                        },
+                    })
+                }
+                held if held.starts_with("/hold") => {
+                    self.hold_started_count
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.hold_started.notify_waiters();
+                    let mut release = self.hold_release.clone();
+                    let _ = release.wait_for(|released| *released).await;
+                    Ok(CommandExecuteResponse::Matched {
+                        command_id: format!("cmd-{held}"),
+                        result: crate::client::CommandExecuteOutcome::Success {
+                            text: Some(format!("ok:{held}")),
+                            source_event_seq: None,
+                        },
+                    })
+                }
+                "/fail-remote" => Err(ClientError::Remote {
+                    code: "gateway/internal".into(),
+                    message: "boom".into(),
+                    details: json!({}),
+                }),
+                "/unknown" => Ok(CommandExecuteResponse::NotMatched),
+                _ => Ok(CommandExecuteResponse::Matched {
+                    command_id: "cmd-fast-1".into(),
+                    result: crate::client::CommandExecuteOutcome::Success {
+                        text: Some(format!("ok:{line}")),
+                        source_event_seq: None,
+                    },
+                }),
+            }
+        }
+
+        fn prompt(
+            &self,
+            _session_id: &str,
+            request_id: &str,
+            _text: &str,
+            mode: PromptMode,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(format!("prompt:{request_id}:{}", mode.as_str()));
+            std::future::ready(Ok(()))
+        }
+
+        fn update_queue(
+            &self,
+            _session_id: &str,
+            _item_id: &str,
+            _action: QueueUpdateAction,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn answer(
+            &self,
+            _request: &ApprovalRequest,
+            _outcome: ApprovalOutcome,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn answer_user_question(
+            &self,
+            _request: &UserQuestionRequest,
+            _outcome: &UserQuestionOutcome,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn cancel(
+            &self,
+            _session_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<()>> + Send {
+            self.calls.lock().expect("calls").push("cancel".to_owned());
+            std::future::ready(Ok(()))
+        }
+
+        fn git_diff(
+            &self,
+            _project_id: &str,
+        ) -> impl std::future::Future<Output = ClientResult<String>> + Send {
+            std::future::ready(Ok(String::new()))
+        }
+
+        fn session_page(
+            &self,
+            _session_id: &str,
+            _through_seq: i64,
+            _before_seq: Option<i64>,
+        ) -> impl std::future::Future<Output = ClientResult<Value>> + Send {
+            std::future::ready(Ok(json!({ "events": [] })))
+        }
+
+        fn close(self) -> impl std::future::Future<Output = ()> + Send {
+            std::future::ready(())
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn slash_command_executes_non_blocking_correlates_results_and_cancels_in_flight() {
+        let commands = SlashTestCommands::new(None);
+        let calls = Arc::clone(&commands.calls);
+        let slow_started = Arc::clone(&commands.slow_started);
+        let slow_dropped = Arc::clone(&commands.slow_dropped);
+
+        let (command_sender, command_receiver) = mpsc::channel(16);
+        let (rpc_sender, rpc_receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let (refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (commands_refresh_tx, commands_refresh_rx) = watch::channel(0u64);
+        let (job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
+        let (slash_tx, slash_rx) = mpsc::channel(SLASH_SIGNAL_CAPACITY);
+        let (outbox, mut events, _wake) = outbox_channels(32);
+        let (close_sender, close) = watch::channel(false);
+
+        let worker = tokio::spawn(run_worker_routed(
+            commands,
+            "session-1".to_owned(),
+            rpc_receiver,
+            refresh_rx,
+            None,
+            commands_refresh_rx,
+            job_follow_rx,
+            slash_rx,
+            None,
+            outbox.clone(),
+            close.clone(),
+        ));
+        let router = PumpRouter {
+            rpc: rpc_sender.clone(),
+            refresh_catalog: refresh_tx,
+            refresh_commands: Some(commands_refresh_tx),
+            job_follow: job_follow_tx,
+            slash_signals: Some(slash_tx),
+        };
+        let mut pump_close = close.clone();
+        let pump_outbox = outbox.clone();
+        let pump_task = tokio::spawn(async move {
+            pump_routed(
+                FakeFrames {
+                    frames: VecDeque::new(),
+                },
+                None::<HostEvents>,
+                command_receiver,
+                router,
+                &pump_outbox,
+                &mut pump_close,
+            )
+            .await
+        });
+
+        // 1. Start a long-running `/compact` command.
+        command_sender
+            .send(TransportCommand::ExecuteCommand {
+                request_id: 10,
+                line: "/compact".to_owned(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send slow /compact");
+        tokio::time::timeout(Duration::from_secs(2), slow_started.notified())
+            .await
+            .expect("/compact started in background");
+
+        // 2. While `/compact` is still in-flight, Prompt, SetPermissionPreset, and
+        //    other ExecuteCommands (with attachments & errors) MUST all progress immediately.
+        command_sender
+            .send(TransportCommand::Prompt {
+                request_id: "p-1".to_owned(),
+                text: "hello".to_owned(),
+                mode: PromptMode::Queue,
+            })
+            .await
+            .expect("send prompt while compacting");
+        command_sender
+            .send(TransportCommand::SetPermissionPreset {
+                request_id: 11,
+                preset: "read-only".to_owned(),
+            })
+            .await
+            .expect("send preset while compacting");
+        command_sender
+            .send(TransportCommand::ExecuteCommand {
+                request_id: 12,
+                line: "/goal ship".to_owned(),
+                attachments: vec![CommandSubmitAttachment::File {
+                    receipt_id: "rcpt-1".into(),
+                }],
+            })
+            .await
+            .expect("send concurrent fast command");
+        command_sender
+            .send(TransportCommand::ExecuteCommand {
+                request_id: 13,
+                line: "/fail-remote".to_owned(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send failing command");
+        command_sender
+            .send(TransportCommand::ExecuteCommand {
+                request_id: 14,
+                line: "/unknown".to_owned(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send unmatched command");
+
+        let mut saw_prompt = false;
+        let mut saw_preset = false;
+        let mut saw_goal = false;
+        let mut saw_fail = false;
+        let mut saw_unknown = false;
+        while !(saw_prompt && saw_preset && saw_goal && saw_fail && saw_unknown) {
+            let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .expect("concurrent event within deadline")
+                .expect("event stream open");
+            match event {
+                TransportEvent::PromptAccepted { request_id } if request_id == "p-1" => {
+                    saw_prompt = true;
+                }
+                TransportEvent::PermissionPresetResult {
+                    request_id: 11,
+                    preset,
+                    result: Ok(()),
+                } if preset == "read-only" => {
+                    saw_preset = true;
+                }
+                TransportEvent::CommandExecuted {
+                    request_id: 12,
+                    line,
+                    result:
+                        Ok(CommandExecuteResponse::Matched {
+                            command_id,
+                            result:
+                                crate::client::CommandExecuteOutcome::Success {
+                                    text: Some(text),
+                                    source_event_seq: None,
+                                },
+                        }),
+                } if line == "/goal ship"
+                    && command_id == "cmd-fast-1"
+                    && text == "ok:/goal ship" =>
+                {
+                    saw_goal = true;
+                }
+                TransportEvent::CommandExecuted {
+                    request_id: 13,
+                    line,
+                    result: Err(ClientError::Remote { code, .. }),
+                } if line == "/fail-remote" && code == "gateway/internal" => {
+                    saw_fail = true;
+                }
+                TransportEvent::CommandExecuted {
+                    request_id: 14,
+                    line,
+                    result: Ok(CommandExecuteResponse::NotMatched),
+                } if line == "/unknown" => {
+                    saw_unknown = true;
+                }
+                other => panic!("unexpected event while /compact is in-flight: {other:?}"),
+            }
+        }
+
+        // 3. Cancel the still-in-flight `/compact`: drops its future and emits cancelled settlement.
+        command_sender
+            .send(TransportCommand::CancelCommand { request_id: 10 })
+            .await
+            .expect("send CancelCommand");
+        tokio::time::timeout(Duration::from_secs(2), slow_dropped.notified())
+            .await
+            .expect("in-flight /compact future must be dropped on CancelCommand");
+        let cancelled = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("cancelled CommandExecuted within deadline")
+            .expect("event stream open");
+        assert!(matches!(
+            cancelled,
+            TransportEvent::CommandExecuted {
+                request_id: 10,
+                ref line,
+                result: Err(ref error),
+            } if line == "/compact" && error.is_cancelled()
+        ));
+
+        // 4. Verify attachments count was forwarded to `execute_command`.
+        let recorded = calls.lock().expect("calls").clone();
+        assert!(recorded.contains(&"exec:/goal ship:attachments=1".to_owned()));
+        assert!(recorded.contains(&"prompt:p-1:queue".to_owned()));
+        assert!(recorded.contains(&"set-permission-preset:read-only".to_owned()));
+
+        let _ = close_sender.send(true);
+        drop(command_sender);
+        let _ = pump_task.await;
+        shutdown_worker(worker, rpc_sender).await;
+    }
+
+    #[tokio::test]
+    async fn slash_command_refresh_coalesces_and_supersedes_stale_list() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let commands = SlashTestCommands::new(Some(Arc::clone(&gate)));
+        let first_started = Arc::clone(&commands.first_list_started);
+
+        let (command_sender, command_receiver) = mpsc::channel(8);
+        let (_refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (_job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
+        let (outbox, mut events, _wake) = outbox_channels(8);
+        let (close_sender, close) = watch::channel(false);
+
+        let worker = tokio::spawn(run_worker(
+            commands,
+            "session-1".to_owned(),
+            command_receiver,
+            refresh_rx,
+            None,
+            job_follow_rx,
+            outbox,
+            close,
+        ));
+
+        // No unsolicited CommandsCatalog is emitted until RefreshCommands is requested.
+        tokio::task::yield_now().await;
+        assert!(events.try_recv().is_err());
+
+        command_sender
+            .send(TransportCommand::RefreshCommands)
+            .await
+            .expect("send first RefreshCommands");
+        tokio::time::timeout(Duration::from_secs(2), first_started.notified())
+            .await
+            .expect("first list_commands started");
+
+        // Trigger a second refresh while the first is still pending: the first must be superseded.
+        command_sender
+            .send(TransportCommand::RefreshCommands)
+            .await
+            .expect("send second RefreshCommands");
+
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("CommandsCatalog within deadline")
+            .expect("event open");
+        match event {
+            TransportEvent::CommandsCatalog(Ok(descriptors)) => {
+                assert_eq!(descriptors.len(), 1);
+                assert_eq!(descriptors[0].name, "cmd-2");
+            }
+            other => panic!("expected superseded CommandsCatalog(cmd-2), got {other:?}"),
+        }
+
+        let _ = close_sender.send(true);
+        drop(command_sender);
+        worker.await.expect("worker finishes");
+    }
+
+    #[test]
+    fn slash_command_overflow_correlates_request_id_and_line() {
+        let (rpc_sender, _rpc_receiver) = mpsc::channel(1);
+        let (refresh_tx, _refresh_rx) = watch::channel(0u64);
+        let (commands_refresh_tx, _commands_refresh_rx) = watch::channel(0u64);
+        let (job_follow_tx, _job_follow_rx) = watch::channel(JobFollowState::default());
+        let (full_slash_sender, _slash_receiver) = mpsc::channel(1);
+        full_slash_sender
+            .try_send(SlashCommandSignal::Execute {
+                request_id: 1,
+                line: "/compact".to_owned(),
+                attachments: Vec::new(),
+            })
+            .expect("fill bounded slash channel");
+
+        let router = PumpRouter {
+            rpc: rpc_sender.clone(),
+            refresh_catalog: refresh_tx.clone(),
+            refresh_commands: Some(commands_refresh_tx.clone()),
+            job_follow: job_follow_tx.clone(),
+            slash_signals: Some(full_slash_sender),
+        };
+
+        let overflow = route_pump_command_with_router(
+            TransportCommand::ExecuteCommand {
+                request_id: 9,
+                line: "/goal ship".to_owned(),
+                attachments: Vec::new(),
+            },
+            &router,
+        );
+        assert!(matches!(
+            overflow,
+            Some(TransportEvent::CommandExecuted {
+                request_id: 9,
+                line,
+                result: Err(ClientError::CommandQueueFull),
+            }) if line == "/goal ship"
+        ));
+
+        // CancelCommand on a saturated signal channel returns None without panicking.
+        assert!(
+            route_pump_command_with_router(
+                TransportCommand::CancelCommand { request_id: 1 },
+                &router
+            )
+            .is_none()
+        );
+
+        // Execute followed by Cancel share a single FIFO channel so Cancel never overtakes Execute.
+        let (fifo_sender, mut fifo_receiver) = mpsc::channel(2);
+        let fifo_router = PumpRouter {
+            rpc: rpc_sender,
+            refresh_catalog: refresh_tx,
+            refresh_commands: Some(commands_refresh_tx),
+            job_follow: job_follow_tx,
+            slash_signals: Some(fifo_sender),
+        };
+        assert!(
+            route_pump_command_with_router(
+                TransportCommand::ExecuteCommand {
+                    request_id: 1,
+                    line: "/compact".to_owned(),
+                    attachments: Vec::new(),
+                },
+                &fifo_router,
+            )
+            .is_none()
+        );
+        assert!(
+            route_pump_command_with_router(
+                TransportCommand::CancelCommand { request_id: 1 },
+                &fifo_router,
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            fifo_receiver.try_recv(),
+            Ok(SlashCommandSignal::Execute { request_id: 1, .. })
+        ));
+        assert!(matches!(
+            fifo_receiver.try_recv(),
+            Ok(SlashCommandSignal::Cancel { request_id: 1 })
+        ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn slash_command_full_queue_overflow_and_fifo_cancel_never_executes_cancelled_request() {
+        let (commands, hold_release) = SlashTestCommands::with_hold_gate();
+        let calls = Arc::clone(&commands.calls);
+        let hold_started_count = Arc::clone(&commands.hold_started_count);
+        let hold_started = Arc::clone(&commands.hold_started);
+
+        let (command_sender, command_receiver) = mpsc::channel(64);
+        let (rpc_sender, rpc_receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let (refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (commands_refresh_tx, commands_refresh_rx) = watch::channel(0u64);
+        let (job_follow_tx, job_follow_rx) = watch::channel(JobFollowState::default());
+        let (slash_tx, slash_rx) = mpsc::channel(SLASH_SIGNAL_CAPACITY);
+        let (outbox, mut events, _wake) = outbox_channels(64);
+        let (close_sender, close) = watch::channel(false);
+
+        let worker = tokio::spawn(run_worker_routed(
+            commands,
+            "session-1".to_owned(),
+            rpc_receiver,
+            refresh_rx,
+            None,
+            commands_refresh_rx,
+            job_follow_rx,
+            slash_rx,
+            None,
+            outbox.clone(),
+            close.clone(),
+        ));
+        let router = PumpRouter {
+            rpc: rpc_sender.clone(),
+            refresh_catalog: refresh_tx,
+            refresh_commands: Some(commands_refresh_tx),
+            job_follow: job_follow_tx,
+            slash_signals: Some(slash_tx),
+        };
+        let mut pump_close = close.clone();
+        let pump_outbox = outbox.clone();
+        let pump_task = tokio::spawn(async move {
+            pump_routed(
+                FakeFrames {
+                    frames: VecDeque::new(),
+                },
+                None::<HostEvents>,
+                command_receiver,
+                router,
+                &pump_outbox,
+                &mut pump_close,
+            )
+            .await
+        });
+
+        // 1. Fill all MAX_INFLIGHT_SLASH_COMMANDS slots with held commands.
+        for idx in 1..=(MAX_INFLIGHT_SLASH_COMMANDS as u64) {
+            command_sender
+                .send(TransportCommand::ExecuteCommand {
+                    request_id: idx,
+                    line: format!("/hold-{idx}"),
+                    attachments: Vec::new(),
+                })
+                .await
+                .expect("send held command");
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = hold_started.notified();
+                if hold_started_count.load(std::sync::atomic::Ordering::SeqCst)
+                    >= MAX_INFLIGHT_SLASH_COMMANDS
+                {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("all inflight slash slots started");
+
+        // 2. Fill all COMMAND_CAPACITY queued slots while inflight slots remain busy.
+        let queued_start = MAX_INFLIGHT_SLASH_COMMANDS as u64 + 1;
+        let queued_end = (MAX_INFLIGHT_SLASH_COMMANDS + COMMAND_CAPACITY) as u64;
+        for idx in queued_start..=queued_end {
+            command_sender
+                .send(TransportCommand::ExecuteCommand {
+                    request_id: idx,
+                    line: format!("/queued-{idx}"),
+                    attachments: Vec::new(),
+                })
+                .await
+                .expect("send queued command");
+        }
+
+        // 3. Overflow request beyond inflight + queued immediately reports CommandQueueFull
+        //    with correlated request_id/line without stalling the signal channel.
+        let overflow_id = queued_end + 1;
+        command_sender
+            .send(TransportCommand::ExecuteCommand {
+                request_id: overflow_id,
+                line: "/overflow-request".to_owned(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send overflow command");
+        let overflow_event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("overflow event within deadline")
+            .expect("event stream open");
+        assert!(matches!(
+            overflow_event,
+            TransportEvent::CommandExecuted {
+                request_id,
+                ref line,
+                result: Err(ClientError::CommandQueueFull),
+            } if request_id == overflow_id && line == "/overflow-request"
+        ));
+
+        // 4. Cancel the last queued request while inflight is still full; it settles immediately.
+        command_sender
+            .send(TransportCommand::CancelCommand {
+                request_id: queued_end,
+            })
+            .await
+            .expect("cancel queued request");
+        let cancelled_queued = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("cancelled queued event within deadline")
+            .expect("event stream open");
+        assert!(matches!(
+            cancelled_queued,
+            TransportEvent::CommandExecuted {
+                request_id,
+                ref line,
+                result: Err(ref error),
+            } if request_id == queued_end
+                && line == &format!("/queued-{queued_end}")
+                && error.is_cancelled()
+        ));
+
+        // 5. Enqueue + immediately cancel a trailing request in back-to-back FIFO order:
+        //    Cancel never overtakes Execute, and the cancelled request never executes.
+        let trailing_id = overflow_id + 1;
+        command_sender
+            .send(TransportCommand::ExecuteCommand {
+                request_id: trailing_id,
+                line: "/trailing-cancelled".to_owned(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send trailing execute");
+        command_sender
+            .send(TransportCommand::CancelCommand {
+                request_id: trailing_id,
+            })
+            .await
+            .expect("send trailing cancel");
+        let cancelled_trailing = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("cancelled trailing event within deadline")
+            .expect("event stream open");
+        assert!(matches!(
+            cancelled_trailing,
+            TransportEvent::CommandExecuted {
+                request_id,
+                ref line,
+                result: Err(ref error),
+            } if request_id == trailing_id
+                && line == "/trailing-cancelled"
+                && error.is_cancelled()
+        ));
+
+        // 6. Release held commands and drain the remaining 8 inflight + 15 queued completions.
+        let _ = hold_release.send(true);
+        let expected_remaining = MAX_INFLIGHT_SLASH_COMMANDS + COMMAND_CAPACITY - 1;
+        let mut completed_ids = Vec::with_capacity(expected_remaining);
+        for _ in 0..expected_remaining {
+            let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .expect("remaining completion within deadline")
+                .expect("event stream open");
+            match event {
+                TransportEvent::CommandExecuted {
+                    request_id,
+                    result: Ok(CommandExecuteResponse::Matched { .. }),
+                    ..
+                } => completed_ids.push(request_id),
+                other => panic!("expected successful completion, got {other:?}"),
+            }
+        }
+        completed_ids.sort_unstable();
+        let expected_ids: Vec<u64> = (1..queued_end).collect();
+        assert_eq!(completed_ids, expected_ids);
+
+        let recorded = calls.lock().expect("calls").clone();
+        assert!(
+            recorded.iter().all(|call| {
+                !call.contains("/overflow-request")
+                    && !call.contains(&format!("/queued-{queued_end}"))
+                    && !call.contains("/trailing-cancelled")
+            }),
+            "overflowed and cancelled queued requests must never execute: {recorded:?}"
+        );
+
+        let _ = close_sender.send(true);
+        drop(command_sender);
+        let _ = pump_task.await;
+        shutdown_worker(worker, rpc_sender).await;
+
+        // 7. Reusing a request_id between cancel(id) and old-future settlement never
+        //    evicts the newer request's cancel handle (protected by monotonic slot_token).
+        let (reuse_client, _reuse_hold_tx) = SlashTestCommands::with_hold_gate();
+        let mut pool = SlashCommandPool::new();
+        assert!(
+            pool.enqueue(
+                &reuse_client,
+                "session-reuse",
+                SlashCommandRequest {
+                    request_id: 100,
+                    line: "/hold-old".to_owned(),
+                    attachments: Vec::new(),
+                },
+            )
+            .is_none()
+        );
+        assert!(pool.cancel(100).is_none());
+        assert!(
+            pool.enqueue(
+                &reuse_client,
+                "session-reuse",
+                SlashCommandRequest {
+                    request_id: 100,
+                    line: "/hold-new".to_owned(),
+                    attachments: Vec::new(),
+                },
+            )
+            .is_none()
+        );
+
+        let old_settled = tokio::time::timeout(Duration::from_secs(2), pool.inflight.next())
+            .await
+            .expect("old cancelled future settles")
+            .expect("inflight has old future");
+        assert_eq!(old_settled.request_id, 100);
+        assert_eq!(old_settled.line, "/hold-old");
+        assert!(
+            old_settled
+                .result
+                .as_ref()
+                .is_err_and(ClientError::is_cancelled)
+        );
+        pool.finish_inflight(old_settled.request_id, old_settled.slot_token);
+
+        assert!(pool.cancel(100).is_none());
+        let new_settled = tokio::time::timeout(Duration::from_secs(2), pool.inflight.next())
+            .await
+            .expect("reused request_id remains cancellable after old settlement")
+            .expect("inflight has new future");
+        assert_eq!(new_settled.request_id, 100);
+        assert_eq!(new_settled.line, "/hold-new");
+        assert!(
+            new_settled
+                .result
+                .as_ref()
+                .is_err_and(ClientError::is_cancelled)
+        );
+        pool.finish_inflight(new_settled.request_id, new_settled.slot_token);
+        assert!(pool.is_idle());
     }
 }

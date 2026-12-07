@@ -11,9 +11,10 @@ use std::{
 
 use metis::{
     client::{
-        ApprovalOutcome, ApprovalRequest, ClientError, DshClientConfig, HostEvent, ModelRoute,
-        ModelSelection, PERMISSION_PRESET_CUSTOM, PermissionSelection, PromptMode,
-        SessionProjections, parse_permission_selection,
+        ApprovalOutcome, ApprovalRequest, ClientError, CommandDescriptor, CommandExecuteOutcome,
+        CommandExecuteResponse, DshClientConfig, HostEvent, ModelRoute, ModelSelection,
+        PERMISSION_PRESET_CUSTOM, PermissionSelection, PromptMode, SessionProjections,
+        parse_permission_selection,
     },
     runtime::DshSupervisor,
     session_transport::{
@@ -1095,4 +1096,294 @@ fn real_host_permission_presets_catalog_switch_and_cross_client_sync() {
         .local
         .shutdown()
         .expect("stop permission presets test Host");
+}
+
+fn find_command<'a>(commands: &'a [CommandDescriptor], name: &str) -> &'a CommandDescriptor {
+    commands
+        .iter()
+        .find(|descriptor| descriptor.name == name)
+        .unwrap_or_else(|| panic!("expected built-in command `{name}` in {commands:?}"))
+}
+
+fn assert_builtin_command_descriptors(commands: &[CommandDescriptor]) {
+    let compact = find_command(commands, "compact");
+    assert_eq!(
+        compact.definition_id.as_deref(),
+        Some("@deepseek-ai/dsh-command-compact")
+    );
+    assert_ne!(compact.description, "");
+    assert!(!compact.accepts_attachments());
+
+    let feedback = find_command(commands, "feedback");
+    assert_eq!(
+        feedback.definition_id.as_deref(),
+        Some("@deepseek-ai/dsh-command-feedback")
+    );
+    assert_eq!(
+        feedback.input.as_ref().map(|input| input.hint.as_str()),
+        Some("<text>")
+    );
+    assert!(!feedback.accepts_attachments());
+
+    let goal = find_command(commands, "goal");
+    assert_eq!(
+        goal.definition_id.as_deref(),
+        Some("@deepseek-ai/dsh-command-goal")
+    );
+    assert!(
+        goal.input
+            .as_ref()
+            .is_some_and(|input| !input.hint.is_empty() && input.attachments),
+        "expected /goal to advertise input hint and attachments=true: {goal:?}"
+    );
+    assert!(goal.accepts_attachments());
+
+    let permission = find_command(commands, "permission");
+    assert_eq!(
+        permission.definition_id.as_deref(),
+        Some("@deepseek-ai/dsh-permission-presets")
+    );
+    assert_eq!(
+        permission.input.as_ref().map(|input| input.hint.as_str()),
+        Some("<preset>")
+    );
+    assert!(!permission.accepts_attachments());
+
+    let plan = find_command(commands, "plan");
+    assert_eq!(
+        plan.definition_id.as_deref(),
+        Some("@deepseek-ai/dsh-plan-mode")
+    );
+    assert!(
+        plan.input
+            .as_ref()
+            .is_some_and(|input| !input.hint.is_empty() && input.attachments),
+        "expected /plan to advertise input hint and attachments=true: {plan:?}"
+    );
+    assert!(plan.accepts_attachments());
+}
+
+fn collect_follow_events(frame: &Value, into: &mut Vec<Value>) {
+    match frame.get("type").and_then(Value::as_str) {
+        Some("event") => {
+            if let Some(event) = frame.get("event") {
+                into.push(event.clone());
+            }
+        }
+        Some("events") => {
+            if let Some(events) = frame.get("events").and_then(Value::as_array) {
+                into.extend(events.iter().cloned());
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn real_host_slash_command_list_execute_and_follow_events() {
+    let directory = TestDirectory::new("slash-command-transport");
+    let mut fixture = start_transport(directory, false);
+    let session_id = fixture.local.session_id().to_owned();
+    let project_client = fixture.local.project_client();
+
+    expect_connected(&mut fixture);
+    next_follow_frame(
+        &mut fixture.events,
+        fixture.transport.wake(),
+        |frame| frame.get("type").and_then(Value::as_str) == Some("snapshot"),
+        "opening follow snapshot",
+    );
+
+    // 1. Unary `LocalProjectClient::list_commands` against real Host.
+    let unary_commands = project_client
+        .list_commands(&session_id)
+        .expect("list_commands against real Host");
+    assert_builtin_command_descriptors(&unary_commands);
+
+    // 2. Transport `RefreshCommands` emits `TransportEvent::CommandsCatalog` matching unary list.
+    fixture
+        .transport
+        .refresh_commands()
+        .expect("enqueue RefreshCommands");
+    let deadline = Instant::now() + WAIT;
+    let transport_commands = loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for CommandsCatalog"
+        );
+        match next_event(
+            &mut fixture.events,
+            fixture.transport.wake(),
+            "CommandsCatalog",
+        ) {
+            TransportEvent::CommandsCatalog(Ok(commands)) => break commands,
+            TransportEvent::CommandsCatalog(Err(error)) => {
+                panic!("CommandsCatalog failed on real Host: {error}");
+            }
+            TransportEvent::Closed { reason } => {
+                panic!("transport closed while waiting for CommandsCatalog: {reason:?}");
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(transport_commands, unary_commands);
+
+    // 3. Execute `/permission` (valid query), `/permission invalid-nonexistent` (handler error),
+    //    and `/nonexistent-cmd` (unmatched), and collect both `CommandExecuted` receipts and
+    //    durable `command/run` + `command/done` events from `session/follow`.
+    fixture
+        .transport
+        .execute_command(1, "/permission", Vec::new())
+        .expect("enqueue /permission");
+    fixture
+        .transport
+        .execute_command(2, "/permission invalid-nonexistent", Vec::new())
+        .expect("enqueue /permission invalid-nonexistent");
+    fixture
+        .transport
+        .execute_command(3, "/nonexistent-cmd", Vec::new())
+        .expect("enqueue /nonexistent-cmd");
+
+    let mut query_command_id: Option<String> = None;
+    let mut error_command_id: Option<String> = None;
+    let mut saw_not_matched = false;
+    let mut follow_events: Vec<Value> = Vec::new();
+
+    let exec_deadline = Instant::now() + WAIT;
+    loop {
+        let have_receipts =
+            query_command_id.is_some() && error_command_id.is_some() && saw_not_matched;
+        let have_lifecycle = query_command_id.as_ref().is_some_and(|id| {
+            follow_events.iter().any(|ev| {
+                ev.get("type").and_then(Value::as_str) == Some("command/run")
+                    && ev.pointer("/data/commandId").and_then(Value::as_str) == Some(id.as_str())
+            }) && follow_events.iter().any(|ev| {
+                ev.get("type").and_then(Value::as_str) == Some("command/done")
+                    && ev.pointer("/data/commandId").and_then(Value::as_str) == Some(id.as_str())
+            })
+        }) && error_command_id.as_ref().is_some_and(|id| {
+            follow_events.iter().any(|ev| {
+                ev.get("type").and_then(Value::as_str) == Some("command/run")
+                    && ev.pointer("/data/commandId").and_then(Value::as_str) == Some(id.as_str())
+            }) && follow_events.iter().any(|ev| {
+                ev.get("type").and_then(Value::as_str) == Some("command/done")
+                    && ev.pointer("/data/commandId").and_then(Value::as_str) == Some(id.as_str())
+            })
+        });
+        if have_receipts && have_lifecycle {
+            break;
+        }
+        assert!(
+            Instant::now() < exec_deadline,
+            "timed out waiting for slash command receipts and follow lifecycle events (query={query_command_id:?}, error={error_command_id:?}, not_matched={saw_not_matched}, follow_events={follow_events:?})"
+        );
+        match next_event(
+            &mut fixture.events,
+            fixture.transport.wake(),
+            "slash command receipt or follow event",
+        ) {
+            TransportEvent::CommandExecuted {
+                request_id: 1,
+                line,
+                result,
+            } => {
+                assert_eq!(line, "/permission");
+                match result.expect("/permission RPC ok") {
+                    CommandExecuteResponse::Matched {
+                        command_id,
+                        result: CommandExecuteOutcome::Success { text, .. },
+                    } => {
+                        assert_ne!(command_id, "");
+                        assert!(
+                            text.as_deref()
+                                .is_some_and(|body| body.contains("workspace-write")),
+                            "expected /permission query output to include active preset, got {text:?}"
+                        );
+                        query_command_id = Some(command_id);
+                    }
+                    other => panic!("expected Matched Success for /permission, got {other:?}"),
+                }
+            }
+            TransportEvent::CommandExecuted {
+                request_id: 2,
+                line,
+                result,
+            } => {
+                assert_eq!(line, "/permission invalid-nonexistent");
+                match result.expect("/permission invalid-nonexistent RPC ok") {
+                    CommandExecuteResponse::Matched {
+                        command_id,
+                        result: CommandExecuteOutcome::Error { text },
+                    } => {
+                        assert_ne!(command_id, "");
+                        assert_ne!(text, "");
+                        error_command_id = Some(command_id);
+                    }
+                    other => panic!(
+                        "expected Matched Error for /permission invalid-nonexistent, got {other:?}"
+                    ),
+                }
+            }
+            TransportEvent::CommandExecuted {
+                request_id: 3,
+                line,
+                result,
+            } => {
+                assert_eq!(line, "/nonexistent-cmd");
+                assert_eq!(
+                    result.expect("/nonexistent-cmd RPC ok"),
+                    CommandExecuteResponse::NotMatched
+                );
+                saw_not_matched = true;
+            }
+            TransportEvent::FollowFrame(frame) => {
+                collect_follow_events(&frame, &mut follow_events);
+            }
+            TransportEvent::Closed { reason } => {
+                panic!("transport closed during slash command test: {reason:?}");
+            }
+            _ => {}
+        }
+    }
+
+    let query_id = query_command_id.expect("query command_id");
+    let error_id = error_command_id.expect("error command_id");
+    let query_done = follow_events
+        .iter()
+        .find(|ev| {
+            ev.get("type").and_then(Value::as_str) == Some("command/done")
+                && ev.pointer("/data/commandId").and_then(Value::as_str) == Some(query_id.as_str())
+        })
+        .expect("query command/done event");
+    assert_eq!(
+        query_done.pointer("/data/kind").and_then(Value::as_str),
+        Some("success")
+    );
+    let error_done = follow_events
+        .iter()
+        .find(|ev| {
+            ev.get("type").and_then(Value::as_str) == Some("command/done")
+                && ev.pointer("/data/commandId").and_then(Value::as_str) == Some(error_id.as_str())
+        })
+        .expect("error command/done event");
+    assert_eq!(
+        error_done.pointer("/data/kind").and_then(Value::as_str),
+        Some("error")
+    );
+    // Admission misses (`/nonexistent-cmd`) log no lifecycle events.
+    assert!(
+        !follow_events.iter().any(|ev| {
+            ev.get("type").and_then(Value::as_str) == Some("command/run")
+                && ev.pointer("/data/name").and_then(Value::as_str) == Some("nonexistent-cmd")
+        }),
+        "unmatched slash command must not append command/run: {follow_events:?}"
+    );
+
+    drop(fixture.events);
+    fixture.transport.close_and_join();
+    fixture
+        .local
+        .shutdown()
+        .expect("stop slash command test Host");
 }

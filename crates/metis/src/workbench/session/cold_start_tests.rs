@@ -4975,3 +4975,161 @@ fn standalone_approval_real_host_workbench_dock_allow_and_reject(cx: &mut TestAp
         );
     }
 }
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // End-to-end real Host test covering slash-command catalog, execute outcomes, refresh, and durable entries.
+fn slash_command_real_host_catalog_execute_and_durable_projection(cx: &mut TestAppContext) {
+    use super::{
+        EffectResult,
+        host_bridge::{HostCommandCatalogState, HostCommandCompletion, HostCommandOutcome},
+        host_projection::HostCommandStatus,
+    };
+
+    let directory = TestDirectory::new("slash-command-workbench");
+    let config = model_fixture_config(&directory);
+    let (handle, view) = open_cold_start(cx, config);
+    let mut cx = visual(handle, cx);
+
+    // 1. Wait for Session online + per-session commands/list catalog Ready.
+    wait_for(
+        &mut cx,
+        "session online and slash-command catalog ready",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection().is_some_and(|session| {
+                    session.connection == ConnectionState::Online
+                        && matches!(
+                            view.session_command_catalog_state(&session.key),
+                            HostCommandCatalogState::Ready(_)
+                        )
+                })
+            })
+        },
+    );
+
+    let key = current_key(&view, &cx);
+    let descriptors = view.read_with(&cx, |view, _| {
+        match view.session_command_catalog_state(&key) {
+            HostCommandCatalogState::Ready(list) => list,
+            other => panic!("expected Ready command catalog, got {other:?}"),
+        }
+    });
+    let names: Vec<&str> = descriptors.iter().map(|cmd| cmd.name.as_str()).collect();
+    for expected in ["compact", "feedback", "goal", "permission", "plan"] {
+        assert!(
+            names.contains(&expected),
+            "expected built-in slash command `{expected}` in {names:?}"
+        );
+    }
+
+    // 2. Explicit refresh keeps cached descriptors while reloading and settles back to Ready.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.refresh_session_commands(&key, cx);
+        });
+    });
+    wait_for(
+        &mut cx,
+        "slash-command catalog refresh settles Ready",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                matches!(
+                    view.session_command_catalog_state(&key),
+                    HostCommandCatalogState::Ready(ref list)
+                        if list.iter().any(|cmd| cmd.name == "permission")
+                )
+            })
+        },
+    );
+
+    // Helper to execute one slash command and await its settled completion record.
+    let run_command = |cx: &mut VisualTestContext, line: &str| -> HostCommandCompletion {
+        let req_id = cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.execute_session_slash_command(&key, line.to_owned(), Vec::new(), cx)
+                    .expect("slash command queued")
+            })
+        });
+        let mut settled: Option<HostCommandCompletion> = None;
+        wait_for(cx, "slash command completion settles", |cx| {
+            let completions = view.read_with(cx, |view, _| {
+                view.take_session_slash_command_completions(&key)
+            });
+            for completion in completions {
+                if completion.request_id == req_id {
+                    settled = Some(completion);
+                }
+            }
+            settled.is_some()
+        });
+        settled.expect("settled completion")
+    };
+
+    // 3. `/permission` succeeds (`MatchedSuccess`) and projects a durable Success entry.
+    let ok_completion = run_command(&mut cx, "/permission");
+    let ok_command_id = match &ok_completion.outcome {
+        HostCommandOutcome::MatchedSuccess { command_id, .. } => command_id.clone(),
+        other => panic!("expected MatchedSuccess for `/permission`, got {other:?}"),
+    };
+    wait_for(
+        &mut cx,
+        "durable Success HostCommandEntry projected for `/permission`",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.session_command_entries(&key).iter().any(|entry| {
+                    entry.command_id == ok_command_id
+                        && entry.name == "permission"
+                        && matches!(entry.status, HostCommandStatus::Success { .. })
+                })
+            })
+        },
+    );
+
+    // 4. `/permission invalid-preset` fails (`MatchedError`) and projects a durable Error entry.
+    let err_completion = run_command(&mut cx, "/permission invalid-preset");
+    let err_command_id = match &err_completion.outcome {
+        HostCommandOutcome::MatchedError { command_id, text } => {
+            assert_ne!(text, "");
+            command_id.clone()
+        }
+        other => panic!("expected MatchedError for `/permission invalid-preset`, got {other:?}"),
+    };
+    wait_for(
+        &mut cx,
+        "durable Error HostCommandEntry projected for `/permission invalid-preset`",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.session_command_entries(&key).iter().any(|entry| {
+                    entry.command_id == err_command_id
+                        && entry.name == "permission"
+                        && entry.args.as_deref() == Some("invalid-preset")
+                        && matches!(entry.status, HostCommandStatus::Error { ref text } if !text.is_empty())
+                })
+            })
+        },
+    );
+    let entry_count_before_unmatched =
+        view.read_with(&cx, |view, _| view.session_command_entries(&key).len());
+
+    // 5. `/nonexistent-cmd` returns `NotMatched` without creating a durable entry.
+    let unmatched = run_command(&mut cx, "/nonexistent-cmd");
+    assert_eq!(unmatched.outcome, HostCommandOutcome::NotMatched);
+    view.read_with(&cx, |view, _| {
+        assert_eq!(
+            view.session_in_flight_slash_commands(&key),
+            Vec::<(u64, String)>::new()
+        );
+        assert_eq!(
+            view.session_command_entries(&key).len(),
+            entry_count_before_unmatched
+        );
+    });
+
+    // 6. Cancelling a non-existent/already-settled request_id fails closed cleanly.
+    let cancel_missing = cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.cancel_session_slash_command(&key, 999_999, cx)
+        })
+    });
+    assert_eq!(cancel_missing, EffectResult::Unavailable);
+}

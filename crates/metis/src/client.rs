@@ -42,6 +42,11 @@ const MUX_COMMAND_CAPACITY: usize = 64;
 // `dsh-api-settings-controller` enforces `MAX_DESCRIBE_REFS = 64` per RPC call.
 const MAX_DESCRIBE_CREDENTIAL_REFS: usize = 64;
 
+/// Default deadline for `commands/execute` so long-running commands such as
+/// `/compact` (which invoke an LLM summarization call) do not hit the shorter
+/// unary `request_timeout`.
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Deadlines used by one client. Long-lived stream reads have no implicit deadline.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DshClientConfig {
@@ -216,6 +221,12 @@ impl ClientError {
             ),
             _ => false,
         }
+    }
+
+    /// Whether this error represents a cancelled RPC (`gateway/cancelled`).
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Remote { code, .. } if code == "gateway/cancelled")
     }
 
     /// Concise, user-actionable description suitable for status notices without
@@ -432,6 +443,49 @@ impl PermissionSelection {
     pub fn is_custom(&self) -> bool {
         self.current_value == PERMISSION_PRESET_CUSTOM
     }
+}
+
+/// Optional unstructured input metadata advertised by a slash command descriptor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandInputDescriptor {
+    /// Placeholder hint shown before the user supplies free-form input.
+    pub hint: String,
+    /// Whether composer attachments may accompany an invocation (`false` when omitted on the wire).
+    pub attachments: bool,
+}
+
+/// Immutable slash-command descriptor returned by `commands/list`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandDescriptor {
+    /// Stable plugin-owned identity, absent for definitions without identity-based client behavior.
+    pub definition_id: Option<String>,
+    /// Lowercase command name without the leading slash.
+    pub name: String,
+    /// Human-readable summary used in discovery UI.
+    pub description: String,
+    /// Optional free-form input hint and attachment capability.
+    pub input: Option<CommandInputDescriptor>,
+}
+
+impl CommandDescriptor {
+    /// Whether composer attachments may accompany an invocation of this command.
+    #[must_use]
+    pub fn accepts_attachments(&self) -> bool {
+        self.input.as_ref().is_some_and(|input| input.attachments)
+    }
+}
+
+/// One attachment submitted alongside a `commands/execute` invocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommandSubmitAttachment {
+    /// Staged file-upload receipt resolved by the Host's Session upload owner.
+    File { receipt_id: String },
+    /// Canonical base64-encoded image upload (`image/png`, `image/jpeg`, `image/webp`, or `image/gif`).
+    Image {
+        media_type: String,
+        data: String,
+        name: Option<String>,
+    },
 }
 
 /// Normalized handler result returned inside a matched `commands/execute` response.
@@ -1079,6 +1133,9 @@ pub enum HostEvent {
     /// Payload-free notification (`permission-presets/catalog-changed`) that the
     /// Host's process-level permission preset catalog changed and should be re-read.
     PermissionPresetsCatalogChanged,
+    /// Payload-free notification (`commands/change`) that the Host's slash-command
+    /// registry changed and active command lists should be re-read.
+    CommandsChanged,
     Approval(ApprovalRequest),
     UserQuestion(UserQuestionRequest),
     /// A non-approval, non-user-question waterfall, retained as raw JSON for the caller.
@@ -1636,14 +1693,69 @@ impl DshClient {
         parse_permission_catalog(&self.rpc("permissionPresets/catalog", json!({})).await?)
     }
 
-    /// Execute one slash-command line against `session_id` via `commands/execute`.
+    /// Effective timeout for long-running slash commands (`commands/execute`).
+    #[must_use]
+    pub fn command_timeout(&self) -> Duration {
+        self.config.request_timeout.max(DEFAULT_COMMAND_TIMEOUT)
+    }
+
+    /// List the effective slash-command descriptors for `session_id` via `commands/list`.
+    pub async fn list_commands(&self, session_id: &str) -> ClientResult<Vec<CommandDescriptor>> {
+        let value = self
+            .rpc("commands/list", json!({ "agentId": session_id }))
+            .await?;
+        parse_command_list(&value)
+    }
+
+    /// Execute one slash-command line against `session_id` via `commands/execute`
+    /// with no attachments and the long-running command timeout.
     pub async fn execute_command(
         &self,
         session_id: &str,
         line: &str,
     ) -> ClientResult<CommandExecuteResponse> {
+        self.execute_command_with_attachments(session_id, line, &[])
+            .await
+    }
+
+    /// Execute one slash-command line with optional submitted attachments via
+    /// `commands/execute` using the long-running command timeout (`>= 300s`).
+    ///
+    /// Dropping the returned future aborts the underlying HTTP request, closing
+    /// the connection so the Host triggers the handler's `AbortSignal`.
+    pub async fn execute_command_with_attachments(
+        &self,
+        session_id: &str,
+        line: &str,
+        submitted_attachments: &[CommandSubmitAttachment],
+    ) -> ClientResult<CommandExecuteResponse> {
+        self.execute_command_with_timeout(
+            session_id,
+            line,
+            submitted_attachments,
+            self.command_timeout(),
+        )
+        .await
+    }
+
+    /// Execute one slash-command line with optional submitted attachments and an
+    /// explicit deadline via `commands/execute`.
+    ///
+    /// Dropping the returned future aborts the underlying HTTP request, closing
+    /// the connection so the Host triggers the handler's `AbortSignal`.
+    pub async fn execute_command_with_timeout(
+        &self,
+        session_id: &str,
+        line: &str,
+        submitted_attachments: &[CommandSubmitAttachment],
+        deadline: Duration,
+    ) -> ClientResult<CommandExecuteResponse> {
         let value = self
-            .rpc("commands/execute", execute_command_args(session_id, line))
+            .rpc_with_timeout(
+                "commands/execute",
+                execute_command_args(session_id, line, submitted_attachments),
+                deadline,
+            )
             .await?;
         parse_command_execute_response(&value, &self.sensitive)
     }
@@ -1654,7 +1766,10 @@ impl DshClient {
     /// handler-level error outcomes into explicit [`ClientError`] failures.
     pub async fn set_permission_preset(&self, session_id: &str, preset: &str) -> ClientResult<()> {
         let line = permission_preset_command_line(preset)?;
-        match self.execute_command(session_id, &line).await? {
+        match self
+            .execute_command_with_timeout(session_id, &line, &[], self.config.request_timeout)
+            .await?
+        {
             CommandExecuteResponse::Matched {
                 result: CommandExecuteOutcome::Success { .. },
                 ..
@@ -2606,11 +2721,108 @@ fn parse_permission_preset_options(
     Ok(parsed)
 }
 
-fn execute_command_args(session_id: &str, line: &str) -> Value {
+fn parse_command_list(value: &Value) -> ClientResult<Vec<CommandDescriptor>> {
+    let entries = value.as_array().ok_or(ClientError::Protocol(
+        "commands/list response must be an array",
+    ))?;
+    let mut parsed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let object = entry.as_object().ok_or(ClientError::Protocol(
+            "commands/list entry must be an object",
+        ))?;
+        let definition_id = match object.get("definitionId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+            Some(Value::String(_)) => {
+                return Err(ClientError::Protocol(
+                    "commands/list entry definitionId must be non-empty",
+                ));
+            }
+            Some(_) => {
+                return Err(ClientError::Protocol(
+                    "commands/list entry definitionId must be a string",
+                ));
+            }
+        };
+        let name = required_string_with_message(entry, "name", "commands/list entry omitted name")?;
+        let description = required_text(
+            entry,
+            "description",
+            "commands/list entry omitted description",
+        )?;
+        let input = match object.get("input") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(input_obj)) => {
+                let hint = input_obj
+                    .get("hint")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or(ClientError::Protocol(
+                        "commands/list entry input omitted hint",
+                    ))?;
+                let attachments = match input_obj.get("attachments") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(flag)) => *flag,
+                    Some(_) => {
+                        return Err(ClientError::Protocol(
+                            "commands/list entry input.attachments must be a boolean",
+                        ));
+                    }
+                };
+                Some(CommandInputDescriptor { hint, attachments })
+            }
+            Some(_) => {
+                return Err(ClientError::Protocol(
+                    "commands/list entry input must be an object",
+                ));
+            }
+        };
+        parsed.push(CommandDescriptor {
+            definition_id,
+            name,
+            description,
+            input,
+        });
+    }
+    Ok(parsed)
+}
+
+fn command_submit_attachment_to_value(attachment: &CommandSubmitAttachment) -> Value {
+    match attachment {
+        CommandSubmitAttachment::File { receipt_id } => json!({
+            "type": "file",
+            "receiptId": receipt_id,
+        }),
+        CommandSubmitAttachment::Image {
+            media_type,
+            data,
+            name,
+        } => {
+            let mut object = serde_json::Map::with_capacity(4);
+            object.insert("type".to_owned(), Value::String("image".to_owned()));
+            object.insert("mediaType".to_owned(), Value::String(media_type.clone()));
+            object.insert("data".to_owned(), Value::String(data.clone()));
+            if let Some(name) = name {
+                object.insert("name".to_owned(), Value::String(name.clone()));
+            }
+            Value::Object(object)
+        }
+    }
+}
+
+fn execute_command_args(
+    session_id: &str,
+    line: &str,
+    submitted_attachments: &[CommandSubmitAttachment],
+) -> Value {
+    let attachments: Vec<Value> = submitted_attachments
+        .iter()
+        .map(command_submit_attachment_to_value)
+        .collect();
     json!({
         "agentId": session_id,
         "line": line,
-        "submittedAttachments": [],
+        "submittedAttachments": attachments,
     })
 }
 
@@ -4045,13 +4257,15 @@ fn parse_host_event(value: &Value, client_id: &str) -> ClientResult<HostEvent> {
     match kind {
         "emit" => {
             let event = required_string(value, "event")?;
-            if event == "permission-presets/catalog-changed" {
-                Ok(HostEvent::PermissionPresetsCatalogChanged)
-            } else {
-                Ok(HostEvent::Emit {
+            match event.as_str() {
+                "permission-presets/catalog-changed" => {
+                    Ok(HostEvent::PermissionPresetsCatalogChanged)
+                }
+                "commands/change" => Ok(HostEvent::CommandsChanged),
+                _ => Ok(HostEvent::Emit {
                     event,
                     args: value.get("args").cloned().unwrap_or(Value::Null),
-                })
+                }),
             }
         }
         "waterfall" => {
@@ -8299,7 +8513,7 @@ mod tests {
     #[test]
     fn execute_command_args_and_response_parse_matched_error_and_not_matched() {
         assert_eq!(
-            execute_command_args("session-1", "/permission read-only"),
+            execute_command_args("session-1", "/permission read-only", &[]),
             json!({
                 "agentId": "session-1",
                 "line": "/permission read-only",
@@ -8479,16 +8693,434 @@ mod tests {
             parse_host_event(
                 &json!({
                     "type": "emit",
-                    "event": "commands/change",
+                    "event": "custom/notify",
                     "args": []
                 }),
                 "client-1"
             )
             .expect("parse other emit"),
             HostEvent::Emit {
-                event: "commands/change".into(),
+                event: "custom/notify".into(),
                 args: json!([]),
             }
         );
+    }
+
+    #[test]
+    fn slash_command_list_parsing_validates_descriptors() {
+        let parsed = parse_command_list(&json!([
+            {
+                "definitionId": "@deepseek-ai/dsh-command-compact",
+                "name": "compact",
+                "description": "Compact older conversation history"
+            },
+            {
+                "definitionId": "@deepseek-ai/dsh-command-goal",
+                "name": "goal",
+                "description": "Set or view the goal",
+                "input": {
+                    "hint": "[<objective>|clear]",
+                    "attachments": true
+                }
+            },
+            {
+                "name": "custom",
+                "description": "Custom plugin command",
+                "input": {
+                    "hint": "<arg>"
+                }
+            }
+        ]))
+        .expect("parse commands/list");
+        assert_eq!(
+            parsed,
+            vec![
+                CommandDescriptor {
+                    definition_id: Some("@deepseek-ai/dsh-command-compact".into()),
+                    name: "compact".into(),
+                    description: "Compact older conversation history".into(),
+                    input: None,
+                },
+                CommandDescriptor {
+                    definition_id: Some("@deepseek-ai/dsh-command-goal".into()),
+                    name: "goal".into(),
+                    description: "Set or view the goal".into(),
+                    input: Some(CommandInputDescriptor {
+                        hint: "[<objective>|clear]".into(),
+                        attachments: true,
+                    }),
+                },
+                CommandDescriptor {
+                    definition_id: None,
+                    name: "custom".into(),
+                    description: "Custom plugin command".into(),
+                    input: Some(CommandInputDescriptor {
+                        hint: "<arg>".into(),
+                        attachments: false,
+                    }),
+                },
+            ]
+        );
+        assert!(!parsed[0].accepts_attachments());
+        assert!(parsed[1].accepts_attachments());
+        assert!(!parsed[2].accepts_attachments());
+
+        for malformed in [
+            json!({}),
+            json!(["not-an-object"]),
+            json!([{ "name": "", "description": "x" }]),
+            json!([{ "name": "ok" }]),
+            json!([{ "definitionId": "", "name": "ok", "description": "x" }]),
+            json!([{ "definitionId": 42, "name": "ok", "description": "x" }]),
+            json!([{ "name": "ok", "description": "x", "input": "bad" }]),
+            json!([{ "name": "ok", "description": "x", "input": {} }]),
+            json!([{ "name": "ok", "description": "x", "input": { "hint": "<x>", "attachments": "yes" } }]),
+        ] {
+            assert!(
+                matches!(
+                    parse_command_list(&malformed),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for malformed commands/list: {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn slash_command_host_event_attachments_and_endpoint_unsupported() {
+        // `commands/change` parses to strongly-typed `HostEvent::CommandsChanged`.
+        assert_eq!(
+            parse_host_event(
+                &json!({
+                    "type": "emit",
+                    "event": "commands/change",
+                    "args": []
+                }),
+                "client-1"
+            )
+            .expect("parse commands/change with empty args"),
+            HostEvent::CommandsChanged
+        );
+        assert_eq!(
+            parse_host_event(
+                &json!({
+                    "type": "emit",
+                    "event": "commands/change"
+                }),
+                "client-1"
+            )
+            .expect("parse payload-free commands/change"),
+            HostEvent::CommandsChanged
+        );
+
+        // `submittedAttachments` wire serialization preserves exact dsh-commands schema.
+        let attachments = vec![
+            CommandSubmitAttachment::File {
+                receipt_id: "rcpt-1".into(),
+            },
+            CommandSubmitAttachment::Image {
+                media_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+                name: None,
+            },
+            CommandSubmitAttachment::Image {
+                media_type: "image/webp".into(),
+                data: "UklGRg==".into(),
+                name: Some("diagram.webp".into()),
+            },
+        ];
+        assert_eq!(
+            execute_command_args("session-9", "/goal ship it", &attachments),
+            json!({
+                "agentId": "session-9",
+                "line": "/goal ship it",
+                "submittedAttachments": [
+                    { "type": "file", "receiptId": "rcpt-1" },
+                    { "type": "image", "mediaType": "image/png", "data": "iVBORw0KGgo=" },
+                    { "type": "image", "mediaType": "image/webp", "data": "UklGRg==", "name": "diagram.webp" },
+                ]
+            })
+        );
+
+        // Endpoint unsupported detection covers missing commands endpoints and cancellation helper.
+        for code in [
+            "gateway/not-found",
+            "gateway/invocation-unavailable",
+            "gateway/service-unavailable",
+            "gateway/method-unavailable",
+            "gateway/definition-unavailable",
+        ] {
+            assert!(
+                ClientError::Remote {
+                    code: code.into(),
+                    message: "missing".into(),
+                    details: json!({}),
+                }
+                .is_endpoint_unsupported(),
+                "expected {code} to classify as endpoint unsupported"
+            );
+        }
+        assert!(
+            ClientError::HttpStatus {
+                status: StatusCode::NOT_FOUND,
+            }
+            .is_endpoint_unsupported()
+        );
+        let cancelled = ClientError::Remote {
+            code: "gateway/cancelled".into(),
+            message: "aborted".into(),
+            details: json!({}),
+        };
+        assert!(cancelled.is_cancelled());
+        assert!(!cancelled.is_endpoint_unsupported());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn slash_command_http_rpc_supports_list_attachments_custom_timeout_and_drop_cancel() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind slash command stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let recorded = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let recorded_server = Arc::clone(&recorded);
+        let dropped_notify = Arc::new(tokio::sync::Notify::new());
+        let dropped_server = Arc::clone(&dropped_notify);
+        let hold_started = Arc::new(tokio::sync::Notify::new());
+        let hold_started_server = Arc::clone(&hold_started);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded = Arc::clone(&recorded_server);
+                let dropped_notify = Arc::clone(&dropped_server);
+                let hold_started = Arc::clone(&hold_started_server);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_length {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let req: Value =
+                        serde_json::from_slice(&buf[header_end..header_end + content_length])
+                            .expect("parse rpc request");
+                    let rpc_id = req["rpcId"].as_str().expect("rpcId").to_owned();
+                    let method = req["method"].as_str().expect("method").to_owned();
+                    let args = req["payload"]["args"].clone();
+                    recorded
+                        .lock()
+                        .expect("lock recorded")
+                        .push((method.clone(), args.clone()));
+
+                    let result = match method.as_str() {
+                        "commands/list" => json!({
+                            "ok": true,
+                            "value": [{
+                                "definitionId": "@deepseek-ai/dsh-command-compact",
+                                "name": "compact",
+                                "description": "Compact older conversation history"
+                            }]
+                        }),
+                        "commands/execute" => {
+                            let line = args["line"].as_str().unwrap_or("");
+                            if line == "/slow-default" {
+                                // Exceeds tiny `request_timeout` (30ms) but succeeds under `command_timeout`.
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                json!({
+                                    "ok": true,
+                                    "value": {
+                                        "commandId": "cmd-slow-1",
+                                        "result": {
+                                            "kind": "success",
+                                            "text": "compacted",
+                                            "sourceEventSeq": 12
+                                        }
+                                    }
+                                })
+                            } else if line == "/hang" {
+                                hold_started.notify_one();
+                                // Wait until the client drops the HTTP request (EOF on socket).
+                                let mut probe = [0u8; 16];
+                                let _ = stream.read(&mut probe).await;
+                                dropped_notify.notify_one();
+                                return;
+                            } else if line == "/missing" {
+                                json!({ "ok": true, "value": Value::Null })
+                            } else {
+                                json!({
+                                    "ok": true,
+                                    "value": {
+                                        "commandId": "cmd-err-1",
+                                        "result": { "kind": "error", "text": "invalid argument" }
+                                    }
+                                })
+                            }
+                        }
+                        _ => json!({
+                            "ok": false,
+                            "error": {
+                                "code": "gateway/not-found",
+                                "message": "unknown",
+                                "details": {}
+                            }
+                        }),
+                    };
+                    let body = json!({
+                        "type": "server-response",
+                        "rpcId": rpc_id,
+                        "result": result,
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let (commands, _rx) = mpsc::channel(1);
+        let client = DshClient {
+            http: reqwest::Client::builder()
+                .redirect(Policy::none())
+                .build()
+                .expect("build http client"),
+            base_url: Url::parse(&format!("http://{addr}/")).expect("base url"),
+            cookie: Cookie("dsh_session=test".to_owned()),
+            sensitive: Arc::new(sensitive()),
+            config: DshClientConfig {
+                request_timeout: Duration::from_millis(30),
+                stream_open_timeout: Duration::from_secs(1),
+            },
+            next_id: AtomicU64::new(1),
+            commands,
+            shared: Arc::new(MuxShared::new()),
+            events: None,
+            client_id: "test-client".to_owned(),
+            task: None,
+        };
+
+        // 1. `list_commands` sends `{ agentId }` and decodes descriptors.
+        let list = client
+            .list_commands("session-42")
+            .await
+            .expect("list commands");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "compact");
+        assert_eq!(
+            list[0].definition_id.as_deref(),
+            Some("@deepseek-ai/dsh-command-compact")
+        );
+
+        // 2. `execute_command_with_attachments` uses long-running command timeout (> 30ms request_timeout).
+        let slow = client
+            .execute_command_with_attachments(
+                "session-42",
+                "/slow-default",
+                &[CommandSubmitAttachment::File {
+                    receipt_id: "rcpt-9".into(),
+                }],
+            )
+            .await
+            .expect("long-running command must exceed short request_timeout");
+        assert_eq!(
+            slow,
+            CommandExecuteResponse::Matched {
+                command_id: "cmd-slow-1".into(),
+                result: CommandExecuteOutcome::Success {
+                    text: Some("compacted".into()),
+                    source_event_seq: Some(12),
+                },
+            }
+        );
+
+        // 3. `execute_command_with_timeout` honors an explicit shorter deadline.
+        let timed_out = client
+            .execute_command_with_timeout(
+                "session-42",
+                "/slow-default",
+                &[],
+                Duration::from_millis(15),
+            )
+            .await;
+        assert!(matches!(timed_out, Err(ClientError::Timeout { .. })));
+
+        // 4. NotMatched and handler Error responses round-trip cleanly.
+        assert_eq!(
+            client
+                .execute_command("session-42", "/missing")
+                .await
+                .expect("not matched"),
+            CommandExecuteResponse::NotMatched
+        );
+        assert_eq!(
+            client
+                .execute_command("session-42", "/bad")
+                .await
+                .expect("handler error"),
+            CommandExecuteResponse::Matched {
+                command_id: "cmd-err-1".into(),
+                result: CommandExecuteOutcome::Error {
+                    text: "invalid argument".into(),
+                },
+            }
+        );
+
+        // 5. Dropping an in-flight command future closes the HTTP request so the Host sees abort.
+        {
+            let fut = client.execute_command("session-42", "/hang");
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("hanging command should not settle before drop"),
+                () = hold_started.notified() => {}
+            }
+        }
+        timeout(Duration::from_secs(2), dropped_notify.notified())
+            .await
+            .expect("dropping execute_command future must close HTTP connection on Host");
+
+        // Verify recorded wire payloads.
+        let calls = recorded.lock().expect("lock recorded").clone();
+        assert_eq!(calls[0].0, "commands/list");
+        assert_eq!(calls[0].1, json!({ "agentId": "session-42" }));
+        assert_eq!(calls[1].0, "commands/execute");
+        assert_eq!(
+            calls[1].1,
+            json!({
+                "agentId": "session-42",
+                "line": "/slow-default",
+                "submittedAttachments": [{ "type": "file", "receiptId": "rcpt-9" }]
+            })
+        );
+
+        server.abort();
     }
 }
