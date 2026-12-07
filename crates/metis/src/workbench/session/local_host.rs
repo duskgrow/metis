@@ -13,19 +13,19 @@ use gpui_kit::{BackgroundExecutor, Context, FocusHandle, SharedString, Task, Win
 use metis::{
     client::{
         ClientError, ClientResult, CommandSubmitAttachment, ConfigurableProvider, CredentialInfo,
-        DiscoveredModel, FileReferenceCandidate, ImageAttachmentData, ImageAttachmentRef,
-        ImageLimitsProjection, ModelDiscoveryRequest, ModelSelection, PermissionCatalog, Project,
-        PromptMode, PromptPart, QueueUpdateAction, SessionControlEvent, SessionControlStream,
-        SessionForkResult, SessionQueuedItem, SessionSummary, SettingsDescription,
-        SettingsNamespaceView, SettingsPathOp, TerminalErrorKind, TransportErrorDisposition,
-        UploadedAttachment, WorkspaceFollowEvent, WorkspaceFollowStream,
-        validate_permission_preset,
+        DiscoveredModel, FileReferenceCandidate, GitDiffFileResponse, ImageAttachmentData,
+        ImageAttachmentRef, ImageLimitsProjection, ModelDiscoveryRequest, ModelSelection,
+        PermissionCatalog, Project, ProjectReadPreview, PromptMode, PromptPart, QueueUpdateAction,
+        SessionControlEvent, SessionControlStream, SessionForkResult, SessionQueuedItem,
+        SessionSummary, SettingsDescription, SettingsNamespaceView, SettingsPathOp,
+        TerminalErrorKind, TransportErrorDisposition, UploadedAttachment, WorkspaceFollowEvent,
+        WorkspaceFollowStream, validate_permission_preset,
     },
     runtime::DshSupervisor,
     session_transport::{
         HostConfigError, HostRediscoveryOutcome, LocalHostOwnership, LocalHostRegistry,
         LocalProjectClient, LocalSession, LocalSessionConfig, LocalSessionError, SessionTransport,
-        TransportCommand, TransportEvent,
+        TransportCommand, TransportEvent, WorkspaceDiffOverview,
     },
 };
 use serde_json::Value;
@@ -2719,6 +2719,71 @@ impl Workbench {
             move |client| {
                 block_on_host_rpc(|| async move {
                     client.list_file_references(&session_id, &query).await
+                })
+            },
+            cx,
+        )
+    }
+
+    /// Fetch a composite workspace diff overview (`git/status` + `git/diff`) off the UI thread.
+    #[allow(dead_code)] // Consumed by ReviewRail workspace diff loading and real-Host tests.
+    pub(super) fn fetch_workspace_diff_overview(
+        &self,
+        project_id: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WorkspaceDiffOverview, HostConfigError>> {
+        self.run_host_config(
+            "git/diff",
+            false,
+            move |client| {
+                block_on_host_rpc(
+                    || async move { client.workspace_diff_overview(&project_id).await },
+                )
+            },
+            cx,
+        )
+    }
+
+    /// Fetch one file's Git diff patch and metadata off the UI thread via `git/diff`.
+    #[allow(dead_code)] // Consumed by ReviewRail per-file diff loading and real-Host tests.
+    pub(super) fn fetch_project_file_diff(
+        &self,
+        project_id: String,
+        path: String,
+        allow_truncated: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<GitDiffFileResponse, HostConfigError>> {
+        self.run_host_config(
+            "git/diff",
+            false,
+            move |client| {
+                block_on_host_rpc(|| async move {
+                    client
+                        .git_diff_file(&project_id, &path, allow_truncated)
+                        .await
+                })
+            },
+            cx,
+        )
+    }
+
+    /// Fetch a bounded UTF-8 file preview off the UI thread via `project/read`.
+    #[allow(dead_code)] // Consumed by ReviewRail file previews and real-Host tests.
+    pub(super) fn fetch_project_file_preview(
+        &self,
+        project_id: String,
+        path: String,
+        max_bytes: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ProjectReadPreview, HostConfigError>> {
+        self.run_host_config(
+            "project/read",
+            false,
+            move |client| {
+                block_on_host_rpc(|| async move {
+                    client
+                        .read_project_file_preview(&project_id, &path, max_bytes)
+                        .await
                 })
             },
             cx,

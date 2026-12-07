@@ -6,7 +6,7 @@ import type { Context } from "@deepseek-ai/cordis";
 import { Remote, RemoteError, TypertRemoteService } from "@deepseek-ai/dsh-typert-protocol";
 import { type Workspace, WorkspaceId } from "@deepseek-ai/dsh-workspace";
 
-import { decodeText, MAX_TEXT_BYTES } from "./text.js";
+import { decodeText, decodeTextPrefix, MAX_TEXT_BYTES, TextBudgetExceededError } from "./text.js";
 
 const MAX_RECENT_SESSIONS = 100;
 
@@ -29,9 +29,21 @@ export interface ProjectGetRequest {
 export interface ProjectReadRequest {
   readonly projectId: string;
   readonly path: string;
+  readonly allowTruncated?: boolean;
+  readonly maxBytes?: number;
 }
 
-export interface ProjectWriteRequest extends ProjectReadRequest {
+export interface ProjectReadResponse {
+  readonly content: string;
+  readonly truncated?: boolean;
+  readonly totalBytes?: number;
+  readonly limitBytes?: number;
+  readonly binary?: boolean;
+}
+
+export interface ProjectWriteRequest {
+  readonly projectId: string;
+  readonly path: string;
   readonly content: string;
 }
 
@@ -43,6 +55,12 @@ declare module "@deepseek-ai/dsh-typert-protocol" {
     "project/path-outside": { readonly projectId: string; readonly path: string };
     "project/read-failed": { readonly projectId: string; readonly path: string };
     "project/write-failed": { readonly projectId: string; readonly path: string };
+    "project/budget-exceeded": {
+      readonly projectId: string;
+      readonly path: string;
+      readonly limitBytes: number;
+      readonly actualBytes: number;
+    };
   }
 }
 
@@ -90,7 +108,7 @@ export async function projectRoot(
   }
 }
 
-function contained(root: string, candidate: string): boolean {
+export function contained(root: string, candidate: string): boolean {
   const path = relative(root, candidate);
   return path === ""
     || (!isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`));
@@ -179,19 +197,27 @@ export class ProjectService extends TypertRemoteService {
   async read(
     request: ProjectReadRequest,
     signal: AbortSignal,
-  ): Promise<{ readonly content: string }> {
+  ): Promise<ProjectReadResponse> {
     if (
       typeof request?.projectId !== "string" || request.projectId.length === 0
       || typeof request.path !== "string" || request.path.length === 0
       || request.path.includes("\0")
+      || (request.allowTruncated !== undefined && typeof request.allowTruncated !== "boolean")
+      || (request.maxBytes !== undefined
+        && (typeof request.maxBytes !== "number" || !Number.isFinite(request.maxBytes)))
     ) {
       throw new RemoteError(
         "gateway/bad-request",
-        "project/read requires projectId and a non-empty relative path",
+        "project/read requires projectId, a non-empty relative path, and valid optional truncation bounds",
         {},
       );
     }
     const { projectId, path } = request;
+    const allowTruncated = request.allowTruncated === true;
+    const limitBytes = request.maxBytes === undefined
+      ? MAX_TEXT_BYTES
+      : Math.min(MAX_TEXT_BYTES, Math.max(1, Math.floor(request.maxBytes)));
+
     const canonical = await existingProjectFile(
       this.ctx,
       projectId,
@@ -206,10 +232,11 @@ export class ProjectService extends TypertRemoteService {
         | (constants.O_NOFOLLOW ?? 0);
       const handle = await open(canonical, flags);
       try {
-        if (!(await handle.stat()).isFile()) {
+        const metadata = await handle.stat();
+        if (!metadata.isFile()) {
           throw new Error("project path is not a regular file");
         }
-        const bytes = Buffer.alloc(MAX_TEXT_BYTES + 1);
+        const bytes = Buffer.alloc(limitBytes + 1);
         let offset = 0;
         while (offset < bytes.byteLength) {
           signal.throwIfAborted();
@@ -222,11 +249,47 @@ export class ProjectService extends TypertRemoteService {
           if (bytesRead === 0) break;
           offset += bytesRead;
         }
-        return { content: decodeText(bytes.subarray(0, offset)) };
+        const slice = bytes.subarray(0, offset);
+        const actualBytes = Math.max(metadata.size, offset);
+
+        if (allowTruncated) {
+          const decoded = decodeTextPrefix(slice, limitBytes, actualBytes);
+          return {
+            content: decoded.text,
+            truncated: decoded.truncated,
+            totalBytes: decoded.totalBytes,
+            limitBytes,
+            binary: decoded.isBinary,
+          };
+        }
+
+        if (offset > limitBytes) {
+          throw new TextBudgetExceededError(limitBytes, actualBytes);
+        }
+        return {
+          content: decodeText(slice, limitBytes),
+          truncated: false,
+          totalBytes: offset,
+          limitBytes,
+          binary: false,
+        };
       } finally {
         await handle.close();
       }
     } catch (error: unknown) {
+      if (error instanceof RemoteError) throw error;
+      if (error instanceof TextBudgetExceededError) {
+        throw new RemoteError(
+          "project/budget-exceeded",
+          `project file "${path}" exceeds the ${error.limitBytes}-byte text budget`,
+          {
+            projectId,
+            path,
+            limitBytes: error.limitBytes,
+            actualBytes: error.actualBytes ?? error.limitBytes + 1,
+          },
+        );
+      }
       throw new RemoteError(
         "project/read-failed",
         `cannot read project file: ${errorMessage(error)}`,
@@ -255,11 +318,12 @@ export class ProjectService extends TypertRemoteService {
       path,
       "project/write-failed",
     );
-    if (Buffer.byteLength(request.content, "utf8") > MAX_TEXT_BYTES) {
+    const actualBytes = Buffer.byteLength(request.content, "utf8");
+    if (actualBytes > MAX_TEXT_BYTES) {
       throw new RemoteError(
-        "project/write-failed",
+        "project/budget-exceeded",
         `text exceeds the ${MAX_TEXT_BYTES}-byte limit`,
-        { projectId, path },
+        { projectId, path, limitBytes: MAX_TEXT_BYTES, actualBytes },
       );
     }
 

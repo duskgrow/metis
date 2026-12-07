@@ -13,8 +13,8 @@ use metis::{
         ClientResult, CommandDescriptor, CommandExecuteOutcome, CommandExecuteResponse,
         CommandSubmitAttachment, HostEvent, ImageLimitsProjection, ModelCatalog, ModelSelection,
         PermissionSelection, PromptMode, PromptPart, QueueUpdateAction, SessionQueuedItem,
-        SessionStateSnapshot, TerminalErrorKind, TransportErrorDisposition, UserQuestionOutcome,
-        validate_permission_preset, validate_prompt_parts,
+        SessionStateSnapshot, TerminalErrorKind, TextBudgetError, TransportErrorDisposition,
+        UserQuestionOutcome, validate_permission_preset, validate_prompt_parts,
     },
     session_transport::{ProjectionObserveState, TransportCommand, TransportEvent},
 };
@@ -48,6 +48,21 @@ const SLASH_DISCONNECTED_MESSAGE: &str = "Host disconnected before command finis
 pub(super) struct GitDiffResult {
     pub(super) request_id: u64,
     pub(super) result: ClientResult<String>,
+}
+
+impl GitDiffResult {
+    /// User-facing error text for a failed `git/diff` response, mapping structured
+    /// Host text-budget errors to actionable copy instead of raw RPC errors.
+    #[allow(dead_code)] // Consumed by ReviewRail error surfaces and unit tests.
+    pub(super) fn error_message(&self) -> Option<String> {
+        let Err(error) = &self.result else {
+            return None;
+        };
+        if let Some(budget) = error.text_budget_error() {
+            return Some(text_budget_error_copy(&budget));
+        }
+        Some(format!("Host git/diff request failed: {error}"))
+    }
 }
 
 pub(super) struct PromptReceipt {
@@ -1286,15 +1301,40 @@ impl HostSessionBridge {
                 request_id,
             } => self.apply_command_failed(operation, &error, request_id),
             TransportEvent::GitDiff { request_id, result } => {
-                if self.pending_git_diff == Some(request_id) {
-                    self.pending_git_diff = None;
-                    self.git_diff_result = Some(GitDiffResult { request_id, result });
-                }
+                self.apply_git_diff(request_id, result);
             }
             event @ TransportEvent::Closed { .. } => {
                 self.apply_closed(&event);
             }
         }
+    }
+
+    fn apply_git_diff(&mut self, request_id: u64, result: ClientResult<String>) {
+        if self.pending_git_diff != Some(request_id) {
+            return;
+        }
+        self.pending_git_diff = None;
+        let result = match result {
+            Ok(patch) => Ok(patch),
+            Err(error) => {
+                if let Some(budget) = error.text_budget_error() {
+                    let copy = text_budget_error_copy(&budget);
+                    self.push_notice(copy.clone());
+                    self.dirty = true;
+                    match error {
+                        ClientError::Remote { code, details, .. } => Err(ClientError::Remote {
+                            code,
+                            message: copy,
+                            details,
+                        }),
+                        other => Err(other),
+                    }
+                } else {
+                    Err(error)
+                }
+            }
+        };
+        self.git_diff_result = Some(GitDiffResult { request_id, result });
     }
 
     fn apply_closed(&mut self, event: &TransportEvent) {
@@ -1990,6 +2030,56 @@ fn queued_item_projection_text(item: &SessionQueuedItem) -> String {
         "[1 attachment]".to_owned()
     } else {
         format!("[{count} attachments]")
+    }
+}
+
+/// Concise, user-actionable English copy for Host `git/budget-exceeded` and
+/// `project/budget-exceeded` responses.
+pub(super) fn text_budget_error_copy(budget: &TextBudgetError) -> String {
+    let limit = format_byte_budget(budget.limit_bytes);
+    let actual_suffix = budget
+        .actual_bytes
+        .map_or_default(|actual| format!(" ({})", format_byte_budget(actual)));
+    if let Some(path) = budget
+        .path
+        .as_deref()
+        .map(|raw| sanitize_plain_text(raw, 160))
+        .filter(|path| !path.is_empty())
+    {
+        if budget.operation.as_deref() == Some("diff") {
+            return format!(
+                "Diff for {path}{actual_suffix} exceeds the {limit} Host text limit. Open a bounded preview instead."
+            );
+        }
+        return format!(
+            "File {path}{actual_suffix} exceeds the {limit} Host text limit. Open a bounded preview instead."
+        );
+    }
+    if budget.operation.as_deref() == Some("status") {
+        return format!(
+            "Workspace Git status{actual_suffix} exceeds the {limit} Host text limit. Reduce modified or untracked files and refresh."
+        );
+    }
+    format!(
+        "Workspace diff{actual_suffix} exceeds the {limit} Host text limit. Inspect changed files individually."
+    )
+}
+
+fn format_byte_budget(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB && bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else if bytes >= MIB {
+        let tenths = bytes.saturating_mul(10) / MIB;
+        format!("{}.{} MiB", tenths / 10, tenths % 10)
+    } else if bytes >= KIB && bytes.is_multiple_of(KIB) {
+        format!("{} KiB", bytes / KIB)
+    } else if bytes >= KIB {
+        let tenths = bytes.saturating_mul(10) / KIB;
+        format!("{}.{} KiB", tenths / 10, tenths % 10)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -7658,5 +7748,84 @@ mod tests {
                 ..
             }) if line == "/review" && attachments == &cmd_attachments
         ));
+    }
+
+    #[test]
+    fn diff_budget_git_diff_formats_budget_exceeded_error_cleanly() {
+        let mut fixture = fixture();
+        connect(&fixture);
+        fixture.bridge.borrow_mut().poll();
+        drain_refresh_commands(&mut fixture.commands);
+
+        assert_eq!(
+            send_intent(
+                &fixture,
+                SessionIntent::GitDiff {
+                    request_id: 21,
+                    origin: session_key(),
+                }
+            ),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::GitDiff { request_id: 21, .. })
+        ));
+
+        send(
+            &fixture,
+            TransportEvent::GitDiff {
+                request_id: 21,
+                result: Err(ClientError::Remote {
+                    code: "git/budget-exceeded".to_owned(),
+                    message: "Workspace diff exceeds the 512 KiB text budget.".to_owned(),
+                    details: serde_json::json!({
+                        "projectId": "project",
+                        "operation": "diff",
+                        "limitBytes": 524_288_u64,
+                    }),
+                }),
+            },
+        );
+        fixture.bridge.borrow_mut().poll();
+
+        let notices = fixture.bridge.borrow_mut().take_notices();
+        assert_eq!(
+            notices,
+            vec![
+                "Workspace diff exceeds the 512 KiB Host text limit. Inspect changed files individually."
+                    .to_owned()
+            ]
+        );
+        let diff = fixture
+            .bridge
+            .borrow_mut()
+            .take_git_diff_result()
+            .expect("budget GitDiffResult");
+        assert_eq!(diff.request_id, 21);
+        let formatted = diff.error_message().expect("formatted budget error");
+        assert_eq!(formatted, notices[0]);
+        assert!(!formatted.contains("Host git/diff request failed"));
+        let err = diff.result.expect_err("budget error retained");
+        assert_eq!(
+            err.text_budget_error(),
+            Some(TextBudgetError {
+                limit_bytes: 524_288,
+                actual_bytes: None,
+                operation: Some("diff".to_owned()),
+                path: None,
+            })
+        );
+
+        let file_copy = text_budget_error_copy(&TextBudgetError {
+            limit_bytes: 524_288,
+            actual_bytes: Some(1_048_576),
+            operation: None,
+            path: Some("logs/output\n.txt".to_owned()),
+        });
+        assert!(file_copy.contains("logs/output .txt"));
+        assert!(file_copy.contains("1 MiB"));
+        assert!(file_copy.contains("512 KiB"));
+        assert!(!file_copy.chars().any(char::is_control));
     }
 }
