@@ -2,11 +2,15 @@
 //! projection reducer. No GPUI types appear here: the product entry drains
 //! this bridge and hands the resulting projection to the native Workbench.
 
-use std::{collections::VecDeque, rc::Rc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    rc::Rc,
+};
 
 use metis::{
     client::{
         ApprovalOutcome, CatalogModel, CatalogProviderFailure, ClientError, ClientResult,
+        CommandDescriptor, CommandExecuteOutcome, CommandExecuteResponse, CommandSubmitAttachment,
         HostEvent, ModelCatalog, ModelSelection, PermissionSelection, PromptMode,
         QueueUpdateAction, SessionQueuedItem, SessionStateSnapshot, TerminalErrorKind,
         TransportErrorDisposition, UserQuestionOutcome, validate_permission_preset,
@@ -19,7 +23,8 @@ use super::{
     ConnectionState, EffectResult, QueueItemProjection, SessionIntent, SessionKey,
     SessionPermissionState, SessionProjection,
     host_projection::{
-        HostSessionReducer, JobOutputProjection, SessionJobsProjection, UserQuestionProjection,
+        HostCommandEntry, HostSessionReducer, JobOutputProjection, SessionJobsProjection,
+        UserQuestionProjection,
     },
     local_host::PermissionCatalogState,
 };
@@ -31,6 +36,13 @@ const NOTICE_LIMIT: usize = 8;
 const NOTICE_TEXT_BYTES: usize = 2 * 1024;
 const NOTICE_TOTAL_BYTES: usize = 4 * 1024;
 const PERMISSION_ERROR_BYTES: usize = 512;
+/// Matches the Session transport slash-command budget (`8` concurrent in-flight + `16` queued).
+const MAX_IN_FLIGHT_SLASH_COMMANDS: usize = 24;
+const SLASH_COMPLETION_LIMIT: usize = 32;
+const SLASH_COMMAND_ID_BYTES: usize = 256;
+const SLASH_COMMAND_TEXT_BYTES: usize = 16 * 1024;
+const SLASH_ERROR_BYTES: usize = 512;
+const SLASH_DISCONNECTED_MESSAGE: &str = "Host disconnected before command finished.";
 
 pub(super) struct GitDiffResult {
     pub(super) request_id: u64,
@@ -86,6 +98,63 @@ pub(super) struct HostPermissionState {
     pub(super) selection: Option<PermissionSelection>,
     pub(super) pending_preset: Option<String>,
     pub(super) last_error: Option<String>,
+}
+
+/// Per-Session slash-command catalog state from `commands/list`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command menu.
+pub(super) enum HostCommandCatalogState {
+    #[default]
+    Cold,
+    Loading {
+        cached: Option<Rc<Vec<CommandDescriptor>>>,
+    },
+    Ready(Rc<Vec<CommandDescriptor>>),
+    /// Host does not expose `commands/list`; UI degrades silently.
+    Unsupported,
+    /// Bounded error copy when reading `commands/list` failed on a live Host,
+    /// preserving any previously cached descriptors so menus do not go blank.
+    Failed {
+        message: String,
+        cached: Option<Rc<Vec<CommandDescriptor>>>,
+    },
+}
+
+impl HostCommandCatalogState {
+    fn cached(&self) -> Option<Rc<Vec<CommandDescriptor>>> {
+        match self {
+            Self::Ready(commands) => Some(Rc::clone(commands)),
+            Self::Loading { cached } | Self::Failed { cached, .. } => cached.clone(),
+            Self::Cold | Self::Unsupported => None,
+        }
+    }
+}
+
+/// Outcome of one generic `commands/execute` invocation settled by the bridge.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Consumed by Composer slash-command dispatch and real-Host tests.
+pub(super) enum HostCommandOutcome {
+    MatchedSuccess {
+        command_id: String,
+        text: Option<String>,
+        source_event_seq: Option<i64>,
+    },
+    MatchedError {
+        command_id: String,
+        text: String,
+    },
+    NotMatched,
+    Cancelled,
+    TransportError(String),
+}
+
+/// Settled completion record for one local slash-command execution.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Consumed by Composer slash-command dispatch and real-Host tests.
+pub(super) struct HostCommandCompletion {
+    pub(super) request_id: u64,
+    pub(super) line: String,
+    pub(super) outcome: HostCommandOutcome,
 }
 
 /// Correlates an asynchronous `session/page` request with the bridge generation
@@ -156,6 +225,56 @@ impl BridgePermissionState {
     }
 }
 
+struct PendingSlashCommand {
+    line: String,
+}
+
+#[derive(Default)]
+struct BridgeSlashCommandsState {
+    catalog: HostCommandCatalogState,
+    request_counter: u64,
+    in_flight: BTreeMap<u64, PendingSlashCommand>,
+    completions: VecDeque<HostCommandCompletion>,
+}
+
+impl BridgeSlashCommandsState {
+    fn next_request_id(&self) -> u64 {
+        let next = self.request_counter.wrapping_add(1);
+        if next == 0 { 1 } else { next }
+    }
+
+    fn push_completion(&mut self, completion: HostCommandCompletion) {
+        while self.completions.len() >= SLASH_COMPLETION_LIMIT {
+            self.completions.pop_front();
+        }
+        self.completions.push_back(completion);
+    }
+
+    fn settle_orphaned(&mut self) {
+        if self.in_flight.is_empty() {
+            return;
+        }
+        let orphaned = std::mem::take(&mut self.in_flight);
+        for (request_id, pending) in orphaned {
+            self.push_completion(HostCommandCompletion {
+                request_id,
+                line: pending.line,
+                outcome: HostCommandOutcome::TransportError(SLASH_DISCONNECTED_MESSAGE.to_owned()),
+            });
+        }
+    }
+
+    fn reset_generation(&mut self) {
+        self.catalog = HostCommandCatalogState::Cold;
+        self.settle_orphaned();
+    }
+
+    fn clear_on_disconnect(&mut self) {
+        self.catalog = HostCommandCatalogState::Cold;
+        self.settle_orphaned();
+    }
+}
+
 pub(super) struct HostSessionBridge {
     session: SessionKey,
     project_title: String,
@@ -184,6 +303,7 @@ pub(super) struct HostSessionBridge {
     pending_older_page: Option<OlderPageTicket>,
     older_page_error: Option<String>,
     permission: BridgePermissionState,
+    slash_commands: BridgeSlashCommandsState,
 }
 
 impl HostSessionBridge {
@@ -222,6 +342,7 @@ impl HostSessionBridge {
             pending_older_page: None,
             older_page_error: None,
             permission: BridgePermissionState::default(),
+            slash_commands: BridgeSlashCommandsState::default(),
         }
     }
 
@@ -404,6 +525,118 @@ impl HostSessionBridge {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => EffectResult::Unavailable,
         }
+    }
+
+    /// Current per-Session slash-command catalog state from `commands/list`.
+    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command menu.
+    pub(super) fn command_catalog_state(&self) -> HostCommandCatalogState {
+        self.slash_commands.catalog.clone()
+    }
+
+    /// Projected durable slash-command entries ordered by `(anchor_seq, command_id)`.
+    #[allow(dead_code)] // Consumed by Workbench helpers and timeline command cards.
+    pub(super) fn command_entries(&self) -> Vec<HostCommandEntry> {
+        self.reducer.command_entries()
+    }
+
+    /// Request a fresh `commands/list` snapshot on the existing transport connection,
+    /// preserving any cached descriptors while loading or on transient failure.
+    #[allow(dead_code)] // Consumed by Workbench helpers and HostEvent::CommandsChanged.
+    pub(super) fn refresh_commands(&mut self) {
+        self.request_commands_catalog_refresh(true);
+    }
+
+    fn request_commands_catalog_refresh(&mut self, report_full_as_failed: bool) {
+        if self.link != LinkState::Online {
+            return;
+        }
+        let cached = self.slash_commands.catalog.cached();
+        match self.commands.try_send(TransportCommand::RefreshCommands) {
+            Ok(()) => {
+                self.slash_commands.catalog = HostCommandCatalogState::Loading { cached };
+                self.dirty = true;
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if report_full_as_failed {
+                    self.slash_commands.catalog = HostCommandCatalogState::Failed {
+                        message: command_catalog_error_copy(&ClientError::CommandQueueFull),
+                        cached,
+                    };
+                    self.dirty = true;
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    /// Dispatch a generic slash command via `commands/execute`, returning a
+    /// monotonic `request_id` correlated with [`Self::take_slash_command_completions`].
+    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command dispatch.
+    pub(super) fn execute_slash_command(
+        &mut self,
+        line: String,
+        attachments: Vec<CommandSubmitAttachment>,
+    ) -> Result<u64, EffectResult> {
+        if self.link != LinkState::Online
+            || !self.has_snapshot
+            || line.trim().is_empty()
+            || self.slash_commands.in_flight.len() >= MAX_IN_FLIGHT_SLASH_COMMANDS
+        {
+            return Err(EffectResult::Unavailable);
+        }
+        let request_id = self.slash_commands.next_request_id();
+        match self.commands.try_send(TransportCommand::ExecuteCommand {
+            request_id,
+            line: line.clone(),
+            attachments,
+        }) {
+            Ok(()) => {
+                self.slash_commands.request_counter = request_id;
+                self.slash_commands
+                    .in_flight
+                    .insert(request_id, PendingSlashCommand { line });
+                self.dirty = true;
+                Ok(request_id)
+            }
+            Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {
+                Err(EffectResult::Unavailable)
+            }
+        }
+    }
+
+    /// Request cancellation of an in-flight slash command by `request_id`.
+    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command cancellation.
+    pub(super) fn cancel_slash_command(&mut self, request_id: u64) -> EffectResult {
+        if self.link != LinkState::Online
+            || !self.slash_commands.in_flight.contains_key(&request_id)
+        {
+            return EffectResult::Unavailable;
+        }
+        match self
+            .commands
+            .try_send(TransportCommand::CancelCommand { request_id })
+        {
+            Ok(()) => EffectResult::Recorded,
+            Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {
+                EffectResult::Unavailable
+            }
+        }
+    }
+
+    /// Currently in-flight local slash-command invocations ordered by `request_id`.
+    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command UI.
+    pub(super) fn in_flight_slash_commands(&self) -> Vec<(u64, String)> {
+        self.slash_commands
+            .in_flight
+            .iter()
+            .map(|(&request_id, pending)| (request_id, pending.line.clone()))
+            .collect()
+    }
+
+    /// Drain settled slash-command completions queued since the last poll.
+    #[allow(dead_code)] // Consumed by Workbench helpers and Composer slash-command UI.
+    pub(super) fn take_slash_command_completions(&mut self) -> Vec<HostCommandCompletion> {
+        self.slash_commands.completions.drain(..).collect()
     }
 
     pub(super) fn take_git_diff_result(&mut self) -> Option<GitDiffResult> {
@@ -877,6 +1110,7 @@ impl HostSessionBridge {
         self.pending_older_page = None;
         self.older_page_error = None;
         self.permission.reset_generation();
+        self.slash_commands.reset_generation();
         self.observed_state = None;
         self.observed_queue.clear();
         self.queue_update_error = None;
@@ -889,6 +1123,7 @@ impl HostSessionBridge {
         self.reducer.replace_generation(self.generation, client_id);
         self.link = LinkState::Online;
         self.dirty = true;
+        self.request_commands_catalog_refresh(false);
     }
 
     fn apply(&mut self, event: TransportEvent) {
@@ -941,6 +1176,9 @@ impl HostSessionBridge {
                     return;
                 }
                 self.apply_permission_preset_result(request_id, &preset, &result);
+            }
+            TransportEvent::CommandsCatalog(_) | TransportEvent::CommandExecuted { .. } => {
+                self.apply_slash_command_event(event);
             }
             TransportEvent::PromptAccepted { request_id } => {
                 if self
@@ -997,6 +1235,7 @@ impl HostSessionBridge {
         self.pending_older_page = None;
         self.older_page_error = None;
         self.permission.clear_in_flight();
+        self.slash_commands.clear_on_disconnect();
         self.finish_unacknowledged_prompt();
         self.reducer.mark_standalone_approvals_offline();
         self.reducer.mark_user_questions_offline();
@@ -1200,6 +1439,9 @@ impl HostSessionBridge {
                     let permissions_changed =
                         self.reducer.permission_selection() != selection_before.as_ref();
                     self.reconcile_pending_permission_preset(permissions_changed, false);
+                    if matches!(self.slash_commands.catalog, HostCommandCatalogState::Cold) {
+                        self.refresh_commands();
+                    }
                 }
             }
             Err(error) => {
@@ -1215,6 +1457,7 @@ impl HostSessionBridge {
                 self.pending_older_page = None;
                 self.older_page_error = None;
                 self.permission.clear_in_flight();
+                self.slash_commands.clear_on_disconnect();
                 self.finish_unacknowledged_prompt();
                 self.reducer.mark_standalone_approvals_offline();
                 self.reducer.mark_user_questions_offline();
@@ -1235,6 +1478,10 @@ impl HostSessionBridge {
         }
         if matches!(event, HostEvent::PermissionPresetsCatalogChanged) {
             self.permission.catalog_invalidated = true;
+            return;
+        }
+        if matches!(event, HostEvent::CommandsChanged) {
+            self.refresh_commands();
             return;
         }
         let is_user_question = matches!(event, HostEvent::UserQuestion(_));
@@ -1313,6 +1560,78 @@ impl HostSessionBridge {
             self.permission.last_error = None;
             self.dirty = true;
         }
+    }
+
+    fn apply_slash_command_event(&mut self, event: TransportEvent) {
+        if self.link != LinkState::Online {
+            return;
+        }
+        match event {
+            TransportEvent::CommandsCatalog(result) => self.apply_commands_catalog(result),
+            TransportEvent::CommandExecuted {
+                request_id,
+                line: _,
+                result,
+            } => self.apply_command_executed(request_id, result),
+            _ => {}
+        }
+    }
+
+    fn apply_commands_catalog(&mut self, result: ClientResult<Vec<CommandDescriptor>>) {
+        self.slash_commands.catalog = match result {
+            Ok(commands) => HostCommandCatalogState::Ready(Rc::new(commands)),
+            Err(error) if error.is_endpoint_unsupported() => HostCommandCatalogState::Unsupported,
+            Err(error) => {
+                let cached = self.slash_commands.catalog.cached();
+                HostCommandCatalogState::Failed {
+                    message: command_catalog_error_copy(&error),
+                    cached,
+                }
+            }
+        };
+        self.dirty = true;
+    }
+
+    fn apply_command_executed(
+        &mut self,
+        request_id: u64,
+        result: ClientResult<CommandExecuteResponse>,
+    ) {
+        let Some(pending) = self.slash_commands.in_flight.remove(&request_id) else {
+            return;
+        };
+        let outcome = match result {
+            Ok(CommandExecuteResponse::Matched {
+                command_id,
+                result:
+                    CommandExecuteOutcome::Success {
+                        text,
+                        source_event_seq,
+                    },
+            }) => HostCommandOutcome::MatchedSuccess {
+                command_id: sanitize_plain_text(&command_id, SLASH_COMMAND_ID_BYTES),
+                text: text
+                    .map(|raw| sanitize_multiline_text(&raw, SLASH_COMMAND_TEXT_BYTES))
+                    .filter(|sanitized| !sanitized.is_empty()),
+                source_event_seq: source_event_seq.filter(|seq| *seq >= 0),
+            },
+            Ok(CommandExecuteResponse::Matched {
+                command_id,
+                result: CommandExecuteOutcome::Error { text },
+            }) => HostCommandOutcome::MatchedError {
+                command_id: sanitize_plain_text(&command_id, SLASH_COMMAND_ID_BYTES),
+                text: sanitize_multiline_text(&text, SLASH_COMMAND_TEXT_BYTES),
+            },
+            Ok(CommandExecuteResponse::NotMatched) => HostCommandOutcome::NotMatched,
+            Err(error) if error.is_cancelled() => HostCommandOutcome::Cancelled,
+            Err(error) => HostCommandOutcome::TransportError(slash_command_error_copy(&error)),
+        };
+        self.slash_commands.push_completion(HostCommandCompletion {
+            request_id,
+            line: pending.line,
+            outcome,
+        });
+        self.dirty = true;
     }
 
     fn apply_model_catalog(&mut self, result: ClientResult<ModelCatalog>) {
@@ -1573,6 +1892,134 @@ fn permission_error_copy(preset: &str, error: &ClientError) -> String {
     truncate_utf8(raw, PERMISSION_ERROR_BYTES)
 }
 
+fn sanitize_plain_text(text: &str, max_bytes: usize) -> String {
+    let mut normalized = String::new();
+    let mut truncated = false;
+    for part in text.split(|ch: char| ch.is_whitespace() || ch.is_control()) {
+        if part.is_empty() {
+            continue;
+        }
+        if !normalized.is_empty() {
+            if normalized.len() + 1 > max_bytes {
+                truncated = true;
+                break;
+            }
+            normalized.push(' ');
+        }
+        for ch in part.chars() {
+            if normalized.len() + ch.len_utf8() > max_bytes {
+                truncated = true;
+                break;
+            }
+            normalized.push(ch);
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        normalized.push('…');
+    }
+    normalized
+}
+
+fn sanitize_multiline_text(text: &str, max_bytes: usize) -> String {
+    let mut sanitized = String::new();
+    let mut chars = text.chars().peekable();
+    let mut truncated = false;
+    while let Some(ch) = chars.next() {
+        let normalized = match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                '\n'
+            }
+            '\n' | '\t' => ch,
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if sanitized.len() + normalized.len_utf8() > max_bytes {
+            truncated = true;
+            break;
+        }
+        sanitized.push(normalized);
+    }
+    if sanitized.trim().is_empty() {
+        return String::new();
+    }
+    if truncated {
+        sanitized.push('…');
+    }
+    sanitized
+}
+
+fn command_catalog_error_copy(error: &ClientError) -> String {
+    match error {
+        ClientError::CommandQueueFull => {
+            "Session is busy with other requests. Retry loading slash commands.".to_owned()
+        }
+        ClientError::Timeout { .. } => {
+            "Loading slash commands from the Host timed out. Try again.".to_owned()
+        }
+        ClientError::ConnectionClosed | ClientError::Transport { .. } => {
+            "Connection to the Host was interrupted while loading slash commands.".to_owned()
+        }
+        ClientError::Remote { message, .. } => {
+            const PREFIX: &str = "Could not load slash commands: ";
+            let detail =
+                sanitize_plain_text(message, SLASH_ERROR_BYTES.saturating_sub(PREFIX.len()));
+            if detail.is_empty() {
+                "Could not load slash commands from the Host. Try again.".to_owned()
+            } else {
+                format!("{PREFIX}{detail}")
+            }
+        }
+        ClientError::Protocol(_)
+        | ClientError::ResponseTooLarge { .. }
+        | ClientError::HttpStatus { .. }
+        | ClientError::Authentication { .. }
+        | ClientError::InvalidAuthUrl
+        | ClientError::MissingCookie
+        | ClientError::StreamOverflow => {
+            "Could not load slash commands from the Host. Try again.".to_owned()
+        }
+    }
+}
+
+fn slash_command_error_copy(error: &ClientError) -> String {
+    match error {
+        ClientError::CommandQueueFull => {
+            "Session is busy with other requests. Retry the slash command.".to_owned()
+        }
+        ClientError::Timeout { .. } => {
+            "Slash command timed out waiting for the Host. Try again.".to_owned()
+        }
+        ClientError::ConnectionClosed | ClientError::Transport { .. } => {
+            "Connection to the Host was interrupted before the command finished.".to_owned()
+        }
+        ClientError::Remote { message, .. } => {
+            const PREFIX: &str = "Could not run slash command: ";
+            let detail =
+                sanitize_plain_text(message, SLASH_ERROR_BYTES.saturating_sub(PREFIX.len()));
+            if detail.is_empty() {
+                "Could not run slash command on the Host. Try again.".to_owned()
+            } else {
+                format!("{PREFIX}{detail}")
+            }
+        }
+        ClientError::Protocol(_)
+        | ClientError::ResponseTooLarge { .. }
+        | ClientError::HttpStatus { .. }
+        | ClientError::Authentication { .. }
+        | ClientError::InvalidAuthUrl
+        | ClientError::MissingCookie
+        | ClientError::StreamOverflow => {
+            "Could not run slash command on the Host. Try again.".to_owned()
+        }
+    }
+}
+
 fn older_page_error_copy(error: &ClientError) -> String {
     match error {
         ClientError::CommandQueueFull => {
@@ -1766,6 +2213,13 @@ mod tests {
         );
     }
 
+    fn drain_refresh_commands(commands: &mut mpsc::Receiver<TransportCommand>) {
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(TransportCommand::RefreshCommands)
+        ));
+    }
+
     fn selection(effort: Option<&str>) -> ModelSelection {
         ModelSelection {
             route: ModelRoute {
@@ -1879,6 +2333,7 @@ mod tests {
         let mut fixture = fixture();
         connect(&fixture);
         fixture.bridge.borrow_mut().poll();
+        drain_refresh_commands(&mut fixture.commands);
 
         assert_eq!(
             send_intent(
@@ -1945,6 +2400,7 @@ mod tests {
         let mut fixture = fixture();
         connect(&fixture);
         fixture.bridge.borrow_mut().poll();
+        drain_refresh_commands(&mut fixture.commands);
 
         let other_session = SessionKey::new(session_key().worktree, "other-session");
         assert_eq!(
@@ -2031,6 +2487,7 @@ mod tests {
         offer_models(&fixture);
         send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
         fixture.bridge.borrow_mut().poll();
+        drain_refresh_commands(&mut fixture.commands);
 
         assert_eq!(
             send_intent(
@@ -2128,6 +2585,7 @@ mod tests {
             .try_send(TransportEvent::FollowFrame(snapshot(&[], -1)))
             .expect("queue snapshot");
         let _ = bridge.poll();
+        drain_refresh_commands(&mut command_rx);
 
         let item_ids: Vec<String> = (1..=20).map(|idx| format!("q-{idx}")).collect();
         assert_eq!(
@@ -2164,6 +2622,7 @@ mod tests {
         offer_models(&fixture);
         send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
         fixture.bridge.borrow_mut().poll();
+        drain_refresh_commands(&mut fixture.commands);
 
         let foreign = SessionKey::new(
             WorktreeKey::new(ProjectKey::new("host", "project"), "worktree"),
@@ -2210,6 +2669,7 @@ mod tests {
         connect(&fixture);
         offer_models(&fixture);
         fixture.bridge.borrow_mut().poll();
+        drain_refresh_commands(&mut fixture.commands);
         assert_eq!(
             send_prompt(&fixture, 1, "before snapshot"),
             EffectResult::Unavailable
@@ -2312,6 +2772,7 @@ mod tests {
             .borrow_mut()
             .poll()
             .expect("pending approval");
+        drain_refresh_commands(&mut fixture.commands);
         let call = projection
             .items
             .iter()
@@ -2472,6 +2933,7 @@ mod tests {
         );
 
         let projection = fixture.bridge.borrow_mut().poll().expect("ready catalog");
+        drain_refresh_commands(&mut fixture.commands);
         let expected = ModelSelection {
             route: fallback_route,
             effort: Some("medium".to_owned()),
@@ -2647,6 +3109,13 @@ mod tests {
         };
         let alpha_route = route("provider-alpha");
         let beta_route = route("provider-beta");
+        send(
+            &fixture,
+            TransportEvent::ModelCatalog(Ok(shared_name_catalog(&alpha_route, &beta_route))),
+        );
+
+        let projection = fixture.bridge.borrow_mut().poll().expect("catalog ready");
+        drain_refresh_commands(&mut fixture.commands);
         let select_model = |selection: ModelSelection| {
             send_intent(
                 &fixture,
@@ -2657,12 +3126,6 @@ mod tests {
                 },
             )
         };
-        send(
-            &fixture,
-            TransportEvent::ModelCatalog(Ok(shared_name_catalog(&alpha_route, &beta_route))),
-        );
-
-        let projection = fixture.bridge.borrow_mut().poll().expect("catalog ready");
         assert!(fixture.bridge.borrow().catalog_ready());
         assert!(fixture.bridge.borrow().catalog_failures().is_empty());
         assert_eq!(
@@ -2803,6 +3266,7 @@ mod tests {
         );
 
         let before = fixture.bridge.borrow_mut().poll().expect("initial catalog");
+        drain_refresh_commands(&mut fixture.commands);
         assert_eq!(before.generation, 1);
         assert_eq!(before.connection, ConnectionState::Online);
         assert!(before.models.is_empty());
@@ -2865,7 +3329,7 @@ mod tests {
 
     #[test]
     fn provider_bridge_refresh_model_catalog_ignores_terminated_and_notices_full_queue() {
-        let (commands, _command_rx) = mpsc::channel(1);
+        let (commands, mut command_rx) = mpsc::channel(1);
         let (event_tx, events) = mpsc::channel(4);
         let mut bridge =
             HostSessionBridge::new(session_key(), "Project".to_owned(), 0, commands, events);
@@ -2875,6 +3339,7 @@ mod tests {
             })
             .expect("queue connected");
         let _ = bridge.poll();
+        drain_refresh_commands(&mut command_rx);
 
         assert!(bridge.request_model_catalog_refresh());
         assert!(
@@ -2923,6 +3388,7 @@ mod tests {
         offer_models(&fixture);
         send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
         let _ = fixture.bridge.borrow_mut().poll();
+        drain_refresh_commands(&mut fixture.commands);
 
         send(
             &fixture,
@@ -3036,6 +3502,7 @@ mod tests {
             .try_send(TransportEvent::Host(live_user_question("client-1", "uq-1")))
             .unwrap();
         let _ = bridge.poll();
+        drain_refresh_commands(&mut command_rx);
 
         assert!(bridge.request_model_catalog_refresh());
         assert_eq!(
@@ -3173,6 +3640,7 @@ mod tests {
         let mut fx = fixture();
         connect(&fx);
         let _ = fx.bridge.borrow_mut().poll();
+        drain_refresh_commands(&mut fx.commands);
 
         let running_job = running_job_view("bash-7");
         send(
@@ -3276,6 +3744,7 @@ mod tests {
         let mut fx = fixture();
         connect(&fx);
         let _ = fx.bridge.borrow_mut().poll();
+        drain_refresh_commands(&mut fx.commands);
 
         let running_job = running_job_view("bash-7");
         send(
@@ -3387,6 +3856,7 @@ mod tests {
             })
             .unwrap();
         let _ = bridge.poll();
+        drain_refresh_commands(&mut command_rx);
 
         // Rapid A -> B -> A follow sequence assigns monotonic follow_ids.
         assert_eq!(bridge.follow_job_output("job-a"), EffectResult::Recorded);
@@ -3487,6 +3957,7 @@ mod tests {
             })
             .unwrap();
         let _ = bridge_1.poll();
+        drain_refresh_commands(&mut command_rx_1);
 
         assert_eq!(bridge_1.follow_job_output("bash-7"), EffectResult::Recorded);
         let follow_1 = recv_follow_command(&mut command_rx_1, "bash-7", None);
@@ -3524,6 +3995,7 @@ mod tests {
             })
             .unwrap();
         let _ = bridge_2.poll();
+        drain_refresh_commands(&mut command_rx_2);
 
         // Re-following on the replacement bridge sends from: Some(7) with a newer follow_id.
         assert_eq!(bridge_2.follow_job_output("bash-7"), EffectResult::Recorded);
@@ -4026,6 +4498,7 @@ mod tests {
         offer_models(&fixture);
         send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
         let _ = fixture.bridge.borrow_mut().poll();
+        drain_refresh_commands(&mut fixture.commands);
 
         assert_eq!(fixture.bridge.borrow().host_queue(), []);
         assert!(!fixture.bridge.borrow().host_queue_paused());
@@ -4368,12 +4841,13 @@ mod tests {
     }
 
     fn connected_permission_fixture(initial_preset: &str) -> Fixture {
-        let fixture = fixture();
+        let mut fixture = fixture();
         connect(&fixture);
         let mut initial = snapshot(&[], -1);
         initial["projections"]["values"]["permissions"] = json!({ "currentValue": initial_preset });
         send(&fixture, TransportEvent::FollowFrame(initial));
         assert!(fixture.bridge.borrow_mut().poll().is_some());
+        drain_refresh_commands(&mut fixture.commands);
         fixture
     }
 
@@ -4423,6 +4897,7 @@ mod tests {
             json!({ "currentValue": "workspace-write" });
         send(&fixture, TransportEvent::FollowFrame(initial));
         assert!(fixture.bridge.borrow_mut().poll().is_some());
+        drain_refresh_commands(&mut fixture.commands);
 
         // Reserved `custom` and malformed presets are rejected before transport dispatch.
         for invalid in ["", "custom", "read-only\n/compact", "/permission read-only"] {
@@ -4814,6 +5289,7 @@ mod tests {
             ))
             .unwrap();
         assert!(bridge.poll().is_some());
+        drain_refresh_commands(&mut command_rx);
         assert!(bridge.take_permission_catalog_invalidated());
         assert!(!bridge.take_permission_catalog_invalidated());
 
@@ -4977,7 +5453,7 @@ mod tests {
         )
     }
 
-    fn seed_live_standalone_approval(fixture: &Fixture) -> u64 {
+    fn seed_live_standalone_approval(fixture: &mut Fixture) -> u64 {
         connect(fixture);
         send(
             fixture,
@@ -5000,6 +5476,7 @@ mod tests {
             .borrow_mut()
             .poll()
             .expect("standalone approval projection");
+        drain_refresh_commands(&mut fixture.commands);
         assert!(pending.items.is_empty());
         assert_eq!(pending.standalone_approvals.len(), 1);
         assert_eq!(pending.standalone_approvals[0].approval_id, "ev-1");
@@ -5015,7 +5492,7 @@ mod tests {
         use super::super::StandaloneApprovalState;
 
         let mut fixture = fixture();
-        let generation = seed_live_standalone_approval(&fixture);
+        let generation = seed_live_standalone_approval(&mut fixture);
 
         // Wrong generation fails closed; valid submit transitions to Submitting.
         assert_eq!(
@@ -5166,6 +5643,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn standalone_approval_bridge_handles_queue_full_offline_carry_stale_and_dismiss() {
         use super::super::{
             StandaloneApprovalState, UnanswerableApprovalReason,
@@ -5190,6 +5668,7 @@ mod tests {
             )))
             .unwrap();
         let proj_1 = bridge_1.poll().expect("initial standalone projection");
+        drain_refresh_commands(&mut command_rx_1);
         assert_eq!(
             proj_1.standalone_approvals[0].state,
             StandaloneApprovalState::Pending
@@ -5364,5 +5843,725 @@ mod tests {
         let reconnected = bridge_2.poll().expect("reconnected snapshot");
         assert!(bridge_2.has_snapshot());
         assert_eq!(reconnected.standalone_approvals, []);
+    }
+
+    fn sample_command_descriptors() -> Vec<CommandDescriptor> {
+        vec![
+            CommandDescriptor {
+                definition_id: Some("builtin:permission".to_owned()),
+                name: "permission".to_owned(),
+                description: "Inspect or switch permission preset".to_owned(),
+                input: Some(metis::client::CommandInputDescriptor {
+                    hint: "[preset]".to_owned(),
+                    attachments: false,
+                }),
+            },
+            CommandDescriptor {
+                definition_id: Some("builtin:compact".to_owned()),
+                name: "compact".to_owned(),
+                description: "Compact session history".to_owned(),
+                input: None,
+            },
+        ]
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn slash_command_catalog_loads_soft_invalidates_resets_and_degrades_unsupported() {
+        let mut fixture = fixture();
+        assert_eq!(
+            fixture.bridge.borrow().command_catalog_state(),
+            HostCommandCatalogState::Cold
+        );
+
+        // Events before `Connected` are ignored cleanly without queuing RefreshCommands.
+        send(&fixture, TransportEvent::Host(HostEvent::CommandsChanged));
+        send(
+            &fixture,
+            TransportEvent::CommandsCatalog(Ok(sample_command_descriptors())),
+        );
+        let _ = fixture.bridge.borrow_mut().poll();
+        assert_eq!(
+            fixture.bridge.borrow().command_catalog_state(),
+            HostCommandCatalogState::Cold
+        );
+        assert!(fixture.commands.try_recv().is_err());
+
+        // Becoming online (`Connected`) triggers RefreshCommands and transitions Cold -> Loading.
+        connect(&fixture);
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        drain_refresh_commands(&mut fixture.commands);
+        assert_eq!(
+            fixture.bridge.borrow().command_catalog_state(),
+            HostCommandCatalogState::Loading { cached: None }
+        );
+
+        // CommandsCatalog(Ok) transitions to Ready(Rc<Vec<CommandDescriptor>>).
+        let initial_commands = sample_command_descriptors();
+        send(
+            &fixture,
+            TransportEvent::CommandsCatalog(Ok(initial_commands.clone())),
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            fixture.bridge.borrow().command_catalog_state(),
+            HostCommandCatalogState::Ready(Rc::new(initial_commands.clone()))
+        );
+
+        // HostEvent::CommandsChanged soft-invalidates: preserves cached descriptors while reloading.
+        send(&fixture, TransportEvent::Host(HostEvent::CommandsChanged));
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        drain_refresh_commands(&mut fixture.commands);
+        assert_eq!(
+            fixture.bridge.borrow().command_catalog_state(),
+            HostCommandCatalogState::Loading {
+                cached: Some(Rc::new(initial_commands.clone())),
+            }
+        );
+
+        // Transient refresh error records bounded UTF-8-safe message while keeping cached list.
+        send(
+            &fixture,
+            TransportEvent::CommandsCatalog(Err(ClientError::Remote {
+                code: "commands/failed".to_owned(),
+                message: "失败".repeat(400),
+                details: Value::Null,
+            })),
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        match fixture.bridge.borrow().command_catalog_state() {
+            HostCommandCatalogState::Failed { message, cached } => {
+                assert!(message.ends_with('…'));
+                assert!(message.len() <= SLASH_ERROR_BYTES + '…'.len_utf8());
+                assert_eq!(cached, Some(Rc::new(initial_commands.clone())));
+            }
+            other => panic!("expected Failed with cached commands, got {other:?}"),
+        }
+
+        // Explicit refresh_commands() retries while keeping cached descriptors visible.
+        fixture.bridge.borrow_mut().refresh_commands();
+        drain_refresh_commands(&mut fixture.commands);
+        assert_eq!(
+            fixture.bridge.borrow().command_catalog_state(),
+            HostCommandCatalogState::Loading {
+                cached: Some(Rc::new(initial_commands)),
+            }
+        );
+
+        // Unsupported Host endpoint degrades silently without surfacing notices.
+        send(
+            &fixture,
+            TransportEvent::CommandsCatalog(Err(ClientError::Remote {
+                code: "gateway/method-unavailable".to_owned(),
+                message: "commands/list unavailable".to_owned(),
+                details: Value::Null,
+            })),
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            fixture.bridge.borrow().command_catalog_state(),
+            HostCommandCatalogState::Unsupported
+        );
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_notices(),
+            Vec::<String>::new()
+        );
+
+        // Disconnect hard-resets to Cold; reconnect fetches a fresh catalog without stale cache.
+        send(&fixture, TransportEvent::Closed { reason: None });
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            fixture.bridge.borrow().command_catalog_state(),
+            HostCommandCatalogState::Cold
+        );
+
+        connect(&fixture);
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        drain_refresh_commands(&mut fixture.commands);
+        assert_eq!(
+            fixture.bridge.borrow().command_catalog_state(),
+            HostCommandCatalogState::Loading { cached: None }
+        );
+
+        // If the command queue was full during Connected, first snapshot retries while still Cold.
+        let (commands, mut command_rx) = mpsc::channel(1);
+        let (event_tx, event_rx) = mpsc::channel(8);
+        let mut busy_bridge = HostSessionBridge::new(
+            session_key(),
+            "Project".to_owned(),
+            0,
+            commands.clone(),
+            event_rx,
+        );
+        commands
+            .try_send(TransportCommand::RefreshModelCatalog)
+            .expect("occupy single slot before Connected");
+        event_tx
+            .try_send(TransportEvent::Connected {
+                client_id: "client-busy".to_owned(),
+            })
+            .unwrap();
+        let _ = busy_bridge.poll();
+        assert_eq!(
+            busy_bridge.command_catalog_state(),
+            HostCommandCatalogState::Cold
+        );
+        assert!(matches!(
+            command_rx.try_recv(),
+            Ok(TransportCommand::RefreshModelCatalog)
+        ));
+
+        event_tx
+            .try_send(TransportEvent::FollowFrame(snapshot(&[], -1)))
+            .unwrap();
+        let _ = busy_bridge.poll();
+        drain_refresh_commands(&mut command_rx);
+        assert_eq!(
+            busy_bridge.command_catalog_state(),
+            HostCommandCatalogState::Loading { cached: None }
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn slash_command_execute_cancel_not_matched_error_and_disconnect_settlement() {
+        use super::super::host_projection::HostCommandStatus;
+
+        let mut fixture = fixture();
+
+        // Reject offline, pre-snapshot, and empty/whitespace lines without queuing commands.
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .execute_slash_command("/permission".to_owned(), Vec::new()),
+            Err(EffectResult::Unavailable)
+        );
+        connect(&fixture);
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        drain_refresh_commands(&mut fixture.commands);
+        assert_eq!(
+            fixture
+                .bridge
+                .borrow_mut()
+                .execute_slash_command("/permission".to_owned(), Vec::new()),
+            Err(EffectResult::Unavailable)
+        );
+
+        send(&fixture, TransportEvent::FollowFrame(snapshot(&[], -1)));
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+
+        for blank in ["", "   \t\n  "] {
+            assert_eq!(
+                fixture
+                    .bridge
+                    .borrow_mut()
+                    .execute_slash_command(blank.to_owned(), Vec::new()),
+                Err(EffectResult::Unavailable)
+            );
+        }
+        assert!(fixture.commands.try_recv().is_err());
+
+        // Dispatch concurrent commands with attachments and verify monotonic request_ids.
+        let attachments = vec![
+            CommandSubmitAttachment::File {
+                receipt_id: "rcpt-1".to_owned(),
+            },
+            CommandSubmitAttachment::Image {
+                media_type: "image/png".to_owned(),
+                data: "iVBORw0KGgo=".to_owned(),
+                name: Some("screen.png".to_owned()),
+            },
+        ];
+        let req_ok = fixture
+            .bridge
+            .borrow_mut()
+            .execute_slash_command("/permission read-only".to_owned(), attachments.clone())
+            .expect("req_ok queued");
+        let req_err = fixture
+            .bridge
+            .borrow_mut()
+            .execute_slash_command("/permission bad".to_owned(), Vec::new())
+            .expect("req_err queued");
+        let req_not_matched = fixture
+            .bridge
+            .borrow_mut()
+            .execute_slash_command("/unknown".to_owned(), Vec::new())
+            .expect("req_not_matched queued");
+        let req_cancel = fixture
+            .bridge
+            .borrow_mut()
+            .execute_slash_command("/compact".to_owned(), Vec::new())
+            .expect("req_cancel queued");
+        let req_transport_err = fixture
+            .bridge
+            .borrow_mut()
+            .execute_slash_command("/plan".to_owned(), Vec::new())
+            .expect("req_transport_err queued");
+        assert!(
+            req_ok < req_err
+                && req_err < req_not_matched
+                && req_not_matched < req_cancel
+                && req_cancel < req_transport_err
+        );
+        assert_eq!(fixture.bridge.borrow().in_flight_slash_commands().len(), 5);
+
+        match fixture.commands.try_recv() {
+            Ok(TransportCommand::ExecuteCommand {
+                request_id,
+                line,
+                attachments: sent_attachments,
+            }) => {
+                assert_eq!(request_id, req_ok);
+                assert_eq!(line, "/permission read-only");
+                assert_eq!(sent_attachments, attachments);
+            }
+            other => panic!("expected first ExecuteCommand, got {other:?}"),
+        }
+        for expected_id in [req_err, req_not_matched, req_cancel, req_transport_err] {
+            assert!(matches!(
+                fixture.commands.try_recv(),
+                Ok(TransportCommand::ExecuteCommand { request_id, .. }) if request_id == expected_id
+            ));
+        }
+
+        // Cancel unknown request_id fails closed; cancelling in-flight sends CancelCommand.
+        assert_eq!(
+            fixture.bridge.borrow_mut().cancel_slash_command(9_999),
+            EffectResult::Unavailable
+        );
+        assert_eq!(
+            fixture.bridge.borrow_mut().cancel_slash_command(req_cancel),
+            EffectResult::Recorded
+        );
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::CancelCommand { request_id }) if request_id == req_cancel
+        ));
+
+        // Stale/unknown CommandExecuted replies are ignored; all valid outcomes settle cleanly.
+        send(
+            &fixture,
+            TransportEvent::CommandExecuted {
+                request_id: 9_999,
+                line: "/stale".to_owned(),
+                result: Ok(CommandExecuteResponse::NotMatched),
+            },
+        );
+        send(
+            &fixture,
+            TransportEvent::CommandExecuted {
+                request_id: req_ok,
+                line: "/permission read-only".to_owned(),
+                result: Ok(CommandExecuteResponse::Matched {
+                    command_id: "cmd-1".to_owned(),
+                    result: CommandExecuteOutcome::Success {
+                        text: Some("Permission preset set to read-only".to_owned()),
+                        source_event_seq: Some(2),
+                    },
+                }),
+            },
+        );
+        send(
+            &fixture,
+            TransportEvent::CommandExecuted {
+                request_id: req_err,
+                line: "/permission bad".to_owned(),
+                result: Ok(CommandExecuteResponse::Matched {
+                    command_id: "cmd-2".to_owned(),
+                    result: CommandExecuteOutcome::Error {
+                        text: "Unknown preset: bad".to_owned(),
+                    },
+                }),
+            },
+        );
+        send(
+            &fixture,
+            TransportEvent::CommandExecuted {
+                request_id: req_not_matched,
+                line: "/unknown".to_owned(),
+                result: Ok(CommandExecuteResponse::NotMatched),
+            },
+        );
+        send(
+            &fixture,
+            TransportEvent::CommandExecuted {
+                request_id: req_cancel,
+                line: "/compact".to_owned(),
+                result: Err(ClientError::Remote {
+                    code: "gateway/cancelled".to_owned(),
+                    message: "cancelled".to_owned(),
+                    details: Value::Null,
+                }),
+            },
+        );
+        send(
+            &fixture,
+            TransportEvent::CommandExecuted {
+                request_id: req_transport_err,
+                line: "/plan".to_owned(),
+                result: Err(ClientError::Timeout {
+                    operation: "commands/execute",
+                    timeout: std::time::Duration::from_secs(30),
+                }),
+            },
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            fixture.bridge.borrow().in_flight_slash_commands(),
+            Vec::<(u64, String)>::new()
+        );
+
+        let completions = fixture.bridge.borrow_mut().take_slash_command_completions();
+        assert_eq!(completions.len(), 5);
+        assert_eq!(
+            completions[0],
+            HostCommandCompletion {
+                request_id: req_ok,
+                line: "/permission read-only".to_owned(),
+                outcome: HostCommandOutcome::MatchedSuccess {
+                    command_id: "cmd-1".to_owned(),
+                    text: Some("Permission preset set to read-only".to_owned()),
+                    source_event_seq: Some(2),
+                },
+            }
+        );
+        assert_eq!(
+            completions[1],
+            HostCommandCompletion {
+                request_id: req_err,
+                line: "/permission bad".to_owned(),
+                outcome: HostCommandOutcome::MatchedError {
+                    command_id: "cmd-2".to_owned(),
+                    text: "Unknown preset: bad".to_owned(),
+                },
+            }
+        );
+        assert_eq!(
+            completions[2],
+            HostCommandCompletion {
+                request_id: req_not_matched,
+                line: "/unknown".to_owned(),
+                outcome: HostCommandOutcome::NotMatched,
+            }
+        );
+        assert_eq!(
+            completions[3],
+            HostCommandCompletion {
+                request_id: req_cancel,
+                line: "/compact".to_owned(),
+                outcome: HostCommandOutcome::Cancelled,
+            }
+        );
+        assert_eq!(completions[4].request_id, req_transport_err);
+        assert!(matches!(
+            &completions[4].outcome,
+            HostCommandOutcome::TransportError(msg) if msg.contains("timed out")
+        ));
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_slash_command_completions(),
+            Vec::<HostCommandCompletion>::new()
+        );
+
+        // Durable command/run + command/done frames are exposed via command_entries().
+        let cmd_run_event = event(
+            0,
+            "command/run",
+            json!({
+                "commandId": "cmd-1",
+                "name": "permission",
+                "args": "read-only",
+            }),
+        );
+        let cmd_done_event = event(
+            1,
+            "command/done",
+            json!({
+                "commandId": "cmd-1",
+                "kind": "success",
+                "text": "Permission preset set to read-only",
+            }),
+        );
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(json!({
+                "type": "event",
+                "event": cmd_run_event.clone(),
+            })),
+        );
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(json!({
+                "type": "event",
+                "event": cmd_done_event.clone(),
+            })),
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        let entries = fixture.bridge.borrow().command_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command_id, "cmd-1");
+        assert_eq!(entries[0].name, "permission");
+        assert_eq!(entries[0].args.as_deref(), Some("read-only"));
+        assert_eq!(
+            entries[0].status,
+            HostCommandStatus::Success {
+                text: Some("Permission preset set to read-only".to_owned()),
+                source_event_seq: None,
+            }
+        );
+
+        // Disconnect settles orphaned in-flight local requests so UI never hangs.
+        let req_orphan = fixture
+            .bridge
+            .borrow_mut()
+            .execute_slash_command("/compact".to_owned(), Vec::new())
+            .expect("req_orphan queued");
+        assert!(matches!(
+            fixture.commands.try_recv(),
+            Ok(TransportCommand::ExecuteCommand { request_id, .. }) if request_id == req_orphan
+        ));
+        send(&fixture, TransportEvent::Closed { reason: None });
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        assert_eq!(
+            fixture.bridge.borrow().in_flight_slash_commands(),
+            Vec::<(u64, String)>::new()
+        );
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_slash_command_completions(),
+            vec![HostCommandCompletion {
+                request_id: req_orphan,
+                line: "/compact".to_owned(),
+                outcome: HostCommandOutcome::TransportError(SLASH_DISCONNECTED_MESSAGE.to_owned(),),
+            }]
+        );
+
+        // Reconnect / new generation also settles orphaned requests and ignores stale replies.
+        connect(&fixture);
+        send(
+            &fixture,
+            TransportEvent::FollowFrame(snapshot(&[cmd_run_event, cmd_done_event], 1)),
+        );
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        drain_refresh_commands(&mut fixture.commands);
+        let req_gen2 = fixture
+            .bridge
+            .borrow_mut()
+            .execute_slash_command("/feedback".to_owned(), Vec::new())
+            .expect("req_gen2 queued");
+        assert!(req_gen2 > req_orphan);
+        let _ = fixture.commands.try_recv();
+
+        connect(&fixture);
+        assert!(fixture.bridge.borrow_mut().poll().is_some());
+        drain_refresh_commands(&mut fixture.commands);
+        assert_eq!(
+            fixture.bridge.borrow().in_flight_slash_commands(),
+            Vec::<(u64, String)>::new()
+        );
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_slash_command_completions(),
+            vec![HostCommandCompletion {
+                request_id: req_gen2,
+                line: "/feedback".to_owned(),
+                outcome: HostCommandOutcome::TransportError(SLASH_DISCONNECTED_MESSAGE.to_owned()),
+            }]
+        );
+        send(
+            &fixture,
+            TransportEvent::CommandExecuted {
+                request_id: req_gen2,
+                line: "/feedback".to_owned(),
+                result: Ok(CommandExecuteResponse::NotMatched),
+            },
+        );
+        let _ = fixture.bridge.borrow_mut().poll();
+        assert_eq!(
+            fixture.bridge.borrow_mut().take_slash_command_completions(),
+            Vec::<HostCommandCompletion>::new()
+        );
+
+        // Queue-full on execute_slash_command returns Unavailable without leaking in-flight state.
+        let (commands, mut command_rx) = mpsc::channel(1);
+        let (event_tx, event_rx) = mpsc::channel(4);
+        let mut tight =
+            HostSessionBridge::new(session_key(), "Project".to_owned(), 0, commands, event_rx);
+        event_tx
+            .try_send(TransportEvent::Connected {
+                client_id: "client-tight".to_owned(),
+            })
+            .unwrap();
+        event_tx
+            .try_send(TransportEvent::FollowFrame(snapshot(&[], -1)))
+            .unwrap();
+        let _ = tight.poll();
+        drain_refresh_commands(&mut command_rx);
+        let first = tight
+            .execute_slash_command("/permission".to_owned(), Vec::new())
+            .expect("first fills 1-slot command queue");
+        assert_eq!(
+            tight.execute_slash_command("/plan".to_owned(), Vec::new()),
+            Err(EffectResult::Unavailable)
+        );
+        assert_eq!(
+            tight.in_flight_slash_commands(),
+            vec![(first, "/permission".to_owned())]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn slash_command_bridge_aligns_capacity_and_sanitizes_direct_rpc_text() {
+        let (commands, mut command_rx) = mpsc::channel(64);
+        let (event_tx, event_rx) = mpsc::channel(64);
+        let mut bridge =
+            HostSessionBridge::new(session_key(), "Project".to_owned(), 0, commands, event_rx);
+        event_tx
+            .try_send(TransportEvent::Connected {
+                client_id: "client-sanitize".to_owned(),
+            })
+            .unwrap();
+        event_tx
+            .try_send(TransportEvent::FollowFrame(snapshot(&[], -1)))
+            .unwrap();
+        let _ = bridge.poll();
+        drain_refresh_commands(&mut command_rx);
+
+        // 1. Capacity aligns with transport's 24-slot budget (8 inflight + 16 queued).
+        assert_eq!(MAX_IN_FLIGHT_SLASH_COMMANDS, 24);
+        let mut ids = Vec::with_capacity(MAX_IN_FLIGHT_SLASH_COMMANDS);
+        for idx in 0..MAX_IN_FLIGHT_SLASH_COMMANDS {
+            let id = bridge
+                .execute_slash_command(format!("/cmd-{idx}"), Vec::new())
+                .expect("within 24-slot capacity");
+            ids.push(id);
+            let _ = command_rx.try_recv();
+        }
+        assert_eq!(
+            bridge.execute_slash_command("/overflow".to_owned(), Vec::new()),
+            Err(EffectResult::Unavailable)
+        );
+
+        // 2. Direct RPC MatchedSuccess / MatchedError sanitize control chars, normalize CRLF,
+        //    preserve newlines, bound UTF-8 length, and drop control-only success text.
+        let huge_success = format!("line1\r\n\x00\x1bline2\n{}", "你".repeat(6_000));
+        let huge_error = format!("err1\r\n\x07\x1berr2\n{}", "错".repeat(6_000));
+        event_tx
+            .try_send(TransportEvent::CommandExecuted {
+                request_id: ids[0],
+                line: "/cmd-0".to_owned(),
+                result: Ok(CommandExecuteResponse::Matched {
+                    command_id: "  cmd-ok\x07\n1 ".to_owned(),
+                    result: CommandExecuteOutcome::Success {
+                        text: Some(huge_success),
+                        source_event_seq: Some(-5),
+                    },
+                }),
+            })
+            .unwrap();
+        event_tx
+            .try_send(TransportEvent::CommandExecuted {
+                request_id: ids[1],
+                line: "/cmd-1".to_owned(),
+                result: Ok(CommandExecuteResponse::Matched {
+                    command_id: "cmd-blank".to_owned(),
+                    result: CommandExecuteOutcome::Success {
+                        text: Some(" \x00\x1b\r\n\t ".to_owned()),
+                        source_event_seq: Some(7),
+                    },
+                }),
+            })
+            .unwrap();
+        event_tx
+            .try_send(TransportEvent::CommandExecuted {
+                request_id: ids[2],
+                line: "/cmd-2".to_owned(),
+                result: Ok(CommandExecuteResponse::Matched {
+                    command_id: "cmd-err\x1b".to_owned(),
+                    result: CommandExecuteOutcome::Error { text: huge_error },
+                }),
+            })
+            .unwrap();
+        event_tx
+            .try_send(TransportEvent::CommandExecuted {
+                request_id: ids[3],
+                line: "/cmd-3".to_owned(),
+                result: Err(ClientError::Remote {
+                    code: "commands/failed".to_owned(),
+                    message: "bad\x00\x1b\r\n\tmsg".to_owned(),
+                    details: Value::Null,
+                }),
+            })
+            .unwrap();
+        event_tx
+            .try_send(TransportEvent::CommandExecuted {
+                request_id: ids[4],
+                line: "/cmd-4".to_owned(),
+                result: Err(ClientError::Remote {
+                    code: "commands/failed".to_owned(),
+                    message: "\x00\x1b\r\n  ".to_owned(),
+                    details: Value::Null,
+                }),
+            })
+            .unwrap();
+        event_tx
+            .try_send(TransportEvent::CommandsCatalog(Err(ClientError::Remote {
+                code: "commands/list-failed".to_owned(),
+                message: "cat\x07\x1b\r\nerr".to_owned(),
+                details: Value::Null,
+            })))
+            .unwrap();
+        let _ = bridge.poll();
+
+        let completions = bridge.take_slash_command_completions();
+        assert_eq!(completions.len(), 5);
+        match &completions[0].outcome {
+            HostCommandOutcome::MatchedSuccess {
+                command_id,
+                text: Some(text),
+                source_event_seq,
+            } => {
+                assert_eq!(command_id, "cmd-ok 1");
+                assert_eq!(*source_event_seq, None);
+                assert!(text.starts_with("line1\nline2\n"));
+                assert!(!text.contains('\r') && !text.contains('\0') && !text.contains('\x1b'));
+                assert!(text.ends_with('…'));
+                assert!(text.len() <= SLASH_COMMAND_TEXT_BYTES + '…'.len_utf8());
+            }
+            other => panic!("expected sanitized MatchedSuccess, got {other:?}"),
+        }
+        assert_eq!(
+            completions[1].outcome,
+            HostCommandOutcome::MatchedSuccess {
+                command_id: "cmd-blank".to_owned(),
+                text: None,
+                source_event_seq: Some(7),
+            }
+        );
+        match &completions[2].outcome {
+            HostCommandOutcome::MatchedError { command_id, text } => {
+                assert_eq!(command_id, "cmd-err");
+                assert!(text.starts_with("err1\nerr2\n"));
+                assert!(!text.contains('\r') && !text.contains('\x07') && !text.contains('\x1b'));
+                assert!(text.ends_with('…'));
+                assert!(text.len() <= SLASH_COMMAND_TEXT_BYTES + '…'.len_utf8());
+            }
+            other => panic!("expected sanitized MatchedError, got {other:?}"),
+        }
+        assert_eq!(
+            completions[3].outcome,
+            HostCommandOutcome::TransportError("Could not run slash command: bad msg".to_owned())
+        );
+        assert_eq!(
+            completions[4].outcome,
+            HostCommandOutcome::TransportError(
+                "Could not run slash command on the Host. Try again.".to_owned()
+            )
+        );
+        match bridge.command_catalog_state() {
+            HostCommandCatalogState::Failed { message, .. } => {
+                assert_eq!(message, "Could not load slash commands: cat err");
+            }
+            other => panic!("expected sanitized Failed catalog state, got {other:?}"),
+        }
     }
 }
