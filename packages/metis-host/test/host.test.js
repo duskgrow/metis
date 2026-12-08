@@ -7,8 +7,6 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { projectKey, writeItem } from "@metis/work";
-
 const hostPath = fileURLToPath(new URL("../lib/host.js", import.meta.url));
 let nextRpcId = 0;
 
@@ -807,29 +805,20 @@ test(
 );
 
 test(
-  "work RPC reads the item graph and maps claim errors",
+  "work RPC manages items through WorkEngine and streams live change events via work/follow",
   {
     timeout: 30_000,
   },
   async (t) => {
-    const store = await mkdtemp(join(tmpdir(), "metis-work-store-"));
-    const host = await launch(t, {
-      env: { ...process.env, METIS_HOME: store },
-    });
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.METIS_HOME;
+    const host = await launch(t, { env: cleanEnv });
     const { webUrl, authUrl } = await waitReady(host);
-    const connect = await fetch(authUrl, {
-      redirect: "manual",
-      signal: AbortSignal.timeout(10_000),
-    });
-    assert.equal(connect.status, 302);
-    const setCookie = connect.headers.get("set-cookie");
-    assert.ok(setCookie);
-    const cookie = setCookie.split(";", 1)[0];
+    const cookie = await authenticate(authUrl);
 
     const project = await mkdtemp(join(tmpdir(), "metis-work-project-"));
     try {
       await writeFile(join(project, "README.md"), "readme\n");
-      await writeFile(join(project, "proof.txt"), "ok\n");
       for (
         const args of [
           ["init", "-q", "-b", "main"],
@@ -844,145 +833,136 @@ test(
         });
       }
 
-      // The ledger lives outside the project; seed it through the same root
-      // the host process resolves from METIS_HOME.
-      writeItem(
-        project,
-        {
-          schema: 1,
-          id: "A-1",
-          title: "first",
-          area: "harness",
-          decision: "proposed",
-          owner: "loon",
-          opened: "2026-12-01",
-          exit: "works",
-          check: { kind: "file", path: "proof.txt" },
-          evidence: ["README.md"],
-          writes: [],
-          dependsOn: [],
-        },
-        join(store, "work", projectKey(project)),
-      );
-
       const opened = await postRpc(webUrl, cookie, "project/open", {
         path: project,
       });
       assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
       const projectId = opened.result.value.projectId;
 
-      const state = await postRpc(webUrl, cookie, "work/state", {
-        projectId,
-      });
-      assert.equal(state.result.ok, true, JSON.stringify(state.result));
-      assert.equal(state.result.value.items.length, 1);
-      assert.equal(state.result.value.items[0].item.id, "A-1");
-      assert.equal(state.result.value.items[0].phase, "proposed");
-
-      const card = await postRpc(webUrl, cookie, "work/card", {
-        projectId,
-        itemId: "A-1",
-      });
-      assert.equal(card.result.ok, true, JSON.stringify(card.result));
-      assert.equal(card.result.value.id, "A-1");
-      assert.deepEqual(card.result.value.blockedBy, []);
-
-      const claim = await postRpc(webUrl, cookie, "work/claim", {
-        projectId,
-        itemId: "A-1",
-        agent: "test",
-      });
-      assert.equal(claim.result.ok, false);
-      assert.equal(claim.result.error.code, "work/not-accepted");
-
-      const decided = await postRpc(webUrl, cookie, "work/decide", {
-        projectId,
-        itemId: "A-1",
-        decision: "accepted",
-      });
-      assert.equal(
-        decided.result.ok,
-        true,
-        JSON.stringify(decided.result),
-      );
-
-      const claimed = await postRpc(webUrl, cookie, "work/claim", {
-        projectId,
-        itemId: "A-1",
-        agent: "test",
-      });
-      assert.equal(
-        claimed.result.ok,
-        true,
-        JSON.stringify(claimed.result),
-      );
-
-      const checkpointed = await postRpc(
-        webUrl,
-        cookie,
-        "work/checkpoint",
-        {
-          projectId,
-          itemId: "A-1",
-        },
-      );
-      assert.equal(
-        checkpointed.result.ok,
-        true,
-        JSON.stringify(checkpointed.result),
-      );
-
-      const submitted = await postRpc(webUrl, cookie, "work/submit", {
-        projectId,
-        itemId: "A-1",
-        agent: "test",
-      });
-      assert.equal(
-        submitted.result.ok,
-        true,
-        JSON.stringify(submitted.result),
-      );
-      assert.equal(submitted.result.value.phase, "verified");
-
-      const closed = await postRpc(webUrl, cookie, "work/close", {
-        projectId,
-        itemId: "A-1",
-        ref: "PR #1",
-      });
-      assert.equal(closed.result.ok, true, JSON.stringify(closed.result));
-      assert.equal(closed.result.value.ref, "PR #1");
-
-      const afterClose = await postRpc(webUrl, cookie, "work/card", {
-        projectId,
-        itemId: "A-1",
-      });
-      assert.equal(
-        afterClose.result.ok,
-        true,
-        JSON.stringify(afterClose.result),
-      );
-      assert.equal(afterClose.result.value.phase, "done");
-
-      const deleted = await postRpc(webUrl, cookie, "work/delete", {
-        projectId,
-        itemId: "A-1",
-      });
-      assert.equal(
-        deleted.result.ok,
-        true,
-        JSON.stringify(deleted.result),
-      );
-      assert.equal(deleted.result.value.deleted, true);
-
-      const afterDelete = await postRpc(webUrl, cookie, "work/state", {
+      const resolvedSpace = await postRpc(webUrl, cookie, "work/space", {
+        action: "resolve",
         projectId,
       });
       assert.equal(
-        afterDelete.result.ok,
+        resolvedSpace.result.ok,
         true,
-        JSON.stringify(afterDelete.result),
+        JSON.stringify(resolvedSpace.result),
       );
-      assert.equal(afterDelete.result.value.items.length, 0);
+      const space = resolvedSpace.result.value.space;
+      assert.equal(space.kind, "git");
+      assert.ok(space.id.startsWith("git-"));
+
+      // Ledger is backed by injected stateRoot without relying on METIS_HOME.
+      const dbStat = await stat(join(host.stateRoot, "work", "ledger.db"));
+      assert.equal(dbStat.isFile(), true);
+
+      // Open work/follow stream before mutating items so live events arrive in order.
+      const mux = await openRemoteMuxConnection(webUrl, cookie);
+      t.after(() => mux.close());
+      mux.openStream("work-follow-1", "work/follow", {
+        request: { spaceId: space.id, afterSeq: 0 },
+      });
+
+      const receivedEvents = [];
+      const waitForEvent = async (predicate, label) => {
+        const existing = receivedEvents.find(predicate);
+        if (existing) return existing;
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline) {
+          const frame = await mux.nextFrame(Math.max(100, deadline - Date.now()));
+          if (frame?.type === "item" && frame.streamId === "work-follow-1") {
+            receivedEvents.push(frame.value);
+            if (predicate(frame.value)) return frame.value;
+          }
+        }
+        assert.fail(
+          `timed out waiting for work/follow event (${label}); received=${JSON.stringify(receivedEvents)}`,
+        );
+      };
+
+      await waitForEvent(
+        (ev) => ev.type === "space.created" && ev.spaceId === space.id,
+        "space.created replay",
+      );
+
+      const added = await postRpc(webUrl, cookie, "work/add", {
+        projectId,
+        title: "First task",
+        why: "Verify WorkService RPC surface",
+        goal: "Item flows through inbox -> todo -> dropped",
+      });
+      assert.equal(added.result.ok, true, JSON.stringify(added.result));
+      const itemId = added.result.value.id;
+      assert.equal(added.result.value.state, "inbox");
+      assert.equal(added.result.value.spaceId, space.id);
+
+      await waitForEvent(
+        (ev) => ev.type === "item.created" && ev.itemId === itemId,
+        "item.created live",
+      );
+
+      const status = await postRpc(webUrl, cookie, "work/status", {
+        projectId,
+      });
+      assert.equal(status.result.ok, true, JSON.stringify(status.result));
+      assert.equal(status.result.value.counts.inbox, 1);
+
+      const listed = await postRpc(webUrl, cookie, "work/list", {
+        projectId,
+      });
+      assert.equal(listed.result.ok, true, JSON.stringify(listed.result));
+      assert.equal(listed.result.value.length, 1);
+      assert.equal(listed.result.value[0].id, itemId);
+
+      const shown = await postRpc(webUrl, cookie, "work/show", { itemId });
+      assert.equal(shown.result.ok, true, JSON.stringify(shown.result));
+      assert.equal(shown.result.value.item.id, itemId);
+      assert.equal(shown.result.value.item.intent.title, "First task");
+
+      // Starting an inbox item fails with a mapped WorkError code.
+      const startBeforeApprove = await postRpc(webUrl, cookie, "work/start", {
+        itemId,
+        actor: "test-agent",
+      });
+      assert.equal(startBeforeApprove.result.ok, false);
+      assert.equal(
+        startBeforeApprove.result.error.code,
+        "work/invalid-transition",
+      );
+
+      const approved = await postRpc(webUrl, cookie, "work/approve", {
+        itemId,
+      });
+      assert.equal(approved.result.ok, true, JSON.stringify(approved.result));
+      assert.equal(approved.result.value.state, "todo");
+
+      await waitForEvent(
+        (ev) => ev.type === "item.decided" && ev.itemId === itemId,
+        "item.decided after approve",
+      );
+
+      const dropped = await postRpc(webUrl, cookie, "work/drop", {
+        itemId,
+        reason: "No longer needed in smoke test",
+      });
+      assert.equal(dropped.result.ok, true, JSON.stringify(dropped.result));
+      assert.equal(dropped.result.value.state, "dropped");
+      assert.equal(
+        dropped.result.value.stateReason,
+        "No longer needed in smoke test",
+      );
+
+      const activeAfterDrop = await postRpc(webUrl, cookie, "work/list", {
+        projectId,
+      });
+      assert.equal(
+        activeAfterDrop.result.ok,
+        true,
+        JSON.stringify(activeAfterDrop.result),
+      );
+      assert.equal(activeAfterDrop.result.value.length, 0);
+
+      mux.cancelStream("work-follow-1");
     } finally {
       await rm(project, { recursive: true, force: true });
     }

@@ -29,6 +29,7 @@ const SECURITY_PROTECTED_NAMESPACES = new Set([
   "plugin-manager",
   "tool-plugin-manager",
   "typert-loader",
+  "metis-host",
 ]);
 const FORBIDDEN_PLUGIN_MANAGER_IDS = new Set([
   "plugin-manager",
@@ -564,7 +565,7 @@ async function writeBuiltinBundle(
                 name: "@deepseek-ai/dsh-tool-ask-user",
                 config: { mode: "legacy" },
               },
-              { id: "metis-host", name: plugin },
+              { id: "metis-host", name: plugin, config: { stateRoot } },
             ],
           },
         ],
