@@ -51,7 +51,7 @@
 
 ## 季度 audit
 
-`just design-audit`（`cargo xtask design audit`）是季度复核入口，不进 `ci`：
+`cargo xtask design audit` 是季度复核入口，不进 `ci`：
 
 - 列出每个来源的 pin、章节与处置数量、验证回执和到期状态；
 - 对仓库内来源比较锁定 commit 与工作树的标题，指出新增与删除的章节；

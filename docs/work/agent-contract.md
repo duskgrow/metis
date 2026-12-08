@@ -1,51 +1,21 @@
-# Work ledger: agent contract
+# Work Ledger
 
-Injected by the work capability at session start. It is not a project file, and no project
-gets a copy.
+Use the 9 Work tools to coordinate durable work across sessions:
 
-## What it is
+- Inspect: `work_list` (active items & status), `work_get` (full Intent/Plan/Handoff/Delivery/children), `work_search` (FTS5 over active and historical items).
+- Plan & propose: `work_propose` (propose a Goal or Task), `work_split` (break a Goal into child Tasks), `work_batch_suggest` (suggest a lateral Batch for owner review).
+- Execute & deliver: `work_start` (claim a ready `todo` item and record/update its execution-time Plan), `work_handoff` (checkpoint decisions, pitfalls, nextStep, and Plan), `work_deliver` (submit completed work with verification).
 
-The session has a work ledger: the owner's list of accepted work and the proof that each
-item is done. It lives outside the project. The project has no ledger files and no
-markers, so `work_card` is the only place an item is defined.
+Rules:
 
-Two rules carry everything:
+- Hierarchy is capped at two levels: top-level `goal` -> leaf `task` (or standalone `task`).
+- Owner triage and approval are never bypassed: top-level proposals enter `inbox`; child tasks under an approved Goal inherit `todo` unless marked `outOfScope: true`.
+- Author or refine the execution `plan` (scope, steps, verification) when starting or handing off work.
+- On `work_deliver`, always include a concise `summary` and actionable `howToExperience` steps so the owner can immediately experience or verify the outcome.
+- When investigating a bug, regression, or follow-up, search prior cards first with `work_search` and inspect relevant deliveries/handoffs with `work_get` before deciding or proposing follow-up work.
 
-- **Only `accepted` items are work.** A `proposed` item is a suggestion: do not start it,
-  and do not report it as committed scope.
-- **Done is a verified delivery closed by the owner, not code written.** You cannot
-  produce a receipt or close an item. Once closed, a task is permanently done.
+Boundaries:
 
-## The loop
-
-1. `work_card <id>` — goal, exit criteria, check, write set, budget, dependencies, phase.
-   Re-read it after a compaction; do not reconstruct it from memory.
-2. `work_claim <id>` — unless the session was opened from the item, which claims it for
-   you.
-3. Do the work. `work_checkpoint <id>` records the measured diff, and `turn/end` records
-   one automatically. One checkpoint at a time, inside the card's budget.
-4. `work_submit <id>` — the delivery gate. It requires a clean tree, changes inside the
-   card's write set, and no budget overrun; a runner in a separate worktree then executes
-   the card's check. A failure comes back as `rejected` with output: fix it and submit
-   again.
-5. `work_release <id>` when you stop. A crashed process leaves a lease that expires.
-
-## Prohibitions
-
-- Never accept, close, or delete items: no `decide`, no `close`, no `delete`, no editing
-  `decision`.
-- Never produce proof. You may run project commands to see whether they pass; `submit` is
-  the only path into acceptance.
-- Never write the store directly.
-- Never add ledger files, `work:<id>` markers or a second task list to the project.
-
-## Proposing
-
-`work_propose` with a title, area, evidence paths and a proposed exit criterion. The store
-allocates the id. A proposal is not work, and accepting it is not yours to do.
-
-## When something is wrong
-
-Report the item id and the blocker: `blocked by <ids>`, `rejected: <first line of output>`,
-or `ambiguous: <what the card does not say>`. Do not invent a work item in prose, and do
-not infer work from the conversation. If no accepted item exists, stop and ask the owner.
+- The ledger lives outside the repository under `<METIS_HOME>/work/`; never add ledger files, `work:<id>` markers, or parallel gap lists to a project repository, and never write the store directly.
+- Owner-only actions (`approve`, `defer`, `drop`, `delete`, `edit`, `reopen`, `review`, `batch create/decide/assign`, `artifact put`) are never exposed as agent tools.
+- This document mirrors `WORK_AGENT_CONTRACT` in `packages/metis-host/src/work-plugin.ts`, which the dsh `WorkPlugin` injects via `systemPrompt` alongside dynamic active-item snapshots in `agent/pre-step`.

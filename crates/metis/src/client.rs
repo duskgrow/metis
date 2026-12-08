@@ -58,6 +58,11 @@ const MAX_DESCRIBE_CREDENTIAL_REFS: usize = 64;
 /// unary `request_timeout`.
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Default deadline for `work/deliver` so Host verification commands (which
+/// default to 300s plus kill grace and Git probes) do not hit the shorter
+/// unary `request_timeout`.
+pub const DEFAULT_WORK_DELIVER_TIMEOUT: Duration = Duration::from_secs(330);
+
 /// Deadlines used by one client. Long-lived stream reads have no implicit deadline.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DshClientConfig {
@@ -2068,6 +2073,33 @@ impl DshClient {
         })
     }
 
+    /// Exchange `runtime.auth_url()` for an API cookie without opening the
+    /// WebSocket `/api/remote.mux` or `$events` stream.
+    ///
+    /// Intended for short-lived unary RPC callers (such as one-shot CLI
+    /// commands) that do not consume host events or mux streams. Stream
+    /// operations on this client fail immediately with [`ClientError::ConnectionClosed`].
+    pub async fn connect_rpc_only(auth_url: &str, config: DshClientConfig) -> ClientResult<Self> {
+        let (http, base_url, cookie, sensitive) =
+            authenticate_with_options(auth_url, config, false).await?;
+        let (commands, _) = mpsc::channel(1);
+        let shared = Arc::new(MuxShared::new());
+        shared.terminate(ClientError::ConnectionClosed);
+        Ok(Self {
+            http,
+            base_url,
+            cookie,
+            sensitive,
+            config,
+            next_id: AtomicU64::new(0),
+            commands,
+            shared,
+            events: None,
+            client_id: String::new(),
+            task: None,
+        })
+    }
+
     /// Opaque identity of this `$events` generation.
     #[must_use]
     pub fn client_id(&self) -> &str {
@@ -3024,6 +3056,174 @@ impl DshClient {
         map_job_kill_result(response)
     }
 
+    /// Effective timeout for `work/deliver`, which may execute a verification
+    /// command on the Host.
+    #[must_use]
+    pub fn work_deliver_timeout(&self) -> Duration {
+        self.config
+            .request_timeout
+            .max(DEFAULT_WORK_DELIVER_TIMEOUT)
+    }
+
+    /// Invoke a unary `work/*` Host RPC with `{ "request": request }` args.
+    ///
+    /// `method` must be a valid `work/<name>` endpoint. `Value::Null` requests
+    /// are normalized to `{}`; non-object requests are rejected before sending.
+    /// Uses [`Self::work_deliver_timeout`] for `work/deliver` and
+    /// `config.request_timeout` for all other endpoints.
+    pub async fn work_rpc(&self, method: &str, request: Value) -> ClientResult<Value> {
+        let deadline = if method == "work/deliver" {
+            self.work_deliver_timeout()
+        } else {
+            self.config.request_timeout
+        };
+        self.work_rpc_with_timeout(method, request, deadline).await
+    }
+
+    /// Invoke a unary `work/*` Host RPC with an explicit deadline.
+    pub async fn work_rpc_with_timeout(
+        &self,
+        method: &str,
+        request: Value,
+        deadline: Duration,
+    ) -> ClientResult<Value> {
+        validate_work_rpc_method(method)?;
+        let args = normalize_work_rpc_args(request)?;
+        self.rpc_with_options(method, args, deadline, &[], work_rpc_response_limit(method))
+            .await
+    }
+
+    /// Resolve, list, or fetch a work space via `work/space`.
+    pub async fn work_space(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/space", request).await
+    }
+
+    /// Read the work status overview for a space via `work/status`.
+    pub async fn work_status(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/status", request).await
+    }
+
+    /// List work items in a space via `work/list`.
+    pub async fn work_list(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/list", request).await
+    }
+
+    /// Inspect full detail for one work item via `work/show`.
+    pub async fn work_show(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/show", request).await
+    }
+
+    /// Create a work item via `work/add`.
+    pub async fn work_add(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/add", request).await
+    }
+
+    /// Edit a work item via `work/edit` (owner-only).
+    pub async fn work_edit(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/edit", request).await
+    }
+
+    /// Approve a proposed work item via `work/approve` (owner-only).
+    pub async fn work_approve(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/approve", request).await
+    }
+
+    /// Defer a work item via `work/defer` (owner-only).
+    pub async fn work_defer(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/defer", request).await
+    }
+
+    /// Drop a work item via `work/drop` (owner-only).
+    pub async fn work_drop(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/drop", request).await
+    }
+
+    /// Record an owner triage decision on a work item via `work/decide` (owner-only).
+    pub async fn work_decide(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/decide", request).await
+    }
+
+    /// Delete a work item via `work/delete` (owner-only).
+    pub async fn work_delete(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/delete", request).await
+    }
+
+    /// Reopen a work item via `work/reopen` (owner-only).
+    pub async fn work_reopen(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/reopen", request).await
+    }
+
+    /// Review a delivery on a work item via `work/review` (owner-only).
+    pub async fn work_review(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/review", request).await
+    }
+
+    /// Claim and start a work item via `work/start`.
+    pub async fn work_start(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/start", request).await
+    }
+
+    /// Renew an active work item lease via `work/heartbeat`.
+    pub async fn work_heartbeat(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/heartbeat", request).await
+    }
+
+    /// Release an active work item lease via `work/release`.
+    pub async fn work_release(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/release", request).await
+    }
+
+    /// Record a handoff note on a work item via `work/handoff`.
+    pub async fn work_handoff(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/handoff", request).await
+    }
+
+    /// Attach or update a work plan on a work item via `work/plan`.
+    pub async fn work_plan(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/plan", request).await
+    }
+
+    /// Deliver a work item (including Host verification) via `work/deliver`
+    /// using [`Self::work_deliver_timeout`].
+    pub async fn work_deliver(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/deliver", request).await
+    }
+
+    /// Deliver a work item via `work/deliver` with an explicit deadline.
+    pub async fn work_deliver_with_timeout(
+        &self,
+        request: Value,
+        deadline: Duration,
+    ) -> ClientResult<Value> {
+        self.work_rpc_with_timeout("work/deliver", request, deadline)
+            .await
+    }
+
+    /// Split a goal into child tasks via `work/split`.
+    pub async fn work_split(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/split", request).await
+    }
+
+    /// Create, suggest, decide, assign, list, or inspect work batches via `work/batch`.
+    pub async fn work_batch(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/batch", request).await
+    }
+
+    /// Search work items via `work/search`.
+    pub async fn work_search(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/search", request).await
+    }
+
+    /// Export a work space via `work/export`.
+    pub async fn work_export(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/export", request).await
+    }
+
+    /// Store, read, or list work artifacts via `work/artifact`.
+    pub async fn work_artifact(&self, request: Value) -> ClientResult<Value> {
+        self.work_rpc("work/artifact", request).await
+    }
+
     /// Open a Remote stream with `payload.args` and wait for its first item.
     async fn open_stream(&self, endpoint: &str, args: Value) -> ClientResult<DshStream> {
         if endpoint.is_empty() {
@@ -3042,9 +3242,13 @@ impl DshClient {
 
     /// Read and parse one forwarded Host event.
     pub async fn next_event(&mut self) -> ClientResult<HostEvent> {
-        let events = self.events.as_mut().ok_or(ClientError::Protocol(
-            "the $events stream was split from this client",
-        ))?;
+        let events = self.events.as_mut().ok_or_else(|| {
+            if self.task.is_none() {
+                ClientError::ConnectionClosed
+            } else {
+                ClientError::Protocol("the $events stream was split from this client")
+            }
+        })?;
         let value = events.next().await?.ok_or(ClientError::ConnectionClosed)?;
         parse_host_event(&value, &self.client_id)
     }
@@ -3100,6 +3304,9 @@ impl DshClient {
         if let Some(events) = &mut self.events {
             events.cancel();
         }
+        let Some(mut task) = self.task.take() else {
+            return Ok(());
+        };
         if timeout(
             self.config.request_timeout,
             self.commands.send(MuxCommand::Close),
@@ -3107,15 +3314,12 @@ impl DshClient {
         .await
         .is_err()
         {
-            if let Some(task) = self.task.take() {
-                task.abort();
-            }
+            task.abort();
             return Err(ClientError::Timeout {
                 operation: "WebSocket shutdown",
                 timeout: self.config.request_timeout,
             });
         }
-        let mut task = self.task.take().ok_or(ClientError::ConnectionClosed)?;
         match timeout(self.config.request_timeout, &mut task).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err(ClientError::Transport {
@@ -3308,6 +3512,14 @@ async fn authenticate(
     auth_url: &str,
     config: DshClientConfig,
 ) -> ClientResult<(reqwest::Client, Url, Cookie, Arc<Sensitive>)> {
+    authenticate_with_options(auth_url, config, true).await
+}
+
+async fn authenticate_with_options(
+    auth_url: &str,
+    config: DshClientConfig,
+    answer_interactions: bool,
+) -> ClientResult<(reqwest::Client, Url, Cookie, Arc<Sensitive>)> {
     let mut connect_url = Url::parse(auth_url).map_err(|_| ClientError::InvalidAuthUrl)?;
     if connect_url.scheme() != "http"
         || connect_url.path() != "/connect"
@@ -3326,9 +3538,11 @@ async fn authenticate(
         .query_pairs()
         .find(|(name, _)| name == "token")
         .map(|(_, value)| value.into_owned());
-    connect_url
-        .query_pairs_mut()
-        .append_pair("interactions", "answer");
+    if answer_interactions {
+        connect_url
+            .query_pairs_mut()
+            .append_pair("interactions", "answer");
+    }
     let mut base_url = connect_url.clone();
     base_url.set_query(None);
     base_url.set_fragment(None);
@@ -3502,6 +3716,42 @@ fn rpc_envelope(rpc_id: &str, method: &str, args: &Value) -> Value {
         "method": method,
         "payload": { "args": args },
     })
+}
+
+fn validate_work_rpc_method(method: &str) -> ClientResult<()> {
+    let Some(suffix) = method.strip_prefix("work/") else {
+        return Err(ClientError::Protocol(
+            "work RPC method must start with work/",
+        ));
+    };
+    if suffix.is_empty()
+        || !suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(ClientError::Protocol("invalid work RPC method name"));
+    }
+    Ok(())
+}
+
+fn normalize_work_rpc_args(request: Value) -> ClientResult<Value> {
+    let normalized = match request {
+        Value::Null => Value::Object(serde_json::Map::new()),
+        Value::Object(_) => request,
+        _ => {
+            return Err(ClientError::Protocol(
+                "work RPC request must be a JSON object",
+            ));
+        }
+    };
+    Ok(json!({ "request": normalized }))
+}
+
+fn work_rpc_response_limit(method: &str) -> usize {
+    match method {
+        "work/artifact" | "work/export" => MAX_ATTACHMENT_RPC_RESPONSE_BYTES,
+        _ => MAX_RPC_RESPONSE_BYTES,
+    }
 }
 
 fn parse_rpc_response(
@@ -12071,6 +12321,376 @@ mod tests {
             calls[4].1,
             json!({ "request": { "projectId": "proj-1", "path": "legacy.txt", "allowTruncated": true } })
         );
+
+        server.abort();
+    }
+
+    fn work_rpc_mock_result(method: &str, args: &Value) -> Value {
+        match args["request"]["simulateError"].as_str() {
+            Some("owner-required") => json!({
+                "ok": false,
+                "error": {
+                    "code": "work/owner-required",
+                    "message": "Operation work/approve requires owner principal",
+                    "details": {
+                        "operation": "work/approve",
+                        "principal": "agent"
+                    }
+                }
+            }),
+            Some("not-found") => json!({
+                "ok": false,
+                "error": {
+                    "code": "work/not-found",
+                    "message": "Work item \"wi_missing\" not found",
+                    "details": { "itemId": "wi_missing" }
+                }
+            }),
+            Some("invalid-transition") => json!({
+                "ok": false,
+                "error": {
+                    "code": "work/invalid-transition",
+                    "message": "Cannot transition work item wi_1 from done to in_progress",
+                    "details": {
+                        "itemId": "wi_1",
+                        "from": "done",
+                        "to": "in_progress"
+                    }
+                }
+            }),
+            _ => json!({
+                "ok": true,
+                "value": {
+                    "echoMethod": method,
+                    "echoRequest": args["request"]
+                }
+            }),
+        }
+    }
+
+    async fn spawn_work_rpc_mock_server() -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<(String, String, Value)>>>,
+        JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind work rpc mock");
+        let addr = listener.local_addr().expect("local addr");
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let recorded_req = Arc::clone(&recorded_srv);
+                tokio::spawn(async move {
+                    let (request_line, headers, body) = read_http_request(&mut stream).await;
+                    let path = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .to_owned();
+
+                    if path.starts_with("/connect") {
+                        assert!(
+                            !path.contains("interactions=answer"),
+                            "connect_rpc_only must not request interactions=answer: {path}"
+                        );
+                        let response = "HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: dsh_session=rpc-only-cookie; HttpOnly; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        return;
+                    }
+
+                    let cookie = headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                        .map(|(_, value)| value.as_str());
+                    assert!(
+                        cookie == Some("dsh_session=secret-cookie")
+                            || cookie == Some("dsh_session=rpc-only-cookie"),
+                        "unexpected cookie header: {cookie:?}"
+                    );
+
+                    let envelope: Value = serde_json::from_slice(&body).expect("json rpc");
+                    assert_eq!(envelope["type"], "client-request");
+                    let rpc_id = envelope["rpcId"].as_str().unwrap_or("").to_owned();
+                    let method = envelope["method"].as_str().unwrap_or("").to_owned();
+                    let args = envelope["payload"]["args"].clone();
+                    recorded_req.lock().expect("lock recorded").push((
+                        path,
+                        method.clone(),
+                        args.clone(),
+                    ));
+
+                    if args["request"]["stall"] == json!(true) {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        return;
+                    }
+
+                    let body_str = json!({
+                        "type": "server-response",
+                        "rpcId": rpc_id,
+                        "result": work_rpc_mock_result(&method, &args),
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                        body_str.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, recorded, server)
+    }
+
+    #[tokio::test]
+    async fn work_rpc_methods_send_expected_envelopes_and_normalize_null_request() {
+        let (addr, recorded, server) = spawn_work_rpc_mock_server().await;
+        let client = attachment_test_client(Url::parse(&format!("http://{addr}/")).expect("url"));
+
+        let status = client.work_status(Value::Null).await.expect("work_status");
+        assert_eq!(status["echoMethod"], "work/status");
+        assert_eq!(status["echoRequest"], json!({}));
+
+        let added = client
+            .work_add(json!({ "cwd": "/tmp/repo", "title": "Implement Phase 3.1" }))
+            .await
+            .expect("work_add");
+        assert_eq!(added["echoMethod"], "work/add");
+        assert_eq!(
+            added["echoRequest"],
+            json!({ "cwd": "/tmp/repo", "title": "Implement Phase 3.1" })
+        );
+
+        let generic = client
+            .work_rpc("work/status", json!({ "recentDoneLimit": 5 }))
+            .await
+            .expect("work_rpc");
+        assert_eq!(generic["echoMethod"], "work/status");
+        assert_eq!(generic["echoRequest"], json!({ "recentDoneLimit": 5 }));
+
+        let all_named: Vec<(&str, Value)> = vec![
+            ("work/space", client.work_space(json!({ "action": "list" })).await.expect("work_space")),
+            ("work/list", client.work_list(json!({})).await.expect("work_list")),
+            ("work/show", client.work_show(json!({ "itemId": "wi_1" })).await.expect("work_show")),
+            ("work/edit", client.work_edit(json!({ "itemId": "wi_1" })).await.expect("work_edit")),
+            ("work/approve", client.work_approve(json!({ "itemId": "wi_1" })).await.expect("work_approve")),
+            ("work/defer", client.work_defer(json!({ "itemId": "wi_1" })).await.expect("work_defer")),
+            ("work/drop", client.work_drop(json!({ "itemId": "wi_1" })).await.expect("work_drop")),
+            ("work/decide", client.work_decide(json!({ "itemId": "wi_1", "decision": "approve" })).await.expect("work_decide")),
+            ("work/delete", client.work_delete(json!({ "itemId": "wi_1" })).await.expect("work_delete")),
+            ("work/reopen", client.work_reopen(json!({ "itemId": "wi_1", "reason": "regress" })).await.expect("work_reopen")),
+            ("work/review", client.work_review(json!({ "itemId": "wi_1", "decision": "approve" })).await.expect("work_review")),
+            ("work/start", client.work_start(json!({ "itemId": "wi_1" })).await.expect("work_start")),
+            ("work/heartbeat", client.work_heartbeat(json!({ "itemId": "wi_1" })).await.expect("work_heartbeat")),
+            ("work/release", client.work_release(json!({ "itemId": "wi_1" })).await.expect("work_release")),
+            ("work/handoff", client.work_handoff(json!({ "itemId": "wi_1", "summary": "done" })).await.expect("work_handoff")),
+            ("work/plan", client.work_plan(json!({ "itemId": "wi_1", "summary": "p", "steps": [], "expectedScope": [] })).await.expect("work_plan")),
+            ("work/deliver", client.work_deliver(json!({ "itemId": "wi_1", "summary": "ship" })).await.expect("work_deliver")),
+            ("work/split", client.work_split(json!({ "goalId": "wi_g", "tasks": [] })).await.expect("work_split")),
+            ("work/batch", client.work_batch(json!({ "action": "list" })).await.expect("work_batch")),
+            ("work/search", client.work_search(json!({ "query": "phase" })).await.expect("work_search")),
+            ("work/export", client.work_export(json!({ "format": "json" })).await.expect("work_export")),
+            ("work/artifact", client.work_artifact(json!({ "action": "list" })).await.expect("work_artifact")),
+        ];
+        for (expected_method, response) in all_named {
+            assert_eq!(response["echoMethod"], expected_method);
+        }
+
+        let calls = recorded.lock().expect("lock recorded").clone();
+        assert_eq!(calls[0].0, "/api/work/status");
+        assert_eq!(calls[0].1, "work/status");
+        assert_eq!(calls[0].2, json!({ "request": {} }));
+        assert_eq!(calls[1].0, "/api/work/add");
+        assert_eq!(calls[1].1, "work/add");
+        assert_eq!(
+            calls[1].2,
+            json!({ "request": { "cwd": "/tmp/repo", "title": "Implement Phase 3.1" } })
+        );
+        for (path, method, args) in &calls {
+            assert_eq!(path, &format!("/api/{method}"));
+            assert!(args.get("request").is_some_and(Value::is_object));
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn work_rpc_rejects_invalid_methods_and_non_object_requests() {
+        let (addr, recorded, server) = spawn_work_rpc_mock_server().await;
+        let client = attachment_test_client(Url::parse(&format!("http://{addr}/")).expect("url"));
+
+        for invalid_method in [
+            "",
+            "project/open",
+            "session/list",
+            "work/",
+            "work/../project/open",
+            "work/status?x=1",
+            "work/status#frag",
+            "work/status/extra",
+            "work/ status",
+            "WORK/status",
+        ] {
+            let error = client
+                .work_rpc(invalid_method, json!({}))
+                .await
+                .expect_err("invalid work method must be rejected");
+            assert!(
+                matches!(error, ClientError::Protocol(_)),
+                "expected Protocol error for {invalid_method:?}, got {error:?}"
+            );
+        }
+
+        for invalid_request in [json!([]), json!("not-an-object"), json!(42), json!(true)] {
+            let error = client
+                .work_rpc("work/status", invalid_request.clone())
+                .await
+                .expect_err("non-object request must be rejected");
+            assert!(
+                matches!(error, ClientError::Protocol(_)),
+                "expected Protocol error for {invalid_request:?}, got {error:?}"
+            );
+        }
+
+        assert!(
+            recorded.lock().expect("lock recorded").is_empty(),
+            "rejected calls must not hit the network"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn work_rpc_remote_errors_preserve_fields_and_classify_as_terminal() {
+        let (addr, _, server) = spawn_work_rpc_mock_server().await;
+        let client = attachment_test_client(Url::parse(&format!("http://{addr}/")).expect("url"));
+
+        let owner_err = client
+            .work_approve(json!({ "itemId": "wi_1", "simulateError": "owner-required" }))
+            .await
+            .expect_err("owner-required error");
+        assert_eq!(
+            owner_err,
+            ClientError::Remote {
+                code: "work/owner-required".to_owned(),
+                message: "Operation work/approve requires owner principal".to_owned(),
+                details: json!({
+                    "operation": "work/approve",
+                    "principal": "agent",
+                }),
+            }
+        );
+        assert_eq!(
+            owner_err.classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::Rejected)
+        );
+        assert!(owner_err.user_message().contains("owner principal"));
+
+        let not_found_err = client
+            .work_show(json!({ "itemId": "wi_missing", "simulateError": "not-found" }))
+            .await
+            .expect_err("not-found error");
+        assert_eq!(
+            not_found_err,
+            ClientError::Remote {
+                code: "work/not-found".to_owned(),
+                message: "Work item \"wi_missing\" not found".to_owned(),
+                details: json!({ "itemId": "wi_missing" }),
+            }
+        );
+        assert_eq!(
+            not_found_err.classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::Rejected)
+        );
+
+        let transition_err = client
+            .work_start(json!({ "itemId": "wi_1", "simulateError": "invalid-transition" }))
+            .await
+            .expect_err("invalid-transition error");
+        assert_eq!(
+            transition_err,
+            ClientError::Remote {
+                code: "work/invalid-transition".to_owned(),
+                message: "Cannot transition work item wi_1 from done to in_progress".to_owned(),
+                details: json!({
+                    "itemId": "wi_1",
+                    "from": "done",
+                    "to": "in_progress",
+                }),
+            }
+        );
+        assert_eq!(
+            transition_err.classify(),
+            TransportErrorDisposition::Terminal(TerminalErrorKind::Rejected)
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn work_rpc_deliver_timeout_and_explicit_deadline() {
+        let (addr, _, server) = spawn_work_rpc_mock_server().await;
+        let client = attachment_test_client(Url::parse(&format!("http://{addr}/")).expect("url"));
+        assert_eq!(client.work_deliver_timeout(), DEFAULT_WORK_DELIVER_TIMEOUT);
+
+        let mut custom_client =
+            attachment_test_client(Url::parse(&format!("http://{addr}/")).expect("url"));
+        custom_client.config.request_timeout = Duration::from_secs(600);
+        assert_eq!(
+            custom_client.work_deliver_timeout(),
+            Duration::from_secs(600)
+        );
+
+        let error = client
+            .work_deliver_with_timeout(
+                json!({ "itemId": "wi_1", "summary": "slow", "stall": true }),
+                Duration::from_millis(50),
+            )
+            .await
+            .expect_err("explicit short timeout should trigger");
+        assert_eq!(
+            error,
+            ClientError::Timeout {
+                operation: "RPC request",
+                timeout: Duration::from_millis(50),
+            }
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_rpc_only_authenticates_runs_work_rpc_and_rejects_streams() {
+        let (addr, recorded, server) = spawn_work_rpc_mock_server().await;
+        let auth_url = format!("http://{addr}/connect?token=rpc-only-token");
+        let mut client = DshClient::connect_rpc_only(&auth_url, DshClientConfig::default())
+            .await
+            .expect("connect_rpc_only");
+
+        let status = client
+            .work_status(json!({ "cwd": "/tmp/repo" }))
+            .await
+            .expect("work_status over rpc-only client");
+        assert_eq!(status["echoMethod"], "work/status");
+        assert_eq!(status["echoRequest"], json!({ "cwd": "/tmp/repo" }));
+
+        assert!(client.take_events().is_none());
+        assert_eq!(
+            client.next_event().await,
+            Err(ClientError::ConnectionClosed)
+        );
+        assert!(matches!(
+            client.follow_workspaces().await,
+            Err(ClientError::ConnectionClosed)
+        ));
+        client.close().await.expect("close rpc-only client");
+
+        let calls = recorded.lock().expect("lock recorded").clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "/api/work/status");
 
         server.abort();
     }

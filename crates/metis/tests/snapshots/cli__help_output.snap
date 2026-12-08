@@ -9,6 +9,7 @@ Usage: metis [COMMAND]
 Commands:
   host     Run a persistent Host without opening the workbench
   service  Manage the current user's Metis Host service
+  work     Manage local work ledger items, batches, and status
   help     Print this message or the help of the given subcommand(s)
 
 Options:

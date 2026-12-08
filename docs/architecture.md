@@ -58,7 +58,9 @@ Metis 的唯一状态根是 `METIS_HOME`，默认为 `~/.metis`：
     storages/                           持久 Host 存储（工作区元数据等）
     cache/                              可随时清理的临时缓存
   host.lock                             所有 Host 启动方式共用的独占锁
-  work/<projectKey>/                    工作账本
+  work/                                 工作账本（`packages/metis-host/src/work-core/`）
+    ledger.db                           SQLite WAL + FTS5 工作账本数据库
+    artifacts/                          内容寻址托管交付产物
 ```
 
 多 Provider 模型配置、热更新与 API Key 凭据管理见[模型与多 Provider 配置](models.md)。
