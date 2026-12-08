@@ -22,12 +22,11 @@
     "@deepseek-ai/dsh-session-stats": "0.2.2-rc.3",
     "@deepseek-ai/dsh-tool-ask-user": "0.2.2-rc.3",
     "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.3",
-    "@deepseek-ai/dsh-workspace": "0.2.2-rc.3",
-    "@metis/work": "workspace:*"
+    "@deepseek-ai/dsh-workspace": "0.2.2-rc.3"
   },
   "scripts": {
-    "build": "pnpm --filter @metis/work build && tsc -p tsconfig.json",
-    "typecheck": "pnpm --filter @metis/work build && tsc -p tsconfig.json --noEmit",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "pnpm run build && node --test"
   }
 }

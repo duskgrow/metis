@@ -1,275 +1,152 @@
 # Work 服务契约
 
-这份文档定义 Metis 工作账本的数据模型、派生规则、写入权限、交付门禁和接口。
-`packages/metis-work` 是唯一实现；Host、UI、CLI 和测试都调用它，不再有第二套逻辑。
+本文档定义 Metis Work 系统的模块分层、存储结构、领域规则、异步验证、权限边界、Host RPC、DeepSeek Harness（dsh）插件集成以及错误码。
 
-账本**不在项目仓库里**。项目对它零感知：没有文件、没有标记、没有 CI 门禁。分层理由与
-一次性任务语义见 [ADR 0019](../decisions/0019-work-ledger-as-dsh-capability.md) 和
-[ADR 0022](../decisions/0022-one-shot-work-items.md)。
+账本数据位于宿主侧 `<METIS_HOME>/work/`，项目目录对其零感知。架构决策依据见 [ADR 0024](../decisions/0024-redesign-work-ledger.md)。
 
-## 1. 分层
+## 1. 模块分层与边界
 
-| 层                | 拥有什么                                                       | 不拥有什么                 |
-| ----------------- | -------------------------------------------------------------- | -------------------------- |
-| `@metis/work`     | 条目/回执 schema、phase 代数、依赖、claim 事件、store 读写校验 | dsh、项目路径、语言、shell |
-| `@metis/dsh-work` | agent tools 与 Session 生命周期（D-5）                         | 条目存储、owner 决策、回执 |
-| `@metis/dsh-host` | 项目解析、owner 决策、runner 调度、UI RPC                      | agent loop                 |
-| CLI               | 离线/调试/导出的参考客户端                                     | agent 的主契约             |
-| Workbench         | 从条目开会话、决策与状态呈现（D-6）                            | 领域不变量                 |
+| 模块 / 路径                                  | 职责                                                                                                  | 边界约束                                                  |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `packages/metis-host/src/work-core/`         | 领域模型、`WorkEngine`、`WorkStore` / `SearchProvider` / `ArtifactStore`、SQLite WAL/FTS5、异步验证   | 零 dsh 依赖，纯 TypeScript 核心；时间与 IO 均通过接口注入 |
+| `packages/metis-host/src/work.ts`            | `WorkService`：暴露 `work/*` Typert RPC 与 `work/follow` 事件流，并在 `ctx.metisWork` 共享实时引擎    | 强制校验 Owner 权限、租约归属与产物文件路径收敛           |
+| `packages/metis-host/src/work-plugin.ts`     | `WorkPlugin`：注册 9 个 dsh Agent 工具、注入契约与活跃上下文、在 `turn/end` 记录零 Token `turn_trace` | 不暴露任何 Owner 专属写操作                               |
+| `packages/metis-host/src/work-cli-bridge.ts` | 单次 stdin/stdout JSON 离线桥接（打包产物 `work-cli-bridge.js`），与 `WorkService` 共享 wire schema   | 零 dsh 依赖，仅在本地无运行中 Host 时由 CLI 调用          |
+| `crates/metis/src/work_cli.rs`               | `metis work` Rust CLI（`clap` 子命令与双模路由）                                                      | 优先探测运行中 Host 走 `DshClient` RPC，离线回落到桥接    |
 
-core 不 import dsh。`Vcs`（git 查询）与 `CommandRunner`（执行 check）是注入的接口，
-测试用内存实现，不启动子进程。
+## 2. 宿主侧存储布局与并发模型
 
-## 2. store
-
-### 定位
+宿主根为 `METIS_HOME`（默认 `~/.metis`），Work 系统占用其下的 `work/` 子树：
 
 ```
-~/.metis/work/<projectKey>/
-  project.toml      身份与集成分支
-  config.toml       词汇与策略（项目级）
-  items/<id>.toml   判断
-  receipts/<id>.json 证据
-  events.jsonl      claim / heartbeat / checkpoint / submit / result / release / expire / close / delete
+<METIS_HOME>/work/
+  ledger.db              SQLite 数据库（node:sqlite）
+  artifacts/<xx>/<sha>   内容寻址托管产物（按 sha256 前两位分片，原子写入）
 ```
 
-宿主根固定为 `~/.metis`，`METIS_HOME` 可整体覆盖。Metis 的其他宿主数据也在同一个根
-下：workbench 会话在 `runs/`，用户级配置是 `config.toml`。
+- **并发控制**：`SqliteWorkStore` 启用 `WAL` 模式、默认 `busy_timeout = 5000ms` 以及 `BEGIN IMMEDIATE` 写事务，确保运行中 Host、离线 CLI 桥接与并发查询之间读写一致。
+- **全文检索**：数据库维护内置 SQLite FTS5（`trigram` 分词）索引，支持中英文子串、标签、状态、空间与时间范围联合过滤。核心层通过 `SearchProvider` 接口解耦检索实现，便于后续替换为语义或向量检索。
+- **空间标识（`Space`）**：
+  - `git`：按规范化后的 `gitCommonDir` 生成稳定空间 ID（同一仓库所有 worktree 共享同一空间），并记录 `integrationBranch`。
+  - `directory`：按规范化 `rootPath` 生成空间 ID。
+  - `global`：固定全局空间 `global`（`rootPath = null`）。
 
-`projectKey` 是 git common directory 真实路径的 sha256 前 16 位：主 worktree 与所有
-linked worktree 得到同一个 key，因此同一份判断和同一份租约。运行态路径只允许来自
-用户级配置与环境变量，项目级配置不能改它。
+## 3. 领域模型与状态机
 
-### project.toml
+### 层级与归批
 
-```toml
-schema = 1
-root = "/home/loon/project/metis" # 仅诊断用，不参与判定
-remote = "github.com/duskgrow/metis" # 可选，用于仓库移动后的重新关联
-first_commit = "9f3c8a1" # 可选，同上
-integration = "main"
-```
+- **两级封顶**：`kind` 仅允许 `goal` 或 `task`。`goal` 始终为顶层卡片；`task` 可为独立顶层卡片，或通过 `parentId` 挂在 `goal` 之下。禁止在 `task` 下继续挂载子项，越界写入返回 `work/hierarchy-violation`。
+- **横向归批（`WorkBatch`）**：状态为 `suggested` / `active` / `completed` / `dismissed`。归批保存 `title`、`rationale`、`sharedApproach` 与可选 `suggestedItemIds`；成员通过卡片的 `batchId` 关联，保留原卡片的父子归属与交付记录。
 
-### config.toml
+### 四段式卡片数据
 
-store 里的两个配置文件与条目同一个语法：**扁平 TOML 子集**，没有 section，未知字段
-直接拒绝。词汇表的顺序就是优先级，不再单独维护 rank。
+每张 `WorkItem` 包含：
 
-```toml
-schema = 1
-items = "items"
-receipts = "receipts"
-areas = ["harness", "ui", "platform", "process"]
-severities = ["P0", "P1", "P2", "P3", "D"]
-budget = "enforced" # advisory | enforced
-writes = "enforced" # advisory | enforced
-runner_timeout = 900 # 秒；条目里的 timeout 不能超过它
-```
+- **`intent`**：`title`、`why`、`goal`、`reviewPolicy`（`auto` | `human`）、`refs`（`file` | `doc` | `url` | `item` | `commit`）、`tags`、`priority`（`p0` | `p1` | `p2` | `p3`）。
+- **`plan`**（可选，执行期写入）：`summary`、`steps`（`{ text, done }`）、`expectedScope`、`estimatedSize`（`small` | `medium` | `large`）、`verification`、`updatedAt`、`updatedBy`。
+- **`HandoffEntry`**：按时间追加，`kind` 区分程序自动留痕 `turn_trace` 与模型主动写入的结构化 `handoff`（含 `summary`、`decisions`、`pitfalls`、`nextStep`、`changedPaths`）。
+- **`DeliveryRecord`**：每次交付递增 `attempt`，记录 `summary`、`howToExperience`、`artifactIds`、`verification`（`VerificationResult`）、`status`（`verifying` | `needs_review` | `accepted` | `rejected` | `verification_failed`）及审阅备注。关联的 `ArtifactRecord` 记录 `id`、`name`、`mimeType`、`sizeBytes`、`sha256` 与 `sourcePath`。
 
-覆盖序：代码默认 → 用户级 `~/.config/metis/work.toml` → 项目级 `config.toml` → 环境变量。
-`areas` / `severities` 为空表示不校验，未知值由写入路径拒绝。
+### 状态流转与依赖
 
-## 3. 条目
+卡片状态集合为 `inbox` / `todo` / `in_progress` / `review` / `done` / `deferred` / `dropped`：
 
-一条目一文件，`items/<id>.toml`。写入走定点替换：只改目标 key，保留注释、顺序与行尾。
+- **提案与批准**：顶层提案进入 `inbox`；Owner 可执行 `approve`（进入 `todo`）、`defer` 或 `drop`（均支持记录 `stateReason`）。在已批准（`todo` / `in_progress`）的 `goal` 下拆分子 `task` 时，范围内子任务自动继承 `todo`；标明 `outOfScope` 的子任务进入 `inbox`。
+- **依赖门禁**：`dependsOn` 拒绝自依赖与环路（`work/dependency-cycle`）。对 `todo` 卡片，若存在任意未达 `done` 的上游依赖，查询视图派生 `blocked = true` 与 `blockedBy` 列表，且 `start` 返回 `work/blocked`。
+- **认领与租约**：`start` 将就绪的 `todo` 卡片推进到 `in_progress` 并写入 `WorkLease`（含 `actor`、`sessionId`、`expiresAt`）；活动租约期间其他执行者尝试认领返回 `work/leased`（Owner 传 `force: true` 可抢占）。`heartbeat` 续期，`release` 释放租约并退回 `todo`。
+- **交付与自动结单**：`deliver` 将交付产物收入 `FsArtifactStore` 并异步执行验证器：
+  - 验证通过且 `reviewPolicy = auto` → 交付记为 `accepted`，卡片自动推进到 `done` 并释放租约；
+  - 验证通过且 `reviewPolicy = human` → 交付记为 `needs_review`，卡片停留在 `review` 等待 Owner 审阅；
+  - 验证失败或执行异常 → 交付记为 `verification_failed`，卡片进入 `review` 供检查或打回。
+- **审阅与重开**：Owner 对 `review` 卡片调用 `review`：`approve` 推进到 `done`，`reject` 退回 `todo`。Owner 可对 `done` / `deferred` / `dropped` 卡片调用 `reopen`（必须提供 `reason`），保留全部历史交接与交付记录并回到 `todo`。
 
-```toml
-schema = 1
-id = "P2-4"
-title = "性能验收未执行"
-area = "ui" # 对照 config.vocabulary 校验
-severity = "P2" # 可选；只对 proposed 有分诊意义
-decision = "accepted" # proposed | accepted | deferred | dropped
-owner = "loon"
-opened = "2026-12-01"
-decided_at = "2026-12-01" # 可选
-reason = "阻塞 H1 的会话闭环" # deferred / dropped 必填
-exit = "三个测试各产出一次可复现测量，阈值记在证据里" # accepted 必填
+## 4. 异步验证层
 
-check_kind = "cmd" # cmd | file | grep | demo
-check_run = "just perf-workbench"
-check_timeout = 600 # 可选；上限见 config.toml 的 runner_timeout
-# file:  check_path
-# grep:  check_path + check_pattern
-# demo:  check_script
+验证器在 Host 侧异步执行，不阻塞主事件循环；验证规格可在立项时声明、在 `plan.verification` 中细化，或在 `deliver` 时通过 `verificationOverride` 覆盖：
 
-evidence = ["crates/metis/tests/workbench_performance.rs"] # 缺口在哪；仅提示
-writes = ["crates/metis/tests/workbench_performance.rs"] # 交付级写集
-depends_on = []
-review_files = 12 # checkpoint 实测，不手填
-review_lines = 600
-```
+| 类型       | 关键参数                                              | 行为                                                                                |
+| ---------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `none`     | 无                                                    | 不运行外部检查，直接通过                                                            |
+| `artifact` | `requiredNames?`, `minCount?`                         | 校验本次交付托管产物的数量与必需文件名                                              |
+| `command`  | `run`, `cwd?`, `timeoutSec?`                          | 异步子进程执行一次性客观验收命令，采集退出码、耗时、输出摘要与输出 SHA-256          |
+| `git`      | `command?`, `timeoutSec?`, `isolated?`, `allowDirty?` | 代码空间插件：基于 `merge-base` 生成 `GitDiffSummary`，按需在隔离视图中运行验收命令 |
 
-规则：
+`command` 与 `git` 验证仅作为交付时刻的一次性客观证明；长期防回归由目标项目自身的测试与 CI 负责。
 
-- `schema` 必须为 1；未知字段、重复字段、未闭合数组都是错误，不静默忽略。
-- `id` 与文件名一致；只允许 `[A-Za-z0-9][A-Za-z0-9-]*`。
-- `accepted` 必须有非空 `exit` 和 `check`；`deferred`/`dropped` 必须有非空 `reason`。
-- `review_files` / `review_lines` 是正整数，由 checkpoint 的 `git diff` 实测回填。
-- `evidence` 可为空；路径不存在只产生提示，不阻断任何动作，不参与状态判定。
-- `writes` 为空表示该条目不限制写集（例如文档类条目）。
-- `check` 的四种形态：`cmd` 在 runner 里执行，退出码 0 为通过；`file` 路径存在；
-  `grep` 文件内容匹配；`demo` 无法机器判定，由 owner 在 `submit` 时附
-  `--artifact` 签收，回执的 `via` 为 `owner`。
+## 5. 权限与安全边界
 
-## 4. 回执与结单
+Host 通过 `WorkService` 的调用方主体（`principal.kind`）强制执行三类边界：
 
-```json
-{
-    "schema": 1,
-    "item": "P2-4",
-    "commit": "9f3c8a1…",
-    "checkHash": "sha256 of the canonical check spec",
-    "kind": "cmd",
-    "exitCode": 0,
-    "durationMs": 1234,
-    "outputSha256": "…",
-    "artifact": "docs/work/evidence/P0-2.mp4",
-    "via": "runner",
-    "principal": "host",
-    "attempt": 1,
-    "at": "2026-12-01T12:00:00.000Z"
-}
-```
+1. **Owner 专属边界（`requireOwner`）**：以下操作要求主体为 `owner`，否则返回 `work/owner-required`：
+   - `work/add`（仅当 `approve: true`）、`work/edit`、`work/approve`、`work/defer`、`work/drop`、`work/decide`、`work/delete`、`work/reopen`、`work/review`；
+   - `work/start`（仅当 `force: true`）、`work/release`（仅当 `force: true`）；
+   - `work/batch` 的 `create` / `decide` / `assign`；
+   - `work/artifact` 的 `put`。
+2. **租约边界**：`heartbeat`、`release`（非 `force`）、`handoff`、`plan` 与 `deliver` 在卡片处于 `in_progress` 时校验调用方持有有效租约（否则返回 `work/not-leased` 或 `work/leased`）。
+3. **产物路径收敛（`resolveContainedArtifactFilePath`）**：当 `work/deliver` 或 `work/artifact:put` 通过 `filePath` 收存文件时，Host 解析真实路径并强制限制在对应 `Space` 的 `rootPath` 内，拒绝路径穿越与越界符号链接；`global` 空间禁止传本地文件路径，只能使用内联文本或 Base64 内容。
 
-`via` 是 `runner` / `ci` / `owner`；`principal` 是宿主或 CI 的身份。回执只由 runner
-（或 demo 的 owner 签收）写入；agent 没有任何写入口。
+## 6. Host `work/*` RPC 与实时事件流
 
-任务是一次性的交付工作单：
+`WorkService` 在 Typert 命名空间 `work` 下暴露以下方法：
 
-1. 退出码为 0 的回执证明交付在提交时刻通过了验收，条目进入 `verified`。
-2. 交付合入后，负责人执行 `close` 写入 `close` 事件（可附落地指针 `ref` 如 PR 号或
-   squash commit 与 `note`），条目进入不可逆终态 `done`，同时释放现有 claim。
-3. 后续对仓库的任何改动都不会让 `verified` 或 `done` 失效回退；持续性的回归保护由
-   仓库内的测试与 CI 承担。
-4. 处于 `done` 或 `dropped` 的条目可由负责人随时 `delete` 删除（连同回执文件一并清理）。
-   事件日志保留 `close` 记录，防止新提案复用已删除任务的 id。
+| 方法                                         | 角色 / 权限                                                      | 作用                                                                                       |
+| -------------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `work/space`                                 | 通用                                                             | `action`: `resolve`（默认）/ `list` / `get`                                                |
+| `work/status`                                | 通用                                                             | 返回空间计数、`nextActions`、`suggestedBatches` 与可选 `recentDone`                        |
+| `work/list`                                  | 通用                                                             | 按空间、状态、父卡、批次、类型过滤并返回 `ItemView[]`                                      |
+| `work/show`                                  | 通用                                                             | 返回单卡完整 `ItemDetail`（含 `handoffs`、`deliveries`、`artifacts`、`children`、`batch`） |
+| `work/add`                                   | 通用（`approve` 仅 Owner）                                       | 创建 `goal` 或 `task`                                                                      |
+| `work/edit`                                  | 仅 Owner                                                         | 修改意图字段、依赖、关联卡与批次归属                                                       |
+| `work/approve` / `defer` / `drop` / `decide` | 仅 Owner                                                         | 分诊与状态决策                                                                             |
+| `work/delete`                                | 仅 Owner                                                         | 删除卡片                                                                                   |
+| `work/reopen`                                | 仅 Owner                                                         | 带 `reason` 将 `done` / `deferred` / `dropped` 卡片重新打开为 `todo`                       |
+| `work/review`                                | 仅 Owner                                                         | 审批或打回 `review` 中的最新交付                                                           |
+| `work/start`                                 | 执行者（`force` 仅 Owner）                                       | 认领就绪 `todo` 卡片并获取租约                                                             |
+| `work/heartbeat`                             | 租约持有者                                                       | 续期活动租约                                                                               |
+| `work/release`                               | 租约持有者（`force` 仅 Owner）                                   | 释放租约并退回 `todo`                                                                      |
+| `work/handoff`                               | 执行者                                                           | 写入结构化交接笔记（`handoff`）或轨迹记录（`turn_trace`）                                  |
+| `work/plan`                                  | 执行者                                                           | 创建或更新卡片执行期 `WorkPlan`                                                            |
+| `work/deliver`                               | 租约持有者                                                       | 收存托管产物、执行异步验证并推进状态                                                       |
+| `work/split`                                 | 执行者                                                           | 将 `Goal` 拆分为一组子 `Task`（支持批内 `dependsOnIndexes`）                               |
+| `work/batch`                                 | `list`/`get`/`suggest` 通用；`create`/`decide`/`assign` 仅 Owner | 横向归批全生命周期管理                                                                     |
+| `work/search`                                | 通用                                                             | FTS5 检索并按空间、状态、标签与时间过滤                                                    |
+| `work/export`                                | 通用                                                             | 将指定空间导出为 `json` 或 `markdown`                                                      |
+| `work/artifact`                              | `list`/`read` 通用；`put` 仅 Owner                               | 收存、列出或读取托管产物                                                                   |
+| `work/follow`                                | 通用（流式 RPC）                                                 | 支持按 `afterSeq` 补发持久化 `WorkChangeEvent` 并无缝衔接实时变更流（按 `seq` 去重）       |
 
-## 5. 阶段
+## 7. dsh `WorkPlugin` 与 CLI 双模路由
 
-阶段全部派生，不写回条目文件。
+### dsh `WorkPlugin`
 
-| phase          | 条件                                           |
-| -------------- | ---------------------------------------------- |
-| `proposed`     | 待分诊                                         |
-| `deferred`     | 明确暂缓（需要 reason）                        |
-| `dropped`      | 明确不做（需要 reason）                        |
-| `ready`        | accepted、活跃依赖都已完成、无有效 claim/回执  |
-| `blocked`      | accepted，但 `depends_on` 里有未 `done` 的条目 |
-| `claimed`      | 有效 claim，无 checkpoint                      |
-| `checkpointed` | 有效 claim，至少一个 checkpoint                |
-| `submitted`    | 交付 commit 已登记，等 runner                  |
-| `rejected`     | runner 失败；附退出码、输出摘要、attempt       |
-| `verified`     | runner（或 demo 签收）通过，等待负责人 `close` |
-| `done`         | 已 `close` 结单（永久终态，可随时删除）        |
+`WorkPlugin` 在 dsh 会话中挂接四项能力：
 
-`verified` 与 `done` 分离：前者表示实现已通过独立验收、可以合入，后者表示负责人确认已落地
-结单。由于不依赖回执 commit 是否仍在集成分支历史中，squash-only 合并不会破坏验收状态。
+1. **9 个 Agent 工具**：`work_list`、`work_get`、`work_search`、`work_propose`、`work_start`、`work_handoff`、`work_deliver`、`work_split`、`work_batch_suggest`。所有 Owner 专属操作均不注册为工具。
+2. **静态契约注入**：通过 `systemPrompt` 注册 `metis-work-contract` 段落（文案正本与 [agent-contract.md](agent-contract.md) 保持一致）。
+3. **动态上下文注入**：在 `agent/pre-step` 阶段解析当前会话对应空间与该会话持有的 `in_progress` 卡片，按内容指纹去重后以精简快照注入模型上下文。
+4. **零 Token 自动留痕**：监听会话事件缓冲本轮工具调用与路径线索，在 `turn/end` 且未显式调用 `work_handoff` / `work_deliver` 时，自动为该会话持有的卡片写入一条 `turn_trace` 交接并续期租约。
 
-## 6. 依赖
+### `metis work` CLI 双模路由
 
-- `depends_on` 是活跃任务之间的就绪门禁，不是调度器；表达「能不能开始」。
-- 依赖不能自依赖、不能成环；活跃中的依赖必须存在且 accepted 只能依赖 accepted。
-- 上游一旦 `done`（即便随后被 `delete` 删除），该依赖即视为已满足，不再阻塞下游。
-- cycle 里的条目，其依赖必须也在 cycle 里或已经 `done`（含已结单并删除的条目）。
-- `blocked` 的条目不可 claim；card 返回 `blockedBy`。
+`crates/metis/src/work_cli.rs` 对每次调用按以下顺序路由：
 
-## 7. 提交、验收与结单
+1. 检查 `<METIS_HOME>/host.lock` 与 `<METIS_HOME>/host/connection.json`：若本地已有运行中 Host，通过 `DshClient::connect_rpc_only` 发起已认证的一元 `work/*` RPC。
+2. 若无运行中 Host（锁空闲或连接不可达），不拉起私有 Host，直接启动单次 `node work-cli-bridge.js`，通过 stdin/stdout JSON 以同一 wire schema 读写 `<METIS_HOME>/work/ledger.db` 与 `artifacts/`。
 
-`submit` 是唯一能进入验收的动作。以下全部成立才转交 runner，否则当场拒绝：
+## 8. 错误码
 
-1. 提交者持有该条目的有效 claim；
-2. 至少一个 checkpoint；
-3. 工作树干净（`writes` 范围内没有 staged / unstaged / untracked 改动）；
-4. `claim.base..HEAD` 的改动都在 `writes` 内（`writes` 非空且策略为 enforced 时）；
-5. 没有超出 `review_files` / `review_lines`（策略为 enforced 时）；
-6. 条目有 `check`。
+错误码统一定义于 `packages/metis-host/src/work-core/errors.ts`，并在 Host RPC 与 CLI 桥接间原样透传：
 
-runner 在**独立的 detached worktree** 上对交付 commit 执行 check，不继承提交者的工作区、
-环境之外的状态或索引。结果写入回执：
-
-- 通过 → `verified`；合入后由负责人执行 `close` 转 `done`。
-- 失败 → `rejected`，附 `exitCode`、输出摘要与 `attempt`；条目回到可再提交或重新认领的状态。
-
-`demo` 类 check 不进 runner：owner 在 `submit` 时提供已存在的 `artifact`，回执
-`via = "owner"`，进入 `verified`，再由 owner `close` 结单。
-
-## 8. 权限与写入
-
-| 动作                                          | 谁                     | 理由                         |
-| --------------------------------------------- | ---------------------- | ---------------------------- |
-| `decide`（accept/defer/drop）                 | 仅 owner               | 范围是负责人的判断           |
-| `close` / `delete`                            | 仅 owner               | 结单与清理历史任务归属负责人 |
-| 新增条目                                      | agent（只能 proposed） | 发现缺口要落账，但不能承诺   |
-| `claim` / `checkpoint` / `submit` / `release` | 已认证 agent           | 执行与证据                   |
-| 回执                                          | runner / owner         | 独立执行路径                 |
-| `override`（超预算放行）                      | 仅 owner               | 例外必须显式                 |
-
-写入规则：
-
-- 唯一写者是宿主进程；写入前在内存里校验，再 tmp + rename 原子替换。
-- 定点修改条目：只替换目标 key 所在行，保留注释与行尾。
-- 事件日志 append-only：崩溃最多丢尾部一行，不会覆盖别人的 claim。
-- 单机单用户下 OS 用户就是 owner；`principal` 是 UX 保护，不是安全边界。claim 防止
-  重复劳动，不防恶意 agent。
-
-## 9. agent 面与 Host 接口
-
-agent 面的唯一文案正本是 [agent-contract.md](agent-contract.md)。能力在会话开始时把它
-原样注入（`agent/pre-step` 或首个 system 段），`work_card` 再提供每张卡的 instruction。
-Host、CLI 和任何 skill 都不得维护第二份——副本一旦分叉，模型就会按旧规则行动。
-
-agent 只有 tools（D-5 落地）：
-
-| tool              | 作用                                                |
-| ----------------- | --------------------------------------------------- |
-| `work_card`       | 取自包含卡片（目标、exit、check、写集、预算、依赖） |
-| `work_claim`      | 认领，actor 为 `sessionId`                          |
-| `work_checkpoint` | 记录本轮 diff；`turn/end` 也会自动记录              |
-| `work_submit`     | 交付，触发 runner                                   |
-| `work_release`    | 释放 claim                                          |
-| `work_propose`    | 写一条 `proposed`，分配空闲 id                      |
-
-Host RPC（namespace `work`）：
-
-| 方法              | 请求                                                  | 返回                                               |
-| ----------------- | ----------------------------------------------------- | -------------------------------------------------- |
-| `work/state`      | `{ projectId }`                                       | `{ cycle, items, summary, claims, … }`             |
-| `work/inbox`      | `{ projectId }`                                       | `{ decide, blocking, active, done, later, stale }` |
-| `work/card`       | `{ projectId, itemId }`                               | `{ id, exit, check, phase, blockedBy, … }`         |
-| `work/claim`      | `{ projectId, itemId, agent, sessionId?, worktree? }` | claim                                              |
-| `work/release`    | `{ projectId, itemId, reason? }`                      | `{}`                                               |
-| `work/checkpoint` | `{ projectId, itemId, demo?, note? }`                 | `{ checkpoint, over, reason }`                     |
-| `work/submit`     | `{ projectId, itemId, agent, artifact? }`             | `{ ok, phase, attempt, detail, receipt }`          |
-| `work/decide`     | `{ projectId, itemId, decision, reason? }`            | `{ itemId, decision }`（仅 owner）                 |
-| `work/close`      | `{ projectId, itemId, ref?, note? }`                  | `{ id, at, ref, note }`（仅 owner）                |
-| `work/delete`     | `{ projectId, itemId }`                               | `{ deleted }`（仅 owner）                          |
-
-`work/verify` 不存在：验收是 runner 的内部动作，不经远程接口暴露。
-
-## 10. 错误码
-
-- `work/not-found` `{ itemId }`
-- `work/not-accepted` `{ itemId, decision }`
-- `work/not-ready` `{ itemId, blockedBy? }`
-- `work/already-claimed` `{ itemId, agent }`
-- `work/not-claimed` `{ itemId }`
-- `work/already-done` `{ itemId }`
-- `work/no-checkpoint` `{ itemId }`
-- `work/no-check` `{ itemId }`
-- `work/dirty-tree` `{ itemId, paths }`
-- `work/outside-writes` `{ itemId, paths }`
-- `work/over-budget` `{ itemId, files?, lines?, maxFiles?, maxLines? }`
-- `work/owner-required` `{}`
-- `work/ledger-invalid` `{ itemId?, detail? }`
-- `work/invalid-item` `{ itemId? }`
-- `work/git-failed` `{ detail? }`
-
-## 11. 已知限制
-
-- 条目按机器隔离；跨机器共享靠 `work export`，不在本轮。
-- 账本要求项目是 git 仓库：`projectKey`、写集与评审预算测量都依赖 git。非 git 目录只能跑退化模式。
-- 没有事实层：账本不知道代码里有哪些 `todo!()`，也不做引用扫描。`work_propose` 由 agent 或 UI 显式触发。
-- `verified` 到 `done` 需要负责人（或合并钩子）显式执行 `close`；账本不从集成分支历史猜测合并结果，也不因后续改动重新打开已结单任务。
-- `evidence` 只是提示，路径漂移不会被自动发现；proposed 超过 30 天未分诊会进 `stale`。
-- 首次启用时账本为空，旧仓库不会自动获得 backlog。
+- `work/not-found`：目标卡片或交付记录不存在
+- `work/space-not-found`：目标空间不存在
+- `work/invalid-input`：参数缺失、类型非法或产物路径越界
+- `work/invalid-transition`：当前状态不允许该状态转移
+- `work/hierarchy-violation`：违反两级 `Goal → Task` 层级约束
+- `work/dependency-cycle`：`dependsOn` 存在自依赖或环路
+- `work/blocked`：存在未完成的上游依赖，卡片尚未就绪
+- `work/leased`：卡片已被其他执行者持有有效租约
+- `work/not-leased`：卡片未持有有效租约或调用方非租约持有者
+- `work/owner-required`：操作要求 Owner 权限
+- `work/verification-failed`：验证未通过
+- `work/artifact-not-found`：目标托管产物不存在
+- `work/git-failed`：Git 探测或隔离验证执行失败
+- `work/storage-error`：SQLite 或产物文件系统读写错误

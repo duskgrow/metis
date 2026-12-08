@@ -1,6 +1,6 @@
 # 0024. 重构 Work Ledger 为通用跨会话任务系统
 
-- 状态：提议（实施后将取代 [ADR 0019](0019-work-ledger-as-dsh-capability.md) 与 [ADR 0022](0022-one-shot-work-items.md) 中关于旧账本模型、流程与存储的决策，并保留「宿主侧存储、项目零感知」及「一次性交付与仓库 CI 防回归分离」两项基石）
+- 状态：已接受（已取代 [ADR 0019](0019-work-ledger-as-dsh-capability.md) 与 [ADR 0022](0022-one-shot-work-items.md) 中关于旧账本模型、流程与存储的决策，并保留「宿主侧存储、项目零感知」及「一次性交付与仓库 CI 防回归分离」两项基石）
 - 日期：2026-12-08
 
 ## 背景

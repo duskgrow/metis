@@ -55,6 +55,11 @@ enum CliCommand {
         about = "Manage the current user's Metis Host service"
     )]
     Service(service::ServiceArgs),
+    #[command(
+        name = "work",
+        about = "Manage local work ledger items, batches, and status"
+    )]
+    Work(Box<metis::work_cli::WorkArgs>),
     #[command(name = "__dsh-watchdog", hide = true)]
     DshWatchdog(WatchdogArgs),
     #[cfg(feature = "design-probe")]
@@ -105,7 +110,11 @@ fn main() -> ExitCode {
     let result = run();
     let exit_code = termination_code(&result);
     if let Err(error) = result {
-        eprintln!("Error: {error:?}");
+        if let Some(json_error) = error.downcast_ref::<metis::work_cli::JsonReportedError>() {
+            eprintln!("{}", json_error.0.to_error_json());
+        } else {
+            eprintln!("Error: {error:?}");
+        }
     }
     ExitCode::from(exit_code)
 }
@@ -115,6 +124,7 @@ fn run() -> miette::Result<()> {
         Some(CliCommand::Host(args)) => run_host(args),
         #[cfg(target_os = "linux")]
         Some(CliCommand::Service(args)) => run_service(args),
+        Some(CliCommand::Work(args)) => run_work(*args),
         Some(CliCommand::DshWatchdog(args)) => {
             metis::runtime::run_watchdog(&metis::runtime::WatchdogConfig {
                 node_executable: args.node,
@@ -239,6 +249,48 @@ fn run_host_stop(home: Option<PathBuf>) -> miette::Result<()> {
         Duration::from_secs(20),
     )?;
     Ok(())
+}
+
+fn run_work(args: metis::work_cli::WorkArgs) -> miette::Result<()> {
+    let json_mode = args.json;
+    let paths = resolve_work_paths(args.home.clone()).map_err(|error| {
+        let cli_error = metis::work_cli::WorkCliError::Runtime {
+            message: error.to_string(),
+            help: "verify the Metis installation layout and `METIS_HOME` / `--home`".to_owned(),
+        };
+        if json_mode {
+            miette::Report::from(metis::work_cli::JsonReportedError(cli_error))
+        } else {
+            miette::Report::from(cli_error)
+        }
+    })?;
+    let mut output = io::stdout().lock();
+    match metis::work_cli::run(args, paths, &mut output) {
+        Ok(()) => Ok(()),
+        Err(error) if json_mode => Err(metis::work_cli::JsonReportedError(error).into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn resolve_work_paths(home: Option<PathBuf>) -> metis::Result<metis::work_cli::WorkRuntimePaths> {
+    let packaged = HostLayout::locate()?;
+    let (host_home, root_kind) = host_home(home)?;
+    let state_root = match root_kind {
+        metis::headless::HostStateRoot::DedicatedHome => host_home.clone(),
+        metis::headless::HostStateRoot::DedicatedParent => host_home
+            .parent()
+            .ok_or_else(installation_layout_error)?
+            .to_path_buf(),
+    };
+    let bridge_entrypoint = packaged
+        .host_entrypoint
+        .with_file_name("work-cli-bridge.js");
+    Ok(metis::work_cli::WorkRuntimePaths {
+        state_root,
+        host_home,
+        node_executable: packaged.node_executable,
+        bridge_entrypoint,
+    })
 }
 
 fn host_home(home: Option<PathBuf>) -> metis::Result<(PathBuf, metis::headless::HostStateRoot)> {

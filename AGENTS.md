@@ -15,7 +15,7 @@
 - Headless package / extracted-archive smoke: `just headless-package` / `just headless-smoke`
 - Opt-in Workbench performance acceptance: `just perf-workbench` (release, single-thread; not part of `just ci`)
 - Toolchain bump: `just toolchain-bump` (also run weekly by CI, which opens a validated PR)
-- Work ledger: `just work-status` / `work-inbox` / `work-card` (reference client; rules: `docs/work/README.md`)
+- Work ledger: `metis work status` / `ls` / `show` / `add` / `edit` / `approve` / `review` / `search` (rules: `docs/work/README.md`)
 
 ## Environment
 
@@ -40,15 +40,13 @@ Done = `just ci` green + the `pr-preflight` checklist clean.
 
 ## Work ledger (store lives outside the repository)
 
-- The ledger is a host-side store under `<state-root>/metis/work/<projectKey>/`. NEVER add ledger files — items, receipts, cycles, config — to the repository: a clone must have zero trace of it, and other agents must stay oblivious.
-- The agent-facing contract is the d-sh work tools (D-5); the CLI is a reference client. Its only text is `docs/work/agent-contract.md`, injected by the capability at session start — never copied into a project or duplicated in a skill. Never expose `decide`, `close`, `delete`, or `verify` as agent tools: the first three belong to the owner, and `verify` is the runner's independent execution path.
-- Only `accepted` items are work. `proposed` awaits the maintainer's triage — never plan or report from it as committed work. `deferred`/`dropped` need a reason.
-- Agents may propose items and edit evidence or exit criteria of proposed items, but never change `decision`, never write the store directly, never close or delete items.
-- `depends_on` is a readiness gate among active items: do not start a card while an active dependency is not `done`; `work claim` returns `work/not-ready`. Closed items may be deleted without blocking dependents.
-- `submit` is the only path into acceptance. It rejects a dirty tree, changes outside `writes`, and budget overruns; a runner in a detached worktree then executes the item's `check` to produce a `verified` receipt.
-- Done is terminal: a `verified` item becomes permanently `done` when the owner closes it (`work-close`), and later edits never reopen it — ongoing regression checks belong in repository tests and CI. Demo receipts are signed by a human with an artifact.
-- Answering "what is left" from memory, chat context or inference is a defect: cite item ids, or say unknown.
-- Never add `work:<id>` markers, ledgers or gap lists to code or docs; a new gap is `work_propose`, and the store stays the only list.
+- The ledger is a host-side store under `<METIS_HOME>/work/` (`ledger.db` + `artifacts/`). NEVER add ledger files — databases, artifacts, configs — to the repository: a clone must have zero trace of it, and other tools/agents stay oblivious.
+- Three equal entrypoints share `packages/metis-host/src/work-core/`: the `metis work` CLI (dual-mode Host RPC / offline SQLite bridge), the dsh `WorkPlugin` tools, and Workbench. Agent tools are strictly the 9 restricted `work_*` tools (`work_list`, `work_get`, `work_search`, `work_propose`, `work_start`, `work_handoff`, `work_deliver`, `work_split`, `work_batch_suggest`), with the contract injected via `systemPrompt` + `agent/pre-step` snapshots and zero-token `turn_trace` handoffs on `turn/end` (canonical text: `docs/work/agent-contract.md` / `WORK_AGENT_CONTRACT`). Never expose owner-only actions (`approve`, `defer`, `drop`, `delete`, `edit`, `reopen`, `review`, `batch create/decide/assign`, `artifact put`) as agent tools.
+- Only approved (`todo` / `in_progress`) items are committed work. `inbox` awaits owner triage — never plan or report from it as committed work (`Goal` child tasks inherit `todo` unless marked `outOfScope: true`).
+- `depends_on` gates readiness (`blocked` on `todo`); do not start blocked items (`work/blocked`). `work_deliver` stores managed artifacts, runs async verification, and auto-completes `review_policy = auto` items into `done` upon passing verification (or pauses in `review` for `review_policy = human` or failed verification).
+- Issues with `done` items follow "investigate first": search prior cards with `work_search` and inspect deliveries/handoffs with `work_get` before the owner decides to `reopen`, create a new `related_to` card, or keep as WAI.
+- Answering "what is left" from memory, chat context or inference is a defect: query the ledger and cite item ids, or say unknown.
+- Never add `work:<id>` markers, ledgers or gap lists to code or docs, and never write the SQLite store directly; propose gaps via `work_propose` so the store stays the only list.
 
 ## NEVER
 

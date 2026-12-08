@@ -1,6 +1,6 @@
 # 0020. 宿主数据放在单一根 `~/.metis`
 
-- 状态：已接受
+- 状态：已接受（单一宿主根 `~/.metis` 与 `METIS_HOME` 约定继续生效；其中 `work/` 内部目录结构已由 [ADR 0024](0024-redesign-work-ledger.md) 修订为 `work/ledger.db` 与 `work/artifacts/`）
 - 日期：2026-12-01
 
 ## 背景

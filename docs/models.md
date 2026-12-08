@@ -34,7 +34,7 @@ Metis 复用了 dsh 内置的两类模型适配器：
   - API Key 凭据按显式 `apiKeyEnv`、schema 默认值、过滤后的 `nativeAuth.env`（如 `google` → `GEMINI_API_KEY`、`huggingface` → `HF_TOKEN`）与路由派生名的顺序解析；已存凭据以只读脱敏摘要呈现并提供 `Replace key` / `Clear key`，支持多环境变量的 Provider 在凭据区附带轻量环境回退提示，录入时采用掩码密码输入框（不回填已存明文），支持行内 `Save key` / `Enable provider` 按钮或按 `Enter` 直接提交（替换密钥时按 `Escape` 先退出替换并清空草稿，再次按 `Escape` 关闭面板）；
   - 支持点击 `Discover models` 在线拉取可用模型并在行内显示失败原因；
   - 在 `Default Model` 视图可设置新建会话的默认模型与 `reasoningEffort`；保存后立即广播热刷新所有活动 Session 与窗口的 `ModelCatalog`，无需重连 Host。
-- **状态与安全边界**：Host 离线、启动中或配置为只读时，面板顶部展示状态说明并禁用所有写操作；并发修改触发 `expectedRevision` 冲突时保留当前表单并提供 `Reload latest` 重新拉取快照；切换存在未保存草稿的左栏项前会提示 `Keep editing` 或 `Discard & switch`。密钥输入绝不写入日志，在 `design_probe` 导出的 `elements.json` 中强制输出为 `null`，在输入框内拦截 `Undo` / `Redo`，并在保存、放弃、清除密钥、切换导航项或关闭面板时立即清空草稿与撤销历史。界面回归验收入口为 `just models-settings-smoke`。
+- **状态与安全边界**：Host 离线、启动中或配置为只读时，面板顶部展示状态说明并禁用所有写操作；并发修改触发 `expectedRevision` 冲突时保留当前表单并提供 `Reload latest` 重新拉取快照；切换存在未保存草稿的左栏项前会提示 `Keep editing` 或 `Discard & switch`。密钥输入绝不写入日志，在 `design_probe` 导出的 `elements.json` 中强制输出为 `null`，在输入框内拦截 `Undo` / `Redo`，并在保存、放弃、清除密钥、切换导航项或关闭面板时立即清空草稿与撤销历史。界面回归验收入口为 `just test`（单测定位：`cargo nextest run -p metis models_settings_` 与 `cargo nextest run -p metis --features design-probe --bin metis design_probe::tests::models_settings_`）。
 
 ## 最小配置示例
 
