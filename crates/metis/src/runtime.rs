@@ -1141,8 +1141,11 @@ fn control_request(home: &Path, host_pid: u32, watchdog_pid: u32, auth_url: &str
 }
 
 fn handle_control_connection(mut stream: TcpStream, identity: &ControlIdentity) -> bool {
+    // macOS/BSD inherit O_NONBLOCK from a nonblocking listener; switch the
+    // accepted socket back to blocking before relying on read/write timeouts.
     if stream
-        .set_read_timeout(Some(CONTROL_IO_TIMEOUT))
+        .set_nonblocking(false)
+        .and_then(|()| stream.set_read_timeout(Some(CONTROL_IO_TIMEOUT)))
         .and_then(|()| stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT)))
         .is_err()
     {

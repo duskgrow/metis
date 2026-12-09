@@ -72,7 +72,7 @@ fn extended_path_display(wide: &[u16]) -> Option<Vec<u16>> {
 }
 
 #[cfg(windows)]
-fn canonical_display_path(path: PathBuf) -> PathBuf {
+pub(crate) fn canonical_display_path(path: PathBuf) -> PathBuf {
     use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -83,7 +83,7 @@ fn canonical_display_path(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn canonical_display_path(path: PathBuf) -> PathBuf {
+pub(crate) fn canonical_display_path(path: PathBuf) -> PathBuf {
     path
 }
 
@@ -144,6 +144,8 @@ pub(crate) fn secure_private_path(path: &Path) -> io::Result<()> {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    // Windows PowerShell 5.1's FileSystem provider rejects bare `\\?\` verbatim paths.
+    let target = canonical_display_path(path.to_path_buf());
     let output = std::process::Command::new("powershell.exe")
         .args([
             "-NoLogo",
@@ -152,7 +154,10 @@ pub(crate) fn secure_private_path(path: &Path) -> io::Result<()> {
             "-Command",
             WINDOWS_ACL_SCRIPT,
         ])
-        .env("METIS_ACL_TARGET", path)
+        // Inheriting a PowerShell 7 (`pwsh`) PSModulePath breaks Windows
+        // PowerShell 5.1 autoloading of Microsoft.PowerShell.Security.
+        .env_remove("PSModulePath")
+        .env("METIS_ACL_TARGET", &target)
         .creation_flags(CREATE_NO_WINDOW)
         .output()?;
     if output.status.success() {
@@ -1495,22 +1500,30 @@ impl Drop for Headless {
     }
 }
 
-fn temporary_connection_path(path: &Path, instance: u32, attempt: u8) -> PathBuf {
+fn temporary_private_path(path: &Path, salt: u32, attempt: u8) -> io::Result<PathBuf> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .expect("the fixed connection file name is UTF-8");
-    path.with_file_name(format!(
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "private file path `{}` has no UTF-8 file name",
+                    path.display()
+                ),
+            )
+        })?;
+    Ok(path.with_file_name(format!(
         ".{name}.{}.{}.{}.tmp",
         std::process::id(),
-        instance,
+        salt,
         attempt
-    ))
+    )))
 }
 
-fn create_temporary_file(path: &Path, instance: u32) -> Result<(PathBuf, File)> {
+fn create_temporary_private_file(path: &Path, salt: u32) -> io::Result<(PathBuf, File)> {
     for attempt in 0..100 {
-        let temporary = temporary_connection_path(path, instance, attempt);
+        let temporary = temporary_private_path(path, salt, attempt)?;
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1521,21 +1534,57 @@ fn create_temporary_file(path: &Path, instance: u32) -> Result<(PathBuf, File)> 
         match options.open(&temporary) {
             Ok(file) => return Ok((temporary, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(source) => {
-                return Err(Error::RuntimeConnection {
-                    path: path.to_owned(),
-                    source,
-                });
-            }
+            Err(source) => return Err(source),
         }
     }
-    Err(Error::RuntimeConnection {
-        path: path.to_owned(),
-        source: io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not allocate a private connection temporary file",
-        ),
-    })
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a private temporary file",
+    ))
+}
+
+/// Atomically write `bytes` to `path` via a sibling `0600`/ACL-protected
+/// temporary file, fsyncing before rename.
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private_file_with_salt(path, 0, bytes)
+}
+
+fn write_private_file_with_salt(path: &Path, salt: u32, bytes: &[u8]) -> io::Result<()> {
+    let (temporary, mut file) = create_temporary_private_file(path, salt)?;
+    let result = (|| {
+        secure_private_path(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+
+        // Unix rename replaces atomically. Windows requires retiring the old
+        // file first; readers still get either a missing file or complete JSON.
+        #[cfg(windows)]
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::rename(&temporary, path)?;
+        // The rename preserves the temporary ACL. Set the final name explicitly
+        // too, so replacement never depends on directory inheritance alone.
+        if let Err(error) = secure_private_path(path) {
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
+        Ok(())
+    })();
+    if let Err(source) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(source);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn temporary_connection_path(path: &Path, instance: u32, attempt: u8) -> PathBuf {
+    temporary_private_path(path, instance, attempt)
+        .expect("the fixed connection file name is UTF-8")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1550,16 +1599,15 @@ fn write_connection_file(
     mode: HostMode,
     started_at: SystemTime,
 ) -> Result<()> {
-    let invalid_time = |source: io::Error| Error::RuntimeConnection {
+    let connection_error = |source: io::Error| Error::RuntimeConnection {
         path: path.to_owned(),
         source,
     };
     let started_at = started_at
         .duration_since(UNIX_EPOCH)
-        .map_err(|source| invalid_time(io::Error::new(io::ErrorKind::InvalidData, source)))?;
+        .map_err(|source| connection_error(io::Error::new(io::ErrorKind::InvalidData, source)))?;
     let started_at = u64::try_from(started_at.as_millis())
-        .map_err(|source| invalid_time(io::Error::new(io::ErrorKind::InvalidData, source)))?;
-    let (temporary, mut file) = create_temporary_file(path, instance)?;
+        .map_err(|source| connection_error(io::Error::new(io::ErrorKind::InvalidData, source)))?;
     let mut payload = serde_json::Map::new();
     payload.insert("webUrl".to_owned(), json!(web_url));
     payload.insert("authUrl".to_owned(), json!(auth_url));
@@ -1574,32 +1622,10 @@ fn write_connection_file(
     payload.insert("mode".to_owned(), json!(mode.as_str()));
     payload.insert("startedAt".to_owned(), json!(started_at));
 
-    let result = (|| {
-        secure_private_path(&temporary)?;
-        serde_json::to_writer(&mut file, &Value::Object(payload)).map_err(io::Error::other)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        drop(file);
-
-        // Unix rename replaces atomically. Windows requires retiring the old
-        // file first; readers still get either a missing file or complete JSON.
-        #[cfg(windows)]
-        if path.exists() {
-            fs::remove_file(path)?;
-        }
-        fs::rename(&temporary, path)?;
-        // The rename preserves the temporary ACL. Set the final name explicitly
-        // too, so replacement never depends on directory inheritance alone.
-        secure_private_path(path)
-    })();
-    if let Err(source) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(Error::RuntimeConnection {
-            path: path.to_owned(),
-            source,
-        });
-    }
-    Ok(())
+    let mut bytes = serde_json::to_vec(&Value::Object(payload))
+        .map_err(|source| connection_error(io::Error::other(source)))?;
+    bytes.push(b'\n');
+    write_private_file_with_salt(path, instance, &bytes).map_err(connection_error)
 }
 
 #[cfg(test)]
