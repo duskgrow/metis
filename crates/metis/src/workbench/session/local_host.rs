@@ -39,6 +39,7 @@ use super::{
         HostSessionBridge, PromptReceipt, QueueUpdateError,
     },
     host_projection::{HostCommandEntry, HostCompactionEntry, HostUserAttachment},
+    is_absolute_host_path,
     restore_state::RestoreStateStore,
     session_catalog::{DEFAULT_MAX_ACTIVE_SESSIONS, LocalSessionUpsert},
     work_bridge::{WorkSpaceTarget, WorkSyncCommand, WorkSyncEvent, WorkSyncWorker},
@@ -1207,9 +1208,9 @@ fn reconnect_delay(attempt: u32) -> Duration {
         .min(RECONNECT_MAX_DELAY)
 }
 
-fn session_key(project: &Project, session_id: impl Into<String>) -> SessionKey {
+fn session_key(host_id: &str, project: &Project, session_id: impl Into<String>) -> SessionKey {
     SessionKey::new(
-        WorktreeKey::new(ProjectKey::new("local", &project.project_id), &project.path),
+        WorktreeKey::new(ProjectKey::new(host_id, &project.project_id), &project.path),
         session_id,
     )
 }
@@ -1256,10 +1257,21 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let host_id = config.host_id();
         let effects: EffectHandler = Rc::new(RefCell::new(|_| EffectResult::Unavailable));
-        let mut this = Self::new(WorkbenchProjection::default(), &effects, 1.0, window, cx);
-        let restore_store =
-            RestoreStateStore::for_runtime_home(&config.runtime.home, Rc::new(SystemTime::now));
+        let mut this = Self::new_with_host_id(
+            WorkbenchProjection::default(),
+            host_id.clone(),
+            &effects,
+            1.0,
+            window,
+            cx,
+        );
+        let restore_store = RestoreStateStore::for_host(
+            &config.local_state_root,
+            &host_id,
+            Rc::new(SystemTime::now),
+        );
         this.seed_restore_state(restore_store);
         this.cold_start = Some(ColdStartTarget {
             config: config.clone(),
@@ -1296,7 +1308,11 @@ impl Workbench {
         self.host_access = Some(HostAccessState::Starting);
         self.startup_recovery = None;
         self.startup_retry_in_flight = false;
-        self.status_notice = Some("Discovering or starting the local Host…".into());
+        self.status_notice = Some(if let Some(remote) = config.target.remote() {
+            bounded_status(format!("Connecting to remote Host ({})…", remote.target))
+        } else {
+            "Discovering or starting the local Host…".into()
+        });
         // Reserve the current owner before crossing to the background executor;
         // closing this window cancels the reservation through the same slot lock.
         let start = LocalSession::prepare_shared(&config, registry);
@@ -1334,10 +1350,20 @@ impl Workbench {
             Err(error) => {
                 let terminal = error.is_terminal();
                 let attribution = error.user_message();
-                self.host_access = Some(HostAccessState::Offline(None));
-                self.status_notice = Some(bounded_status(format!(
-                    "Local Host startup failed: {attribution}"
-                )));
+                let remote_target = self
+                    .cold_start
+                    .as_ref()
+                    .and_then(|target| target.config.target.remote())
+                    .map(|remote| remote.target.clone());
+                self.host_access = Some(match remote_target {
+                    Some(target) => HostAccessState::OfflineRemote(target),
+                    None => HostAccessState::Offline(None),
+                });
+                self.status_notice = Some(bounded_status(if self.is_remote_host() {
+                    format!("Remote Host connection failed: {attribution}")
+                } else {
+                    format!("Local Host startup failed: {attribution}")
+                }));
                 self.startup_recovery = Some(StartupRecoveryState {
                     message: bounded_status(attribution),
                     terminal,
@@ -1349,13 +1375,27 @@ impl Workbench {
         };
         self.startup_recovery = None;
         self.startup_retry_in_flight = false;
-        self.host_access = Some(HostAccessState::connected(local.ownership()));
-        let key = session_key(local.project(), local.session_id());
+        self.host_access = Some(HostAccessState::connected(&local.ownership()));
         let initial_revision = local.endpoint_revision();
+        let host_id = self.host_id.clone();
+        let initial_project_and_session =
+            local
+                .project()
+                .zip(local.session_id())
+                .map(|(project, session_id)| {
+                    (
+                        project.project_id.clone(),
+                        project.path.clone(),
+                        project.title.clone(),
+                        session_key(&host_id, project, session_id),
+                    )
+                });
         let initial_work_target = WorkSpaceTarget {
-            cwd: Some(local.project().path.clone()),
+            cwd: initial_project_and_session
+                .as_ref()
+                .map(|(_, path, _, _)| path.clone()),
             space_id: None,
-            global: false,
+            global: initial_project_and_session.is_none(),
         };
         let host = ActiveHost {
             catalog_instance_token: Rc::new(()),
@@ -1365,32 +1405,37 @@ impl Workbench {
             work: RefCell::new(None),
             permission_catalog: RefCell::new(PermissionCatalogTracker::new(initial_revision)),
         };
-        host.follow(
-            &host.local.project().title,
-            key.clone(),
-            0,
-            0,
-            None,
-            window,
-            cx,
-        );
+        if let Some((_, _, ref title, ref key)) = initial_project_and_session {
+            host.follow(title, key.clone(), 0, 0, None, window, cx);
+        }
         host.start_or_restart_catalog(window, cx);
         self.work_active_target = initial_work_target.clone();
         host.start_or_restart_work(initial_work_target, window, cx);
-        self.touch_active_session(&key.session_id);
-        self.session_catalog
-            .upsert_local_session(LocalSessionUpsert {
-                session_id: key.session_id.clone(),
-                workspace_id: Some(host.local.project().project_id.clone()),
-                cwd: Some(host.local.project().path.clone()),
-                host_id: Some("local".to_owned()),
-                ..LocalSessionUpsert::default()
+        if let Some((project_id, path, _, key)) = initial_project_and_session {
+            self.touch_active_session(&key.session_id);
+            self.session_catalog
+                .upsert_local_session(LocalSessionUpsert {
+                    session_id: key.session_id.clone(),
+                    workspace_id: Some(project_id),
+                    cwd: Some(path),
+                    host_id: Some(host_id),
+                    ..LocalSessionUpsert::default()
+                });
+            self.effects = host.effect_handler();
+            self.host = Some(host);
+            self.refresh_permission_catalog(cx);
+            self.status_notice = Some("Loading the first Session…".into());
+            self.drain_session(&key, window, cx);
+        } else {
+            self.effects = host.effect_handler();
+            self.host = Some(host);
+            self.refresh_permission_catalog(cx);
+            self.status_notice = Some(if self.pending_startup_restore.is_some() {
+                "Loading Sessions from Host…".into()
+            } else {
+                "Open a project folder or select a Session in the sidebar.".into()
             });
-        self.effects = host.effect_handler();
-        self.host = Some(host);
-        self.refresh_permission_catalog(cx);
-        self.status_notice = Some("Loading the first Session…".into());
-        self.drain_session(&key, window, cx);
+        }
         cx.notify();
     }
 
@@ -1462,7 +1507,11 @@ impl Workbench {
         let client = host.local.project_client();
         let attempt = self.cold_start_attempt;
         self.startup_retry_in_flight = true;
-        self.status_notice = Some(SharedString::new_static("Rediscovering the local Host…"));
+        self.status_notice = Some(SharedString::new_static(if self.is_remote_host() {
+            "Rediscovering the remote Host…"
+        } else {
+            "Rediscovering the local Host…"
+        }));
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -1516,9 +1565,11 @@ impl Workbench {
                                 needs_rediscover: true,
                             },
                         });
-                        this.status_notice = Some(bounded_status(format!(
-                            "Local Host Session failed: {attribution}"
-                        )));
+                        this.status_notice = Some(bounded_status(if this.is_remote_host() {
+                            format!("Remote Host Session failed: {attribution}")
+                        } else {
+                            format!("Local Host Session failed: {attribution}")
+                        }));
                         cx.notify();
                     }
                 }
@@ -1636,12 +1687,14 @@ impl Workbench {
         let value = navigation.project_path(cx);
         let focus = navigation.project_path_focus(cx);
         focus.focus(window, cx);
-        let path = PathBuf::from(value.as_str());
-        if !path.is_absolute() || value.contains(['\0', '\n', '\r']) {
+        if !is_absolute_host_path(&value, self.is_remote_host()) {
             self.set_project_open(
-                ProjectOpen::Idle(Some(
-                    "Enter an absolute folder path on this Host (without ~).".into(),
-                )),
+                ProjectOpen::Idle(Some(if self.is_remote_host() {
+                    "Enter an absolute POSIX folder path on this remote Host (starting with /, without ~)."
+                        .into()
+                } else {
+                    "Enter an absolute folder path on this Host (without ~).".into()
+                })),
                 cx,
             );
             return;
@@ -1659,10 +1712,11 @@ impl Workbench {
             },
             cx,
         );
+        let project_path = value.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { client.open_project(&path) })
+                .spawn(async move { client.open_project(&project_path) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.follow_project(result, window, cx);
@@ -1698,7 +1752,7 @@ impl Workbench {
                 return;
             }
         };
-        let key = session_key(&project, id);
+        let key = session_key(&self.host_id, &project, id);
         let cached_online = self
             .projection
             .session(&key)
@@ -1730,12 +1784,13 @@ impl Workbench {
             host.follow(&project.title, key.clone(), generation, 0, None, window, cx);
             self.touch_active_session(&key.session_id);
         }
+        let host_id = self.host_id.clone();
         self.session_catalog
             .upsert_local_session(LocalSessionUpsert {
                 session_id: key.session_id.clone(),
                 workspace_id: Some(project.project_id.clone()),
                 cwd: Some(project.path.clone()),
-                host_id: Some("local".to_owned()),
+                host_id: Some(host_id),
                 ..LocalSessionUpsert::default()
             });
         if let ProjectOpen::Opening { following, .. } = &mut self.project_open {
@@ -2092,7 +2147,7 @@ impl Workbench {
 
     fn note_host_connection(&mut self, connection: ConnectionState, cx: &mut Context<Self>) {
         let ownership = self.host.as_ref().map(|host| host.local.ownership());
-        let next = self.host_access.map(|access| match ownership {
+        let next = self.host_access.as_ref().map(|access| match &ownership {
             Some(ownership) => HostAccessState::with_ownership(ownership, connection),
             None => access.with_connection(connection),
         });
@@ -2643,11 +2698,15 @@ impl Workbench {
         if let Some(host) = self.host.as_ref() {
             return host.permission_catalog_state();
         }
-        match self.host_access {
+        match &self.host_access {
             Some(HostAccessState::Starting) => PermissionCatalogState::Loading,
-            Some(HostAccessState::Connected(_) | HostAccessState::Offline(_)) | None => {
-                PermissionCatalogState::Unsupported
-            }
+            Some(
+                HostAccessState::Connected(_)
+                | HostAccessState::ConnectedRemote(_)
+                | HostAccessState::Offline(_)
+                | HostAccessState::OfflineRemote(_),
+            )
+            | None => PermissionCatalogState::Unsupported,
         }
     }
 
@@ -3118,15 +3177,17 @@ impl Workbench {
         if let Some(host) = self.host.as_ref() {
             return Ok(host.client());
         }
-        let reason = match self.host_access {
-            Some(HostAccessState::Starting) => "local Host is still starting",
-            Some(HostAccessState::Offline(_)) | None => "local Host is offline",
-            Some(HostAccessState::Connected(_)) => "local Host handle is unavailable",
+        let reason = match self.host_access.as_ref() {
+            Some(HostAccessState::Starting) => "Host is still starting".to_owned(),
+            Some(HostAccessState::Offline(_)) | None => "local Host is offline".to_owned(),
+            Some(HostAccessState::OfflineRemote(target)) => {
+                format!("remote Host ({target}) is offline")
+            }
+            Some(HostAccessState::Connected(_) | HostAccessState::ConnectedRemote(_)) => {
+                "Host handle is unavailable".to_owned()
+            }
         };
-        Err(HostConfigError::Offline {
-            operation,
-            reason: reason.to_owned(),
-        })
+        Err(HostConfigError::Offline { operation, reason })
     }
 
     #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
@@ -3384,7 +3445,7 @@ impl Workbench {
                     ownership,
                     revision,
                 } => {
-                    self.apply_catalog_host_rediscovered(ownership, revision, cx);
+                    self.apply_catalog_host_rediscovered(&ownership, revision, cx);
                 }
             }
             changed = true;
@@ -3427,7 +3488,7 @@ impl Workbench {
 
     fn apply_catalog_host_rediscovered(
         &mut self,
-        ownership: LocalHostOwnership,
+        ownership: &LocalHostOwnership,
         revision: u64,
         cx: &mut Context<Self>,
     ) {
@@ -3438,7 +3499,10 @@ impl Workbench {
             worker.revision = worker.revision.max(revision);
         }
         let connection = if host.sessions.borrow().is_empty()
-            || self.host_access.is_some_and(HostAccessState::is_connected)
+            || self
+                .host_access
+                .as_ref()
+                .is_some_and(HostAccessState::is_connected)
         {
             ConnectionState::Online
         } else {
@@ -3699,36 +3763,38 @@ impl Workbench {
             && let Some((title, path)) = self.session_catalog.workspace_metadata(ws_id)
         {
             let key = SessionKey::new(
-                WorktreeKey::new(ProjectKey::new("local", ws_id), path),
+                WorktreeKey::new(ProjectKey::new(self.host_id.as_str(), ws_id), path),
                 session_id,
             );
             return (key, title.to_owned());
         }
-        let (fallback_ws_id, fallback_path, fallback_title) = if let Some(host) = self.host.as_ref()
-        {
-            let project = host.local.project();
-            (
-                resolved_ws.unwrap_or_else(|| project.project_id.clone()),
-                self.session_catalog
+        let (fallback_ws_id, fallback_path, fallback_title) =
+            if let Some(project) = self.host.as_ref().and_then(|host| host.local.project()) {
+                (
+                    resolved_ws.unwrap_or_else(|| project.project_id.clone()),
+                    self.session_catalog
+                        .session_metadata(session_id)
+                        .and_then(|(_, cwd)| cwd.map(str::to_owned))
+                        .unwrap_or_else(|| project.path.clone()),
+                    project.title.clone(),
+                )
+            } else {
+                let path = self
+                    .session_catalog
                     .session_metadata(session_id)
                     .and_then(|(_, cwd)| cwd.map(str::to_owned))
-                    .unwrap_or_else(|| project.path.clone()),
-                project.title.clone(),
-            )
-        } else {
-            let path = self
-                .session_catalog
-                .session_metadata(session_id)
-                .and_then(|(_, cwd)| cwd.map(str::to_owned))
-                .unwrap_or_else(|| "workspace".to_owned());
-            (
-                resolved_ws.unwrap_or_else(|| "unassigned".to_owned()),
-                path,
-                "Workspace".to_owned(),
-            )
-        };
+                    .unwrap_or_else(|| "workspace".to_owned());
+                (
+                    resolved_ws.unwrap_or_else(|| "unassigned".to_owned()),
+                    path,
+                    "Workspace".to_owned(),
+                )
+            };
         let key = SessionKey::new(
-            WorktreeKey::new(ProjectKey::new("local", fallback_ws_id), fallback_path),
+            WorktreeKey::new(
+                ProjectKey::new(self.host_id.as_str(), fallback_ws_id),
+                fallback_path,
+            ),
             session_id,
         );
         (key, fallback_title)
@@ -3759,12 +3825,13 @@ impl Workbench {
                         .session_catalog
                         .workspace_metadata(&target_workspace)
                         .map(|(_, path)| path.to_owned());
+                    let host_id = this.host_id.clone();
                     this.session_catalog
                         .upsert_local_session(LocalSessionUpsert {
                             session_id: session_id.clone(),
                             workspace_id: Some(target_workspace.clone()),
                             cwd,
-                            host_id: Some("local".to_owned()),
+                            host_id: Some(host_id),
                             ..LocalSessionUpsert::default()
                         });
                     this.promote_pending_work_draft_for_workspace(&target_workspace, &session_id);

@@ -2,6 +2,7 @@ import type {
   ArtifactRecord,
   BatchState,
   DeliveryRecord,
+  DeliveryStatus,
   GitDiffSummary,
   HandoffEntry,
   ItemKind,
@@ -113,6 +114,7 @@ export interface WorkStore extends SearchProvider {
   updateDelivery(record: DeliveryRecord): DeliveryRecord;
   getDelivery(deliveryId: string): DeliveryRecord | null;
   listDeliveries(itemId: string): DeliveryRecord[];
+  listDeliveriesByStatus(status: DeliveryStatus): DeliveryRecord[];
   getLatestDelivery(itemId: string): DeliveryRecord | null;
 
   // Artifacts metadata

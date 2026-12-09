@@ -12,6 +12,8 @@ metis service status
 metis service start
 metis service stop
 metis service restart
+metis service upgrade <SOURCE> [--detach] [--drain] [--drain-timeout <SEC>] [--force]
+metis service rollback [--detach] [--force]
 metis service uninstall
 ```
 
@@ -27,7 +29,8 @@ unit 只包含运行路径和服务策略，不写入认证地址、令牌或其
 
 ### start、stop、restart 与 uninstall
 
-- `start`、`stop` 和 `restart` 分别调用对应的 `systemctl --user` 操作。
+- `start` 和 `restart` 调用对应的 `systemctl --user` 操作，并轮询认证探针等待 `host.ready=true` 且 `host.mode=service`（`restart` 同时确认 `(pid, instance)` 已切换）；超时返回诊断错误。
+- `stop` 调用 `systemctl --user stop metis.service`。
 - `uninstall` 执行 `systemctl --user disable --now metis.service`，删除这个 unit 文件并重新加载用户服务管理器。
 - `stop`、`restart` 和 `uninstall` 只操作 `metis.service`，不会调用 `metis host stop`，也不会停止同一状态根下由桌面拥有的 private Host。
 - `uninstall` 不删除 `METIS_HOME`，其中的配置、凭据、会话与历史等 durable 数据都会保留。
@@ -60,35 +63,74 @@ unit 的启用目标是 `default.target`，因此用户服务管理器会在登�
 
 ## 状态判读
 
-`metis service status` 分别报告服务管理器和 Host 的观察结果：
+`metis service status` 分别报告服务管理器、Host 与最近一次升级的观察结果：
 
 ```text
 unit.active=active
 unit.enabled=enabled
+unit.execStart={ path=/home/user/.metis/releases/.../bin/metis ; ... }
 host.discovery=found
 host.ready=true
 host.mode=service
+host.version=0.1.0
+host.buildId=a1b2c3d4e5f6
+host.pid=12345
+host.startedAt=2026-12-09T05:00:00Z
 ```
 
-- `unit.active` 和 `unit.enabled` 来自独立的 `systemctl --user` 查询，只说明 unit 的活动和启用状态。
+- `unit.active`、`unit.enabled` 和 `unit.execStart` 来自 `systemctl --user` 查询，反映 unit 的活动状态、启用状态与当前 `ExecStart`。
 - `host.discovery` 为 `not-found`、`found` 或 `invalid`，表示是否发现可用的连接元数据。
 - `host.ready=true` 表示认证客户端已经连接成功，并且连接元数据与 Host 锁在复查时仍然匹配。仅仅存在 `connection.json` 或 unit 为 active 都不代表 Host ready。
-- `host.mode` 为 `service`、`private` 或 `none`，表示当前发现的 Host 所有权模式。未 ready 时可能另有 `host.detail`，给出不包含认证参数的简短诊断。
+- `host.mode` 为 `service`、`private` 或 `none`，表示当前发现的 Host 所有权模式。Host 处于 ready 时同时输出 `host.version`、`host.buildId`、`host.pid` 和 `host.startedAt`；未 ready 时可能另有 `host.detail`，给出不包含认证参数的简短诊断。
+- 若存在 `METIS_HOME/host/last-upgrade.json`，还会输出 `upgrade.id`、`upgrade.status`、`upgrade.startedAt` 等最近一次升级或回滚摘要。
 
 这些字段不是原子快照。启动、停止、重启和 service/private 交接期间，状态可能在查询之间或输出之后变化；例如 unit 已 active 但 Host 尚未 ready，或 unit 不活跃而 private Host 已 ready。遇到瞬时状态时应重新查询，并结合 `systemctl --user status` 与 journald 证据判断。
 
-## 人工升级
+## 版本化升级与回滚
 
-当前服务管理不提供自动版本升级。旧 service Host 由其 owner 在桌面之外按顺序执行：
+`metis service upgrade <SOURCE>` 支持从打包产物（`.tar.gz` / `.tgz`）或已解压的发布目录执行原子版本化部署、账本热备、会话无缝恢复和失败自动回滚：
 
 ```sh
-metis service install
-metis service restart
+metis service upgrade ./metis-headless-0.2.0-x86_64-unknown-linux-musl.tar.gz
+metis service upgrade ./metis-headless-0.2.0.tar.gz --drain --drain-timeout 60
+metis service upgrade ./metis-headless-0.2.0.tar.gz --detach
+metis service rollback
 ```
 
-`install` 将 unit 的 `ExecStart` 更新为当前 `metis` 可执行文件的绝对路径，`restart` 随后重启 service Host。桌面不会代替 owner 调用服务管理器，也不会自动升级或停止活动 agent；升级流程不做 drain，owner 应在重启前自行安排活动工作。
+- **校验与暂存**：先通过 `tar -tzf` / `tar -tvzf` 校验归档（拒绝绝对路径、`..` 穿越、越界符号链接及特殊文件类型），解压并验证 `bin/metis`、`bin/node` 与 `lib/metis-host/(lib/)host.js` 后原子提交到 `METIS_HOME/releases/<release-id>/`，`ExecStart` 直接指向目标版本的绝对二进制路径。
+- **并发互斥与状态文件**：`METIS_HOME/host/` 下的 `upgrade.lock`、`deployment.json` 与 `last-upgrade.json` 均以 `0600` 权限管理。首次从非版本化 unit 升级时，会自动记录原有 `ExecStart` 作为 `previous` 以支持回滚。
+- **活跃会话处理与 `--drain`**：默认情况下，升级前会调用运行中 Host 的 `metis/prepareRestart` 持久化当前活跃会话与排队提示，新 Host 启动后自动恢复继续执行。传入 `--drain` 时会轮询 `metis/hostActivity` 等待 Host 变为空闲（默认超时 60 秒）；超时且未传 `--force` 时中止升级并输出当前活跃工作摘要。
+- **WAL 安全账本热备**：若存在 `METIS_HOME/work/ledger.db`，在重启前通过 `node:sqlite` 执行 `PRAGMA busy_timeout = 5000; VACUUM INTO ?` 生成独立热备到 `METIS_HOME/work/backups/ledger-<ts>.db`（权限 `0600`），仅保留最新 10 份。
+- **后台独立执行（`--detach`）**：同步完成校验和暂存并写入 `running` 状态后，通过 `systemd-run --user --unit=metis-upgrade-<id> --service-type=oneshot --no-block` 在独立 cgroup 中执行切换，因此即使在活跃智能体会话内部触发也能在 `metis.service` 重启期间继续完成。可通过 `metis service status` 与 `journalctl --user-unit=metis-upgrade-<id>` 查看进度。
+- **健康检查与自动回滚**：切换 unit 并重启后等待新 Host 达到 `ready` 且匹配新的 `(pid, instance)` 及 `release.json` 中的 `buildId`。若超时或启动失败，自动恢复旧 unit、重启并等待旧 Host 恢复 ready，同时将 `last-upgrade.json` 标记为 `rolled_back`。成功后保留 `current`、`previous` 及最新 3 个版本目录。
+- **手动回滚**：`metis service rollback [--detach] [--force]` 切换回 `deployment.json` 记录的 `previous` 版本。桌面不会代为调用服务升级或回滚；Host attach 的 protocol 与 release 兼容规则以及 private Host 处理方式见 [Metis 架构](architecture.md)。
 
-Host attach 的 protocol 与 release 规则以及 private Host 的处理方式见 [Metis 架构](architecture.md)。本节只是人工升级指引，不表示已完成真实 N/N-1 验收；当前服务管理不提供自动回滚。
+### 人工升级
+
+若从源码或非打包路径直接替换当前可执行文件，也可依次执行 `metis service install` 与 `metis service restart` 更新 `ExecStart` 并重启 service Host。
+
+## 远程桌面接入（SSH）
+
+在另一台设备上可通过 OpenSSH 本地端口转发将工作台直接接入远端常驻 Host，无需暴露非回环端口：
+
+```sh
+metis --remote <TARGET> [--remote-home <PATH>] [--project <PATH>]
+```
+
+- `--remote <TARGET>`：OpenSSH 目标主机（如 `dev@linux` 或 `~/.ssh/config` 别名）。工作台探测远端 `<remote-home>/host/connection.json` 并通过 `ssh -N -L` 建立回环转发；关闭窗口仅退出本地转发进程，不影响远端 Host。
+- `--remote-home <PATH>`：可选，指定远端 `METIS_HOME`（默认 `$HOME/.metis`）。
+- `--project <PATH>`：可选，冷启动时在远端 Host 直接打开指定绝对 POSIX 目录。省略时工作台直接连入远端目录与工作账本，并按目标主机隔离的本地恢复文件自动恢复上次会话，或在侧边栏中打开远端项目。
+
+### Windows 客户端平滑更新
+
+Windows 允许重命名仍在运行的 `.exe`，因此可直接通过 `scripts/update-metis-windows.ps1` 执行 Rename-Aside 平滑替换，无需先关闭正在运行的窗口：
+
+```powershell
+.\scripts\update-metis-windows.ps1 -SourcePath .\metis-x86_64-pc-windows-msvc.zip
+.\scripts\update-metis-windows.ps1 -SourcePath .\metis.exe -TargetExe "$env:LOCALAPPDATA\Metis\bin\metis.exe"
+```
+
+脚本会在目标同目录暂存新二进制，将旧 `metis.exe` 重命名为 `metis.exe.old.<PID>` 后切入新文件，并在切入失败时自动回滚；支持传入 `-DryRun` 预演步骤。若旧进程仍占用 `.old` 备份，重启 Metis 切换到新版本后，新进程会在启动时自动清理同目录下的残留 `metis.exe.old*` 文件。
 
 ## Ubuntu 24.04 人工验收
 

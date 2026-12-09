@@ -96,6 +96,7 @@ metis work reopen T-1 --reason "发现边界输入未处理"
 metis work batch ls
 metis work batch create "文档同步" --rationale "同批更新" --approach "按模块校对" --item T-1 --item T-2
 metis work batch accept B-1
+metis work batch complete B-1
 metis work batch dismiss B-2
 metis work batch assign B-1 T-5
 

@@ -376,8 +376,37 @@ impl WorkbenchRestoreState {
     }
 }
 
-/// Atomic file store for `<stateRoot>/workbench-state.json` with injected path
-/// and clock seams.
+/// Default local Host identifier stored in projections and restore state.
+pub(super) const LOCAL_HOST_ID: &str = "local";
+
+/// Resolves the per-Host restore state file path beneath `state_root`.
+///
+/// The local Host retains `<stateRoot>/workbench-state.json` verbatim for
+/// backwards compatibility; remote Hosts use a deterministic 64-bit FNV-1a hex
+/// suffix so arbitrary SSH target strings (`user@host`, ports, aliases) map to
+/// safe, isolated filenames on both Unix and Windows.
+#[must_use]
+pub(super) fn restore_state_path_for_host(state_root: &Path, host_id: &str) -> PathBuf {
+    if host_id == LOCAL_HOST_ID {
+        return state_root.join(RESTORE_STATE_FILE_NAME);
+    }
+    let hash = fnv1a_64(host_id.as_bytes());
+    state_root.join(format!("workbench-state-{hash:016x}.json"))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Atomic file store for `<stateRoot>/workbench-state.json` (and per-Host
+/// remote equivalents) with injected path and clock seams.
 #[derive(Clone)]
 pub(super) struct RestoreStateStore {
     path: PathBuf,
@@ -396,19 +425,14 @@ impl RestoreStateStore {
     }
 
     #[must_use]
-    pub(super) fn from_state_root(state_root: &Path, clock: ClockFn) -> Self {
-        Self::new(state_root.join(RESTORE_STATE_FILE_NAME), clock)
+    pub(super) fn for_host(state_root: &Path, host_id: &str, clock: ClockFn) -> Self {
+        Self::new(restore_state_path_for_host(state_root, host_id), clock)
     }
 
-    /// Resolves `<stateRoot>` from a Host `runtime.home` path (`<stateRoot>/host`)
-    /// matching `main.rs` and `headless.rs`.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
-    pub(super) fn for_runtime_home(runtime_home: &Path, clock: ClockFn) -> Self {
-        let state_root = runtime_home
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(runtime_home);
-        Self::from_state_root(state_root, clock)
+    pub(super) fn from_state_root(state_root: &Path, clock: ClockFn) -> Self {
+        Self::for_host(state_root, LOCAL_HOST_ID, clock)
     }
 
     /// Loads and normalizes the persisted restore snapshot. Missing, unreadable,
@@ -941,5 +965,76 @@ mod tests {
 
         // Empty catalog degrades cleanly to None.
         assert_eq!(plan_startup_restore(&saved_present, &[]), None);
+    }
+
+    #[test]
+    fn restore_state_for_host_keeps_local_filename_and_isolates_remote_hosts() {
+        let dir = TempDir::new("host-isolation");
+
+        let local_path = restore_state_path_for_host(&dir.path, LOCAL_HOST_ID);
+        assert_eq!(local_path, dir.path.join(RESTORE_STATE_FILE_NAME));
+
+        let remote_a = "ssh:dev@linux";
+        let remote_b = "ssh:ops@build-box:2222";
+        let path_a = restore_state_path_for_host(&dir.path, remote_a);
+        let path_a_repeat = restore_state_path_for_host(&dir.path, remote_a);
+        let path_b = restore_state_path_for_host(&dir.path, remote_b);
+
+        assert_eq!(path_a, path_a_repeat);
+        assert_ne!(path_a, local_path);
+        assert_ne!(path_b, local_path);
+        assert_ne!(path_a, path_b);
+
+        for path in [&path_a, &path_b] {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("UTF-8 filename");
+            let hex = name
+                .strip_prefix("workbench-state-")
+                .and_then(|rest| rest.strip_suffix(".json"))
+                .expect("workbench-state-<16hex>.json filename");
+            assert_eq!(hex.len(), 16);
+            assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert!(!name.contains(':'));
+            assert!(!name.contains('@'));
+            assert!(!name.contains('/'));
+        }
+
+        let local_store = RestoreStateStore::for_host(&dir.path, LOCAL_HOST_ID, fixed_clock(10));
+        let linux_store = RestoreStateStore::for_host(&dir.path, remote_a, fixed_clock(20));
+        let build_store = RestoreStateStore::for_host(&dir.path, remote_b, fixed_clock(30));
+
+        local_store
+            .save(&WorkbenchRestoreState {
+                selected_session_id: Some("local-sess".to_owned()),
+                ..WorkbenchRestoreState::default()
+            })
+            .expect("save local");
+        linux_store
+            .save(&WorkbenchRestoreState {
+                selected_session_id: Some("remote-a-sess".to_owned()),
+                ..WorkbenchRestoreState::default()
+            })
+            .expect("save remote a");
+        build_store
+            .save(&WorkbenchRestoreState {
+                selected_session_id: Some("remote-b-sess".to_owned()),
+                ..WorkbenchRestoreState::default()
+            })
+            .expect("save remote b");
+
+        assert_eq!(
+            local_store.load().selected_session_id.as_deref(),
+            Some("local-sess")
+        );
+        assert_eq!(
+            linux_store.load().selected_session_id.as_deref(),
+            Some("remote-a-sess")
+        );
+        assert_eq!(
+            build_store.load().selected_session_id.as_deref(),
+            Some("remote-b-sess")
+        );
     }
 }

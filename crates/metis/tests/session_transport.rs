@@ -51,20 +51,21 @@ fn start_transport(directory: TestDirectory, approval_fixture: bool) -> Transpor
     // tests start from that same prepared state rather than duplicating setup.
     let local = LocalSession::start(
         &DshSupervisor::system(),
-        &LocalSessionConfig {
-            runtime: if approval_fixture {
+        &LocalSessionConfig::local_path(
+            if approval_fixture {
                 approval_runtime_config(&directory)
             } else {
                 runtime_config(&directory, real_dsh_entrypoint())
             },
-            client: DshClientConfig::default(),
-            project_path: directory.path.clone(),
-            started_at: UNIX_EPOCH,
-        },
+            &directory.path,
+            DshClientConfig::default(),
+            UNIX_EPOCH,
+        )
+        .expect("UTF-8 test directory"),
     )
     .expect("prepare local project Session");
-    assert_ne!(local.session_id(), "");
-    let mut transport = local.spawn_transport();
+    assert_ne!(local.session_id().expect("initial session"), "");
+    let mut transport = local.spawn_transport().expect("initial session transport");
     let events = transport.take_events().expect("take transport events");
     TransportFixture {
         _directory: directory,
@@ -200,7 +201,7 @@ fn real_host_git_diff_round_trips_success_and_project_errors() {
         |frame| frame.get("type").and_then(serde_json::Value::as_str) == Some("snapshot"),
         "the opening snapshot",
     );
-    let project_id = fixture.local.project().project_id.clone();
+    let project_id = fixture.local.project().expect("project").project_id.clone();
     fixture
         .transport
         .commands()
@@ -271,12 +272,13 @@ fn durable_home_survives_success_and_startup_failure() {
     let home = root.join("host");
     let mut runtime = runtime_config(&directory, real_dsh_entrypoint());
     runtime.home.clone_from(&home);
-    let config = LocalSessionConfig {
+    let config = LocalSessionConfig::local_path(
         runtime,
-        client: DshClientConfig::default(),
-        project_path: directory.path.clone(),
-        started_at: UNIX_EPOCH,
-    };
+        &directory.path,
+        DshClientConfig::default(),
+        UNIX_EPOCH,
+    )
+    .expect("UTF-8 test directory");
     let connection = home.join(metis::headless::CONNECTION_FILE_NAME);
     let mut local = LocalSession::start_ephemeral(&DshSupervisor::system(), &config)
         .expect("start private Host");
@@ -296,16 +298,9 @@ fn durable_home_survives_success_and_startup_failure() {
     let mut missing_runtime = runtime_config(&directory, real_dsh_entrypoint());
     missing_runtime.home.clone_from(&home);
     missing_runtime.metis_executable = directory.path.join("missing-metis");
-    assert!(
-        LocalSession::start_ephemeral(
-            &DshSupervisor::system(),
-            &LocalSessionConfig {
-                runtime: missing_runtime,
-                ..config
-            },
-        )
-        .is_err()
-    );
+    let mut missing_config = config;
+    *missing_config.local_runtime_mut().expect("local runtime") = missing_runtime;
+    assert!(LocalSession::start_ephemeral(&DshSupervisor::system(), &missing_config).is_err());
     assert!(home.is_dir());
     assert!(durable.is_file());
     assert!(!connection.exists());
@@ -523,15 +518,16 @@ fn real_host_projections_rpc_and_observe_stream_sync_baseline_and_updates() {
     let directory = TestDirectory::new("projections-transport");
     let local = LocalSession::start(
         &DshSupervisor::system(),
-        &LocalSessionConfig {
-            runtime: fixture_runtime_config(&directory, "model-fixture.js"),
-            client: DshClientConfig::default(),
-            project_path: directory.path.clone(),
-            started_at: UNIX_EPOCH,
-        },
+        &LocalSessionConfig::local_path(
+            fixture_runtime_config(&directory, "model-fixture.js"),
+            &directory.path,
+            DshClientConfig::default(),
+            UNIX_EPOCH,
+        )
+        .expect("UTF-8 test directory"),
     )
     .expect("prepare local project Session with model fixture");
-    let session_id = local.session_id().to_owned();
+    let session_id = local.session_id().expect("initial session").to_owned();
     let project_client = local.project_client();
 
     // Direct `session/projections` RPC and `session/observeProjections` stream coverage.
@@ -596,7 +592,7 @@ fn real_host_projections_rpc_and_observe_stream_sync_baseline_and_updates() {
 
     // End-to-end `SessionTransport` baseline sync (`ready` -> `session/projections`) and
     // strictly monotonic incremental `ProjectionUpdated` events across a real turn.
-    let mut transport = local.spawn_transport();
+    let mut transport = local.spawn_transport().expect("initial session transport");
     let events = transport.take_events().expect("take transport events");
     let mut fixture = TransportFixture {
         _directory: directory,
@@ -1001,7 +997,11 @@ fn assert_invalid_permission_presets_rejected(fixture: &mut TransportFixture) {
 fn real_host_permission_presets_catalog_switch_and_cross_client_sync() {
     let directory = TestDirectory::new("permission-presets-transport");
     let mut primary = start_transport(directory, false);
-    let session_id = primary.local.session_id().to_owned();
+    let session_id = primary
+        .local
+        .session_id()
+        .expect("initial session")
+        .to_owned();
     let project_client = primary.local.project_client();
 
     let catalog = project_client
@@ -1187,7 +1187,11 @@ fn collect_follow_events(frame: &Value, into: &mut Vec<Value>) {
 fn real_host_slash_command_list_execute_and_follow_events() {
     let directory = TestDirectory::new("slash-command-transport");
     let mut fixture = start_transport(directory, false);
-    let session_id = fixture.local.session_id().to_owned();
+    let session_id = fixture
+        .local
+        .session_id()
+        .expect("initial session")
+        .to_owned();
     let project_client = fixture.local.project_client();
 
     expect_connected(&mut fixture);
@@ -1544,15 +1548,16 @@ fn start_compaction_fixture_transport(directory: TestDirectory) -> TransportFixt
 
     let local = LocalSession::start(
         &DshSupervisor::system(),
-        &LocalSessionConfig {
+        &LocalSessionConfig::local_path(
             runtime,
-            client: DshClientConfig::default(),
-            project_path: directory.path.clone(),
-            started_at: UNIX_EPOCH,
-        },
+            &directory.path,
+            DshClientConfig::default(),
+            UNIX_EPOCH,
+        )
+        .expect("UTF-8 test directory"),
     )
     .expect("prepare local compaction fixture Session");
-    let mut transport = local.spawn_transport();
+    let mut transport = local.spawn_transport().expect("initial session transport");
     let events = transport.take_events().expect("take transport events");
     TransportFixture {
         _directory: directory,
@@ -1568,7 +1573,11 @@ fn real_host_compaction_manual_compact_busy_cancel_and_pagination() {
     let directory = TestDirectory::new("compaction-transport");
     let project_dir = directory.path.clone();
     let mut fixture = start_compaction_fixture_transport(directory);
-    let session_id = fixture.local.session_id().to_owned();
+    let session_id = fixture
+        .local
+        .session_id()
+        .expect("initial session")
+        .to_owned();
     let project_client = fixture.local.project_client();
 
     expect_connected(&mut fixture);
@@ -2063,15 +2072,16 @@ fn start_attachment_fixture_transport(directory: TestDirectory) -> TransportFixt
 
     let local = LocalSession::start(
         &DshSupervisor::system(),
-        &LocalSessionConfig {
+        &LocalSessionConfig::local_path(
             runtime,
-            client: DshClientConfig::default(),
-            project_path: directory.path.clone(),
-            started_at: UNIX_EPOCH,
-        },
+            &directory.path,
+            DshClientConfig::default(),
+            UNIX_EPOCH,
+        )
+        .expect("UTF-8 test directory"),
     )
     .expect("prepare local attachment fixture Session");
-    let mut transport = local.spawn_transport();
+    let mut transport = local.spawn_transport().expect("initial session transport");
     let events = transport.take_events().expect("take transport events");
     TransportFixture {
         _directory: directory,
@@ -2092,7 +2102,11 @@ fn real_host_attachment_upload_prompt_readback_limits_and_file_references() {
     let upload_source_path = directory.write("upload-source.txt", "uploaded file payload\n");
 
     let mut fixture = start_attachment_fixture_transport(directory);
-    let session_id = fixture.local.session_id().to_owned();
+    let session_id = fixture
+        .local
+        .session_id()
+        .expect("initial session")
+        .to_owned();
     let project_client = fixture.local.project_client();
 
     expect_connected(&mut fixture);
@@ -2534,15 +2548,16 @@ fn real_host_diff_budget_fallback_per_file_diff_untracked_and_project_read_previ
 
     let mut local = LocalSession::start(
         &DshSupervisor::system(),
-        &LocalSessionConfig {
-            runtime: runtime_config(&host_dir, real_dsh_entrypoint()),
-            client: DshClientConfig::default(),
-            project_path: repo_dir.path.clone(),
-            started_at: UNIX_EPOCH,
-        },
+        &LocalSessionConfig::local_path(
+            runtime_config(&host_dir, real_dsh_entrypoint()),
+            &repo_dir.path,
+            DshClientConfig::default(),
+            UNIX_EPOCH,
+        )
+        .expect("UTF-8 repo path"),
     )
     .expect("prepare real Host session for diff budget test");
-    let project_id = local.project().project_id.clone();
+    let project_id = local.project().expect("initial project").project_id.clone();
     let project_client = local.project_client();
     let async_runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

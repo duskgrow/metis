@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SQLInputValue } from "node:sqlite";
@@ -39,7 +39,7 @@ export interface SqliteWorkStoreOptions {
 
 const DEFAULT_BUSY_TIMEOUT_MS = 5000;
 const DEFAULT_SEARCH_LIMIT = 50;
-const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 2;
 const ARCHIVED_ITEM_STATES: readonly ItemState[] = ["deferred", "dropped"];
 
 interface SpaceRow {
@@ -644,12 +644,18 @@ export class SqliteWorkStore implements WorkStore {
       );
     }
 
+    let db: DatabaseSync | null = null;
     try {
       const isMemory = dbPath === ":memory:";
       if (!isMemory) {
-        mkdirSync(dirname(dbPath), { recursive: true });
+        if (existsSync(dbPath)) {
+          this.preflightExistingSchemaVersion(dbPath, busyTimeoutMs);
+        } else {
+          mkdirSync(dirname(dbPath), { recursive: true });
+        }
       }
-      this.db = new DatabaseSync(dbPath);
+      db = new DatabaseSync(dbPath);
+      this.db = db;
       this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
       this.db.exec("PRAGMA foreign_keys = ON;");
       if (!isMemory) {
@@ -658,7 +664,60 @@ export class SqliteWorkStore implements WorkStore {
       }
       this.runMigrations();
     } catch (error) {
+      if (db !== null) {
+        try {
+          db.close();
+        } catch {
+          // Preserve the original open/migration error instead of masking it.
+        }
+      }
       throw wrapStorageError("open", error);
+    }
+  }
+
+  private preflightExistingSchemaVersion(
+    dbPath: string,
+    busyTimeoutMs: number,
+  ): void {
+    // Probe existing databases read-only first so a future WAL-mode DB is rejected
+    // before read-write open can run WAL recovery or checkpoint frames.
+    const roDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      roDb.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+      const existingVersion = this.readSchemaVersionIfPresent(roDb);
+      if (existingVersion !== null) {
+        this.assertSupportedSchemaVersion(existingVersion);
+      }
+    } finally {
+      roDb.close();
+    }
+  }
+
+  private readSchemaVersionIfPresent(db: DatabaseSync): number | null {
+    const table = db
+      .prepare(
+        "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+      )
+      .get() as { present: number } | undefined;
+    if (!table) {
+      return null;
+    }
+    const row = db
+      .prepare("SELECT MAX(version) AS version FROM schema_migrations")
+      .get() as { version: number | null } | undefined;
+    return row?.version ?? 0;
+  }
+
+  private assertSupportedSchemaVersion(currentVersion: number): void {
+    if (currentVersion > SCHEMA_VERSION) {
+      throw new WorkError(
+        "work/storage-error",
+        `Work ledger database schema version ${currentVersion} is newer than supported version ${SCHEMA_VERSION}. Refusing to downgrade or open the database; upgrade Metis or restore a backup.`,
+        {
+          currentVersion,
+          supportedVersion: SCHEMA_VERSION,
+        },
+      );
     }
   }
 
@@ -675,6 +734,8 @@ export class SqliteWorkStore implements WorkStore {
       .get() as { version: number | null } | undefined;
     const currentVersion = row?.version ?? 0;
 
+    this.assertSupportedSchemaVersion(currentVersion);
+
     if (currentVersion < SCHEMA_VERSION) {
       this.transaction(() => {
         if (currentVersion < 1) {
@@ -684,7 +745,11 @@ export class SqliteWorkStore implements WorkStore {
           const columns = this.db
             .prepare("PRAGMA table_info(batches)")
             .all() as unknown as Array<{ name: string }>;
-          if (!columns.some((col) => col.name === "suggested_item_ids_json")) {
+          if (
+            !columns.some(
+              (col) => col.name === "suggested_item_ids_json",
+            )
+          ) {
             this.db.exec(
               "ALTER TABLE batches ADD COLUMN suggested_item_ids_json TEXT;",
             );
@@ -1068,7 +1133,8 @@ export class SqliteWorkStore implements WorkStore {
 
   putBatch(batch: WorkBatch): WorkBatch {
     try {
-      const suggestedItemIdsJson = batch.suggestedItemIds !== undefined && batch.suggestedItemIds.length > 0
+      const suggestedItemIdsJson = batch.suggestedItemIds !== undefined
+          && batch.suggestedItemIds.length > 0
         ? JSON.stringify(batch.suggestedItemIds)
         : null;
       this.db
@@ -1271,6 +1337,19 @@ export class SqliteWorkStore implements WorkStore {
       return rows.map(rowToDelivery);
     } catch (error) {
       throw wrapStorageError("listDeliveries", error);
+    }
+  }
+
+  listDeliveriesByStatus(status: DeliveryStatus): DeliveryRecord[] {
+    try {
+      const rows = this.db
+        .prepare(
+          "SELECT * FROM deliveries WHERE status = ? ORDER BY created_at ASC, rowid ASC",
+        )
+        .all(status) as unknown as DeliveryRow[];
+      return rows.map(rowToDelivery);
+    } catch (error) {
+      throw wrapStorageError("listDeliveriesByStatus", error);
     }
   }
 
@@ -1842,7 +1921,10 @@ export class SqliteWorkStore implements WorkStore {
       let total = 0;
       let done = 0;
       for (const candidate of spaceItems.values()) {
-        if (candidate.parentId === item.id) {
+        if (
+          candidate.parentId === item.id
+          && candidate.state !== "dropped"
+        ) {
           total += 1;
           if (candidate.state === "done") {
             done += 1;

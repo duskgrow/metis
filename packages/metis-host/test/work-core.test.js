@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { promisify } from "node:util";
 
@@ -15,6 +16,7 @@ import {
   GLOBAL_SPACE_ID,
   isWorkError,
   openWorkEngine,
+  SCHEMA_VERSION,
   SqliteWorkStore,
   WorkEngine,
 } from "../lib/work-core/index.js";
@@ -1415,8 +1417,14 @@ test("11b. suggestBatch persists candidate itemIds across fresh SqliteWorkStore 
   const engine2 = createEngine();
   t.after(() => engine2.close());
 
-  assert.deepEqual(engine2.getSuggestedBatchItemIds(suggested.id), [a.id, b.id]);
-  assert.deepEqual(engine2.getBatch(suggested.id)?.suggestedItemIds, [a.id, b.id]);
+  assert.deepEqual(engine2.getSuggestedBatchItemIds(suggested.id), [
+    a.id,
+    b.id,
+  ]);
+  assert.deepEqual(engine2.getBatch(suggested.id)?.suggestedItemIds, [
+    a.id,
+    b.id,
+  ]);
 
   const accepted = engine2.decideBatch(suggested.id, "accept", {
     principal: "owner",
@@ -1565,4 +1573,655 @@ test("11d. linking items to suggested or dismissed batches is rejected", async (
   engine.decideBatch(suggested.id, "accept", { principal: "owner" });
   const assigned = engine.assignBatch([item.id], suggested.id);
   assert.equal(assigned[0].batchId, suggested.id);
+});
+
+// ---------------------------------------------------------------------------
+// 12. Self-hosting guardrails: goal child-task delivery gate & schema downgrade protection
+// ---------------------------------------------------------------------------
+
+test("12a. deliverItem blocks goal delivery on unresolved children (including deferred/review) while allowing dropped children", async (t) => {
+  let verifierCalls = 0;
+  const { engine } = await openTempEngine(t, {
+    verifier: {
+      async verify() {
+        verifierCalls += 1;
+        return {
+          status: "passed",
+          kind: "none",
+          command: null,
+          exitCode: null,
+          durationMs: 0,
+          outputSummary: "ok",
+          outputSha256: null,
+          gitDiffSummary: null,
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+        };
+      },
+    },
+  });
+  const space = await engine.resolveSpace({ global: true });
+
+  // Zero-child goal remains deliverable as before.
+  const leafGoal = engine.createItem({
+    spaceId: space.id,
+    kind: "goal",
+    title: "Standalone goal with no children",
+    principal: "owner",
+    approve: true,
+  });
+  engine.startItem(leafGoal.id, { actor: "agent-goal" });
+  const leafDelivered = await engine.deliverItem(leafGoal.id, {
+    actor: "agent-goal",
+    summary: "Delivered leaf goal",
+    howToExperience: "Check goal state",
+  });
+  assert.equal(leafDelivered.item.state, "done");
+  assert.equal(verifierCalls, 1);
+
+  // Goal with children in todo, inbox, deferred, and dropped states:
+  // todo/inbox/deferred block delivery, whereas dropped does NOT block.
+  const parentGoal = engine.createItem({
+    spaceId: space.id,
+    kind: "goal",
+    title: "Multi-task goal",
+    principal: "owner",
+    approve: true,
+  });
+  const [childTodo, childInbox, childDeferred, childDropped] = engine.splitGoal(parentGoal.id, {
+    actor: "planner",
+    tasks: [
+      { title: "Child in todo" },
+      { title: "Out-of-scope child in inbox", inScope: false },
+      { title: "Child to defer" },
+      { title: "Child to drop" },
+    ],
+  });
+  engine.decideItem(childDeferred.id, "defer", {
+    principal: "owner",
+    reason: "Wait for follow-up decision",
+  });
+  engine.decideItem(childDropped.id, "drop", {
+    principal: "owner",
+    reason: "Out of scope for release",
+  });
+  engine.startItem(parentGoal.id, { actor: "agent-goal" });
+
+  // childSummary excludes dropped children so progress aligns with readiness.
+  assert.deepEqual(engine.getItemView(parentGoal.id).childSummary, {
+    total: 3,
+    done: 0,
+  });
+
+  await assertWorkErrorAsync(
+    () =>
+      engine.deliverItem(parentGoal.id, {
+        actor: "agent-goal",
+        summary: "Premature goal delivery",
+        howToExperience: "Should be rejected",
+        artifacts: [
+          { name: "unused.txt", content: "must not be recorded" },
+        ],
+      }),
+    "work/blocked",
+    (err) => {
+      assert.ok(err.message.includes(parentGoal.id));
+      assert.ok(err.message.includes(`${childTodo.id} (todo)`));
+      assert.ok(err.message.includes(`${childInbox.id} (inbox)`));
+      assert.ok(err.message.includes(`${childDeferred.id} (deferred)`));
+      assert.ok(!err.message.includes(childDropped.id));
+      assert.deepEqual(err.details.incompleteChildIds, [
+        childTodo.id,
+        childInbox.id,
+        childDeferred.id,
+      ]);
+      assert.deepEqual(err.details.incompleteChildren, [
+        { id: childTodo.id, state: "todo" },
+        { id: childInbox.id, state: "inbox" },
+        { id: childDeferred.id, state: "deferred" },
+      ]);
+    },
+  );
+  // Verifier was not invoked and no delivery/artifact records were created.
+  assert.equal(verifierCalls, 1);
+  const blockedDetail = engine.getItemDetail(parentGoal.id);
+  assert.equal(blockedDetail.item.state, "in_progress");
+  assert.equal(blockedDetail.deliveries.length, 0);
+  assert.equal(blockedDetail.artifacts.length, 0);
+
+  // Move childTodo to done and childInbox to review -> still blocked by review + deferred (not dropped).
+  engine.startItem(childTodo.id, { actor: "agent-child" });
+  await engine.deliverItem(childTodo.id, {
+    actor: "agent-child",
+    summary: "Finished childTodo",
+    howToExperience: "Verify childTodo",
+  });
+  engine.editItem(childInbox.id, { reviewPolicy: "human" });
+  engine.decideItem(childInbox.id, "approve", { principal: "owner" });
+  engine.startItem(childInbox.id, { actor: "agent-child" });
+  await engine.deliverItem(childInbox.id, {
+    actor: "agent-child",
+    summary: "Submitted childInbox for review",
+    howToExperience: "Review childInbox",
+  });
+  assert.equal(engine.getItem(childInbox.id).state, "review");
+
+  await assertWorkErrorAsync(
+    () =>
+      engine.deliverItem(parentGoal.id, {
+        actor: "agent-goal",
+        summary: "Still blocked by review and deferred children",
+        howToExperience: "Should be rejected",
+      }),
+    "work/blocked",
+    (err) => {
+      assert.deepEqual(err.details.incompleteChildIds, [
+        childInbox.id,
+        childDeferred.id,
+      ]);
+      assert.deepEqual(err.details.incompleteChildren, [
+        { id: childInbox.id, state: "review" },
+        { id: childDeferred.id, state: "deferred" },
+      ]);
+    },
+  );
+
+  // Approve childInbox -> done and drop childDeferred -> goal becomes ready even with dropped children.
+  const seqBeforeReady = engine.latestEventSeq();
+  engine.reviewDelivery(childInbox.id, {
+    decision: "approve",
+    principal: "owner",
+  });
+  engine.decideItem(childDeferred.id, "drop", {
+    principal: "owner",
+    reason: "Abandoned permanently",
+  });
+
+  const readyEvents = engine.listEventsAfter(seqBeforeReady, space.id);
+  assert.ok(
+    readyEvents.some(
+      (event) =>
+        event.type === "goal.ready_to_complete"
+        && event.itemId === parentGoal.id,
+    ),
+    "dropping the last unresolved child should emit goal.ready_to_complete",
+  );
+  assert.deepEqual(engine.getItemView(parentGoal.id).childSummary, {
+    total: 2,
+    done: 2,
+  });
+  const overview = engine.statusOverview(space.id);
+  assert.ok(
+    overview.nextActions.some(
+      (hint) =>
+        hint.action === "complete_goal"
+        && hint.itemId === parentGoal.id,
+    ),
+    "statusOverview should surface parentGoal as complete_goal when remaining children are done/dropped",
+  );
+
+  const deliveredGoal = await engine.deliverItem(parentGoal.id, {
+    actor: "agent-goal",
+    summary: "All non-dropped child tasks complete",
+    howToExperience: "Inspect goal and children",
+  });
+  assert.equal(deliveredGoal.item.state, "done");
+});
+
+test("12b. deliverItem does not complete goal if a child task is added concurrently during async verification", async (t) => {
+  let releaseVerify;
+  let notifyVerifyStarted;
+  const verifyStarted = new Promise((resolve) => {
+    notifyVerifyStarted = resolve;
+  });
+  const verifyGate = new Promise((resolve) => {
+    releaseVerify = resolve;
+  });
+
+  const { engine } = await openTempEngine(t, {
+    verifier: {
+      async verify() {
+        notifyVerifyStarted();
+        await verifyGate;
+        return {
+          status: "passed",
+          kind: "command",
+          command: "echo ok",
+          exitCode: 0,
+          durationMs: 5,
+          outputSummary: "ok",
+          outputSha256: null,
+          gitDiffSummary: null,
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+        };
+      },
+    },
+  });
+
+  const space = await engine.resolveSpace({ global: true });
+  const goal = engine.createItem({
+    spaceId: space.id,
+    kind: "goal",
+    title: "Goal with concurrent split",
+    verification: { kind: "command", run: "echo ok" },
+    principal: "owner",
+    approve: true,
+  });
+  engine.startItem(goal.id, { actor: "agent-goal" });
+
+  const deliveryPromise = engine.deliverItem(goal.id, {
+    actor: "agent-goal",
+    summary: "Deliver before concurrent child",
+    howToExperience: "Check concurrent guard",
+  });
+
+  await verifyStarted;
+
+  const addedChild = engine.createItem({
+    spaceId: space.id,
+    kind: "task",
+    parentId: goal.id,
+    title: "Late-arriving child task",
+    principal: "agent",
+  });
+
+  releaseVerify();
+  const result = await deliveryPromise;
+
+  assert.equal(result.item.state, "in_progress");
+  assert.equal(result.delivery.status, "verification_failed");
+  assert.ok(result.delivery.finalizedAt);
+  assert.ok(
+    result.delivery.verification.outputSummary.includes(addedChild.id),
+    `expected diagnostic note mentioning ${addedChild.id}, got: ${result.delivery.verification.outputSummary}`,
+  );
+});
+
+test("12c. SqliteWorkStore refuses to open a newer WAL-mode schema_migrations version without modifying db or WAL", async (t) => {
+  const dir = await createTempDir(t, "metis-work-downgrade-");
+  const dbPath = join(dir, "ledger.db");
+  const walPath = `${dbPath}-wal`;
+  const futureVersion = SCHEMA_VERSION + 1;
+
+  const seed = new DatabaseSync(dbPath);
+  let seedClosed = false;
+  t.after(() => {
+    if (!seedClosed) {
+      seed.close();
+    }
+  });
+  seed.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA wal_autocheckpoint = 0;
+    CREATE TABLE schema_migrations (
+      version INTEGER PRIMARY KEY,
+      applied_at TEXT NOT NULL
+    );
+    CREATE TABLE future_sentinel (
+      id INTEGER PRIMARY KEY,
+      payload TEXT NOT NULL
+    );
+  `);
+  seed.prepare(
+    "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+  ).run(futureVersion, "2026-12-09T00:00:00.000Z");
+  seed.prepare("INSERT INTO future_sentinel (id, payload) VALUES (?, ?)").run(
+    1,
+    "untouched",
+  );
+
+  // Verify the WAL file holds uncheckpointed frames while seed is open.
+  const dbBytesLiveBefore = await readFile(dbPath);
+  const walBytesLiveBefore = await readFile(walPath);
+  assert.ok(
+    walBytesLiveBefore.length > 0,
+    "expected non-empty uncheckpointed WAL file",
+  );
+
+  assertWorkError(
+    () => new SqliteWorkStore(dbPath),
+    "work/storage-error",
+    (err) => {
+      assert.ok(err.message.includes(String(futureVersion)));
+      assert.ok(err.message.includes(String(SCHEMA_VERSION)));
+      assert.match(err.message, /upgrade Metis/i);
+      assert.match(err.message, /backup/i);
+      assert.equal(err.details.currentVersion, futureVersion);
+      assert.equal(err.details.supportedVersion, SCHEMA_VERSION);
+    },
+  );
+
+  // Both main DB and uncheckpointed WAL must remain byte-for-byte identical.
+  assert.deepEqual(await readFile(dbPath), dbBytesLiveBefore);
+  assert.deepEqual(await readFile(walPath), walBytesLiveBefore);
+
+  // Also verify cleanly closed WAL-mode DB remains byte-for-byte identical.
+  seed.close();
+  seedClosed = true;
+  const dbBytesClosedBefore = await readFile(dbPath);
+
+  assertWorkError(
+    () => new SqliteWorkStore(dbPath),
+    "work/storage-error",
+    (err) => {
+      assert.equal(err.details.currentVersion, futureVersion);
+      assert.equal(err.details.supportedVersion, SCHEMA_VERSION);
+    },
+  );
+
+  assert.deepEqual(await readFile(dbPath), dbBytesClosedBefore);
+
+  // Confirm DB handle was closed cleanly and contents remain intact.
+  const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+  t.after(() => verifyDb.close());
+  const versionRow = verifyDb
+    .prepare("SELECT MAX(version) AS version FROM schema_migrations")
+    .get();
+  assert.equal(versionRow.version, futureVersion);
+  const sentinelRow = verifyDb
+    .prepare("SELECT payload FROM future_sentinel WHERE id = 1")
+    .get();
+  assert.equal(sentinelRow.payload, "untouched");
+});
+
+test("12d. reviewDelivery approve rejects a goal in review if a child task is added or reopened", async (t) => {
+  const { engine } = await openTempEngine(t);
+  const space = await engine.resolveSpace({ global: true });
+
+  const goal = engine.createItem({
+    spaceId: space.id,
+    kind: "goal",
+    title: "Human-reviewed goal",
+    reviewPolicy: "human",
+    principal: "owner",
+    approve: true,
+  });
+  const [child] = engine.splitGoal(goal.id, {
+    actor: "planner",
+    tasks: [{ title: "Initial child task" }],
+  });
+
+  // Complete child and deliver goal into review.
+  engine.startItem(child.id, { actor: "agent-child" });
+  await engine.deliverItem(child.id, {
+    actor: "agent-child",
+    summary: "Finished child",
+    howToExperience: "Check child",
+  });
+  engine.startItem(goal.id, { actor: "agent-goal" });
+  const submitted = await engine.deliverItem(goal.id, {
+    actor: "agent-goal",
+    summary: "Submitted goal for review",
+    howToExperience: "Review goal",
+  });
+  assert.equal(submitted.item.state, "review");
+  assert.equal(submitted.delivery.status, "needs_review");
+
+  // Adding a new child task while the goal is in review blocks approval.
+  const addedChild = engine.createItem({
+    spaceId: space.id,
+    kind: "task",
+    parentId: goal.id,
+    title: "Child added during review",
+    principal: "agent",
+  });
+  assertWorkError(
+    () =>
+      engine.reviewDelivery(goal.id, {
+        decision: "approve",
+        principal: "owner",
+      }),
+    "work/blocked",
+    (err) => {
+      assert.ok(err.message.includes(goal.id));
+      assert.ok(err.message.includes(`${addedChild.id} (todo)`));
+      assert.deepEqual(err.details.incompleteChildIds, [addedChild.id]);
+      assert.deepEqual(err.details.incompleteChildren, [
+        { id: addedChild.id, state: "todo" },
+      ]);
+    },
+  );
+  assert.equal(engine.getItem(goal.id).state, "review");
+  assert.equal(
+    engine.getItemDetail(goal.id).deliveries[0].status,
+    "needs_review",
+  );
+
+  // Dropping the extra child clears it, but reopening the original child still blocks approval.
+  engine.decideItem(addedChild.id, "drop", {
+    principal: "owner",
+    reason: "Deferred to a separate goal",
+  });
+  engine.reopenItem(child.id, {
+    reason: "Regression found during review",
+    principal: "owner",
+  });
+  assertWorkError(
+    () =>
+      engine.reviewDelivery(goal.id, {
+        decision: "approve",
+        principal: "owner",
+      }),
+    "work/blocked",
+    (err) => {
+      assert.deepEqual(err.details.incompleteChildIds, [child.id]);
+      assert.deepEqual(err.details.incompleteChildren, [
+        { id: child.id, state: "todo" },
+      ]);
+    },
+  );
+  assert.equal(engine.getItem(goal.id).state, "review");
+
+  // Once the reopened child is completed, approval succeeds (dropped addedChild does not block).
+  engine.startItem(child.id, { actor: "agent-child" });
+  await engine.deliverItem(child.id, {
+    actor: "agent-child",
+    summary: "Fixed regression",
+    howToExperience: "Verify fix",
+  });
+  const approved = engine.reviewDelivery(goal.id, {
+    decision: "approve",
+    principal: "owner",
+    note: "All non-dropped children verified",
+  });
+  assert.equal(approved.item.state, "done");
+  assert.equal(approved.delivery.status, "accepted");
+});
+
+// ---------------------------------------------------------------------------
+// 13. Graceful shutdown verifier abort & startup stale-verifying self-healing
+// ---------------------------------------------------------------------------
+
+test("13a. WorkEngine.shutdown aborts in-flight verifiers, persists verification_failed, rejects new deliveries, and closes SQLite cleanly", async (t) => {
+  const stateRoot = await createTempDir(t, "metis-work-shutdown-");
+  const clock = new FakeClock("2026-12-09T04:00:00.000Z");
+
+  let notifyStarted;
+  const verifyStarted = new Promise((resolve) => {
+    notifyStarted = resolve;
+  });
+  let observedSignal = null;
+
+  const engine = openWorkEngine({
+    stateRoot,
+    clock,
+    verifier: {
+      async verify(input) {
+        observedSignal = input.signal ?? null;
+        notifyStarted();
+        await new Promise((_, reject) => {
+          if (input.signal?.aborted) {
+            reject(input.signal.reason ?? new Error("aborted"));
+            return;
+          }
+          input.signal?.addEventListener(
+            "abort",
+            () => reject(input.signal.reason ?? new Error("aborted")),
+            { once: true },
+          );
+        });
+        throw new Error("unreachable");
+      },
+    },
+  });
+  t.after(() => {
+    engine.close();
+  });
+
+  const space = await engine.resolveSpace({ global: true });
+  const item = engine.createItem({
+    spaceId: space.id,
+    title: "Item verifying during Host shutdown",
+    verification: { kind: "command", run: "sleep 60" },
+    principal: "owner",
+    approve: true,
+  });
+  engine.startItem(item.id, { actor: "agent-shutdown" });
+
+  const deliveryPromise = engine.deliverItem(item.id, {
+    actor: "agent-shutdown",
+    summary: "In-flight delivery",
+    howToExperience: "Verify abort persistence on shutdown",
+  });
+
+  await verifyStarted;
+
+  const active = engine.listActiveVerifications();
+  assert.equal(active.length, 1);
+  assert.equal(active[0].itemId, item.id);
+  const deliveryId = active[0].deliveryId;
+
+  clock.advanceMs(2_500);
+  const shutdownPromise = engine.shutdown(5_000);
+
+  // While shutting down, new deliveries are rejected immediately.
+  await assertWorkErrorAsync(
+    () =>
+      engine.deliverItem(item.id, {
+        actor: "agent-shutdown",
+        summary: "Late delivery during shutdown",
+        howToExperience: "Should be rejected",
+      }),
+    "work/invalid-transition",
+  );
+
+  await shutdownPromise;
+  const delivered = await deliveryPromise;
+
+  assert.ok(
+    observedSignal?.aborted,
+    "verifier signal must be aborted on shutdown",
+  );
+  assert.equal(engine.listActiveVerifications().length, 0);
+  assert.equal(delivered.item.state, "in_progress");
+  assert.equal(delivered.delivery.id, deliveryId);
+  assert.equal(delivered.delivery.status, "verification_failed");
+  assert.equal(delivered.delivery.verification.status, "error");
+  assert.ok(delivered.delivery.finalizedAt);
+
+  // Reopen fresh store/engine to verify verification_failed was persisted before SQLite closed.
+  const reopened = openWorkEngine({ stateRoot, clock });
+  t.after(() => reopened.close());
+  const detail = reopened.getItemDetail(item.id);
+  assert.equal(detail.item.state, "in_progress");
+  assert.equal(detail.deliveries.length, 1);
+  assert.equal(detail.deliveries[0].id, deliveryId);
+  assert.equal(detail.deliveries[0].status, "verification_failed");
+  assert.equal(detail.deliveries[0].verification.status, "error");
+  assert.ok(detail.deliveries[0].finalizedAt);
+});
+
+test("13b. recoverStaleVerifyingDeliveries marks persisted verifying deliveries verification_failed while keeping items in_progress", async (t) => {
+  const stateRoot = await createTempDir(t, "metis-work-stale-verifying-");
+  const dbPath = join(stateRoot, "work", "ledger.db");
+  const artifactsDir = join(stateRoot, "work", "artifacts");
+  const clock = new FakeClock("2026-12-09T04:10:00.000Z");
+
+  // Seed an item in_progress with a persisted "verifying" delivery (simulating unclean crash).
+  const store1 = new SqliteWorkStore(dbPath);
+  const engine1 = new WorkEngine({
+    store: store1,
+    artifacts: new FsArtifactStore(artifactsDir),
+    vcs: new GitVcsProbe(),
+    verifier: {
+      async verify() {
+        throw new Error("not used");
+      },
+    },
+    clock,
+  });
+  const space = await engine1.resolveSpace({ global: true });
+  const item = engine1.createItem({
+    spaceId: space.id,
+    title: "Item left verifying before crash",
+    verification: { kind: "command", run: "just test" },
+    principal: "owner",
+    approve: true,
+  });
+  engine1.startItem(item.id, { actor: "agent-crash" });
+  const itemUpdatedBefore = engine1.getItem(item.id).updatedAt;
+
+  const staleDelivery = store1.createDelivery({
+    id: "dlv_stale_001",
+    itemId: item.id,
+    attempt: 1,
+    actor: "agent-crash",
+    sessionId: "session-crash",
+    summary: "Delivery interrupted by crash",
+    howToExperience: "Check recovery",
+    artifactIds: [],
+    verification: null,
+    status: "verifying",
+    reviewNote: null,
+    reviewedBy: null,
+    createdAt: clock.nowIso(),
+    finalizedAt: null,
+  });
+  assert.deepEqual(
+    store1.listDeliveriesByStatus("verifying").map((d) => d.id),
+    [staleDelivery.id],
+  );
+  engine1.close();
+
+  // Reopen after simulated restart and run startup self-healing.
+  clock.advanceMs(15_000);
+  const expectedAt = clock.nowIso();
+  const engine2 = openWorkEngine({ stateRoot, clock });
+  t.after(() => engine2.close());
+
+  const seqBefore = engine2.latestEventSeq();
+  const recovered = engine2.recoverStaleVerifyingDeliveries();
+  assert.equal(recovered, 1);
+
+  // Calling recovery a second time is an idempotent no-op.
+  assert.equal(engine2.recoverStaleVerifyingDeliveries(), 0);
+
+  const detail = engine2.getItemDetail(item.id);
+  assert.equal(detail.item.state, "in_progress");
+  assert.equal(detail.item.updatedAt, expectedAt);
+  assert.notEqual(detail.item.updatedAt, itemUpdatedBefore);
+
+  assert.equal(detail.deliveries.length, 1);
+  const repaired = detail.deliveries[0];
+  assert.equal(repaired.id, staleDelivery.id);
+  assert.equal(repaired.status, "verification_failed");
+  assert.equal(repaired.finalizedAt, expectedAt);
+  assert.equal(repaired.verification.status, "error");
+  assert.equal(
+    repaired.verification.outputSummary,
+    "Verification interrupted by Metis Host restart before completion.",
+  );
+  assert.equal(repaired.verification.finishedAt, expectedAt);
+
+  const events = engine2.listEventsAfter(seqBefore, space.id);
+  assert.ok(
+    events.some(
+      (event) =>
+        event.type === "delivery.failed"
+        && event.itemId === item.id
+        && event.at === expectedAt,
+    ),
+    "recoverStaleVerifyingDeliveries must emit delivery.failed",
+  );
 });

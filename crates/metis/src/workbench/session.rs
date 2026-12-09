@@ -101,7 +101,7 @@ use models_settings::{
 };
 use navigation::SessionNavigation;
 use restore_state::{
-    BoundedSessionCache, MAX_PERSISTED_ATTACHED_SESSIONS, MAX_PRESERVED_DRAFTS,
+    BoundedSessionCache, LOCAL_HOST_ID, MAX_PERSISTED_ATTACHED_SESSIONS, MAX_PRESERVED_DRAFTS,
     MAX_PRESERVED_SCROLL_POSITIONS, RestoreStateStore, SavedScrollPosition, WorkbenchRestoreState,
     plan_startup_restore,
 };
@@ -209,50 +209,79 @@ pub(super) enum ConnectionState {
 }
 
 /// This window's access to the Host, not the Host process lifecycle.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum HostAccessState {
     Starting,
     Connected(HostMode),
+    ConnectedRemote(String),
     Offline(Option<HostMode>),
+    OfflineRemote(String),
 }
 
 impl HostAccessState {
-    fn connected(ownership: LocalHostOwnership) -> Self {
-        let mode = match ownership {
-            LocalHostOwnership::Attached(mode) => mode,
-            LocalHostOwnership::DesktopPrivate => HostMode::Private,
-        };
-        Self::Connected(mode)
-    }
-
-    fn with_ownership(ownership: LocalHostOwnership, connection: ConnectionState) -> Self {
-        let mode = match ownership {
-            LocalHostOwnership::Attached(mode) => mode,
-            LocalHostOwnership::DesktopPrivate => HostMode::Private,
-        };
-        match connection {
-            ConnectionState::Online => Self::Connected(mode),
-            ConnectionState::Offline => Self::Offline(Some(mode)),
+    fn connected(ownership: &LocalHostOwnership) -> Self {
+        match ownership {
+            LocalHostOwnership::Attached(mode) => Self::Connected(*mode),
+            LocalHostOwnership::DesktopPrivate => Self::Connected(HostMode::Private),
+            LocalHostOwnership::Remote { target, .. } => Self::ConnectedRemote(target.clone()),
         }
     }
 
-    fn with_connection(self, connection: ConnectionState) -> Self {
-        let mode = match self {
-            Self::Connected(mode) | Self::Offline(Some(mode)) => Some(mode),
-            Self::Starting | Self::Offline(None) => None,
-        };
-        match connection {
-            ConnectionState::Online => mode.map_or(self, Self::Connected),
-            ConnectionState::Offline => Self::Offline(mode),
+    fn with_ownership(ownership: &LocalHostOwnership, connection: ConnectionState) -> Self {
+        match (ownership, connection) {
+            (LocalHostOwnership::Attached(mode), ConnectionState::Online) => Self::Connected(*mode),
+            (LocalHostOwnership::Attached(mode), ConnectionState::Offline) => {
+                Self::Offline(Some(*mode))
+            }
+            (LocalHostOwnership::DesktopPrivate, ConnectionState::Online) => {
+                Self::Connected(HostMode::Private)
+            }
+            (LocalHostOwnership::DesktopPrivate, ConnectionState::Offline) => {
+                Self::Offline(Some(HostMode::Private))
+            }
+            (LocalHostOwnership::Remote { target, .. }, ConnectionState::Online) => {
+                Self::ConnectedRemote(target.clone())
+            }
+            (LocalHostOwnership::Remote { target, .. }, ConnectionState::Offline) => {
+                Self::OfflineRemote(target.clone())
+            }
+        }
+    }
+
+    fn with_connection(&self, connection: ConnectionState) -> Self {
+        match (self, connection) {
+            (Self::Connected(mode) | Self::Offline(Some(mode)), ConnectionState::Online) => {
+                Self::Connected(*mode)
+            }
+            (Self::Connected(mode) | Self::Offline(Some(mode)), ConnectionState::Offline) => {
+                Self::Offline(Some(*mode))
+            }
+            (
+                Self::ConnectedRemote(target) | Self::OfflineRemote(target),
+                ConnectionState::Online,
+            ) => Self::ConnectedRemote(target.clone()),
+            (
+                Self::ConnectedRemote(target) | Self::OfflineRemote(target),
+                ConnectionState::Offline,
+            ) => Self::OfflineRemote(target.clone()),
+            (Self::Starting, ConnectionState::Online) => Self::Starting,
+            (Self::Offline(None), ConnectionState::Online)
+            | (Self::Starting | Self::Offline(None), ConnectionState::Offline) => {
+                Self::Offline(None)
+            }
         }
     }
 
     #[allow(dead_code)] // Queried by Host configuration callers to check connectivity.
-    pub(super) const fn is_connected(self) -> bool {
-        matches!(self, Self::Connected(_))
+    pub(super) const fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected(_) | Self::ConnectedRemote(_))
     }
 
-    fn description(self) -> String {
+    pub(super) const fn is_offline(&self) -> bool {
+        matches!(self, Self::Offline(_) | Self::OfflineRemote(_))
+    }
+
+    fn description(&self) -> String {
         fn mode_name(mode: HostMode) -> &'static str {
             match mode {
                 HostMode::Private => "private",
@@ -262,12 +291,16 @@ impl HostAccessState {
 
         match self {
             Self::Starting => "Starting · Discovering or starting the Host".to_owned(),
-            Self::Connected(mode) => format!("Connected · Host mode: {}", mode_name(mode)),
+            Self::Connected(mode) => format!("Connected · Host mode: {}", mode_name(*mode)),
+            Self::ConnectedRemote(target) => format!("Connected · Remote: {target}"),
             Self::Offline(Some(mode)) => format!(
                 "Offline · Host mode: {} · Host actions unavailable",
-                mode_name(mode)
+                mode_name(*mode)
             ),
             Self::Offline(None) => "Offline · Host actions unavailable".to_owned(),
+            Self::OfflineRemote(target) => {
+                format!("Offline · Remote: {target} · Host actions unavailable")
+            }
         }
     }
 }
@@ -2079,6 +2112,7 @@ pub(crate) struct Workbench {
     /// `Composer` instances so LRU pruning never resets or repeats IDs.
     request_nonce: RequestNonceGenerator,
     effects: EffectHandler,
+    host_id: String,
     host: Option<ActiveHost>,
     cold_start: Option<ColdStartTarget>,
     cold_start_attempt: u64,
@@ -2129,9 +2163,29 @@ pub(crate) struct Workbench {
 }
 
 impl Workbench {
+    #[cfg_attr(not(any(test, feature = "design-probe")), allow(dead_code))]
     #[allow(clippy::too_many_lines)] // Single-pass initialization of Workbench entities, focus handles, and catalog state.
     pub(super) fn new(
         projection: WorkbenchProjection,
+        effects: &EffectHandler,
+        text_scale: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_host_id(
+            projection,
+            LOCAL_HOST_ID.to_owned(),
+            effects,
+            text_scale,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)] // Single-pass initialization of Workbench entities, focus handles, and catalog state.
+    pub(super) fn new_with_host_id(
+        projection: WorkbenchProjection,
+        host_id: String,
         effects: &EffectHandler,
         text_scale: f32,
         window: &mut Window,
@@ -2147,10 +2201,12 @@ impl Workbench {
                 navigation_snapshot(&projection, session.key.clone()),
             )
         });
+        let nav_host_id = host_id.clone();
         let navigation = cx.new(|cx| {
             SessionNavigation::new(
                 &projection,
                 first.map(|session| &session.key),
+                nav_host_id,
                 parent,
                 window,
                 cx,
@@ -2264,6 +2320,7 @@ impl Workbench {
             device_id,
             request_nonce,
             effects: Rc::clone(effects),
+            host_id: host_id.clone(),
             host: None,
             cold_start: None,
             cold_start_attempt: 0,
@@ -2273,7 +2330,7 @@ impl Workbench {
             project_open: ProjectOpen::default(),
             status_notice: None,
             window_handle,
-            session_catalog: SessionCatalog::new(Some("local".to_owned())),
+            session_catalog: SessionCatalog::new(Some(host_id)),
             catalog_filter: CatalogFilter::default(),
             active_session_lru,
             attached_session_mru,
@@ -4271,8 +4328,24 @@ impl Workbench {
     }
 
     #[allow(dead_code)] // Host config bridge surface consumed by Workbench settings UI.
-    pub(super) const fn host_access(&self) -> Option<HostAccessState> {
-        self.host_access
+    pub(super) fn host_access(&self) -> Option<&HostAccessState> {
+        self.host_access.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    pub(in crate::workbench::session) fn is_remote_host(&self) -> bool {
+        self.host_id != LOCAL_HOST_ID
+            || self
+                .cold_start
+                .as_ref()
+                .is_some_and(|target| target.config.is_remote())
+            || self.host.as_ref().is_some_and(|host| {
+                matches!(host.local.ownership(), LocalHostOwnership::Remote { .. })
+            })
     }
 
     pub(in crate::workbench::session) fn visible_catalog_groups(
@@ -4753,12 +4826,13 @@ impl Workbench {
             .or_else(|| {
                 self.host
                     .as_ref()
-                    .map(|host| host.local.project())
+                    .and_then(|host| host.local.project())
                     .filter(|project| project.project_id == *project_id)
                     .map(|project| project.path.as_str())
                     .filter(|path| !path.is_empty())
             });
         match workspace_root {
+            Some(root) if self.is_remote_host() => join_posix_path(root, relative_path),
             Some(root) => Path::new(root).join(relative_path).display().to_string(),
             None => relative_path.to_owned(),
         }
@@ -5488,13 +5562,14 @@ impl Workbench {
             {
                 return Some(path.to_owned());
             }
-            if Path::new(&key.worktree.worktree_id).is_absolute() {
+            if is_absolute_host_path(&key.worktree.worktree_id, self.is_remote_host()) {
                 return Some(key.worktree.worktree_id.clone());
             }
         }
         self.host
             .as_ref()
-            .map(|host| host.local.project().path.clone())
+            .and_then(|host| host.local.project())
+            .map(|project| project.path.clone())
     }
 
     pub(super) fn resolve_work_space_target(&self) -> WorkSpaceTarget {
@@ -6567,7 +6642,7 @@ impl Workbench {
             .or_else(|| {
                 self.cold_start
                     .as_ref()
-                    .map(|target| target.config.project_path.to_string_lossy().into_owned())
+                    .and_then(|target| target.config.project_path.clone())
             });
 
         let mut attached_session_ids = Vec::with_capacity(MAX_PERSISTED_ATTACHED_SESSIONS);
@@ -7236,7 +7311,7 @@ impl Render for Workbench {
             busy_action: self.work_ui.action_busy,
             action_error: self.work_ui.action_error.clone(),
         };
-        let connection = self.host_access.map_or_else(
+        let connection = self.host_access.as_ref().map_or_else(
             || match current
                 .as_ref()
                 .map_or(ConnectionState::Offline, |session| session.connection)
@@ -7246,7 +7321,7 @@ impl Render for Workbench {
             },
             |access| {
                 let mut description = access.description();
-                if matches!(access, HostAccessState::Connected(_))
+                if access.is_connected()
                     && current
                         .as_ref()
                         .is_some_and(|session| session.connection == ConnectionState::Offline)
@@ -8433,6 +8508,54 @@ fn rail_file_row(
         .into_any_element()
 }
 
+pub(super) fn is_absolute_host_path(path: &str, remote: bool) -> bool {
+    if path.is_empty() || path.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return false;
+    }
+    if remote {
+        path.starts_with('/')
+    } else {
+        Path::new(path).is_absolute()
+    }
+}
+
+fn join_posix_path(root: &str, relative: &str) -> String {
+    if relative.starts_with('/') {
+        return collapse_posix_slashes(relative);
+    }
+    let trimmed_root = root.trim_end_matches('/');
+    let trimmed_rel = relative.trim_start_matches('/');
+    let joined = if trimmed_root.is_empty() {
+        if root.starts_with('/') {
+            format!("/{trimmed_rel}")
+        } else {
+            trimmed_rel.to_owned()
+        }
+    } else if trimmed_rel.is_empty() {
+        trimmed_root.to_owned()
+    } else {
+        format!("{trimmed_root}/{trimmed_rel}")
+    };
+    collapse_posix_slashes(&joined)
+}
+
+fn collapse_posix_slashes(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut prev_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
 fn bounded_status(mut notice: String) -> SharedString {
     if notice.len() > STATUS_NOTICE_BYTES {
         let mut boundary = STATUS_NOTICE_BYTES;
@@ -8548,11 +8671,16 @@ impl ModelsSettingsBackend for WorkbenchModelsBackend {
         if wb.host.is_some() {
             return HostBannerState::Connected;
         }
-        match wb.host_access {
+        match &wb.host_access {
             Some(HostAccessState::Starting) => HostBannerState::Starting,
-            Some(HostAccessState::Connected(_)) => HostBannerState::Connected,
+            Some(HostAccessState::Connected(_) | HostAccessState::ConnectedRemote(_)) => {
+                HostBannerState::Connected
+            }
             Some(HostAccessState::Offline(_)) => {
                 HostBannerState::Offline("local Host is offline".to_owned())
+            }
+            Some(HostAccessState::OfflineRemote(target)) => {
+                HostBannerState::Offline(format!("remote Host ({target}) is offline"))
             }
             None => HostBannerState::Offline("no Host attached".to_owned()),
         }
@@ -8566,12 +8694,16 @@ impl ModelsSettingsBackend for WorkbenchModelsBackend {
             }));
         };
         let client_opt = wb.read(cx).host.as_ref().map(ActiveHost::client);
-        let fallback_reason = match wb.read(cx).host_access {
-            Some(HostAccessState::Starting) => "local Host is still starting",
-            Some(HostAccessState::Offline(_)) | None => "local Host is offline",
-            Some(HostAccessState::Connected(_)) => "local Host handle is unavailable",
-        }
-        .to_owned();
+        let fallback_reason = match wb.read(cx).host_access.as_ref() {
+            Some(HostAccessState::Starting) => "Host is still starting".to_owned(),
+            Some(HostAccessState::Offline(_)) | None => "local Host is offline".to_owned(),
+            Some(HostAccessState::OfflineRemote(target)) => {
+                format!("remote Host ({target}) is offline")
+            }
+            Some(HostAccessState::Connected(_) | HostAccessState::ConnectedRemote(_)) => {
+                "Host handle is unavailable".to_owned()
+            }
+        };
         let Some(client) = client_opt else {
             return Task::ready(Err(HostConfigError::Offline {
                 operation: "settings/describe",
@@ -8736,7 +8868,7 @@ mod host_access_tests {
                 "service",
             ),
         ] {
-            let connected = HostAccessState::connected(ownership);
+            let connected = HostAccessState::connected(&ownership);
             assert_eq!(
                 connected.description(),
                 format!("Connected · Host mode: {name}")
@@ -8759,6 +8891,35 @@ mod host_access_tests {
         let offline = HostAccessState::Starting.with_connection(ConnectionState::Offline);
         assert_eq!(offline, HostAccessState::Offline(None));
         assert_eq!(offline.description(), "Offline · Host actions unavailable");
+    }
+
+    #[test]
+    fn remote_ownership_formats_pure_english_chrome_and_transitions_offline() {
+        let ownership = LocalHostOwnership::Remote {
+            target: "dev@linux".to_owned(),
+            remote_home: None,
+        };
+        let connected = HostAccessState::connected(&ownership);
+        assert_eq!(
+            connected,
+            HostAccessState::ConnectedRemote("dev@linux".to_owned())
+        );
+        assert!(connected.is_connected());
+        assert!(!connected.is_offline());
+        assert_eq!(connected.description(), "Connected · Remote: dev@linux");
+
+        let offline = connected.with_connection(ConnectionState::Offline);
+        assert_eq!(
+            offline,
+            HostAccessState::OfflineRemote("dev@linux".to_owned())
+        );
+        assert!(!offline.is_connected());
+        assert!(offline.is_offline());
+        assert_eq!(
+            offline.description(),
+            "Offline · Remote: dev@linux · Host actions unavailable"
+        );
+        assert_eq!(offline.with_connection(ConnectionState::Online), connected);
     }
 
     #[test]
@@ -9554,5 +9715,173 @@ mod host_access_tests {
             assert!(view.catalog_notice.is_none());
         });
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[gpui_kit::test]
+    #[allow(clippy::too_many_lines)]
+    fn remote_host_navigation_and_posix_path_helpers_never_leak_local(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use gpui_kit::{
+            AppContext as _, Bounds, Point, SharedString, VisualTestContext, WindowBounds,
+            WindowOptions, base::Root, px, size,
+        };
+        use metis::client::{
+            SessionSummary, WorkspaceFollowEvent, WorkspaceRecord, WorkspaceSnapshot,
+        };
+
+        use super::{
+            EffectHandler, EffectResult, Workbench, WorkbenchProjection, is_absolute_host_path,
+            join_posix_path, logical_id,
+        };
+        use crate::workbench::identity::{ProjectKey, SessionKey, WorktreeKey};
+
+        let remote_host = "ssh:dev@linux";
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            let effects: EffectHandler = Rc::new(RefCell::new(|_| EffectResult::Recorded));
+            let (window, view) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1200.), px(760.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let view = cx.new(|cx| {
+                        Workbench::new_with_host_id(
+                            WorkbenchProjection::default(),
+                            remote_host.to_owned(),
+                            &effects,
+                            1.0,
+                            window,
+                            cx,
+                        )
+                    });
+                    view.update(cx, |this, cx| this.mount(window, cx));
+                    view
+                },
+            )
+            .expect("open remote workbench");
+            (window.downcast::<Root>().expect("Root"), view)
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+
+        visual.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                assert_eq!(view.host_id(), remote_host);
+                assert!(view.is_remote_host());
+                view.update_catalog_for_test(
+                    |catalog| {
+                        catalog.apply_session_list(vec![SessionSummary {
+                            session_id: "s-remote".to_owned(),
+                            title: Some("Remote Session".to_owned()),
+                            updated_at: 100,
+                            running: false,
+                            blank: false,
+                            agent_available: true,
+                            cwd: Some("/srv/app".to_owned()),
+                            parent_session_id: None,
+                            origin: None,
+                            format_status: None,
+                            pending_input: Vec::new(),
+                            projections: None,
+                        }]);
+                        catalog.apply_workspace_event(WorkspaceFollowEvent::Baseline(
+                            WorkspaceSnapshot {
+                                items: vec![WorkspaceRecord {
+                                    id: "ws-remote".to_owned(),
+                                    title: "Remote App".to_owned(),
+                                    path: "/srv/app".to_owned(),
+                                    session_ids: vec!["s-remote".to_owned()],
+                                    created_at: "2026-12-09T00:00:00Z".to_owned(),
+                                    updated_at: "2026-12-09T00:00:00Z".to_owned(),
+                                }],
+                                archived_session_ids: vec![],
+                                pinned_session_ids: vec![],
+                            },
+                        ));
+                    },
+                    cx,
+                );
+            });
+        });
+        settle_visual(&mut visual);
+
+        view.read_with(&visual, |view, cx| {
+            let tree = view.navigation.read(cx).tree_state(cx);
+            let tree_read = tree.read(cx);
+            assert!(
+                tree_read
+                    .index_of(&SharedString::from(logical_id("host", &[remote_host])))
+                    .is_some(),
+                "sidebar tree must group catalog under remote host_id"
+            );
+            assert!(
+                tree_read
+                    .index_of(&SharedString::from(logical_id(
+                        "project",
+                        &[remote_host, "ws-remote"],
+                    )))
+                    .is_some(),
+                "sidebar tree must key workspace under remote host_id"
+            );
+            assert!(
+                tree_read
+                    .index_of(&SharedString::from(logical_id("host", &["local"])))
+                    .is_none(),
+                "sidebar tree must not leak `local` host node"
+            );
+            assert!(
+                tree_read
+                    .index_of(&SharedString::from(logical_id(
+                        "project",
+                        &["local", "ws-remote"],
+                    )))
+                    .is_none(),
+                "sidebar tree must not leak `local` project node"
+            );
+
+            let key = SessionKey::new(
+                WorktreeKey::new(ProjectKey::new(remote_host, "ws-remote"), "/srv/app"),
+                "s-remote",
+            );
+            assert_eq!(
+                view.resolve_review_copy_path(&key, "src/main.rs"),
+                "/srv/app/src/main.rs"
+            );
+            assert_eq!(
+                view.resolve_review_copy_path(&key, "/etc/metis/config.toml"),
+                "/etc/metis/config.toml"
+            );
+            assert!(
+                !view
+                    .resolve_review_copy_path(&key, "src/main.rs")
+                    .contains('\\')
+            );
+        });
+
+        assert_eq!(
+            join_posix_path("/srv/app/", "src//main.rs"),
+            "/srv/app/src/main.rs"
+        );
+        assert_eq!(join_posix_path("/srv/app///", ""), "/srv/app");
+        assert_eq!(join_posix_path("/", "var/log"), "/var/log");
+        assert_eq!(join_posix_path("", "src/main.rs"), "src/main.rs");
+        assert_eq!(
+            join_posix_path("/srv/app", "/opt//bin/metis"),
+            "/opt/bin/metis"
+        );
+        assert!(!join_posix_path("/srv/app/", "a/b/c.rs").contains('\\'));
+
+        assert!(is_absolute_host_path("/srv/app", true));
+        assert!(!is_absolute_host_path("~/app", true));
+        assert!(!is_absolute_host_path("relative/app", true));
+        assert!(!is_absolute_host_path("C:\\srv\\app", true));
+        assert!(!is_absolute_host_path("/srv/app\n", true));
     }
 }
