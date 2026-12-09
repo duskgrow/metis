@@ -10,7 +10,7 @@ use std::{
     fmt,
     fs::{self, File, TryLockError},
     hash::{BuildHasher as _, Hasher as _},
-    io::{self, BufRead as _, Read, Seek as _, Write as _},
+    io::{self, BufRead as _, Read, Write as _},
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::{
@@ -35,9 +35,9 @@ use crate::{
     client::{ClientError, DshClient, DshClientConfig, Project, TransportErrorDisposition},
     headless::{
         ConnectionReadError as PublishedConnectionError, HOST_LOCK_FILE_NAME, HostMode, HostState,
-        MAX_CONNECTION_BYTES, open_existing_private_lock_file, open_existing_private_readonly_file,
-        open_private_lock_file, read_connection_bytes, read_connection_document,
-        secure_private_path,
+        MAX_CONNECTION_BYTES, canonical_display_path, open_existing_private_lock_file,
+        open_existing_private_readonly_file, open_private_lock_file, read_connection_bytes,
+        read_connection_document, secure_private_path, write_private_file,
     },
     remote_ssh::{
         EstablishedRemoteTunnel, RemoteSshConfig, RemoteSshError, SshRunner, SshTunnelGuard,
@@ -58,6 +58,10 @@ const SERVICE_RESTART_GRACE: Duration = Duration::from_secs(20);
 /// still fall back to a private Host after an explicit `metis service stop`.
 const MIN_PRIVATE_FALLBACK_BUDGET: Duration = Duration::from_secs(2);
 const DESKTOP_LOCK_FILE_NAME: &str = "desktop.lock";
+// Forwarding metadata lives in a sibling file rather than inside `desktop.lock`
+// because Windows mandatory byte-range locks block contender reads through
+// another handle with `ERROR_LOCK_VIOLATION`.
+const DESKTOP_METADATA_FILE_NAME: &str = "desktop.json";
 const DESKTOP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DESKTOP_IO_TIMEOUT: Duration = Duration::from_millis(100);
 const DESKTOP_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1342,35 +1346,40 @@ impl DesktopInstance {
             path: state_root.to_owned(),
             source,
         })?;
-        let root = fs::canonicalize(state_root).map_err(|source| DesktopInstanceError::Io {
-            path: state_root.to_owned(),
-            source,
-        })?;
+        let root = canonical_display_path(fs::canonicalize(state_root).map_err(|source| {
+            DesktopInstanceError::Io {
+                path: state_root.to_owned(),
+                source,
+            }
+        })?);
         validate_project_path(project_path)?;
-        let path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let lock_path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let metadata_path = root.join(DESKTOP_METADATA_FILE_NAME);
         let deadline = platform.now() + timeout;
         let mut last_reason: String;
         loop {
-            let (lock, created) = open_desktop_lock(&path)?;
+            let (lock, created) = open_desktop_lock(&lock_path)?;
             if created {
-                secure_private_path(&path).map_err(|source| DesktopInstanceError::Io {
-                    path: path.clone(),
+                secure_private_path(&lock_path).map_err(|source| DesktopInstanceError::Io {
+                    path: lock_path.clone(),
                     source,
                 })?;
             }
             match lock.try_lock() {
                 Ok(()) => {
                     if !created {
-                        secure_private_path(&path).map_err(|source| DesktopInstanceError::Io {
-                            path: path.clone(),
-                            source,
+                        secure_private_path(&lock_path).map_err(|source| {
+                            DesktopInstanceError::Io {
+                                path: lock_path.clone(),
+                                source,
+                            }
                         })?;
                     }
-                    return DesktopInstanceOwner::start(lock, path, platform, token)
+                    return DesktopInstanceOwner::start(lock, metadata_path, platform, token)
                         .map(Self::Owner);
                 }
                 Err(TryLockError::WouldBlock) => {
-                    match ForwardingMetadata::read(&path).and_then(|metadata| {
+                    match ForwardingMetadata::read(&metadata_path).and_then(|metadata| {
                         metadata.forward(timeout.min(DESKTOP_OPEN_TIMEOUT), project_path)
                     }) {
                         Ok(()) => return Ok(Self::Forwarded),
@@ -1378,7 +1387,6 @@ impl DesktopInstance {
                         Err(ForwardFailure::IncompatibleRelease { version, published }) => {
                             match Self::resolve_incompatible_release(
                                 lock,
-                                path.clone(),
                                 root.clone(),
                                 version,
                                 &published,
@@ -1398,7 +1406,7 @@ impl DesktopInstance {
                 }
                 Err(TryLockError::Error(source)) => {
                     return Err(DesktopInstanceError::Io {
-                        path: path.clone(),
+                        path: lock_path.clone(),
                         source,
                     });
                 }
@@ -1419,27 +1427,29 @@ impl DesktopInstance {
     // successor after its metadata was read.
     fn resolve_incompatible_release(
         lock: File,
-        path: PathBuf,
         root: PathBuf,
         version: ReleaseVersion,
         published: &[u8],
         platform: Arc<dyn RuntimePlatform>,
         token: &str,
     ) -> IncompatibleDesktopResolution {
+        let lock_path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let metadata_path = root.join(DESKTOP_METADATA_FILE_NAME);
         match lock.try_lock() {
             Ok(()) => {
-                if let Err(source) = secure_private_path(&path) {
+                if let Err(source) = secure_private_path(&lock_path) {
                     return IncompatibleDesktopResolution::Done(Err(DesktopInstanceError::Io {
-                        path,
+                        path: lock_path,
                         source,
                     }));
                 }
                 IncompatibleDesktopResolution::Done(
-                    DesktopInstanceOwner::start(lock, path, platform, token).map(Self::Owner),
+                    DesktopInstanceOwner::start(lock, metadata_path, platform, token)
+                        .map(Self::Owner),
                 )
             }
             Err(TryLockError::WouldBlock) => {
-                let Ok(current) = read_forwarding_metadata_bytes(&path) else {
+                let Ok(current) = read_forwarding_metadata_bytes(&metadata_path) else {
                     return IncompatibleDesktopResolution::Retry(
                         "desktop forwarding metadata changed while rechecking release".to_owned(),
                     );
@@ -1451,13 +1461,16 @@ impl DesktopInstance {
                 }
                 match lock.try_lock() {
                     Ok(()) => {
-                        if let Err(source) = secure_private_path(&path) {
+                        if let Err(source) = secure_private_path(&lock_path) {
                             return IncompatibleDesktopResolution::Done(Err(
-                                DesktopInstanceError::Io { path, source },
+                                DesktopInstanceError::Io {
+                                    path: lock_path,
+                                    source,
+                                },
                             ));
                         }
                         IncompatibleDesktopResolution::Done(
-                            DesktopInstanceOwner::start(lock, path, platform, token)
+                            DesktopInstanceOwner::start(lock, metadata_path, platform, token)
                                 .map(Self::Owner),
                         )
                     }
@@ -1470,14 +1483,17 @@ impl DesktopInstance {
                     )),
                     Err(TryLockError::Error(source)) => {
                         IncompatibleDesktopResolution::Done(Err(DesktopInstanceError::Io {
-                            path,
+                            path: lock_path,
                             source,
                         }))
                     }
                 }
             }
             Err(TryLockError::Error(source)) => {
-                IncompatibleDesktopResolution::Done(Err(DesktopInstanceError::Io { path, source }))
+                IncompatibleDesktopResolution::Done(Err(DesktopInstanceError::Io {
+                    path: lock_path,
+                    source,
+                }))
             }
         }
     }
@@ -1509,8 +1525,8 @@ impl DesktopClosing {
 /// The owner lives in the UI forwarding task. Its listener thread is stopped and
 /// joined with a bound before the OS lock is released.
 pub struct DesktopInstanceOwner {
-    path: PathBuf,
-    lock: File,
+    metadata_path: PathBuf,
+    _lock: File,
     stop: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
     requests: mpsc::Receiver<DesktopWindowRequest>,
@@ -1520,11 +1536,23 @@ pub struct DesktopInstanceOwner {
 
 impl DesktopInstanceOwner {
     fn start(
-        mut lock: File,
-        path: PathBuf,
+        lock: File,
+        metadata_path: PathBuf,
         platform: Arc<dyn RuntimePlatform>,
         token: &str,
     ) -> Result<Self, DesktopInstanceError> {
+        // Ownership of `desktop.lock` makes any metadata left by a crashed
+        // predecessor stale; clear it before binding or publishing fresh state.
+        match fs::remove_file(&metadata_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(DesktopInstanceError::Io {
+                    path: metadata_path,
+                    source,
+                });
+            }
+        }
         let listener = platform
             .bind_control()
             .and_then(|listener| {
@@ -1532,18 +1560,18 @@ impl DesktopInstanceOwner {
                 Ok(listener)
             })
             .map_err(|source| DesktopInstanceError::Io {
-                path: path.clone(),
+                path: metadata_path.clone(),
                 source,
             })?;
         let address = listener
             .local_addr()
             .map_err(|source| DesktopInstanceError::Io {
-                path: path.clone(),
+                path: metadata_path.clone(),
                 source,
             })?;
-        publish_forwarding_metadata(&mut lock, address, token).map_err(|source| {
+        publish_forwarding_metadata(&metadata_path, address, token).map_err(|source| {
             DesktopInstanceError::Io {
-                path: path.clone(),
+                path: metadata_path.clone(),
                 source,
             }
         })?;
@@ -1556,13 +1584,16 @@ impl DesktopInstanceOwner {
             token.to_owned(),
             sender,
         )
-        .map_err(|source| DesktopInstanceError::Io {
-            path: path.clone(),
-            source,
+        .map_err(|source| {
+            let _ = fs::remove_file(&metadata_path);
+            DesktopInstanceError::Io {
+                path: metadata_path.clone(),
+                source,
+            }
         })?;
         Ok(Self {
-            path,
-            lock,
+            metadata_path,
+            _lock: lock,
             stop,
             join: Some(join),
             requests: receiver,
@@ -1605,29 +1636,30 @@ impl Drop for DesktopInstanceOwner {
                 let _ = join.join();
             }
         }
-        if let Err(error) = self.lock.set_len(0) {
-            tracing::warn!(%error, path = %self.path.display(), "failed to retire desktop forwarding metadata");
+        match fs::remove_file(&self.metadata_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %self.metadata_path.display(),
+                    "failed to retire desktop forwarding metadata"
+                );
+            }
         }
     }
 }
 
-fn publish_forwarding_metadata(
-    lock: &mut File,
-    address: SocketAddr,
-    token: &str,
-) -> io::Result<()> {
-    let metadata = serde_json::to_vec(&json!({
+fn publish_forwarding_metadata(path: &Path, address: SocketAddr, token: &str) -> io::Result<()> {
+    let mut metadata = serde_json::to_vec(&json!({
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
         "address": address.to_string(),
         "token": token,
     }))
     .map_err(io::Error::other)?;
-    lock.set_len(0)
-        .and_then(|()| lock.seek(io::SeekFrom::Start(0)).map(|_| ()))
-        .and_then(|()| lock.write_all(&metadata))
-        .and_then(|()| lock.write_all(b"\n"))
-        .and_then(|()| lock.sync_all())
+    metadata.push(b'\n');
+    write_private_file(path, &metadata)
 }
 
 fn spawn_forwarding_listener(
@@ -1735,7 +1767,7 @@ fn validate_project_path(path: &Path) -> Result<(), DesktopInstanceError> {
 }
 
 fn open_desktop_lock(path: &Path) -> Result<(File, bool), DesktopInstanceError> {
-    open_private_lock_file(path, "desktop forwarding metadata").map_err(|source| {
+    open_private_lock_file(path, "the desktop ownership lock").map_err(|source| {
         DesktopInstanceError::Io {
             path: path.to_owned(),
             source,
@@ -1744,8 +1776,18 @@ fn open_desktop_lock(path: &Path) -> Result<(File, bool), DesktopInstanceError> 
 }
 
 fn read_forwarding_metadata_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    let file = open_existing_private_readonly_file(path, "desktop forwarding metadata")
-        .map_err(|error| format!("cannot inspect desktop forwarding metadata: {error}"))?;
+    let file = match open_existing_private_readonly_file(path, "desktop forwarding metadata") {
+        Ok(file) => file,
+        // An owner can hold `desktop.lock` briefly before publishing `desktop.json`.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err("desktop forwarding metadata is incomplete".to_owned());
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect desktop forwarding metadata: {error}"
+            ));
+        }
+    };
     let metadata = file
         .metadata()
         .map_err(|error| format!("cannot inspect desktop forwarding metadata: {error}"))?;
@@ -2515,6 +2557,11 @@ mod tests {
 
     #[test]
     fn concurrent_desktop_starts_have_one_owner_and_one_forward() {
+        // Generous ceiling so slow Windows CI runners spawning PowerShell for
+        // private ACL setup do not spuriously time out; normal runs complete in
+        // milliseconds.
+        const CONCURRENT_FORWARD_TIMEOUT: Duration = Duration::from_secs(15);
+
         let directory = TestDirectory::new("desktop-single-flight");
         let root = directory.0.join("state");
         let start = Arc::new(Barrier::new(3));
@@ -2529,7 +2576,7 @@ mod tests {
                     &root,
                     &root,
                     Arc::new(SystemPlatform),
-                    Duration::from_secs(2),
+                    CONCURRENT_FORWARD_TIMEOUT,
                     token,
                 )
                 .expect("concurrent desktop negotiation");
@@ -2755,10 +2802,11 @@ mod tests {
             let directory = TestDirectory::new(name);
             let root = directory.0.join("state");
             fs::create_dir_all(&root).expect("create desktop root");
-            let path = root.join(DESKTOP_LOCK_FILE_NAME);
+            let lock_path = root.join(DESKTOP_LOCK_FILE_NAME);
+            let metadata_path = root.join(DESKTOP_METADATA_FILE_NAME);
             let forwarding_token = "ffffffffffffffffffffffffffffffff";
             write_private(
-                &path,
+                &metadata_path,
                 &serde_json::to_vec(&json!({
                     "version": release,
                     "pid": 4242,
@@ -2768,7 +2816,7 @@ mod tests {
                 }))
                 .expect("desktop metadata fixture"),
             );
-            let (lock, _) = open_desktop_lock(&path).expect("create desktop lock");
+            let (lock, _) = open_desktop_lock(&lock_path).expect("create desktop lock");
             lock.try_lock().expect("hold desktop lock");
 
             let outcome = DesktopInstance::acquire_with(
@@ -2818,7 +2866,8 @@ mod tests {
         let directory = TestDirectory::new("desktop-incompatible-lock-race");
         let root = directory.0.join("state");
         fs::create_dir_all(&root).expect("create desktop root");
-        let path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let lock_path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let metadata_path = root.join(DESKTOP_METADATA_FILE_NAME);
         let stale = serde_json::to_vec(&json!({
             "version": "0.0.0",
             "pid": 4242,
@@ -2826,12 +2875,11 @@ mod tests {
             "token": "ffffffffffffffffffffffffffffffff",
         }))
         .expect("stale desktop metadata fixture");
-        write_private(&path, &stale);
-        let (lock, _) = open_desktop_lock(&path).expect("open released desktop lock");
+        write_private(&metadata_path, &stale);
+        let (lock, _) = open_desktop_lock(&lock_path).expect("open released desktop lock");
 
         let outcome = DesktopInstance::resolve_incompatible_release(
             lock,
-            path.clone(),
             root,
             ReleaseVersion::from("0.0.0"),
             &stale,
@@ -2841,11 +2889,22 @@ mod tests {
         let IncompatibleDesktopResolution::Done(Ok(DesktopInstance::Owner(owner))) = outcome else {
             panic!("a released desktop lock reported the stale release as active");
         };
-        let published: Value =
-            serde_json::from_slice(&fs::read(&path).expect("read replacement desktop metadata"))
-                .expect("replacement desktop metadata JSON");
+        assert_eq!(
+            fs::metadata(&lock_path)
+                .expect("desktop.lock metadata")
+                .len(),
+            0
+        );
+        let published: Value = serde_json::from_slice(
+            &fs::read(&metadata_path).expect("read replacement desktop metadata"),
+        )
+        .expect("replacement desktop metadata JSON");
         assert_eq!(published["version"], json!(env!("CARGO_PKG_VERSION")));
         drop(owner);
+        assert!(
+            !metadata_path.exists(),
+            "desktop.json should be removed when owner drops"
+        );
     }
 
     #[test]
@@ -2853,7 +2912,8 @@ mod tests {
         let directory = TestDirectory::new("desktop-incompatible-successor-race");
         let root = directory.0.join("state");
         fs::create_dir_all(&root).expect("create desktop root");
-        let path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let lock_path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let metadata_path = root.join(DESKTOP_METADATA_FILE_NAME);
         let stale = serde_json::to_vec(&json!({
             "version": "0.0.0",
             "pid": 4242,
@@ -2868,14 +2928,13 @@ mod tests {
             "token": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
         }))
         .expect("successor desktop metadata fixture");
-        write_private(&path, &successor);
-        let (holder, _) = open_desktop_lock(&path).expect("open holder desktop lock");
+        write_private(&metadata_path, &successor);
+        let (holder, _) = open_desktop_lock(&lock_path).expect("open holder desktop lock");
         holder.try_lock().expect("hold successor desktop lock");
-        let (probe, _) = open_desktop_lock(&path).expect("open probe desktop lock");
+        let (probe, _) = open_desktop_lock(&lock_path).expect("open probe desktop lock");
 
         let outcome = DesktopInstance::resolve_incompatible_release(
             probe,
-            path,
             root,
             ReleaseVersion::from("0.0.0"),
             &stale,
@@ -2894,11 +2953,12 @@ mod tests {
         let directory = TestDirectory::new("desktop-release-diagnostic-redaction");
         let root = directory.0.join("state");
         fs::create_dir_all(&root).expect("create desktop root");
-        let path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let lock_path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let metadata_path = root.join(DESKTOP_METADATA_FILE_NAME);
         let secret = "desktop-release-secret";
         let malicious = format!("0.0.0\r\nauthUrl=http://127.0.0.1/connect?token={secret}\x1b[31m");
         write_private(
-            &path,
+            &metadata_path,
             &serde_json::to_vec(&json!({
                 "version": malicious,
                 "pid": 4242,
@@ -2907,7 +2967,7 @@ mod tests {
             }))
             .expect("desktop metadata fixture"),
         );
-        let (lock, _) = open_desktop_lock(&path).expect("create desktop lock");
+        let (lock, _) = open_desktop_lock(&lock_path).expect("create desktop lock");
         lock.try_lock().expect("hold desktop lock");
 
         let Err(error) = DesktopInstance::acquire_with(
@@ -2944,12 +3004,12 @@ mod tests {
         let directory = TestDirectory::new("desktop-metadata-size");
         let root = directory.0.join("state");
         fs::create_dir_all(&root).expect("create desktop root");
-        let path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let metadata_path = root.join(DESKTOP_METADATA_FILE_NAME);
         let oversized =
             usize::try_from(MAX_CONNECTION_BYTES + 1).expect("max connection size fits usize");
-        write_private(&path, &vec![b' '; oversized]);
+        write_private(&metadata_path, &vec![b' '; oversized]);
 
-        let Err(ForwardFailure::Retry(reason)) = ForwardingMetadata::read(&path) else {
+        let Err(ForwardFailure::Retry(reason)) = ForwardingMetadata::read(&metadata_path) else {
             panic!("oversized desktop metadata was not a bounded retry");
         };
         assert!(reason.contains("size limit"), "{reason}");
@@ -2980,6 +3040,73 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn assert_desktop_files_reject_wide_mode_and_symlinks(
+        root: &Path,
+        lock_path: &Path,
+        metadata_path: &Path,
+        decoy: &Path,
+    ) {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        // Wide 0644 desktop.lock must be rejected on acquire.
+        fs::set_permissions(lock_path, fs::Permissions::from_mode(0o644))
+            .expect("widen desktop.lock");
+        assert!(matches!(
+            DesktopInstance::acquire_with(
+                root,
+                root,
+                Arc::new(SystemPlatform),
+                Duration::from_millis(60),
+                "00000000000000000000000000000009",
+            ),
+            Err(DesktopInstanceError::Io { .. })
+        ));
+
+        // Symlinked desktop.lock must be rejected on acquire.
+        fs::remove_file(lock_path).expect("remove desktop.lock");
+        symlink(decoy, lock_path).expect("symlink desktop.lock");
+        assert!(matches!(
+            DesktopInstance::acquire_with(
+                root,
+                root,
+                Arc::new(SystemPlatform),
+                Duration::from_millis(60),
+                "0000000000000000000000000000000a",
+            ),
+            Err(DesktopInstanceError::Io { .. })
+        ));
+        fs::remove_file(lock_path).expect("remove symlink desktop.lock");
+
+        // Wide 0644 and symlinked desktop.json must be rejected on read.
+        fs::write(metadata_path, b"{}").expect("write wide desktop.json");
+        fs::set_permissions(metadata_path, fs::Permissions::from_mode(0o644))
+            .expect("widen desktop.json");
+        assert!(matches!(
+            ForwardingMetadata::read(metadata_path),
+            Err(ForwardFailure::Retry(reason)) if reason.contains("cannot inspect")
+        ));
+
+        fs::remove_file(metadata_path).expect("remove wide desktop.json");
+        symlink(decoy, metadata_path).expect("symlink desktop.json");
+        assert!(matches!(
+            ForwardingMetadata::read(metadata_path),
+            Err(ForwardFailure::Retry(reason)) if reason.contains("cannot inspect")
+        ));
+
+        // Owner-read-only (0400) desktop.json remains readable.
+        fs::remove_file(metadata_path).expect("remove symlink desktop.json");
+        fs::write(metadata_path, b"{\"ok\":true}").expect("write readonly desktop.json");
+        fs::set_permissions(metadata_path, fs::Permissions::from_mode(0o400))
+            .expect("set 0400 desktop.json");
+        assert_eq!(
+            read_forwarding_metadata_bytes(metadata_path).expect("read 0400 forwarding metadata"),
+            b"{\"ok\":true}"
+        );
+        fs::set_permissions(metadata_path, fs::Permissions::from_mode(0o600))
+            .expect("restore 0600 desktop.json");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn host_security_desktop_and_host_locks_fail_closed_on_wide_mode_and_symlinks() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -2988,6 +3115,7 @@ mod tests {
         let root = directory.0.join("state");
         fs::create_dir_all(&root).expect("create desktop root");
         let lock_path = root.join(DESKTOP_LOCK_FILE_NAME);
+        let metadata_path = root.join(DESKTOP_METADATA_FILE_NAME);
         let owner = DesktopInstance::acquire_with(
             &root,
             &root,
@@ -3004,51 +3132,34 @@ mod tests {
                 & 0o777,
             0o600
         );
+        assert_eq!(
+            fs::symlink_metadata(&lock_path)
+                .expect("desktop.lock length")
+                .len(),
+            0
+        );
+        assert_eq!(
+            fs::symlink_metadata(&metadata_path)
+                .expect("desktop.json metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
         drop(owner);
+        assert!(
+            !metadata_path.exists(),
+            "desktop.json should be removed on owner drop"
+        );
 
-        // Wide 0644 desktop.lock must be rejected on acquire and read.
-        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644))
-            .expect("widen desktop.lock");
-        assert!(matches!(
-            DesktopInstance::acquire_with(
-                &root,
-                &root,
-                Arc::new(SystemPlatform),
-                Duration::from_millis(60),
-                "00000000000000000000000000000009",
-            ),
-            Err(DesktopInstanceError::Io { .. })
-        ));
-        assert!(ForwardingMetadata::read(&lock_path).is_err());
-
-        // Symlinked desktop.lock must be rejected on acquire and read.
-        fs::remove_file(&lock_path).expect("remove desktop.lock");
         let decoy = directory.0.join("decoy");
         write_private(&decoy, b"{}");
-        symlink(&decoy, &lock_path).expect("symlink desktop.lock");
-        assert!(matches!(
-            DesktopInstance::acquire_with(
-                &root,
-                &root,
-                Arc::new(SystemPlatform),
-                Duration::from_millis(60),
-                "0000000000000000000000000000000a",
-            ),
-            Err(DesktopInstanceError::Io { .. })
-        ));
-        assert!(ForwardingMetadata::read(&lock_path).is_err());
-
-        // Owner-read-only (0400) forwarding metadata remains readable.
-        fs::remove_file(&lock_path).expect("remove symlink desktop.lock");
-        fs::write(&lock_path, b"{\"ok\":true}").expect("write readonly desktop.lock");
-        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o400))
-            .expect("set 0400 desktop.lock");
-        assert_eq!(
-            read_forwarding_metadata_bytes(&lock_path).expect("read 0400 forwarding metadata"),
-            b"{\"ok\":true}"
+        assert_desktop_files_reject_wide_mode_and_symlinks(
+            &root,
+            &lock_path,
+            &metadata_path,
+            &decoy,
         );
-        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))
-            .expect("restore 0600 desktop.lock");
 
         // Wide 0644 and symlinked host.lock must fail closed in host_lock probe.
         let host_home = root.join("host");

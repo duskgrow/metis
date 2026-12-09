@@ -331,6 +331,7 @@ if ($inheritanceRoot) {
 }
 ";
     let output = Command::new("powershell.exe")
+        .env_remove("PSModulePath")
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -386,6 +387,7 @@ fn start_controlled_job(directory: &TestDirectory, local: &LocalSession) -> u32 
 #[cfg(windows)]
 fn acl_sddl(path: &Path) -> String {
     let output = Command::new("powershell.exe")
+        .env_remove("PSModulePath")
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -396,7 +398,12 @@ fn acl_sddl(path: &Path) -> String {
         .env("METIS_TEST_ACL_TARGET", path)
         .output()
         .expect("read Windows ACL SDDL");
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "read Windows ACL SDDL for {} failed: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
@@ -459,7 +466,10 @@ async fn headless_exit_retires_connection_file() {
     )
     .expect("start persistent Host");
     let connection_file = home.join(CONNECTION_FILE_NAME);
-    assert_eq!(running.connection_file(), connection_file.as_path());
+    assert_eq!(
+        fs::canonicalize(running.connection_file()).expect("canonical actual connection file"),
+        fs::canonicalize(&connection_file).expect("canonical expected connection file"),
+    );
     #[cfg(windows)]
     assert!(
         !running
@@ -1468,6 +1478,8 @@ fn serve_host_version_attach_gate(
     release: &Arc<Mutex<mpsc::Receiver<()>>>,
     project_opened: &Arc<AtomicBool>,
 ) -> io::Result<()> {
+    // macOS/BSD inherit O_NONBLOCK from the nonblocking listener.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let header = read_host_version_http_head(&mut stream)?;
