@@ -98,7 +98,7 @@ pub(crate) fn run(args: DesignProbeArgs) -> Result<()> {
     let application = gpui_kit::application();
 
     application
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(crate::workbench::WorkbenchAssets)
         .with_quit_mode(gpui_kit::QuitMode::LastWindowClosed)
         .run(move |cx| {
             gpui_kit::init(cx);

@@ -555,7 +555,7 @@ fn desktop_diagnostic(
 
 #[cfg(feature = "workbench")]
 fn run_workbench() -> miette::Result<()> {
-    use gpui_kit::{assets, init};
+    use gpui_kit::init;
 
     #[cfg(target_os = "linux")]
     let application = {
@@ -610,7 +610,7 @@ fn run_workbench() -> miette::Result<()> {
 
     let result = catch_unwind(AssertUnwindSafe(move || {
         application
-            .with_assets(assets::Assets)
+            .with_assets(workbench::WorkbenchAssets)
             .with_quit_mode(gpui_kit::QuitMode::Explicit)
             .run(move |cx| {
                 init(cx);
