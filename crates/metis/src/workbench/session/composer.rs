@@ -522,6 +522,7 @@ impl Composer {
         projection: &SessionProjection,
         user_question: Option<UserQuestionProjection>,
         host_queue: &HostQueueSnapshot,
+        initial_draft: Option<&str>,
         device_id: String,
         request_nonce: RequestNonceGenerator,
         parent: WeakEntity<Workbench>,
@@ -564,7 +565,7 @@ impl Composer {
             #[cfg(test)]
             file_reference_provider_override: None,
         };
-        this.ensure_state(projection, host_queue, window, cx);
+        this.ensure_state(projection, host_queue, initial_draft, window, cx);
         this.sync_question_draft(window, cx);
         this
     }
@@ -574,6 +575,7 @@ impl Composer {
         projection: &SessionProjection,
         user_question: Option<UserQuestionProjection>,
         host_queue: &HostQueueSnapshot,
+        initial_draft: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -607,7 +609,7 @@ impl Composer {
             self.feedback = None;
         }
         let existed = self.states.contains_key(&projection.key);
-        self.ensure_state(projection, host_queue, window, cx);
+        self.ensure_state(projection, host_queue, initial_draft, window, cx);
         if existed {
             self.sync_authoritative_state(projection, host_queue, window, cx);
         }
@@ -1436,6 +1438,16 @@ impl Composer {
                 } else if let Some(state) = this.states.get_mut(&key) {
                     state.reset_file_reference_transient();
                 }
+                let parent = this.parent.clone();
+                let session_id = key.session_id.clone();
+                let draft_text = current_text;
+                cx.defer(move |cx| {
+                    if let Some(parent) = parent.upgrade() {
+                        parent.update(cx, |parent, cx| {
+                            parent.note_draft_changed(&session_id, &draft_text, cx);
+                        });
+                    }
+                });
                 cx.notify();
             }
             InputEvent::Blur => cx.notify(),
@@ -1456,6 +1468,7 @@ impl Composer {
         &mut self,
         projection: &SessionProjection,
         host_queue: &HostQueueSnapshot,
+        initial_draft: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1463,11 +1476,12 @@ impl Composer {
             return;
         }
         let key = projection.key.clone();
+        let seed_draft = initial_draft.unwrap_or_default().to_owned();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
                 .placeholder("Message the agent")
-                .default_value(String::new())
+                .default_value(seed_draft)
         });
 
         let input_subscription = Self::subscribe_draft_input(key.clone(), &input, cx);
@@ -1727,6 +1741,30 @@ impl Composer {
         };
         state.retryable_submit = None;
         input.update(cx, |input, cx| input.set_value(combined, window, cx));
+    }
+
+    /// Populate `draft` into the target session's composer only when the draft is
+    /// currently empty, and focus the composer input without overwriting user text.
+    pub(super) fn prefill_draft_if_empty(
+        &mut self,
+        session: &SessionKey,
+        draft: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(state) = self.states.get(session) else {
+            return false;
+        };
+        let input = state.input.clone();
+        let existing_empty = input.read(cx).value().trim().is_empty();
+        input.update(cx, |input, cx| {
+            if existing_empty {
+                input.set_value(draft.to_owned(), window, cx);
+            }
+            input.focus(window, cx);
+        });
+        cx.notify();
+        existing_empty
     }
 
     pub(super) fn settle_prompt(
@@ -2173,6 +2211,13 @@ impl Composer {
         }
         self.feedback = None;
         cx.notify();
+    }
+
+    pub(super) fn live_drafts(&self, cx: &App) -> Vec<(SessionKey, String)> {
+        self.states
+            .iter()
+            .map(|(key, state)| (key.clone(), state.input.read(cx).value().to_string()))
+            .collect()
     }
 
     pub(super) fn prune(&mut self, live: &BTreeSet<SessionKey>) {

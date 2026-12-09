@@ -8,7 +8,7 @@
 
 - 纯行为与本地状态：[`identity.rs`](../crates/metis/src/workbench/identity.rs)、[`stats.rs`](../crates/metis/src/workbench/stats.rs)、[`history.rs`](../crates/metis/src/workbench/history.rs)、[`focus.rs`](../crates/metis/src/workbench/focus.rs)。
 - 主题与基础适配：[`theme.rs`](../crates/metis/src/workbench/theme.rs)、[`markdown.rs`](../crates/metis/src/workbench/markdown.rs)、[`disclosure.rs`](../crates/metis/src/workbench/disclosure.rs)。
-- 原生 Session 纵切：[`session.rs`](../crates/metis/src/workbench/session.rs)及其 `session/` 子模块（含 Worktree 差异审查 [`diff_review.rs`](../crates/metis/src/workbench/session/diff_review.rs)、审批条 [`approval_dock.rs`](../crates/metis/src/workbench/session/approval_dock.rs)、用户询问分步决策区 [`question_dock.rs`](../crates/metis/src/workbench/session/question_dock.rs)、后台任务伴随 rail [`jobs_rail.rs`](../crates/metis/src/workbench/session/jobs_rail.rs) 以及容器解耦的模型设置面板 [`models_settings.rs`](../crates/metis/src/workbench/session/models_settings.rs)）；Host 快照与有序事件的纯适配位于 [`host_projection.rs`](../crates/metis/src/workbench/session/host_projection.rs)，交互覆盖从 [Session 测试](../crates/metis/src/workbench/session/tests.rs)和 [review 测试](../crates/metis/src/workbench/session/review_tests.rs)进入。
+- 原生 Session 纵切：[`session.rs`](../crates/metis/src/workbench/session.rs)及其 `session/` 子模块（含 Worktree 差异审查 [`diff_review.rs`](../crates/metis/src/workbench/session/diff_review.rs)、审批条 [`approval_dock.rs`](../crates/metis/src/workbench/session/approval_dock.rs)、用户询问分步决策区 [`question_dock.rs`](../crates/metis/src/workbench/session/question_dock.rs)、后台任务伴随 rail [`jobs_rail.rs`](../crates/metis/src/workbench/session/jobs_rail.rs)、Work 视图与统一注意力组件 [`work_view.rs`](../crates/metis/src/workbench/session/work_view.rs)、Work 投影与 `work/follow` 桥接 [`work_bridge.rs`](../crates/metis/src/workbench/session/work_bridge.rs)、多会话恢复状态 [`restore_state.rs`](../crates/metis/src/workbench/session/restore_state.rs) 以及容器解耦的模型设置面板 [`models_settings.rs`](../crates/metis/src/workbench/session/models_settings.rs)）；Host 快照与有序事件的纯适配位于 [`host_projection.rs`](../crates/metis/src/workbench/session/host_projection.rs)，交互覆盖从 [Session 测试](../crates/metis/src/workbench/session/tests.rs)和 [review 测试](../crates/metis/src/workbench/session/review_tests.rs)进入。
 - Host 接入：[`local_host.rs`](../crates/metis/src/workbench/session/local_host.rs)管理 desktop 共享的 Host 接入和各 Session 的传输，接入侧栏的项目操作；[`host_bridge.rs`](../crates/metis/src/workbench/session/host_bridge.rs)生成单个 Session 的投影并转发动作。提示词与审批闭环见 [Session 传输集成测试](../crates/metis/tests/session_transport.rs)，产品冷启动流程见 [Workbench 冷启动测试](../crates/metis/src/workbench/session/cold_start_tests.rs)。
 
 Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型与 Effort。Workbench 通过来源 Session 所属项目组合获取 `git/status` 与 `git/diff`（`WorkspaceDiffOverview`），只显示当前审查代际的结果；补丁呈现在 Session 右侧的 review rail，统一列出已跟踪与未跟踪文件并在超出 512 KiB 文本预算时降级为按需单文件差异加载。Subagent 暂为返回占位。`FocusTopology` 的方向移动待绑定产品键位。
@@ -18,7 +18,7 @@ Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型
 ## 1. 规范来源与冲突处理
 
 - **领域事实与工程能力轨**：真实 Harness 行为、架构、已接受 ADR，以及当前锁定的 gpui-kit 源码/API，决定 Host 事实、依赖边界与可实现能力。gpui-kit 实际版本以 `Cargo.lock` 为唯一 SSOT，本文不手抄版本号。
-- **体验契约轨**：[工作台体验与设计边界](workbench-experience.md)决定已确认的体验语义。本文只能映射这些决策，不能自行改写。
+- **体验契约轨**：[工作台体验与设计边界](workbench-experience.md)决定已确认的体验语义，Work 视图与注意力分层的设计简报见 [work-view 设计简报](design/evidence/work-attention-brief.md)。本文只能映射这些决策，不能自行改写。
 
 同一问题同时涉及两轨时，分别记录事实限制与体验缺口。不得虚构 Host 能力，也不得因工程限制自动降级体验。gpui-kit 未公开提供的组件、插槽或行为不得假定存在；先用最小 probe 确认，再评审本地薄适配或上游改动，并由体验评审决定如何满足已确认契约。
 
@@ -38,7 +38,7 @@ Composer 从 Host 读取模型目录，Send 和队列派发都携带当前模型
 
 ### 2.3 `MainView` 与路由归属
 
-`MainView` 区分 Session 和父 Session 下的只读 Subagent。原生实现遵循体验正本的四层容器语义分层：主区承载核心工作流（`Session` / 只读 `Subagent`），Session 级阻塞性决策（`ApprovalDock` 与 `QuestionDock`）作为 Composer 顶部 Decision Dock 留在主区内以维持时间线与 Diff 可见性；伴随式检查器挂载为右侧非阻塞 `Rail`（Worktree 作用域的 `ReviewRail` 与 Session 作用域的 `JobsRail` 互斥共用单一槽位）；工作流内领域配置挂载为右侧 `Sheet`，内容组件与外层容器解耦（如 `ModelsSettingsPanel` 通过 `ModelsSettingsBackend` 注入数据与动作，不绑定特定容器外壳）；应用级 / 破坏性确认与后续完整应用偏好归属居中 `Dialog` 或独立 Preferences 视图。Diff 与 Jobs 都不是独立视图，而是 Session 内的设备本地伴随 rail：前者属于 Worktree，来源 Session 只负责连接、关闭后的焦点与本地状态恢复；后者属于当前 Session，切 Session 时保持开启并切换到新 Session 投影同时取消旧流；打开或关闭任一 rail 与右侧 `Sheet` 均不进入 Back/Forward，也不改变选中的 Session。Subagent 路由只记录父 Session 来源与返回焦点。类型见 [`history.rs`](../crates/metis/src/workbench/history.rs)，rail 与 `Sheet` 接入见 [`session.rs`](../crates/metis/src/workbench/session.rs)。
+`MainView` 区分 `Session`、父 Session 下的只读 `Subagent` 以及文档流 `WorkItem { item_id }`。原生实现遵循体验正本的四层容器语义分层：主区承载核心工作流（`Session` / 只读 `Subagent` / `WorkItem`），Session 级阻塞性决策（`ApprovalDock` 与 `QuestionDock`）作为 Composer 顶部 Decision Dock 留在主区内以维持时间线与 Diff 可见性；伴随式检查器挂载为右侧非阻塞 `Rail`（专注于当前 Session 工具：Worktree 作用域的 `ReviewRail` 与 Session 作用域的 `JobsRail` 互斥共用单一槽位）；工作流内领域配置挂载为右侧 `Sheet`，内容组件与外层容器解耦（如 `ModelsSettingsPanel` 通过 `ModelsSettingsBackend` 注入数据与动作，不绑定特定容器外壳）；应用级 / 破坏性确认与后续完整应用偏好归属居中 `Dialog` 或独立 Preferences 视图。Diff 与 Jobs 都不是独立视图，而是 Session 内的设备本地伴随 rail：前者属于 Worktree，来源 Session 只负责连接、关闭后的焦点与本地状态恢复；后者属于当前 Session，切 Session 时保持开启并切换到新 Session 投影同时取消旧流；打开或关闭任一 rail 与右侧 `Sheet` 均不进入 Back/Forward，也不改变选中的 Session。`WorkItem` 与 `Subagent` 均纳入 Back/Forward 历史并在返回时恢复来源视图焦点与滚动锚点；`WorkItem` 面向独立 Work 账本存储，非空 `item_id` 跨 Session 快照刷新保持可路由，缺失条目在视图内诚实呈现。类型见 [`history.rs`](../crates/metis/src/workbench/history.rs)，rail 与 `Sheet` 接入见 [`session.rs`](../crates/metis/src/workbench/session.rs)。
 
 路由恢复、深链或 Back/Forward 必须先校验目标存在性及父子、Session、Worktree 归属。非法或跨归属目标不得定位隐藏内容，应清理导航意图并回退到合法 Session 视图。
 
@@ -46,7 +46,7 @@ Back/Forward 只恢复视图和本地导航上下文，不回滚 Host 连接、S
 
 ### 2.4 Host 接入与窗口生命周期
 
-组件入口为 [`local_host.rs`](../crates/metis/src/workbench/session/local_host.rs) 的 `ActiveHost` 与 `ActiveSession`。第二实例和关闭窗口的体验语义分别见体验正本的[领域归属与导航](workbench-experience.md#领域归属与导航)与[状态语义](workbench-experience.md#状态语义)，Host 发现、互斥与生命周期见 [Metis 架构](architecture.md#主机运行时)。
+组件入口为 [`local_host.rs`](../crates/metis/src/workbench/session/local_host.rs) 的 `ActiveHost` 与 `ActiveSession`；多 Session 冷态保留与重启恢复由 [`restore_state.rs`](../crates/metis/src/workbench/session/restore_state.rs) 的 `RestoreStateStore` 负责，单窗 16 个活跃 Session 上限触发 LRU 淘汰时保留被淘汰 Session 的草稿与滚动锚点，并通过原子读写 `<stateRoot>/workbench-state.json` 在桌面端重启后恢复工作区/Session 选区与草稿。第二实例和关闭窗口的体验语义分别见体验正本的[领域归属与导航](workbench-experience.md#领域归属与导航)与[状态语义](workbench-experience.md#状态语义)，Host 发现、互斥与生命周期见 [Metis 架构](architecture.md#主机运行时)。
 
 ## 3. 最小语义令牌与主题写路径
 
@@ -74,7 +74,7 @@ Back/Forward 只恢复视图和本地导航上下文，不回滚 Host 连接、S
 
 ### 4.3 产品组件职责
 
-最小 Session 切片由 `Workbench` 组合 Navigation、Timeline 与 Composer。`MainViewController` 只拥有本地导航和焦点，Host projection 与 effect 从外部注入，renderer 不伪造领域事实。Navigation 持有三套展开状态；原生 Textarea/MessageScroller 是 draft、selection 与 scroll 实际恢复的唯一 owner，生产路径的 `NavigationState` 只保存视图历史及按 Session 的 FocusAnchor，不复制这些原生状态。具体组件树见 [`session.rs`](../crates/metis/src/workbench/session.rs)。
+最小 Session 切片由 `Workbench` 组合 Navigation、Timeline 与 Composer，并由左栏顶部统一两段式 `Needs you (N)`、`Sessions / Work` 模式切换、主区 `MainView::WorkItem` 详情视图与 Session 顶栏单行绑定 Work pill 共同承载跨会话任务工作流。`MainViewController` 只拥有本地导航和焦点，Host projection 与 effect 从外部注入，renderer 不伪造领域事实。Navigation 持有三套展开状态；原生 Textarea/MessageScroller 是 draft、selection 与 scroll 实际恢复的唯一 owner，生产路径的 `NavigationState` 只保存视图历史及按 Session 的 FocusAnchor，不复制这些原生状态。具体组件树见 [`session.rs`](../crates/metis/src/workbench/session.rs) 与 [`work_view.rs`](../crates/metis/src/workbench/session/work_view.rs)。
 
 Worktree Diff 已从 Session Header 接入右侧 review rail：打开/关闭、`Esc` 与关闭按钮的入口焦点恢复、真实 Host 补丁的 Unified/Split 查看、覆盖已跟踪与未跟踪文件的统一文件清单与计数、超出 512 KiB 整仓预算时的按需单文件浏览（含截断预览、二进制元数据、`Copy path` 与单文件重试），以及离线、空改动和错误状态。窗口足够宽时 chat 与 rail 并排并留出 gutter；1120 最小窗口改用 360px rail + 240px sidebar 的紧凑并排，更窄才覆盖 chat。同一 Worktree 的 Session 切换保留 rail 并把请求重绑到新来源，切换到其他 Worktree 关闭 rail。独立 [Editor](../crates/metis/tests/workbench_editor.rs)/[Diff](../crates/metis/tests/workbench_diff.rs) probe 仍只验证组件边界，不代表完整冷启动或 OS 原生验收已经完成。逐文件 reviewed、Feedback 与全局 Mark reviewed 动作仍待接入。Subagent transcript 尚无 Host 投影，因此继续保留不可交互的返回占位。
 
@@ -174,6 +174,15 @@ Activity 只描述完整 Session 的执行活动与耗时；Usage 只描述 toke
 - **复用补全浮层与防乱序查询（`fileReferences/list`）**：[`composer.rs`](../crates/metis/src/workbench/session/composer.rs) 复用统一的 `Composer` 补全浮层基础设施，在光标处于 `@` / `@"` 触发段（仅在字符串起点或空白后触发，忽略邮箱）时调用 Host `fileReferences/list`，并通过按 Session 递增的 `(session, request_seq)` 校验丢弃迟到响应，切换 Session 或重连时自动取消在途请求。浮层显式区分加载中、空结果、失败重试（保留既有缓存列表）与离线禁用态；当 Host 返回端点不支持时静默隐藏，且不拦截 `Escape`。
 - **目录/文件插入与纯文本发送语义**：选择目录候选时插入 `@dir/` 或开放引号 `@"dir/`（无尾随空格）并立即续查下级条目；选择文件候选时插入 `@path ` 或 `@"path with spaces" ` 完成当前引用。所有 `@` 引用以纯文本保留在草稿中，随标准 `session/prompt`（或斜杠命令参数）发送给 Host，不引入额外上传或附件协议载荷。
 - **时间线受限解析与可区分芯片**：[`timeline.rs`](../crates/metis/src/workbench/session/timeline.rs) 仅对用户消息正文按 `(?<!\S)(@"[^"\n]+"|@[^\s]+)` 语法执行零依赖确定性解析（要求前置空白边界、闭合非空引号、无换行，忽略邮箱与孤立 `@`），并对单条消息的芯片数量与单条展示路径长度实施硬上限与双向/控制字符净化。解析命中的引用以 `Folder`（尾随 `/` 目录）与 `File`（文件）图标芯片呈现在用户气泡内，在 `1120×760` 及 `125%` / `150%` 文本缩放下不溢出或遮挡附件；无引用的普通用户消息保持原有渲染树不变。
+
+### 5.13 Work 视图、统一 `Needs you` 与多会话状态恢复原生不变量
+
+设计边界与裁决见 [work-view 设计简报](design/evidence/work-attention-brief.md)，原生实现遵守以下不变量：
+
+- **两段式 `Needs you (N)` 与 `Sessions / Work` 侧栏模式**：[`work_view.rs`](../crates/metis/src/workbench/session/work_view.rs) 在左栏顶部聚合两类待处理注意力——实时阻塞性 Session 中断（按 `Approval > Question > Failed` 排序，聚合 `session/state.pendingInput`、已挂载决策 dock 与失败运行，点击直达对应 Session 决策槽）与异步 Work 决策（`review` / `inbox`，点击打开 `MainView::WorkItem`）。`SidebarMode::Work` 展示 `Space (git / directory / global) → Goal → Task` 树与横向 `Batch`，同一 Git 仓库的多个 Worktree 归一化至同一 `git` Space，`directory` 与 `global` Space 不依赖已打开 Session。
+- **`MainView::WorkItem` 卡片、Owner 动作与顶栏绑定 pill**：主区 `MainView::WorkItem` 以唯一纵向滚动容器与 `800px` 无嵌套卡片文档流呈现四段式卡片（`Intent`、`Plan`、`Handoff`、`Delivery` 含「如何感受」与托管产物），集中提供仅属 Owner 的写动作（`Approve`、`Defer`、`Drop`、`Reopen`、`Review`、`Accept Batch` / `Dismiss Batch`）、`Open Session` / `Resume Session` 以及面向已完成条目的 `Start Investigation`（按先调查再定性原则向目标 Session 注入带 `work_search` / `work_get` 上下文的回溯提示词）。Session 顶栏（`session-header`）以单行 pill 展示当前绑定的 Work 条目，支持一键切回卡片详情或解绑。
+- **数据流、离线与隔离红线**：Work 投影与写动作全部经 [`work_bridge.rs`](../crates/metis/src/workbench/session/work_bridge.rs) 的 `work/*` RPC 与 `work/follow`（`afterSeq` 断点续跟）驱动；异步推送与 `session/control` 更新不抢占焦点、文本选区与滚动锚点；离线保留最近快照只读浏览并禁用全部写动作，重连后增量追平；账本与产物严格位于 `<METIS_HOME>/work/`，绝不写入目标项目仓库。
+- **16-Session LRU 保留与桌面重启恢复**：[`restore_state.rs`](../crates/metis/src/workbench/session/restore_state.rs) 在单窗 16 个活跃 Session 上限触发 LRU 淘汰时，将非活跃 Session 的草稿与阅读滚动锚点保存至有界内存缓存（最多 64 项），再次切回时无损恢复；`RestoreStateStore` 通过注入路径与时钟原子读写 `<stateRoot>/workbench-state.json`，在桌面端重启后恢复工作区/Session 选区、未提交草稿与滚动位置。
 
 ## 6. 安全边界
 

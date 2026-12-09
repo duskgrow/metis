@@ -43,7 +43,7 @@ impl FocusTopology {
     ) -> Self {
         let (approval, question) = match view {
             MainView::Session(_) => (approval, question),
-            MainView::Subagent { .. } => (None, None),
+            MainView::Subagent { .. } | MainView::WorkItem { .. } => (None, None),
         };
         let regions = match &view {
             MainView::Session(_) => {
@@ -61,6 +61,7 @@ impl FocusTopology {
                 regions
             }
             MainView::Subagent { .. } => vec![Region::SourceHeader, Region::Transcript],
+            MainView::WorkItem { .. } => vec![Region::Header],
         };
         Self {
             view,
@@ -350,6 +351,9 @@ fn default_main_anchor(topology: &FocusTopology) -> FocusAnchor {
             },
         ),
         MainView::Subagent { .. } => FocusAnchor::new(topology.view.clone(), Region::SourceHeader),
+        MainView::WorkItem { item_id } => {
+            FocusAnchor::new(topology.view.clone(), Region::Header).with_item(item_id.clone())
+        }
     }
 }
 
@@ -428,9 +432,12 @@ fn normalize_anchor(
         return anchor;
     }
 
-    match topology.view {
+    match &topology.view {
         MainView::Session(_) => FocusAnchor::new(topology.view.clone(), Region::Composer),
         MainView::Subagent { .. } => FocusAnchor::new(topology.view.clone(), Region::SourceHeader),
+        MainView::WorkItem { item_id } => {
+            FocusAnchor::new(topology.view.clone(), Region::Header).with_item(item_id.clone())
+        }
     }
 }
 

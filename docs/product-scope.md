@@ -47,11 +47,11 @@ Metis 让个人用户在一个工作台中操作多台主机上的智能体，�
 
 **当前状态与交付顺序**
 
-当前切片已完成纯行为模型、Light/Dark 主题写路径、Markdown 安全适配、Disclosure、Session headless 纵切、未绑定产品键位的 `FocusTopology`、Host 快照与有序事件的纯投影适配、Host 异步传输与 UI 线程桥接、Queue 的本地排队与空闲派发、按 Turn 分组的阅读轴（历史文档流 + 运行中 Turn 卡）、生产 review rail（真实 patch、文件状态、开关焦点与窄窗口覆盖），以及产品入口的本地冷启动；已有行为测试、headless probes、局部 Session 真实帧审查和真实 Host 提示词／审批闭环集成测试通过。原型固化收尾已完成，但这些局部成果不代表完整原生流程已经接通。
+当前切片已完成纯行为模型、Light/Dark 主题写路径、Markdown 安全适配、Disclosure、Session headless 纵切、未绑定产品键位的 `FocusTopology`、Host 快照与有序事件的纯投影适配、Host 异步传输与 UI 线程桥接、Host 托管队列同步与空闲派发、按 Turn 分组的阅读轴（历史文档流 + 运行中 Turn 卡）、生产 review rail（真实 patch、文件状态、开关焦点与窄窗口覆盖），以及产品入口的本地冷启动；已有行为测试、headless probes、局部 Session 真实帧审查和真实 Host 提示词／审批闭环集成测试通过。原型固化收尾已完成，但这些局部成果不代表完整原生流程已经接通。
 
-工作台从启动目录进入首个 Session，也可以在同一窗口打开本机其他项目。侧栏切换 Session 时保留各自的草稿和队列，并可从当前 Session 查看所属 Worktree 的真实 Git 补丁。启动失败时工作台显示错误；Session 断线后自动重连并通过新快照恢复，草稿、本地队列和滚动位置保留，恢复期间需要 Host 的动作不可用。
+工作台从启动目录进入首个 Session，也可以在同一窗口打开本机其他项目。侧栏切换 Session 时保留各自的草稿和队列，并可从当前 Session 查看所属 Worktree 的真实 Git 补丁。启动失败时工作台显示错误；Session 断线后自动重连并通过新快照恢复，本地草稿与滚动位置保留、待执行队列随 Host 快照恢复，恢复期间需要 Host 的动作不可用。
 
-Composer 使用 Host 模型目录，并内置多题分步用户询问（Question Dock）与审批决策槽。原生 Send 和本地队列派发已在 GPUI 无头环境中通过真实 Host 与本地测试适配器验证，覆盖模型、Effort 与中文提示词。右侧伴随 `Rail` 支持互斥切换 Worktree 作用域的 Diff review rail（真实 Git 补丁、Unified/Split 视图、由 `DiffState` 派生的文件状态与计数，以及离线/空改动/错误状态）与 Session 作用域的 `Jobs Rail`（后台任务诚实七态、按需单流有界实时输出、`Stop` 终止与源 `ToolCall` 双向协同）；窗口足够宽时与 chat 并排，窄窗口下覆盖 chat。逐文件 reviewed、Feedback 与全局 Mark reviewed 仍待接入。
+Composer 使用 Host 模型目录，并内置多题分步用户询问（Question Dock）与审批决策槽。原生 Send 和 Host 托管队列派发已在 GPUI 无头环境中通过真实 Host 与本地测试适配器验证，覆盖模型、Effort 与中文提示词。右侧伴随 `Rail` 支持互斥切换 Worktree 作用域的 Diff review rail（真实 Git 补丁、Unified/Split 视图、由 `DiffState` 派生的文件状态与计数，以及离线/空改动/错误状态）与 Session 作用域的 `Jobs Rail`（后台任务诚实七态、按需单流有界实时输出、`Stop` 终止与源 `ToolCall` 双向协同）；窗口足够宽时与 chat 并排，窄窗口下覆盖 chat。逐文件 reviewed、Feedback 与全局 Mark reviewed 仍待接入。
 
 下一步是在桌面环境验收从冷启动、添加项目到 review rail 的流程，并实测流式与大文件性能。Subagent transcript 与 review 动作仍待接入；rail 的 125% 采集与 golden 晋升待补（1440/1120/150 运行态帧已人工对照）。工程接手入口和验证范围见上文组件契约。
 

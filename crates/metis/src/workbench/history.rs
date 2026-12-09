@@ -15,13 +15,17 @@ pub(super) enum MainView {
     Subagent {
         key: SubagentKey,
     },
+    WorkItem {
+        item_id: String,
+    },
 }
 
 impl MainView {
-    pub(super) fn source_session(&self) -> &SessionKey {
+    pub(super) fn source_session(&self) -> Option<&SessionKey> {
         match self {
-            Self::Session(session) => session,
-            Self::Subagent { key } => &key.parent,
+            Self::Session(session) => Some(session),
+            Self::Subagent { key } => Some(&key.parent),
+            Self::WorkItem { .. } => None,
         }
     }
 }
@@ -138,6 +142,10 @@ impl NavigationSnapshot {
             MainView::Subagent { key } => {
                 self.sessions.contains(&key.parent) && self.subagents.contains_key(key)
             }
+            // Work items live in the independent Work ledger store rather than the
+            // session snapshot, so non-empty item IDs remain navigable across
+            // session-snapshot refreshes; missing items render an honest state in the view.
+            MainView::WorkItem { item_id } => !item_id.trim().is_empty(),
         }
     }
 }
@@ -147,6 +155,8 @@ struct HistoryEntry {
     view: MainView,
     focus: FocusAnchor,
 }
+
+const MAX_COLD_SESSION_LOCALS: usize = 64;
 
 /// Owns local navigation only. Host facts never appear in history entries.
 #[derive(Clone, Debug)]
@@ -174,9 +184,28 @@ impl NavigationState {
         }
     }
 
-    pub(super) fn prune(&mut self, snapshot: &NavigationSnapshot) {
+    pub(super) fn prune(
+        &mut self,
+        snapshot: &NavigationSnapshot,
+        keep_cold: impl Fn(&str) -> bool,
+    ) {
         self.session_locals
-            .retain(|key, _| snapshot.sessions.contains(key));
+            .retain(|key, _| snapshot.sessions.contains(key) || keep_cold(&key.session_id));
+        let max_entries = snapshot
+            .sessions
+            .len()
+            .saturating_add(MAX_COLD_SESSION_LOCALS);
+        if self.session_locals.len() > max_entries {
+            let mut overflow = self.session_locals.len() - max_entries;
+            self.session_locals.retain(|key, _| {
+                if overflow > 0 && !snapshot.sessions.contains(key) {
+                    overflow -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         self.subagent_scrolls
             .retain(|key, _| snapshot.sessions.contains(&key.parent));
     }
@@ -235,6 +264,15 @@ impl NavigationState {
         self.navigate(MainView::Session(session), snapshot, None)
     }
 
+    pub(super) fn open_work_item(
+        &mut self,
+        item_id: impl Into<String>,
+        snapshot: &NavigationSnapshot,
+    ) -> bool {
+        let item_id = item_id.into();
+        self.navigate(MainView::WorkItem { item_id }, snapshot, None)
+    }
+
     #[cfg(test)]
     pub(super) fn open_subagent(
         &mut self,
@@ -268,23 +306,42 @@ impl NavigationState {
     }
 
     pub(super) fn return_to_origin(&mut self, snapshot: &NavigationSnapshot) -> bool {
-        let MainView::Subagent { key } = &self.current.view else {
-            return false;
-        };
-        let origin = key.parent.clone();
-        if !snapshot.sessions.contains(&origin) {
-            self.fallback_to_session(snapshot);
-            return false;
-        }
+        match &self.current.view {
+            MainView::Subagent { key } => {
+                let origin = key.parent.clone();
+                if !snapshot.sessions.contains(&origin) {
+                    self.fallback_to_session(snapshot);
+                    return false;
+                }
 
-        if self
-            .back_entries
-            .last()
-            .is_some_and(|entry| entry.view == MainView::Session(origin.clone()))
-        {
-            return self.back(snapshot);
+                if self
+                    .back_entries
+                    .last()
+                    .is_some_and(|entry| entry.view == MainView::Session(origin.clone()))
+                {
+                    return self.back(snapshot);
+                }
+                self.navigate(MainView::Session(origin), snapshot, None)
+            }
+            MainView::WorkItem { .. } => {
+                if self
+                    .back_entries
+                    .last()
+                    .is_some_and(|entry| matches!(entry.view, MainView::Session(_)))
+                {
+                    return self.back(snapshot);
+                }
+                let origin = self
+                    .back_entries
+                    .iter()
+                    .rev()
+                    .find_map(|entry| entry.view.source_session().cloned())
+                    .filter(|session| snapshot.sessions.contains(session))
+                    .unwrap_or_else(|| snapshot.fallback.clone());
+                self.navigate(MainView::Session(origin), snapshot, None)
+            }
+            MainView::Session(_) => false,
         }
-        self.navigate(MainView::Session(origin), snapshot, None)
     }
 
     pub(super) fn back(&mut self, snapshot: &NavigationSnapshot) -> bool {
@@ -379,6 +436,9 @@ impl NavigationState {
                 |local| local.focus.clone(),
             ),
             MainView::Subagent { .. } => FocusAnchor::new(view.clone(), Region::SourceHeader),
+            MainView::WorkItem { item_id } => {
+                FocusAnchor::new(view.clone(), Region::Header).with_item(item_id.clone())
+            }
         }
     }
 
@@ -646,5 +706,106 @@ mod tests {
                 .selection,
             Some(TextSelection { start: 2, end: 4 })
         );
+    }
+
+    #[test]
+    fn back_and_forward_navigate_across_session_work_item_and_subagent() {
+        let first = session("main", "first");
+        let second = session("main", "second");
+        let child = SubagentKey::new(second.clone(), "child-1");
+        let mut snapshot = NavigationSnapshot::new(first.clone());
+        snapshot.add_session(second.clone());
+        snapshot.add_subagent(child.clone(), false);
+
+        let mut navigation = NavigationState::new(first.clone());
+        navigation.set_focus(Region::Timeline, Some("msg-1".to_owned()));
+        navigation.session_local_mut(&first).scroll = Some(scroll("msg-1", 42));
+        navigation.set_subagent_scroll(child.clone(), scroll("child-msg", 12));
+
+        assert!(!navigation.open_work_item("   ", &snapshot));
+        assert!(navigation.open_work_item("w-42", &snapshot));
+        assert_eq!(
+            navigation.current_view(),
+            &MainView::WorkItem {
+                item_id: "w-42".to_owned()
+            }
+        );
+        assert_eq!(navigation.current_view().source_session(), None);
+        assert_eq!(navigation.focus().region, Region::Header);
+        assert_eq!(navigation.focus().item_id.as_deref(), Some("w-42"));
+
+        assert!(navigation.open_session(second.clone(), &snapshot));
+        assert_eq!(
+            navigation.current_view(),
+            &MainView::Session(second.clone())
+        );
+
+        assert!(navigation.open_subagent(child.clone(), &snapshot));
+        assert_eq!(
+            navigation.current_view(),
+            &MainView::Subagent { key: child.clone() }
+        );
+
+        // Back: Subagent -> Session(second) -> WorkItem(w-42) -> Session(first)
+        assert!(navigation.back(&snapshot));
+        assert_eq!(
+            navigation.current_view(),
+            &MainView::Session(second.clone())
+        );
+        assert_eq!(navigation.focus().region, Region::Timeline);
+        assert_eq!(navigation.focus().item_id.as_deref(), Some("child-1"));
+
+        assert!(navigation.back(&snapshot));
+        assert_eq!(
+            navigation.current_view(),
+            &MainView::WorkItem {
+                item_id: "w-42".to_owned()
+            }
+        );
+        assert_eq!(navigation.focus().region, Region::Header);
+        assert_eq!(navigation.focus().item_id.as_deref(), Some("w-42"));
+
+        assert!(navigation.back(&snapshot));
+        assert_eq!(navigation.current_view(), &MainView::Session(first.clone()));
+        assert_eq!(navigation.focus().region, Region::Timeline);
+        assert_eq!(navigation.focus().item_id.as_deref(), Some("msg-1"));
+        assert_eq!(
+            navigation
+                .session_local(&first)
+                .expect("first local")
+                .scroll,
+            Some(scroll("msg-1", 42))
+        );
+
+        // Forward: Session(first) -> WorkItem(w-42) -> Session(second) -> Subagent
+        assert!(navigation.forward(&snapshot));
+        assert_eq!(
+            navigation.current_view(),
+            &MainView::WorkItem {
+                item_id: "w-42".to_owned()
+            }
+        );
+
+        assert!(navigation.forward(&snapshot));
+        assert_eq!(
+            navigation.current_view(),
+            &MainView::Session(second.clone())
+        );
+
+        assert!(navigation.forward(&snapshot));
+        assert_eq!(
+            navigation.current_view(),
+            &MainView::Subagent { key: child.clone() }
+        );
+        assert_eq!(
+            navigation.subagent_scroll(&child),
+            Some(&scroll("child-msg", 12))
+        );
+
+        // Returning to origin from a WorkItem returns to the originating Session.
+        assert!(navigation.back(&snapshot));
+        assert!(navigation.back(&snapshot));
+        assert!(navigation.return_to_origin(&snapshot));
+        assert_eq!(navigation.current_view(), &MainView::Session(first));
     }
 }
