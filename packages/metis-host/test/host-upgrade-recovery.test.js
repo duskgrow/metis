@@ -749,7 +749,10 @@ test(
     );
     assert.equal(prepared.result.ok, true, JSON.stringify(prepared));
     const prepVal = prepared.result.value;
-    assert.equal(prepVal.path, restartRecoveryPath(stateRoot));
+    assert.equal(
+      prepVal.path,
+      restartRecoveryPath(await realpath(stateRoot)),
+    );
     assert.equal(prepVal.sessionCount, 1);
     assert.ok(prepVal.token.length > 0);
     assert.ok(prepVal.capturedAt.length > 0);

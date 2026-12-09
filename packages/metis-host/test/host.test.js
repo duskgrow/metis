@@ -231,12 +231,13 @@ test(
     const host = await launch(t, { dedicatedHome: true });
     await waitReady(host);
 
-    const credentials = join(host.home, "credentials.yaml");
+    const canonicalHome = await realpath(host.home);
+    const credentials = join(canonicalHome, "credentials.yaml");
     assert.ok((await readFile(credentials)).length > 0);
     const patch = JSON.parse(
       await readFile(
         join(
-          host.home,
+          canonicalHome,
           "host-profile",
           "node_modules",
           "@metis",
@@ -247,11 +248,11 @@ test(
       ),
     );
     assert.equal(patch[0].config.path, credentials);
-    assert.equal(patch[1].config.root, join(host.home, "sessions"));
-    assert.equal(patch[2].config.root, join(host.home, "storages"));
-    assert.ok((await stat(join(host.home, "sessions"))).isDirectory());
-    assert.ok((await stat(join(host.home, "storages"))).isDirectory());
-    assert.ok((await stat(join(host.home, "cache"))).isDirectory());
+    assert.equal(patch[1].config.root, join(canonicalHome, "sessions"));
+    assert.equal(patch[2].config.root, join(canonicalHome, "storages"));
+    assert.ok((await stat(join(canonicalHome, "sessions"))).isDirectory());
+    assert.ok((await stat(join(canonicalHome, "storages"))).isDirectory());
+    assert.ok((await stat(join(canonicalHome, "cache"))).isDirectory());
   },
 );
 
