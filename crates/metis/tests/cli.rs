@@ -195,7 +195,11 @@ mod headless {
         };
 
         let connection_file = PathBuf::from(&ready);
-        assert_eq!(connection_file, home.join(CONNECTION_FILE_NAME));
+        assert_eq!(
+            fs::canonicalize(&connection_file).expect("canonical actual connection file"),
+            fs::canonicalize(home.join(CONNECTION_FILE_NAME))
+                .expect("canonical expected connection file"),
+        );
         let connection: serde_json::Value = serde_json::from_str(
             &fs::read_to_string(&connection_file).expect("read CLI connection file"),
         )
