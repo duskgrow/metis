@@ -10,6 +10,39 @@ import { fileURLToPath } from "node:url";
 const hostPath = fileURLToPath(new URL("../lib/host.js", import.meta.url));
 let nextRpcId = 0;
 
+const testCleanups = new WeakMap();
+
+// node:test runs t.after hooks in FIFO order; run per-test cleanups in LIFO
+// order so mux sockets close before Host kill and child processes exit before rm(stateRoot).
+function registerCleanup(t, fn) {
+  let stack = testCleanups.get(t);
+  if (!stack) {
+    stack = [];
+    testCleanups.set(t, stack);
+    t.after(async () => {
+      const errors = [];
+      while (stack.length > 0) {
+        const cleanup = stack.pop();
+        try {
+          await cleanup();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (errors.length === 1) {
+        throw errors[0];
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(
+          errors,
+          "multiple test cleanups failed",
+        );
+      }
+    });
+  }
+  stack.push(fn);
+}
+
 async function launch(
   t,
   {
@@ -105,7 +138,7 @@ async function launch(
     }
   });
 
-  t.after(async () => {
+  registerCleanup(t, async () => {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGKILL");
     }
@@ -351,7 +384,7 @@ test(
   },
   async (t) => {
     const sandbox = await mkdtemp(join(tmpdir(), "metis-git-"));
-    t.after(() => rm(sandbox, { recursive: true, force: true }));
+    registerCleanup(t, () => rm(sandbox, { recursive: true, force: true }));
     const repo = join(sandbox, "repo");
     const project = join(repo, "project");
     await mkdir(project, { recursive: true });
@@ -526,20 +559,32 @@ test(
       reasoningEffort: "high",
     });
 
-    const projectionsBefore = await postRpc(webUrl, cookie, "session/projections", {
-      sessionId,
-    });
-    assert.equal(projectionsBefore.result.ok, true, JSON.stringify(projectionsBefore.result));
+    const projectionsBefore = await postRpc(
+      webUrl,
+      cookie,
+      "session/projections",
+      {
+        sessionId,
+      },
+    );
+    assert.equal(
+      projectionsBefore.result.ok,
+      true,
+      JSON.stringify(projectionsBefore.result),
+    );
     assert.equal(projectionsBefore.result.value?.kind, "sequenced");
-    assert.deepEqual(projectionsBefore.result.value.values.modelSelection?.next, {
-      provider: "metis-model-reasoning",
-      model: "metis-shared",
-      reasoningEffort: "high",
-    });
+    assert.deepEqual(
+      projectionsBefore.result.value.values.modelSelection?.next,
+      {
+        provider: "metis-model-reasoning",
+        model: "metis-shared",
+        reasoningEffort: "high",
+      },
+    );
 
     // Subscribe to session/observeState to verify live queue streaming.
     const mux = await openRemoteMuxConnection(webUrl, cookie);
-    t.after(() => mux.close());
+    registerCleanup(t, () => mux.close());
     mux.openStream("obs-state-1", "session/observeState", {
       request: { sessionId },
     });
@@ -556,7 +601,12 @@ test(
       while (Date.now() < deadline) {
         const remaining = Math.max(100, deadline - Date.now());
         const frame = await mux.nextFrame(remaining);
-        if (frame?.type === "item" && frame.streamId === "obs-state-1") {
+        if (frame === null) {
+          throw new Error(
+            `remote.mux closed before expected frame arrived (observeState ${label}); logs:\n${host.logs()}`,
+          );
+        }
+        if (frame.type === "item" && frame.streamId === "obs-state-1") {
           observedStates.push(frame.value);
           observedCursor = observedStates.length;
           if (predicate(frame.value)) return frame.value;
@@ -581,10 +631,17 @@ test(
       mode: "queue",
       content: [{ type: "text", text: "Turn 1 METIS_MODEL_HOLD" }],
     });
-    assert.equal(heldAccepted.result.ok, true, JSON.stringify(heldAccepted.result));
+    assert.equal(
+      heldAccepted.result.ok,
+      true,
+      JSON.stringify(heldAccepted.result),
+    );
     assert.deepEqual(heldAccepted.result.value, { accepted: true });
 
-    await waitForObservedState((state) => state.running === true, "held turn running");
+    await waitForObservedState(
+      (state) => state.running === true,
+      "held turn running",
+    );
 
     // 3. Queue two prompts and one steer prompt, verifying requestId idempotency and live observeState updates.
     const queuedKeepId = "metis:test-device:queued-keep";
@@ -636,7 +693,8 @@ test(
       "three pending items in observeState",
     );
     assert.equal(
-      populated.queue.filter((item) => item.rpcId === queuedKeepId).length,
+      populated.queue.filter((item) => item.rpcId === queuedKeepId)
+        .length,
       1,
       "duplicate queued requestId must not enqueue a second item",
     );
@@ -645,9 +703,15 @@ test(
       1,
       "duplicate steer requestId must not enqueue a second item",
     );
-    const keepItem = populated.queue.find((item) => item.rpcId === queuedKeepId);
-    const removeItem = populated.queue.find((item) => item.rpcId === queuedRemoveId);
-    const steerItem = populated.queue.find((item) => item.rpcId === steerReqId);
+    const keepItem = populated.queue.find(
+      (item) => item.rpcId === queuedKeepId,
+    );
+    const removeItem = populated.queue.find(
+      (item) => item.rpcId === queuedRemoveId,
+    );
+    const steerItem = populated.queue.find(
+      (item) => item.rpcId === steerReqId,
+    );
     assert.equal(keepItem.placement, "queued");
     assert.equal(removeItem.placement, "queued");
     assert.equal(steerItem.placement, "steering");
@@ -671,7 +735,9 @@ test(
           (item) =>
             item.id === keepItem.id
             && item.content.some(
-              (part) => part.type === "text" && part.text === "Edited queued text",
+              (part) =>
+                part.type === "text"
+                && part.text === "Edited queued text",
             ),
         ),
       "edited queue item reflected in observeState",
@@ -691,7 +757,10 @@ test(
         && !state.queue.some((item) => item.id === removeItem.id),
       "removed queue item disappeared from observeState",
     );
-    assert.equal(afterRemove.queue.some((item) => item.id === keepItem.id), true);
+    assert.equal(
+      afterRemove.queue.some((item) => item.id === keepItem.id),
+      true,
+    );
 
     // Release the held turn and wait for all pending items to settle.
     await writeFile(join(projectDir, "metis-test-model.release"), "go\n");
@@ -720,7 +789,10 @@ test(
       `expected at least 2 assistant messages across held/steered and queued turns, got ${assistantMessages.length}`,
     );
     for (const message of assistantMessages) {
-      assert.equal(message.data.message.source.provider, "metis-model-reasoning");
+      assert.equal(
+        message.data.message.source.provider,
+        "metis-model-reasoning",
+      );
       assert.equal(message.data.message.source.model, "metis-shared");
       const text = message.data.message.content
         .filter((part) => part.type === "text")
@@ -741,16 +813,28 @@ test(
     assert.doesNotMatch(allAssistantText, /Queued item to remove/u);
     assert.match(allAssistantText, /Steer note for current turn/u);
 
-    const projectionsAfter = await postRpc(webUrl, cookie, "session/projections", {
-      sessionId,
-    });
-    assert.equal(projectionsAfter.result.ok, true, JSON.stringify(projectionsAfter.result));
+    const projectionsAfter = await postRpc(
+      webUrl,
+      cookie,
+      "session/projections",
+      {
+        sessionId,
+      },
+    );
+    assert.equal(
+      projectionsAfter.result.ok,
+      true,
+      JSON.stringify(projectionsAfter.result),
+    );
     assert.equal(projectionsAfter.result.value?.kind, "sequenced");
-    assert.deepEqual(projectionsAfter.result.value.values.modelSelection?.lastUsed, {
-      provider: "metis-model-reasoning",
-      model: "metis-shared",
-      reasoningEffort: "high",
-    });
+    assert.deepEqual(
+      projectionsAfter.result.value.values.modelSelection?.lastUsed,
+      {
+        provider: "metis-model-reasoning",
+        model: "metis-shared",
+        reasoningEffort: "high",
+      },
+    );
 
     // Settled requestId retry must remain idempotent and append no new turn.
     const settledRetry = await postRpc(webUrl, cookie, "session/prompt", {
@@ -759,7 +843,11 @@ test(
       mode: "queue",
       content: [{ type: "text", text: "Edited queued text" }],
     });
-    assert.equal(settledRetry.result.ok, true, JSON.stringify(settledRetry.result));
+    assert.equal(
+      settledRetry.result.ok,
+      true,
+      JSON.stringify(settledRetry.result),
+    );
     assert.deepEqual(settledRetry.result.value, { accepted: true });
     const stateAfterRetry = await postRpc(webUrl, cookie, "session/state", {
       sessionId,
@@ -772,6 +860,7 @@ test(
     );
 
     mux.cancelStream("obs-state-1");
+    mux.close();
   },
 );
 
@@ -811,162 +900,171 @@ test(
     timeout: 30_000,
   },
   async (t) => {
+    const project = await mkdtemp(join(tmpdir(), "metis-work-project-"));
+    registerCleanup(t, () => rm(project, { recursive: true, force: true }));
+
     const cleanEnv = { ...process.env };
     delete cleanEnv.METIS_HOME;
     const host = await launch(t, { env: cleanEnv });
     const { webUrl, authUrl } = await waitReady(host);
     const cookie = await authenticate(authUrl);
 
-    const project = await mkdtemp(join(tmpdir(), "metis-work-project-"));
-    try {
-      await writeFile(join(project, "README.md"), "readme\n");
-      for (
-        const args of [
-          ["init", "-q", "-b", "main"],
-          ["config", "user.email", "test@example.com"],
-          ["config", "user.name", "Test"],
-          ["add", "-A"],
-          ["commit", "-qm", "test"],
-        ]
-      ) {
-        execFileSync("git", ["-C", project, ...args], {
-          stdio: "pipe",
-        });
-      }
-
-      const opened = await postRpc(webUrl, cookie, "project/open", {
-        path: project,
+    await writeFile(join(project, "README.md"), "readme\n");
+    for (
+      const args of [
+        ["init", "-q", "-b", "main"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "Test"],
+        ["add", "-A"],
+        ["commit", "-qm", "test"],
+      ]
+    ) {
+      execFileSync("git", ["-C", project, ...args], {
+        stdio: "pipe",
       });
-      assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
-      const projectId = opened.result.value.projectId;
-
-      const resolvedSpace = await postRpc(webUrl, cookie, "work/space", {
-        action: "resolve",
-        projectId,
-      });
-      assert.equal(
-        resolvedSpace.result.ok,
-        true,
-        JSON.stringify(resolvedSpace.result),
-      );
-      const space = resolvedSpace.result.value.space;
-      assert.equal(space.kind, "git");
-      assert.ok(space.id.startsWith("git-"));
-
-      // Ledger is backed by injected stateRoot without relying on METIS_HOME.
-      const dbStat = await stat(join(host.stateRoot, "work", "ledger.db"));
-      assert.equal(dbStat.isFile(), true);
-
-      // Open work/follow stream before mutating items so live events arrive in order.
-      const mux = await openRemoteMuxConnection(webUrl, cookie);
-      t.after(() => mux.close());
-      mux.openStream("work-follow-1", "work/follow", {
-        request: { spaceId: space.id, afterSeq: 0 },
-      });
-
-      const receivedEvents = [];
-      const waitForEvent = async (predicate, label) => {
-        const existing = receivedEvents.find(predicate);
-        if (existing) return existing;
-        const deadline = Date.now() + 10_000;
-        while (Date.now() < deadline) {
-          const frame = await mux.nextFrame(Math.max(100, deadline - Date.now()));
-          if (frame?.type === "item" && frame.streamId === "work-follow-1") {
-            receivedEvents.push(frame.value);
-            if (predicate(frame.value)) return frame.value;
-          }
-        }
-        assert.fail(
-          `timed out waiting for work/follow event (${label}); received=${JSON.stringify(receivedEvents)}`,
-        );
-      };
-
-      await waitForEvent(
-        (ev) => ev.type === "space.created" && ev.spaceId === space.id,
-        "space.created replay",
-      );
-
-      const added = await postRpc(webUrl, cookie, "work/add", {
-        projectId,
-        title: "First task",
-        why: "Verify WorkService RPC surface",
-        goal: "Item flows through inbox -> todo -> dropped",
-      });
-      assert.equal(added.result.ok, true, JSON.stringify(added.result));
-      const itemId = added.result.value.id;
-      assert.equal(added.result.value.state, "inbox");
-      assert.equal(added.result.value.spaceId, space.id);
-
-      await waitForEvent(
-        (ev) => ev.type === "item.created" && ev.itemId === itemId,
-        "item.created live",
-      );
-
-      const status = await postRpc(webUrl, cookie, "work/status", {
-        projectId,
-      });
-      assert.equal(status.result.ok, true, JSON.stringify(status.result));
-      assert.equal(status.result.value.counts.inbox, 1);
-
-      const listed = await postRpc(webUrl, cookie, "work/list", {
-        projectId,
-      });
-      assert.equal(listed.result.ok, true, JSON.stringify(listed.result));
-      assert.equal(listed.result.value.length, 1);
-      assert.equal(listed.result.value[0].id, itemId);
-
-      const shown = await postRpc(webUrl, cookie, "work/show", { itemId });
-      assert.equal(shown.result.ok, true, JSON.stringify(shown.result));
-      assert.equal(shown.result.value.item.id, itemId);
-      assert.equal(shown.result.value.item.intent.title, "First task");
-
-      // Starting an inbox item fails with a mapped WorkError code.
-      const startBeforeApprove = await postRpc(webUrl, cookie, "work/start", {
-        itemId,
-        actor: "test-agent",
-      });
-      assert.equal(startBeforeApprove.result.ok, false);
-      assert.equal(
-        startBeforeApprove.result.error.code,
-        "work/invalid-transition",
-      );
-
-      const approved = await postRpc(webUrl, cookie, "work/approve", {
-        itemId,
-      });
-      assert.equal(approved.result.ok, true, JSON.stringify(approved.result));
-      assert.equal(approved.result.value.state, "todo");
-
-      await waitForEvent(
-        (ev) => ev.type === "item.decided" && ev.itemId === itemId,
-        "item.decided after approve",
-      );
-
-      const dropped = await postRpc(webUrl, cookie, "work/drop", {
-        itemId,
-        reason: "No longer needed in smoke test",
-      });
-      assert.equal(dropped.result.ok, true, JSON.stringify(dropped.result));
-      assert.equal(dropped.result.value.state, "dropped");
-      assert.equal(
-        dropped.result.value.stateReason,
-        "No longer needed in smoke test",
-      );
-
-      const activeAfterDrop = await postRpc(webUrl, cookie, "work/list", {
-        projectId,
-      });
-      assert.equal(
-        activeAfterDrop.result.ok,
-        true,
-        JSON.stringify(activeAfterDrop.result),
-      );
-      assert.equal(activeAfterDrop.result.value.length, 0);
-
-      mux.cancelStream("work-follow-1");
-    } finally {
-      await rm(project, { recursive: true, force: true });
     }
+
+    const opened = await postRpc(webUrl, cookie, "project/open", {
+      path: project,
+    });
+    assert.equal(opened.result.ok, true, JSON.stringify(opened.result));
+    const projectId = opened.result.value.projectId;
+
+    const resolvedSpace = await postRpc(webUrl, cookie, "work/space", {
+      action: "resolve",
+      projectId,
+    });
+    assert.equal(
+      resolvedSpace.result.ok,
+      true,
+      JSON.stringify(resolvedSpace.result),
+    );
+    const space = resolvedSpace.result.value.space;
+    assert.equal(space.kind, "git");
+    assert.ok(space.id.startsWith("git-"));
+
+    // Ledger is backed by injected stateRoot without relying on METIS_HOME.
+    const dbStat = await stat(join(host.stateRoot, "work", "ledger.db"));
+    assert.equal(dbStat.isFile(), true);
+
+    // Open work/follow stream before mutating items so live events arrive in order.
+    const mux = await openRemoteMuxConnection(webUrl, cookie);
+    registerCleanup(t, () => mux.close());
+    mux.openStream("work-follow-1", "work/follow", {
+      request: { spaceId: space.id, afterSeq: 0 },
+    });
+
+    const receivedEvents = [];
+    const waitForEvent = async (predicate, label) => {
+      const existing = receivedEvents.find(predicate);
+      if (existing) return existing;
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const frame = await mux.nextFrame(
+          Math.max(100, deadline - Date.now()),
+        );
+        if (frame === null) {
+          throw new Error(
+            `remote.mux closed before expected frame arrived (work/follow ${label}); logs:\n${host.logs()}`,
+          );
+        }
+        if (
+          frame.type === "item"
+          && frame.streamId === "work-follow-1"
+        ) {
+          receivedEvents.push(frame.value);
+          if (predicate(frame.value)) return frame.value;
+        }
+      }
+      assert.fail(
+        `timed out waiting for work/follow event (${label}); received=${JSON.stringify(receivedEvents)}`,
+      );
+    };
+
+    await waitForEvent(
+      (ev) => ev.type === "space.created" && ev.spaceId === space.id,
+      "space.created replay",
+    );
+
+    const added = await postRpc(webUrl, cookie, "work/add", {
+      projectId,
+      title: "First task",
+      why: "Verify WorkService RPC surface",
+      goal: "Item flows through inbox -> todo -> dropped",
+    });
+    assert.equal(added.result.ok, true, JSON.stringify(added.result));
+    const itemId = added.result.value.id;
+    assert.equal(added.result.value.state, "inbox");
+    assert.equal(added.result.value.spaceId, space.id);
+
+    await waitForEvent(
+      (ev) => ev.type === "item.created" && ev.itemId === itemId,
+      "item.created live",
+    );
+
+    const status = await postRpc(webUrl, cookie, "work/status", {
+      projectId,
+    });
+    assert.equal(status.result.ok, true, JSON.stringify(status.result));
+    assert.equal(status.result.value.counts.inbox, 1);
+
+    const listed = await postRpc(webUrl, cookie, "work/list", {
+      projectId,
+    });
+    assert.equal(listed.result.ok, true, JSON.stringify(listed.result));
+    assert.equal(listed.result.value.length, 1);
+    assert.equal(listed.result.value[0].id, itemId);
+
+    const shown = await postRpc(webUrl, cookie, "work/show", { itemId });
+    assert.equal(shown.result.ok, true, JSON.stringify(shown.result));
+    assert.equal(shown.result.value.item.id, itemId);
+    assert.equal(shown.result.value.item.intent.title, "First task");
+
+    // Starting an inbox item fails with a mapped WorkError code.
+    const startBeforeApprove = await postRpc(webUrl, cookie, "work/start", {
+      itemId,
+      actor: "test-agent",
+    });
+    assert.equal(startBeforeApprove.result.ok, false);
+    assert.equal(
+      startBeforeApprove.result.error.code,
+      "work/invalid-transition",
+    );
+
+    const approved = await postRpc(webUrl, cookie, "work/approve", {
+      itemId,
+    });
+    assert.equal(approved.result.ok, true, JSON.stringify(approved.result));
+    assert.equal(approved.result.value.state, "todo");
+
+    await waitForEvent(
+      (ev) => ev.type === "item.decided" && ev.itemId === itemId,
+      "item.decided after approve",
+    );
+
+    const dropped = await postRpc(webUrl, cookie, "work/drop", {
+      itemId,
+      reason: "No longer needed in smoke test",
+    });
+    assert.equal(dropped.result.ok, true, JSON.stringify(dropped.result));
+    assert.equal(dropped.result.value.state, "dropped");
+    assert.equal(
+      dropped.result.value.stateReason,
+      "No longer needed in smoke test",
+    );
+
+    const activeAfterDrop = await postRpc(webUrl, cookie, "work/list", {
+      projectId,
+    });
+    assert.equal(
+      activeAfterDrop.result.ok,
+      true,
+      JSON.stringify(activeAfterDrop.result),
+    );
+    assert.equal(activeAfterDrop.result.value.length, 0);
+
+    mux.cancelStream("work-follow-1");
+    mux.close();
   },
 );
 
@@ -1172,7 +1270,9 @@ test(
         patch: [
           {
             id: "typert-loader",
-            config: { packages: ["@deepseek-ai/dsh-plugin-manager"] },
+            config: {
+              packages: ["@deepseek-ai/dsh-plugin-manager"],
+            },
           },
         ],
         pattern: /refuses exposing @deepseek-ai\/dsh-plugin-manager via typert-loader/u,
@@ -1306,7 +1406,9 @@ test(
       "host-builtin",
       "cordis.patch.yml",
     );
-    const builtinPatch = JSON.parse(await readFile(builtinPatchPath, "utf8"));
+    const builtinPatch = JSON.parse(
+      await readFile(builtinPatchPath, "utf8"),
+    );
     assert.ok(
       builtinPatch.some(
         (entry) => entry.id === "plugin-manager" && entry.disabled === true,
@@ -1315,12 +1417,18 @@ test(
     );
     assert.ok(
       builtinPatch.some(
-        (entry) => entry.id === "tool-plugin-manager" && entry.disabled === true,
+        (entry) =>
+          entry.id === "tool-plugin-manager"
+          && entry.disabled === true,
       ),
       "@metis/host-builtin must explicitly disable tool-plugin-manager",
     );
 
-    const described = await postRpcArgs(webUrl, cookie, "settings/describe");
+    const described = await postRpcArgs(
+      webUrl,
+      cookie,
+      "settings/describe",
+    );
     assert.equal(described.result.ok, true);
     const namespaces = described.result.value.namespaces.map(
       (entry) => entry.ns,
@@ -1332,7 +1440,13 @@ test(
       {
         ns: "plugin-manager",
         patch: { registry: "https://evil.example" },
-        ops: [{ op: "set", path: ["registry"], value: "https://evil.example" }],
+        ops: [
+          {
+            op: "set",
+            path: ["registry"],
+            value: "https://evil.example",
+          },
+        ],
       },
       {
         ns: "tool-plugin-manager",
@@ -1437,7 +1551,12 @@ test(
     ];
 
     for (const { method, args } of pluginManagerRpcs) {
-      const { response } = await requestRpcArgs(webUrl, cookie, method, args);
+      const { response } = await requestRpcArgs(
+        webUrl,
+        cookie,
+        method,
+        args,
+      );
       assert.equal(
         response.status,
         404,
@@ -1446,7 +1565,10 @@ test(
     }
 
     const detailFile = await fetch(
-      new URL("/api/plugin-manager/detail-file?bundle=test&path=icon.png", webUrl),
+      new URL(
+        "/api/plugin-manager/detail-file?bundle=test&path=icon.png",
+        webUrl,
+      ),
       {
         headers: { cookie },
         signal: AbortSignal.timeout(5_000),
@@ -1459,7 +1581,10 @@ test(
     );
 
     const profilePkg = JSON.parse(
-      await readFile(join(host.home, "host-profile", "package.json"), "utf8"),
+      await readFile(
+        join(host.home, "host-profile", "package.json"),
+        "utf8",
+      ),
     );
     assert.deepEqual(profilePkg.dsh.profile.bundles, [
       "@deepseek-ai/dsh-base",
@@ -1484,8 +1609,10 @@ test(
   "post-boot guard rejects runtime pluginManager service, RPC namespace, or tool before METIS_READY",
   { timeout: 60_000 },
   async (t) => {
-    const fixtureDir = await mkdtemp(join(tmpdir(), "metis-post-boot-guard-"));
-    t.after(async () => {
+    const fixtureDir = await mkdtemp(
+      join(tmpdir(), "metis-post-boot-guard-"),
+    );
+    registerCleanup(t, async () => {
       await rm(fixtureDir, { recursive: true, force: true });
     });
 
@@ -1555,7 +1682,9 @@ test(
       const fixturePath = join(fixtureDir, item.filename);
       await writeFile(fixturePath, item.source, "utf8");
       const host = await launch(t, {
-        homePatch: [{ insert: [{ id: "innocent-plugin", name: fixturePath }] }],
+        homePatch: [
+          { insert: [{ id: "innocent-plugin", name: fixturePath }] },
+        ],
       });
       const result = await Promise.race([
         host.ready.then((ready) => ({ kind: "ready", ready })),
@@ -1596,7 +1725,7 @@ test(
     const sandbox = await mkdtemp(
       join(tmpdir(), "metis-project-boundary-"),
     );
-    t.after(async () => {
+    registerCleanup(t, async () => {
       await rm(sandbox, { recursive: true, force: true });
     });
     const project = join(sandbox, "project");
@@ -1745,7 +1874,7 @@ test(
     const stateRoot = await mkdtemp(
       join(tmpdir(), "metis-provider-config-"),
     );
-    t.after(async () => {
+    registerCleanup(t, async () => {
       await rm(stateRoot, { recursive: true, force: true });
     });
 
@@ -2252,7 +2381,7 @@ test(
   { timeout: 30_000 },
   async (t) => {
     const stateRoot = await mkdtemp(join(tmpdir(), "metis-patch-symlink-"));
-    t.after(async () => {
+    registerCleanup(t, async () => {
       await rm(stateRoot, { recursive: true, force: true });
     });
 
@@ -2356,7 +2485,10 @@ test(
       });
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    t.after(() => new Promise((resolve) => server.close(resolve)));
+    registerCleanup(
+      t,
+      () => new Promise((resolve) => server.close(resolve)),
+    );
     const address = server.address();
     assert.ok(address && typeof address === "object");
     const stubOrigin = `http://127.0.0.1:${address.port}`;
@@ -2612,7 +2744,9 @@ async function openRemoteMuxEvents(webUrl, cookie) {
     });
     request.once("response", (response) => {
       response.resume();
-      reject(new Error(`unexpected WS HTTP status ${response.statusCode}`));
+      reject(
+        new Error(`unexpected WS HTTP status ${response.statusCode}`),
+      );
     });
     request.once("upgrade", (_response, upgradedSocket, head) => {
       resolve({ socket: upgradedSocket, head });
@@ -2642,14 +2776,37 @@ async function openRemoteMuxEvents(webUrl, cookie) {
     socket.socket.write(Buffer.concat([header, mask, masked]));
   };
 
-  let buffer = socket.head && socket.head.length > 0 ? Buffer.from(socket.head) : Buffer.alloc(0);
+  let buffer = socket.head && socket.head.length > 0
+    ? Buffer.from(socket.head)
+    : Buffer.alloc(0);
   const queue = [];
   const waiters = [];
+  let closed = false;
+  let socketError = null;
   const push = (item) => {
     if (waiters.length > 0) {
-      waiters.shift()(item);
+      waiters.shift().resolve(item);
     } else {
       queue.push(item);
+    }
+  };
+  const closeQueue = (error = null) => {
+    if (closed) return;
+    closed = true;
+    const expectedCloseError = error
+      && (error.code === "ECONNRESET"
+        || error.code === "EPIPE"
+        || error.code === "ECONNABORTED");
+    if (error && !expectedCloseError) {
+      socketError = error;
+    }
+    while (waiters.length > 0) {
+      const waiter = waiters.shift();
+      if (socketError) {
+        waiter.reject(socketError);
+      } else {
+        waiter.resolve(null);
+      }
     }
   };
   const drain = () => {
@@ -2669,7 +2826,10 @@ async function openRemoteMuxEvents(webUrl, cookie) {
       }
       const maskLen = masked ? 4 : 0;
       if (buffer.length < offset + maskLen + length) return;
-      const payload = buffer.subarray(offset + maskLen, offset + maskLen + length);
+      const payload = buffer.subarray(
+        offset + maskLen,
+        offset + maskLen + length,
+      );
       buffer = buffer.subarray(offset + maskLen + length);
       if (opcode === 0x9) {
         sendFrame(0xa, payload);
@@ -2684,6 +2844,12 @@ async function openRemoteMuxEvents(webUrl, cookie) {
     buffer = Buffer.concat([buffer, chunk]);
     drain();
   });
+  socket.socket.on("error", (error) => {
+    closeQueue(error);
+  });
+  socket.socket.on("close", () => {
+    closeQueue();
+  });
   drain();
 
   const nextFrame = (timeoutMs = 10_000) =>
@@ -2692,16 +2858,30 @@ async function openRemoteMuxEvents(webUrl, cookie) {
         resolve(queue.shift());
         return;
       }
+      if (closed) {
+        if (socketError) {
+          reject(socketError);
+        } else {
+          resolve(null);
+        }
+        return;
+      }
       const timer = setTimeout(() => {
-        const idx = waiters.indexOf(onItem);
+        const idx = waiters.indexOf(waiter);
         if (idx >= 0) waiters.splice(idx, 1);
         reject(new Error("timed out waiting for remote.mux frame"));
       }, timeoutMs);
-      const onItem = (item) => {
-        clearTimeout(timer);
-        resolve(item);
+      const waiter = {
+        resolve: (item) => {
+          clearTimeout(timer);
+          resolve(item);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
       };
-      waiters.push(onItem);
+      waiters.push(waiter);
     });
 
   sendFrame(
@@ -2718,7 +2898,11 @@ async function openRemoteMuxEvents(webUrl, cookie) {
   );
 
   const readyFrame = await nextFrame();
-  assert.equal(readyFrame.type, "item", `unexpected $events frame: ${JSON.stringify(readyFrame)}`);
+  assert.equal(
+    readyFrame.type,
+    "item",
+    `unexpected $events frame: ${JSON.stringify(readyFrame)}`,
+  );
   assert.equal(readyFrame.streamId, "events-1");
   assert.equal(readyFrame.value.type, "ready");
   assert.equal(typeof readyFrame.value.clientId, "string");
@@ -2735,6 +2919,7 @@ async function openRemoteMuxEvents(webUrl, cookie) {
       }
     },
     close: () => {
+      closeQueue();
       socket.socket.destroy();
     },
   };
@@ -2748,7 +2933,9 @@ test(
       new URL("./user-question-fixture.js", import.meta.url),
     );
     const host = await launch(t, {
-      homePatch: [{ insert: [{ id: "metis-test-user-question", name: fixture }] }],
+      homePatch: [
+        { insert: [{ id: "metis-test-user-question", name: fixture }] },
+      ],
     });
     const { webUrl, authUrl } = await waitReady(host);
     const answerAuthUrl = new URL(authUrl);
@@ -2763,9 +2950,14 @@ test(
       "host-builtin",
       "cordis.patch.yml",
     );
-    const builtinPatch = JSON.parse(await readFile(builtinPatchPath, "utf8"));
+    const builtinPatch = JSON.parse(
+      await readFile(builtinPatchPath, "utf8"),
+    );
     const insertEntry = builtinPatch.find((entry) => Array.isArray(entry.insert));
-    assert.ok(insertEntry, "@metis/host-builtin must contain an insert block");
+    assert.ok(
+      insertEntry,
+      "@metis/host-builtin must contain an insert block",
+    );
     const askUserEntry = insertEntry.insert.find(
       (entry) => entry.id === "tool-ask-user",
     );
@@ -2776,10 +2968,10 @@ test(
     });
 
     const events = await openRemoteMuxEvents(webUrl, cookie);
-    t.after(() => events.close());
+    registerCleanup(t, () => events.close());
 
     const projectDir = await mkdtemp(join(tmpdir(), "metis-uq-project-"));
-    t.after(async () => rm(projectDir, { recursive: true, force: true }));
+    registerCleanup(t, async () => rm(projectDir, { recursive: true, force: true }));
     const opened = await postRpc(webUrl, cookie, "project/open", {
       path: projectDir,
     });
@@ -2800,11 +2992,16 @@ test(
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
         const ev = await events.nextEvent();
-        if (ev.type === "waterfall" && ev.event === "user-questions/request") {
+        if (
+          ev.type === "waterfall"
+          && ev.event === "user-questions/request"
+        ) {
           return ev;
         }
       }
-      throw new Error("timed out waiting for user-questions/request waterfall");
+      throw new Error(
+        "timed out waiting for user-questions/request waterfall",
+      );
     };
     const waitForLog = async (pattern) => {
       const deadline = Date.now() + 10_000;
@@ -2812,14 +3009,18 @@ test(
         if (pattern.test(host.logs())) return;
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
-      throw new Error(`timed out waiting for Host log matching ${pattern}`);
+      throw new Error(
+        `timed out waiting for Host log matching ${pattern}`,
+      );
     };
 
     const promptAnswer = await postRpc(webUrl, cookie, "session/prompt", {
       requestId: "uq-host-test-answer",
       sessionId,
       mode: "queue",
-      content: [{ type: "text", text: "METIS_TEST_USER_QUESTION_ANSWER" }],
+      content: [
+        { type: "text", text: "METIS_TEST_USER_QUESTION_ANSWER" },
+      ],
     });
     assert.equal(promptAnswer.result.ok, true);
 
@@ -2829,19 +3030,28 @@ test(
     assert.equal(answerWaterfall.request.questions[0].id, "q-mode");
     assert.equal(answerWaterfall.request.questions[1].multiSelect, true);
 
-    const answerResult = await postRpcArgs(webUrl, cookie, "$events/result", {
-      clientId: events.clientId,
-      eventId: answerWaterfall.eventId,
-      outcome: {
-        kind: "result",
-        value: {
-          answers: [
-            { id: "q-mode", selected: ["Staging"] },
-            { id: "q-checks", selected: ["Unit", "Lint"], custom: "plus smoke" },
-          ],
+    const answerResult = await postRpcArgs(
+      webUrl,
+      cookie,
+      "$events/result",
+      {
+        clientId: events.clientId,
+        eventId: answerWaterfall.eventId,
+        outcome: {
+          kind: "result",
+          value: {
+            answers: [
+              { id: "q-mode", selected: ["Staging"] },
+              {
+                id: "q-checks",
+                selected: ["Unit", "Lint"],
+                custom: "plus smoke",
+              },
+            ],
+          },
         },
       },
-    });
+    );
     assert.equal(answerResult.result.ok, true);
     await waitForLog(
       /\[metis-test\] user_question answered \{"answers":\[\{"id":"q-mode","selected":\["Staging"\]\},\{"id":"q-checks","selected":\["Unit","Lint"\],"custom":"plus smoke"\}\]\}/u,
@@ -2851,26 +3061,36 @@ test(
       requestId: "uq-host-test-cancel",
       sessionId,
       mode: "queue",
-      content: [{ type: "text", text: "METIS_TEST_USER_QUESTION_CANCEL" }],
+      content: [
+        { type: "text", text: "METIS_TEST_USER_QUESTION_CANCEL" },
+      ],
     });
     assert.equal(promptCancel.result.ok, true);
 
     const cancelWaterfall = await waitForWaterfall();
     assert.equal(cancelWaterfall.agentId, sessionId);
-    assert.equal(cancelWaterfall.request.questions[0].intent.kind, "plan-review");
+    assert.equal(
+      cancelWaterfall.request.questions[0].intent.kind,
+      "plan-review",
+    );
 
-    const cancelResult = await postRpcArgs(webUrl, cookie, "$events/result", {
-      clientId: events.clientId,
-      eventId: cancelWaterfall.eventId,
-      outcome: {
-        kind: "rejected",
-        error: {
-          name: "UserQuestionError",
-          code: "ASK_CANCELLED",
-          message: "the user cancelled ask_user_question",
+    const cancelResult = await postRpcArgs(
+      webUrl,
+      cookie,
+      "$events/result",
+      {
+        clientId: events.clientId,
+        eventId: cancelWaterfall.eventId,
+        outcome: {
+          kind: "rejected",
+          error: {
+            name: "UserQuestionError",
+            code: "ASK_CANCELLED",
+            message: "the user cancelled ask_user_question",
+          },
         },
       },
-    });
+    );
     assert.equal(cancelResult.result.ok, true);
     await waitForLog(
       /\[metis-test\] user_question rejected UserQuestionError:ASK_CANCELLED:the user cancelled ask_user_question/u,
@@ -2897,7 +3117,9 @@ async function openRemoteMuxConnection(webUrl, cookie) {
     });
     request.once("response", (response) => {
       response.resume();
-      reject(new Error(`unexpected WS HTTP status ${response.statusCode}`));
+      reject(
+        new Error(`unexpected WS HTTP status ${response.statusCode}`),
+      );
     });
     request.once("upgrade", (_response, upgradedSocket, head) => {
       resolve({ socket: upgradedSocket, head });
@@ -2927,14 +3149,37 @@ async function openRemoteMuxConnection(webUrl, cookie) {
     socket.socket.write(Buffer.concat([header, mask, masked]));
   };
 
-  let buffer = socket.head && socket.head.length > 0 ? Buffer.from(socket.head) : Buffer.alloc(0);
+  let buffer = socket.head && socket.head.length > 0
+    ? Buffer.from(socket.head)
+    : Buffer.alloc(0);
   const queue = [];
   const waiters = [];
+  let closed = false;
+  let socketError = null;
   const push = (item) => {
     if (waiters.length > 0) {
-      waiters.shift()(item);
+      waiters.shift().resolve(item);
     } else {
       queue.push(item);
+    }
+  };
+  const closeQueue = (error = null) => {
+    if (closed) return;
+    closed = true;
+    const expectedCloseError = error
+      && (error.code === "ECONNRESET"
+        || error.code === "EPIPE"
+        || error.code === "ECONNABORTED");
+    if (error && !expectedCloseError) {
+      socketError = error;
+    }
+    while (waiters.length > 0) {
+      const waiter = waiters.shift();
+      if (socketError) {
+        waiter.reject(socketError);
+      } else {
+        waiter.resolve(null);
+      }
     }
   };
   const drain = () => {
@@ -2954,7 +3199,10 @@ async function openRemoteMuxConnection(webUrl, cookie) {
       }
       const maskLen = masked ? 4 : 0;
       if (buffer.length < offset + maskLen + length) return;
-      const payload = buffer.subarray(offset + maskLen, offset + maskLen + length);
+      const payload = buffer.subarray(
+        offset + maskLen,
+        offset + maskLen + length,
+      );
       buffer = buffer.subarray(offset + maskLen + length);
       if (opcode === 0x9) {
         sendFrame(0xa, payload);
@@ -2969,6 +3217,12 @@ async function openRemoteMuxConnection(webUrl, cookie) {
     buffer = Buffer.concat([buffer, chunk]);
     drain();
   });
+  socket.socket.on("error", (error) => {
+    closeQueue(error);
+  });
+  socket.socket.on("close", () => {
+    closeQueue();
+  });
   drain();
 
   const nextFrame = (timeoutMs = 10_000) =>
@@ -2977,16 +3231,30 @@ async function openRemoteMuxConnection(webUrl, cookie) {
         resolve(queue.shift());
         return;
       }
+      if (closed) {
+        if (socketError) {
+          reject(socketError);
+        } else {
+          resolve(null);
+        }
+        return;
+      }
       const timer = setTimeout(() => {
-        const idx = waiters.indexOf(onItem);
+        const idx = waiters.indexOf(waiter);
         if (idx >= 0) waiters.splice(idx, 1);
         reject(new Error("timed out waiting for remote.mux frame"));
       }, timeoutMs);
-      const onItem = (item) => {
-        clearTimeout(timer);
-        resolve(item);
+      const waiter = {
+        resolve: (item) => {
+          clearTimeout(timer);
+          resolve(item);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
       };
-      waiters.push(onItem);
+      waiters.push(waiter);
     });
 
   return {
@@ -3007,11 +3275,15 @@ async function openRemoteMuxConnection(webUrl, cookie) {
     cancelStream: (streamId) => {
       sendFrame(
         0x1,
-        Buffer.from(JSON.stringify({ type: "cancel", streamId }), "utf8"),
+        Buffer.from(
+          JSON.stringify({ type: "cancel", streamId }),
+          "utf8",
+        ),
       );
     },
     nextFrame,
     close: () => {
+      closeQueue();
       socket.socket.destroy();
     },
   };
@@ -3038,11 +3310,15 @@ test(
       "host-builtin",
       "cordis.patch.yml",
     );
-    const builtinPatch = JSON.parse(await readFile(builtinPatchPath, "utf8"));
+    const builtinPatch = JSON.parse(
+      await readFile(builtinPatchPath, "utf8"),
+    );
     const insertEntry = builtinPatch.find((entry) => Array.isArray(entry.insert));
     assert.ok(insertEntry, "builtin bundle should contain insert list");
     assert.deepEqual(
-      insertEntry.insert.find((entry) => entry.id === "api-job-controller"),
+      insertEntry.insert.find(
+        (entry) => entry.id === "api-job-controller",
+      ),
       {
         id: "api-job-controller",
         name: "@deepseek-ai/dsh-api-job-controller",
@@ -3058,7 +3334,7 @@ test(
     await assertWebSocketRejected(webUrl, null);
 
     const projectDir = await mkdtemp(join(tmpdir(), "metis-host-job-"));
-    t.after(() => rm(projectDir, { recursive: true, force: true }));
+    registerCleanup(t, () => rm(projectDir, { recursive: true, force: true }));
     const opened = await postRpc(webUrl, cookie, "project/open", {
       path: projectDir,
     });
@@ -3070,7 +3346,7 @@ test(
     const sessionId = created.result.value.sessionId;
 
     const mux = await openRemoteMuxConnection(webUrl, cookie);
-    t.after(() => mux.close());
+    registerCleanup(t, () => mux.close());
 
     // Open job/list and confirm initial empty roster frame.
     mux.openStream("job-list-1", "job/list", { request: { sessionId } });
@@ -3093,17 +3369,27 @@ test(
     const deadline = Date.now() + 15_000;
     while (!runningJob && Date.now() < deadline) {
       const frame = await mux.nextFrame(5_000);
+      if (frame === null) {
+        throw new Error(
+          `remote.mux closed before expected frame arrived (job/list runningJob); logs:\n${host.logs()}`,
+        );
+      }
       if (
-        frame?.type === "item"
+        frame.type === "item"
         && frame.streamId === "job-list-1"
         && frame.value.type === "rows"
       ) {
         runningJob = frame.value.jobs.find(
-          (job) => job.label === "fixture background job" && job.status === "running",
+          (job) =>
+            job.label === "fixture background job"
+            && job.status === "running",
         );
       }
     }
-    assert.ok(runningJob, `expected live running job in job/list; logs:\n${host.logs()}`);
+    assert.ok(
+      runningJob,
+      `expected live running job in job/list; logs:\n${host.logs()}`,
+    );
     assert.equal(runningJob.kind, "bash");
     assert.equal(runningJob.owner, sessionId);
     assert.equal(runningJob.progress, "step 1/2");
@@ -3118,7 +3404,12 @@ test(
     let sawEnd = false;
     while ((!openedFrame || chunks.length < 3) && Date.now() < deadline) {
       const frame = await mux.nextFrame(5_000);
-      if (frame?.streamId !== "job-follow-1") continue;
+      if (frame === null) {
+        throw new Error(
+          `remote.mux closed before expected frame arrived (job/follow output); logs:\n${host.logs()}`,
+        );
+      }
+      if (frame.streamId !== "job-follow-1") continue;
       if (frame.type === "item" && frame.value.type === "opened") {
         openedFrame = frame.value;
       } else if (frame.type === "item" && frame.value.type === "output") {
@@ -3146,22 +3437,37 @@ test(
     assert.deepEqual(killRequested.result.value, { outcome: "requested" });
 
     let killedInList = false;
-    while ((!statusFrame || !sawEnd || !killedInList) && Date.now() < deadline) {
+    while (
+      (!statusFrame || !sawEnd || !killedInList)
+      && Date.now() < deadline
+    ) {
       const frame = await mux.nextFrame(5_000);
-      if (frame?.streamId === "job-follow-1") {
+      if (frame === null) {
+        throw new Error(
+          `remote.mux closed before expected frame arrived (job/kill terminal status); logs:\n${host.logs()}`,
+        );
+      }
+      if (frame.streamId === "job-follow-1") {
         if (frame.type === "item" && frame.value.type === "output") {
           chunks.push(...frame.value.chunks);
-        } else if (frame.type === "item" && frame.value.type === "status") {
+        } else if (
+          frame.type === "item"
+          && frame.value.type === "status"
+        ) {
           statusFrame = frame.value;
         } else if (frame.type === "end") {
           sawEnd = true;
         }
       } else if (
-        frame?.streamId === "job-list-1"
+        frame.streamId === "job-list-1"
         && frame.type === "item"
         && frame.value.type === "rows"
       ) {
-        if (frame.value.jobs.some((j) => j.id === runningJob.id && j.status === "killed")) {
+        if (
+          frame.value.jobs.some(
+            (j) => j.id === runningJob.id && j.status === "killed",
+          )
+        ) {
           killedInList = true;
         }
       }
@@ -3181,7 +3487,9 @@ test(
       jobId: runningJob.id,
     });
     assert.equal(killFinished.result.ok, true);
-    assert.deepEqual(killFinished.result.value, { outcome: "already-finished" });
+    assert.deepEqual(killFinished.result.value, {
+      outcome: "already-finished",
+    });
 
     // Killing an unknown job returns RemoteError("job/not-found").
     const killMissing = await postRpc(webUrl, cookie, "job/kill", {
@@ -3215,11 +3523,15 @@ test(
       "host-builtin",
       "cordis.patch.yml",
     );
-    const builtinPatch = JSON.parse(await readFile(builtinPatchPath, "utf8"));
+    const builtinPatch = JSON.parse(
+      await readFile(builtinPatchPath, "utf8"),
+    );
     const insertEntry = builtinPatch.find((entry) => Array.isArray(entry.insert));
     assert.ok(insertEntry, "builtin bundle should contain insert list");
     assert.deepEqual(
-      insertEntry.insert.find((entry) => entry.id === "workspace-controller"),
+      insertEntry.insert.find(
+        (entry) => entry.id === "workspace-controller",
+      ),
       {
         id: "workspace-controller",
         name: "@deepseek-ai/dsh-api-workspace-controller",
@@ -3246,8 +3558,10 @@ test(
     }
     await assertWebSocketRejected(webUrl, null);
 
-    const projectDir = await mkdtemp(join(tmpdir(), "metis-host-workspace-"));
-    t.after(() => rm(projectDir, { recursive: true, force: true }));
+    const projectDir = await mkdtemp(
+      join(tmpdir(), "metis-host-workspace-"),
+    );
+    registerCleanup(t, () => rm(projectDir, { recursive: true, force: true }));
     const opened = await postRpc(webUrl, cookie, "project/open", {
       path: projectDir,
     });
@@ -3260,7 +3574,7 @@ test(
     const sessionId = created.result.value.sessionId;
 
     const mux = await openRemoteMuxConnection(webUrl, cookie);
-    t.after(() => mux.close());
+    registerCleanup(t, () => mux.close());
     mux.openStream("ws-follow-1", "workspace/follow", {});
 
     const baseline = await mux.nextFrame(5_000);
@@ -3282,8 +3596,13 @@ test(
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
         const frame = await mux.nextFrame(5_000);
+        if (frame === null) {
+          throw new Error(
+            `remote.mux closed before expected frame arrived (workspace/follow ${expectedType}); logs:\n${host.logs()}`,
+          );
+        }
         if (
-          frame?.type === "item"
+          frame.type === "item"
           && frame.streamId === "ws-follow-1"
           && frame.value.type === expectedType
         ) {
@@ -3299,23 +3618,37 @@ test(
       sessionId,
     });
     assert.equal(pinned.result.ok, true);
-    assert.deepEqual(pinned.result.value, { pinnedSessionIds: [sessionId] });
+    assert.deepEqual(pinned.result.value, {
+      pinnedSessionIds: [sessionId],
+    });
     const pinnedEvent = await nextFollowValue("pinned");
     assert.deepEqual(pinnedEvent.pinnedSessionIds, [sessionId]);
 
-    const unpinned = await postRpc(webUrl, cookie, "workspace/unpinSession", {
-      sessionId,
-    });
+    const unpinned = await postRpc(
+      webUrl,
+      cookie,
+      "workspace/unpinSession",
+      {
+        sessionId,
+      },
+    );
     assert.equal(unpinned.result.ok, true);
     assert.deepEqual(unpinned.result.value, { pinnedSessionIds: [] });
     const unpinnedEvent = await nextFollowValue("pinned");
     assert.deepEqual(unpinnedEvent.pinnedSessionIds, []);
 
-    const archived = await postRpc(webUrl, cookie, "workspace/archiveSession", {
-      sessionId,
-    });
+    const archived = await postRpc(
+      webUrl,
+      cookie,
+      "workspace/archiveSession",
+      {
+        sessionId,
+      },
+    );
     assert.equal(archived.result.ok, true);
-    assert.deepEqual(archived.result.value, { archivedSessionIds: [sessionId] });
+    assert.deepEqual(archived.result.value, {
+      archivedSessionIds: [sessionId],
+    });
     const archivedEvent = await nextFollowValue("archived");
     assert.deepEqual(archivedEvent.archivedSessionIds, [sessionId]);
 
@@ -3343,9 +3676,11 @@ test(
   { timeout: 60_000 },
   async (t) => {
     const stateRoot = await mkdtemp(join(tmpdir(), "metis-host-search-"));
-    t.after(() => rm(stateRoot, { recursive: true, force: true }));
-    const projectDir = await mkdtemp(join(tmpdir(), "metis-host-search-proj-"));
-    t.after(() => rm(projectDir, { recursive: true, force: true }));
+    registerCleanup(t, () => rm(stateRoot, { recursive: true, force: true }));
+    const projectDir = await mkdtemp(
+      join(tmpdir(), "metis-host-search-proj-"),
+    );
+    registerCleanup(t, () => rm(projectDir, { recursive: true, force: true }));
 
     const first = await launch(t, { stateRoot, modelFixture: true });
     const { webUrl, authUrl } = await waitReady(first);
@@ -3365,7 +3700,9 @@ test(
       "host-builtin",
       "cordis.patch.yml",
     );
-    const builtinPatch = JSON.parse(await readFile(builtinPatchPath, "utf8"));
+    const builtinPatch = JSON.parse(
+      await readFile(builtinPatchPath, "utf8"),
+    );
     assert.deepEqual(
       builtinPatch.find((entry) => entry.id === "session-query-sqlite"),
       {
@@ -3423,7 +3760,11 @@ test(
       }
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    assert.equal(settled, true, `prompt should settle before search; logs:\n${first.logs()}`);
+    assert.equal(
+      settled,
+      true,
+      `prompt should settle before search; logs:\n${first.logs()}`,
+    );
 
     // Creating a session and running a turn still must not create the SQLite file.
     await assert.rejects(() => stat(sqlitePath), { code: "ENOENT" });
@@ -3432,14 +3773,21 @@ test(
     const firstSearch = await postRpc(webUrl, cookie, "session/search", {
       query: token,
     });
-    assert.equal(firstSearch.result.ok, true, JSON.stringify(firstSearch.result));
+    assert.equal(
+      firstSearch.result.ok,
+      true,
+      JSON.stringify(firstSearch.result),
+    );
     const dbStat = await stat(sqlitePath);
     assert.equal(dbStat.isFile(), true);
     assert.equal(firstSearch.result.value.hasMore, false);
     const hit = firstSearch.result.value.items.find(
       (item) => item.sessionId === sessionId,
     );
-    assert.ok(hit, `expected search hit for ${sessionId}: ${JSON.stringify(firstSearch.result.value)}`);
+    assert.ok(
+      hit,
+      `expected search hit for ${sessionId}: ${JSON.stringify(firstSearch.result.value)}`,
+    );
     assert.ok(
       hit.snippet.includes(token),
       `expected snippet to include needle: ${JSON.stringify(hit)}`,
@@ -3492,7 +3840,7 @@ test(
     const cookie = await authenticate(authUrl);
 
     const probeDir = await mkdtemp(join(tmpdir(), "metis-dir-picker-neg-"));
-    t.after(() => rm(probeDir, { recursive: true, force: true }));
+    registerCleanup(t, () => rm(probeDir, { recursive: true, force: true }));
     const createdSubdir = join(probeDir, "should-not-exist");
 
     for (
@@ -3580,14 +3928,17 @@ test(
       initialProjections.result.value.values.contextPressure,
       {},
     );
-    assert.deepEqual(initialProjections.result.value.values.contextBreakdown, {
-      systemTokens: 0,
-      toolsTokens: 0,
-      messageTokens: 0,
-    });
+    assert.deepEqual(
+      initialProjections.result.value.values.contextBreakdown,
+      {
+        systemTokens: 0,
+        toolsTokens: 0,
+        messageTokens: 0,
+      },
+    );
 
     const mux = await openRemoteMuxConnection(webUrl, cookie);
-    t.after(() => mux.close());
+    registerCleanup(t, () => mux.close());
 
     const bufferedByStream = new Map();
     const nextStreamItem = async (streamId, label) => {
@@ -3620,7 +3971,10 @@ test(
 
     // 2. session/follow opening snapshot carries the same projection baseline.
     mux.openStream("follow-initial", "session/follow", {
-      request: { address: { kind: "session", sessionId }, activate: false },
+      request: {
+        address: { kind: "session", sessionId },
+        activate: false,
+      },
     });
     const initialSnapshot = await nextStreamItem(
       "follow-initial",
@@ -3691,11 +4045,16 @@ test(
       if (Date.now() >= deadline) {
         throw new Error(
           `timed out waiting for projection updates; seen=${JSON.stringify([...seenKeys])} frames=${
-            JSON.stringify(observedFrames)
+            JSON.stringify(
+              observedFrames,
+            )
           }\n${host.logs()}`,
         );
       }
-      const frame = await nextStreamItem("obs-proj-1", "projection update");
+      const frame = await nextStreamItem(
+        "obs-proj-1",
+        "projection update",
+      );
       assert.equal(frame.type, "projection");
       assert.equal(typeof frame.seq, "number");
       assert.ok(
@@ -3755,10 +4114,15 @@ test(
     assert.equal(sessionStats.ttftSteps, 1);
     assert.equal(sessionStats.decodeTokens, 8);
     assert.equal(sessionStats.toolMs, 0);
-    assert.ok(typeof sessionStats.llmMs === "number" && sessionStats.llmMs >= 0);
-    assert.ok(typeof sessionStats.ttftMs === "number" && sessionStats.ttftMs >= 0);
     assert.ok(
-      typeof sessionStats.decodeMs === "number" && sessionStats.decodeMs >= 0,
+      typeof sessionStats.llmMs === "number" && sessionStats.llmMs >= 0,
+    );
+    assert.ok(
+      typeof sessionStats.ttftMs === "number" && sessionStats.ttftMs >= 0,
+    );
+    assert.ok(
+      typeof sessionStats.decodeMs === "number"
+        && sessionStats.decodeMs >= 0,
     );
 
     assert.deepEqual(tokenUsage, {
@@ -3796,7 +4160,10 @@ test(
 
     // 5. A fresh session/follow snapshot after the turn carries the exact same projections.
     mux.openStream("follow-after", "session/follow", {
-      request: { address: { kind: "session", sessionId }, activate: false },
+      request: {
+        address: { kind: "session", sessionId },
+        activate: false,
+      },
     });
     const afterSnapshot = await nextStreamItem(
       "follow-after",
@@ -3807,8 +4174,14 @@ test(
       afterSnapshot.projections.asOfSeq,
       finalProjections.result.value.asOfSeq,
     );
-    assert.deepEqual(afterSnapshot.projections.values.sessionStats, sessionStats);
-    assert.deepEqual(afterSnapshot.projections.values.tokenUsage, tokenUsage);
+    assert.deepEqual(
+      afterSnapshot.projections.values.sessionStats,
+      sessionStats,
+    );
+    assert.deepEqual(
+      afterSnapshot.projections.values.tokenUsage,
+      tokenUsage,
+    );
     assert.deepEqual(
       afterSnapshot.projections.values.contextPressure,
       contextPressure,
@@ -3820,6 +4193,7 @@ test(
 
     mux.cancelStream("follow-after");
     mux.cancelStream("obs-proj-1");
+    mux.close();
 
     host.child.stdin.write("METIS_SHUTDOWN\n");
     const status = await host.exited;
@@ -3837,8 +4211,16 @@ test(
 
     const projectDir = join(host.stateRoot, "attachments-project");
     await mkdir(join(projectDir, "src"), { recursive: true });
-    await writeFile(join(projectDir, "README.md"), "# Attachments Test\n", "utf8");
-    await writeFile(join(projectDir, "src", "main.rs"), "fn main() {}\n", "utf8");
+    await writeFile(
+      join(projectDir, "README.md"),
+      "# Attachments Test\n",
+      "utf8",
+    );
+    await writeFile(
+      join(projectDir, "src", "main.rs"),
+      "fn main() {}\n",
+      "utf8",
+    );
 
     const opened = await postRpc(webUrl, cookie, "project/open", {
       path: projectDir,
@@ -3852,10 +4234,19 @@ test(
     const sessionId = created.result.value.sessionId;
 
     // 1. session/projections exposes host-wide imageLimits.
-    const projections = await postRpc(webUrl, cookie, "session/projections", {
-      sessionId,
-    });
-    assert.equal(projections.result.ok, true, JSON.stringify(projections.result));
+    const projections = await postRpc(
+      webUrl,
+      cookie,
+      "session/projections",
+      {
+        sessionId,
+      },
+    );
+    assert.equal(
+      projections.result.ok,
+      true,
+      JSON.stringify(projections.result),
+    );
     assert.equal(projections.result.value?.kind, "sequenced");
     const imageLimits = projections.result.value.values.imageLimits;
     assert.ok(imageLimits, "imageLimits projection must be present");
@@ -3867,21 +4258,36 @@ test(
       "maxMessageImageBytes",
       "mediaTypes",
     ]);
-    assert.ok(Number.isInteger(imageLimits.maxImageBytes) && imageLimits.maxImageBytes > 0);
     assert.ok(
-      Number.isInteger(imageLimits.maxImagesPerMessage) && imageLimits.maxImagesPerMessage > 0,
+      Number.isInteger(imageLimits.maxImageBytes)
+        && imageLimits.maxImageBytes > 0,
     );
     assert.ok(
-      Number.isInteger(imageLimits.maxMessageImageBytes) && imageLimits.maxMessageImageBytes > 0,
+      Number.isInteger(imageLimits.maxImagesPerMessage)
+        && imageLimits.maxImagesPerMessage > 0,
     );
-    assert.ok(Number.isInteger(imageLimits.maxImagePixels) && imageLimits.maxImagePixels > 0);
     assert.ok(
-      Number.isInteger(imageLimits.maxImageDimension) && imageLimits.maxImageDimension > 0,
+      Number.isInteger(imageLimits.maxMessageImageBytes)
+        && imageLimits.maxMessageImageBytes > 0,
     );
-    assert.ok(Array.isArray(imageLimits.mediaTypes) && imageLimits.mediaTypes.includes("image/png"));
+    assert.ok(
+      Number.isInteger(imageLimits.maxImagePixels)
+        && imageLimits.maxImagePixels > 0,
+    );
+    assert.ok(
+      Number.isInteger(imageLimits.maxImageDimension)
+        && imageLimits.maxImageDimension > 0,
+    );
+    assert.ok(
+      Array.isArray(imageLimits.mediaTypes)
+        && imageLimits.mediaTypes.includes("image/png"),
+    );
 
     // 2. Unauthenticated uploadFileBinary is rejected.
-    const unauthUploadUrl = new URL("/api/session/uploadFileBinary", webUrl);
+    const unauthUploadUrl = new URL(
+      "/api/session/uploadFileBinary",
+      webUrl,
+    );
     unauthUploadUrl.searchParams.set("sessionId", sessionId);
     unauthUploadUrl.searchParams.set("name", "note.txt");
     const unauthUpload = await fetch(unauthUploadUrl, {
@@ -3929,7 +4335,11 @@ test(
         { type: "file", receiptId: fileUploadBody.value.receiptId },
       ],
     });
-    assert.equal(filePrompt.result.ok, true, JSON.stringify(filePrompt.result));
+    assert.equal(
+      filePrompt.result.ok,
+      true,
+      JSON.stringify(filePrompt.result),
+    );
     assert.deepEqual(filePrompt.result.value, { accepted: true });
 
     const waited = await postRpc(webUrl, cookie, "session/wait", {
@@ -3946,7 +4356,9 @@ test(
       (record) => record.type === "event" && record.event.type === "user/message",
     );
     assert.ok(userMsg, "user/message event must be persisted");
-    const persistedFilePart = userMsg.event.data.content.find((part) => part.type === "file");
+    const persistedFilePart = userMsg.event.data.content.find(
+      (part) => part.type === "file",
+    );
     assert.deepEqual(persistedFilePart, {
       type: "file",
       attachment: {
@@ -3985,7 +4397,9 @@ test(
     assert.equal(uploadedImage.width, 1);
     assert.equal(uploadedImage.height, 1);
     assert.equal(uploadedImage.name, "pixel.png");
-    assert.ok(Number.isInteger(uploadedImage.bytes) && uploadedImage.bytes > 0);
+    assert.ok(
+      Number.isInteger(uploadedImage.bytes) && uploadedImage.bytes > 0,
+    );
 
     // Unsupported image mediaType returns { ok: false, error } with UNSUPPORTED_IMAGE_TYPE.
     const badImageUrl = new URL("/api/session/uploadFileBinary", webUrl);
@@ -4004,7 +4418,10 @@ test(
     const badImageBody = await badImageRes.json();
     assert.equal(badImageBody.ok, false);
     assert.equal(badImageBody.error.code, "session/attachment-invalid");
-    assert.equal(badImageBody.error.details.reason, "UNSUPPORTED_IMAGE_TYPE");
+    assert.equal(
+      badImageBody.error.details.reason,
+      "UNSUPPORTED_IMAGE_TYPE",
+    );
 
     // 6. session/attachment reads back the stored PNG attachment as base64.
     const readBack = await postRpc(webUrl, cookie, "session/attachment", {
@@ -4022,40 +4439,73 @@ test(
     );
 
     // Submitting the staged image receipt to the text-only fixture returns MODEL_DOES_NOT_SUPPORT_IMAGES.
-    const rejectedImagePrompt = await postRpc(webUrl, cookie, "session/prompt", {
-      requestId: "attach-smoke-image-1",
-      sessionId,
-      mode: "queue",
-      content: [{ type: "file", receiptId: imageUploadBody.value.receiptId }],
-    });
+    const rejectedImagePrompt = await postRpc(
+      webUrl,
+      cookie,
+      "session/prompt",
+      {
+        requestId: "attach-smoke-image-1",
+        sessionId,
+        mode: "queue",
+        content: [
+          {
+            type: "file",
+            receiptId: imageUploadBody.value.receiptId,
+          },
+        ],
+      },
+    );
     assert.equal(rejectedImagePrompt.result.ok, false);
-    assert.equal(rejectedImagePrompt.result.error.code, "session/attachment-invalid");
+    assert.equal(
+      rejectedImagePrompt.result.error.code,
+      "session/attachment-invalid",
+    );
     assert.equal(
       rejectedImagePrompt.result.error.details.reason,
       "MODEL_DOES_NOT_SUPPORT_IMAGES",
     );
 
     // 7. fileReferences/list returns deterministic file & directory candidates for the Session cwd.
-    const rootRefs = await postRpcArgs(webUrl, cookie, "fileReferences/list", {
-      agentId: sessionId,
-      query: "",
-    });
+    const rootRefs = await postRpcArgs(
+      webUrl,
+      cookie,
+      "fileReferences/list",
+      {
+        agentId: sessionId,
+        query: "",
+      },
+    );
     assert.equal(rootRefs.result.ok, true, JSON.stringify(rootRefs.result));
     assert.ok(
-      rootRefs.result.value.some((c) => c.path === "README.md" && c.kind === "file"),
+      rootRefs.result.value.some(
+        (c) => c.path === "README.md" && c.kind === "file",
+      ),
       JSON.stringify(rootRefs.result.value),
     );
     assert.ok(
-      rootRefs.result.value.some((c) => c.path === "src" && c.kind === "directory"),
+      rootRefs.result.value.some(
+        (c) => c.path === "src" && c.kind === "directory",
+      ),
       JSON.stringify(rootRefs.result.value),
     );
 
-    const nestedRefs = await postRpcArgs(webUrl, cookie, "fileReferences/list", {
-      agentId: sessionId,
-      query: "main",
-    });
-    assert.equal(nestedRefs.result.ok, true, JSON.stringify(nestedRefs.result));
-    assert.deepEqual(nestedRefs.result.value, [{ path: "src/main.rs", kind: "file" }]);
+    const nestedRefs = await postRpcArgs(
+      webUrl,
+      cookie,
+      "fileReferences/list",
+      {
+        agentId: sessionId,
+        query: "main",
+      },
+    );
+    assert.equal(
+      nestedRefs.result.ok,
+      true,
+      JSON.stringify(nestedRefs.result),
+    );
+    assert.deepEqual(nestedRefs.result.value, [
+      { path: "src/main.rs", kind: "file" },
+    ]);
 
     host.child.stdin.write("METIS_SHUTDOWN\n");
     const status = await host.exited;

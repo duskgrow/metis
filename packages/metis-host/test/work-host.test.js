@@ -31,6 +31,39 @@ const installAnchor = fileURLToPath(
 
 let nextRpcId = 0;
 
+const testCleanups = new WeakMap();
+
+// node:test runs t.after hooks in FIFO order; run per-test cleanups in LIFO
+// order so mux sockets close before Host dispose and Host stops before temp dirs are removed.
+function registerCleanup(t, fn) {
+  let stack = testCleanups.get(t);
+  if (!stack) {
+    stack = [];
+    testCleanups.set(t, stack);
+    t.after(async () => {
+      const errors = [];
+      while (stack.length > 0) {
+        const cleanup = stack.pop();
+        try {
+          await cleanup();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (errors.length === 1) {
+        throw errors[0];
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(
+          errors,
+          "multiple test cleanups failed",
+        );
+      }
+    });
+  }
+  stack.push(fn);
+}
+
 /**
  * Boot a real in-process Metis Host profile mirroring `src/host.ts`, so tests
  * can exercise both HTTP/WebSocket owner RPCs and live Cordis services
@@ -39,6 +72,7 @@ let nextRpcId = 0;
  */
 async function startHost(t) {
   const stateRoot = await mkdtemp(join(tmpdir(), "metis-work-host-"));
+  registerCleanup(t, () => rm(stateRoot, { recursive: true, force: true }));
   const home = join(stateRoot, "host");
   await mkdir(home, { recursive: true });
   const canonicalHome = await realpath(home);
@@ -98,7 +132,9 @@ async function startHost(t) {
         [
           {
             id: "credentials",
-            config: { path: join(canonicalStateRoot, "credentials.yaml") },
+            config: {
+              path: join(canonicalStateRoot, "credentials.yaml"),
+            },
           },
           {
             id: "session-persistence-jsonl",
@@ -111,7 +147,11 @@ async function startHost(t) {
           {
             id: "session-query-sqlite",
             config: {
-              path: join(canonicalHome, "cache", "session-search.sqlite"),
+              path: join(
+                canonicalHome,
+                "cache",
+                "session-search.sqlite",
+              ),
               openAt: "first-search",
             },
           },
@@ -141,7 +181,10 @@ async function startHost(t) {
                 id: "file-uploads",
                 name: "@deepseek-ai/dsh-client-file-upload",
               },
-              { id: "session-stats", name: "@deepseek-ai/dsh-session-stats" },
+              {
+                id: "session-stats",
+                name: "@deepseek-ai/dsh-session-stats",
+              },
               {
                 id: "session-controller",
                 name: "@deepseek-ai/dsh-api-session-controller",
@@ -154,7 +197,10 @@ async function startHost(t) {
                 id: "workspace-controller",
                 name: "@deepseek-ai/dsh-api-workspace-controller",
               },
-              { id: "api-remotes", name: "@deepseek-ai/dsh-api-remotes" },
+              {
+                id: "api-remotes",
+                name: "@deepseek-ai/dsh-api-remotes",
+              },
               {
                 id: "api-job-controller",
                 name: "@deepseek-ai/dsh-api-job-controller",
@@ -178,10 +224,20 @@ async function startHost(t) {
     }\n`,
   );
   await writeFile(join(profileDir, "cordis.patch.yml"), "[]\n");
-  await writeFile(join(profileDir, PROFILE_ROOT_FILENAME), PROFILE_ROOT_CONFIG);
+  await writeFile(
+    join(profileDir, PROFILE_ROOT_FILENAME),
+    PROFILE_ROOT_CONFIG,
+  );
 
   const prevDshHome = process.env.DSH_HOME;
   process.env.DSH_HOME = canonicalHome;
+  registerCleanup(t, () => {
+    if (prevDshHome === undefined) {
+      delete process.env.DSH_HOME;
+    } else {
+      process.env.DSH_HOME = prevDshHome;
+    }
+  });
 
   const profile = loadProfileDirectory("dsh", profileDir, installAnchor);
   reportSkippedBundles("dsh", profile);
@@ -215,17 +271,8 @@ async function startHost(t) {
     await hostCtx.plugin(PluginPackages, { resolution });
   });
 
-  t.after(async () => {
-    try {
-      await ctx.fiber.dispose();
-    } finally {
-      if (prevDshHome === undefined) {
-        delete process.env.DSH_HOME;
-      } else {
-        process.env.DSH_HOME = prevDshHome;
-      }
-      await rm(stateRoot, { recursive: true, force: true });
-    }
+  registerCleanup(t, async () => {
+    await ctx.fiber.dispose();
   });
 
   const webUrl = new URL("/", ctx.webServer.getOrigin()).href;
@@ -291,7 +338,9 @@ async function openRemoteMuxConnection(webUrl, cookie) {
     });
     request.once("response", (response) => {
       response.resume();
-      reject(new Error(`unexpected WS HTTP status ${response.statusCode}`));
+      reject(
+        new Error(`unexpected WS HTTP status ${response.statusCode}`),
+      );
     });
     request.once("upgrade", (_response, upgradedSocket, head) => {
       resolve({ socket: upgradedSocket, head });
@@ -326,11 +375,32 @@ async function openRemoteMuxConnection(webUrl, cookie) {
     : Buffer.alloc(0);
   const queue = [];
   const waiters = [];
+  let closed = false;
+  let socketError = null;
   const push = (item) => {
     if (waiters.length > 0) {
-      waiters.shift()(item);
+      waiters.shift().resolve(item);
     } else {
       queue.push(item);
+    }
+  };
+  const closeQueue = (error = null) => {
+    if (closed) return;
+    closed = true;
+    const expectedCloseError = error
+      && (error.code === "ECONNRESET"
+        || error.code === "EPIPE"
+        || error.code === "ECONNABORTED");
+    if (error && !expectedCloseError) {
+      socketError = error;
+    }
+    while (waiters.length > 0) {
+      const waiter = waiters.shift();
+      if (socketError) {
+        waiter.reject(socketError);
+      } else {
+        waiter.resolve(null);
+      }
     }
   };
   const drain = () => {
@@ -364,12 +434,15 @@ async function openRemoteMuxConnection(webUrl, cookie) {
       }
     }
   };
-  socket.socket.on("error", () => {
-    // Ignore transient ECONNRESET when the Host closes the WebSocket during teardown.
-  });
   socket.socket.on("data", (chunk) => {
     buffer = Buffer.concat([buffer, chunk]);
     drain();
+  });
+  socket.socket.on("error", (error) => {
+    closeQueue(error);
+  });
+  socket.socket.on("close", () => {
+    closeQueue();
   });
   drain();
 
@@ -379,16 +452,30 @@ async function openRemoteMuxConnection(webUrl, cookie) {
         resolve(queue.shift());
         return;
       }
+      if (closed) {
+        if (socketError) {
+          reject(socketError);
+        } else {
+          resolve(null);
+        }
+        return;
+      }
       const timer = setTimeout(() => {
-        const idx = waiters.indexOf(onItem);
+        const idx = waiters.indexOf(waiter);
         if (idx >= 0) waiters.splice(idx, 1);
         reject(new Error("timed out waiting for remote.mux frame"));
       }, timeoutMs);
-      const onItem = (item) => {
-        clearTimeout(timer);
-        resolve(item);
+      const waiter = {
+        resolve: (item) => {
+          clearTimeout(timer);
+          resolve(item);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
       };
-      waiters.push(onItem);
+      waiters.push(waiter);
     });
 
   return {
@@ -409,11 +496,15 @@ async function openRemoteMuxConnection(webUrl, cookie) {
     cancelStream: (streamId) => {
       sendFrame(
         0x1,
-        Buffer.from(JSON.stringify({ type: "cancel", streamId }), "utf8"),
+        Buffer.from(
+          JSON.stringify({ type: "cancel", streamId }),
+          "utf8",
+        ),
       );
     },
     nextFrame,
     close: () => {
+      closeQueue();
       try {
         socket.socket.destroy();
       } catch {
@@ -472,11 +563,13 @@ test(
   "WorkService enforces work/owner-required on owner-only RPCs while allowing non-owner execution RPCs",
   { timeout: 60_000 },
   async (t) => {
+    const projectDir = await mkdtemp(
+      join(tmpdir(), "metis-work-owner-proj-"),
+    );
+    registerCleanup(t, () => rm(projectDir, { recursive: true, force: true }));
+
     const running = await startHost(t);
     const { ctx, webUrl, cookie } = running;
-
-    const projectDir = await mkdtemp(join(tmpdir(), "metis-work-owner-proj-"));
-    t.after(() => rm(projectDir, { recursive: true, force: true }));
 
     // Owner over HTTP cookie resolves space and seeds items for negative/positive checks.
     const spaceRes = await postRpc(webUrl, cookie, "work/space", {
@@ -527,11 +620,16 @@ test(
       actor: "owner",
     });
     assert.equal(ownerStartReview.result.ok, true);
-    const ownerDeliverReview = await postRpc(webUrl, cookie, "work/deliver", {
-      itemId: reviewItemId,
-      summary: "Ready for owner review",
-      howToExperience: "Inspect output",
-    });
+    const ownerDeliverReview = await postRpc(
+      webUrl,
+      cookie,
+      "work/deliver",
+      {
+        itemId: reviewItemId,
+        summary: "Ready for owner review",
+        howToExperience: "Inspect output",
+      },
+    );
     assert.equal(ownerDeliverReview.result.ok, true);
     assert.equal(ownerDeliverReview.result.value.item.state, "review");
 
@@ -644,7 +742,10 @@ test(
     assert.equal(suggestedBatchRes.batch.state, "suggested");
     const suggestedBatchId = suggestedBatchRes.batch.id;
 
-    const listedBatches = await agentWork.batch({ action: "list", spaceId });
+    const listedBatches = await agentWork.batch({
+      action: "list",
+      spaceId,
+    });
     assert.equal(listedBatches.action, "list");
     assert.ok(listedBatches.batches.some((b) => b.id === suggestedBatchId));
 
@@ -664,7 +765,11 @@ test(
 
     // Non-owner REJECTED with work/owner-required on every owner-only operation:
     assertOwnerRequired(
-      () => agentWork.edit({ itemId: inboxItemId, title: "Agent edit attempt" }),
+      () =>
+        agentWork.edit({
+          itemId: inboxItemId,
+          title: "Agent edit attempt",
+        }),
       "work/edit",
     );
     await assertOwnerRequired(
@@ -822,10 +927,15 @@ test(
     assert.equal(ownerDecideBatch.result.ok, true);
     assert.equal(ownerDecideBatch.result.value.batch.state, "active");
 
-    const ownerForceRelease = await postRpc(webUrl, cookie, "work/release", {
-      itemId: taskBId,
-      force: true,
-    });
+    const ownerForceRelease = await postRpc(
+      webUrl,
+      cookie,
+      "work/release",
+      {
+        itemId: taskBId,
+        force: true,
+      },
+    );
     assert.equal(ownerForceRelease.result.ok, true);
     assert.equal(ownerForceRelease.result.value.state, "todo");
   },
@@ -839,6 +949,11 @@ test(
   "WorkPlugin registers exact 9 agent work tools, blocks owner-only tools, executes full lifecycle, and emits work/follow events",
   { timeout: 60_000 },
   async (t) => {
+    const projectDir = await mkdtemp(
+      join(tmpdir(), "metis-work-tools-proj-"),
+    );
+    registerCleanup(t, () => rm(projectDir, { recursive: true, force: true }));
+
     const running = await startHost(t);
     const { ctx, webUrl, cookie } = running;
 
@@ -875,9 +990,6 @@ test(
       );
     }
 
-    const projectDir = await mkdtemp(join(tmpdir(), "metis-work-tools-proj-"));
-    t.after(() => rm(projectDir, { recursive: true, force: true }));
-
     // Resolve space so we can subscribe to live work/follow before tool mutations.
     const spaceRes = await postRpc(webUrl, cookie, "work/space", {
       action: "resolve",
@@ -887,7 +999,7 @@ test(
     const spaceId = spaceRes.result.value.space.id;
 
     const mux = await openRemoteMuxConnection(webUrl, cookie);
-    t.after(() => mux.close());
+    registerCleanup(t, () => mux.close());
     mux.openStream("work-tools-follow", "work/follow", {
       request: { spaceId, afterSeq: 0 },
     });
@@ -898,8 +1010,18 @@ test(
       if (existing) return existing;
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
-        const frame = await mux.nextFrame(Math.max(100, deadline - Date.now()));
-        if (frame?.type === "item" && frame.streamId === "work-tools-follow") {
+        const frame = await mux.nextFrame(
+          Math.max(100, deadline - Date.now()),
+        );
+        if (frame === null) {
+          throw new Error(
+            `remote.mux closed before expected frame arrived (work/follow ${label})`,
+          );
+        }
+        if (
+          frame.type === "item"
+          && frame.streamId === "work-tools-follow"
+        ) {
           receivedEvents.push(frame.value);
           if (predicate(frame.value)) return frame.value;
         }
@@ -1009,7 +1131,10 @@ test(
     });
     assert.equal(started.item.state, "in_progress");
     assert.equal(started.item.lease?.sessionId, sessionId);
-    assert.equal(started.item.plan?.summary, "Add collector module and unit tests");
+    assert.equal(
+      started.item.plan?.summary,
+      "Add collector module and unit tests",
+    );
     assert.equal(started.item.plan?.steps.length, 2);
 
     await waitForEvent(
@@ -1100,11 +1225,14 @@ test(
     assert.deepEqual(batchRes.batch.suggestedItemIds, [outOfScopeTask.id]);
 
     await waitForEvent(
-      (ev) => ev.type === "batch.suggested" && ev.batchId === batchRes.batch.id,
+      (ev) =>
+        ev.type === "batch.suggested"
+        && ev.batchId === batchRes.batch.id,
       "work_batch_suggest batch.suggested",
     );
 
     mux.cancelStream("work-tools-follow");
+    mux.close();
   },
 );
 
@@ -1116,6 +1244,9 @@ test(
   "WorkPlugin registers static metis-work-contract and injects deduplicated active-item context on agent/pre-step",
   { timeout: 60_000 },
   async (t) => {
+    const projectDir = await mkdtemp(join(tmpdir(), "metis-work-prestep-"));
+    registerCleanup(t, () => rm(projectDir, { recursive: true, force: true }));
+
     const running = await startHost(t);
     const { ctx, webUrl, cookie } = running;
 
@@ -1133,9 +1264,6 @@ test(
     assert.match(contractSection.text, /work_propose/u);
     assert.match(contractSection.text, /work_deliver/u);
     assert.match(contractSection.text, /howToExperience/u);
-
-    const projectDir = await mkdtemp(join(tmpdir(), "metis-work-prestep-"));
-    t.after(() => rm(projectDir, { recursive: true, force: true }));
 
     const opened = await postRpc(webUrl, cookie, "project/open", {
       path: projectDir,
@@ -1219,7 +1347,10 @@ test(
     assert.equal(injected1.source.form, "snapshot");
     assert.equal(injected1.content[0].type, "text");
     assert.match(injected1.content[0].text, new RegExp(itemId));
-    assert.match(injected1.content[0].text, /Refactor work pre-step context/u);
+    assert.match(
+      injected1.content[0].text,
+      /Refactor work pre-step context/u,
+    );
 
     // Second pre-step with unchanged state must NOT inject a duplicate snapshot.
     const secondDecision = await runPreStep(2);
@@ -1264,13 +1395,13 @@ test(
   "WorkPlugin records zero-token turn_trace on turn/end, refreshes lease, and skips duplicate trace after explicit work_handoff",
   { timeout: 60_000 },
   async (t) => {
+    const projectDir = await mkdtemp(join(tmpdir(), "metis-work-trace-"));
+    registerCleanup(t, () => rm(projectDir, { recursive: true, force: true }));
+
     const running = await startHost(t);
     const { ctx, webUrl, cookie } = running;
     const tools = ctx.get("tools");
     assert.ok(tools, "tools service must be active");
-
-    const projectDir = await mkdtemp(join(tmpdir(), "metis-work-trace-"));
-    t.after(() => rm(projectDir, { recursive: true, force: true }));
 
     const opened = await postRpc(webUrl, cookie, "project/open", {
       path: projectDir,
@@ -1310,7 +1441,9 @@ test(
       ttlMs: 30_000,
     });
     assert.equal(started.result.ok, true);
-    const initialExpiresAt = Date.parse(started.result.value.lease.expiresAt);
+    const initialExpiresAt = Date.parse(
+      started.result.value.lease.expiresAt,
+    );
     assert.ok(Number.isFinite(initialExpiresAt));
 
     // Wait briefly so lease renewal produces a strictly newer expiration timestamp.
@@ -1350,7 +1483,9 @@ test(
       reason: { kind: "completed" },
     });
 
-    const afterTurn1 = await postRpc(webUrl, cookie, "work/show", { itemId });
+    const afterTurn1 = await postRpc(webUrl, cookie, "work/show", {
+      itemId,
+    });
     assert.equal(afterTurn1.result.ok, true);
     const handoffs1 = afterTurn1.result.value.handoffs;
     assert.equal(handoffs1.length, 1);
@@ -1387,7 +1522,9 @@ test(
       step: 1,
       callId: "call-trace-2",
       name: "read_file",
-      arguments: JSON.stringify({ path: "packages/metis-host/src/work.ts" }),
+      arguments: JSON.stringify({
+        path: "packages/metis-host/src/work.ts",
+      }),
     });
 
     const workHandoffTool = tools.get("work_handoff");
@@ -1405,9 +1542,14 @@ test(
       },
     );
 
-    const afterExplicitHandoff = await postRpc(webUrl, cookie, "work/show", {
-      itemId,
-    });
+    const afterExplicitHandoff = await postRpc(
+      webUrl,
+      cookie,
+      "work/show",
+      {
+        itemId,
+      },
+    );
     assert.equal(afterExplicitHandoff.result.ok, true);
     const leaseBeforeTurn2End = Date.parse(
       afterExplicitHandoff.result.value.item.lease.expiresAt,
@@ -1422,7 +1564,9 @@ test(
         step: 1,
         message: {
           role: "assistant",
-          content: [{ type: "text", text: "Recorded explicit handoff." }],
+          content: [
+            { type: "text", text: "Recorded explicit handoff." },
+          ],
         },
         stream: [],
       },
@@ -1433,7 +1577,9 @@ test(
       reason: { kind: "completed" },
     });
 
-    const afterTurn2 = await postRpc(webUrl, cookie, "work/show", { itemId });
+    const afterTurn2 = await postRpc(webUrl, cookie, "work/show", {
+      itemId,
+    });
     assert.equal(afterTurn2.result.ok, true);
     const handoffs2 = afterTurn2.result.value.handoffs;
     assert.equal(
@@ -1462,11 +1608,13 @@ test(
   "work/deliver runs command verification asynchronously without blocking concurrent Host RPCs",
   { timeout: 60_000 },
   async (t) => {
+    const projectDir = await mkdtemp(
+      join(tmpdir(), "metis-work-async-ver-"),
+    );
+    registerCleanup(t, () => rm(projectDir, { recursive: true, force: true }));
+
     const running = await startHost(t);
     const { webUrl, cookie } = running;
-
-    const projectDir = await mkdtemp(join(tmpdir(), "metis-work-async-ver-"));
-    t.after(() => rm(projectDir, { recursive: true, force: true }));
 
     const spaceRes = await postRpc(webUrl, cookie, "work/space", {
       action: "resolve",
@@ -1535,8 +1683,15 @@ test(
 
     const delivered = await deliverPromise;
     const deliverElapsedMs = Date.now() - deliverStart;
-    assert.equal(delivered.result.ok, true, JSON.stringify(delivered.result));
-    assert.equal(delivered.result.value.delivery.verification.status, "passed");
+    assert.equal(
+      delivered.result.ok,
+      true,
+      JSON.stringify(delivered.result),
+    );
+    assert.equal(
+      delivered.result.value.delivery.verification.status,
+      "passed",
+    );
     assert.equal(delivered.result.value.delivery.verification.exitCode, 0);
     assert.equal(delivered.result.value.item.state, "done");
     assert.ok(
@@ -1554,13 +1709,14 @@ test(
   "enforces artifact filePath containment, rejects foreign work_handoff releaseLease, and preserves turn_trace after failed work_handoff",
   { timeout: 60_000 },
   async (t) => {
+    const outerDir = await mkdtemp(join(tmpdir(), "metis-work-sec-"));
+    registerCleanup(t, () => rm(outerDir, { recursive: true, force: true }));
+
     const running = await startHost(t);
     const { ctx, webUrl, cookie } = running;
     const tools = ctx.get("tools");
     assert.ok(tools, "tools service must be active");
 
-    const outerDir = await mkdtemp(join(tmpdir(), "metis-work-sec-"));
-    t.after(() => rm(outerDir, { recursive: true, force: true }));
     const projectDir = join(outerDir, "space");
     await mkdir(projectDir, { recursive: true });
     const outsideFile = join(outerDir, "secret.txt");
@@ -1705,7 +1861,10 @@ test(
       1,
       "failed work_handoff must not suppress turn/end auto turn_trace",
     );
-    assert.equal(afterFailedHandoff.result.value.handoffs[0].kind, "turn_trace");
+    assert.equal(
+      afterFailedHandoff.result.value.handoffs[0].kind,
+      "turn_trace",
+    );
 
     // 4) work_deliver rejects traversal and outside-space filePath, then succeeds with in-space filePath.
     await assert.rejects(
@@ -1715,7 +1874,9 @@ test(
             itemId,
             summary: "Attempt outside artifact read",
             howToExperience: "Check output",
-            artifacts: [{ name: "escape.txt", filePath: "../secret.txt" }],
+            artifacts: [
+              { name: "escape.txt", filePath: "../secret.txt" },
+            ],
           },
           execCtx,
         ),
@@ -1728,7 +1889,9 @@ test(
             itemId,
             summary: "Attempt absolute outside artifact read",
             howToExperience: "Check output",
-            artifacts: [{ name: "outside.txt", filePath: outsideFile }],
+            artifacts: [
+              { name: "outside.txt", filePath: outsideFile },
+            ],
           },
           execCtx,
         ),

@@ -41,4 +41,4 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           printf '%s\n\n%s\n' "$PR_TITLE" "$PR_BODY" > pr-message.txt
-          nix develop -c cargo run -q -p xtask -- check-commit pr-message.txt
+          nix develop .#ci -c cargo run -q -p xtask -- check-commit pr-message.txt

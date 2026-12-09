@@ -38,6 +38,39 @@ const PROFILE_ROOT_CONFIG = "[]\n";
 
 let nextRpcId = 0;
 
+const testCleanups = new WeakMap();
+
+// node:test runs `t.after` hooks in FIFO order; run per-test cleanups in LIFO
+// order so child Hosts stop and release locks before temp stateRoots are removed.
+function registerCleanup(t, fn) {
+  let stack = testCleanups.get(t);
+  if (!stack) {
+    stack = [];
+    testCleanups.set(t, stack);
+    t.after(async () => {
+      const errors = [];
+      while (stack.length > 0) {
+        const cleanup = stack.pop();
+        try {
+          await cleanup();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (errors.length === 1) {
+        throw errors[0];
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(
+          errors,
+          "multiple test cleanups failed",
+        );
+      }
+    });
+  }
+  stack.push(fn);
+}
+
 function recoveryFixtureSource() {
   return `
 import { writeFileSync } from "node:fs";
@@ -169,7 +202,7 @@ export function apply(ctx) {
 
 async function createRecoveryFixturePatch(t) {
   const dir = await mkdtemp(join(tmpdir(), "metis-recovery-fixture-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  registerCleanup(t, () => rm(dir, { recursive: true, force: true }));
   const fixturePath = join(dir, "fixture.mjs");
   await writeFile(fixturePath, recoveryFixtureSource(), "utf8");
   return [
@@ -238,7 +271,7 @@ async function launchHost(t, { stateRoot: existingStateRoot, homePatch }) {
     }
   });
 
-  t.after(async () => {
+  registerCleanup(t, async () => {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGKILL");
     }
@@ -525,7 +558,7 @@ async function startInProcessHost(t) {
     await hostCtx.plugin(PluginPackages, { resolution });
   });
 
-  t.after(async () => {
+  registerCleanup(t, async () => {
     try {
       await ctx.fiber.dispose();
     } finally {
@@ -580,7 +613,7 @@ test(
 
     // Owner RPC works and sees in-flight WorkEngine verifications.
     const verifyDir = await mkdtemp(join(tmpdir(), "metis-verify-space-"));
-    t.after(() => rm(verifyDir, { recursive: true, force: true }));
+    registerCleanup(t, () => rm(verifyDir, { recursive: true, force: true }));
     const engine = ctx.metisWork.engine;
     const space = await engine.resolveSpace({ path: verifyDir });
     const item = engine.createItem({
@@ -644,7 +677,7 @@ test(
   async (t) => {
     const homePatch = await createRecoveryFixturePatch(t);
     const stateRoot = await mkdtemp(join(tmpdir(), "metis-upgrade-cycle-"));
-    t.after(() => rm(stateRoot, { recursive: true, force: true }));
+    registerCleanup(t, () => rm(stateRoot, { recursive: true, force: true }));
 
     const projectDir = join(stateRoot, "workspace");
     await mkdir(projectDir, { recursive: true });
@@ -905,7 +938,7 @@ test(
     const stateRoot = await mkdtemp(
       join(tmpdir(), "metis-upgrade-expired-"),
     );
-    t.after(() => rm(stateRoot, { recursive: true, force: true }));
+    registerCleanup(t, () => rm(stateRoot, { recursive: true, force: true }));
 
     const projectDir = join(stateRoot, "workspace");
     await mkdir(projectDir, { recursive: true });
@@ -989,7 +1022,7 @@ test("consumeRestartRecoverySnapshot filters malformed content blocks and replay
   const stateRoot = await mkdtemp(
     join(tmpdir(), "metis-upgrade-parse-replay-"),
   );
-  t.after(() => rm(stateRoot, { recursive: true, force: true }));
+  registerCleanup(t, () => rm(stateRoot, { recursive: true, force: true }));
 
   const recoveryPath = restartRecoveryPath(stateRoot);
   await mkdir(join(stateRoot, "host"), { recursive: true });
