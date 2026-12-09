@@ -1763,6 +1763,20 @@ fn real_host_compaction_manual_compact_busy_cancel_and_pagination() {
             })
         },
     );
+    // `compaction/end` is emitted before dsh finishes `sessions.flush()` and
+    // transitions `runMaintenance` back to `idle`; wait for `idle` before the next `/compact`.
+    let async_runtime = tokio::runtime::Runtime::new().expect("create async probe runtime");
+    let probe_client = async_runtime.block_on(async {
+        let client = project_client
+            .connect_client()
+            .await
+            .expect("connect compaction probe client");
+        client
+            .wait(&session_id, WAIT)
+            .await
+            .expect("wait for idle after cancelled /compact");
+        client
+    });
 
     // 5. Real manual `/compact` #1 succeeds cleanly with sourceCommandId linking.
     fixture
@@ -1891,15 +1905,10 @@ fn real_host_compaction_manual_compact_busy_cancel_and_pagination() {
         "expected a durable compact-checkpoint with surfaceOp.startSeq > surfaceOp.endSeq"
     );
 
-    // 7. Paginate from a fresh DshClient with `follow_with_limit(1)` + `session_page` (`session/events`)
+    // 7. Paginate from the probe DshClient with `follow_with_limit(1)` + `session_page` (`session/events`)
     //    and verify contiguous recovery of full pre-compaction history and compaction records.
-    let async_runtime = tokio::runtime::Runtime::new().expect("create async pagination runtime");
     async_runtime.block_on(async {
-        let client = project_client
-            .connect_client()
-            .await
-            .expect("connect pagination probe client");
-        let mut follow = client
+        let mut follow = probe_client
             .follow_with_limit(&session_id, 1)
             .await
             .expect("open limited follow stream");
@@ -1922,7 +1931,7 @@ fn real_host_compaction_manual_compact_busy_cancel_and_pagination() {
         let cursor = journal.cursor().expect("cursor");
         while journal.has_more() {
             let before = journal.window_start();
-            let page = client
+            let page = probe_client
                 .session_page(&session_id, cursor, before)
                 .await
                 .expect("fetch older session_page");
@@ -1961,7 +1970,10 @@ fn real_host_compaction_manual_compact_busy_cancel_and_pagination() {
                     == Some(cmd2_id.as_str())
         }));
         follow.cancel();
-        client.close().await.expect("close pagination probe client");
+        probe_client
+            .close()
+            .await
+            .expect("close compaction probe client");
     });
 
     drop(fixture.events);
