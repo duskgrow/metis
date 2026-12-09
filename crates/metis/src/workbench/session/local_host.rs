@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use gpui_kit::{BackgroundExecutor, Context, FocusHandle, SharedString, Task, Window};
@@ -39,7 +39,9 @@ use super::{
         HostSessionBridge, PromptReceipt, QueueUpdateError,
     },
     host_projection::{HostCommandEntry, HostCompactionEntry, HostUserAttachment},
+    restore_state::RestoreStateStore,
     session_catalog::{DEFAULT_MAX_ACTIVE_SESSIONS, LocalSessionUpsert},
+    work_bridge::{WorkSpaceTarget, WorkSyncCommand, WorkSyncEvent, WorkSyncWorker},
 };
 use crate::workbench::identity::{ProjectKey, WorktreeKey};
 
@@ -148,7 +150,7 @@ thread_local! {
 
 #[derive(Clone)]
 pub(super) struct ColdStartTarget {
-    config: LocalSessionConfig,
+    pub(super) config: LocalSessionConfig,
     registry: LocalHostRegistry,
 }
 
@@ -328,11 +330,32 @@ impl Drop for CatalogWorker {
     }
 }
 
+pub(super) struct WorkWorkerHandle {
+    revision: u64,
+    worker: WorkSyncWorker,
+    pump: Option<Task<()>>,
+}
+
+impl WorkWorkerHandle {
+    fn request_close(&mut self) {
+        self.pump.take();
+        self.worker.request_close();
+    }
+}
+
+impl Drop for WorkWorkerHandle {
+    fn drop(&mut self) {
+        self.request_close();
+        self.worker.shutdown();
+    }
+}
+
 pub(super) struct ActiveHost {
     catalog_instance_token: Rc<()>,
     pub(super) local: LocalSession,
     pub(super) sessions: Rc<RefCell<BTreeMap<SessionKey, ActiveSession>>>,
     pub(super) catalog: RefCell<Option<CatalogWorker>>,
+    pub(super) work: RefCell<Option<WorkWorkerHandle>>,
     pub(super) permission_catalog: RefCell<PermissionCatalogTracker>,
 }
 
@@ -355,6 +378,34 @@ impl ActiveHost {
         let worker = spawn_catalog_worker(client, revision, window, cx);
         let replaced = self.catalog.borrow_mut().replace(worker);
         drop(replaced);
+    }
+
+    pub(super) fn start_or_restart_work(
+        &self,
+        initial_target: WorkSpaceTarget,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        let client = self.local.project_client();
+        let revision = client.endpoint_revision();
+        let needs_restart = self
+            .work
+            .borrow()
+            .as_ref()
+            .is_none_or(|worker| worker.revision != revision);
+        if !needs_restart {
+            return;
+        }
+        let worker = spawn_work_worker(client, revision, initial_target, window, cx);
+        let replaced = self.work.borrow_mut().replace(worker);
+        drop(replaced);
+    }
+
+    pub(super) fn send_work_command(&self, command: WorkSyncCommand) -> bool {
+        self.work
+            .borrow()
+            .as_ref()
+            .is_some_and(|handle| handle.worker.send(command))
     }
 
     pub(super) fn connection(&self) -> ConnectionState {
@@ -811,6 +862,9 @@ impl Drop for ActiveHost {
         if let Some(catalog) = self.catalog.get_mut().as_mut() {
             catalog.request_close();
         }
+        if let Some(work) = self.work.get_mut().as_mut() {
+            work.request_close();
+        }
         let mut sessions = self.sessions.borrow_mut();
         for session in sessions.values_mut() {
             session.pump.take();
@@ -818,6 +872,7 @@ impl Drop for ActiveHost {
             session.transport.request_close();
         }
         self.catalog.get_mut().take();
+        self.work.get_mut().take();
         sessions.clear();
         if let Err(error) = self.local.shutdown() {
             tracing::warn!(%error, "failed to stop the local Workbench Host");
@@ -926,6 +981,47 @@ fn spawn_catalog_worker(
         shutdown: Some(shutdown_tx),
         pump: Some(pump),
         thread,
+    }
+}
+
+fn spawn_work_worker(
+    client: LocalProjectClient,
+    revision: u64,
+    initial_target: WorkSpaceTarget,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> WorkWorkerHandle {
+    let (worker, event_rx, mut wake_rx) = WorkSyncWorker::spawn(client, initial_target);
+    let pump_events = Rc::new(RefCell::new(event_rx));
+    let pump = cx.spawn_in(window, async move |this, cx| {
+        loop {
+            #[cfg(not(test))]
+            let awake = wake_rx.recv().await.is_some();
+            #[cfg(test)]
+            let awake = {
+                cx.background_executor()
+                    .timer(Duration::from_millis(5))
+                    .await;
+                !matches!(
+                    wake_rx.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+                )
+            };
+            if this
+                .update(cx, |this, cx| {
+                    this.drain_work_events(&pump_events, cx);
+                })
+                .is_err()
+                || !awake
+            {
+                break;
+            }
+        }
+    });
+    WorkWorkerHandle {
+        revision,
+        worker,
+        pump: Some(pump),
     }
 }
 
@@ -1162,6 +1258,9 @@ impl Workbench {
     ) -> Self {
         let effects: EffectHandler = Rc::new(RefCell::new(|_| EffectResult::Unavailable));
         let mut this = Self::new(WorkbenchProjection::default(), &effects, 1.0, window, cx);
+        let restore_store =
+            RestoreStateStore::for_runtime_home(&config.runtime.home, Rc::new(SystemTime::now));
+        this.seed_restore_state(restore_store);
         this.cold_start = Some(ColdStartTarget {
             config: config.clone(),
             registry: registry.clone(),
@@ -1170,12 +1269,14 @@ impl Workbench {
         let window_id = window.window_handle().window_id();
         this.close_subscription = Some(cx.on_window_closed(move |cx, closed_id| {
             if closed_id == window_id {
-                let _ = view.update(cx, |this, _| {
+                let _ = view.update(cx, |this, cx| {
+                    this.persist_restore_state_now(cx);
                     this.host.take();
                 });
             }
         }));
-        this.quit_subscription = Some(cx.on_app_quit(|this, _| {
+        this.quit_subscription = Some(cx.on_app_quit(|this, cx| {
+            this.persist_restore_state_now(cx);
             this.host.take();
             async {}
         }));
@@ -1251,11 +1352,17 @@ impl Workbench {
         self.host_access = Some(HostAccessState::connected(local.ownership()));
         let key = session_key(local.project(), local.session_id());
         let initial_revision = local.endpoint_revision();
+        let initial_work_target = WorkSpaceTarget {
+            cwd: Some(local.project().path.clone()),
+            space_id: None,
+            global: false,
+        };
         let host = ActiveHost {
             catalog_instance_token: Rc::new(()),
             local,
             sessions: Rc::default(),
             catalog: RefCell::new(None),
+            work: RefCell::new(None),
             permission_catalog: RefCell::new(PermissionCatalogTracker::new(initial_revision)),
         };
         host.follow(
@@ -1268,7 +1375,9 @@ impl Workbench {
             cx,
         );
         host.start_or_restart_catalog(window, cx);
-        self.active_session_lru.touch(&key.session_id);
+        self.work_active_target = initial_work_target.clone();
+        host.start_or_restart_work(initial_work_target, window, cx);
+        self.touch_active_session(&key.session_id);
         self.session_catalog
             .upsert_local_session(LocalSessionUpsert {
                 session_id: key.session_id.clone(),
@@ -1381,12 +1490,15 @@ impl Workbench {
                         this.startup_recovery = None;
                         this.status_notice =
                             Some(SharedString::new_static("Loading the first Session…"));
+                        let work_target = this.resolve_work_space_target();
                         if let Some(host) = this.host.as_ref() {
                             host.start_or_restart_catalog(window, cx);
+                            host.start_or_restart_work(work_target.clone(), window, cx);
                             host.follow(&project_title, key.clone(), 0, 0, None, window, cx);
                         }
+                        this.work_active_target = work_target;
                         this.refresh_permission_catalog(cx);
-                        this.active_session_lru.touch(&key.session_id);
+                        this.touch_active_session(&key.session_id);
                         this.drain_session(&key, window, cx);
                         cx.notify();
                     }
@@ -1440,7 +1552,7 @@ impl Workbench {
     /// attach and `project/open` follow. Evicts oldest unprotected sessions
     /// and updates `host.sessions`, `active_session_lru`, and `projection.sessions`
     /// atomically in the same window turn so there is no cross-defer skew.
-    fn admit_active_session_capacity(
+    pub(super) fn admit_active_session_capacity(
         &mut self,
         incoming_session_id: &str,
         window: &mut Window,
@@ -1519,6 +1631,7 @@ impl Workbench {
         if !matches!(self.project_open, ProjectOpen::Idle(_)) || !self.can_open_project() {
             return;
         }
+        self.pending_startup_restore = None;
         let navigation = self.navigation.read(cx);
         let value = navigation.project_path(cx);
         let focus = navigation.project_path_focus(cx);
@@ -1591,7 +1704,7 @@ impl Workbench {
             .session(&key)
             .is_some_and(|session| session.connection == ConnectionState::Online);
         if cached_online {
-            self.active_session_lru.touch(&key.session_id);
+            self.touch_active_session(&key.session_id);
             self.project_opened(key, window, cx);
             return;
         }
@@ -1615,7 +1728,7 @@ impl Workbench {
                 .session(&key)
                 .map_or(0, |session| session.generation);
             host.follow(&project.title, key.clone(), generation, 0, None, window, cx);
-            self.active_session_lru.touch(&key.session_id);
+            self.touch_active_session(&key.session_id);
         }
         self.session_catalog
             .upsert_local_session(LocalSessionUpsert {
@@ -1643,6 +1756,8 @@ impl Workbench {
         self.set_project_open(ProjectOpen::Idle(notice), cx);
         if select {
             self.open_session(key, window, cx);
+        } else {
+            self.persist_restore_state_now(cx);
         }
     }
 
@@ -1902,8 +2017,10 @@ impl Workbench {
                     in_flight: true,
                     needs_rediscover: false,
                 };
+                let work_target = self.resolve_work_space_target();
                 if let Some(host) = self.host.as_ref() {
                     host.start_or_restart_catalog(window, cx);
+                    host.start_or_restart_work(work_target.clone(), window, cx);
                     host.follow(
                         &project_title,
                         key.clone(),
@@ -1914,6 +2031,7 @@ impl Workbench {
                         cx,
                     );
                 }
+                self.work_active_target = work_target;
                 self.refresh_permission_catalog(cx);
                 self.drain_session(key, window, cx);
                 cx.notify();
@@ -2365,13 +2483,13 @@ impl Workbench {
                 let notices = active.bridge.take_notices().join("\n");
                 sessions.remove(key);
                 drop(sessions);
-                self.active_session_lru.remove(&key.session_id);
+                let connection = host.connection();
+                self.remove_active_session(&key.session_id);
                 let pending_catalog =
                     self.pending_catalog_select.as_deref() == Some(key.session_id.as_str());
                 if pending_catalog {
                     self.pending_catalog_select = None;
                 }
-                let connection = host.connection();
                 self.note_host_connection(connection, cx);
                 let reason = close_message
                     .filter(|msg| !msg.is_empty())
@@ -3248,11 +3366,13 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
+        let mut saw_session_list = false;
         let mut receiver = events.borrow_mut();
         while let Ok(event) = receiver.try_recv() {
             match event {
                 CatalogStreamEvent::SessionList(list) => {
                     self.session_catalog.apply_session_list(list);
+                    saw_session_list = true;
                 }
                 CatalogStreamEvent::Workspace(event) => {
                     self.session_catalog.apply_workspace_event(event);
@@ -3270,8 +3390,37 @@ impl Workbench {
             changed = true;
         }
         drop(receiver);
+        if saw_session_list {
+            let catalog = &self.session_catalog;
+            self.evicted_cold_sessions
+                .retain(|id| catalog.session_metadata(id).is_some());
+            self.prune_preserved_cold_state();
+            self.apply_pending_startup_restore(cx);
+        }
         if changed {
             self.navigation.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    fn drain_work_events(
+        &mut self,
+        events: &Rc<RefCell<mpsc::Receiver<WorkSyncEvent>>>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        let mut drained = Vec::new();
+        {
+            let mut receiver = events.borrow_mut();
+            while let Ok(event) = receiver.try_recv() {
+                drained.push(event);
+            }
+        }
+        for event in drained {
+            self.apply_work_sync_event(event);
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -3377,7 +3526,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if let Some(existing_key) = self.attached_session_key(&session_id) {
-            self.active_session_lru.touch(&session_id);
+            self.touch_active_session(&session_id);
             self.catalog_notice = None;
             if self.projection.session(&existing_key).is_some() {
                 self.pending_catalog_select = None;
@@ -3408,7 +3557,7 @@ impl Workbench {
                 .find(|session| session.key.session_id == session_id)
                 .map(|session| session.key.clone())
             {
-                self.active_session_lru.touch(&session_id);
+                self.touch_active_session(&session_id);
                 let window_handle = self.window_handle;
                 let weak = cx.weak_entity();
                 cx.defer(move |cx| {
@@ -3463,8 +3612,9 @@ impl Workbench {
     }
 
     fn evict_active_session_by_id(&mut self, session_id: &str) -> bool {
+        self.evicted_cold_sessions.insert(session_id.to_owned());
         let Some(host) = self.host.as_ref() else {
-            return false;
+            return self.remove_active_session(session_id);
         };
         let key = host
             .sessions
@@ -3478,7 +3628,7 @@ impl Workbench {
                 .remove(&key);
             host.sessions.borrow_mut().remove(&key)
         });
-        self.active_session_lru.remove(session_id);
+        self.remove_active_session(session_id);
         if removed.is_some() {
             drop(removed);
             true
@@ -3495,7 +3645,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if let Some(existing_key) = self.attached_session_key(&key.session_id) {
-            self.active_session_lru.touch(&key.session_id);
+            self.touch_active_session(&key.session_id);
             if self.projection.session(&existing_key).is_some() {
                 self.pending_catalog_select = None;
                 self.open_session(existing_key, window, cx);
@@ -3525,7 +3675,7 @@ impl Workbench {
                 .map_or(0, |session| session.generation);
             host.follow(project_title, key.clone(), generation, 0, None, window, cx);
         }
-        self.active_session_lru.touch(&key.session_id);
+        self.touch_active_session(&key.session_id);
         self.drain_session(key, window, cx);
         cx.notify();
     }
@@ -3617,6 +3767,7 @@ impl Workbench {
                             host_id: Some("local".to_owned()),
                             ..LocalSessionUpsert::default()
                         });
+                    this.promote_pending_work_draft_for_workspace(&target_workspace, &session_id);
                     this.open_or_attach_catalog_session(session_id, Some(target_workspace), cx);
                     if this.catalog_notice.is_none() {
                         this.set_catalog_notice(Some("Created session.".to_owned()), cx);

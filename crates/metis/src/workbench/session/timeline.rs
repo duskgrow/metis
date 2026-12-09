@@ -31,6 +31,7 @@ use super::{
     UserAttachmentProjection, Workbench, fit_aspect_box, format_byte_size,
     host_bridge::HistoryPaginationView,
     host_projection::{JobSummary, SessionJobsProjection},
+    restore_state::SavedScrollPosition,
     sanitize_attachment_display_text, session_id,
     tool_call::{self, ToolCardContext, ToolJobAction, ToolToggleHandler},
 };
@@ -406,6 +407,33 @@ fn sync_scroller(
     }
 }
 
+fn apply_pending_restore_scroll(state: &mut TimelineSession, cx: &mut Context<SessionTimeline>) {
+    if state.rows.is_empty() {
+        return;
+    }
+    let Some(saved) = state.pending_restore_scroll.take() else {
+        return;
+    };
+    let clamped_ix = saved.item_ix.min(state.rows.len().saturating_sub(1));
+    let offset_in_item = if clamped_ix == saved.item_ix
+        && saved.offset_in_item.is_finite()
+        && saved.offset_in_item > TOP_LOAD_THRESHOLD
+    {
+        px(saved.offset_in_item)
+    } else {
+        px(TOP_LOAD_THRESHOLD)
+    };
+    state.scroller.update(cx, |scroller, cx| {
+        scroller.scroll_to_offset(
+            ListOffset {
+                item_ix: clamped_ix,
+                offset_in_item,
+            },
+            cx,
+        );
+    });
+}
+
 fn row_for_item(rows: &[TimelineRow], item: usize) -> Option<usize> {
     rows.iter().position(|row| match row {
         TimelineRow::Item { index } => *index == item,
@@ -450,6 +478,7 @@ struct TimelineSession {
     open_compactions: BTreeMap<String, bool>,
     tool_bounds: Arc<Mutex<BTreeMap<String, Bounds<Pixels>>>>,
     active_card_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    pending_restore_scroll: Option<SavedScrollPosition>,
     _scroll_subscription: Subscription,
 }
 
@@ -468,6 +497,7 @@ impl SessionTimeline {
     pub(super) fn new(
         projection: &SessionProjection,
         pagination: HistoryPaginationView,
+        initial_scroll: Option<SavedScrollPosition>,
         parent: WeakEntity<Workbench>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -481,7 +511,7 @@ impl SessionTimeline {
             #[cfg(test)]
             markdown_set_text_calls: 0,
         };
-        this.set_session(projection, pagination, cx);
+        this.set_session(projection, pagination, initial_scroll, cx);
         this
     }
 
@@ -489,6 +519,7 @@ impl SessionTimeline {
         &mut self,
         projection: &SessionProjection,
         pagination: HistoryPaginationView,
+        initial_scroll: Option<SavedScrollPosition>,
         cx: &mut Context<Self>,
     ) {
         self.session = projection.key.clone();
@@ -497,7 +528,7 @@ impl SessionTimeline {
             .lock()
             .expect("lock pending Markdown link")
             .take();
-        self.ensure_state(projection, cx);
+        self.ensure_state(projection, initial_scroll, cx);
         let Some(state) = self.states.get_mut(&self.session) else {
             return;
         };
@@ -578,16 +609,44 @@ impl SessionTimeline {
             }
         }
         sync_scroller(state, &previous_rows, &previous_items, &self.items, cx);
+        apply_pending_restore_scroll(state, cx);
         cx.notify();
     }
 
-    fn ensure_state(&mut self, projection: &SessionProjection, cx: &mut Context<Self>) {
+    fn ensure_state(
+        &mut self,
+        projection: &SessionProjection,
+        initial_scroll: Option<SavedScrollPosition>,
+        cx: &mut Context<Self>,
+    ) {
         if self.states.contains_key(&projection.key) {
             return;
         }
         let key = projection.key.clone();
         let scroller = cx.new(|cx| MessageScrollerState::new(projection.items.len(), cx));
-        let scroll_subscription = cx.observe(&scroller, |_, _, cx| cx.notify());
+        let parent = self.parent.clone();
+        let session_id = key.session_id.clone();
+        let scroll_subscription = cx.observe(&scroller, move |_, scroller, cx| {
+            let saved = scroller.read_with(cx, |scroller, _| {
+                (!scroller.is_following_tail()).then(|| {
+                    let top = scroller.logical_scroll_top();
+                    SavedScrollPosition {
+                        item_ix: top.item_ix,
+                        offset_in_item: f32::from(top.offset_in_item),
+                    }
+                })
+            });
+            let parent = parent.clone();
+            let session_id = session_id.clone();
+            cx.defer(move |cx| {
+                if let Some(parent) = parent.upgrade() {
+                    parent.update(cx, |parent, cx| {
+                        parent.note_scroll_changed(&session_id, saved, cx);
+                    });
+                }
+            });
+            cx.notify();
+        });
         self.states.insert(
             key,
             TimelineSession {
@@ -609,6 +668,7 @@ impl SessionTimeline {
                 open_compactions: BTreeMap::new(),
                 tool_bounds: Arc::new(Mutex::new(BTreeMap::new())),
                 active_card_bounds: Arc::new(Mutex::new(None)),
+                pending_restore_scroll: initial_scroll,
                 _scroll_subscription: scroll_subscription,
             },
         );
@@ -755,6 +815,27 @@ impl SessionTimeline {
             .expect("current Timeline state")
             .scroller
             .clone()
+    }
+
+    pub(super) fn live_scroll_positions(
+        &self,
+        cx: &App,
+    ) -> Vec<(SessionKey, Option<SavedScrollPosition>)> {
+        self.states
+            .iter()
+            .map(|(key, state)| {
+                let saved = state.scroller.read_with(cx, |scroller, _| {
+                    (!scroller.is_following_tail()).then(|| {
+                        let top = scroller.logical_scroll_top();
+                        SavedScrollPosition {
+                            item_ix: top.item_ix,
+                            offset_in_item: f32::from(top.offset_in_item),
+                        }
+                    })
+                });
+                (key.clone(), saved)
+            })
+            .collect()
     }
 
     pub(super) fn prune(&mut self, live: &BTreeSet<SessionKey>) {

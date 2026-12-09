@@ -1464,6 +1464,8 @@ pub struct SessionSummary {
     /// Extracted non-empty `title` string from `projections.values["title"]`, when present.
     pub title: Option<String>,
     pub projections: Option<SessionProjectionHints>,
+    /// Optional pending-input classifications reported on `session/list`, when present.
+    pub pending_input: Vec<SessionPendingInput>,
 }
 
 /// One message-content hit returned by `session/search`.
@@ -1494,11 +1496,33 @@ pub struct SessionForkResult {
     pub session_id: String,
 }
 
+/// Cross-session attention summary extracted from a `userQuestions` projection value.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UserQuestionsAttention {
+    /// Whether at least one unanswered user question is currently active.
+    pub has_pending: bool,
+    /// Number of active unanswered question calls.
+    pub active_count: usize,
+    /// Best-effort short display title/prompt from the first active question, when available.
+    pub title: Option<String>,
+}
+
 /// Complete projection values for one Session at an exact event cursor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionProjectionBaseline {
     pub as_of_seq: i64,
     pub values: HashMap<String, Value>,
+}
+
+impl SessionProjectionBaseline {
+    /// Extract cross-session `userQuestions` attention metadata when this baseline
+    /// carries a recognizable `userQuestions` projection value.
+    #[must_use]
+    pub fn user_questions_attention(&self) -> Option<UserQuestionsAttention> {
+        self.values
+            .get("userQuestions")
+            .and_then(parse_user_questions_projection)
+    }
 }
 
 /// Complete projection snapshot returned by the unary `session/projections` RPC.
@@ -1555,6 +1579,17 @@ impl SessionProjections {
 pub struct SessionProjectionChange {
     pub key: String,
     pub val: Value,
+}
+
+impl SessionProjectionChange {
+    /// Extract cross-session `userQuestions` attention metadata when this change
+    /// updates `"userQuestions"` with a recognizable payload.
+    #[must_use]
+    pub fn user_questions_attention(&self) -> Option<UserQuestionsAttention> {
+        (self.key == "userQuestions")
+            .then(|| parse_user_questions_projection(&self.val))
+            .flatten()
+    }
 }
 
 /// One incremental projection update frame from `session/observeProjections`.
@@ -1935,6 +1970,51 @@ impl SessionObserveProjectionsStream {
     pub async fn next(&mut self) -> ClientResult<Option<SessionProjectionUpdate>> {
         match self.stream.next().await? {
             Some(value) => parse_session_projection_update(&value).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Cancel this logical stream. Dropping the handle has the same effect.
+    pub fn cancel(&mut self) {
+        self.stream.cancel();
+    }
+}
+
+/// Selector and optional resume cursor for the `work/follow` event stream.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WorkFollowRequest {
+    pub space_id: Option<String>,
+    pub project_id: Option<String>,
+    pub cwd: Option<String>,
+    pub global: Option<bool>,
+    pub after_seq: Option<u64>,
+}
+
+/// One persisted or live ledger mutation event yielded by `work/follow`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkChangeEvent {
+    pub seq: u64,
+    pub space_id: String,
+    pub event_type: String,
+    pub item_id: Option<String>,
+    pub batch_id: Option<String>,
+    pub at: String,
+}
+
+/// Typed wrapper over the `work/follow` logical stream.
+///
+/// Unlike baseline-first streams (`session/control`, `workspace/follow`),
+/// `work/follow` emits no synthetic opening frame when no persisted events
+/// follow `afterSeq`; live mutations arrive via [`Self::next_event`].
+pub struct WorkFollowStream {
+    stream: DshStream,
+}
+
+impl WorkFollowStream {
+    /// Read and parse the next `work/follow` change event. `Ok(None)` is a Host `end` frame.
+    pub async fn next_event(&mut self) -> ClientResult<Option<WorkChangeEvent>> {
+        match self.stream.next().await? {
+            Some(value) => parse_work_change_event(&value).map(Some),
             None => Ok(None),
         }
     }
@@ -3224,12 +3304,44 @@ impl DshClient {
         self.work_rpc("work/artifact", request).await
     }
 
+    /// Open the `work/follow` stream for real-time work ledger mutations.
+    ///
+    /// Unlike baseline-first streams, `work/follow` emits no synthetic opening
+    /// frame when no persisted events follow `request.after_seq`, so this returns
+    /// as soon as the `open` frame is queued on the mux.
+    pub async fn follow_work(&self, request: WorkFollowRequest) -> ClientResult<WorkFollowStream> {
+        let stream = self
+            .open_stream_without_opening_item("work/follow", work_follow_args(&request))
+            .await?;
+        Ok(WorkFollowStream { stream })
+    }
+
     /// Open a Remote stream with `payload.args` and wait for its first item.
     async fn open_stream(&self, endpoint: &str, args: Value) -> ClientResult<DshStream> {
         if endpoint.is_empty() {
             return Err(ClientError::Protocol("stream endpoint is empty"));
         }
         open_mux_stream(
+            &self.commands,
+            &self.shared,
+            &self.next_id,
+            self.config,
+            endpoint,
+            args,
+        )
+        .await
+    }
+
+    /// Open a Remote stream with `payload.args` without waiting for an opening item.
+    async fn open_stream_without_opening_item(
+        &self,
+        endpoint: &str,
+        args: Value,
+    ) -> ClientResult<DshStream> {
+        if endpoint.is_empty() {
+            return Err(ClientError::Protocol("stream endpoint is empty"));
+        }
+        open_mux_stream_without_opening_item(
             &self.commands,
             &self.shared,
             &self.next_id,
@@ -3752,6 +3864,58 @@ fn work_rpc_response_limit(method: &str) -> usize {
         "work/artifact" | "work/export" => MAX_ATTACHMENT_RPC_RESPONSE_BYTES,
         _ => MAX_RPC_RESPONSE_BYTES,
     }
+}
+
+fn work_follow_args(request: &WorkFollowRequest) -> Value {
+    let mut map = serde_json::Map::new();
+    if let Some(space_id) = &request.space_id {
+        map.insert("spaceId".to_owned(), json!(space_id));
+    }
+    if let Some(project_id) = &request.project_id {
+        map.insert("projectId".to_owned(), json!(project_id));
+    }
+    if let Some(cwd) = &request.cwd {
+        map.insert("cwd".to_owned(), json!(cwd));
+    }
+    if let Some(global) = request.global {
+        map.insert("global".to_owned(), json!(global));
+    }
+    if let Some(after_seq) = request.after_seq {
+        map.insert("afterSeq".to_owned(), json!(after_seq));
+    }
+    json!({ "request": Value::Object(map) })
+}
+
+fn parse_work_change_event(value: &Value) -> ClientResult<WorkChangeEvent> {
+    let object = value
+        .as_object()
+        .ok_or(ClientError::Protocol("work/follow event must be an object"))?;
+    let seq = object
+        .get("seq")
+        .and_then(Value::as_u64)
+        .ok_or(ClientError::Protocol(
+            "work/follow event omitted a valid seq",
+        ))?;
+    let space_id =
+        required_string_with_message(value, "spaceId", "work/follow event omitted spaceId")?;
+    let event_type = required_string_with_message(value, "type", "work/follow event omitted type")?;
+    let item_id = parse_optional_non_empty_string(
+        object.get("itemId"),
+        "work/follow event itemId must be a string",
+    )?;
+    let batch_id = parse_optional_non_empty_string(
+        object.get("batchId"),
+        "work/follow event batchId must be a string",
+    )?;
+    let at = required_string_with_message(value, "at", "work/follow event omitted at")?;
+    Ok(WorkChangeEvent {
+        seq,
+        space_id,
+        event_type,
+        item_id,
+        batch_id,
+        at,
+    })
 }
 
 fn parse_rpc_response(
@@ -5283,6 +5447,7 @@ fn parse_session_summary(value: &Value) -> ClientResult<SessionSummary> {
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
+    let pending_input = parse_optional_summary_pending_input(object.get("pendingInput"));
     Ok(SessionSummary {
         session_id,
         updated_at,
@@ -5295,7 +5460,93 @@ fn parse_session_summary(value: &Value) -> ClientResult<SessionSummary> {
         cwd,
         title,
         projections,
+        pending_input,
     })
+}
+
+fn parse_lenient_pending_input_str(raw: &str) -> Option<SessionPendingInput> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed {
+        "approval" => Some(SessionPendingInput::Approval),
+        "question" => Some(SessionPendingInput::Question),
+        _ => Some(SessionPendingInput::Other),
+    }
+}
+
+/// Gracefully parse optional `pendingInput` on `session/list` rows without failing
+/// when absent, null, or carrying future/unknown shapes.
+fn parse_optional_summary_pending_input(value: Option<&Value>) -> Vec<SessionPendingInput> {
+    let mut parsed = Vec::new();
+    let mut push_unique = |kind: SessionPendingInput| {
+        if !parsed.contains(&kind) {
+            parsed.push(kind);
+        }
+    };
+    match value {
+        Some(Value::String(text)) => {
+            if let Some(kind) = parse_lenient_pending_input_str(text) {
+                push_unique(kind);
+            }
+        }
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(kind) = item.as_str().and_then(parse_lenient_pending_input_str) {
+                    push_unique(kind);
+                }
+            }
+        }
+        _ => {}
+    }
+    parsed
+}
+
+/// Interpret a `userQuestions` projection value from `session/control` or
+/// `session/list` without failing on unknown or future shapes.
+///
+/// Returns `Some(attention)` when `value` carries a recognizable `userQuestions`
+/// payload (`null`, `{ active: [...] }`, or an array of active entries), and
+/// `None` when the shape is unrecognized so callers can ignore unknown values
+/// without losing existing state.
+#[must_use]
+pub fn parse_user_questions_projection(value: &Value) -> Option<UserQuestionsAttention> {
+    match value {
+        Value::Null => Some(UserQuestionsAttention::default()),
+        Value::Object(map) => match map.get("active") {
+            Some(Value::Array(active)) => Some(user_questions_attention_from_active(active)),
+            Some(Value::Null) => Some(UserQuestionsAttention::default()),
+            _ => None,
+        },
+        Value::Array(active) => Some(user_questions_attention_from_active(active)),
+        _ => None,
+    }
+}
+
+fn user_questions_attention_from_active(active: &[Value]) -> UserQuestionsAttention {
+    if active.is_empty() {
+        return UserQuestionsAttention::default();
+    }
+    UserQuestionsAttention {
+        has_pending: true,
+        active_count: active.len(),
+        title: extract_pending_question_title(&active[0]),
+    }
+}
+
+fn extract_pending_question_title(entry: &Value) -> Option<String> {
+    let object = entry.as_object()?;
+    if let Some(first_question) = object
+        .get("questions")
+        .and_then(Value::as_array)
+        .and_then(|questions| questions.first())
+        .and_then(Value::as_object)
+        && let Some(text) = first_non_empty_str(first_question, &["question", "header"])
+    {
+        return Some(text.to_owned());
+    }
+    first_non_empty_str(object, &["title", "question", "header"]).map(str::to_owned)
 }
 
 fn parse_session_projection_hints(value: &Value) -> ClientResult<SessionProjectionHints> {
@@ -6614,6 +6865,29 @@ async fn open_mux_stream(
     endpoint: &str,
     args: Value,
 ) -> ClientResult<DshStream> {
+    open_mux_stream_inner(commands, shared, next_id, config, endpoint, args, true).await
+}
+
+async fn open_mux_stream_without_opening_item(
+    commands: &mpsc::Sender<MuxCommand>,
+    shared: &Arc<MuxShared>,
+    next_id: &AtomicU64,
+    config: DshClientConfig,
+    endpoint: &str,
+    args: Value,
+) -> ClientResult<DshStream> {
+    open_mux_stream_inner(commands, shared, next_id, config, endpoint, args, false).await
+}
+
+async fn open_mux_stream_inner(
+    commands: &mpsc::Sender<MuxCommand>,
+    shared: &Arc<MuxShared>,
+    next_id: &AtomicU64,
+    config: DshClientConfig,
+    endpoint: &str,
+    args: Value,
+    wait_for_opening: bool,
+) -> ClientResult<DshStream> {
     let stream_id = next_wire_id(next_id, "stream");
     let (sender, mut receiver) = mpsc::channel(STREAM_CAPACITY);
     let route = StreamRoute::new(sender);
@@ -6636,8 +6910,11 @@ async fn open_mux_stream(
                 .unwrap_or(ClientError::ConnectionClosed));
         }
         guard.mark_open_sent();
+        if !wait_for_opening {
+            return Ok(None);
+        }
         match receiver.recv().await {
-            Some(StreamMessage::Item(value)) => Ok(value),
+            Some(StreamMessage::Item(value)) => Ok(Some(value)),
             Some(StreamMessage::Failed(error)) => Err(error),
             Some(StreamMessage::End) => Err(ClientError::Protocol(
                 "stream ended before its opening item",
@@ -6664,7 +6941,7 @@ async fn open_mux_stream(
     guard.disarm();
     Ok(DshStream {
         id: stream_id,
-        opening: Some(opening),
+        opening,
         receiver,
         commands: commands.clone(),
         shared: Arc::clone(shared),
@@ -12686,6 +12963,10 @@ mod tests {
             client.follow_workspaces().await,
             Err(ClientError::ConnectionClosed)
         ));
+        assert!(matches!(
+            client.follow_work(WorkFollowRequest::default()).await,
+            Err(ClientError::ConnectionClosed)
+        ));
         client.close().await.expect("close rpc-only client");
 
         let calls = recorded.lock().expect("lock recorded").clone();
@@ -12693,5 +12974,416 @@ mod tests {
         assert_eq!(calls[0].0, "/api/work/status");
 
         server.abort();
+    }
+
+    async fn mux_test_client() -> (DshClient, WebSocketStream<TcpStream>) {
+        let (socket, server) = websocket_pair().await;
+        let shared = Arc::new(MuxShared::new());
+        let (commands, command_receiver) = mpsc::channel(MUX_COMMAND_CAPACITY);
+        let task = tokio::spawn(run_mux(
+            socket,
+            command_receiver,
+            Duration::from_secs(1),
+            Arc::clone(&shared),
+            Arc::new(sensitive()),
+        ));
+        let client = DshClient {
+            http: reqwest::Client::builder()
+                .redirect(Policy::none())
+                .build()
+                .expect("build http client"),
+            base_url: Url::parse("http://127.0.0.1:1/").expect("base url"),
+            cookie: Cookie("dsh_session=test-cookie".to_owned()),
+            sensitive: Arc::new(sensitive()),
+            config: DshClientConfig {
+                request_timeout: Duration::from_secs(1),
+                stream_open_timeout: Duration::from_secs(1),
+            },
+            next_id: AtomicU64::new(0),
+            commands,
+            shared,
+            events: None,
+            client_id: "client-test".to_owned(),
+            task: Some(task),
+        };
+        (client, server)
+    }
+
+    #[test]
+    fn work_follow_request_and_event_wire_parsing() {
+        assert_eq!(
+            work_follow_args(&WorkFollowRequest::default()),
+            json!({ "request": {} })
+        );
+        assert_eq!(
+            work_follow_args(&WorkFollowRequest {
+                space_id: Some("git-abc".to_owned()),
+                project_id: Some("proj-1".to_owned()),
+                cwd: Some("/tmp/repo".to_owned()),
+                global: Some(false),
+                after_seq: Some(42),
+            }),
+            json!({
+                "request": {
+                    "spaceId": "git-abc",
+                    "projectId": "proj-1",
+                    "cwd": "/tmp/repo",
+                    "global": false,
+                    "afterSeq": 42
+                }
+            })
+        );
+
+        let full = parse_work_change_event(&json!({
+            "seq": 15,
+            "spaceId": "git-abc",
+            "type": "item.updated",
+            "itemId": "wi_01",
+            "batchId": "wb_02",
+            "at": "2026-12-08T15:00:00Z"
+        }))
+        .expect("parse full WorkChangeEvent");
+        assert_eq!(
+            full,
+            WorkChangeEvent {
+                seq: 15,
+                space_id: "git-abc".to_owned(),
+                event_type: "item.updated".to_owned(),
+                item_id: Some("wi_01".to_owned()),
+                batch_id: Some("wb_02".to_owned()),
+                at: "2026-12-08T15:00:00Z".to_owned(),
+            }
+        );
+
+        let space_only = parse_work_change_event(&json!({
+            "seq": 1,
+            "spaceId": "global",
+            "type": "space.created",
+            "at": "2026-12-08T15:00:00Z"
+        }))
+        .expect("parse minimal WorkChangeEvent");
+        assert_eq!(space_only.item_id, None);
+        assert_eq!(space_only.batch_id, None);
+
+        for malformed in [
+            json!("not-an-object"),
+            json!({ "spaceId": "s", "type": "item.created", "at": "t" }),
+            json!({ "seq": -1, "spaceId": "s", "type": "item.created", "at": "t" }),
+            json!({ "seq": 1, "spaceId": "", "type": "item.created", "at": "t" }),
+            json!({ "seq": 1, "spaceId": "s", "type": "", "at": "t" }),
+            json!({ "seq": 1, "spaceId": "s", "type": "item.created", "at": "" }),
+            json!({ "seq": 1, "spaceId": "s", "type": "item.created", "itemId": 9, "at": "t" }),
+            json!({ "seq": 1, "spaceId": "s", "type": "item.created", "batchId": true, "at": "t" }),
+        ] {
+            assert!(
+                matches!(
+                    parse_work_change_event(&malformed),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected Protocol error for malformed work/follow event: {malformed}"
+            );
+        }
+    }
+
+    async fn read_ws_json(server: &mut WebSocketStream<TcpStream>) -> Value {
+        let Message::Text(text) = timeout(Duration::from_secs(1), server.next())
+            .await
+            .expect("read ws frame within timeout")
+            .expect("ws frame arrives")
+            .expect("valid ws frame")
+        else {
+            panic!("expected text ws frame");
+        };
+        serde_json::from_str(&text).expect("parse ws frame JSON")
+    }
+
+    #[tokio::test]
+    async fn follow_work_opens_streams_events_and_cancels_over_mux() {
+        let (client, mut server) = mux_test_client().await;
+
+        let mut stream = client
+            .follow_work(WorkFollowRequest {
+                space_id: Some("git-metis".to_owned()),
+                after_seq: Some(3),
+                ..WorkFollowRequest::default()
+            })
+            .await
+            .expect("open work/follow without blocking for an opening item");
+
+        let open = read_ws_json(&mut server).await;
+        assert_eq!(open["type"], "open");
+        assert_eq!(open["endpoint"], "work/follow");
+        assert_eq!(
+            open["payload"],
+            json!({
+                "args": {
+                    "request": {
+                        "spaceId": "git-metis",
+                        "afterSeq": 3
+                    }
+                }
+            })
+        );
+        let stream_id = open["streamId"].as_str().expect("open streamId").to_owned();
+
+        for value in [
+            json!({
+                "seq": 4,
+                "spaceId": "git-metis",
+                "type": "item.created",
+                "itemId": "wi_1",
+                "at": "2026-12-08T15:10:00Z"
+            }),
+            json!({
+                "seq": 5,
+                "spaceId": "git-metis",
+                "type": "batch.decided",
+                "batchId": "wb_9",
+                "at": "2026-12-08T15:10:01Z"
+            }),
+        ] {
+            server
+                .send(Message::Text(
+                    json!({ "type": "item", "streamId": stream_id, "value": value })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .expect("send work event");
+        }
+
+        assert_eq!(
+            stream.next_event().await.expect("first event ok"),
+            Some(WorkChangeEvent {
+                seq: 4,
+                space_id: "git-metis".to_owned(),
+                event_type: "item.created".to_owned(),
+                item_id: Some("wi_1".to_owned()),
+                batch_id: None,
+                at: "2026-12-08T15:10:00Z".to_owned(),
+            })
+        );
+        assert_eq!(
+            stream.next_event().await.expect("second event ok"),
+            Some(WorkChangeEvent {
+                seq: 5,
+                space_id: "git-metis".to_owned(),
+                event_type: "batch.decided".to_owned(),
+                item_id: None,
+                batch_id: Some("wb_9".to_owned()),
+                at: "2026-12-08T15:10:01Z".to_owned(),
+            })
+        );
+
+        stream.cancel();
+        let cancel = read_ws_json(&mut server).await;
+        assert_eq!(cancel["type"], "cancel");
+        assert_eq!(cancel["streamId"], stream_id);
+
+        client.close().await.expect("close mux test client");
+    }
+
+    #[tokio::test]
+    async fn follow_work_handles_host_end_and_drop_cancel_over_mux() {
+        let (client, mut server) = mux_test_client().await;
+
+        let mut ended_stream = client
+            .follow_work(WorkFollowRequest {
+                global: Some(true),
+                ..WorkFollowRequest::default()
+            })
+            .await
+            .expect("open work/follow");
+        let ended_open = read_ws_json(&mut server).await;
+        let ended_stream_id = ended_open["streamId"]
+            .as_str()
+            .expect("first streamId")
+            .to_owned();
+        server
+            .send(Message::Text(
+                json!({ "type": "end", "streamId": ended_stream_id })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send end frame");
+        assert_eq!(ended_stream.next_event().await.expect("end ok"), None);
+
+        let drop_stream = client
+            .follow_work(WorkFollowRequest::default())
+            .await
+            .expect("open drop-test work/follow");
+        let drop_open = read_ws_json(&mut server).await;
+        let drop_stream_id = drop_open["streamId"]
+            .as_str()
+            .expect("drop streamId")
+            .to_owned();
+        drop(drop_stream);
+        let drop_cancel = read_ws_json(&mut server).await;
+        assert_eq!(drop_cancel["type"], "cancel");
+        assert_eq!(drop_cancel["streamId"], drop_stream_id);
+
+        client.close().await.expect("close mux test client");
+    }
+
+    #[test]
+    fn session_list_parses_optional_pending_input_gracefully() {
+        let summaries = parse_session_list(&json!({
+            "items": [
+                {
+                    "sessionId": "s-absent",
+                    "updatedAt": 10,
+                    "agentAvailable": true,
+                    "running": false,
+                    "blank": false
+                },
+                {
+                    "sessionId": "s-array",
+                    "updatedAt": 20,
+                    "agentAvailable": true,
+                    "running": true,
+                    "blank": false,
+                    "pendingInput": ["approval", "question", "approval", "future-kind", 42]
+                },
+                {
+                    "sessionId": "s-string",
+                    "updatedAt": 30,
+                    "agentAvailable": true,
+                    "running": true,
+                    "blank": false,
+                    "pendingInput": "question"
+                },
+                {
+                    "sessionId": "s-null-and-unknown",
+                    "updatedAt": 40,
+                    "agentAvailable": false,
+                    "running": false,
+                    "blank": false,
+                    "pendingInput": { "unexpected": true }
+                }
+            ]
+        }))
+        .expect("parse session/list with optional pendingInput");
+
+        assert_eq!(summaries[0].pending_input, Vec::new());
+        assert_eq!(
+            summaries[1].pending_input,
+            vec![
+                SessionPendingInput::Approval,
+                SessionPendingInput::Question,
+                SessionPendingInput::Other,
+            ]
+        );
+        assert_eq!(
+            summaries[2].pending_input,
+            vec![SessionPendingInput::Question]
+        );
+        assert_eq!(summaries[3].pending_input, Vec::new());
+    }
+
+    #[test]
+    fn user_questions_projection_parses_active_settled_null_and_unknown_shapes() {
+        let active_val = json!({
+            "active": [
+                {
+                    "callId": "call_1",
+                    "state": "open",
+                    "questions": [
+                        {
+                            "id": "q-1",
+                            "header": "Deploy",
+                            "question": "Choose a target environment"
+                        }
+                    ]
+                },
+                {
+                    "callId": "call_2",
+                    "state": "continued",
+                    "questions": [
+                        {
+                            "id": "q-2",
+                            "header": "Fallback Header"
+                        }
+                    ]
+                }
+            ],
+            "settled": []
+        });
+        assert_eq!(
+            parse_user_questions_projection(&active_val),
+            Some(UserQuestionsAttention {
+                has_pending: true,
+                active_count: 2,
+                title: Some("Choose a target environment".to_owned()),
+            })
+        );
+
+        let header_fallback = json!({
+            "active": [
+                {
+                    "callId": "call_2",
+                    "state": "continued",
+                    "questions": [{ "id": "q-2", "header": "Plan Review" }]
+                }
+            ],
+            "settled": []
+        });
+        assert_eq!(
+            parse_user_questions_projection(&header_fallback),
+            Some(UserQuestionsAttention {
+                has_pending: true,
+                active_count: 1,
+                title: Some("Plan Review".to_owned()),
+            })
+        );
+
+        let settled_only = json!({
+            "active": [],
+            "settled": [{ "callId": "call_1", "answers": [] }]
+        });
+        assert_eq!(
+            parse_user_questions_projection(&settled_only),
+            Some(UserQuestionsAttention::default())
+        );
+
+        assert_eq!(
+            parse_user_questions_projection(&Value::Null),
+            Some(UserQuestionsAttention::default())
+        );
+
+        for unknown in [
+            json!(true),
+            json!(123),
+            json!("legacy"),
+            json!({ "unrelated": 1 }),
+            json!({ "active": "not-an-array" }),
+        ] {
+            assert_eq!(
+                parse_user_questions_projection(&unknown),
+                None,
+                "expected None for unknown shape {unknown}"
+            );
+        }
+
+        let control = parse_session_control_event(&json!({
+            "type": "projection",
+            "sessionId": "sess-q",
+            "seq": 11,
+            "changes": [
+                { "key": "userQuestions", "val": active_val }
+            ]
+        }))
+        .expect("parse session/control userQuestions projection");
+        let SessionControlEvent::Projection { changes, .. } = control else {
+            panic!("expected Projection");
+        };
+        assert_eq!(
+            changes[0].user_questions_attention(),
+            Some(UserQuestionsAttention {
+                has_pending: true,
+                active_count: 2,
+                title: Some("Choose a target environment".to_owned()),
+            })
+        );
     }
 }

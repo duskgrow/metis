@@ -9952,6 +9952,7 @@ fn sidebar_catalog_renders_cold_sessions_search_snippets_archived_toggle_and_dis
         format_status: None,
         title: Some(title.to_owned()),
         projections: None,
+        pending_input: Vec::new(),
     };
 
     cx.update(|_, cx| {
@@ -15720,6 +15721,463 @@ fn review_rail_full_patch_includes_untracked_files_without_hiding_them(cx: &mut 
             "expected untracked binary metadata for new_b.bin, got {binary_text:?}"
         );
     });
+}
+
+fn sample_work_item(
+    id: &str,
+    state: &str,
+    title: &str,
+    priority: Option<&str>,
+    lease_session_id: Option<&str>,
+) -> super::work_bridge::WorkItemSummary {
+    super::work_bridge::WorkItemSummary {
+        id: id.to_owned(),
+        space_id: "sp-alpha".to_owned(),
+        kind: "task".to_owned(),
+        parent_id: None,
+        batch_id: None,
+        state: state.to_owned(),
+        title: title.to_owned(),
+        priority: priority.map(str::to_owned),
+        review_policy: "human".to_owned(),
+        blocked_by: Vec::new(),
+        child_count: 0,
+        child_done_count: 0,
+        updated_at: "2026-12-08T16:00:00Z".to_owned(),
+        lease_session_id: lease_session_id.map(str::to_owned),
+        how_to_experience: None,
+    }
+}
+
+fn sample_work_snapshot(bound_session_id: Option<&str>) -> super::work_bridge::WorkSpaceSnapshot {
+    let space = super::work_bridge::WorkSpaceSummary {
+        id: "sp-alpha".to_owned(),
+        kind: "git".to_owned(),
+        name: "alpha".to_owned(),
+        root_path: Some("/work/alpha".to_owned()),
+        git_branch: Some("main".to_owned()),
+    };
+    let done = sample_work_item("W-4", "done", "Archive old telemetry", None, None);
+    super::work_bridge::WorkSpaceSnapshot {
+        spaces: vec![space.clone()],
+        active_space: Some(space),
+        items: vec![
+            sample_work_item("W-2", "inbox", "Triage cache miss report", Some("p2"), None),
+            sample_work_item("W-1", "review", "Review auth migration", Some("p1"), None),
+            sample_work_item(
+                "W-3",
+                "in_progress",
+                "Wire Work view",
+                Some("p1"),
+                bound_session_id,
+            ),
+            done.clone(),
+        ],
+        recent_done: vec![done],
+        batches: Vec::new(),
+        counts: super::work_bridge::WorkCounts {
+            review: 1,
+            inbox: 1,
+            in_progress: 1,
+            done: 1,
+            ..Default::default()
+        },
+        latest_seq: 12,
+        selected_detail: None,
+        connection_state: super::work_bridge::WorkConnectionState::Live,
+    }
+}
+
+#[gpui_kit::test]
+fn work_view_opens_work_item_participates_in_back_forward_and_preserves_session(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let commands = Rc::new(RefCell::new(
+        Vec::<super::work_bridge::WorkSyncCommand>::new(),
+    ));
+    let commands_cb = Rc::clone(&commands);
+    let snapshot = sample_work_snapshot(Some("one"));
+    let detail_summary = snapshot
+        .items
+        .iter()
+        .find(|item| item.id == "W-3")
+        .cloned()
+        .expect("W-3 summary");
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_work_command_handler_for_test(Rc::new(move |cmd| {
+                commands_cb.borrow_mut().push(cmd);
+            }));
+            view.set_work_snapshot_for_test(snapshot, cx);
+        });
+    });
+    settle(&mut cx);
+
+    cx.update(|window, _| {
+        assert!(window.find("work-view-bound-pill-W-3").visible());
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.handle_work_view_event_for_test(
+                WorkViewEvent::SelectSidebarMode(SidebarMode::Work),
+                window,
+                cx,
+            );
+            view.handle_work_view_event_for_test(
+                WorkViewEvent::OpenWorkItem("W-3".to_owned()),
+                window,
+                cx,
+            );
+            view.set_work_detail_for_test(
+                Some(super::work_bridge::WorkItemDetail {
+                    summary: detail_summary,
+                    why: "Expose ledger state inside Workbench.".to_owned(),
+                    goal: "Render Work items in document flow.".to_owned(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    assert_eq!(
+        view.read_with(&cx, |view, _| view.sidebar_mode()),
+        SidebarMode::Work
+    );
+    assert_eq!(
+        view.read_with(&cx, |view, _| view.current_main_view()),
+        Some(MainView::WorkItem {
+            item_id: "W-3".to_owned(),
+        })
+    );
+    assert!(
+        commands
+            .borrow()
+            .contains(&super::work_bridge::WorkSyncCommand::SelectDetail(Some(
+                "W-3".to_owned()
+            ),))
+    );
+    cx.update(|window, _| {
+        assert!(window.find("work-view-sidebar").visible());
+    });
+
+    let went_back =
+        cx.update(|window, cx| view.update(cx, |view, cx| view.navigate_back(window, cx)));
+    settle(&mut cx);
+    assert!(went_back);
+    assert_eq!(
+        view.read_with(&cx, |view, _| view.current_main_view()),
+        Some(MainView::Session(session("one")))
+    );
+
+    let went_forward =
+        cx.update(|window, cx| view.update(cx, |view, cx| view.navigate_forward(window, cx)));
+    settle(&mut cx);
+    assert!(went_forward);
+    assert_eq!(
+        view.read_with(&cx, |view, _| view.current_main_view()),
+        Some(MainView::WorkItem {
+            item_id: "W-3".to_owned(),
+        })
+    );
+}
+
+fn sample_cold_question_catalog() -> (
+    metis::client::SessionSummary,
+    metis::client::WorkspaceSnapshot,
+) {
+    use metis::client::{SessionPendingInput, SessionSummary, WorkspaceRecord, WorkspaceSnapshot};
+
+    let summary = SessionSummary {
+        session_id: "s-cold-q".to_owned(),
+        updated_at: 42,
+        running: true,
+        agent_available: false,
+        blank: false,
+        cwd: Some("/work/alpha".to_owned()),
+        parent_session_id: None,
+        origin: None,
+        format_status: None,
+        title: Some("Cold Question Session".to_owned()),
+        projections: None,
+        pending_input: vec![SessionPendingInput::Question],
+    };
+    let workspaces = WorkspaceSnapshot {
+        items: vec![WorkspaceRecord {
+            id: "ws-1".to_owned(),
+            title: "Alpha".to_owned(),
+            path: "/work/alpha".to_owned(),
+            session_ids: vec!["s-cold-q".to_owned()],
+            created_at: "2026-12-08T16:00:00Z".to_owned(),
+            updated_at: "2026-12-08T16:00:00Z".to_owned(),
+        }],
+        archived_session_ids: Vec::new(),
+        pinned_session_ids: Vec::new(),
+    };
+    (summary, workspaces)
+}
+
+#[gpui_kit::test]
+fn needs_you_aggregates_immediate_and_work_decisions_and_jumps_to_session(cx: &mut TestAppContext) {
+    use super::work_view::ImmediateAttentionKind;
+    use metis::client::WorkspaceFollowEvent;
+
+    let mut projection = pending_preview();
+    projection.sessions[1].execution = ExecutionState::Failed;
+    rehome_on_host(&mut projection.sessions[0], "local", "ws-1", "/work/alpha");
+    rehome_on_host(&mut projection.sessions[1], "local", "ws-1", "/work/alpha");
+
+    let (handle, view, _) = open_preview(cx, projection);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let catalog_actions = Rc::new(RefCell::new(Vec::<super::TestCatalogAction>::new()));
+    let catalog_actions_cb = Rc::clone(&catalog_actions);
+    let (cold_summary, workspaces) = sample_cold_question_catalog();
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.set_catalog_action_handler_for_test(Some(Rc::new(RefCell::new(move |action| {
+                catalog_actions_cb.borrow_mut().push(action);
+                true
+            }))));
+            view.update_catalog_for_test(
+                |catalog| {
+                    catalog.apply_session_list(vec![cold_summary]);
+                    catalog.apply_workspace_event(WorkspaceFollowEvent::Baseline(workspaces));
+                },
+                cx,
+            );
+            view.set_work_snapshot_for_test(sample_work_snapshot(Some("one")), cx);
+        });
+    });
+    settle(&mut cx);
+
+    let needs_you = view.read_with(&cx, |view, _| view.needs_you_snapshot());
+    let immediate: Vec<(&str, ImmediateAttentionKind)> = needs_you
+        .immediate
+        .iter()
+        .map(|item| (item.session_id.as_str(), item.kind))
+        .collect();
+    assert_eq!(
+        immediate,
+        vec![
+            ("one", ImmediateAttentionKind::Approval),
+            ("s-cold-q", ImmediateAttentionKind::Question),
+            ("two", ImmediateAttentionKind::Failed),
+        ]
+    );
+    let decisions: Vec<(&str, &str)> = needs_you
+        .work_decisions
+        .iter()
+        .map(|item| (item.item_id.as_str(), item.state.as_str()))
+        .collect();
+    assert_eq!(decisions, vec![("W-1", "review"), ("W-2", "inbox")]);
+    assert_eq!(needs_you.total_count(), 5);
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.handle_work_view_event_for_test(
+                WorkViewEvent::SelectSidebarMode(SidebarMode::Work),
+                window,
+                cx,
+            );
+            view.handle_work_view_event_for_test(
+                WorkViewEvent::JumpToAttentionSession("two".to_owned()),
+                window,
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    assert_eq!(
+        view.read_with(&cx, |view, _| view.sidebar_mode()),
+        SidebarMode::Sessions
+    );
+    let selected_id = view.read_with(&cx, |view, _| match view.current_main_view() {
+        Some(MainView::Session(key)) => Some(key.session_id),
+        _ => None,
+    });
+    assert_eq!(selected_id.as_deref(), Some("two"));
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.handle_work_view_event_for_test(
+                WorkViewEvent::SelectSidebarMode(SidebarMode::Work),
+                window,
+                cx,
+            );
+            view.handle_work_view_event_for_test(
+                WorkViewEvent::JumpToAttentionSession("s-cold-q".to_owned()),
+                window,
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+    assert_eq!(
+        view.read_with(&cx, |view, _| view.sidebar_mode()),
+        SidebarMode::Sessions
+    );
+    assert_eq!(
+        catalog_actions.borrow().as_slice(),
+        &[super::TestCatalogAction::OpenOrAttach {
+            session_id: "s-cold-q".to_owned(),
+            workspace_id: Some("ws-1".to_owned()),
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn work_view_start_investigation_prefills_draft_without_auto_sending(cx: &mut TestAppContext) {
+    let mut projection = preview();
+    rehome_on_host(&mut projection.sessions[0], "local", "ws-1", "/work/alpha");
+    let expected_session = projection.sessions[0].key.clone();
+    let (handle, view, intents) = open_preview(cx, projection);
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_work_snapshot_for_test(sample_work_snapshot(Some("one")), cx);
+            view.handle_work_view_event_for_test(
+                WorkViewEvent::SelectSidebarMode(SidebarMode::Work),
+                window,
+                cx,
+            );
+            view.handle_work_view_event_for_test(
+                WorkViewEvent::OpenWorkItem("W-4".to_owned()),
+                window,
+                cx,
+            );
+            view.handle_work_view_event_for_test(
+                WorkViewEvent::StartInvestigation {
+                    item_id: "W-4".to_owned(),
+                    title: "Archive old telemetry".to_owned(),
+                    space_root: Some("/work/alpha".to_owned()),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    assert_eq!(
+        view.read_with(&cx, |view, _| view.sidebar_mode()),
+        SidebarMode::Sessions
+    );
+    assert_eq!(
+        view.read_with(&cx, |view, _| view.current_main_view()),
+        Some(MainView::Session(expected_session))
+    );
+    let draft = input(&view, &cx).read_with(&cx, |input, _| input.value());
+    assert!(
+        draft.contains("W-4")
+            && draft.contains("Archive old telemetry")
+            && draft.contains("work_get"),
+        "expected investigation draft referencing W-4, got {draft:?}"
+    );
+    assert!(
+        intents.borrow().is_empty(),
+        "StartInvestigation must prefill the draft without auto-sending: {:?}",
+        intents.borrow()
+    );
+}
+
+#[gpui_kit::test]
+fn work_sync_async_events_do_not_steal_focus_or_selection(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+    set_draft(&mut cx, &view, "in-progress draft", 0..5);
+    let input_focus = input(&view, &cx).read_with(&cx, gpui_kit::Focusable::focus_handle);
+    assert!(cx.update(|window, _| input_focus.is_focused(window)));
+
+    let mut incoming = sample_work_snapshot(Some("one"));
+    incoming.latest_seq = 99;
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.apply_work_sync_event_for_test(
+                super::work_bridge::WorkSyncEvent::Snapshot(Box::new(incoming)),
+                cx,
+            );
+        });
+    });
+    settle(&mut cx);
+
+    assert_eq!(
+        view.read_with(&cx, |view, _| view.sidebar_mode()),
+        SidebarMode::Sessions
+    );
+    assert_eq!(
+        view.read_with(&cx, |view, _| view.current_main_view()),
+        Some(MainView::Session(session("one")))
+    );
+    assert_eq!(
+        input(&view, &cx).read_with(&cx, |input, _| input.value()),
+        "in-progress draft"
+    );
+    assert!(
+        cx.update(|window, _| input_focus.is_focused(window)),
+        "async WorkSyncEvent::Snapshot must not steal composer focus"
+    );
+    let decision_ids: Vec<String> = view
+        .read_with(&cx, |view, _| view.needs_you_snapshot())
+        .work_decisions
+        .into_iter()
+        .map(|item| item.item_id)
+        .collect();
+    assert_eq!(decision_ids, vec!["W-1".to_owned(), "W-2".to_owned()]);
+}
+
+#[gpui_kit::test]
+fn startup_restore_draft_survives_projection_before_session_list(cx: &mut TestAppContext) {
+    use super::restore_state::{RestoreStateStore, WorkbenchRestoreState};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let (handle, view, _) = open_preview(cx, preview());
+    let mut cx = visual(handle, cx);
+    settle(&mut cx);
+
+    let dir = std::env::temp_dir().join(format!(
+        "metis-startup-restore-guard-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let store = RestoreStateStore::from_state_root(
+        &dir,
+        Rc::new(|| UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+    );
+    let mut restored = WorkbenchRestoreState {
+        selected_session_id: Some("cold-restored".to_owned()),
+        ..WorkbenchRestoreState::default()
+    };
+    restored
+        .drafts
+        .insert("cold-restored".to_owned(), "keep restored draft".to_owned());
+    store.save(&restored).expect("save restore state");
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, _| view.seed_restore_state(store));
+    });
+    let mut other_projection = preview();
+    other_projection.sessions.truncate(1);
+    replace(&mut cx, &view, other_projection);
+
+    let preserved = view.read_with(&cx, |view, _| {
+        view.preserved_drafts.get("cold-restored").cloned()
+    });
+    assert_eq!(preserved.as_deref(), Some("keep restored draft"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[path = "review_tests.rs"]

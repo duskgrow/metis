@@ -12,8 +12,9 @@ use std::{
 };
 
 use metis::client::{
-    SessionControlEvent, SessionFormatStatus, SessionOrigin, SessionProjectionChange,
-    SessionSearchResult, SessionSummary, WorkspaceFollowEvent, WorkspaceRecord, WorkspaceSnapshot,
+    SessionControlEvent, SessionFormatStatus, SessionOrigin, SessionPendingInput,
+    SessionProjectionChange, SessionSearchResult, SessionSummary, WorkspaceFollowEvent,
+    WorkspaceRecord, WorkspaceSnapshot, parse_user_questions_projection,
 };
 use serde_json::Value;
 
@@ -115,6 +116,9 @@ struct SessionRecord {
     host_id: Option<String>,
     /// Last `session/control` sequence applied to live projections for this session.
     control_seq: Option<i64>,
+    pending_input: Vec<SessionPendingInput>,
+    pending_question: bool,
+    pending_question_title: Option<String>,
 }
 
 impl SessionRecord {
@@ -131,11 +135,14 @@ impl SessionRecord {
             format_status: None,
             host_id: None,
             control_seq: None,
+            pending_input: Vec::new(),
+            pending_question: false,
+            pending_question_title: None,
         }
     }
 
     fn from_summary(summary: SessionSummary) -> Self {
-        Self {
+        let mut record = Self {
             session_id: summary.session_id,
             title: clean_optional_text(summary.title),
             updated_at: Some(summary.updated_at),
@@ -147,7 +154,18 @@ impl SessionRecord {
             format_status: summary.format_status,
             host_id: None,
             control_seq: None,
+            pending_input: summary.pending_input,
+            pending_question: false,
+            pending_question_title: None,
+        };
+        if let Some(val) = summary
+            .projections
+            .as_ref()
+            .and_then(|hints| hints.values.get("userQuestions"))
+        {
+            record.apply_user_questions_value(val);
         }
+        record
     }
 
     fn merge_summary(&mut self, summary: SessionSummary) {
@@ -166,6 +184,15 @@ impl SessionRecord {
         }
         self.origin = summary.origin;
         self.format_status = summary.format_status;
+        self.pending_input = summary.pending_input;
+        if self.control_seq.is_none()
+            && let Some(val) = summary
+                .projections
+                .as_ref()
+                .and_then(|hints| hints.values.get("userQuestions"))
+        {
+            self.apply_user_questions_value(val);
+        }
     }
 
     fn apply_projection_values(&mut self, values: &HashMap<String, Value>) {
@@ -174,6 +201,14 @@ impl SessionRecord {
         }
         if let Some(running) = values.get("running").and_then(Value::as_bool) {
             self.running = running;
+        }
+        if let Some(val) = values.get("userQuestions") {
+            self.apply_user_questions_value(val);
+        } else {
+            // A `session/control` baseline carries the full projection map for this
+            // session; omission clears any stale pending question after reconnect.
+            self.pending_question = false;
+            self.pending_question_title = None;
         }
     }
 
@@ -186,8 +221,16 @@ impl SessionRecord {
                         self.running = running;
                     }
                 }
+                "userQuestions" => self.apply_user_questions_value(&change.val),
                 _ => {}
             }
+        }
+    }
+
+    fn apply_user_questions_value(&mut self, val: &Value) {
+        if let Some(attention) = parse_user_questions_projection(val) {
+            self.pending_question = attention.has_pending;
+            self.pending_question_title = attention.title;
         }
     }
 
@@ -218,7 +261,7 @@ pub(super) struct LocalSessionUpsert {
 
 /// Projection of one visible session row for sidebar rendering.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(clippy::struct_excessive_bools)] // Independent sidebar display flags: running, pinned, archived, attached.
+#[allow(clippy::struct_excessive_bools)] // Independent sidebar display flags: running, pinned, archived, attached, pending question.
 pub(super) struct CatalogSessionEntry {
     pub(super) session_id: String,
     pub(super) workspace_id: Option<String>,
@@ -231,6 +274,43 @@ pub(super) struct CatalogSessionEntry {
     pub(super) parent_session_id: Option<String>,
     pub(super) format_status: Option<SessionFormatStatus>,
     pub(super) search_snippet: Option<String>,
+    pub(super) pending_input: Vec<SessionPendingInput>,
+    pub(super) has_pending_question: bool,
+    pub(super) pending_question_title: Option<String>,
+}
+
+impl CatalogSessionEntry {
+    /// Pending input classifications reported for this session, if any.
+    #[allow(dead_code)] // Inspected by catalog attention unit tests.
+    pub(super) fn pending_input(&self) -> &[SessionPendingInput] {
+        &self.pending_input
+    }
+
+    /// Whether this session currently has an unanswered user question (from either
+    /// `userQuestions` projection updates or `pendingInput`).
+    pub(super) fn has_pending_question(&self) -> bool {
+        self.has_pending_question || self.pending_input.contains(&SessionPendingInput::Question)
+    }
+
+    /// Best-effort title/prompt text for the active unanswered user question, if known.
+    pub(super) fn pending_question_title(&self) -> Option<&str> {
+        self.pending_question_title.as_deref()
+    }
+
+    /// Highest-priority cross-session attention signal for this session, if any.
+    ///
+    /// Precedence: `Approval` > `Question` > `Other`.
+    pub(super) fn pending_attention_kind(&self) -> Option<SessionPendingInput> {
+        if self.pending_input.contains(&SessionPendingInput::Approval) {
+            Some(SessionPendingInput::Approval)
+        } else if self.has_pending_question() {
+            Some(SessionPendingInput::Question)
+        } else if self.pending_input.contains(&SessionPendingInput::Other) {
+            Some(SessionPendingInput::Other)
+        } else {
+            None
+        }
+    }
 }
 
 /// One ordered workspace group returned by [`SessionCatalog::visible_workspaces_and_sessions`].
@@ -257,6 +337,7 @@ pub(super) struct SessionCatalog {
     pinned_session_ids: HashSet<String>,
     pinned_order: Vec<String>,
     search_overlay: SessionSearchOverlay,
+    session_list_loaded: bool,
 }
 
 impl SessionCatalog {
@@ -278,12 +359,18 @@ impl SessionCatalog {
         &mut self.search_overlay
     }
 
+    /// Returns whether at least one authoritative `session/list` baseline has been applied.
+    pub(super) const fn has_session_list(&self) -> bool {
+        self.session_list_loaded
+    }
+
     /// Replaces/refreshes the cold + live session baseline from `session/list`.
     ///
     /// Existing sessions still returned by `session/list` keep newer live control metadata
     /// when `session/list` omits a title; sessions absent from `session/list` are dropped
     /// unless they remain referenced by a workspace or control stream.
     pub(super) fn apply_session_list(&mut self, sessions: Vec<SessionSummary>) {
+        self.session_list_loaded = true;
         let mut seen = HashSet::with_capacity(sessions.len());
         for summary in sessions {
             let id = summary.session_id.clone();
@@ -532,6 +619,45 @@ impl SessionCatalog {
         self.sessions
             .get(session_id)
             .map(|record| (record.title.as_deref(), record.cwd.as_deref()))
+    }
+
+    /// Returns non-archived sessions currently carrying a cross-session attention
+    /// signal (`pendingInput` or active `userQuestions`), ordered deterministically
+    /// by urgency (`Approval` -> `Question` -> `Other`), recency, and `session_id`.
+    pub(super) fn sessions_needing_attention(
+        &self,
+        attached: &HashSet<String>,
+    ) -> Vec<CatalogSessionEntry> {
+        let mut entries: Vec<CatalogSessionEntry> = self
+            .sessions
+            .iter()
+            .filter_map(|(session_id, record)| {
+                let workspace_id = self.workspace_id_for_session(session_id);
+                let entry = self.build_matched_entry(
+                    session_id,
+                    workspace_id.as_deref(),
+                    Some(record),
+                    attached,
+                    "",
+                    false,
+                    None,
+                )?;
+                (!entry.archived && entry.pending_attention_kind().is_some()).then_some(entry)
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            let rank = |kind: Option<SessionPendingInput>| match kind {
+                Some(SessionPendingInput::Approval) => 0u8,
+                Some(SessionPendingInput::Question) => 1u8,
+                Some(SessionPendingInput::Other) => 2u8,
+                None => 3u8,
+            };
+            rank(a.pending_attention_kind())
+                .cmp(&rank(b.pending_attention_kind()))
+                .then_with(|| Reverse(a.updated_at).cmp(&Reverse(b.updated_at)))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        entries
     }
 
     /// Projects visible workspaces and sessions according to `filter`, `attached` live
@@ -786,6 +912,9 @@ impl SessionCatalog {
             parent_session_id: record.and_then(|rec| rec.parent_session_id.clone()),
             format_status: record.and_then(|rec| rec.format_status),
             search_snippet: snippet,
+            pending_input: record.map_or_else(Vec::new, |rec| rec.pending_input.clone()),
+            has_pending_question: record.is_some_and(|rec| rec.pending_question),
+            pending_question_title: record.and_then(|rec| rec.pending_question_title.clone()),
         })
     }
 }
@@ -972,7 +1101,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use metis::client::{
-        SessionControlEvent, SessionFormatStatus, SessionProjectionBaseline,
+        SessionControlEvent, SessionFormatStatus, SessionPendingInput, SessionProjectionBaseline,
         SessionProjectionChange, SessionSearchHit, SessionSearchResult, SessionSummary,
         WorkspaceFollowEvent, WorkspaceRecord, WorkspaceSnapshot,
     };
@@ -993,6 +1122,7 @@ mod tests {
             cwd: Some(format!("/repo/{id}")),
             title: title.map(str::to_owned),
             projections: None,
+            pending_input: Vec::new(),
         }
     }
 
@@ -1353,5 +1483,177 @@ mod tests {
         let lru = ActiveSessionLru::default();
         assert_eq!(lru.max_active(), 16);
         assert!(lru.is_empty());
+    }
+
+    #[test]
+    fn pending_input_and_baseline_user_questions_order_attention_and_skip_archived() {
+        let mut catalog = SessionCatalog::new(Some("local".to_owned()));
+        let mut approval_summary = summary("s-approval", Some("Approve Deploy"), 100, true);
+        approval_summary.pending_input =
+            vec![SessionPendingInput::Question, SessionPendingInput::Approval];
+        let mut other_summary = summary("s-other", Some("Needs Input"), 250, true);
+        other_summary.pending_input = vec![SessionPendingInput::Other];
+        let mut archived_summary = summary("s-archived", Some("Archived Question"), 400, false);
+        archived_summary.pending_input = vec![SessionPendingInput::Question];
+
+        catalog.apply_session_list(vec![
+            approval_summary,
+            summary("s-question", Some("Deploy Config"), 200, true),
+            other_summary,
+            archived_summary,
+        ]);
+        catalog.apply_workspace_event(WorkspaceFollowEvent::Baseline(WorkspaceSnapshot {
+            items: vec![workspace(
+                "ws-1",
+                "Metis",
+                "/repo/metis",
+                &["s-approval", "s-question", "s-other", "s-archived"],
+            )],
+            archived_session_ids: vec!["s-archived".to_owned()],
+            pinned_session_ids: vec![],
+        }));
+
+        let mut baseline_values = HashMap::new();
+        baseline_values.insert(
+            "userQuestions".to_owned(),
+            json!({
+                "active": [{
+                    "callId": "call_1",
+                    "state": "open",
+                    "questions": [{
+                        "id": "q-1",
+                        "header": "Deploy",
+                        "question": "Choose a target environment"
+                    }]
+                }],
+                "settled": []
+            }),
+        );
+        let mut projections = HashMap::new();
+        projections.insert(
+            "s-question".to_owned(),
+            SessionProjectionBaseline {
+                as_of_seq: 3,
+                values: baseline_values,
+            },
+        );
+        catalog.apply_control_event(SessionControlEvent::Baseline { projections });
+
+        let attached = HashSet::from(["s-approval".to_owned()]);
+        let attention = catalog.sessions_needing_attention(&attached);
+        let ids: Vec<&str> = attention.iter().map(|e| e.session_id.as_str()).collect();
+        // Approval precedes Question, which precedes Other; archived sessions are excluded.
+        assert_eq!(ids, vec!["s-approval", "s-question", "s-other"]);
+        assert_eq!(
+            attention[0].pending_input(),
+            &[SessionPendingInput::Question, SessionPendingInput::Approval]
+        );
+        assert!(attention[0].has_pending_question());
+        assert_eq!(
+            attention[0].pending_attention_kind(),
+            Some(SessionPendingInput::Approval)
+        );
+        assert!(attention[1].has_pending_question());
+        assert_eq!(
+            attention[1].pending_question_title(),
+            Some("Choose a target environment")
+        );
+        assert_eq!(
+            attention[1].pending_attention_kind(),
+            Some(SessionPendingInput::Question)
+        );
+        assert!(!attention[2].has_pending_question());
+        assert_eq!(
+            attention[2].pending_attention_kind(),
+            Some(SessionPendingInput::Other)
+        );
+    }
+
+    #[test]
+    fn control_projection_user_questions_sets_preserves_unknown_and_clears() {
+        let mut catalog = SessionCatalog::new(Some("local".to_owned()));
+        catalog.apply_session_list(vec![summary("s-q", Some("Deploy Config"), 200, true)]);
+        let attached = HashSet::new();
+
+        // Incremental projection activates pending question.
+        catalog.apply_control_event(SessionControlEvent::Projection {
+            session_id: "s-q".to_owned(),
+            seq: 2,
+            changes: vec![SessionProjectionChange {
+                key: "userQuestions".to_owned(),
+                val: json!({
+                    "active": [{
+                        "callId": "call_1",
+                        "state": "open",
+                        "questions": [{ "id": "q-1", "question": "Approve rollout?" }]
+                    }],
+                    "settled": []
+                }),
+            }],
+        });
+        let active = catalog.sessions_needing_attention(&attached);
+        assert_eq!(active.len(), 1);
+        assert!(active[0].has_pending_question());
+        assert_eq!(active[0].pending_question_title(), Some("Approve rollout?"));
+
+        // Unknown/future shape is ignored without clobbering existing pending state.
+        catalog.apply_control_event(SessionControlEvent::Projection {
+            session_id: "s-q".to_owned(),
+            seq: 3,
+            changes: vec![SessionProjectionChange {
+                key: "userQuestions".to_owned(),
+                val: json!({ "futureSchema": true }),
+            }],
+        });
+        let still_active = catalog.sessions_needing_attention(&attached);
+        assert_eq!(still_active.len(), 1);
+        assert_eq!(
+            still_active[0].pending_question_title(),
+            Some("Approve rollout?")
+        );
+
+        // Settled/empty active list clears pending question.
+        catalog.apply_control_event(SessionControlEvent::Projection {
+            session_id: "s-q".to_owned(),
+            seq: 4,
+            changes: vec![SessionProjectionChange {
+                key: "userQuestions".to_owned(),
+                val: json!({
+                    "active": [],
+                    "settled": [{ "callId": "call_1", "answers": [] }]
+                }),
+            }],
+        });
+        assert_eq!(catalog.sessions_needing_attention(&attached), Vec::new());
+
+        // Re-activating with header fallback and clearing with null.
+        catalog.apply_control_event(SessionControlEvent::Projection {
+            session_id: "s-q".to_owned(),
+            seq: 5,
+            changes: vec![SessionProjectionChange {
+                key: "userQuestions".to_owned(),
+                val: json!({
+                    "active": [{
+                        "callId": "call_2",
+                        "state": "continued",
+                        "questions": [{ "id": "q-2", "header": "Plan Review" }]
+                    }],
+                    "settled": []
+                }),
+            }],
+        });
+        let reactivated = catalog.sessions_needing_attention(&attached);
+        assert_eq!(reactivated.len(), 1);
+        assert_eq!(reactivated[0].pending_question_title(), Some("Plan Review"));
+
+        catalog.apply_control_event(SessionControlEvent::Projection {
+            session_id: "s-q".to_owned(),
+            seq: 6,
+            changes: vec![SessionProjectionChange {
+                key: "userQuestions".to_owned(),
+                val: serde_json::Value::Null,
+            }],
+        });
+        assert_eq!(catalog.sessions_needing_attention(&attached), Vec::new());
     }
 }

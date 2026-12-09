@@ -11,19 +11,23 @@ mod models_settings;
 mod navigation;
 mod permission_dialog;
 mod question_dock;
+mod restore_state;
 mod session_catalog;
 mod timeline;
 mod tool_call;
+pub(crate) mod work_bridge;
+pub(crate) mod work_view;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashSet, VecDeque, hash_map::RandomState},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque, hash_map::RandomState},
     fmt::Write as _,
     fs,
     hash::{BuildHasher as _, Hasher as _},
     path::Path,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use gpui_kit::{
@@ -96,11 +100,28 @@ use models_settings::{
     ModelsSettingsSnapshot, TokensProvider, collect_credential_refs, sheet_width_for_viewport,
 };
 use navigation::SessionNavigation;
+use restore_state::{
+    BoundedSessionCache, MAX_PERSISTED_ATTACHED_SESSIONS, MAX_PRESERVED_DRAFTS,
+    MAX_PRESERVED_SCROLL_POSITIONS, RestoreStateStore, SavedScrollPosition, WorkbenchRestoreState,
+    plan_startup_restore,
+};
 use session_catalog::{
     ActiveSessionLru, CatalogFilter, CatalogWorkspaceGroup, DEFAULT_MAX_ACTIVE_SESSIONS,
     SessionCatalog, SessionSearchOverlay,
 };
 use timeline::SessionTimeline;
+use work_bridge::{
+    WorkItemDetail, WorkOwnerAction, WorkSpaceSnapshot, WorkSpaceTarget, WorkSyncCommand,
+    WorkSyncEvent, bound_work_for_session, parse_artifact_read_response,
+};
+use work_view::{
+    AttachedSessionAttention, NeedsYouSnapshot, SidebarMode, WorkArtifactPreview, WorkDetailState,
+    WorkEventHandler, WorkSidebarState, WorkViewEvent, collect_needs_you, render_bound_work_pill,
+    render_needs_you_section, render_sidebar_mode_switch, render_work_item_detail,
+    render_work_sidebar,
+};
+
+const RESTORE_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 const SIDEBAR_WIDTH: f32 = 268.;
 const SIDEBAR_COMPACT_WIDTH: f32 = 240.;
@@ -1274,7 +1295,7 @@ impl MainViewController {
     pub(super) fn current_session(&self) -> Option<&SessionKey> {
         match self.navigation.current_view() {
             MainView::Session(session) => Some(session),
-            MainView::Subagent { .. } => None,
+            MainView::Subagent { .. } | MainView::WorkItem { .. } => None,
         }
     }
 
@@ -1297,11 +1318,12 @@ impl MainViewController {
         projection: &WorkbenchProjection,
         snapshot: NavigationSnapshot,
         question_for: impl FnOnce(&SessionKey) -> Option<UserQuestionProjection>,
+        keep_cold: impl Fn(&str) -> bool,
     ) {
         self.snapshot = snapshot;
         let current = self.navigation.current_view().clone();
         self.navigation.restore(current.clone(), &self.snapshot);
-        self.navigation.prune(&self.snapshot);
+        self.navigation.prune(&self.snapshot, keep_cold);
         let session = self
             .current_session()
             .and_then(|key| projection.session(key));
@@ -1340,23 +1362,71 @@ impl MainViewController {
         true
     }
 
-    fn return_to_origin(
-        &mut self,
-        projection: &WorkbenchProjection,
-        question: Option<&UserQuestionProjection>,
-    ) -> bool {
-        if !self.navigation.return_to_origin(&self.snapshot) {
+    fn open_work_item(&mut self, item_id: String) -> bool {
+        if !self.navigation.open_work_item(item_id, &self.snapshot) {
             return false;
         }
-        let session = self
-            .current_session()
-            .and_then(|key| projection.session(key));
-        let topology = Self::topology_for(self.navigation.current_view(), session, question);
+        let topology = Self::topology_for(self.navigation.current_view(), None, None);
         self.pending_focus = Some(
             self.focus
                 .restore(topology, self.navigation.focus().clone()),
         );
         true
+    }
+
+    fn return_to_origin(
+        &mut self,
+        projection: &WorkbenchProjection,
+        question_for: impl FnOnce(&SessionKey) -> Option<UserQuestionProjection>,
+    ) -> bool {
+        if !self.navigation.return_to_origin(&self.snapshot) {
+            return false;
+        }
+        self.finish_history_transition(projection, question_for);
+        true
+    }
+
+    #[cfg(test)]
+    fn back(
+        &mut self,
+        projection: &WorkbenchProjection,
+        question_for: impl FnOnce(&SessionKey) -> Option<UserQuestionProjection>,
+    ) -> bool {
+        if !self.navigation.back(&self.snapshot) {
+            return false;
+        }
+        self.finish_history_transition(projection, question_for);
+        true
+    }
+
+    #[cfg(test)]
+    fn forward(
+        &mut self,
+        projection: &WorkbenchProjection,
+        question_for: impl FnOnce(&SessionKey) -> Option<UserQuestionProjection>,
+    ) -> bool {
+        if !self.navigation.forward(&self.snapshot) {
+            return false;
+        }
+        self.finish_history_transition(projection, question_for);
+        true
+    }
+
+    fn finish_history_transition(
+        &mut self,
+        projection: &WorkbenchProjection,
+        question_for: impl FnOnce(&SessionKey) -> Option<UserQuestionProjection>,
+    ) {
+        let session = self
+            .current_session()
+            .and_then(|key| projection.session(key));
+        let question = self.current_session().and_then(question_for);
+        let topology =
+            Self::topology_for(self.navigation.current_view(), session, question.as_ref());
+        self.pending_focus = Some(
+            self.focus
+                .restore(topology, self.navigation.focus().clone()),
+        );
     }
 
     fn note_focus(
@@ -1926,6 +1996,17 @@ pub(super) struct ActiveImagePreview {
 pub(super) type TestAttachmentImageFetchHandler =
     Rc<dyn Fn(&SessionKey, &ImageAttachmentRef, bool) -> Option<AttachmentLoadState>>;
 
+#[derive(Default)]
+struct WorkUiState {
+    detail_loading: bool,
+    detail_error: Option<String>,
+    action_busy: bool,
+    action_error: Option<String>,
+    batch_filter: Option<String>,
+    show_done: bool,
+    explicit_space: Option<WorkSpaceTarget>,
+}
+
 pub(crate) struct Workbench {
     theme: ThemeController,
     projection: WorkbenchProjection,
@@ -1974,6 +2055,23 @@ pub(crate) struct Workbench {
     host_queue_override: BTreeMap<SessionKey, HostQueueSnapshot>,
     #[cfg(test)]
     catalog_action_handler_override: Option<TestCatalogActionHandler>,
+    #[cfg(test)]
+    work_command_handler_override: Option<Rc<dyn Fn(WorkSyncCommand)>>,
+    sidebar_mode: SidebarMode,
+    needs_you_expanded: bool,
+    work_snapshot: WorkSpaceSnapshot,
+    work_detail: Option<WorkItemDetail>,
+    work_detail_item_id: Option<String>,
+    work_ui: WorkUiState,
+    work_active_target: WorkSpaceTarget,
+    work_artifact_preview: Option<WorkArtifactPreview>,
+    work_next_action_request: u64,
+    pending_work_action_request: Option<u64>,
+    pending_artifact_request: Option<(u64, String, String)>,
+    pending_work_draft: Option<(String, String)>,
+    pending_work_draft_workspace: Option<(String, String)>,
+    work_sidebar_scroll: ScrollHandle,
+    work_detail_scroll: ScrollHandle,
     /// Per-installation client device prefix used to tag `requestId` values
     /// (`metis:<deviceId>:<uuid>` per ADR 0023 Guardrail 5).
     device_id: String,
@@ -1994,6 +2092,23 @@ pub(crate) struct Workbench {
     session_catalog: SessionCatalog,
     catalog_filter: CatalogFilter,
     active_session_lru: ActiveSessionLru,
+    /// Attached session IDs ordered most-recently-used first, kept in lockstep
+    /// with `active_session_lru` for deterministic restore-state persistence.
+    attached_session_mru: VecDeque<String>,
+    /// Session IDs evicted from the 16-session live window back to cold so
+    /// projection pruning preserves their drafts/scroll anchors instead of
+    /// treating them as deleted sessions.
+    evicted_cold_sessions: BTreeSet<String>,
+    /// Lightweight per-session composer drafts preserved across 16-session LRU
+    /// eviction and desktop restarts (bounded to 64 entries).
+    preserved_drafts: BoundedSessionCache<String>,
+    /// Lightweight per-session timeline reading anchors preserved across
+    /// 16-session LRU eviction and desktop restarts (bounded to 64 entries).
+    preserved_scrolls: BoundedSessionCache<SavedScrollPosition>,
+    restore_store: Option<RestoreStateStore>,
+    pending_startup_restore: Option<WorkbenchRestoreState>,
+    restore_save_task: Option<Task<()>>,
+    last_persisted_restore_state: Option<WorkbenchRestoreState>,
     catalog_notice: Option<String>,
     catalog_search_task: Option<Task<()>>,
     catalog_search_generation: u64,
@@ -2043,7 +2158,9 @@ impl Workbench {
         });
         let parent = cx.weak_entity();
         let timeline = first.map(|session| {
-            cx.new(|cx| SessionTimeline::new(session, HistoryPaginationView::default(), parent, cx))
+            cx.new(|cx| {
+                SessionTimeline::new(session, HistoryPaginationView::default(), None, parent, cx)
+            })
         });
         let device_id = default_device_id();
         let request_nonce = default_request_nonce_generator();
@@ -2055,6 +2172,7 @@ impl Workbench {
                     session,
                     None,
                     &queue,
+                    None,
                     device_id.clone(),
                     Rc::clone(&request_nonce),
                     parent,
@@ -2066,9 +2184,18 @@ impl Workbench {
         });
         let window_handle = window.window_handle();
         let mut active_session_lru = ActiveSessionLru::new(DEFAULT_MAX_ACTIVE_SESSIONS);
+        let mut attached_session_mru = VecDeque::with_capacity(DEFAULT_MAX_ACTIVE_SESSIONS);
         for session in &projection.sessions {
             active_session_lru.touch(&session.key.session_id);
+            if let Some(pos) = attached_session_mru
+                .iter()
+                .position(|id| id == &session.key.session_id)
+            {
+                attached_session_mru.remove(pos);
+            }
+            attached_session_mru.push_front(session.key.session_id.clone());
         }
+        attached_session_mru.truncate(MAX_PERSISTED_ATTACHED_SESSIONS);
         Self {
             theme,
             projection,
@@ -2117,6 +2244,23 @@ impl Workbench {
             host_queue_override: BTreeMap::new(),
             #[cfg(test)]
             catalog_action_handler_override: None,
+            #[cfg(test)]
+            work_command_handler_override: None,
+            sidebar_mode: SidebarMode::Sessions,
+            needs_you_expanded: true,
+            work_snapshot: WorkSpaceSnapshot::default(),
+            work_detail: None,
+            work_detail_item_id: None,
+            work_ui: WorkUiState::default(),
+            work_active_target: WorkSpaceTarget::default(),
+            work_artifact_preview: None,
+            work_next_action_request: 0,
+            pending_work_action_request: None,
+            pending_artifact_request: None,
+            pending_work_draft: None,
+            pending_work_draft_workspace: None,
+            work_sidebar_scroll: ScrollHandle::new(),
+            work_detail_scroll: ScrollHandle::new(),
             device_id,
             request_nonce,
             effects: Rc::clone(effects),
@@ -2132,6 +2276,14 @@ impl Workbench {
             session_catalog: SessionCatalog::new(Some("local".to_owned())),
             catalog_filter: CatalogFilter::default(),
             active_session_lru,
+            attached_session_mru,
+            evicted_cold_sessions: BTreeSet::new(),
+            preserved_drafts: BoundedSessionCache::new(MAX_PRESERVED_DRAFTS),
+            preserved_scrolls: BoundedSessionCache::new(MAX_PRESERVED_SCROLL_POSITIONS),
+            restore_store: None,
+            pending_startup_restore: None,
+            restore_save_task: None,
+            last_persisted_restore_state: None,
             catalog_notice: None,
             catalog_search_task: None,
             catalog_search_generation: 0,
@@ -3193,7 +3345,7 @@ impl Workbench {
     fn source_session(&self) -> Option<&SessionKey> {
         self.controller
             .as_ref()
-            .map(|controller| controller.navigation.current_view().source_session())
+            .and_then(|controller| controller.navigation.current_view().source_session())
     }
 
     fn current_projection(&self) -> Option<&SessionProjection> {
@@ -4240,6 +4392,7 @@ impl Workbench {
         workspace_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.pending_startup_restore = None;
         #[cfg(test)]
         if self.intercept_catalog_action_for_test(TestCatalogAction::OpenOrAttach {
             session_id: session_id.clone(),
@@ -4255,6 +4408,7 @@ impl Workbench {
         workspace_id: String,
         cx: &mut Context<Self>,
     ) {
+        self.pending_startup_restore = None;
         #[cfg(test)]
         if self.intercept_catalog_action_for_test(TestCatalogAction::CreateSession {
             workspace_id: workspace_id.clone(),
@@ -4497,7 +4651,7 @@ impl Workbench {
         self.sync_permission_confirm_dialog_window(window, cx);
         let _ = self.reconcile_active_image_preview();
         self.sync_image_preview_dialog_window(window, cx);
-        self.active_session_lru.touch(&projection.key.session_id);
+        self.touch_active_session(&projection.key.session_id);
         self.replace_review_rail_source(&projection, cx);
         self.retarget_jobs_rail(&projection.key, cx);
         self.cancel_project_auto_selection();
@@ -4507,20 +4661,45 @@ impl Workbench {
         let jobs = self.jobs_projection_for(&projection.key);
         let pagination = self.history_pagination_for(&projection.key);
         let host_queue = self.host_queue_snapshot_for(&projection);
+        let initial_scroll = self
+            .preserved_scrolls
+            .get(&projection.key.session_id)
+            .copied();
+        let initial_draft = self
+            .preserved_drafts
+            .get(&projection.key.session_id)
+            .cloned();
         self.reconcile_expanded_job_for_projection(&projection.key, &jobs, cx);
         if let Some(timeline) = &self.timeline {
             timeline.update(cx, |timeline, cx| {
-                timeline.set_session(&projection, pagination, cx);
+                timeline.set_session(&projection, pagination, initial_scroll, cx);
                 timeline.set_jobs(&projection.key, jobs, cx);
             });
         }
         if let Some(composer) = &self.composer {
             composer.update(cx, |composer, cx| {
-                composer.set_session(&projection, question, &host_queue, window, cx);
+                composer.set_session(
+                    &projection,
+                    question,
+                    &host_queue,
+                    initial_draft.as_deref(),
+                    window,
+                    cx,
+                );
             });
         }
+        self.persist_restore_state_now(cx);
+        self.sync_work_space_target();
         self.show_current_host_notices(cx);
         self.apply_pending_focus(window, cx);
+        if self
+            .pending_work_draft
+            .as_ref()
+            .is_some_and(|(session_id, _)| session_id == &projection.key.session_id)
+            && let Some((_, draft)) = self.pending_work_draft.take()
+        {
+            self.prefill_composer_draft_if_empty(&projection.key, &draft, window, cx);
+        }
         cx.notify();
     }
 
@@ -5170,42 +5349,814 @@ impl Workbench {
     }
 
     fn return_to_origin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let origin_question = self
-            .source_session()
-            .and_then(|key| self.active_user_question_for(key));
-        let Some(controller) = &mut self.controller else {
+        let Some(mut controller) = self.controller.take() else {
             return;
         };
-        if !controller.return_to_origin(&self.projection, origin_question.as_ref()) {
+        let transitioned =
+            controller.return_to_origin(&self.projection, |key| self.active_user_question_for(key));
+        self.controller = Some(controller);
+        if !transitioned {
             return;
         }
+        self.finish_history_view_transition(window, cx);
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn navigate_back(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut controller) = self.controller.take() else {
+            return false;
+        };
+        let transitioned =
+            controller.back(&self.projection, |key| self.active_user_question_for(key));
+        self.controller = Some(controller);
+        if !transitioned {
+            return false;
+        }
+        self.finish_history_view_transition(window, cx);
+        true
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn navigate_forward(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut controller) = self.controller.take() else {
+            return false;
+        };
+        let transitioned =
+            controller.forward(&self.projection, |key| self.active_user_question_for(key));
+        self.controller = Some(controller);
+        if !transitioned {
+            return false;
+        }
+        self.finish_history_view_transition(window, cx);
+        true
+    }
+
+    fn finish_history_view_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_project_auto_selection();
         let _ = self.reconcile_pending_permission_confirmation();
         self.sync_permission_confirm_dialog_window(window, cx);
         let _ = self.reconcile_active_image_preview();
         self.sync_image_preview_dialog_window(window, cx);
-        if let Some(projection) = self.active_session_projection() {
+        let current_work_item = self.controller.as_ref().and_then(|controller| {
+            match controller.navigation.current_view() {
+                MainView::WorkItem { item_id } => Some(item_id.clone()),
+                MainView::Session(_) | MainView::Subagent { .. } => None,
+            }
+        });
+        if let Some(item_id) = current_work_item {
+            self.sync_work_detail_selection(item_id);
+        } else if let Some(projection) = self.active_session_projection() {
+            self.navigation.update(cx, |navigation, cx| {
+                navigation.select_session(&self.projection, &projection.key, cx);
+            });
             self.retarget_jobs_rail(&projection.key, cx);
             let question = self.active_user_question_for(&projection.key);
             let jobs = self.jobs_projection_for(&projection.key);
             let pagination = self.history_pagination_for(&projection.key);
             let host_queue = self.host_queue_snapshot_for(&projection);
+            let initial_scroll = self
+                .preserved_scrolls
+                .get(&projection.key.session_id)
+                .copied();
+            let initial_draft = self
+                .preserved_drafts
+                .get(&projection.key.session_id)
+                .cloned();
             self.reconcile_expanded_job_for_projection(&projection.key, &jobs, cx);
             if let Some(timeline) = &self.timeline {
                 timeline.update(cx, |timeline, cx| {
-                    timeline.set_session(&projection, pagination, cx);
+                    timeline.set_session(&projection, pagination, initial_scroll, cx);
                     timeline.set_jobs(&projection.key, jobs, cx);
                 });
             }
             if let Some(composer) = &self.composer {
                 composer.update(cx, |composer, cx| {
-                    composer.set_session(&projection, question, &host_queue, window, cx);
+                    composer.set_session(
+                        &projection,
+                        question,
+                        &host_queue,
+                        initial_draft.as_deref(),
+                        window,
+                        cx,
+                    );
                 });
             }
+            self.sync_work_space_target();
         }
         self.show_current_host_notices(cx);
         self.apply_pending_focus(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn promote_pending_work_draft_for_workspace(
+        &mut self,
+        workspace_id: &str,
+        session_id: &str,
+    ) {
+        if self
+            .pending_work_draft_workspace
+            .as_ref()
+            .is_some_and(|(ws_id, _)| ws_id == workspace_id)
+            && let Some((_, draft)) = self.pending_work_draft_workspace.take()
+        {
+            self.pending_work_draft = Some((session_id.to_owned(), draft));
+        }
+    }
+
+    fn active_workspace_cwd(&self) -> Option<String> {
+        let key = self
+            .source_session()
+            .or_else(|| self.projection.sessions.first().map(|session| &session.key));
+        if let Some(key) = key {
+            if let Some((_, Some(cwd))) = self.session_catalog.session_metadata(&key.session_id)
+                && !cwd.trim().is_empty()
+            {
+                return Some(cwd.to_owned());
+            }
+            if let Some((_, path)) = self
+                .session_catalog
+                .workspace_metadata(&key.worktree.project.project_id)
+                && !path.trim().is_empty()
+            {
+                return Some(path.to_owned());
+            }
+            if Path::new(&key.worktree.worktree_id).is_absolute() {
+                return Some(key.worktree.worktree_id.clone());
+            }
+        }
+        self.host
+            .as_ref()
+            .map(|host| host.local.project().path.clone())
+    }
+
+    pub(super) fn resolve_work_space_target(&self) -> WorkSpaceTarget {
+        if let Some(explicit) = &self.work_ui.explicit_space {
+            return explicit.clone();
+        }
+        if let Some(cwd) = self.active_workspace_cwd() {
+            WorkSpaceTarget {
+                cwd: Some(cwd),
+                space_id: None,
+                global: false,
+            }
+        } else {
+            WorkSpaceTarget {
+                cwd: None,
+                space_id: None,
+                global: true,
+            }
+        }
+    }
+
+    fn sync_work_space_target(&mut self) {
+        let desired = self.resolve_work_space_target();
+        if desired == self.work_active_target {
+            return;
+        }
+        self.work_active_target = desired.clone();
+        self.work_ui.batch_filter = None;
+        self.send_work_command(WorkSyncCommand::SelectSpace(desired));
+    }
+
+    fn send_work_command(&self, command: WorkSyncCommand) -> bool {
+        #[cfg(test)]
+        if let Some(handler) = self.work_command_handler_override.as_ref() {
+            handler(command);
+            return true;
+        }
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.send_work_command(command))
+    }
+
+    fn next_work_action_request_id(&mut self) -> u64 {
+        self.work_next_action_request = self.work_next_action_request.wrapping_add(1);
+        self.work_next_action_request
+    }
+
+    pub(super) fn apply_work_sync_event(&mut self, event: WorkSyncEvent) {
+        match event {
+            WorkSyncEvent::ConnectionState(state) => {
+                self.work_snapshot.connection_state = state;
+            }
+            WorkSyncEvent::Snapshot(snapshot) => {
+                let snapshot = *snapshot;
+                if let Some(detail) = snapshot.selected_detail.as_ref()
+                    && self.work_detail_item_id.as_deref() == Some(detail.summary.id.as_str())
+                {
+                    self.work_detail = Some(detail.clone());
+                    self.work_ui.detail_loading = false;
+                    self.work_ui.detail_error = None;
+                }
+                if let Some(active_batch) = self.work_ui.batch_filter.as_deref()
+                    && !snapshot.batches.iter().any(|batch| {
+                        batch.id == active_batch
+                            && matches!(batch.state.as_str(), "suggested" | "active")
+                    })
+                {
+                    self.work_ui.batch_filter = None;
+                }
+                self.work_snapshot = snapshot;
+            }
+            WorkSyncEvent::Detail { item_id, detail } => {
+                if self.work_detail_item_id.as_deref() != Some(item_id.as_str()) {
+                    return;
+                }
+                self.work_ui.detail_loading = false;
+                match detail {
+                    Ok(detail) => {
+                        self.work_detail = Some(*detail);
+                        self.work_ui.detail_error = None;
+                    }
+                    Err(error) => {
+                        self.work_detail = None;
+                        self.work_ui.detail_error = Some(error);
+                    }
+                }
+            }
+            WorkSyncEvent::ActionResult { request_id, result } => {
+                if self
+                    .pending_artifact_request
+                    .as_ref()
+                    .is_some_and(|(pending_id, _, _)| *pending_id == request_id)
+                {
+                    let (_, item_id, artifact_id) =
+                        self.pending_artifact_request.take().expect("matched");
+                    if let Some(preview) = self.work_artifact_preview.as_mut()
+                        && preview.item_id == item_id
+                        && preview.artifact_id == artifact_id
+                    {
+                        preview.loading = false;
+                        match result {
+                            Ok(value) => {
+                                match parse_artifact_read_response(&value, &preview.mime_type) {
+                                    Ok(parsed) => {
+                                        if let Some(name) = parsed.name {
+                                            preview.name = name;
+                                        }
+                                        if let Some(mime_type) = parsed.mime_type {
+                                            preview.mime_type = mime_type;
+                                        }
+                                        preview.content = Some(parsed.content);
+                                        preview.error = None;
+                                    }
+                                    Err(error) => {
+                                        preview.content = None;
+                                        preview.error = Some(error);
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                preview.content = None;
+                                preview.error = Some(error);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if self.pending_work_action_request == Some(request_id) {
+                    self.pending_work_action_request = None;
+                    self.work_ui.action_busy = false;
+                    match result {
+                        Ok(_) => self.work_ui.action_error = None,
+                        Err(error) => self.work_ui.action_error = Some(error),
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_needs_you_snapshot(&self) -> NeedsYouSnapshot {
+        let attached_attention: Vec<AttachedSessionAttention> = self
+            .projection
+            .sessions
+            .iter()
+            .filter_map(|session| {
+                let question = self.active_user_question_for(&session.key);
+                AttachedSessionAttention::from_projection(session, question.as_ref())
+            })
+            .collect();
+        let attached_ids = self.attached_session_ids();
+        let active_session_id = self.source_session().map(|key| key.session_id.as_str());
+        collect_needs_you(
+            &attached_attention,
+            &self.session_catalog,
+            &attached_ids,
+            active_session_id,
+            Some(&self.work_snapshot),
+        )
+    }
+
+    fn work_event_handler(cx: &Context<Self>) -> WorkEventHandler {
+        let weak = cx.weak_entity();
+        Rc::new(move |event, window, cx| {
+            if let Some(workbench) = weak.upgrade() {
+                workbench.update(cx, |this, cx| {
+                    this.handle_work_view_event(event, window, cx);
+                });
+            }
+        })
+    }
+
+    fn handle_work_view_event(
+        &mut self,
+        event: WorkViewEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            WorkViewEvent::SelectSidebarMode(mode) => {
+                self.sidebar_mode = mode;
+                if mode == SidebarMode::Work {
+                    self.sync_work_space_target();
+                }
+                cx.notify();
+            }
+            WorkViewEvent::ToggleNeedsYou => {
+                self.needs_you_expanded = !self.needs_you_expanded;
+                cx.notify();
+            }
+            WorkViewEvent::JumpToAttentionSession(session_id) => {
+                self.jump_to_attention_session(session_id, window, cx);
+            }
+            WorkViewEvent::OpenWorkItem(item_id) => {
+                self.open_work_item(&item_id, window, cx);
+            }
+            WorkViewEvent::ReturnToSession => {
+                self.return_to_origin(window, cx);
+            }
+            WorkViewEvent::SelectSpace(target) => {
+                if target.space_id.is_none() && !target.global && target.cwd.is_some() {
+                    self.work_ui.explicit_space = None;
+                } else {
+                    self.work_ui.explicit_space = Some(target.clone());
+                }
+                self.work_active_target = target.clone();
+                self.work_ui.batch_filter = None;
+                self.work_ui.action_error = None;
+                self.send_work_command(WorkSyncCommand::SelectSpace(target));
+                cx.notify();
+            }
+            WorkViewEvent::SelectBatchFilter(batch_id) => {
+                self.work_ui.batch_filter = batch_id;
+                cx.notify();
+            }
+            WorkViewEvent::ToggleShowDone => {
+                self.work_ui.show_done = !self.work_ui.show_done;
+                cx.notify();
+            }
+            WorkViewEvent::RefreshWork => {
+                self.work_ui.action_error = None;
+                self.send_work_command(WorkSyncCommand::Refresh);
+                cx.notify();
+            }
+            WorkViewEvent::OwnerAction(action) => {
+                self.handle_work_owner_action(action, cx);
+            }
+            WorkViewEvent::OpenOrResumeSession {
+                item_id,
+                session_id,
+                space_root,
+            } => {
+                self.open_or_resume_work_session(
+                    &item_id,
+                    session_id.as_deref(),
+                    space_root.as_deref(),
+                    window,
+                    cx,
+                );
+            }
+            WorkViewEvent::StartInvestigation {
+                item_id,
+                title,
+                space_root,
+            } => {
+                let clean_title = title.trim();
+                let draft = if clean_title.is_empty() {
+                    format!(
+                        "Investigate work item {item_id}. Call work_search and work_get(\"{item_id}\") to inspect its deliveries and handoffs, then recommend whether to reopen it, create a related item, or keep it as working as intended (WAI)."
+                    )
+                } else {
+                    format!(
+                        "Investigate work item {item_id} (\"{clean_title}\"). Call work_search and work_get(\"{item_id}\") to inspect its deliveries and handoffs, then recommend whether to reopen it, create a related item, or keep it as working as intended (WAI)."
+                    )
+                };
+                self.open_session_for_space_with_draft(space_root.as_deref(), draft, window, cx);
+            }
+            WorkViewEvent::OpenArtifact {
+                item_id,
+                artifact_id,
+            } => {
+                self.open_work_artifact(item_id, artifact_id, cx);
+            }
+        }
+    }
+
+    fn handle_work_owner_action(&mut self, action: WorkOwnerAction, cx: &mut Context<Self>) {
+        if !matches!(action, WorkOwnerAction::ReadArtifact { .. })
+            && !matches!(
+                self.work_snapshot.connection_state,
+                work_bridge::WorkConnectionState::Live
+            )
+        {
+            self.work_ui.action_busy = false;
+            self.work_ui.action_error =
+                Some("Work actions require a live Host connection.".to_owned());
+            cx.notify();
+            return;
+        }
+        let request_id = self.next_work_action_request_id();
+        self.work_ui.action_error = None;
+        if self.send_work_command(WorkSyncCommand::OwnerAction { request_id, action }) {
+            self.work_ui.action_busy = true;
+            self.pending_work_action_request = Some(request_id);
+        } else {
+            self.work_ui.action_busy = false;
+            self.work_ui.action_error =
+                Some("Work ledger is offline. Reconnect Host to apply this action.".to_owned());
+        }
+        cx.notify();
+    }
+
+    fn open_work_item(&mut self, item_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let item_id = trimmed.to_owned();
+        if let Some(controller) = &mut self.controller
+            && !controller.open_work_item(item_id.clone())
+        {
+            return;
+        }
+        self.work_ui.action_error = None;
+        self.sync_work_detail_selection(item_id);
+        self.apply_pending_focus(window, cx);
+        cx.notify();
+    }
+
+    fn sync_work_detail_selection(&mut self, item_id: String) {
+        let switching_item = self.work_detail_item_id.as_deref() != Some(item_id.as_str());
+        if switching_item {
+            self.work_artifact_preview = None;
+            self.pending_artifact_request = None;
+        }
+        self.work_detail_item_id = Some(item_id.clone());
+        self.work_ui.detail_error = None;
+
+        if self
+            .work_detail
+            .as_ref()
+            .is_some_and(|detail| detail.summary.id == item_id)
+        {
+            // Keep existing detail while refreshing in the background.
+        } else if let Some(cached) = self
+            .work_snapshot
+            .selected_detail
+            .as_ref()
+            .filter(|detail| detail.summary.id == item_id)
+        {
+            self.work_detail = Some(cached.clone());
+        } else {
+            self.work_detail = None;
+        }
+
+        let dispatched = self.send_work_command(WorkSyncCommand::SelectDetail(Some(item_id)));
+        self.work_ui.detail_loading = dispatched && self.work_detail.is_none();
+    }
+
+    fn open_work_artifact(&mut self, item_id: String, artifact_id: String, cx: &mut Context<Self>) {
+        let (name, mime_type) = self
+            .work_detail
+            .as_ref()
+            .filter(|detail| detail.summary.id == item_id)
+            .and_then(|detail| {
+                detail
+                    .deliveries
+                    .iter()
+                    .flat_map(|delivery| delivery.artifacts.iter())
+                    .find(|artifact| artifact.id == artifact_id)
+            })
+            .map_or_else(
+                || (artifact_id.clone(), "application/octet-stream".to_owned()),
+                |artifact| (artifact.name.clone(), artifact.mime_type.clone()),
+            );
+
+        self.work_artifact_preview = Some(WorkArtifactPreview {
+            item_id: item_id.clone(),
+            artifact_id: artifact_id.clone(),
+            name,
+            mime_type,
+            content: None,
+            loading: true,
+            error: None,
+        });
+
+        let request_id = self.next_work_action_request_id();
+        let action = WorkOwnerAction::ReadArtifact {
+            item_id: item_id.clone(),
+            artifact_id: artifact_id.clone(),
+        };
+        if self.send_work_command(WorkSyncCommand::OwnerAction { request_id, action }) {
+            self.pending_artifact_request = Some((request_id, item_id, artifact_id));
+        } else if let Some(preview) = self.work_artifact_preview.as_mut() {
+            preview.loading = false;
+            preview.error =
+                Some("Work ledger is offline. Reconnect Host to read artifacts.".to_owned());
+        }
+        cx.notify();
+    }
+
+    fn jump_to_attention_session(
+        &mut self,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_mode = SidebarMode::Sessions;
+        if let Some(live_key) = self
+            .projection
+            .sessions
+            .iter()
+            .find(|session| session.key.session_id == session_id)
+            .map(|session| session.key.clone())
+        {
+            self.open_session(live_key, window, cx);
+            return;
+        }
+        let workspace_id = self.session_catalog.workspace_id_for_session(&session_id);
+        self.dispatch_catalog_open_session(session_id, workspace_id, cx);
+        cx.notify();
+    }
+
+    fn open_or_resume_work_session(
+        &mut self,
+        item_id: &str,
+        session_id: Option<&str>,
+        space_root: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sid) = session_id.map(str::trim).filter(|sid| !sid.is_empty()) {
+            if let Some(live_key) = self
+                .projection
+                .sessions
+                .iter()
+                .find(|session| session.key.session_id == sid)
+                .map(|session| session.key.clone())
+            {
+                self.sidebar_mode = SidebarMode::Sessions;
+                self.open_session(live_key, window, cx);
+                return;
+            }
+            if self.session_catalog.session_metadata(sid).is_some() {
+                self.sidebar_mode = SidebarMode::Sessions;
+                let workspace_id = self.session_catalog.workspace_id_for_session(sid);
+                self.dispatch_catalog_open_session(sid.to_owned(), workspace_id, cx);
+                cx.notify();
+                return;
+            }
+        }
+
+        let item_title = self
+            .work_detail
+            .as_ref()
+            .filter(|detail| detail.summary.id == item_id)
+            .map(|detail| detail.summary.title.as_str())
+            .or_else(|| {
+                self.work_snapshot
+                    .items
+                    .iter()
+                    .find(|item| item.id == item_id)
+                    .map(|item| item.title.as_str())
+            })
+            .map(str::trim)
+            .filter(|title| !title.is_empty());
+        let draft = match item_title {
+            Some(title) => format!(
+                "Continue work item {item_id} (\"{title}\"). Call work_get(\"{item_id}\") first to review its plan and handoffs."
+            ),
+            None => format!(
+                "Continue work item {item_id}. Call work_get(\"{item_id}\") first to review its plan and handoffs."
+            ),
+        };
+        self.open_session_for_space_with_draft(space_root, draft, window, cx);
+    }
+
+    fn open_session_for_space_with_draft(
+        &mut self,
+        space_root: Option<&str>,
+        draft: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized_root = space_root.map(str::trim).filter(|root| !root.is_empty());
+
+        if let Some(live_key) = self.find_live_session_for_space(normalized_root) {
+            self.sidebar_mode = SidebarMode::Sessions;
+            self.open_session(live_key.clone(), window, cx);
+            self.prefill_composer_draft_if_empty(&live_key, &draft, window, cx);
+            return;
+        }
+
+        if let Some(root) = normalized_root {
+            let attached = self.attached_session_ids();
+            let groups = self
+                .session_catalog
+                .visible_workspaces_and_sessions(&CatalogFilter::default(), &attached);
+            if let Some(group) = groups
+                .iter()
+                .find(|group| group.path.as_deref() == Some(root))
+            {
+                if let Some(entry) = group.sessions.first() {
+                    self.sidebar_mode = SidebarMode::Sessions;
+                    self.pending_work_draft = Some((entry.session_id.clone(), draft));
+                    self.dispatch_catalog_open_session(
+                        entry.session_id.clone(),
+                        group.workspace_id.clone(),
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                if self.host.is_some()
+                    && let Some(workspace_id) = group.workspace_id.clone()
+                {
+                    self.sidebar_mode = SidebarMode::Sessions;
+                    self.pending_work_draft_workspace = Some((workspace_id.clone(), draft));
+                    self.dispatch_catalog_create_session(workspace_id, cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        self.sidebar_mode = SidebarMode::Sessions;
+        if self.controller.as_ref().is_some_and(|controller| {
+            matches!(
+                controller.navigation.current_view(),
+                MainView::WorkItem { .. }
+            )
+        }) {
+            self.return_to_origin(window, cx);
+        }
+        if let Some(active_key) = self.source_session().cloned() {
+            self.prefill_composer_draft_if_empty(&active_key, &draft, window, cx);
+        } else if let Some(first_key) = self.projection.sessions.first().map(|s| s.key.clone()) {
+            self.open_session(first_key.clone(), window, cx);
+            self.prefill_composer_draft_if_empty(&first_key, &draft, window, cx);
+        }
+    }
+
+    fn find_live_session_for_space(&self, space_root: Option<&str>) -> Option<SessionKey> {
+        let root = space_root?;
+        self.projection
+            .sessions
+            .iter()
+            .find(|session| {
+                session.key.worktree.worktree_id == root
+                    || self
+                        .session_catalog
+                        .session_metadata(&session.key.session_id)
+                        .and_then(|(_, cwd)| cwd)
+                        == Some(root)
+                    || self
+                        .session_catalog
+                        .workspace_metadata(&session.key.worktree.project.project_id)
+                        .map(|(_, path)| path)
+                        == Some(root)
+            })
+            .map(|session| session.key.clone())
+    }
+
+    fn prefill_composer_draft_if_empty(
+        &mut self,
+        session: &SessionKey,
+        draft: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(composer) = &self.composer {
+            composer.update(cx, |composer, cx| {
+                composer.prefill_draft_if_empty(session, draft, window, cx);
+            });
+        }
+    }
+
+    fn space_root_for_item(
+        &self,
+        detail: Option<&WorkItemDetail>,
+        item_id: &str,
+    ) -> Option<String> {
+        let space_id = detail
+            .map(|detail| detail.summary.space_id.as_str())
+            .or_else(|| {
+                self.work_snapshot
+                    .items
+                    .iter()
+                    .find(|item| item.id == item_id)
+                    .map(|item| item.space_id.as_str())
+            });
+        if let Some(space_id) = space_id {
+            if let Some(root) = self
+                .work_snapshot
+                .spaces
+                .iter()
+                .find(|space| space.id == space_id)
+                .and_then(|space| space.root_path.clone())
+            {
+                return Some(root);
+            }
+            if let Some(root) = self
+                .work_snapshot
+                .active_space
+                .as_ref()
+                .filter(|space| space.id == space_id)
+                .and_then(|space| space.root_path.clone())
+            {
+                return Some(root);
+            }
+        }
+        self.work_snapshot
+            .active_space
+            .as_ref()
+            .and_then(|space| space.root_path.clone())
+            .or_else(|| self.active_workspace_cwd())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_work_snapshot_for_test(
+        &mut self,
+        snapshot: WorkSpaceSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_work_sync_event(WorkSyncEvent::Snapshot(Box::new(snapshot)));
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_work_detail_for_test(
+        &mut self,
+        detail: Option<WorkItemDetail>,
+        cx: &mut Context<Self>,
+    ) {
+        self.work_detail = detail;
+        self.work_ui.detail_loading = false;
+        self.work_ui.detail_error = None;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn set_work_command_handler_for_test(
+        &mut self,
+        handler: Rc<dyn Fn(WorkSyncCommand)>,
+    ) {
+        self.work_command_handler_override = Some(handler);
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn apply_work_sync_event_for_test(
+        &mut self,
+        event: WorkSyncEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_work_sync_event(event);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn handle_work_view_event_for_test(
+        &mut self,
+        event: WorkViewEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_work_view_event(event, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) const fn sidebar_mode(&self) -> SidebarMode {
+        self.sidebar_mode
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn current_main_view(&self) -> Option<MainView> {
+        self.controller
+            .as_ref()
+            .map(|controller| controller.navigation.current_view().clone())
+    }
+
+    #[cfg(test)]
+    pub(in crate::workbench::session) fn needs_you_snapshot(&self) -> NeedsYouSnapshot {
+        self.collect_needs_you_snapshot()
     }
 
     fn model_menu_changed(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -5488,6 +6439,256 @@ impl Workbench {
         }
     }
 
+    pub(in crate::workbench::session) fn touch_active_session(&mut self, session_id: &str) {
+        self.active_session_lru.touch(session_id);
+        self.evicted_cold_sessions.remove(session_id);
+        if let Some(pos) = self
+            .attached_session_mru
+            .iter()
+            .position(|id| id == session_id)
+        {
+            self.attached_session_mru.remove(pos);
+        }
+        self.attached_session_mru.push_front(session_id.to_owned());
+        self.attached_session_mru
+            .truncate(MAX_PERSISTED_ATTACHED_SESSIONS);
+    }
+
+    pub(in crate::workbench::session) fn remove_active_session(
+        &mut self,
+        session_id: &str,
+    ) -> bool {
+        self.attached_session_mru.retain(|id| id != session_id);
+        self.active_session_lru.remove(session_id)
+    }
+
+    fn is_known_cold_session(&self, session_id: &str) -> bool {
+        self.evicted_cold_sessions.contains(session_id)
+            || self.session_catalog.session_metadata(session_id).is_some()
+    }
+
+    pub(in crate::workbench::session) fn seed_restore_state(&mut self, store: RestoreStateStore) {
+        let restored = store.load();
+        for (session_id, draft) in &restored.drafts {
+            self.preserved_drafts
+                .insert(session_id.clone(), draft.clone());
+        }
+        for (session_id, position) in &restored.scroll_positions {
+            self.preserved_scrolls.insert(
+                session_id.clone(),
+                SavedScrollPosition::from_persisted(*position),
+            );
+        }
+        self.pending_startup_restore = restored.has_restore_target().then(|| restored.clone());
+        self.last_persisted_restore_state = Some(restored);
+        self.restore_store = Some(store);
+    }
+
+    pub(in crate::workbench::session) fn prune_preserved_cold_state(&mut self) {
+        let live_ids: BTreeSet<&str> = self
+            .projection
+            .sessions
+            .iter()
+            .map(|session| session.key.session_id.as_str())
+            .collect();
+        let evicted_cold = &self.evicted_cold_sessions;
+        let catalog = &self.session_catalog;
+        self.preserved_drafts.retain_known(|id| {
+            live_ids.contains(id)
+                || evicted_cold.contains(id)
+                || catalog.session_metadata(id).is_some()
+        });
+        self.preserved_scrolls.retain_known(|id| {
+            live_ids.contains(id)
+                || evicted_cold.contains(id)
+                || catalog.session_metadata(id).is_some()
+        });
+    }
+
+    pub(in crate::workbench::session) fn apply_pending_startup_restore(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(restored) = self.pending_startup_restore.take() else {
+            return;
+        };
+        let attached = self.attached_session_ids();
+        let groups = self
+            .session_catalog
+            .visible_workspaces_and_sessions(&CatalogFilter::default(), &attached);
+        if let Some(target) = plan_startup_restore(&restored, &groups) {
+            let already_selected = self
+                .source_session()
+                .is_some_and(|key| key.session_id == target.session_id);
+            if !already_selected {
+                self.open_or_attach_catalog_session(target.session_id, target.workspace_id, cx);
+            }
+        }
+        self.persist_restore_state_now(cx);
+    }
+
+    pub(in crate::workbench::session) fn note_draft_changed(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if text.trim().is_empty() {
+            self.preserved_drafts.remove(session_id);
+        } else {
+            self.preserved_drafts
+                .insert(session_id.to_owned(), text.to_owned());
+        }
+        self.schedule_restore_state_save(cx);
+    }
+
+    pub(in crate::workbench::session) fn note_scroll_changed(
+        &mut self,
+        session_id: &str,
+        position: Option<SavedScrollPosition>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(saved) = position {
+            self.preserved_scrolls.insert(session_id.to_owned(), saved);
+        } else {
+            self.preserved_scrolls.remove(session_id);
+        }
+        self.schedule_restore_state_save(cx);
+    }
+
+    fn snapshot_restore_state(&self, cx: Option<&App>) -> WorkbenchRestoreState {
+        let current_projection = self.current_projection();
+        let selected_session_id = current_projection
+            .map(|session| session.key.session_id.clone())
+            .or_else(|| self.source_session().map(|key| key.session_id.clone()));
+        let selected_workspace_root = current_projection
+            .map(|session| session.key.worktree.worktree_id.clone())
+            .filter(|root| !root.is_empty())
+            .or_else(|| {
+                self.cold_start
+                    .as_ref()
+                    .map(|target| target.config.project_path.to_string_lossy().into_owned())
+            });
+
+        let mut attached_session_ids = Vec::with_capacity(MAX_PERSISTED_ATTACHED_SESSIONS);
+        if let Some(selected) = selected_session_id.as_ref() {
+            attached_session_ids.push(selected.clone());
+        }
+        for id in &self.attached_session_mru {
+            if attached_session_ids.len() >= MAX_PERSISTED_ATTACHED_SESSIONS {
+                break;
+            }
+            if !attached_session_ids.contains(id) {
+                attached_session_ids.push(id.clone());
+            }
+        }
+        for session in &self.projection.sessions {
+            if attached_session_ids.len() >= MAX_PERSISTED_ATTACHED_SESSIONS {
+                break;
+            }
+            if !attached_session_ids.contains(&session.key.session_id) {
+                attached_session_ids.push(session.key.session_id.clone());
+            }
+        }
+
+        let mut drafts: BTreeMap<String, String> = self
+            .preserved_drafts
+            .iter()
+            .map(|(id, draft)| (id.clone(), draft.clone()))
+            .collect();
+        if let (Some(cx), Some(composer)) = (cx, &self.composer) {
+            for (key, draft) in composer.read(cx).live_drafts(cx) {
+                if draft.trim().is_empty() {
+                    drafts.remove(&key.session_id);
+                } else {
+                    drafts.insert(key.session_id, draft);
+                }
+            }
+        }
+
+        let mut scroll_positions: BTreeMap<String, f32> = self
+            .preserved_scrolls
+            .iter()
+            .map(|(id, saved)| (id.clone(), saved.to_persisted()))
+            .collect();
+        if let (Some(cx), Some(timeline)) = (cx, &self.timeline) {
+            for (key, saved) in timeline.read(cx).live_scroll_positions(cx) {
+                if let Some(saved) = saved {
+                    scroll_positions.insert(key.session_id, saved.to_persisted());
+                } else {
+                    scroll_positions.remove(&key.session_id);
+                }
+            }
+        }
+
+        let mut state = WorkbenchRestoreState {
+            selected_session_id,
+            selected_workspace_root,
+            attached_session_ids,
+            drafts,
+            scroll_positions,
+            ..WorkbenchRestoreState::default()
+        };
+        state.normalize();
+        state
+    }
+
+    pub(in crate::workbench::session) fn persist_restore_state_now(&mut self, cx: &App) {
+        if self.pending_startup_restore.is_some() {
+            return;
+        }
+        let Some(store) = self.restore_store.as_ref() else {
+            return;
+        };
+        let state = self.snapshot_restore_state(Some(cx));
+        if self
+            .last_persisted_restore_state
+            .as_ref()
+            .is_some_and(|previous| previous.same_content(&state))
+        {
+            return;
+        }
+        if let Err(error) = store.save(&state) {
+            tracing::warn!(%error, "failed to save workbench restore state");
+        } else {
+            self.last_persisted_restore_state = Some(state);
+        }
+    }
+
+    fn persist_restore_state_without_cx(&mut self) {
+        if self.pending_startup_restore.is_some() {
+            return;
+        }
+        let Some(store) = self.restore_store.as_ref() else {
+            return;
+        };
+        let state = self.snapshot_restore_state(None);
+        if self
+            .last_persisted_restore_state
+            .as_ref()
+            .is_some_and(|previous| previous.same_content(&state))
+        {
+            return;
+        }
+        if let Err(error) = store.save(&state) {
+            tracing::warn!(%error, "failed to flush workbench restore state on drop");
+        } else {
+            self.last_persisted_restore_state = Some(state);
+        }
+    }
+
+    fn schedule_restore_state_save(&mut self, cx: &mut Context<Self>) {
+        if self.restore_store.is_none() || self.pending_startup_restore.is_some() {
+            return;
+        }
+        self.restore_save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RESTORE_SAVE_DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.persist_restore_state_now(cx);
+            });
+        }));
+    }
+
     /// Replace Host facts while preserving native per-Session UI state.
     #[allow(clippy::too_many_lines)] // Keeps projection replacement, topology sync, and focus restoration atomic.
     fn replace_projection(
@@ -5497,8 +6698,6 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use std::collections::BTreeSet;
-
         let focus_header_after_close = self.close_stale_host_menu(&projection, window, cx);
         let previous_session = self.source_session().cloned();
         let previous_approval = self
@@ -5535,9 +6734,12 @@ impl Workbench {
             if let Some(mut controller) = self.controller.take() {
                 if navigation_changed {
                     let snapshot = navigation_snapshot(&self.projection, first.key.clone());
-                    controller.replace_projection(&self.projection, snapshot, |key| {
-                        self.active_user_question_for(key)
-                    });
+                    controller.replace_projection(
+                        &self.projection,
+                        snapshot,
+                        |key| self.active_user_question_for(key),
+                        |session_id| self.is_known_cold_session(session_id),
+                    );
                 } else if refresh_current {
                     let current_question = controller
                         .current_session()
@@ -5595,12 +6797,40 @@ impl Workbench {
                     .collect::<BTreeSet<_>>();
                 self.attachment_images.prune(&live);
                 if let Some(timeline) = &self.timeline {
+                    let live_scrolls = timeline.read(cx).live_scroll_positions(cx);
+                    for (key, saved) in live_scrolls {
+                        if !live.contains(&key) && self.is_known_cold_session(&key.session_id) {
+                            if let Some(saved) = saved {
+                                self.preserved_scrolls.insert(key.session_id, saved);
+                            } else {
+                                self.preserved_scrolls.remove(&key.session_id);
+                            }
+                        }
+                    }
                     timeline.update(cx, |timeline, _| timeline.prune(&live));
                 }
                 if let Some(composer) = &self.composer {
+                    let live_drafts = composer.read(cx).live_drafts(cx);
+                    for (key, draft) in live_drafts {
+                        if !live.contains(&key) && self.is_known_cold_session(&key.session_id) {
+                            if draft.trim().is_empty() {
+                                self.preserved_drafts.remove(&key.session_id);
+                            } else {
+                                self.preserved_drafts.insert(key.session_id, draft);
+                            }
+                        }
+                    }
                     composer.update(cx, |composer, _| composer.prune(&live));
                 }
+                if self.pending_startup_restore.is_none() && self.session_catalog.has_session_list()
+                {
+                    self.prune_preserved_cold_state();
+                }
             }
+        }
+        if self.source_session() != previous_session.as_ref() {
+            self.persist_restore_state_now(cx);
+            self.sync_work_space_target();
         }
         self.sync_diff_connection(cx);
         if let Some(controller) = &mut self.controller {
@@ -5611,7 +6841,7 @@ impl Workbench {
             };
             if navigation_input_focused
                 && previous_session.as_ref()
-                    == Some(controller.navigation.current_view().source_session())
+                    == controller.navigation.current_view().source_session()
             {
                 controller.take_focus_intent();
             } else {
@@ -5691,15 +6921,25 @@ impl Workbench {
         let jobs = self.jobs_projection_for(&projection.key);
         let pagination = self.history_pagination_for(&projection.key);
         let host_queue = self.host_queue_snapshot_for(&projection);
+        let initial_scroll = self
+            .preserved_scrolls
+            .get(&projection.key.session_id)
+            .copied();
+        let initial_draft = self
+            .preserved_drafts
+            .get(&projection.key.session_id)
+            .cloned();
         self.reconcile_expanded_job_for_projection(&projection.key, &jobs, cx);
         if let Some(timeline) = &self.timeline {
             timeline.update(cx, |timeline, cx| {
-                timeline.set_session(&projection, pagination, cx);
+                timeline.set_session(&projection, pagination, initial_scroll, cx);
                 timeline.set_jobs(&projection.key, jobs, cx);
             });
         } else {
             let parent = cx.weak_entity();
-            let timeline = cx.new(|cx| SessionTimeline::new(&projection, pagination, parent, cx));
+            let timeline = cx.new(|cx| {
+                SessionTimeline::new(&projection, pagination, initial_scroll, parent, cx)
+            });
             timeline.update(cx, |timeline, cx| {
                 timeline.set_jobs(&projection.key, jobs, cx);
             });
@@ -5707,7 +6947,14 @@ impl Workbench {
         }
         if let Some(composer) = &self.composer {
             composer.update(cx, |composer, cx| {
-                composer.set_session(&projection, question, &host_queue, window, cx);
+                composer.set_session(
+                    &projection,
+                    question,
+                    &host_queue,
+                    initial_draft.as_deref(),
+                    window,
+                    cx,
+                );
             });
         } else {
             let parent = cx.weak_entity();
@@ -5719,6 +6966,7 @@ impl Workbench {
                     &projection,
                     question,
                     &host_queue,
+                    initial_draft.as_deref(),
                     device_id,
                     request_nonce,
                     parent,
@@ -5832,6 +7080,12 @@ impl Workbench {
     }
 }
 
+impl Drop for Workbench {
+    fn drop(&mut self) {
+        self.persist_restore_state_without_cx();
+    }
+}
+
 impl Render for Workbench {
     #[allow(clippy::too_many_lines)] // Stable shell geometry stays in one place.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5897,13 +7151,8 @@ impl Render for Workbench {
         let layout = ShellLayout::for_window(window, rail_visible);
         let current = current_view
             .as_ref()
-            .and_then(|view| {
-                let key = match view {
-                    MainView::Session(key) => key,
-                    MainView::Subagent { key } => &key.parent,
-                };
-                self.projection.session(key)
-            })
+            .and_then(MainView::source_session)
+            .and_then(|key| self.projection.session(key))
             .cloned();
         let stopping = current
             .as_ref()
@@ -5929,19 +7178,64 @@ impl Render for Workbench {
         } else {
             "Jobs".to_owned()
         };
-        let title = current
-            .as_ref()
-            .map_or("No Session selected", |session| session.title.as_str());
-        let context = current.as_ref().map_or_else(
-            || "No Host or Worktree selected".to_owned(),
-            |session| {
-                let key = &session.key;
-                format!(
-                    "{} · {} · {}",
-                    key.worktree.project.host_id, session.project_title, key.worktree.worktree_id
+        let title = match current_view.as_ref() {
+            Some(MainView::WorkItem { item_id }) => self
+                .work_detail
+                .as_ref()
+                .filter(|detail| detail.summary.id == *item_id)
+                .map(|detail| detail.summary.title.as_str())
+                .or_else(|| {
+                    self.work_snapshot
+                        .items
+                        .iter()
+                        .find(|item| item.id == *item_id)
+                        .map(|item| item.title.as_str())
+                })
+                .unwrap_or(item_id.as_str()),
+            _ => current
+                .as_ref()
+                .map_or("No Session selected", |session| session.title.as_str()),
+        };
+        let context = match current_view.as_ref() {
+            Some(MainView::WorkItem { item_id }) => {
+                self.work_snapshot.active_space.as_ref().map_or_else(
+                    || format!("Work · {item_id}"),
+                    |space| format!("Work · {} · {item_id}", space.name),
                 )
+            }
+            _ => current.as_ref().map_or_else(
+                || "No Host or Worktree selected".to_owned(),
+                |session| {
+                    let key = &session.key;
+                    format!(
+                        "{} · {} · {}",
+                        key.worktree.project.host_id,
+                        session.project_title,
+                        key.worktree.worktree_id
+                    )
+                },
+            ),
+        };
+        let work_event_handler = Self::work_event_handler(cx);
+        let needs_you = self.collect_needs_you_snapshot();
+        let bound_work = if matches!(current_view.as_ref(), Some(MainView::Session(_))) {
+            current.as_ref().and_then(|session| {
+                bound_work_for_session(&self.work_snapshot, &session.key.session_id)
+            })
+        } else {
+            None
+        };
+        let work_sidebar_state = WorkSidebarState {
+            selected_item_id: match current_view.as_ref() {
+                Some(MainView::WorkItem { item_id }) => Some(item_id.clone()),
+                _ => self.work_detail_item_id.clone(),
             },
-        );
+            active_batch_filter: self.work_ui.batch_filter.clone(),
+            show_done: self.work_ui.show_done,
+            current_workspace_cwd: self.active_workspace_cwd(),
+            busy_action: self.work_ui.action_busy,
+            action_error: self.work_ui.action_error.clone(),
+        };
         let connection = self.host_access.map_or_else(
             || match current
                 .as_ref()
@@ -6018,10 +7312,38 @@ impl Render for Workbench {
                     .w(px(layout.sidebar_width))
                     .h_full()
                     .flex_none()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
                     .bg(tokens.metis.navigation_surface)
                     .border_r_1()
                     .border_color(tokens.metis.border_subtle)
-                    .child(div().size_full().child(navigation)),
+                    .child(render_needs_you_section(
+                        &needs_you,
+                        self.needs_you_expanded,
+                        &tokens,
+                        &work_event_handler,
+                    ))
+                    .child(render_sidebar_mode_switch(
+                        self.sidebar_mode,
+                        &tokens,
+                        &work_event_handler,
+                    ))
+                    .child(match self.sidebar_mode {
+                        SidebarMode::Sessions => div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(navigation)
+                            .into_any_element(),
+                        SidebarMode::Work => render_work_sidebar(
+                            &self.work_snapshot,
+                            &work_sidebar_state,
+                            &self.work_sidebar_scroll,
+                            &tokens,
+                            &work_event_handler,
+                        ),
+                    }),
             )
             .child(
                 div()
@@ -6067,6 +7389,13 @@ impl Render for Workbench {
                                                     .text_size(px(16.))
                                                     .child(title.to_owned()),
                                             )
+                                            .children(bound_work.map(|item| {
+                                                render_bound_work_pill(
+                                                    item,
+                                                    &tokens,
+                                                    &work_event_handler,
+                                                )
+                                            }))
                                             .when(
                                                 matches!(
                                                     current_view.as_ref(),
@@ -6212,6 +7541,57 @@ impl Render for Workbench {
                                 )
                                 .into_any_element(),
                         ),
+                        Some(MainView::WorkItem { item_id }) => {
+                            let detail = self
+                                .work_detail
+                                .as_ref()
+                                .filter(|detail| detail.summary.id == item_id)
+                                .or_else(|| {
+                                    self.work_snapshot
+                                        .selected_detail
+                                        .as_ref()
+                                        .filter(|detail| detail.summary.id == item_id)
+                                });
+                            let space_root = self.space_root_for_item(detail, &item_id);
+                            let detail_state = WorkDetailState {
+                                item_id: item_id.clone(),
+                                loading: self.work_ui.detail_loading,
+                                error: self
+                                    .work_ui
+                                    .action_error
+                                    .clone()
+                                    .or_else(|| self.work_ui.detail_error.clone()),
+                                busy_action: self.work_ui.action_busy,
+                                writes_disabled: !matches!(
+                                    self.work_snapshot.connection_state,
+                                    work_bridge::WorkConnectionState::Live
+                                ),
+                                artifact_preview: self
+                                    .work_artifact_preview
+                                    .as_ref()
+                                    .filter(|preview| preview.item_id == item_id)
+                                    .cloned(),
+                            };
+                            Some(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .top(px(header_height))
+                                    .bottom_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(render_work_item_detail(
+                                        detail,
+                                        space_root.as_deref(),
+                                        &detail_state,
+                                        &self.work_detail_scroll,
+                                        &tokens,
+                                        &work_event_handler,
+                                    ))
+                                    .into_any_element(),
+                            )
+                        }
                         None => Some(
                             div()
                                 .absolute()
@@ -7816,5 +9196,363 @@ mod host_access_tests {
         assert_eq!(snapshot.items[0].non_text_part_count(), 0);
         assert!(snapshot.items[1].has_non_text_parts());
         assert_eq!(snapshot.items[1].non_text_part_count(), 2);
+    }
+
+    fn scrollable_session_projection(
+        session_id: &str,
+        message_count: usize,
+    ) -> super::SessionProjection {
+        use std::rc::Rc;
+
+        use super::{
+            ConnectionState, ExecutionState, SessionCommandState, SessionPermissionState,
+            SessionProjection, TimelineItem, TurnSpan,
+        };
+        use crate::workbench::{
+            identity::{ProjectKey, SessionKey, WorktreeKey},
+            stats::StatsInput,
+        };
+
+        let key = SessionKey::new(
+            WorktreeKey::new(ProjectKey::new("local", "proj-1"), "/workspace/proj-1"),
+            session_id,
+        );
+        let items: Vec<TimelineItem> = (0..message_count)
+            .map(|ix| TimelineItem::User {
+                id: format!("{session_id}-msg-{ix}"),
+                text: format!("Message {ix} in {session_id}\nLine two\nLine three").into(),
+                attachments: Vec::new(),
+            })
+            .collect();
+        SessionProjection {
+            key,
+            connection: ConnectionState::Online,
+            project_title: "Project 1".to_owned(),
+            title: format!("Session {session_id}"),
+            generation: 1,
+            execution: ExecutionState::NotExecuted,
+            items: Rc::new(items),
+            turns: Rc::new(vec![TurnSpan {
+                number: 1,
+                start: 0,
+                len: message_count,
+            }]),
+            active_turn: None,
+            standalone_approvals: Vec::new(),
+            queue: Vec::new(),
+            permission: SessionPermissionState::default(),
+            commands: SessionCommandState::default(),
+            image_limits: None,
+            models: Rc::new(Vec::new()),
+            initial_selection: None,
+            loading_models: false,
+            prompt_pending: false,
+            stats: StatsInput::default(),
+            subagents: Vec::new(),
+        }
+    }
+
+    fn open_restore_test_workbench(
+        cx: &mut gpui_kit::TestAppContext,
+        projection: super::WorkbenchProjection,
+    ) -> (
+        gpui_kit::VisualTestContext,
+        gpui_kit::Entity<super::Workbench>,
+    ) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use gpui_kit::{
+            AppContext as _, Bounds, Point, VisualTestContext, WindowBounds, WindowOptions,
+            base::Root, px, size,
+        };
+
+        use super::{EffectHandler, EffectResult, Workbench};
+
+        let effects: EffectHandler = Rc::new(RefCell::new(|_| EffectResult::Unavailable));
+        cx.update(gpui_kit::init);
+        let (handle, view) = cx.update(|cx| {
+            let (window, view) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1200.), px(720.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let view = cx.new(|cx| Workbench::new(projection, &effects, 1.0, window, cx));
+                    view.update(cx, |this, cx| this.mount(window, cx));
+                    view
+                },
+            )
+            .expect("open restore test window");
+            (window.downcast::<Root>().expect("Base Root"), view)
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        settle_visual(&mut visual);
+        (visual, view)
+    }
+
+    fn catalog_summary(
+        session_id: &str,
+        title: &str,
+        updated_at: u64,
+    ) -> metis::client::SessionSummary {
+        metis::client::SessionSummary {
+            session_id: session_id.to_owned(),
+            title: Some(title.to_owned()),
+            updated_at,
+            running: false,
+            blank: false,
+            agent_available: true,
+            cwd: Some("/workspace/proj-1".to_owned()),
+            parent_session_id: None,
+            origin: None,
+            format_status: None,
+            pending_input: Vec::new(),
+            projections: None,
+        }
+    }
+
+    fn current_draft_and_scroll(
+        cx: &gpui_kit::VisualTestContext,
+        view: &gpui_kit::Entity<super::Workbench>,
+    ) -> (String, gpui_kit::ListOffset, bool) {
+        view.read_with(cx, |view, cx| {
+            let draft = view
+                .composer
+                .as_ref()
+                .expect("composer")
+                .read(cx)
+                .input_state(cx)
+                .read(cx)
+                .value()
+                .to_string();
+            let scroller = view
+                .timeline
+                .as_ref()
+                .expect("timeline")
+                .read(cx)
+                .scroller_state(cx);
+            let scroller = scroller.read(cx);
+            (
+                draft,
+                scroller.logical_scroll_top(),
+                scroller.is_following_tail(),
+            )
+        })
+    }
+
+    #[gpui_kit::test]
+    fn restore_state_lru_eviction_past_16_preserves_draft_and_scroll_and_reselect_restores_both(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{ListOffset, px};
+
+        use super::{WorkbenchProjection, session_catalog::DEFAULT_MAX_ACTIVE_SESSIONS};
+
+        let sessions: Vec<_> = (1..=DEFAULT_MAX_ACTIVE_SESSIONS)
+            .map(|ix| scrollable_session_projection(&format!("s-{ix:02}"), 24))
+            .collect();
+        let s01_key = sessions[0].key.clone();
+        let s02_key = sessions[1].key.clone();
+        let s01_projection = sessions[0].clone();
+        let s17_projection = scrollable_session_projection("s-17", 24);
+        let (mut cx, view) = open_restore_test_workbench(cx, WorkbenchProjection { sessions });
+
+        let s01_input = view.read_with(&cx, |view, cx| {
+            view.composer
+                .as_ref()
+                .expect("composer")
+                .read(cx)
+                .input_state(cx)
+        });
+        cx.update(|window, cx| {
+            s01_input.update(cx, |input, cx| {
+                input.set_value("evicted draft survives 16-session LRU", window, cx);
+            });
+        });
+        let s01_scroller = view.read_with(&cx, |view, cx| {
+            view.timeline
+                .as_ref()
+                .expect("timeline")
+                .read(cx)
+                .scroller_state(cx)
+        });
+        s01_scroller.update(&mut cx, |scroller, cx| {
+            assert!(scroller.scroll_to_offset(
+                ListOffset {
+                    item_ix: 4,
+                    offset_in_item: px(18.),
+                },
+                cx
+            ));
+        });
+        settle_visual(&mut cx);
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.open_session(s02_key.clone(), window, cx);
+                for ix in 3..=DEFAULT_MAX_ACTIVE_SESSIONS {
+                    view.touch_active_session(&format!("s-{ix:02}"));
+                }
+                view.touch_active_session("s-02");
+                view.admit_active_session_capacity("s-17", window, cx)
+                    .expect("LRU evicts oldest unprotected session s-01");
+                let mut next = view.projection.clone();
+                next.sessions.push(s17_projection.clone());
+                view.touch_active_session("s-17");
+                view.replace_projection(next, None, window, cx);
+            });
+        });
+        settle_visual(&mut cx);
+
+        view.read_with(&cx, |view, cx| {
+            assert!(view.projection.session(&s01_key).is_none());
+            assert_eq!(view.projection.sessions.len(), DEFAULT_MAX_ACTIVE_SESSIONS);
+            assert_eq!(
+                view.preserved_drafts.get("s-01").map(String::as_str),
+                Some("evicted draft survives 16-session LRU")
+            );
+            assert!(view.preserved_scrolls.get("s-01").is_some());
+            assert!(
+                view.composer
+                    .as_ref()
+                    .expect("composer")
+                    .read(cx)
+                    .retained_session_count()
+                    <= DEFAULT_MAX_ACTIVE_SESSIONS
+            );
+        });
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.admit_active_session_capacity("s-01", window, cx)
+                    .expect("re-admitting s-01 stays within 16 cap");
+                let mut next = view.projection.clone();
+                next.sessions.push(s01_projection.clone());
+                view.touch_active_session("s-01");
+                view.replace_projection(next, Some(&s01_key), window, cx);
+                view.open_session(s01_key.clone(), window, cx);
+            });
+        });
+        settle_visual(&mut cx);
+
+        let (restored_draft, restored_top, restored_following_tail) =
+            current_draft_and_scroll(&cx, &view);
+        assert_eq!(restored_draft, "evicted draft survives 16-session LRU");
+        assert!(!restored_following_tail);
+        assert_eq!(restored_top.item_ix, 4);
+        assert_eq!(restored_top.offset_in_item, px(18.));
+    }
+
+    #[gpui_kit::test]
+    fn restore_state_startup_selects_saved_session_and_falls_back_when_missing(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::{
+            collections::BTreeMap,
+            fs,
+            rc::Rc,
+            time::{Duration, UNIX_EPOCH},
+        };
+
+        use super::{
+            WorkbenchProjection,
+            restore_state::{RestoreStateStore, WorkbenchRestoreState},
+            session_catalog::DEFAULT_MAX_ACTIVE_SESSIONS,
+        };
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("metis-wb-startup-restore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let clock = Rc::new(|| UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let store = RestoreStateStore::from_state_root(&temp_dir, clock);
+
+        store
+            .save(&WorkbenchRestoreState {
+                selected_session_id: Some("s-02".to_owned()),
+                selected_workspace_root: Some("/workspace/proj-1".to_owned()),
+                attached_session_ids: (1..=20).map(|ix| format!("s-{ix:02}")).collect(),
+                drafts: BTreeMap::from([("s-02".to_owned(), "persisted startup draft".to_owned())]),
+                scroll_positions: BTreeMap::from([("s-02".to_owned(), 6.0)]),
+                ..WorkbenchRestoreState::default()
+            })
+            .expect("save restore state");
+
+        let projection = WorkbenchProjection {
+            sessions: vec![
+                scrollable_session_projection("s-01", 24),
+                scrollable_session_projection("s-02", 24),
+                scrollable_session_projection("s-03", 24),
+            ],
+        };
+        let (mut visual_a, view_a) = open_restore_test_workbench(cx, projection.clone());
+        visual_a.update(|_, cx| {
+            view_a.update(cx, |view, cx| {
+                view.seed_restore_state(store.clone());
+                view.update_catalog_for_test(
+                    |catalog| {
+                        catalog.apply_session_list(vec![
+                            catalog_summary("s-01", "One", 100),
+                            catalog_summary("s-02", "Two", 200),
+                            catalog_summary("s-03", "Three", 300),
+                        ]);
+                    },
+                    cx,
+                );
+                view.apply_pending_startup_restore(cx);
+            });
+        });
+        settle_visual(&mut visual_a);
+
+        view_a.read_with(&visual_a, |view, _| {
+            assert_eq!(
+                view.source_session().map(|key| key.session_id.as_str()),
+                Some("s-02")
+            );
+            assert!(view.attached_session_mru.len() <= DEFAULT_MAX_ACTIVE_SESSIONS);
+        });
+        let (draft_a, top_a, following_a) = current_draft_and_scroll(&visual_a, &view_a);
+        assert_eq!(draft_a, "persisted startup draft");
+        assert!(!following_a);
+        assert_eq!(top_a.item_ix, 6);
+
+        store
+            .save(&WorkbenchRestoreState {
+                selected_session_id: Some("s-deleted".to_owned()),
+                attached_session_ids: vec!["s-deleted".to_owned()],
+                ..WorkbenchRestoreState::default()
+            })
+            .expect("save missing-session state");
+
+        let (mut visual_b, view_b) = open_restore_test_workbench(cx, projection);
+        visual_b.update(|_, cx| {
+            view_b.update(cx, |view, cx| {
+                view.seed_restore_state(store.clone());
+                view.update_catalog_for_test(
+                    |catalog| {
+                        catalog.apply_session_list(vec![
+                            catalog_summary("s-01", "One", 100),
+                            catalog_summary("s-03", "Three", 500),
+                        ]);
+                    },
+                    cx,
+                );
+                view.apply_pending_startup_restore(cx);
+            });
+        });
+        settle_visual(&mut visual_b);
+
+        view_b.read_with(&visual_b, |view, _| {
+            assert_eq!(
+                view.source_session().map(|key| key.session_id.as_str()),
+                Some("s-03")
+            );
+            assert!(view.catalog_notice.is_none());
+        });
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
