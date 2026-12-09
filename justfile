@@ -30,38 +30,62 @@ _js-install:
     node scripts/check-node-version.mjs
     pnpm install --frozen-lockfile
 
+# Build the dsh host plugin so Rust runtime tests never rely on test-js side effects.
+_js-host-build: _js-install
+    pnpm --filter @metis/dsh-host build
+
 # Format Rust (rustfmt) and Markdown/TOML/TypeScript (dprint; config: dprint.json) — write mode
 fmt:
     cargo fmt --all
     dprint fmt
 
+# Verify formatting for Rust and dprint-managed files
+check-fmt:
+    cargo fmt --all -- --check
+    dprint check
+
 # The two ignored shellcheck codes are style hints from the dist-generated
 # release.yml, which we must not hand-edit (drift check); accepted policy.
 # No path argument: actionlint discovers .github/workflows/ itself, because
 # the Windows shell (PowerShell) does not expand globs for native commands.
+check-actions:
+    actionlint -ignore 'SC2086' -ignore 'SC2129'
 
-# Static checks: Rust, Markdown/TOML/TypeScript/JavaScript, TS types and workflow YAML
-lint: _js-install
-    cargo fmt --all -- --check
-    dprint check
+# Static xtask gates (agent docs + design rules/coverage/evidence index)
+check-xtask-static: agent-check design-check design-lint design-coverage
+
+# Typecheck JavaScript/TypeScript packages
+lint-js: _js-install
+    pnpm --filter @metis/dsh-host typecheck
+
+# Run JavaScript/TypeScript package tests and standalone Node script unit tests
+test-js: _js-install
+    pnpm --filter @metis/dsh-host test
+    node --test scripts/check-js-licenses.test.mjs
+    node --test scripts/normalize-dependabot-pr.test.mjs
+    node --test scripts/prune-production.test.mjs
+    node --test scripts/run-steps.test.mjs
+
+# Static Rust checks: normal binary, workspace clippy, and dev-only design probe
+lint-rust:
     # --all-targets unifies dev-only GPUI features; check the normal binary too.
     cargo check --bin metis
     cargo clippy --workspace --all-targets -- -D warnings
     # The design probe is dev-only; lint it so the capture path cannot rot.
     cargo clippy -p metis --features design-probe --all-targets -- -D warnings
-    pnpm --filter @metis/dsh-host typecheck
-    actionlint -ignore 'SC2086' -ignore 'SC2129'
 
-# Tests: compile the plugin before Rust's runtime tests, then run all Rust and JavaScript checks
-test: _js-install
-    pnpm --filter @metis/dsh-host test
-    node --test scripts/check-js-licenses.test.mjs
-    node --test scripts/normalize-dependabot-pr.test.mjs
-    node --test scripts/prune-production.test.mjs
+# Run all Rust test suites (builds the dsh host plugin first via _js-host-build)
+test-rust: _js-host-build
     cargo nextest run --workspace --all-targets
     cargo nextest run -p metis --no-default-features --lib --test cli --test runtime --test work_cli
     cargo nextest run -p metis --features design-probe --bin metis design_probe::tests
     cargo test --doc --workspace
+
+# Static checks: Rust, Markdown/TOML/TypeScript/JavaScript, TS types and workflow YAML
+lint: check-fmt lint-js check-actions lint-rust
+
+# Tests: JavaScript/TypeScript and all Rust test suites
+test: test-js test-rust
 
 # Build a portable archive containing the headless Rust binary, Node.js, dsh and the Metis extension
 headless-package: _js-install
@@ -72,8 +96,7 @@ headless-smoke: headless-package
     node scripts/smoke-headless.mjs
 
 # Exercise a live provider end-to-end (opt-in; skips with usage instructions when unconfigured)
-real-model-smoke: _js-install
-    pnpm --filter @metis/dsh-host build
+real-model-smoke: _js-host-build
     cargo nextest run -p metis --no-default-features --test runtime --run-ignored ignored-only --no-capture real_model_
 
 # Exercise a real Editor through isolated Wayland, Fcitx5, cross-process clipboard and native pixels
@@ -157,10 +180,23 @@ normalize-dependabot-pr:
 pr-guard pr="":
     cargo run -q -p xtask -- pr-guard {{ quote(pr) }}
 
-# Core local quality gate; CI adds platform and hosting checks. The template
-# repository additionally runs bootstrap smoke. pr-preflight also runs dist-check.
-ci: lint test doc deny agent-check design-check design-lint design-coverage design-selftest
-    @echo "just ci: all green ✅"
+# CI entry points (non-short-circuiting: run all listed phases and summarize at the end)
+ci-checks:
+    node scripts/run-steps.mjs check-fmt check-actions deny dist-check check-xtask-static
+
+ci-js:
+    node scripts/run-steps.mjs lint-js test-js
+
+ci-rust:
+    node scripts/run-steps.mjs lint-rust test-rust
+
+ci-rust-linux:
+    node scripts/run-steps.mjs lint-rust test-rust doc design-selftest
+
+# Core local quality gate; CI splits this across ci-checks / ci-js / ci-rust*.
+# Runs fast checks and JS first, then heavy Rust compilation, collecting all failures.
+ci:
+    node scripts/run-steps.mjs check-fmt check-actions lint-js test-js deny check-xtask-static lint-rust test-rust doc design-selftest
 
 # Add an internal crate (unpublished by default; rules in CONTRIBUTING.md "Adding a crate")
 new-crate name:

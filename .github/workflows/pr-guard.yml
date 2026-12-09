@@ -41,4 +41,4 @@ jobs:
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: nix develop -c just pr-guard "$PR_NUMBER"
+        run: nix develop .#ci -c just pr-guard "$PR_NUMBER"

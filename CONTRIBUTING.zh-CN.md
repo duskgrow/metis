@@ -94,26 +94,26 @@ changelog 由提交信息生成并按模块分组：commit 的 scope（`feat(cli
 
 ## CI 地图
 
-| job / workflow                 | 作用                                                                                   |
-| ------------------------------ | -------------------------------------------------------------------------------------- |
-| `ci.yml` → quality-gate        | `prek run --all-files`，与本地 git 钩子同源                                            |
-| `ci.yml` → test (ubuntu/macos) | `nix develop -c just ci`                                                               |
-| `native-editor.yml`            | 每晚定时／手动触发，在 PR 外验收 Ubuntu 24.04 原生 Wayland 输入、像素与系统剪贴板      |
-| `ci.yml` → test (windows)      | rustup 原生路线，消费同一 `rust-toolchain.toml`                                        |
-| `commits.yml`                  | 对 PR 标题 + 正文做提交规范检查（即 squash 合并后的 commit message）；改标题会自动重跑 |
-| `pr-guard.yml`                 | PR diff 密钥扫描——硬失败，命中行直接标注在 PR 的 Files 页上                            |
-| `ci.yml` → dist-drift          | release.yml 生成物与 `dist-workspace.toml` 的一致性                                    |
-| `release-plz.yml`              | Release PR + tag（crates.io 发布为可选启用）                                           |
-| `release.yml`（dist 生成）     | tag 触发跨平台构建与 GitHub Release；PR 上跑 `dist plan`                               |
-| `flake-update.yml`             | 每周 flake.lock 升级 PR                                                                |
-| `toolchain-update.yml`         | 每周 rust-toolchain.toml 升级 PR（由 job 内 `just ci` 验证）                           |
+| job / workflow                         | 作用                                                                                                   |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `ci.yml` → `checks`                    | `nix develop .#ci -c just ci-checks`（格式、actionlint、deny、dist-check、agent/design 门禁）与 `prek` |
+| `ci.yml` → `js (ubuntu/macos/windows)` | 无 Nix 的跨平台快速 `just ci-js`（TypeScript 类型检查与 JS/脚本测试）                                  |
+| `ci.yml` → `rust (ubuntu/macos)`       | `nix develop .#ci` 并行执行 `just ci-rust-linux` / `just ci-rust`（Rust clippy、测试、doc）            |
+| `ci.yml` → `rust (windows)`            | rustup 原生路线执行 `just ci-rust`，消费同一 `rust-toolchain.toml`                                     |
+| `native-editor.yml`                    | 每晚定时／手动触发，在 PR 外验收 Ubuntu 24.04 原生 Wayland 输入、像素与系统剪贴板                      |
+| `commits.yml` → `conventional commits` | 对 PR 标题 + 正文做提交规范检查（即 squash 合并后的 commit message）；改标题会自动重跑                 |
+| `pr-guard.yml` → `pr guard`            | PR diff 密钥扫描——硬失败，命中行直接标注在 PR 的 Files 页上                                            |
+| `release-plz.yml`                      | Release PR + tag（crates.io 发布为可选启用）                                                           |
+| `release.yml`（dist 生成）             | tag 触发跨平台构建与 GitHub Release；PR 上跑 `dist plan`                                               |
+| `flake-update.yml`                     | 每周 flake.lock 升级 PR                                                                                |
+| `toolchain-update.yml`                 | 每周 rust-toolchain.toml 升级 PR（由 job 内 `just ci` 验证）                                           |
 
 ## 仓库设置（一次性，GitHub 侧）
 
 这些项在 GitHub 设置里而非代码中，建仓库时设一次：
 
 - General → Pull Requests：**仅 squash merge**（禁用 merge commit 与 rebase merge）；squash 提交信息选 "Default to pull request title and description"；开启 "Automatically delete head branches"。
-- Branches → 保护 `main`：要求经 PR 合入；要求状态检查 `quality gate (prek)`、`test (ubuntu-latest)`、`test (macos-latest)`、`test (windows)`、`conventional commits`、`pr guard`、`release.yml drift check`；要求分支保持最新。
+- Branches → 保护 `main`：要求经 PR 合入；要求状态检查 `checks`、`js (ubuntu-latest)`、`js (macos-latest)`、`js (windows-latest)`、`rust (ubuntu-latest)`、`rust (macos-latest)`、`rust (windows)`、`conventional commits`、`pr guard`；要求分支保持最新。
 - Actions → General：按上文「发布」设置 workflow 权限。
 
 同样的设置也有一份一次性 `gh` 命令块（在仓库目录内执行，需先用 `gh auth login` 登录你本人的账号——`{owner}`/`{repo}` 会从 remote 自动解析）。刻意写成文档里的命令块而不是随仓库分发的脚本：它每个仓库只跑一次、需要你本人的管理员凭据，而随仓库分发的一次性脚本只会悄悄腐烂。
@@ -121,7 +121,7 @@ changelog 由提交信息生成并按模块分组：commit 的 scope（`feat(cli
 ```bash
 gh repo edit --enable-squash-merge --enable-merge-commit=false --enable-rebase-merge=false --delete-branch-on-merge --squash-merge-commit-message=pr-title-description
 gh api repos/{owner}/{repo}/actions/permissions/workflow -X PUT -F default_workflow_permissions=write -F can_approve_pull_request_reviews=true
-gh api repos/{owner}/{repo}/branches/main/protection -X PUT -F 'required_status_checks[strict]=true' -F 'required_status_checks[contexts][]=quality gate (prek)' -F 'required_status_checks[contexts][]=test (ubuntu-latest)' -F 'required_status_checks[contexts][]=test (macos-latest)' -F 'required_status_checks[contexts][]=test (windows)' -F 'required_status_checks[contexts][]=conventional commits' -F 'required_status_checks[contexts][]=pr guard' -F 'required_status_checks[contexts][]=release.yml drift check' -F 'required_pull_request_reviews[required_approving_review_count]=0' -F enforce_admins=null -F restrictions=null
+gh api repos/{owner}/{repo}/branches/main/protection -X PUT -F 'required_status_checks[strict]=true' -F 'required_status_checks[contexts][]=checks' -F 'required_status_checks[contexts][]=js (ubuntu-latest)' -F 'required_status_checks[contexts][]=js (macos-latest)' -F 'required_status_checks[contexts][]=js (windows-latest)' -F 'required_status_checks[contexts][]=rust (ubuntu-latest)' -F 'required_status_checks[contexts][]=rust (macos-latest)' -F 'required_status_checks[contexts][]=rust (windows)' -F 'required_status_checks[contexts][]=conventional commits' -F 'required_status_checks[contexts][]=pr guard' -F 'required_pull_request_reviews[required_approving_review_count]=0' -F enforce_admins=null -F restrictions=null
 gh label create ai-assisted --color 8250df --description "Generative AI co-authored this PR; the pr-preflight judgment pass was run"
 ```
 
@@ -136,7 +136,7 @@ gh api repos/{owner}/{repo} --jq '{allow_squash_merge, allow_merge_commit, allow
 
 ## 本地验证 CI（可选）
 
-CI 跑的每条命令本来就能本地复现（`just ci`、`prek run --all-files`、`just dist-check`、`just native-editor-smoke-ubuntu`，最后一个需要 Docker）——这是设计使然。workflow YAML 本身由静态检查兜底：`just lint` 已含 actionlint。经评估后我们刻意放弃了编排层的动态重放（act/Docker 方案）：当任务层已是唯一事实源时，这点额外的仿真度不值 Docker 依赖的代价。
+CI 跑的每条命令本来就能本地复现（`just ci` 聚合跑完全部子阶段且不会因单个子阶段失败而提前短路；也可按需单独执行 `just ci-checks`、`just ci-js`、`just ci-rust`、`just ci-rust-linux`、`prek run --all-files` 或 `just native-editor-smoke-ubuntu`，最后一个需要 Docker）——这是设计使然。workflow YAML 本身由静态检查兜底：`just lint` 已含 actionlint。经评估后我们刻意放弃了编排层的动态重放（act/Docker 方案）：当任务层已是唯一事实源时，这点额外的仿真度不值 Docker 依赖的代价。
 
 需要 secrets/OIDC 的 job（release-plz 发布、crates.io Trusted Publishing）*按设计*不能本地运行——它们的合并前验证缝是 Release PR 加上每个 PR 都会跑的 `dist plan`。
 

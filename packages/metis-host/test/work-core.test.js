@@ -41,9 +41,42 @@ class FakeClock {
   }
 }
 
+const testCleanups = new WeakMap();
+
+// node:test runs `t.after` hooks in FIFO order; run per-test cleanups in LIFO
+// order so SQLite handles and git worktrees close before temp dirs are removed.
+function registerCleanup(t, fn) {
+  let stack = testCleanups.get(t);
+  if (!stack) {
+    stack = [];
+    testCleanups.set(t, stack);
+    t.after(async () => {
+      const errors = [];
+      while (stack.length > 0) {
+        const cleanup = stack.pop();
+        try {
+          await cleanup();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (errors.length === 1) {
+        throw errors[0];
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(
+          errors,
+          "multiple test cleanups failed",
+        );
+      }
+    });
+  }
+  stack.push(fn);
+}
+
 async function createTempDir(t, prefix) {
   const dir = await mkdtemp(join(tmpdir(), prefix));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  registerCleanup(t, () => rm(dir, { recursive: true, force: true }));
   return dir;
 }
 
@@ -55,7 +88,7 @@ async function openTempEngine(t, options = {}) {
     clock,
     ...options,
   });
-  t.after(() => {
+  registerCleanup(t, () => {
     engine.close();
   });
   return { engine, stateRoot, clock };
@@ -141,7 +174,7 @@ test("1. resolves global, non-git directory, and git + linked worktree into norm
     "feat/work-core",
     linkedWtDir,
   ]);
-  t.after(async () => {
+  registerCleanup(t, async () => {
     await runGit(repoDir, [
       "worktree",
       "remove",
@@ -890,11 +923,9 @@ test("8. handles concurrent writes from two independent SqliteWorkStore/WorkEngi
   };
 
   const engineA = makeInstance();
+  registerCleanup(t, () => engineA.close());
   const engineB = makeInstance();
-  t.after(() => {
-    engineA.close();
-    engineB.close();
-  });
+  registerCleanup(t, () => engineB.close());
 
   const space = await engineA.resolveSpace({ global: true });
   const spaceFromB = await engineB.resolveSpace({ global: true });
@@ -1388,6 +1419,7 @@ test("11b. suggestBatch persists candidate itemIds across fresh SqliteWorkStore 
   };
 
   const engine1 = createEngine();
+  registerCleanup(t, () => engine1.close());
   const space = await engine1.resolveSpace({ global: true });
   const a = engine1.createItem({
     spaceId: space.id,
@@ -1415,7 +1447,7 @@ test("11b. suggestBatch persists candidate itemIds across fresh SqliteWorkStore 
 
   // Reopen a brand-new SqliteWorkStore + WorkEngine on the same DB file
   const engine2 = createEngine();
-  t.after(() => engine2.close());
+  registerCleanup(t, () => engine2.close());
 
   assert.deepEqual(engine2.getSuggestedBatchItemIds(suggested.id), [
     a.id,
@@ -1846,7 +1878,7 @@ test("12c. SqliteWorkStore refuses to open a newer WAL-mode schema_migrations ve
 
   const seed = new DatabaseSync(dbPath);
   let seedClosed = false;
-  t.after(() => {
+  registerCleanup(t, () => {
     if (!seedClosed) {
       seed.close();
     }
@@ -1914,7 +1946,7 @@ test("12c. SqliteWorkStore refuses to open a newer WAL-mode schema_migrations ve
 
   // Confirm DB handle was closed cleanly and contents remain intact.
   const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
-  t.after(() => verifyDb.close());
+  registerCleanup(t, () => verifyDb.close());
   const versionRow = verifyDb
     .prepare("SELECT MAX(version) AS version FROM schema_migrations")
     .get();
@@ -2065,7 +2097,7 @@ test("13a. WorkEngine.shutdown aborts in-flight verifiers, persists verification
       },
     },
   });
-  t.after(() => {
+  registerCleanup(t, () => {
     engine.close();
   });
 
@@ -2122,7 +2154,7 @@ test("13a. WorkEngine.shutdown aborts in-flight verifiers, persists verification
 
   // Reopen fresh store/engine to verify verification_failed was persisted before SQLite closed.
   const reopened = openWorkEngine({ stateRoot, clock });
-  t.after(() => reopened.close());
+  registerCleanup(t, () => reopened.close());
   const detail = reopened.getItemDetail(item.id);
   assert.equal(detail.item.state, "in_progress");
   assert.equal(detail.deliveries.length, 1);
@@ -2151,6 +2183,7 @@ test("13b. recoverStaleVerifyingDeliveries marks persisted verifying deliveries 
     },
     clock,
   });
+  registerCleanup(t, () => engine1.close());
   const space = await engine1.resolveSpace({ global: true });
   const item = engine1.createItem({
     spaceId: space.id,
@@ -2188,7 +2221,7 @@ test("13b. recoverStaleVerifyingDeliveries marks persisted verifying deliveries 
   clock.advanceMs(15_000);
   const expectedAt = clock.nowIso();
   const engine2 = openWorkEngine({ stateRoot, clock });
-  t.after(() => engine2.close());
+  registerCleanup(t, () => engine2.close());
 
   const seqBefore = engine2.latestEventSeq();
   const recovered = engine2.recoverStaleVerifyingDeliveries();
