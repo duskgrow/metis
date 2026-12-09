@@ -4,7 +4,7 @@ expression: stdout
 ---
 A personal multi-host agent workbench for continuing sessions, jobs, and approvals across devices
 
-Usage: metis [COMMAND]
+Usage: metis [OPTIONS] [COMMAND]
 
 Commands:
   host     Run a persistent Host without opening the workbench
@@ -13,5 +13,8 @@ Commands:
   help     Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --remote <TARGET>     Attach the workbench to a remote Host over SSH (e.g. `user@host` or an SSH config alias)
+      --remote-home <PATH>  Remote `METIS_HOME` directory containing `host/connection.json` (defaults to `$HOME/.metis`)
+      --project <PATH>      Initial project directory to open on the target Host
+  -h, --help                Print help
+  -V, --version             Print version

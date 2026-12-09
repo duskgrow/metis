@@ -362,7 +362,7 @@ fn start_controlled_job(directory: &TestDirectory, local: &LocalSession) -> u32 
         .expect("connect private-Host client");
     async_runtime
         .block_on(client.prompt(
-            local.session_id(),
+            local.session_id().expect("initial session"),
             "private-exit-cleanup-request",
             "METIS_RESTART_LIVE",
         ))
@@ -537,15 +537,16 @@ fn host_state_service_and_private_share_lock_and_durable_home() {
         started_at: UNIX_EPOCH + Duration::from_secs(2),
         poll_interval: Duration::from_millis(5),
     };
-    let private_config = LocalSessionConfig {
-        runtime: DshRuntimeConfig {
+    let private_config = LocalSessionConfig::local_path(
+        DshRuntimeConfig {
             host_entrypoint: real_dsh_entrypoint(),
             ..service_runtime
         },
-        client: DshClientConfig::default(),
-        project_path: directory.path.clone(),
-        started_at: UNIX_EPOCH + Duration::from_secs(1),
-    };
+        &directory.path,
+        DshClientConfig::default(),
+        UNIX_EPOCH + Duration::from_secs(1),
+    )
+    .expect("UTF-8 test directory");
     let connection_file = home.join(CONNECTION_FILE_NAME);
 
     let mut private = LocalSession::start_ephemeral(&DshSupervisor::system(), &private_config)
@@ -656,12 +657,13 @@ fn host_daemon_cli_stops_service_then_private_and_releases_lock() {
     private_runtime.home.clone_from(&home);
     let private = LocalSession::start_ephemeral(
         &DshSupervisor::system(),
-        &LocalSessionConfig {
-            runtime: private_runtime,
-            client: DshClientConfig::default(),
-            project_path: directory.path.clone(),
-            started_at: UNIX_EPOCH + Duration::from_secs(40),
-        },
+        &LocalSessionConfig::local_path(
+            private_runtime,
+            &directory.path,
+            DshClientConfig::default(),
+            UNIX_EPOCH + Duration::from_secs(40),
+        )
+        .expect("UTF-8 test directory"),
     )
     .expect("private Host acquires the lock released by service CLI stop");
     let published = assert_connection(&connection, "private", Some(40_000));
@@ -711,12 +713,13 @@ fn host_daemon_aborted_control_accept_keeps_later_stop_working() {
     runtime.home.clone_from(&home);
     let private = LocalSession::start_ephemeral(
         &DshSupervisor::new(platform.clone()),
-        &LocalSessionConfig {
+        &LocalSessionConfig::local_path(
             runtime,
-            client: DshClientConfig::default(),
-            project_path: directory.path.clone(),
-            started_at: UNIX_EPOCH + Duration::from_secs(55),
-        },
+            &directory.path,
+            DshClientConfig::default(),
+            UNIX_EPOCH + Duration::from_secs(55),
+        )
+        .expect("UTF-8 test directory"),
     )
     .expect("start private Host with an injected control accept abort");
     let connection = home.join(CONNECTION_FILE_NAME);
@@ -755,15 +758,16 @@ fn host_daemon_simultaneous_service_and_private_start_has_one_owner() {
         started_at: UNIX_EPOCH + Duration::from_secs(60),
         poll_interval: Duration::from_millis(5),
     };
-    let private_config = LocalSessionConfig {
-        runtime: DshRuntimeConfig {
+    let private_config = LocalSessionConfig::local_path(
+        DshRuntimeConfig {
             host_entrypoint: real_dsh_entrypoint(),
             ..service_runtime
         },
-        client: DshClientConfig::default(),
-        project_path: directory.path.clone(),
-        started_at: UNIX_EPOCH + Duration::from_secs(61),
-    };
+        &directory.path,
+        DshClientConfig::default(),
+        UNIX_EPOCH + Duration::from_secs(61),
+    )
+    .expect("UTF-8 test directory");
     let barrier = Arc::new(Barrier::new(3));
     let service = {
         let barrier = Arc::clone(&barrier);
@@ -992,12 +996,13 @@ fn host_state_failed_private_shutdown_retains_lock_for_retry() {
     let mut private_runtime = unresponsive_runtime_config(&directory);
     private_runtime.home.clone_from(&home);
     private_runtime.shutdown_timeout = Duration::ZERO;
-    let private_config = LocalSessionConfig {
-        runtime: private_runtime,
-        client: DshClientConfig::default(),
-        project_path: directory.path.clone(),
-        started_at: UNIX_EPOCH,
-    };
+    let private_config = LocalSessionConfig::local_path(
+        private_runtime,
+        &directory.path,
+        DshClientConfig::default(),
+        UNIX_EPOCH,
+    )
+    .expect("UTF-8 test directory");
     let mut private = LocalSession::start(&DshSupervisor::system(), &private_config)
         .expect("start private Host for shutdown failure");
     let error = private.shutdown().expect_err("inject shutdown timeout");
@@ -1034,12 +1039,13 @@ fn host_state_failed_private_drop_retains_ownership() {
     private_runtime.shutdown_timeout = Duration::ZERO;
     fs::create_dir_all(&home).expect("create private drop-failure home");
     fs::write(home.join("cordis.patch.yml"), patch).expect("install fixture patch");
-    let private_config = LocalSessionConfig {
-        runtime: private_runtime,
-        client: DshClientConfig::default(),
-        project_path: directory.path.clone(),
-        started_at: UNIX_EPOCH,
-    };
+    let private_config = LocalSessionConfig::local_path(
+        private_runtime,
+        &directory.path,
+        DshClientConfig::default(),
+        UNIX_EPOCH,
+    )
+    .expect("UTF-8 test directory");
     let private = LocalSession::start(&DshSupervisor::system(), &private_config)
         .expect("start private Host for failed drop");
     let connection = home.join(CONNECTION_FILE_NAME);
@@ -1113,12 +1119,13 @@ fn host_state_private_exit_releases_only_after_runtime_cleanup() {
     private_runtime.home.clone_from(&home);
     fs::create_dir_all(&home).expect("create stable fixture home");
     fs::write(home.join("cordis.patch.yml"), fixture_patch).expect("install fixture patch");
-    let private_config = LocalSessionConfig {
-        runtime: private_runtime,
-        client: DshClientConfig::default(),
-        project_path: directory.path.clone(),
-        started_at: UNIX_EPOCH + Duration::from_secs(4),
-    };
+    let private_config = LocalSessionConfig::local_path(
+        private_runtime,
+        &directory.path,
+        DshClientConfig::default(),
+        UNIX_EPOCH + Duration::from_secs(4),
+    )
+    .expect("UTF-8 test directory");
     let private = LocalSession::start_ephemeral(&DshSupervisor::system(), &private_config)
         .expect("start private Host for abnormal-exit test");
     let connection_file = home.join(CONNECTION_FILE_NAME);
@@ -1202,12 +1209,13 @@ fn host_state_watchdog_kill_waits_for_forced_tree_cleanup() {
     private_runtime.home.clone_from(&home);
     fs::create_dir_all(&home).expect("create watchdog-kill fixture home");
     fs::write(home.join("cordis.patch.yml"), patch).expect("install fixture patch");
-    let private_config = LocalSessionConfig {
-        runtime: private_runtime,
-        client: DshClientConfig::default(),
-        project_path: directory.path.clone(),
-        started_at: UNIX_EPOCH + Duration::from_secs(6),
-    };
+    let private_config = LocalSessionConfig::local_path(
+        private_runtime,
+        &directory.path,
+        DshClientConfig::default(),
+        UNIX_EPOCH + Duration::from_secs(6),
+    )
+    .expect("UTF-8 test directory");
     let private = LocalSession::start(&supervisor, &private_config)
         .expect("start private Host for watchdog-kill test");
     let connection_file = home.join(CONNECTION_FILE_NAME);
@@ -1393,12 +1401,13 @@ async fn host_state_stale_connection_lock_release_and_distinct_roots() {
 fn host_attach_config(directory: &TestDirectory, home: PathBuf) -> LocalSessionConfig {
     let mut runtime = runtime_config(directory, real_dsh_entrypoint());
     runtime.home = home;
-    LocalSessionConfig {
+    LocalSessionConfig::local_path(
         runtime,
-        client: DshClientConfig::default(),
-        project_path: directory.path.clone(),
-        started_at: UNIX_EPOCH + Duration::from_secs(90),
-    }
+        &directory.path,
+        DshClientConfig::default(),
+        UNIX_EPOCH + Duration::from_secs(90),
+    )
+    .expect("UTF-8 test directory")
 }
 
 fn write_host_version_connection(path: &Path, value: &serde_json::Value) -> Vec<u8> {
@@ -1761,7 +1770,7 @@ fn host_version_protocol_one_ignores_release_metadata_for_authenticated_attach()
     let service = Headless::start(
         &DshSupervisor::system(),
         &HeadlessConfig {
-            runtime: config.runtime.clone(),
+            runtime: config.local_runtime().expect("local runtime").clone(),
             started_at: UNIX_EPOCH + Duration::from_secs(91),
             poll_interval: Duration::from_millis(5),
         },
@@ -1794,10 +1803,13 @@ fn host_version_protocol_one_ignores_release_metadata_for_authenticated_attach()
         );
         let (project, session_id) = attached
             .project_client()
-            .open_project(&directory.path)
+            .open_project(&directory.path.to_string_lossy())
             .expect("reuse the project and Session through another authenticated client");
-        assert_eq!(project.project_id, attached.project().project_id);
-        assert_eq!(session_id, attached.session_id());
+        assert_eq!(
+            project.project_id,
+            attached.project().expect("initial project").project_id
+        );
+        assert_eq!(Some(session_id.as_str()), attached.session_id());
         assert_eq!(
             fs::read(&connection).expect("read release-mismatched connection"),
             published
@@ -1819,7 +1831,10 @@ fn host_version_attach_rechecks_snapshot_after_authentication() {
         request_timeout: Duration::from_secs(5),
         stream_open_timeout: Duration::from_secs(5),
     };
-    config.runtime.startup_timeout = Duration::from_secs(5);
+    config
+        .local_runtime_mut()
+        .expect("local runtime")
+        .startup_timeout = Duration::from_secs(5);
     let mut owner = LocalSession::start(&DshSupervisor::system(), &config)
         .expect("start private Host for authenticated snapshot race");
     let original = assert_connection(&connection, "private", Some(90_000));
@@ -1936,7 +1951,7 @@ fn host_version_incompatible_service_protocols_are_actionable() {
     let service = Headless::start(
         &DshSupervisor::system(),
         &HeadlessConfig {
-            runtime: config.runtime.clone(),
+            runtime: config.local_runtime().expect("local runtime").clone(),
             started_at: UNIX_EPOCH + Duration::from_secs(91),
             poll_interval: Duration::from_millis(5),
         },
@@ -2036,7 +2051,7 @@ fn host_version_truncated_connection_recovers_and_stays_bounded() {
     let service = Headless::start(
         &DshSupervisor::system(),
         &HeadlessConfig {
-            runtime: config.runtime.clone(),
+            runtime: config.local_runtime().expect("local runtime").clone(),
             started_at: UNIX_EPOCH + Duration::from_secs(91),
             poll_interval: Duration::from_millis(5),
         },
@@ -2047,7 +2062,10 @@ fn host_version_truncated_connection_recovers_and_stays_bounded() {
     let truncated = &original[..original.len() / 2];
 
     fs::write(&connection, truncated).expect("truncate connection before discovery");
-    config.runtime.startup_timeout = Duration::from_secs(3);
+    config
+        .local_runtime_mut()
+        .expect("local runtime")
+        .startup_timeout = Duration::from_secs(3);
     let (result_sender, result_receiver) = std::sync::mpsc::channel();
     let recovering = {
         let config = config.clone();
@@ -2074,7 +2092,10 @@ fn host_version_truncated_connection_recovers_and_stays_bounded() {
     attached.shutdown().expect("detach recovered client");
 
     fs::write(&connection, truncated).expect("leave connection truncated");
-    config.runtime.startup_timeout = Duration::from_millis(150);
+    config
+        .local_runtime_mut()
+        .expect("local runtime")
+        .startup_timeout = Duration::from_millis(150);
     let started = Instant::now();
     let Err(error) = LocalSession::start(&DshSupervisor::system(), &config) else {
         panic!("persistently truncated metadata unexpectedly attached")
@@ -2114,7 +2135,10 @@ fn host_attach_service_preserves_catalog_history_git_and_service_lifetime() {
     let service = Headless::start(
         &DshSupervisor::system(),
         &HeadlessConfig {
-            runtime: host_attach_config(&directory, home.clone()).runtime,
+            runtime: host_attach_config(&directory, home.clone())
+                .local_runtime()
+                .expect("local runtime")
+                .clone(),
             started_at: UNIX_EPOCH + Duration::from_secs(91),
             poll_interval: Duration::from_millis(5),
         },
@@ -2135,8 +2159,9 @@ fn host_attach_service_preserves_catalog_history_git_and_service_lifetime() {
     assert!(
         second
             .project()
+            .expect("initial project")
             .recent_session_ids
-            .contains(&first.session_id().to_owned()),
+            .contains(&first.session_id().expect("initial session").to_owned()),
         "attach must retain Session history"
     );
 
@@ -2150,12 +2175,12 @@ fn host_attach_service_preserves_catalog_history_git_and_service_lifetime() {
         .expect("connect to the attached service");
         let _catalog = client.model_catalog().await.expect("read model catalog");
         let status = client
-            .git_status(&first.project().project_id)
+            .git_status(&first.project().expect("initial project").project_id)
             .await
             .expect("read Git status through the attached Host");
         assert!(status.contains("tracked.txt"), "status: {status:?}");
         let patch = client
-            .git_diff(&first.project().project_id)
+            .git_diff(&first.project().expect("initial project").project_id)
             .await
             .expect("read Git diff through the attached Host");
         assert!(patch.contains("+after"), "patch: {patch}");
@@ -2288,7 +2313,7 @@ fn host_attach_pending_attached_lease_cannot_stop_the_service() {
     let service = Headless::start(
         &DshSupervisor::system(),
         &HeadlessConfig {
-            runtime: config.runtime.clone(),
+            runtime: config.local_runtime().expect("local runtime").clone(),
             started_at: UNIX_EPOCH + Duration::from_secs(92),
             poll_interval: Duration::from_millis(5),
         },
@@ -2413,8 +2438,9 @@ fn host_attach_live_lock_without_ready_host_times_out_without_starting_another()
         ),
     );
     let mut config = host_attach_config(&directory, home);
-    config.runtime.host_entrypoint = script;
-    config.runtime.startup_timeout = Duration::from_millis(80);
+    let runtime = config.local_runtime_mut().expect("local runtime");
+    runtime.host_entrypoint = script;
+    runtime.startup_timeout = Duration::from_millis(80);
     let Err(error) = LocalSession::start(&DshSupervisor::system(), &config) else {
         panic!("a live lock without a ready Host must not start a competitor");
     };
@@ -2937,12 +2963,13 @@ fn run_host_daemon_private_crash_fixture() {
     };
     let private = LocalSession::start_ephemeral(
         &DshSupervisor::system(),
-        &LocalSessionConfig {
-            runtime: config,
-            client: DshClientConfig::default(),
-            project_path: directory.clone(),
-            started_at: UNIX_EPOCH + Duration::from_secs(80),
-        },
+        &LocalSessionConfig::local_path(
+            config,
+            &directory,
+            DshClientConfig::default(),
+            UNIX_EPOCH + Duration::from_secs(80),
+        )
+        .expect("UTF-8 test directory"),
     )
     .expect("start private Host with canonical ownership");
     let tokio = tokio::runtime::Runtime::new().expect("create private crash fixture runtime");
@@ -2952,7 +2979,7 @@ fn run_host_daemon_private_crash_fixture() {
             .expect("connect private crash fixture client");
         client
             .prompt(
-                private.session_id(),
+                private.session_id().expect("initial session"),
                 "host-daemon-private-owner-crash",
                 "METIS_RESTART_LIVE",
             )
@@ -5548,15 +5575,16 @@ fn host_security_permissions_auth_control_and_project_boundaries_in_both_modes()
     // 2. Private mode on the same METIS_HOME: verify 0600/ACL and bad-token METIS_STOP rejection.
     let mut private_runtime = runtime_config(&directory, real_dsh_entrypoint());
     private_runtime.home = home.clone();
-    let private_config = LocalSessionConfig {
-        runtime: private_runtime,
-        client: DshClientConfig {
+    let private_config = LocalSessionConfig::local_path(
+        private_runtime,
+        &project,
+        DshClientConfig {
             request_timeout: Duration::from_secs(20),
             stream_open_timeout: Duration::from_secs(20),
         },
-        project_path: project.clone(),
-        started_at: UNIX_EPOCH + Duration::from_secs(1_700_000_001),
-    };
+        UNIX_EPOCH + Duration::from_secs(1_700_000_001),
+    )
+    .expect("UTF-8 project path");
     let mut private_session =
         LocalSession::start(&DshSupervisor::system(), &private_config).expect("start private Host");
     assert_eq!(
@@ -5715,15 +5743,16 @@ fn host_history_runtime_config(
 
 fn host_history_local_config(
     runtime: DshRuntimeConfig,
-    project_path: PathBuf,
+    project_path: impl AsRef<Path>,
     started_at_secs: u64,
 ) -> LocalSessionConfig {
-    LocalSessionConfig {
+    LocalSessionConfig::local_path(
         runtime,
-        client: DshClientConfig::default(),
-        project_path,
-        started_at: UNIX_EPOCH + Duration::from_secs(started_at_secs),
-    }
+        project_path.as_ref(),
+        DshClientConfig::default(),
+        UNIX_EPOCH + Duration::from_secs(started_at_secs),
+    )
+    .expect("UTF-8 project path")
 }
 
 fn host_history_headless_config(runtime: DshRuntimeConfig, started_at_secs: u64) -> HeadlessConfig {
@@ -5857,8 +5886,15 @@ fn host_history_private_restart_and_service_handoff_preserve_sessions_and_histor
     let first_pids = connection_process_ids(&first_published);
     assert_fixed_layout(&root, &home);
 
-    let project_id = first_private.project().project_id.clone();
-    let session_a = first_private.session_id().to_owned();
+    let project_id = first_private
+        .project()
+        .expect("initial project")
+        .project_id
+        .clone();
+    let session_a = first_private
+        .session_id()
+        .expect("initial session")
+        .to_owned();
     let (session_b, expected_recent, history_a, history_b) = async_runtime.block_on(async {
         let client = DshClient::connect(
             first_published["authUrl"].as_str().expect("authUrl"),
@@ -5964,9 +6000,21 @@ fn host_history_private_restart_and_service_handoff_preserve_sessions_and_histor
     let second_published = assert_connection(&connection, "private", Some(102_000));
     let second_pids = connection_process_ids(&second_published);
     assert_fixed_layout(&root, &home);
-    assert_eq!(second_private.project().project_id, project_id);
-    assert_eq!(second_private.project().recent_session_ids, expected_recent);
-    assert_eq!(second_private.session_id(), session_b);
+    assert_eq!(
+        second_private
+            .project()
+            .expect("initial project")
+            .project_id,
+        project_id
+    );
+    assert_eq!(
+        second_private
+            .project()
+            .expect("initial project")
+            .recent_session_ids,
+        expected_recent
+    );
+    assert_eq!(second_private.session_id(), Some(session_b.as_str()));
     async_runtime.block_on(async {
         assert_preserved_history_prefix(
             &collect_session_history_via_transport(&second_private, &session_a).await,
@@ -6002,9 +6050,18 @@ fn host_history_private_restart_and_service_handoff_preserve_sessions_and_histor
         attached.ownership(),
         LocalHostOwnership::Attached(HostMode::Service)
     );
-    assert_eq!(attached.project().project_id, project_id);
-    assert_eq!(attached.project().recent_session_ids, expected_recent);
-    assert_eq!(attached.session_id(), session_b);
+    assert_eq!(
+        attached.project().expect("initial project").project_id,
+        project_id
+    );
+    assert_eq!(
+        attached
+            .project()
+            .expect("initial project")
+            .recent_session_ids,
+        expected_recent
+    );
+    assert_eq!(attached.session_id(), Some(session_b.as_str()));
     async_runtime.block_on(async {
         assert_preserved_history_prefix(
             &collect_session_history_via_transport(&attached, &session_a).await,
@@ -6052,8 +6109,12 @@ fn host_history_service_restart_recovers_history_and_settles_pending_approval() 
         LocalHostOwnership::Attached(HostMode::Service)
     );
     assert_fixed_layout(&root, &home);
-    let project_id = desktop.project().project_id.clone();
-    let session_id = desktop.session_id().to_owned();
+    let project_id = desktop
+        .project()
+        .expect("initial project")
+        .project_id
+        .clone();
+    let session_id = desktop.session_id().expect("initial session").to_owned();
     let request_id = "service-restart-approval-request";
 
     let stale_approval = async_runtime.block_on(async {
@@ -6107,12 +6168,18 @@ fn host_history_service_restart_recovers_history_and_settles_pending_approval() 
         reattached.ownership(),
         LocalHostOwnership::Attached(HostMode::Service)
     );
-    assert_eq!(reattached.project().project_id, project_id);
     assert_eq!(
-        reattached.project().recent_session_ids,
+        reattached.project().expect("initial project").project_id,
+        project_id
+    );
+    assert_eq!(
+        reattached
+            .project()
+            .expect("initial project")
+            .recent_session_ids,
         vec![session_id.clone()]
     );
-    assert_eq!(reattached.session_id(), session_id);
+    assert_eq!(reattached.session_id(), Some(session_id.as_str()));
 
     async_runtime.block_on(async {
         let client = DshClient::connect(
@@ -6131,7 +6198,9 @@ fn host_history_service_restart_recovers_history_and_settles_pending_approval() 
         assert_eq!(state["running"], false);
         assert_eq!(state["pendingInput"], serde_json::json!([]));
 
-        let mut transport = reattached.spawn_transport();
+        let mut transport = reattached
+            .spawn_transport()
+            .expect("reattached initial transport");
         let (_client_id, snapshot, mut events) = open_transport_snapshot(&mut transport).await;
         assert_eq!(snapshot["assistantStream"]["revision"], 0);
         assert!(snapshot["assistantStream"].get("activeAttempt").is_none());
@@ -6217,8 +6286,12 @@ fn host_history_service_restart_recovers_history_and_drops_live_turn_and_job() {
     )
     .expect("attach desktop to live-job service Host");
     assert_fixed_layout(&root, &home);
-    let project_id = desktop.project().project_id.clone();
-    let session_id = desktop.session_id().to_owned();
+    let project_id = desktop
+        .project()
+        .expect("initial project")
+        .project_id
+        .clone();
+    let session_id = desktop.session_id().expect("initial session").to_owned();
 
     let (bash_pid, registered_job_id) = async_runtime.block_on(async {
         let client = DshClient::connect(
@@ -6233,7 +6306,9 @@ fn host_history_service_restart_recovers_history_and_drops_live_turn_and_job() {
             .expect("start live turn and background job");
         let bash_pid = wait_for_job_pid(&project_dir, String::new);
 
-        let mut transport = desktop.spawn_transport();
+        let mut transport = desktop
+            .spawn_transport()
+            .expect("desktop initial transport");
         let (_client_id, mut snapshot, mut events) = open_transport_snapshot(&mut transport).await;
         // Wait until both the job registration and live assistant stream chunk are active.
         let mut live_ready = snapshot["assistantStream"]["activeAttempt"]
@@ -6306,9 +6381,15 @@ fn host_history_service_restart_recovers_history_and_drops_live_turn_and_job() {
         &host_history_local_config(runtime, project_dir, 214),
     )
     .expect("re-attach after live-job service restart");
-    assert_eq!(reattached.project().project_id, project_id);
     assert_eq!(
-        reattached.project().recent_session_ids,
+        reattached.project().expect("initial project").project_id,
+        project_id
+    );
+    assert_eq!(
+        reattached
+            .project()
+            .expect("initial project")
+            .recent_session_ids,
         vec![session_id.clone()]
     );
 
@@ -6328,7 +6409,9 @@ fn host_history_service_restart_recovers_history_and_drops_live_turn_and_job() {
         assert_eq!(cold_state["active"], false);
         assert_eq!(cold_state["running"], false);
 
-        let mut transport = reattached.spawn_transport();
+        let mut transport = reattached
+            .spawn_transport()
+            .expect("reattached live-job transport");
         let (_client_id, snapshot, _events) = open_transport_snapshot(&mut transport).await;
         assert_eq!(snapshot["assistantStream"]["revision"], 0);
         assert!(snapshot["assistantStream"].get("activeAttempt").is_none());
@@ -6407,8 +6490,12 @@ fn host_history_desktop_reattach_restores_live_stream_and_pending_approval() {
         LocalHostOwnership::Attached(HostMode::Service)
     );
     assert_fixed_layout(&root, &home);
-    let project_id = desktop_1.project().project_id.clone();
-    let session_approval = desktop_1.session_id().to_owned();
+    let project_id = desktop_1
+        .project()
+        .expect("initial project")
+        .project_id
+        .clone();
+    let session_approval = desktop_1.session_id().expect("initial session").to_owned();
 
     let (session_live, expected_recent) = async_runtime.block_on(async {
         let client = DshClient::connect(
@@ -6484,12 +6571,23 @@ fn host_history_desktop_reattach_restores_live_stream_and_pending_approval() {
         desktop_2.ownership(),
         LocalHostOwnership::Attached(HostMode::Service)
     );
-    assert_eq!(desktop_2.project().project_id, project_id);
-    assert_eq!(desktop_2.project().recent_session_ids, expected_recent);
-    assert_eq!(desktop_2.session_id(), session_live);
+    assert_eq!(
+        desktop_2.project().expect("initial project").project_id,
+        project_id
+    );
+    assert_eq!(
+        desktop_2
+            .project()
+            .expect("initial project")
+            .recent_session_ids,
+        expected_recent
+    );
+    assert_eq!(desktop_2.session_id(), Some(session_live.as_str()));
 
     async_runtime.block_on(async {
-        let mut transport_2 = desktop_2.spawn_transport();
+        let mut transport_2 = desktop_2
+            .spawn_transport()
+            .expect("desktop 2 initial transport");
         let (_client_id, snapshot, mut events_2) = open_transport_snapshot(&mut transport_2).await;
         let active = &snapshot["assistantStream"]["activeAttempt"];
         assert!(
@@ -6593,8 +6691,17 @@ fn host_history_desktop_reattach_restores_live_stream_and_pending_approval() {
         desktop_3.ownership(),
         LocalHostOwnership::Attached(HostMode::Service)
     );
-    assert_eq!(desktop_3.project().project_id, project_id);
-    assert_eq!(desktop_3.project().recent_session_ids, expected_recent);
+    assert_eq!(
+        desktop_3.project().expect("initial project").project_id,
+        project_id
+    );
+    assert_eq!(
+        desktop_3
+            .project()
+            .expect("initial project")
+            .recent_session_ids,
+        expected_recent
+    );
 
     async_runtime.block_on(async {
         let mut transport_3 = desktop_3
@@ -6713,8 +6820,8 @@ fn host_history_pagination_across_host_restart() {
     .expect("start private Host for pagination seed");
     let published = assert_connection(&connection, "private", Some(401_000));
     assert_fixed_layout(&root, &home);
-    let project_id = private.project().project_id.clone();
-    let session_id = private.session_id().to_owned();
+    let project_id = private.project().expect("project").project_id.clone();
+    let session_id = private.session_id().expect("session").to_owned();
 
     let markers = [
         "PAGINATION_TURN_1",
@@ -6772,8 +6879,8 @@ fn host_history_pagination_across_host_restart() {
         &host_history_local_config(runtime, project_dir, 403),
     )
     .expect("attach to restarted service Host");
-    assert_eq!(attached.project().project_id, project_id);
-    assert_eq!(attached.session_id(), session_id);
+    assert_eq!(attached.project().expect("project").project_id, project_id);
+    assert_eq!(attached.session_id(), Some(session_id.as_str()));
 
     async_runtime.block_on(async {
         // 1. Paginate through SessionTransport + SessionJournal::prepend_page.
@@ -6926,16 +7033,16 @@ fn host_history_distinct_metis_homes_isolate_same_project() {
     assert_fixed_layout(&root_a, &home_a);
     assert_fixed_layout(&root_b, &home_b);
     assert_ne!(
-        local_a.project().project_id,
-        local_b.project().project_id,
+        local_a.project().expect("project A").project_id,
+        local_b.project().expect("project B").project_id,
         "distinct METIS_HOME instances must not share project identities"
     );
     assert_ne!(local_a.session_id(), local_b.session_id());
 
-    let project_a = local_a.project().project_id.clone();
-    let project_b = local_b.project().project_id.clone();
-    let primary_session_a = local_a.session_id().to_owned();
-    let primary_session_b = local_b.session_id().to_owned();
+    let project_a = local_a.project().expect("project A").project_id.clone();
+    let project_b = local_b.project().expect("project B").project_id.clone();
+    let primary_session_a = local_a.session_id().expect("session A").to_owned();
+    let primary_session_b = local_b.session_id().expect("session B").to_owned();
 
     let extra_session_a = async_runtime.block_on(async {
         let client_a = DshClient::connect(
@@ -7546,12 +7653,13 @@ fn provider_config_hot_reloads_and_persists_across_private_and_service_hosts() {
 
     let mut base_runtime = runtime_config(&directory, real_dsh_entrypoint());
     base_runtime.home.clone_from(&home);
-    let private_config = LocalSessionConfig {
-        runtime: base_runtime.clone(),
-        client: DshClientConfig::default(),
-        project_path: project.clone(),
-        started_at: UNIX_EPOCH + Duration::from_secs(10),
-    };
+    let private_config = LocalSessionConfig::local_path(
+        base_runtime.clone(),
+        &project,
+        DshClientConfig::default(),
+        UNIX_EPOCH + Duration::from_secs(10),
+    )
+    .expect("UTF-8 project path");
     let service_config = HeadlessConfig {
         runtime: base_runtime,
         started_at: UNIX_EPOCH + Duration::from_secs(20),

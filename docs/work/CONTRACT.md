@@ -25,6 +25,7 @@
 ```
 
 - **并发控制**：`SqliteWorkStore` 启用 `WAL` 模式、默认 `busy_timeout = 5000ms` 以及 `BEGIN IMMEDIATE` 写事务，确保运行中 Host、离线 CLI 桥接与并发查询之间读写一致。
+- **只进不退 Schema 迁移**：数据库通过 `schema_migrations` 记录版本并与 `SCHEMA_VERSION` 校验；打开旧库时在事务内顺序升级，遇到高于当前构建 `SCHEMA_VERSION` 的数据库直接返回 `work/storage-error` 拒绝打开，防止降级破坏数据。
 - **全文检索**：数据库维护内置 SQLite FTS5（`trigram` 分词）索引，支持中英文子串、标签、状态、空间与时间范围联合过滤。核心层通过 `SearchProvider` 接口解耦检索实现，便于后续替换为语义或向量检索。
 - **空间标识（`Space`）**：
   - `git`：按规范化后的 `gitCommonDir` 生成稳定空间 ID（同一仓库所有 worktree 共享同一空间），并记录 `integrationBranch`。
@@ -52,7 +53,7 @@
 卡片状态集合为 `inbox` / `todo` / `in_progress` / `review` / `done` / `deferred` / `dropped`：
 
 - **提案与批准**：顶层提案进入 `inbox`；Owner 可执行 `approve`（进入 `todo`）、`defer` 或 `drop`（均支持记录 `stateReason`）。在已批准（`todo` / `in_progress`）的 `goal` 下拆分子 `task` 时，范围内子任务自动继承 `todo`；标明 `outOfScope` 的子任务进入 `inbox`。
-- **依赖门禁**：`dependsOn` 拒绝自依赖与环路（`work/dependency-cycle`）。对 `todo` 卡片，若存在任意未达 `done` 的上游依赖，查询视图派生 `blocked = true` 与 `blockedBy` 列表，且 `start` 返回 `work/blocked`。
+- **依赖与目标门禁**：`dependsOn` 拒绝自依赖与环路（`work/dependency-cycle`）。对 `todo` 卡片，若存在任意未达 `done` 的上游依赖，查询视图派生 `blocked = true` 与 `blockedBy` 列表，且 `start` 返回 `work/blocked`。对 `goal` 卡片，若仍存在状态非 `done` 且非 `dropped` 的未完成子 `task`，`deliver` 及审阅 `approve` 均返回 `work/blocked`。
 - **认领与租约**：`start` 将就绪的 `todo` 卡片推进到 `in_progress` 并写入 `WorkLease`（含 `actor`、`sessionId`、`expiresAt`）；活动租约期间其他执行者尝试认领返回 `work/leased`（Owner 传 `force: true` 可抢占）。`heartbeat` 续期，`release` 释放租约并退回 `todo`。
 - **交付与自动结单**：`deliver` 将交付产物收入 `FsArtifactStore` 并异步执行验证器：
   - 验证通过且 `reviewPolicy = auto` → 交付记为 `accepted`，卡片自动推进到 `done` 并释放租约；
@@ -129,8 +130,9 @@ Host 通过 `WorkService` 的调用方主体（`principal.kind`）强制执行�
 
 `crates/metis/src/work_cli.rs` 对每次调用按以下顺序路由：
 
-1. 检查 `<METIS_HOME>/host.lock` 与 `<METIS_HOME>/host/connection.json`：若本地已有运行中 Host，通过 `DshClient::connect_rpc_only` 发起已认证的一元 `work/*` RPC。
-2. 若无运行中 Host（锁空闲或连接不可达），不拉起私有 Host，直接启动单次 `node work-cli-bridge.js`，通过 stdin/stdout JSON 以同一 wire schema 读写 `<METIS_HOME>/work/ledger.db` 与 `artifacts/`。
+1. 检查 `<METIS_HOME>/host.lock` 与 `<METIS_HOME>/host/connection.json`：若本地已有运行中 Host 且协议兼容，通过 `DshClient::connect_rpc_only` 发起已认证的一元 `work/*` RPC。
+2. **故障封闭（Fail-Closed）**：若运行中 Host 持有 `host.lock`，但 `connection.json` 缺少或声明了不兼容的协议版本、元数据损坏/不可读，或在重试窗口内持续变化未能稳定，CLI 直接返回运行时错误，拒绝回落到离线桥接。
+3. 若无运行中 Host（锁空闲、`connection.json` 缺失或连接不可达），不拉起私有 Host，直接启动单次 `node work-cli-bridge.js`，通过 stdin/stdout JSON 以同一 wire schema 读写 `<METIS_HOME>/work/ledger.db` 与 `artifacts/`。
 
 ## 8. 错误码
 
@@ -142,7 +144,7 @@ Host 通过 `WorkService` 的调用方主体（`principal.kind`）强制执行�
 - `work/invalid-transition`：当前状态不允许该状态转移
 - `work/hierarchy-violation`：违反两级 `Goal → Task` 层级约束
 - `work/dependency-cycle`：`dependsOn` 存在自依赖或环路
-- `work/blocked`：存在未完成的上游依赖，卡片尚未就绪
+- `work/blocked`：存在未完成的上游依赖，或对仍含未完成子 `task`（状态非 `done` 且非 `dropped`）的 `goal` 执行 `deliver` / 审阅 `approve`
 - `work/leased`：卡片已被其他执行者持有有效租约
 - `work/not-leased`：卡片未持有有效租约或调用方非租约持有者
 - `work/owner-required`：操作要求 Owner 权限

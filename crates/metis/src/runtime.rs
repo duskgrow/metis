@@ -1062,8 +1062,14 @@ impl RuntimePlatform for SystemPlatform {
         }
         #[cfg(windows)]
         {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
             let _ = containment;
+            // `CreationFlags` must be registered through `process-wrap` so
+            // `JobObject::pre_spawn` preserves `CREATE_NO_WINDOW` instead of
+            // overwriting creation flags with 0.
             CommandWrap::from(command)
+                .wrap(process_wrap::std::CreationFlags(CREATE_NO_WINDOW))
                 .wrap(process_wrap::std::JobObject)
                 .spawn()
         }

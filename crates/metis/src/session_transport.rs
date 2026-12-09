@@ -48,6 +48,7 @@ use crate::{
         parse_git_status_porcelain_z, validate_permission_preset, validate_prompt_parts,
     },
     headless::{HostMode, HostState},
+    remote_ssh::{RemoteSshConfig, RemoteSshError, SshRunner, SshTunnelGuard, SystemSshRunner},
     runtime::{
         DshRuntime, DshRuntimeConfig, DshSupervisor, RuntimePlatform, SUPPORTED_HOST_PROTOCOL,
         SystemPlatform,
@@ -111,30 +112,178 @@ impl fmt::Debug for ReleaseVersion {
     }
 }
 
-/// Everything needed to attach to or start the local Workbench Host and prepare
-/// the first project-attached Session. Construction is blocking; graphical
+/// Target Host that a Workbench window attaches to: either a local Host
+/// managed/discovered on disk or a remote Host reached over OpenSSH port
+/// forwarding.
+#[derive(Clone, Debug)]
+pub enum SessionHostTarget {
+    Local(DshRuntimeConfig),
+    Remote(RemoteSshConfig),
+}
+
+impl SessionHostTarget {
+    /// Stable host identifier used for projection and restore-state isolation.
+    #[must_use]
+    pub fn host_id(&self) -> String {
+        match self {
+            Self::Local(_) => "local".to_owned(),
+            Self::Remote(remote) => remote.host_id(),
+        }
+    }
+
+    /// Whether this target attaches to a remote Host over SSH.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+
+    /// Return the local runtime configuration when targeting a local Host.
+    #[must_use]
+    pub const fn local_runtime(&self) -> Option<&DshRuntimeConfig> {
+        match self {
+            Self::Local(runtime) => Some(runtime),
+            Self::Remote(_) => None,
+        }
+    }
+
+    /// Mutably borrow the local runtime configuration when targeting a local Host.
+    #[must_use]
+    pub const fn local_runtime_mut(&mut self) -> Option<&mut DshRuntimeConfig> {
+        match self {
+            Self::Local(runtime) => Some(runtime),
+            Self::Remote(_) => None,
+        }
+    }
+
+    /// Return the remote SSH configuration when targeting a remote Host.
+    #[must_use]
+    pub const fn remote(&self) -> Option<&RemoteSshConfig> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote(remote) => Some(remote),
+        }
+    }
+
+    /// Effective discovery / connect timeout budget for this Host target.
+    #[must_use]
+    pub const fn startup_timeout(&self) -> Duration {
+        match self {
+            Self::Local(runtime) => runtime.startup_timeout,
+            Self::Remote(remote) => remote.connect_timeout,
+        }
+    }
+}
+
+/// Everything needed to attach to or start a Workbench Host and optionally open
+/// an initial project-attached Session. Construction is blocking; graphical
 /// callers run it on a background executor.
 #[derive(Clone, Debug)]
 pub struct LocalSessionConfig {
-    pub runtime: DshRuntimeConfig,
+    pub target: SessionHostTarget,
+    /// Local Metis state root (`<METIS_HOME>`) used for desktop-local state
+    /// such as restore snapshots.
+    pub local_state_root: PathBuf,
     pub client: DshClientConfig,
-    pub project_path: PathBuf,
+    /// Optional initial project path on the target Host. When `None`, the
+    /// session attaches to the Host without opening a project immediately.
+    pub project_path: Option<String>,
     pub started_at: SystemTime,
 }
 
-/// A project Session bound to a shared local Host. Each window owns one handle;
-/// only the last handle can stop a desktop-owned private Host.
+impl LocalSessionConfig {
+    /// Construct a local-Host session configuration with an optional initial
+    /// UTF-8 project path.
+    #[must_use]
+    pub fn local(
+        runtime: DshRuntimeConfig,
+        project_path: Option<String>,
+        client: DshClientConfig,
+        started_at: SystemTime,
+    ) -> Self {
+        let local_state_root = runtime
+            .home
+            .parent()
+            .map_or_else(|| runtime.home.clone(), Path::to_path_buf);
+        Self {
+            target: SessionHostTarget::Local(runtime),
+            local_state_root,
+            client,
+            project_path,
+            started_at,
+        }
+    }
+
+    /// Compatibility helper for local callers and tests starting from a [`Path`].
+    pub fn local_path(
+        runtime: DshRuntimeConfig,
+        project_path: &Path,
+        client: DshClientConfig,
+        started_at: SystemTime,
+    ) -> Result<Self, LocalSessionError> {
+        let project_path = project_path
+            .to_str()
+            .ok_or(LocalSessionError::ProjectPathNotUtf8)?
+            .to_owned();
+        Ok(Self::local(runtime, Some(project_path), client, started_at))
+    }
+
+    /// Construct a remote-SSH Host session configuration.
+    #[must_use]
+    pub fn remote(
+        remote: RemoteSshConfig,
+        project_path: Option<String>,
+        local_state_root: PathBuf,
+        client: DshClientConfig,
+        started_at: SystemTime,
+    ) -> Self {
+        Self {
+            target: SessionHostTarget::Remote(remote),
+            local_state_root,
+            client,
+            project_path,
+            started_at,
+        }
+    }
+
+    /// Stable host identifier (`"local"` or `"ssh:<target>"`).
+    #[must_use]
+    pub fn host_id(&self) -> String {
+        self.target.host_id()
+    }
+
+    /// Whether this configuration targets a remote SSH Host.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        self.target.is_remote()
+    }
+
+    /// Borrow the local [`DshRuntimeConfig`] if targeting a local Host.
+    #[must_use]
+    pub const fn local_runtime(&self) -> Option<&DshRuntimeConfig> {
+        self.target.local_runtime()
+    }
+
+    /// Mutably borrow the local [`DshRuntimeConfig`] if targeting a local Host.
+    #[must_use]
+    pub const fn local_runtime_mut(&mut self) -> Option<&mut DshRuntimeConfig> {
+        self.target.local_runtime_mut()
+    }
+}
+
+/// A Host Session handle bound to a shared local or remote Host. Each window
+/// owns one handle; only the last handle can stop a desktop-owned private Host
+/// or close a shared local SSH tunnel.
 pub struct LocalSession {
     shared: Option<Arc<SharedHost>>,
     slot: Arc<host_discovery::HostSlot>,
-    project: Project,
-    session_id: String,
+    project: Option<Project>,
+    session_id: Option<String>,
 }
 
 /// A synchronous window-lease reservation held across cold-start scheduling.
 /// Dropping it before start is still a per-slot release, not an ownerless gap.
 pub struct LocalSessionStart {
-    home: PathBuf,
+    slot_key: host_discovery::HostSlotKey,
     slot: Arc<host_discovery::HostSlot>,
     reserved: Option<Arc<SharedHost>>,
     armed: bool,
@@ -143,6 +292,7 @@ pub struct LocalSessionStart {
 pub(super) struct SharedHost {
     pub(super) client: LocalProjectClient,
     pub(super) private: RwLock<Option<PrivateHost>>,
+    pub(super) tunnel: RwLock<Option<SshTunnelGuard>>,
 }
 
 /// Borrow guard over the desktop-owned private [`DshRuntime`] held by a
@@ -174,16 +324,26 @@ struct HostEndpointState {
     revision: u64,
 }
 
+enum RediscoveryTarget {
+    Local {
+        home: PathBuf,
+        runtime_config: DshRuntimeConfig,
+        started_at: SystemTime,
+    },
+    Remote {
+        remote_config: RemoteSshConfig,
+        ssh_runner: Arc<dyn SshRunner>,
+    },
+}
+
 struct RediscoveryContext {
-    home: PathBuf,
-    runtime_config: DshRuntimeConfig,
-    started_at: SystemTime,
+    target: RediscoveryTarget,
     slot: Arc<host_discovery::HostSlot>,
     shared: Weak<SharedHost>,
 }
 
 /// Result of a single-flight Host rediscovery attempt.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostRediscoveryOutcome {
     /// Current ownership mode of the discovered or started Host.
     pub ownership: LocalHostOwnership,
@@ -194,12 +354,37 @@ pub struct HostRediscoveryOutcome {
     pub revision: u64,
 }
 
-/// Whether this window attached to an existing Host or shares its desktop's
-/// private runtime owner.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Whether this window attached to an existing local Host, shares its desktop's
+/// private runtime owner, or attaches to a remote Host over SSH.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LocalHostOwnership {
     Attached(HostMode),
     DesktopPrivate,
+    Remote {
+        target: String,
+        remote_home: Option<String>,
+    },
+}
+
+impl LocalHostOwnership {
+    /// Stable host identifier (`"local"`, `"ssh:<target>"`, or
+    /// `"ssh:<target>?home=<path>"`). Always matches [`SessionHostTarget::host_id`].
+    #[must_use]
+    pub fn host_id(&self) -> String {
+        match self {
+            Self::Attached(_) | Self::DesktopPrivate => "local".to_owned(),
+            Self::Remote {
+                target,
+                remote_home,
+            } => crate::remote_ssh::format_remote_host_id(target, remote_home.as_deref()),
+        }
+    }
+
+    /// Whether this ownership represents a remote SSH Host.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
 }
 
 fn host_mode_label(mode: HostMode) -> &'static str {
@@ -308,6 +493,14 @@ pub enum LocalSessionError {
         timeout: Duration,
         reason: String,
     },
+    #[error("{0}")]
+    RemoteSsh(#[source] Box<RemoteSshError>),
+}
+
+impl From<RemoteSshError> for LocalSessionError {
+    fn from(error: RemoteSshError) -> Self {
+        Self::RemoteSsh(Box::new(error))
+    }
 }
 
 impl LocalSessionError {
@@ -323,6 +516,28 @@ impl LocalSessionError {
                 TransportErrorDisposition::Terminal(TerminalErrorKind::ProjectUnavailable)
             }
             Self::DiscoveryTimeout { .. } => TransportErrorDisposition::RediscoverHost,
+            Self::RemoteSsh(error) => match error.as_ref() {
+                RemoteSshError::MissingProtocol { .. }
+                | RemoteSshError::UnsupportedProtocol { .. }
+                | RemoteSshError::InvalidTarget { .. }
+                | RemoteSshError::InvalidRemoteHome { .. } => {
+                    TransportErrorDisposition::Terminal(TerminalErrorKind::ProtocolError)
+                }
+                RemoteSshError::Spawn { source, .. }
+                    if matches!(
+                        source.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    TransportErrorDisposition::Terminal(TerminalErrorKind::ProtocolError)
+                }
+                RemoteSshError::Timeout { .. } => TransportErrorDisposition::RediscoverHost,
+                RemoteSshError::Spawn { .. }
+                | RemoteSshError::LocalPortBind(_)
+                | RemoteSshError::ProbeFailed { .. }
+                | RemoteSshError::InvalidConnection { .. }
+                | RemoteSshError::TunnelExited { .. } => TransportErrorDisposition::RetryTransient,
+            },
             Self::Discovery { .. } | Self::Runtime(_) | Self::Executor(_) => {
                 TransportErrorDisposition::RetryTransient
             }
@@ -347,6 +562,7 @@ impl LocalSessionError {
             Self::DiscoveryTimeout { .. } => {
                 "Timed out waiting for the local Host to become ready; retrying…".to_owned()
             }
+            Self::RemoteSsh(error) => error.to_string(),
             Self::Discovery { .. } | Self::Runtime(_) | Self::Executor(_) => {
                 "Failed to reach or start the local Host.".to_owned()
             }
@@ -370,6 +586,13 @@ fn read_private(lock: &RwLock<Option<PrivateHost>>) -> RwLockReadGuard<'_, Optio
 }
 
 fn write_private(lock: &RwLock<Option<PrivateHost>>) -> RwLockWriteGuard<'_, Option<PrivateHost>> {
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write_tunnel(
+    lock: &RwLock<Option<SshTunnelGuard>>,
+) -> RwLockWriteGuard<'_, Option<SshTunnelGuard>> {
     lock.write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -468,14 +691,33 @@ impl LocalSession {
         config: &LocalSessionConfig,
         start: LocalSessionStart,
     ) -> Result<Self, LocalSessionError> {
-        host_discovery::start_prepared(supervisor, &crate::runtime::SystemPlatform, config, start)
+        let ssh_runner: Arc<dyn SshRunner> = Arc::new(SystemSshRunner);
+        host_discovery::start_prepared(
+            supervisor,
+            &crate::runtime::SystemPlatform,
+            &ssh_runner,
+            config,
+            start,
+        )
+    }
+
+    /// Testable entry point for finishing a reserved cold start with an
+    /// injected [`SshRunner`] and [`RuntimePlatform`].
+    pub fn start_prepared_with(
+        supervisor: &DshSupervisor,
+        platform: &dyn RuntimePlatform,
+        ssh_runner: &Arc<dyn SshRunner>,
+        config: &LocalSessionConfig,
+        start: LocalSessionStart,
+    ) -> Result<Self, LocalSessionError> {
+        host_discovery::start_prepared(supervisor, platform, ssh_runner, config, start)
     }
 
     fn from_shared(
         shared: Arc<SharedHost>,
         slot: Arc<host_discovery::HostSlot>,
-        project: Project,
-        session_id: String,
+        project: Option<Project>,
+        session_id: Option<String>,
     ) -> Self {
         Self {
             shared: Some(shared),
@@ -491,18 +733,22 @@ impl LocalSession {
             .expect("local Session Host handle is active")
     }
 
+    /// Initial project opened during cold start, if one was requested.
     #[must_use]
-    pub fn project(&self) -> &Project {
-        &self.project
+    pub const fn project(&self) -> Option<&Project> {
+        self.project.as_ref()
     }
 
+    /// Initial Session ID opened during cold start, if an initial project was
+    /// requested.
     #[must_use]
-    pub fn session_id(&self) -> &str {
-        &self.session_id
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
     }
 
-    /// Desktop-private runtime diagnostics. Attached Hosts deliberately expose
-    /// no owner runtime because their lifecycle belongs to another process.
+    /// Desktop-private runtime diagnostics. Attached and remote Hosts
+    /// deliberately expose no owner runtime because their lifecycle belongs to
+    /// another process.
     #[must_use]
     pub fn runtime(&self) -> PrivateRuntimeGuard<'_> {
         let guard = read_private(&self.shared().private);
@@ -518,6 +764,18 @@ impl LocalSession {
         self.shared().client.ownership()
     }
 
+    /// Stable host identifier (`"local"` or `"ssh:<target>"`).
+    #[must_use]
+    pub fn host_id(&self) -> String {
+        self.shared().client.host_id()
+    }
+
+    /// Whether this Session is attached to a remote SSH Host.
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.shared().client.is_remote()
+    }
+
     /// Monotonic revision of the active Host endpoint for this Session.
     #[must_use]
     pub fn endpoint_revision(&self) -> u64 {
@@ -531,10 +789,13 @@ impl LocalSession {
         self.shared().client.rediscover()
     }
 
-    /// Start a new client generation bound to the prepared Session.
+    /// Start a new client generation bound to the prepared initial Session,
+    /// returning `None` when the Host was attached without an initial project.
     #[must_use]
-    pub fn spawn_transport(&self) -> SessionTransport {
-        self.shared().client.spawn_transport(&self.session_id)
+    pub fn spawn_transport(&self) -> Option<SessionTransport> {
+        self.session_id
+            .as_deref()
+            .map(|session_id| self.shared().client.spawn_transport(session_id))
     }
 
     /// Get a handle for opening more projects without moving the Host owner.
@@ -586,6 +847,9 @@ impl SharedHost {
     }
 
     fn shutdown(&mut self) -> crate::Result<()> {
+        // Dropping a remote tunnel only terminates the local `ssh` forwarder
+        // and never touches the remote Host process.
+        write_tunnel(&self.tunnel).take();
         let mut slot = write_private(&self.private);
         let Some(private) = slot.as_mut() else {
             return Ok(());
@@ -598,6 +862,7 @@ impl SharedHost {
 
 impl Drop for SharedHost {
     fn drop(&mut self) {
+        write_tunnel(&self.tunnel).take();
         if let Some(mut private) = write_private(&self.private).take()
             && let Err(error) = private.shutdown_on_drop()
         {
@@ -1002,7 +1267,11 @@ impl LocalProjectClient {
 
     pub(super) fn endpoint_snapshot(&self) -> (String, LocalHostOwnership, u64) {
         let state = read_endpoint(&self.endpoint);
-        (state.auth_url.clone(), state.ownership, state.revision)
+        (
+            state.auth_url.clone(),
+            state.ownership.clone(),
+            state.revision,
+        )
     }
 
     pub(super) fn update_endpoint(
@@ -1016,7 +1285,7 @@ impl LocalProjectClient {
         state.ownership = ownership;
         state.revision = state.revision.wrapping_add(1);
         HostRediscoveryOutcome {
-            ownership: state.ownership,
+            ownership: state.ownership.clone(),
             endpoint_changed,
             revision: state.revision,
         }
@@ -1025,7 +1294,19 @@ impl LocalProjectClient {
     /// Current ownership mode of the Host backing this client.
     #[must_use]
     pub fn ownership(&self) -> LocalHostOwnership {
-        read_endpoint(&self.endpoint).ownership
+        read_endpoint(&self.endpoint).ownership.clone()
+    }
+
+    /// Stable host identifier (`"local"` or `"ssh:<target>"`).
+    #[must_use]
+    pub fn host_id(&self) -> String {
+        read_endpoint(&self.endpoint).ownership.host_id()
+    }
+
+    /// Whether this client talks to a remote SSH Host.
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        read_endpoint(&self.endpoint).ownership.is_remote()
     }
 
     /// Monotonic revision bumped whenever single-flight rediscovery refreshes
@@ -1111,9 +1392,9 @@ impl LocalProjectClient {
     }
 
     /// Open a project and select its most recent Session, creating one if needed.
+    /// Accepts a UTF-8 path string so remote POSIX paths work verbatim on Windows.
     /// This is blocking; graphical callers run it on a background executor.
-    pub fn open_project(&self, path: &Path) -> Result<(Project, String), LocalSessionError> {
-        let project_path = path.to_str().ok_or(LocalSessionError::ProjectPathNotUtf8)?;
+    pub fn open_project(&self, project_path: &str) -> Result<(Project, String), LocalSessionError> {
         let auth_url = self.current_auth_url();
         let executor = tokio::runtime::Builder::new_current_thread()
             .enable_all()

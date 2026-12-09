@@ -2025,6 +2025,95 @@ impl WorkFollowStream {
     }
 }
 
+/// Point-in-time summary of live Host work returned by `metis/hostActivity`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HostActivitySnapshot {
+    pub running_sessions: u64,
+    pub queued_prompt_count: u64,
+    pub pending_inputs: u64,
+    pub running_jobs: u64,
+    pub verifying_deliveries: u64,
+}
+
+impl HostActivitySnapshot {
+    /// Whether the Host has no active sessions, queued prompts, pending user
+    /// inputs, running jobs, or in-flight delivery verifications.
+    #[must_use]
+    pub const fn is_quiescent(&self) -> bool {
+        self.running_sessions == 0
+            && self.queued_prompt_count == 0
+            && self.pending_inputs == 0
+            && self.running_jobs == 0
+            && self.verifying_deliveries == 0
+    }
+
+    /// Concise human-readable summary of active Host work for CLI and upgrade
+    /// diagnostics.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        if self.is_quiescent() {
+            return "idle".to_owned();
+        }
+        let mut parts = Vec::with_capacity(5);
+        for (count, singular, plural) in [
+            (self.running_sessions, "running session", "running sessions"),
+            (self.queued_prompt_count, "queued prompt", "queued prompts"),
+            (self.pending_inputs, "pending input", "pending inputs"),
+            (self.running_jobs, "running job", "running jobs"),
+            (
+                self.verifying_deliveries,
+                "verifying delivery",
+                "verifying deliveries",
+            ),
+        ] {
+            if count > 0 {
+                let label = if count == 1 { singular } else { plural };
+                parts.push(format!("{count} {label}"));
+            }
+        }
+        parts.join(", ")
+    }
+}
+
+impl fmt::Display for HostActivitySnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.summary())
+    }
+}
+
+/// Request payload for `metis/prepareRestart`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PrepareRestartRequest {
+    pub old_build_sha: Option<String>,
+    pub target_build_sha: Option<String>,
+    pub reason: Option<String>,
+    pub ttl_ms: Option<u64>,
+}
+
+/// Restart handoff metadata returned by `metis/prepareRestart`.
+///
+/// The handoff `token` is redacted in [`fmt::Debug`] so callers cannot log
+/// sensitive handoff credentials accidentally.
+#[derive(Clone, Eq, PartialEq)]
+pub struct PrepareRestartResult {
+    pub path: String,
+    pub token: String,
+    pub session_count: u64,
+    pub captured_at: String,
+}
+
+impl fmt::Debug for PrepareRestartResult {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PrepareRestartResult")
+            .field("path", &self.path)
+            .field("token", &"[redacted]")
+            .field("session_count", &self.session_count)
+            .field("captured_at", &self.captured_at)
+            .finish()
+    }
+}
+
 /// The `$events` stream split from its [`DshClient`], retaining the opaque
 /// client generation so approval correlation stays exact.
 pub struct HostEvents {
@@ -3316,6 +3405,30 @@ impl DshClient {
         Ok(WorkFollowStream { stream })
     }
 
+    /// Query a point-in-time snapshot of live Host work via `metis/hostActivity`.
+    ///
+    /// Older Hosts that do not expose this endpoint return an error for which
+    /// [`ClientError::is_endpoint_unsupported`] is `true`.
+    pub async fn host_activity(&self) -> ClientResult<HostActivitySnapshot> {
+        let value = self.rpc("metis/hostActivity", json!({})).await?;
+        parse_host_activity_snapshot(&value)
+    }
+
+    /// Ask the running Host to persist a restart handoff snapshot via
+    /// `metis/prepareRestart` before a planned service restart or upgrade.
+    ///
+    /// Older Hosts that do not expose this endpoint return an error for which
+    /// [`ClientError::is_endpoint_unsupported`] is `true`.
+    pub async fn prepare_restart(
+        &self,
+        request: &PrepareRestartRequest,
+    ) -> ClientResult<PrepareRestartResult> {
+        let value = self
+            .rpc("metis/prepareRestart", prepare_restart_args(request))
+            .await?;
+        parse_prepare_restart_result(&value)
+    }
+
     /// Open a Remote stream with `payload.args` and wait for its first item.
     async fn open_stream(&self, endpoint: &str, args: Value) -> ClientResult<DshStream> {
         if endpoint.is_empty() {
@@ -3915,6 +4028,116 @@ fn parse_work_change_event(value: &Value) -> ClientResult<WorkChangeEvent> {
         item_id,
         batch_id,
         at,
+    })
+}
+
+fn parse_activity_count(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    allow_array: bool,
+    message: &'static str,
+) -> ClientResult<u64> {
+    match object.get(key) {
+        Some(value) if value.is_u64() => Ok(value.as_u64().expect("checked u64")),
+        Some(Value::Array(items)) if allow_array => {
+            u64::try_from(items.len()).map_err(|_| ClientError::Protocol(message))
+        }
+        _ => Err(ClientError::Protocol(message)),
+    }
+}
+
+fn parse_host_activity_snapshot(value: &Value) -> ClientResult<HostActivitySnapshot> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "metis/hostActivity response must be an object",
+    ))?;
+    let running_sessions = parse_activity_count(
+        object,
+        "runningSessions",
+        true,
+        "metis/hostActivity response omitted a valid runningSessions count",
+    )?;
+    let queued_prompt_count = parse_activity_count(
+        object,
+        "queuedPromptCount",
+        false,
+        "metis/hostActivity response omitted a valid queuedPromptCount",
+    )?;
+    let pending_inputs = parse_activity_count(
+        object,
+        "pendingInputs",
+        true,
+        "metis/hostActivity response omitted a valid pendingInputs count",
+    )?;
+    let running_jobs = parse_activity_count(
+        object,
+        "runningJobs",
+        true,
+        "metis/hostActivity response omitted a valid runningJobs count",
+    )?;
+    let verifying_deliveries = parse_activity_count(
+        object,
+        "verifyingDeliveries",
+        true,
+        "metis/hostActivity response omitted a valid verifyingDeliveries count",
+    )?;
+    Ok(HostActivitySnapshot {
+        running_sessions,
+        queued_prompt_count,
+        pending_inputs,
+        running_jobs,
+        verifying_deliveries,
+    })
+}
+
+fn prepare_restart_args(request: &PrepareRestartRequest) -> Value {
+    let mut map = serde_json::Map::new();
+    if let Some(old_build_sha) = &request.old_build_sha {
+        map.insert("oldBuildSha".to_owned(), json!(old_build_sha));
+    }
+    if let Some(target_build_sha) = &request.target_build_sha {
+        map.insert("targetBuildSha".to_owned(), json!(target_build_sha));
+    }
+    if let Some(reason) = &request.reason {
+        map.insert("reason".to_owned(), json!(reason));
+    }
+    if let Some(ttl_ms) = request.ttl_ms {
+        map.insert("ttlMs".to_owned(), json!(ttl_ms));
+    }
+    json!({ "request": Value::Object(map) })
+}
+
+fn parse_prepare_restart_result(value: &Value) -> ClientResult<PrepareRestartResult> {
+    let object = value.as_object().ok_or(ClientError::Protocol(
+        "metis/prepareRestart response must be an object",
+    ))?;
+    let path =
+        required_string_with_message(value, "path", "metis/prepareRestart response omitted path")?;
+    let token = required_string_with_message(
+        value,
+        "token",
+        "metis/prepareRestart response omitted token",
+    )?;
+    let session_count =
+        object
+            .get("sessionCount")
+            .and_then(Value::as_u64)
+            .ok_or(ClientError::Protocol(
+                "metis/prepareRestart response omitted a valid sessionCount",
+            ))?;
+    let captured_at = match object.get("capturedAt") {
+        Some(Value::String(text)) if !text.is_empty() => text.clone(),
+        Some(value) if value.is_u64() => value.as_u64().expect("checked u64").to_string(),
+        _ => {
+            return Err(ClientError::Protocol(
+                "metis/prepareRestart response omitted a valid capturedAt",
+            ));
+        }
+    };
+    Ok(PrepareRestartResult {
+        path,
+        token,
+        session_count,
+        captured_at,
     })
 }
 
@@ -13385,5 +13608,410 @@ mod tests {
                 title: Some("Choose a target environment".to_owned()),
             })
         );
+    }
+
+    #[test]
+    fn host_activity_snapshot_parses_counts_arrays_quiescence_and_rejects_malformed() {
+        let idle = parse_host_activity_snapshot(&json!({
+            "runningSessions": 0,
+            "queuedPromptCount": 0,
+            "pendingInputs": 0,
+            "runningJobs": 0,
+            "verifyingDeliveries": 0,
+        }))
+        .expect("parse quiescent activity");
+        assert!(idle.is_quiescent());
+        assert_eq!(idle.summary(), "idle");
+        assert_eq!(idle.to_string(), "idle");
+
+        let busy = parse_host_activity_snapshot(&json!({
+            "runningSessions": 2,
+            "queuedPromptCount": 1,
+            "pendingInputs": 1,
+            "runningJobs": 3,
+            "verifyingDeliveries": 2,
+        }))
+        .expect("parse active counts");
+        assert!(!busy.is_quiescent());
+        assert_eq!(
+            busy,
+            HostActivitySnapshot {
+                running_sessions: 2,
+                queued_prompt_count: 1,
+                pending_inputs: 1,
+                running_jobs: 3,
+                verifying_deliveries: 2,
+            }
+        );
+        assert_eq!(
+            busy.summary(),
+            "2 running sessions, 1 queued prompt, 1 pending input, 3 running jobs, 2 verifying deliveries"
+        );
+
+        for malformed in [
+            json!(null),
+            json!([]),
+            json!({
+                "queuedPromptCount": 0,
+                "pendingInputs": 0,
+                "runningJobs": 0,
+                "verifyingDeliveries": 0,
+            }),
+            json!({
+                "runningSessions": -1,
+                "queuedPromptCount": 0,
+                "pendingInputs": 0,
+                "runningJobs": 0,
+                "verifyingDeliveries": 0,
+            }),
+            json!({
+                "runningSessions": 0,
+                "queuedPromptCount": "1",
+                "pendingInputs": 0,
+                "runningJobs": 0,
+                "verifyingDeliveries": 0,
+            }),
+            json!({
+                "runningSessions": 0,
+                "queuedPromptCount": [1],
+                "pendingInputs": 0,
+                "runningJobs": 0,
+                "verifyingDeliveries": 0,
+            }),
+            json!({
+                "runningSessions": 0,
+                "queuedPromptCount": 0,
+                "pendingInputs": true,
+                "runningJobs": 0,
+                "verifyingDeliveries": 0,
+            }),
+        ] {
+            assert!(
+                matches!(
+                    parse_host_activity_snapshot(&malformed),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_activity_snapshot_parses_host_control_object_arrays() {
+        let from_arrays = parse_host_activity_snapshot(&json!({
+            "runningSessions": [
+                {
+                    "sessionId": "sess-1",
+                    "cwd": "/repo",
+                    "status": "running",
+                    "queuedPromptCount": 1,
+                    "pendingInputCount": 0,
+                    "runningJobCount": 1,
+                }
+            ],
+            "queuedPromptCount": 1,
+            "pendingInputs": [
+                {
+                    "sessionId": "sess-1",
+                    "kind": "approval",
+                    "event": "tool/approval",
+                }
+            ],
+            "runningJobs": [
+                {
+                    "id": "job-1",
+                    "kind": "shell",
+                    "label": "cargo test",
+                    "owner": "sess-1",
+                    "status": "running",
+                    "startedAt": 1_765_255_444_000_u64,
+                },
+                {
+                    "id": "job-2",
+                    "kind": "shell",
+                    "label": "pnpm test",
+                    "owner": null,
+                    "status": "stopping",
+                    "startedAt": 1_765_255_445_000_u64,
+                }
+            ],
+            "verifyingDeliveries": [
+                {
+                    "deliveryId": "del-1",
+                    "itemId": "item-1",
+                }
+            ],
+        }))
+        .expect("parse object-array-shaped plural activity fields");
+        assert!(!from_arrays.is_quiescent());
+        assert_eq!(from_arrays.running_sessions, 1);
+        assert_eq!(from_arrays.queued_prompt_count, 1);
+        assert_eq!(from_arrays.pending_inputs, 1);
+        assert_eq!(from_arrays.running_jobs, 2);
+        assert_eq!(from_arrays.verifying_deliveries, 1);
+        assert_eq!(
+            from_arrays.summary(),
+            "1 running session, 1 queued prompt, 1 pending input, 2 running jobs, 1 verifying delivery"
+        );
+    }
+
+    #[test]
+    fn prepare_restart_request_and_result_wire_parsing_and_redaction() {
+        assert_eq!(
+            prepare_restart_args(&PrepareRestartRequest::default()),
+            json!({ "request": {} })
+        );
+        assert_eq!(
+            prepare_restart_args(&PrepareRestartRequest {
+                old_build_sha: Some("111111111111".to_owned()),
+                target_build_sha: Some("222222222222".to_owned()),
+                reason: Some("upgrade".to_owned()),
+                ttl_ms: Some(60_000),
+            }),
+            json!({
+                "request": {
+                    "oldBuildSha": "111111111111",
+                    "targetBuildSha": "222222222222",
+                    "reason": "upgrade",
+                    "ttlMs": 60_000,
+                }
+            })
+        );
+
+        let parsed = parse_prepare_restart_result(&json!({
+            "path": "/tmp/metis/restart-handoff.json",
+            "token": "handoff-secret-token-xyz",
+            "sessionCount": 3,
+            "capturedAt": "2026-12-09T04:44:04.000Z",
+        }))
+        .expect("parse prepareRestart result");
+        assert_eq!(parsed.path, "/tmp/metis/restart-handoff.json");
+        assert_eq!(parsed.token, "handoff-secret-token-xyz");
+        assert_eq!(parsed.session_count, 3);
+        assert_eq!(parsed.captured_at, "2026-12-09T04:44:04.000Z");
+
+        let debug = format!("{parsed:?}");
+        assert!(
+            !debug.contains("handoff-secret-token-xyz"),
+            "PrepareRestartResult Debug must redact token: {debug}"
+        );
+        assert!(debug.contains("[redacted]"));
+
+        let numeric_ts = parse_prepare_restart_result(&json!({
+            "path": "/tmp/metis/restart-handoff.json",
+            "token": "tok-2",
+            "sessionCount": 0,
+            "capturedAt": 1_765_255_444_000_u64,
+        }))
+        .expect("parse prepareRestart with numeric capturedAt");
+        assert_eq!(numeric_ts.captured_at, "1765255444000");
+
+        for malformed in [
+            json!(null),
+            json!({
+                "path": "",
+                "token": "tok",
+                "sessionCount": 1,
+                "capturedAt": "2026-12-09T04:44:04.000Z",
+            }),
+            json!({
+                "path": "/tmp/handoff.json",
+                "token": "",
+                "sessionCount": 1,
+                "capturedAt": "2026-12-09T04:44:04.000Z",
+            }),
+            json!({
+                "path": "/tmp/handoff.json",
+                "token": "tok",
+                "sessionCount": -1,
+                "capturedAt": "2026-12-09T04:44:04.000Z",
+            }),
+            json!({
+                "path": "/tmp/handoff.json",
+                "token": "tok",
+                "sessionCount": 1,
+                "capturedAt": "",
+            }),
+            json!({
+                "path": "/tmp/handoff.json",
+                "token": "tok",
+                "sessionCount": 1,
+            }),
+        ] {
+            assert!(
+                matches!(
+                    parse_prepare_restart_result(&malformed),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected protocol error for {malformed}"
+            );
+        }
+    }
+
+    type HostUpgradeRecordedCalls = Arc<Mutex<Vec<(String, String, Value)>>>;
+
+    async fn spawn_host_upgrade_mock_server() -> (
+        std::net::SocketAddr,
+        HostUpgradeRecordedCalls,
+        Arc<Mutex<&'static str>>,
+        JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind host upgrade mock");
+        let addr = listener.local_addr().expect("local addr");
+        let recorded: HostUpgradeRecordedCalls = Arc::new(Mutex::new(Vec::new()));
+        let mode = Arc::new(Mutex::new("ok"));
+        let recorded_srv = Arc::clone(&recorded);
+        let mode_srv = Arc::clone(&mode);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let recorded_req = Arc::clone(&recorded_srv);
+                let mode_req = Arc::clone(&mode_srv);
+                tokio::spawn(async move {
+                    let (request_line, _headers, body) = read_http_request(&mut stream).await;
+                    let path = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .to_owned();
+                    let envelope: Value = serde_json::from_slice(&body).expect("json rpc");
+                    let rpc_id = envelope["rpcId"].as_str().unwrap_or("").to_owned();
+                    let method = envelope["method"].as_str().unwrap_or("").to_owned();
+                    let args = envelope["payload"]["args"].clone();
+                    recorded_req
+                        .lock()
+                        .expect("lock recorded")
+                        .push((path, method.clone(), args));
+
+                    let current_mode = *mode_req.lock().expect("lock mode");
+                    if current_mode == "http-404" {
+                        let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        return;
+                    }
+
+                    let result = if current_mode == "remote-unsupported" {
+                        json!({
+                            "ok": false,
+                            "error": {
+                                "code": "gateway/method-unavailable",
+                                "message": format!("method {method} is not available"),
+                                "details": {},
+                            }
+                        })
+                    } else if method == "metis/hostActivity" {
+                        json!({
+                            "ok": true,
+                            "value": {
+                                "runningSessions": 1,
+                                "queuedPromptCount": 2,
+                                "pendingInputs": 0,
+                                "runningJobs": 1,
+                                "verifyingDeliveries": 0,
+                            }
+                        })
+                    } else {
+                        json!({
+                            "ok": true,
+                            "value": {
+                                "path": "/state/restart-handoff.json",
+                                "token": "handoff-tok-123",
+                                "sessionCount": 4,
+                                "capturedAt": "2026-12-09T04:44:04.000Z",
+                            }
+                        })
+                    };
+                    let body_str = json!({
+                        "type": "server-response",
+                        "rpcId": rpc_id,
+                        "result": result,
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                        body_str.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        (addr, recorded, mode, server)
+    }
+
+    #[tokio::test]
+    async fn host_upgrade_rpcs_round_trip_and_classify_endpoint_unsupported() {
+        let (addr, recorded, mode, server) = spawn_host_upgrade_mock_server().await;
+        let client = attachment_test_client(Url::parse(&format!("http://{addr}/")).expect("url"));
+
+        let activity = client.host_activity().await.expect("host_activity ok");
+        assert_eq!(
+            activity,
+            HostActivitySnapshot {
+                running_sessions: 1,
+                queued_prompt_count: 2,
+                pending_inputs: 0,
+                running_jobs: 1,
+                verifying_deliveries: 0,
+            }
+        );
+        assert!(!activity.is_quiescent());
+
+        let prepared = client
+            .prepare_restart(&PrepareRestartRequest {
+                old_build_sha: Some("aaaa1111bbbb".to_owned()),
+                target_build_sha: Some("cccc2222dddd".to_owned()),
+                reason: Some("upgrade".to_owned()),
+                ttl_ms: Some(30_000),
+            })
+            .await
+            .expect("prepare_restart ok");
+        assert_eq!(prepared.path, "/state/restart-handoff.json");
+        assert_eq!(prepared.token, "handoff-tok-123");
+        assert_eq!(prepared.session_count, 4);
+        assert_eq!(prepared.captured_at, "2026-12-09T04:44:04.000Z");
+
+        {
+            let calls = recorded.lock().expect("lock recorded");
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].0, "/api/metis/hostActivity");
+            assert_eq!(calls[0].1, "metis/hostActivity");
+            assert_eq!(calls[0].2, json!({}));
+            assert_eq!(calls[1].0, "/api/metis/prepareRestart");
+            assert_eq!(calls[1].1, "metis/prepareRestart");
+            assert_eq!(
+                calls[1].2,
+                json!({
+                    "request": {
+                        "oldBuildSha": "aaaa1111bbbb",
+                        "targetBuildSha": "cccc2222dddd",
+                        "reason": "upgrade",
+                        "ttlMs": 30_000,
+                    }
+                })
+            );
+        }
+
+        // Older Host returning HTTP 404 classifies as endpoint unsupported.
+        *mode.lock().expect("lock mode") = "http-404";
+        let err = client
+            .host_activity()
+            .await
+            .expect_err("404 hostActivity errors");
+        assert!(err.is_endpoint_unsupported());
+
+        // Older Host returning gateway/method-unavailable classifies as endpoint unsupported.
+        *mode.lock().expect("lock mode") = "remote-unsupported";
+        let err = client
+            .prepare_restart(&PrepareRestartRequest::default())
+            .await
+            .expect_err("unsupported prepareRestart errors");
+        assert!(err.is_endpoint_unsupported());
+
+        server.abort();
     }
 }

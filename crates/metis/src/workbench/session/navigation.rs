@@ -90,6 +90,7 @@ pub(super) struct SessionNavigation {
     expanded_subagents: BTreeSet<SessionKey>,
     seen_catalog_projects: BTreeSet<ProjectKey>,
     last_catalog_sync: CatalogSyncSnapshot,
+    host_id: String,
     hosts: BTreeSet<String>,
     host_filter: Option<String>,
     filter_focus: FocusHandle,
@@ -108,6 +109,7 @@ impl SessionNavigation {
     pub(super) fn new(
         projection: &WorkbenchProjection,
         selected: Option<&SessionKey>,
+        host_id: String,
         parent: WeakEntity<Workbench>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -182,6 +184,7 @@ impl SessionNavigation {
             expanded_subagents,
             seen_catalog_projects: BTreeSet::new(),
             last_catalog_sync: CatalogSyncSnapshot::default(),
+            host_id,
             hosts: collect_hosts(projection),
             host_filter: None,
             filter_focus,
@@ -283,7 +286,8 @@ impl SessionNavigation {
     }
 
     pub(super) fn hosts_changed(&self, projection: &WorkbenchProjection) -> bool {
-        self.hosts != collect_hosts_with_catalog(projection, &self.last_catalog_sync.groups)
+        self.hosts
+            != collect_hosts_with_catalog(projection, &self.last_catalog_sync.groups, &self.host_id)
     }
 
     fn select_host(&mut self, host: Option<String>, cx: &mut Context<Self>) {
@@ -353,7 +357,7 @@ impl SessionNavigation {
             .collect::<BTreeSet<_>>();
         for group in &self.last_catalog_sync.groups {
             let project_id = group.workspace_id.as_deref().unwrap_or("unassigned");
-            live_projects.insert(ProjectKey::new("local", project_id));
+            live_projects.insert(ProjectKey::new(self.host_id.as_str(), project_id));
         }
         let live_worktrees = projection
             .sessions
@@ -426,7 +430,7 @@ impl SessionNavigation {
         };
         for group in &snapshot.groups {
             let project_id = group.workspace_id.as_deref().unwrap_or("unassigned");
-            let project_key = ProjectKey::new("local", project_id);
+            let project_key = ProjectKey::new(self.host_id.as_str(), project_id);
             if self.seen_catalog_projects.insert(project_key.clone()) && selected.is_none() {
                 self.expanded_projects.insert(project_key);
             }
@@ -461,7 +465,8 @@ impl SessionNavigation {
         is_archived: impl Fn(&str) -> bool,
         cx: &mut Context<Self>,
     ) {
-        self.hosts = collect_hosts_with_catalog(projection, &self.last_catalog_sync.groups);
+        self.hosts =
+            collect_hosts_with_catalog(projection, &self.last_catalog_sync.groups, &self.host_id);
         if self
             .host_filter
             .as_ref()
@@ -472,6 +477,7 @@ impl SessionNavigation {
         let built = build_merged_items(
             projection,
             &self.last_catalog_sync.groups,
+            &self.host_id,
             self.last_catalog_sync.query.trim(),
             self.last_catalog_sync.include_archived,
             self.host_filter.as_deref(),
@@ -778,7 +784,7 @@ impl SessionNavigation {
             (
                 owner.catalog_filter().include_archived,
                 owner.catalog_notice().map(str::to_owned),
-                matches!(owner.host_access(), Some(HostAccessState::Offline(_))),
+                owner.host_access().is_some_and(HostAccessState::is_offline),
             )
         };
         let archived_count: usize = self
@@ -898,10 +904,10 @@ impl Render for SessionNavigation {
         let row_tokens = tokens.clone();
         let empty = targets.is_empty();
         let searching = !self.last_catalog_sync.query.trim().is_empty();
-        let host_offline = matches!(
-            owner.read(cx).host_access(),
-            Some(HostAccessState::Offline(_))
-        );
+        let host_offline = owner
+            .read(cx)
+            .host_access()
+            .is_some_and(HostAccessState::is_offline);
         let tree_owner = self.parent.clone();
         let tree_element = Tree::new(&tree, move |_, entry, selected, window, _| {
             let id = entry.item().id.clone();
@@ -1214,10 +1220,11 @@ fn collect_hosts(projection: &WorkbenchProjection) -> BTreeSet<String> {
 fn collect_hosts_with_catalog(
     projection: &WorkbenchProjection,
     catalog_groups: &[CatalogWorkspaceGroup],
+    catalog_host_id: &str,
 ) -> BTreeSet<String> {
     let mut hosts = collect_hosts(projection);
     if !catalog_groups.is_empty() {
-        hosts.insert("local".to_owned());
+        hosts.insert(catalog_host_id.to_owned());
     }
     hosts
 }
@@ -1238,6 +1245,7 @@ struct MergedTreeItems {
 fn build_merged_items(
     projection: &WorkbenchProjection,
     catalog_groups: &[CatalogWorkspaceGroup],
+    catalog_host_id: &str,
     trimmed_query: &str,
     include_archived: bool,
     host_filter: Option<&str>,
@@ -1280,11 +1288,11 @@ fn build_merged_items(
     let mut expansion_targets = BTreeMap::new();
     let searching = !trimmed_query.is_empty();
 
-    if host_filter.is_none_or(|filter| filter == "local") {
+    if host_filter.is_none_or(|filter| filter == catalog_host_id) {
         for group in catalog_groups {
             let project_id_str = group.workspace_id.as_deref().unwrap_or("unassigned");
-            let project_key = ProjectKey::new("local", project_id_str);
-            let tree_project_id = logical_id("project", &["local", project_id_str]);
+            let project_key = ProjectKey::new(catalog_host_id, project_id_str);
+            let tree_project_id = logical_id("project", &[catalog_host_id, project_id_str]);
             expansion_targets.insert(
                 tree_project_id.clone(),
                 ExpansionTarget::Project(project_key.clone()),
@@ -1362,11 +1370,14 @@ fn build_merged_items(
                     }
                 }
             }
-            host_projects.entry("local".to_owned()).or_default().push(
-                TreeItem::new(tree_project_id, group.title.clone())
-                    .expanded(expanded_projects.contains(&project_key) || searching)
-                    .children(session_items),
-            );
+            host_projects
+                .entry(catalog_host_id.to_owned())
+                .or_default()
+                .push(
+                    TreeItem::new(tree_project_id, group.title.clone())
+                        .expanded(expanded_projects.contains(&project_key) || searching)
+                        .children(session_items),
+                );
         }
     }
 

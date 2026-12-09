@@ -7,6 +7,7 @@ pub mod client;
 mod error;
 pub mod headless;
 pub mod journal;
+pub mod remote_ssh;
 pub mod runtime;
 pub mod session_transport;
 pub mod work_cli;

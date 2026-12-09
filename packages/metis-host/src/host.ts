@@ -16,6 +16,8 @@ import { isLoopbackHost } from "@deepseek-ai/dsh-host-webserver";
 import type {} from "@deepseek-ai/dsh-typert-protocol";
 import { runProfile } from "@deepseek-ai/dsh/profile-boot";
 
+import { consumeRestartRecoverySnapshot, replayRestartRecoverySnapshot } from "./host-control.js";
+
 const READY = "METIS_READY";
 const HOST_PROTOCOL = 1;
 const SHUTDOWN = "METIS_SHUTDOWN";
@@ -289,7 +291,8 @@ function assertLocalSecurityBoundary(
       );
     }
     if (
-      (entry.id !== undefined && FORBIDDEN_PLUGIN_MANAGER_IDS.has(entry.id))
+      (entry.id !== undefined
+        && FORBIDDEN_PLUGIN_MANAGER_IDS.has(entry.id))
       || isForbiddenPluginManagerModule(entry.name)
     ) {
       throw new Error(
@@ -340,7 +343,9 @@ function assertLocalSecurityBoundary(
       || entry.name === "@deepseek-ai/dsh-host-webserver",
   );
   for (const server of webservers) {
-    const host = isPlainObject(server.config) ? server.config.host : undefined;
+    const host = isPlainObject(server.config)
+      ? server.config.host
+      : undefined;
     if (typeof host !== "string" || !isLoopbackHost(host)) {
       throw new Error(
         `Metis Host refuses non-loopback webserver bind address ${JSON.stringify(host)}`,
@@ -504,7 +509,11 @@ async function writeBuiltinBundle(
           {
             id: "session-query-sqlite",
             config: {
-              path: join(canonicalHome, "cache", "session-search.sqlite"),
+              path: join(
+                canonicalHome,
+                "cache",
+                "session-search.sqlite",
+              ),
               openAt: "first-search",
             },
           },
@@ -565,7 +574,11 @@ async function writeBuiltinBundle(
                 name: "@deepseek-ai/dsh-tool-ask-user",
                 config: { mode: "legacy" },
               },
-              { id: "metis-host", name: plugin, config: { stateRoot } },
+              {
+                id: "metis-host",
+                name: plugin,
+                config: { stateRoot },
+              },
             ],
           },
         ],
@@ -702,7 +715,9 @@ async function main(): Promise<void> {
       ...running.ctx.typert.remotes.list(),
     ]
       .filter((descriptor) => descriptor.namespace === "pluginManager")
-      .map((descriptor) => `${descriptor.namespace}/${descriptor.method}`);
+      .map(
+        (descriptor) => `${descriptor.namespace}/${descriptor.method}`,
+      );
     if (exposedPluginManagerRpcs.length > 0) {
       throw new Error(
         `Metis Host refuses exposed pluginManager/* RPCs: ${exposedPluginManagerRpcs.join(", ")}`,
@@ -733,8 +748,34 @@ async function main(): Promise<void> {
 
     const webUrl = new URL("/", running.ctx.webServer.getOrigin()).href;
     const connectUrl = new URL("/connect", webUrl);
-    const authUrl = running.ctx.connection.authenticatedUrl(connectUrl.href);
+    const authUrl = running.ctx.connection.authenticatedUrl(
+      connectUrl.href,
+    );
+
+    // Atomically consume and delete any restart-recovery snapshot before
+    // signaling ready so a crash or restart cannot loop on the same file.
+    const consumedSnapshot = await consumeRestartRecoverySnapshot(stateRoot);
+    if (stopRequested) {
+      await stop();
+      return;
+    }
+
     await writeControl(`${READY}\t${webUrl}\t${authUrl}\t${HOST_PROTOCOL}`);
+
+    // Replay recovered sessions asynchronously after signaling ready so serial
+    // `resolveAgent()` calls across multiple sessions cannot exceed the caller's
+    // startup-ready timeout.
+    if (consumedSnapshot !== null && !stopRequested) {
+      void replayRestartRecoverySnapshot(
+        running.ctx,
+        consumedSnapshot,
+        () => stopRequested,
+      ).catch((error: unknown) => {
+        console.error(
+          `[metis] restart recovery replay failed: ${formatRedactedError(error)}`,
+        );
+      });
+    }
   } catch (error) {
     try {
       await running.shutdown.shutdown(1);

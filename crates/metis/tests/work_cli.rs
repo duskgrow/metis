@@ -356,6 +356,66 @@ fn offline_bridge_end_to_end_lifecycle_worktree_and_errors() {
     );
     assert_eq!(dismissed["batch"]["state"], "dismissed");
 
+    let second_batch = run_json(
+        &metis_home,
+        &repo,
+        &[
+            "work",
+            "batch",
+            "create",
+            "Completion Wave",
+            "--rationale",
+            "Verify batch completion",
+            "--approach",
+            "End-to-end CLI check",
+            "--json",
+        ],
+    );
+    let second_batch_id = second_batch["batch"]["id"]
+        .as_str()
+        .expect("second batch id")
+        .to_owned();
+    let completed = run_json(
+        &metis_home,
+        &repo,
+        &["work", "batch", "complete", &second_batch_id, "--json"],
+    );
+    assert_eq!(completed["action"], "decide");
+    assert_eq!(completed["batch"]["id"], second_batch_id);
+    assert_eq!(completed["batch"]["state"], "completed");
+
+    let third_batch = run_json(
+        &metis_home,
+        &repo,
+        &[
+            "work",
+            "batch",
+            "create",
+            "Human Output Wave",
+            "--rationale",
+            "Verify human formatting",
+            "--approach",
+            "CLI render_batch",
+            "--json",
+        ],
+    );
+    let third_batch_id = third_batch["batch"]["id"]
+        .as_str()
+        .expect("third batch id")
+        .to_owned();
+    let completed_human = metis_cmd(&metis_home, &repo)
+        .args(["work", "batch", "complete", &third_batch_id])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let completed_human_text = String::from_utf8_lossy(&completed_human);
+    assert!(
+        completed_human_text.contains(&format!("{third_batch_id}  [completed] Human Output Wave")),
+        "unexpected human batch complete output: {completed_human_text}"
+    );
+
     // 8. Export JSON to stdout and Markdown to file.
     let export_stdout = metis_cmd(&metis_home, &repo)
         .args(["work", "export", "--format", "json"])
@@ -758,4 +818,56 @@ async fn unreachable_host_with_held_lock_falls_back_cleanly_to_offline_bridge() 
     let status = run_json(&metis_home, &cwd, &["work", "status", "--global", "--json"]);
     assert_eq!(status["space"]["id"], "global");
     assert_eq!(status["space"]["kind"], "global");
+}
+
+#[test]
+fn live_host_protocol_mismatch_fails_closed_without_bridge_fallback() {
+    let root = TempDir::new("protocol-mismatch");
+    let metis_home = root.path().join("metis-home");
+    let host_home = metis_home.join(HOST_HOME_NAME);
+    let cwd = root.path().join("cwd");
+    fs::create_dir_all(&cwd).expect("create cwd");
+
+    let _lock = hold_private_host_lock(&metis_home);
+    let incompatible = json!({
+        "webUrl": "http://127.0.0.1:1234/",
+        "authUrl": "http://127.0.0.1:1234/connect?token=do-not-leak-token",
+        "controlAddress": "127.0.0.1:12345",
+        "protocol": 99,
+        "version": "9.9.9",
+        "pid": std::process::id(),
+        "instance": 1,
+        "mode": "service",
+        "startedAt": 1_700_000_000_000_u64,
+    });
+    write_private_file(
+        &host_home.join(CONNECTION_FILE_NAME),
+        incompatible.to_string().as_bytes(),
+    );
+
+    let stderr_json = metis_cmd(&metis_home, &cwd)
+        .args(["work", "status", "--global", "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .stderr
+        .clone();
+    let parsed: Value = serde_json::from_slice(&stderr_json).unwrap_or_else(|err| {
+        panic!(
+            "--json stderr must be valid JSON ({err}): {}",
+            String::from_utf8_lossy(&stderr_json)
+        )
+    });
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error"]["code"], "metis/work/runtime");
+    let msg = parsed["error"]["message"].as_str().expect("error message");
+    assert!(msg.contains("protocol 99"), "unexpected error: {msg}");
+    assert!(
+        !msg.contains("do-not-leak-token"),
+        "must not leak launch token: {msg}"
+    );
+    assert!(
+        !metis_home.join("work").join("ledger.db").exists(),
+        "offline bridge must not be invoked when a live incompatible Host holds host.lock"
+    );
 }

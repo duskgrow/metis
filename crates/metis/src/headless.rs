@@ -35,9 +35,19 @@ pub const CONNECTION_FILE_NAME: &str = "connection.json";
 pub const MAX_CONNECTION_BYTES: u64 = 64 * 1024;
 /// Name of the marker created in each secured Host state root.
 pub const STATE_ROOT_MARKER_NAME: &str = ".metis-state-root";
+/// Compile-time build identifier embedded from `METIS_BUILD_SHA` (typically the
+/// 12-character Git commit SHA, or `"unknown"` when unavailable).
+pub const BUILD_ID: &str = env!("METIS_BUILD_SHA");
 /// Short-lived layout negotiation lock, keyed only by canonical Host home.
 const LAYOUT_LOCK_FILE_NAME: &str = ".metis-layout.lock";
 const CREDENTIALS_FILE_NAME: &str = "credentials.yaml";
+const MAX_BUILD_ID_BYTES: usize = 64;
+
+/// Return the build identifier compiled into this executable.
+#[must_use]
+pub const fn current_build_id() -> &'static str {
+    BUILD_ID
+}
 
 #[cfg(any(windows, test))]
 fn extended_path_display(wide: &[u16]) -> Option<Vec<u16>> {
@@ -130,6 +140,10 @@ pub(crate) fn secure_private_path(_path: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 pub(crate) fn secure_private_path(path: &Path) -> io::Result<()> {
+    use std::os::windows::process::CommandExt as _;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let output = std::process::Command::new("powershell.exe")
         .args([
             "-NoLogo",
@@ -139,6 +153,7 @@ pub(crate) fn secure_private_path(path: &Path) -> io::Result<()> {
             WINDOWS_ACL_SCRIPT,
         ])
         .env("METIS_ACL_TARGET", path)
+        .creation_flags(CREATE_NO_WINDOW)
         .output()?;
     if output.status.success() {
         return Ok(());
@@ -796,6 +811,7 @@ pub struct ConnectionDocument {
     pub control_address: SocketAddr,
     pub protocol: u32,
     pub version: ReleaseVersion,
+    pub build_id: Option<String>,
     pub pid: u32,
     pub instance: u32,
     pub mode: HostMode,
@@ -810,6 +826,7 @@ impl std::fmt::Debug for ConnectionDocument {
             .field("control_address", &self.control_address)
             .field("protocol", &self.protocol)
             .field("version", &self.version)
+            .field("build_id", &self.build_id)
             .field("pid", &self.pid)
             .field("instance", &self.instance)
             .field("mode", &self.mode)
@@ -931,14 +948,16 @@ pub fn read_connection_bytes(home: &Path) -> std::result::Result<Vec<u8>, Connec
     Ok(bytes)
 }
 
-/// Read and validate `connection.json` below a canonical Host home directory.
+/// Validate and parse raw `connection.json` bytes published by a Host.
 ///
 /// Protocol compatibility is exact (`protocol == SUPPORTED_HOST_PROTOCOL`);
 /// `version` is sanitized diagnostic-only metadata and never gates compatibility.
-pub fn read_connection_document(
-    home: &Path,
+pub fn parse_connection_document(
+    published: Vec<u8>,
 ) -> std::result::Result<ConnectionDocument, ConnectionReadError> {
-    let published = read_connection_bytes(home)?;
+    if published.len() as u64 > MAX_CONNECTION_BYTES {
+        return Err(ConnectionReadError::TooLarge);
+    }
     let value: Value = serde_json::from_slice(&published).map_err(|_| {
         ConnectionReadError::Invalid("connection metadata is not complete JSON".to_owned())
     })?;
@@ -997,37 +1016,11 @@ pub fn read_connection_document(
     }
     validate_loopback_url(auth_url, true)?;
     let version = sanitize_release_version(object.get("version"));
+    let build_id = sanitize_build_id(object.get("buildId"));
     // Check protocol before `controlAddress` so legacy pre-protocol Hosts that
     // also lack newer fields classify as missing-protocol rather than partial JSON.
-    match object.get("protocol") {
-        None => {
-            return Err(ConnectionReadError::MissingProtocol {
-                version,
-                mode,
-                published,
-            });
-        }
-        Some(value) if value.as_u64() == Some(u64::from(SUPPORTED_HOST_PROTOCOL)) => {}
-        Some(value) => {
-            let protocol = value
-                .as_number()
-                .map_or_else(|| "non-numeric".to_owned(), ToString::to_string);
-            return Err(ConnectionReadError::UnsupportedProtocol {
-                protocol,
-                version,
-                mode,
-                published,
-            });
-        }
-    }
-    let control_address = text("controlAddress")?.parse::<SocketAddr>().map_err(|_| {
-        ConnectionReadError::Invalid("connection control address is invalid".to_owned())
-    })?;
-    if !control_address.ip().is_loopback() || control_address.port() == 0 {
-        return Err(ConnectionReadError::Invalid(
-            "connection control address is not loopback".to_owned(),
-        ));
-    }
+    let published = validate_host_protocol(object.get("protocol"), &version, mode, published)?;
+    let control_address = parse_loopback_control_address(text("controlAddress")?)?;
     Ok(ConnectionDocument {
         published,
         web_url: web_url.to_owned(),
@@ -1035,6 +1028,7 @@ pub fn read_connection_document(
         control_address,
         protocol: SUPPORTED_HOST_PROTOCOL,
         version,
+        build_id,
         pid,
         instance,
         mode,
@@ -1042,10 +1036,78 @@ pub fn read_connection_document(
     })
 }
 
+/// Read and validate `connection.json` below a canonical Host home directory.
+///
+/// Protocol compatibility is exact (`protocol == SUPPORTED_HOST_PROTOCOL`);
+/// `version` is sanitized diagnostic-only metadata and never gates compatibility.
+pub fn read_connection_document(
+    home: &Path,
+) -> std::result::Result<ConnectionDocument, ConnectionReadError> {
+    let published = read_connection_bytes(home)?;
+    parse_connection_document(published)
+}
+
+fn validate_host_protocol(
+    value: Option<&Value>,
+    version: &ReleaseVersion,
+    mode: HostMode,
+    published: Vec<u8>,
+) -> std::result::Result<Vec<u8>, ConnectionReadError> {
+    match value {
+        None => Err(ConnectionReadError::MissingProtocol {
+            version: version.clone(),
+            mode,
+            published,
+        }),
+        Some(value) if value.as_u64() == Some(u64::from(SUPPORTED_HOST_PROTOCOL)) => Ok(published),
+        Some(value) => {
+            let protocol = value
+                .as_number()
+                .map_or_else(|| "non-numeric".to_owned(), ToString::to_string);
+            Err(ConnectionReadError::UnsupportedProtocol {
+                protocol,
+                version: version.clone(),
+                mode,
+                published,
+            })
+        }
+    }
+}
+
+fn parse_loopback_control_address(
+    raw: &str,
+) -> std::result::Result<SocketAddr, ConnectionReadError> {
+    let control_address = raw.parse::<SocketAddr>().map_err(|_| {
+        ConnectionReadError::Invalid("connection control address is invalid".to_owned())
+    })?;
+    if !control_address.ip().is_loopback() || control_address.port() == 0 {
+        return Err(ConnectionReadError::Invalid(
+            "connection control address is not loopback".to_owned(),
+        ));
+    }
+    Ok(control_address)
+}
+
 fn sanitize_release_version(value: Option<&Value>) -> ReleaseVersion {
     value
         .and_then(Value::as_str)
         .map_or_else(|| ReleaseVersion::from("unknown"), ReleaseVersion::from)
+}
+
+fn sanitize_build_id_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= MAX_BUILD_ID_BYTES
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+' | b'_'));
+    valid.then(|| trimmed.to_owned())
+}
+
+fn sanitize_build_id(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .and_then(sanitize_build_id_str)
 }
 
 fn validate_loopback_url(
@@ -1498,23 +1560,23 @@ fn write_connection_file(
     let started_at = u64::try_from(started_at.as_millis())
         .map_err(|source| invalid_time(io::Error::new(io::ErrorKind::InvalidData, source)))?;
     let (temporary, mut file) = create_temporary_file(path, instance)?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("webUrl".to_owned(), json!(web_url));
+    payload.insert("authUrl".to_owned(), json!(auth_url));
+    payload.insert("controlAddress".to_owned(), json!(control_address));
+    payload.insert("protocol".to_owned(), json!(protocol));
+    payload.insert("version".to_owned(), json!(env!("CARGO_PKG_VERSION")));
+    if let Some(build_id) = sanitize_build_id_str(current_build_id()) {
+        payload.insert("buildId".to_owned(), json!(build_id));
+    }
+    payload.insert("pid".to_owned(), json!(pid));
+    payload.insert("instance".to_owned(), json!(instance));
+    payload.insert("mode".to_owned(), json!(mode.as_str()));
+    payload.insert("startedAt".to_owned(), json!(started_at));
+
     let result = (|| {
         secure_private_path(&temporary)?;
-        serde_json::to_writer(
-            &mut file,
-            &json!({
-                "webUrl": web_url,
-                "authUrl": auth_url,
-                "controlAddress": control_address,
-                "protocol": protocol,
-                "version": env!("CARGO_PKG_VERSION"),
-                "pid": pid,
-                "instance": instance,
-                "mode": mode.as_str(),
-                "startedAt": started_at,
-            }),
-        )
-        .map_err(io::Error::other)?;
+        serde_json::to_writer(&mut file, &Value::Object(payload)).map_err(io::Error::other)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         drop(file);
@@ -1678,6 +1740,7 @@ mod tests {
         assert_eq!(value["controlAddress"], "127.0.0.1:12345");
         assert_eq!(value["protocol"], 1);
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(value["buildId"], super::current_build_id());
         assert_eq!(value["pid"], 4_242);
         assert_eq!(value["instance"], 42);
         assert_eq!(value["mode"], "service");
@@ -2234,5 +2297,95 @@ mod tests {
         assert!(super::is_nofollow_symlink_error(
             &io::Error::from_raw_os_error(nix::errno::Errno::ELOOP as i32)
         ));
+    }
+
+    #[test]
+    fn connection_document_parses_present_absent_and_sanitized_build_id() {
+        let directory = temporary_directory();
+        let path = directory.0.join(super::CONNECTION_FILE_NAME);
+        let write_doc = |build_id: Option<serde_json::Value>| {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "webUrl".to_owned(),
+                serde_json::json!("http://127.0.0.1:1234/"),
+            );
+            map.insert(
+                "authUrl".to_owned(),
+                serde_json::json!("http://127.0.0.1:1234/connect?token=example"),
+            );
+            map.insert(
+                "controlAddress".to_owned(),
+                serde_json::json!("127.0.0.1:12345"),
+            );
+            map.insert("protocol".to_owned(), serde_json::json!(1));
+            map.insert("version".to_owned(), serde_json::json!("0.1.0"));
+            if let Some(value) = build_id {
+                map.insert("buildId".to_owned(), value);
+            }
+            map.insert("pid".to_owned(), serde_json::json!(4242));
+            map.insert("instance".to_owned(), serde_json::json!(1));
+            map.insert("mode".to_owned(), serde_json::json!("service"));
+            map.insert("startedAt".to_owned(), serde_json::json!(1_234));
+            fs::write(
+                &path,
+                serde_json::to_vec(&serde_json::Value::Object(map)).expect("json"),
+            )
+            .expect("write connection.json");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                    .expect("chmod 0600 connection.json");
+            }
+            super::secure_private_path(&path).expect("secure connection.json");
+        };
+
+        // Present valid buildId (trimmed).
+        write_doc(Some(serde_json::json!(" a1b2c3d4e5f6 ")));
+        let parsed = super::read_connection_document(&directory.0).expect("present buildId");
+        assert_eq!(parsed.build_id.as_deref(), Some("a1b2c3d4e5f6"));
+        assert!(format!("{parsed:?}").contains("a1b2c3d4e5f6"));
+
+        // Present valid buildId with allowed punctuation.
+        write_doc(Some(serde_json::json!("a1b2c3d4e5f6-dirty_1.0+local")));
+        let parsed = super::read_connection_document(&directory.0).expect("punctuated buildId");
+        assert_eq!(
+            parsed.build_id.as_deref(),
+            Some("a1b2c3d4e5f6-dirty_1.0+local")
+        );
+
+        // Absent buildId stays protocol-1 backwards-compatible.
+        write_doc(None);
+        let parsed = super::read_connection_document(&directory.0).expect("absent buildId");
+        assert_eq!(parsed.build_id, None);
+
+        // Invalid, non-string, oversized, or unsafe ASCII buildId values sanitize to None
+        // without rejecting the protocol-1 connection document.
+        let oversized = "a".repeat(super::MAX_BUILD_ID_BYTES + 1);
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!(12345),
+            serde_json::json!(true),
+            serde_json::json!(["abc"]),
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!("abc\n\x1b[31m"),
+            serde_json::json!("abc def"),
+            serde_json::json!("../escape"),
+            serde_json::json!("非ascii"),
+            serde_json::json!(oversized),
+        ] {
+            write_doc(Some(bad));
+            let parsed = super::read_connection_document(&directory.0)
+                .expect("invalid buildId must not break protocol-1 document");
+            assert_eq!(parsed.build_id, None);
+        }
+
+        // Compile-time BUILD_ID helper is non-empty and safe ASCII.
+        assert_ne!(super::current_build_id(), "");
+        assert_eq!(
+            super::sanitize_build_id_str(super::current_build_id()).as_deref(),
+            Some(super::current_build_id())
+        );
     }
 }

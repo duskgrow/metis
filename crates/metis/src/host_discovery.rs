@@ -27,7 +27,8 @@ use tokio::sync::mpsc;
 use super::{
     HostRediscoveryOutcome, LocalHostOwnership, LocalProjectClient, LocalSession,
     LocalSessionConfig, LocalSessionError, LocalSessionStart, PrivateHost, RediscoveryContext,
-    ReleaseVersion, SharedHost, lock_host_state, stop_failed_start, write_private,
+    RediscoveryTarget, ReleaseVersion, SessionHostTarget, SharedHost, lock_host_state,
+    stop_failed_start, write_private, write_tunnel,
 };
 use crate::{
     Error,
@@ -38,11 +39,24 @@ use crate::{
         open_private_lock_file, read_connection_bytes, read_connection_document,
         secure_private_path,
     },
+    remote_ssh::{
+        EstablishedRemoteTunnel, RemoteSshConfig, RemoteSshError, SshRunner, SshTunnelGuard,
+        establish_remote_tunnel_with,
+    },
     runtime::{DshRuntimeConfig, DshSupervisor, RuntimePlatform, SystemPlatform},
 };
 
 const DISCOVERY_MIN_DELAY: Duration = Duration::from_millis(25);
 const DISCOVERY_MAX_DELAY: Duration = Duration::from_millis(250);
+/// Bounded grace window before falling back to a desktop-private Host when a
+/// previously attached `Service` Host transiently releases `host.lock` (for
+/// example during `metis service restart`). Prevents clients from stealing
+/// `host.lock` and forcing the restarting systemd unit out with exit code 75.
+const SERVICE_RESTART_GRACE: Duration = Duration::from_secs(20);
+/// Reserve a minimal private-Host fallback budget out of the caller's overall
+/// rediscovery timeout so callers with `timeout <= SERVICE_RESTART_GRACE` can
+/// still fall back to a private Host after an explicit `metis service stop`.
+const MIN_PRIVATE_FALLBACK_BUDGET: Duration = Duration::from_secs(2);
 const DESKTOP_LOCK_FILE_NAME: &str = "desktop.lock";
 const DESKTOP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DESKTOP_IO_TIMEOUT: Duration = Duration::from_millis(100);
@@ -51,11 +65,23 @@ const DESKTOP_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 const DESKTOP_REQUEST_PREFIX: &str = "METIS_OPEN_WINDOW ";
 const MAX_DESKTOP_REQUEST_BYTES: usize = 64 * 1024;
 
+/// Per-Host sharing key in [`LocalHostRegistry`]. Local Hosts deduplicate by
+/// canonical Host home path; remote SSH Hosts deduplicate by `(target,
+/// normalized_remote_home)`.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum HostSlotKey {
+    Local(PathBuf),
+    Remote {
+        target: String,
+        remote_home: Option<String>,
+    },
+}
+
 /// Sharing scopes are injected by the desktop entry point. The map retains no
 /// strong Host owner, so the last window still controls private Host shutdown.
 #[derive(Clone, Default)]
 pub struct LocalHostRegistry {
-    slots: Arc<Mutex<HashMap<PathBuf, Arc<HostSlot>>>>,
+    slots: Arc<Mutex<HashMap<HostSlotKey, Arc<HostSlot>>>>,
 }
 
 pub(super) struct HostSlot {
@@ -83,9 +109,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl LocalHostRegistry {
-    fn slot(&self, home: &Path) -> Arc<HostSlot> {
+    fn slot(&self, key: HostSlotKey) -> Arc<HostSlot> {
         lock(&self.slots)
-            .entry(home.to_owned())
+            .entry(key)
             .or_insert_with(|| Arc::new(HostSlot::new()))
             .clone()
     }
@@ -95,33 +121,37 @@ pub(super) fn prepare(
     config: &LocalSessionConfig,
     registry: &LocalHostRegistry,
 ) -> Result<LocalSessionStart, LocalSessionError> {
-    config
-        .project_path
-        .to_str()
-        .ok_or(LocalSessionError::ProjectPathNotUtf8)?;
-    let home = canonical_home(&config.runtime.home)?;
-    let slot = registry.slot(&home);
+    let slot_key = match &config.target {
+        SessionHostTarget::Local(runtime) => HostSlotKey::Local(canonical_home(&runtime.home)?),
+        SessionHostTarget::Remote(remote) => {
+            remote.validate()?;
+            HostSlotKey::Remote {
+                target: remote.target.clone(),
+                remote_home: remote.normalized_remote_home(),
+            }
+        }
+    };
+    let slot = registry.slot(slot_key.clone());
     let operation = slot.operation();
     let reserved = lock(&slot.shared).upgrade();
     drop(operation);
     Ok(LocalSessionStart {
-        home,
+        slot_key,
         slot,
         reserved,
         armed: true,
     })
 }
 
+type DiscoveredSession = (Arc<SharedHost>, Option<Project>, Option<String>);
+
 pub(super) fn start_prepared(
     supervisor: &DshSupervisor,
     platform: &dyn RuntimePlatform,
+    ssh_runner: &Arc<dyn SshRunner>,
     config: &LocalSessionConfig,
     mut start: LocalSessionStart,
 ) -> Result<LocalSession, LocalSessionError> {
-    let project_path = config
-        .project_path
-        .to_str()
-        .ok_or(LocalSessionError::ProjectPathNotUtf8)?;
     // Pending reservation, discovery, lease installation and last-owner
     // retirement all participate in this one per-slot lifecycle protocol.
     let _operation = start.slot.operation();
@@ -130,8 +160,9 @@ pub(super) fn start_prepared(
         return open_project_on_shared(
             supervisor,
             platform,
+            ssh_runner,
             config,
-            &start.home,
+            &start.slot_key,
             &start.slot,
             shared,
         );
@@ -140,21 +171,39 @@ pub(super) fn start_prepared(
         return open_project_on_shared(
             supervisor,
             platform,
+            ssh_runner,
             config,
-            &start.home,
+            &start.slot_key,
             &start.slot,
             shared,
         );
     }
 
-    let (shared, project, session_id) = discover(
-        supervisor,
-        platform,
-        config,
-        &start.home,
-        project_path,
-        &start.slot,
-    )?;
+    let (shared, project, session_id) = match (&config.target, &start.slot_key) {
+        (SessionHostTarget::Local(runtime_config), HostSlotKey::Local(home)) => discover_local(
+            supervisor,
+            platform,
+            config,
+            runtime_config,
+            home,
+            config.project_path.as_deref(),
+            &start.slot,
+        )?,
+        (SessionHostTarget::Remote(remote_config), HostSlotKey::Remote { .. }) => discover_remote(
+            platform,
+            Arc::clone(ssh_runner),
+            config,
+            remote_config,
+            config.project_path.as_deref(),
+            &start.slot,
+        )?,
+        _ => {
+            return Err(LocalSessionError::Discovery {
+                home: PathBuf::new(),
+                reason: "prepared Host slot does not match session target".to_owned(),
+            });
+        }
+    };
     *lock(&start.slot.shared) = Arc::downgrade(&shared);
     Ok(LocalSession::from_shared(
         shared,
@@ -169,33 +218,100 @@ pub(super) fn start_prepared(
 fn open_project_on_shared(
     supervisor: &DshSupervisor,
     platform: &dyn RuntimePlatform,
+    ssh_runner: &Arc<dyn SshRunner>,
     config: &LocalSessionConfig,
-    home: &Path,
+    slot_key: &HostSlotKey,
     slot: &Arc<HostSlot>,
     shared: Arc<SharedHost>,
 ) -> Result<LocalSession, LocalSessionError> {
-    let (project, session_id) = match shared.client.open_project(&config.project_path) {
+    let Some(project_path) = config.project_path.as_deref() else {
+        // Zero-project cold attach: verify the cached endpoint is still alive
+        // and rediscover once if credentials rotated. Non-rediscovery errors
+        // propagate identically to the project-open branch.
+        match verify_client_endpoint(&shared.client) {
+            Ok(()) => {}
+            Err(error) if error.classify() == TransportErrorDisposition::RediscoverHost => {
+                rediscover_for_config(supervisor, platform, ssh_runner, &shared, config, slot_key)?;
+                verify_client_endpoint(&shared.client)?;
+            }
+            Err(error) => return Err(error),
+        }
+        return Ok(LocalSession::from_shared(
+            shared,
+            Arc::clone(slot),
+            None,
+            None,
+        ));
+    };
+    let (project, session_id) = match shared.client.open_project(project_path) {
         Ok(opened) => opened,
         Err(error) if error.classify() == TransportErrorDisposition::RediscoverHost => {
-            rediscover_shared_locked(
-                supervisor,
-                platform,
-                &shared,
-                home,
-                &config.runtime,
-                config.client,
-                config.started_at,
-            )?;
-            shared.client.open_project(&config.project_path)?
+            rediscover_for_config(supervisor, platform, ssh_runner, &shared, config, slot_key)?;
+            shared.client.open_project(project_path)?
         }
         Err(error) => return Err(error),
     };
     Ok(LocalSession::from_shared(
         shared,
         Arc::clone(slot),
-        project,
-        session_id,
+        Some(project),
+        Some(session_id),
     ))
+}
+
+fn rediscover_for_config(
+    supervisor: &DshSupervisor,
+    platform: &dyn RuntimePlatform,
+    ssh_runner: &Arc<dyn SshRunner>,
+    shared: &SharedHost,
+    config: &LocalSessionConfig,
+    slot_key: &HostSlotKey,
+) -> Result<HostRediscoveryOutcome, LocalSessionError> {
+    match (&config.target, slot_key) {
+        (SessionHostTarget::Local(runtime_config), HostSlotKey::Local(home)) => {
+            rediscover_shared_locked(
+                supervisor,
+                platform,
+                shared,
+                home,
+                runtime_config,
+                config.client,
+                config.started_at,
+            )
+        }
+        (SessionHostTarget::Remote(remote_config), HostSlotKey::Remote { .. }) => {
+            rediscover_remote_locked(
+                platform,
+                ssh_runner.as_ref(),
+                shared,
+                remote_config,
+                config.client,
+            )
+        }
+        _ => Err(LocalSessionError::Discovery {
+            home: PathBuf::new(),
+            reason: "prepared Host slot does not match session target".to_owned(),
+        }),
+    }
+}
+
+fn verify_client_endpoint(client: &LocalProjectClient) -> Result<(), LocalSessionError> {
+    let auth_url = client.current_auth_url();
+    let client_config = client.client_config();
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(LocalSessionError::Executor)?;
+    executor.block_on(async {
+        let connected = DshClient::connect(&auth_url, client_config)
+            .await
+            .map_err(|source| LocalSessionError::Client {
+                operation: "connection",
+                source: Box::new(source),
+            })?;
+        let _ = connected.close().await;
+        Ok(())
+    })
 }
 
 fn canonical_home(home: &Path) -> Result<PathBuf, LocalSessionError> {
@@ -209,15 +325,16 @@ fn canonical_home(home: &Path) -> Result<PathBuf, LocalSessionError> {
     })
 }
 
-fn discover(
+fn discover_local(
     supervisor: &DshSupervisor,
     platform: &dyn RuntimePlatform,
     config: &LocalSessionConfig,
+    runtime_config: &DshRuntimeConfig,
     home: &Path,
-    project_path: &str,
+    project_path: Option<&str>,
     slot: &Arc<HostSlot>,
-) -> Result<(Arc<SharedHost>, Project, String), LocalSessionError> {
-    let timeout = config.runtime.startup_timeout;
+) -> Result<DiscoveredSession, LocalSessionError> {
+    let timeout = runtime_config.startup_timeout;
     let started = platform.now();
     let deadline = started + timeout;
     let mut delay = DISCOVERY_MIN_DELAY;
@@ -237,7 +354,7 @@ fn discover(
         let ownership = host_lock(home)?;
         match (ownership, connection) {
             (HostLock::Held, Ok(snapshot)) => {
-                match attach(config, home, project_path, &snapshot, slot) {
+                match attach_local(config, runtime_config, home, project_path, &snapshot, slot) {
                     Ok(shared) => return Ok(shared),
                     Err(AttachFailure::Retry(reason)) => last_reason = reason,
                     Err(AttachFailure::Session(error)) => return Err(error),
@@ -251,15 +368,17 @@ fn discover(
                 "connection metadata or lock changed during compatibility check"
                     .clone_into(&mut last_reason);
             }
-            (HostLock::Free, _) => match start_private(supervisor, config, home, slot) {
-                Ok(shared) => return Ok(shared),
-                Err(PrivateFailure::Competed) => {
-                    "another Host acquired the lock during private fallback"
-                        .clone_into(&mut last_reason);
-                    continue;
+            (HostLock::Free, _) => {
+                match start_private(supervisor, config, runtime_config, home, project_path, slot) {
+                    Ok(shared) => return Ok(shared),
+                    Err(PrivateFailure::Competed) => {
+                        "another Host acquired the lock during private fallback"
+                            .clone_into(&mut last_reason);
+                        continue;
+                    }
+                    Err(PrivateFailure::Session(error)) => return Err(error),
                 }
-                Err(PrivateFailure::Session(error)) => return Err(error),
-            },
+            }
             (HostLock::Held, Err(ConnectionReadError::Retry(reason))) => last_reason = reason,
         }
 
@@ -270,6 +389,150 @@ fn discover(
         platform.sleep(delay.min(deadline - now));
         delay = (delay * 2).min(DISCOVERY_MAX_DELAY);
     }
+}
+
+fn connect_remote_tunnel_with_retry<T>(
+    platform: &dyn RuntimePlatform,
+    ssh_runner: &dyn SshRunner,
+    remote_config: &RemoteSshConfig,
+    client_config: DshClientConfig,
+    mut after_connect: impl FnMut(&tokio::runtime::Runtime, DshClient) -> Result<T, LocalSessionError>,
+) -> Result<(EstablishedRemoteTunnel, T), LocalSessionError> {
+    remote_config.validate()?;
+    let timeout = remote_config.connect_timeout;
+    let deadline = platform.now() + timeout;
+    let mut delay = DISCOVERY_MIN_DELAY;
+    let mut last_reason = "remote Host connection did not succeed".to_owned();
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(LocalSessionError::Executor)?;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(platform.now());
+        if remaining.is_zero() {
+            return Err(RemoteSshError::Timeout {
+                target: remote_config.target.clone(),
+                timeout,
+                reason: last_reason,
+            }
+            .into());
+        }
+
+        let attempt_config = remote_config.clone().with_connect_timeout(remaining);
+        let established = match establish_remote_tunnel_with(&attempt_config, ssh_runner, platform)
+        {
+            Ok(established) => established,
+            Err(error) if error.is_terminal() => return Err(error.into()),
+            Err(RemoteSshError::Timeout { reason, .. }) => {
+                return Err(RemoteSshError::Timeout {
+                    target: remote_config.target.clone(),
+                    timeout,
+                    reason,
+                }
+                .into());
+            }
+            Err(error) => {
+                last_reason = error.to_string();
+                let now = platform.now();
+                if now < deadline {
+                    platform.sleep(delay.min(deadline - now));
+                    delay = (delay * 2).min(DISCOVERY_MAX_DELAY);
+                }
+                continue;
+            }
+        };
+
+        let connect_result = executor.block_on(async {
+            DshClient::connect(&established.auth_url, client_config)
+                .await
+                .map_err(|source| LocalSessionError::Client {
+                    operation: "connection",
+                    source: Box::new(source),
+                })
+        });
+
+        let connected = match connect_result {
+            Ok(connected) => connected,
+            Err(error) if error.is_terminal() => {
+                drop(established);
+                return Err(error);
+            }
+            Err(error) => {
+                // Drop the superseded tunnel immediately so the old local `ssh`
+                // child is killed before re-probing (handles both token/port
+                // rotation on remote Host restart and local ephemeral port races).
+                drop(established);
+                last_reason = error.to_string();
+                let now = platform.now();
+                if now < deadline {
+                    platform.sleep(delay.min(deadline - now));
+                    delay = (delay * 2).min(DISCOVERY_MAX_DELAY);
+                }
+                continue;
+            }
+        };
+
+        match after_connect(&executor, connected) {
+            Ok(value) => return Ok((established, value)),
+            Err(error) if error.is_terminal() => {
+                drop(established);
+                return Err(error);
+            }
+            Err(error) => {
+                drop(established);
+                last_reason = error.to_string();
+                let now = platform.now();
+                if now < deadline {
+                    platform.sleep(delay.min(deadline - now));
+                    delay = (delay * 2).min(DISCOVERY_MAX_DELAY);
+                }
+            }
+        }
+    }
+}
+
+fn discover_remote(
+    platform: &dyn RuntimePlatform,
+    ssh_runner: Arc<dyn SshRunner>,
+    config: &LocalSessionConfig,
+    remote_config: &RemoteSshConfig,
+    project_path: Option<&str>,
+    slot: &Arc<HostSlot>,
+) -> Result<DiscoveredSession, LocalSessionError> {
+    let (established, (project, session_id)) = connect_remote_tunnel_with_retry(
+        platform,
+        ssh_runner.as_ref(),
+        remote_config,
+        config.client,
+        |executor, connected| {
+            executor.block_on(async {
+                let opened = match project_path {
+                    Some(path) => {
+                        match LocalProjectClient::open_with_client(&connected, path).await {
+                            Ok((project, session_id)) => (Some(project), Some(session_id)),
+                            Err(error) => {
+                                let _ = connected.close().await;
+                                return Err(error);
+                            }
+                        }
+                    }
+                    None => (None, None),
+                };
+                let _ = connected.close().await;
+                Ok(opened)
+            })
+        },
+    )?;
+    let shared = build_remote_shared_host(
+        remote_config,
+        ssh_runner,
+        config.client,
+        slot,
+        established.auth_url,
+        established.guard,
+    );
+    Ok((shared, project, session_id))
 }
 
 /// Single-flight Host rediscovery entry point for [`LocalProjectClient`].
@@ -297,29 +560,91 @@ pub(super) fn rediscover_client(
     let _operation = context.slot.operation();
     let (latest_url, latest_ownership, latest_revision) = client.endpoint_snapshot();
     if latest_revision != observed_revision {
+        let endpoint_changed = latest_url != observed_url || latest_ownership != observed_ownership;
         return Ok(HostRediscoveryOutcome {
             ownership: latest_ownership,
-            endpoint_changed: latest_url != observed_url || latest_ownership != observed_ownership,
+            endpoint_changed,
             revision: latest_revision,
         });
     }
 
     let Some(shared) = context.shared.upgrade() else {
+        let home = match &context.target {
+            RediscoveryTarget::Local { home, .. } => home.clone(),
+            RediscoveryTarget::Remote { .. } => PathBuf::new(),
+        };
         return Err(LocalSessionError::Discovery {
-            home: context.home.clone(),
-            reason: "local Host owner has already been closed".to_owned(),
+            home,
+            reason: "Host owner has already been closed".to_owned(),
         });
     };
 
-    rediscover_shared_locked(
-        supervisor,
+    match &context.target {
+        RediscoveryTarget::Local {
+            home,
+            runtime_config,
+            started_at,
+        } => rediscover_shared_locked(
+            supervisor,
+            platform,
+            &shared,
+            home,
+            runtime_config,
+            client.client_config(),
+            *started_at,
+        ),
+        RediscoveryTarget::Remote {
+            remote_config,
+            ssh_runner,
+        } => rediscover_remote_locked(
+            platform,
+            ssh_runner.as_ref(),
+            &shared,
+            remote_config,
+            client.client_config(),
+        ),
+    }
+}
+
+/// Re-probe a remote SSH Host and swap the active local `ssh` forwarder
+/// atomically under the per-slot operation lock.
+fn rediscover_remote_locked(
+    platform: &dyn RuntimePlatform,
+    ssh_runner: &dyn SshRunner,
+    shared: &SharedHost,
+    remote_config: &RemoteSshConfig,
+    client_config: DshClientConfig,
+) -> Result<HostRediscoveryOutcome, LocalSessionError> {
+    let (established, ()) = connect_remote_tunnel_with_retry(
         platform,
-        &shared,
-        &context.home,
-        &context.runtime_config,
-        client.client_config(),
-        context.started_at,
-    )
+        ssh_runner,
+        remote_config,
+        client_config,
+        |executor, connected| {
+            executor.block_on(async {
+                let _ = connected.close().await;
+            });
+            Ok(())
+        },
+    )?;
+    let ownership = LocalHostOwnership::Remote {
+        target: remote_config.target.clone(),
+        remote_home: remote_config.normalized_remote_home(),
+    };
+    let replaced = write_tunnel(&shared.tunnel).replace(established.guard);
+    let outcome = shared
+        .client
+        .update_endpoint(established.auth_url, ownership);
+    drop(replaced);
+    Ok(outcome)
+}
+
+fn service_restart_grace_for(timeout: Duration) -> Duration {
+    if timeout > MIN_PRIVATE_FALLBACK_BUDGET {
+        SERVICE_RESTART_GRACE.min(timeout.saturating_sub(MIN_PRIVATE_FALLBACK_BUDGET))
+    } else {
+        Duration::ZERO
+    }
 }
 
 /// Perform Host rediscovery while holding the per-slot operation lock, updating
@@ -336,6 +661,10 @@ fn rediscover_shared_locked(
     let timeout = runtime_config.startup_timeout;
     let started = platform.now();
     let deadline = started + timeout;
+    let wait_for_service_restart =
+        shared.client.ownership() == LocalHostOwnership::Attached(HostMode::Service);
+    let service_restart_grace = service_restart_grace_for(timeout);
+    let mut service_grace_deadline: Option<std::time::Instant> = None;
     let mut delay = DISCOVERY_MIN_DELAY;
     let mut last_reason = "connection metadata is not ready".to_owned();
     loop {
@@ -371,6 +700,23 @@ fn rediscover_shared_locked(
                     .clone_into(&mut last_reason);
             }
             (HostLock::Free, _) => {
+                if wait_for_service_restart && !service_restart_grace.is_zero() {
+                    let now = platform.now();
+                    let grace_deadline = *service_grace_deadline.get_or_insert_with(|| {
+                        (now + service_restart_grace).min(
+                            deadline
+                                .checked_sub(MIN_PRIVATE_FALLBACK_BUDGET)
+                                .unwrap_or(now),
+                        )
+                    });
+                    if now < grace_deadline {
+                        "waiting for the service Host to reacquire its lock during restart"
+                            .clone_into(&mut last_reason);
+                        platform.sleep(delay.min(grace_deadline.saturating_duration_since(now)));
+                        delay = (delay * 2).min(DISCOVERY_MAX_DELAY);
+                        continue;
+                    }
+                }
                 reap_dead_private(shared)?;
                 match start_private_runtime(supervisor, runtime_config, client_config, started_at) {
                     Ok((auth_url, private_host)) => {
@@ -654,6 +1000,7 @@ enum AttachFailure {
 
 fn build_shared_host(
     home: &Path,
+    runtime_config: &DshRuntimeConfig,
     config: &LocalSessionConfig,
     slot: &Arc<HostSlot>,
     auth_url: String,
@@ -662,9 +1009,11 @@ fn build_shared_host(
 ) -> Arc<SharedHost> {
     Arc::new_cyclic(|weak| {
         let rediscovery = Arc::new(RediscoveryContext {
-            home: home.to_owned(),
-            runtime_config: config.runtime.clone(),
-            started_at: config.started_at,
+            target: RediscoveryTarget::Local {
+                home: home.to_owned(),
+                runtime_config: runtime_config.clone(),
+                started_at: config.started_at,
+            },
             slot: Arc::clone(slot),
             shared: weak.clone(),
         });
@@ -673,17 +1022,50 @@ fn build_shared_host(
         SharedHost {
             client,
             private: RwLock::new(private),
+            tunnel: RwLock::new(None),
         }
     })
 }
 
-fn attach(
+fn build_remote_shared_host(
+    remote_config: &RemoteSshConfig,
+    ssh_runner: Arc<dyn SshRunner>,
+    client_config: DshClientConfig,
+    slot: &Arc<HostSlot>,
+    auth_url: String,
+    tunnel: SshTunnelGuard,
+) -> Arc<SharedHost> {
+    Arc::new_cyclic(|weak| {
+        let rediscovery = Arc::new(RediscoveryContext {
+            target: RediscoveryTarget::Remote {
+                remote_config: remote_config.clone(),
+                ssh_runner,
+            },
+            slot: Arc::clone(slot),
+            shared: weak.clone(),
+        });
+        let ownership = LocalHostOwnership::Remote {
+            target: remote_config.target.clone(),
+            remote_home: remote_config.normalized_remote_home(),
+        };
+        let client =
+            LocalProjectClient::with_rediscovery(auth_url, ownership, client_config, rediscovery);
+        SharedHost {
+            client,
+            private: RwLock::new(None),
+            tunnel: RwLock::new(Some(tunnel)),
+        }
+    })
+}
+
+fn attach_local(
     config: &LocalSessionConfig,
+    runtime_config: &DshRuntimeConfig,
     home: &Path,
-    project_path: &str,
+    project_path: Option<&str>,
     snapshot: &ConnectionSnapshot,
     slot: &Arc<HostSlot>,
-) -> Result<(Arc<SharedHost>, Project, String), AttachFailure> {
+) -> Result<DiscoveredSession, AttachFailure> {
     let executor = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -704,12 +1086,15 @@ fn attach(
                 "connection metadata or lock changed during authentication".to_owned(),
             ));
         }
-        let opened = match LocalProjectClient::open_with_client(&connected, project_path).await {
-            Ok(opened) => opened,
-            Err(error) => {
-                let _ = connected.close().await;
-                return Err(classify_attach_session(error));
-            }
+        let opened = match project_path {
+            Some(path) => match LocalProjectClient::open_with_client(&connected, path).await {
+                Ok((project, session_id)) => (Some(project), Some(session_id)),
+                Err(error) => {
+                    let _ = connected.close().await;
+                    return Err(classify_attach_session(error));
+                }
+            },
+            None => (None, None),
         };
         if !snapshot.is_current(home) {
             let _ = connected.close().await;
@@ -723,6 +1108,7 @@ fn attach(
     let (project, session_id) = opened;
     let shared = build_shared_host(
         home,
+        runtime_config,
         config,
         slot,
         auth_url.clone(),
@@ -754,10 +1140,12 @@ enum PrivateFailure {
 fn start_private(
     supervisor: &DshSupervisor,
     config: &LocalSessionConfig,
+    runtime_config: &DshRuntimeConfig,
     home: &Path,
+    project_path: Option<&str>,
     slot: &Arc<HostSlot>,
-) -> Result<(Arc<SharedHost>, Project, String), PrivateFailure> {
-    let state = match HostState::acquire(&config.runtime.home) {
+) -> Result<DiscoveredSession, PrivateFailure> {
+    let state = match HostState::acquire(&runtime_config.home) {
         Ok(state) => state,
         Err(Error::RuntimeAlreadyRunning { .. }) => return Err(PrivateFailure::Competed),
         Err(error) => {
@@ -767,11 +1155,11 @@ fn start_private(
         }
     };
     let host_state = Arc::new(Mutex::new(state));
-    let mut runtime_config = config.runtime.clone();
+    let mut launch_config = runtime_config.clone();
     lock_host_state(&host_state)
         .home()
-        .clone_into(&mut runtime_config.home);
-    let mut runtime = match supervisor.start_detailed(&runtime_config) {
+        .clone_into(&mut launch_config.home);
+    let mut runtime = match supervisor.start_detailed(&launch_config) {
         Ok(runtime) => runtime,
         Err(failure) => {
             let cleanup_failed = failure.cleanup_failed();
@@ -797,12 +1185,21 @@ fn start_private(
     }
     let auth_url = runtime.auth_url().to_owned();
     let probe_client = LocalProjectClient::new(auth_url.clone(), config.client);
-    let (project, session_id) = match probe_client.open_project(&config.project_path) {
-        Ok(opened) => opened,
-        Err(error) => {
-            stop_failed_start(&mut runtime, &host_state);
-            return Err(PrivateFailure::Session(error));
-        }
+    let (project, session_id) = match project_path {
+        Some(path) => match probe_client.open_project(path) {
+            Ok((project, session_id)) => (Some(project), Some(session_id)),
+            Err(error) => {
+                stop_failed_start(&mut runtime, &host_state);
+                return Err(PrivateFailure::Session(error));
+            }
+        },
+        None => match verify_client_endpoint(&probe_client) {
+            Ok(()) => (None, None),
+            Err(error) => {
+                stop_failed_start(&mut runtime, &host_state);
+                return Err(PrivateFailure::Session(error));
+            }
+        },
     };
     runtime.subscribe_cleanup({
         let state = Arc::clone(&host_state);
@@ -817,6 +1214,7 @@ fn start_private(
     });
     let shared = build_shared_host(
         home,
+        runtime_config,
         config,
         slot,
         auth_url,
@@ -1564,8 +1962,8 @@ mod tests {
     }
 
     fn discovery_config(home: &Path, timeout: Duration) -> LocalSessionConfig {
-        LocalSessionConfig {
-            runtime: crate::runtime::DshRuntimeConfig {
+        LocalSessionConfig::local(
+            crate::runtime::DshRuntimeConfig {
                 metis_executable: PathBuf::from("metis"),
                 node_executable: PathBuf::from("node"),
                 host_entrypoint: PathBuf::from("host.js"),
@@ -1573,24 +1971,43 @@ mod tests {
                 startup_timeout: timeout,
                 shutdown_timeout: Duration::from_millis(1),
             },
-            client: crate::client::DshClientConfig::default(),
-            project_path: home.to_owned(),
-            started_at: std::time::SystemTime::UNIX_EPOCH,
-        }
+            Some(home.to_string_lossy().into_owned()),
+            crate::client::DshClientConfig::default(),
+            std::time::SystemTime::UNIX_EPOCH,
+        )
     }
 
-    fn discover_fixture(
-        home: &Path,
-    ) -> Result<(Arc<SharedHost>, Project, String), LocalSessionError> {
+    fn discover_fixture(home: &Path) -> Result<DiscoveredSession, LocalSessionError> {
         let config = discovery_config(home, Duration::from_millis(60));
+        let runtime_config = config.local_runtime().expect("local runtime");
         let slot = Arc::new(HostSlot::new());
-        discover(
+        discover_local(
             &DshSupervisor::system(),
             &SystemPlatform,
             &config,
+            runtime_config,
             home,
-            home.to_str().expect("UTF-8 Host home"),
+            config.project_path.as_deref(),
             &slot,
+        )
+    }
+
+    fn build_shared_host_for_test(
+        home: &Path,
+        config: &LocalSessionConfig,
+        slot: &Arc<HostSlot>,
+        auth_url: String,
+        ownership: LocalHostOwnership,
+        private: Option<PrivateHost>,
+    ) -> Arc<SharedHost> {
+        build_shared_host(
+            home,
+            config.local_runtime().expect("local runtime"),
+            config,
+            slot,
+            auth_url,
+            ownership,
+            private,
         )
     }
 
@@ -1946,16 +2363,17 @@ mod tests {
         value["protocol"] = json!(2);
         write_connection(&home, &value);
         let mut config = discovery_config(&home, Duration::from_millis(60));
-        config.runtime.metis_executable = directory.0.join("missing-metis");
-        config.runtime.node_executable = directory.0.join("missing-node");
-
+        let runtime = config.local_runtime_mut().expect("local runtime");
+        runtime.metis_executable = directory.0.join("missing-metis");
+        runtime.node_executable = directory.0.join("missing-node");
         let slot = Arc::new(HostSlot::new());
-        let outcome = discover(
+        let outcome = discover_local(
             &DshSupervisor::system(),
             &SystemPlatform,
             &config,
+            config.local_runtime().expect("local runtime"),
             &home,
-            home.to_str().expect("UTF-8 Host home"),
+            config.project_path.as_deref(),
             &slot,
         );
         match outcome {
@@ -2844,7 +3262,7 @@ mod tests {
 
         let config = discovery_config(&home, Duration::from_secs(2));
         let slot = Arc::new(HostSlot::new());
-        let shared = build_shared_host(
+        let shared = build_shared_host_for_test(
             &home,
             &config,
             &slot,
@@ -2897,7 +3315,7 @@ mod tests {
 
         // Unary RPCs now transparently use the refreshed endpoint.
         let (project, session_id) = client
-            .open_project(&home)
+            .open_project(&home.to_string_lossy())
             .expect("open_project uses refreshed auth_url");
         assert_eq!(project.project_id, "proj-refreshed");
         assert_eq!(session_id, "sess-refreshed");
@@ -2921,10 +3339,11 @@ mod tests {
         // Long startup_timeout proves incompatible protocol fails immediately
         // instead of retrying as transient until deadline.
         let mut config = discovery_config(&home, Duration::from_secs(30));
-        config.runtime.metis_executable = directory.0.join("missing-metis");
-        config.runtime.node_executable = directory.0.join("missing-node");
+        let runtime = config.local_runtime_mut().expect("local runtime");
+        runtime.metis_executable = directory.0.join("missing-metis");
+        runtime.node_executable = directory.0.join("missing-node");
         let slot = Arc::new(HostSlot::new());
-        let shared = build_shared_host(
+        let shared = build_shared_host_for_test(
             &home,
             &config,
             &slot,
@@ -2983,10 +3402,10 @@ mod tests {
         write_connection(&home, &connection_json_for(&new_auth_url, "service", 1));
 
         let registry = LocalHostRegistry::default();
-        let slot = registry.slot(&canonical);
+        let slot = registry.slot(HostSlotKey::Local(canonical.clone()));
         let config = discovery_config(&canonical, Duration::from_secs(2));
         // Seed registry with a cached SharedHost pointing to a dead port.
-        let cached = build_shared_host(
+        let cached = build_shared_host_for_test(
             &canonical,
             &config,
             &slot,
@@ -2997,15 +3416,980 @@ mod tests {
         *lock(&slot.shared) = Arc::downgrade(&cached);
 
         let prepared = prepare(&config, &registry).expect("prepare shared start");
-        let session = start_prepared(&DshSupervisor::system(), &SystemPlatform, &config, prepared)
-            .expect("start_prepared refreshes stale cached SharedHost");
-        assert_eq!(session.project().project_id, "proj-refreshed");
-        assert_eq!(session.session_id(), "sess-refreshed");
+        let ssh_runner: Arc<dyn SshRunner> = Arc::new(crate::remote_ssh::SystemSshRunner);
+        let session = start_prepared(
+            &DshSupervisor::system(),
+            &SystemPlatform,
+            &ssh_runner,
+            &config,
+            prepared,
+        )
+        .expect("start_prepared refreshes stale cached SharedHost");
+        assert_eq!(
+            session.project().expect("opened project").project_id,
+            "proj-refreshed"
+        );
+        assert_eq!(session.session_id(), Some("sess-refreshed"));
         assert_eq!(session.endpoint_revision(), 1);
         assert_eq!(cached.client.current_auth_url(), new_auth_url);
 
         drop(session);
         drop(cached);
         server_handle.abort();
+    }
+
+    type SleepHook = Box<dyn Fn(Duration, Duration) + Send + Sync>;
+
+    struct FakeClockPlatform {
+        base: std::time::Instant,
+        now: Mutex<std::time::Instant>,
+        on_sleep: Option<SleepHook>,
+    }
+
+    impl FakeClockPlatform {
+        fn new(on_sleep: Option<SleepHook>) -> Self {
+            let base = std::time::Instant::now();
+            Self {
+                base,
+                now: Mutex::new(base),
+                on_sleep,
+            }
+        }
+
+        fn elapsed(&self) -> Duration {
+            *lock(&self.now) - self.base
+        }
+    }
+
+    impl RuntimePlatform for FakeClockPlatform {
+        fn now(&self) -> std::time::Instant {
+            *lock(&self.now)
+        }
+
+        fn sleep(&self, duration: Duration) {
+            let elapsed = {
+                let mut now = lock(&self.now);
+                *now += duration;
+                *now - self.base
+            };
+            if let Some(hook) = &self.on_sleep {
+                hook(duration, elapsed);
+            }
+        }
+
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            SystemPlatform.create_dir_all(path)
+        }
+
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            SystemPlatform.read(path)
+        }
+
+        fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+            SystemPlatform.read_dir(path)
+        }
+
+        fn write(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+            SystemPlatform.write(path, contents)
+        }
+
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            SystemPlatform.remove_file(path)
+        }
+
+        fn bind_control(&self) -> io::Result<std::net::TcpListener> {
+            SystemPlatform.bind_control()
+        }
+
+        fn connect_control(&self, address: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+            SystemPlatform.connect_control(address, timeout)
+        }
+
+        fn spawn(
+            &self,
+            _command: std::process::Command,
+            _containment: crate::runtime::ProcessContainment,
+        ) -> io::Result<Box<dyn process_wrap::std::ChildWrapper>> {
+            Err(io::Error::other("fake clock platform does not spawn"))
+        }
+    }
+
+    struct StubPrivateSupervisorPlatform {
+        spawn_count: Arc<std::sync::atomic::AtomicUsize>,
+        ready_urls: Option<(String, String)>,
+    }
+
+    impl StubPrivateSupervisorPlatform {
+        fn forbidding_spawn() -> (Arc<Self>, Arc<std::sync::atomic::AtomicUsize>) {
+            let spawn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let platform = Arc::new(Self {
+                spawn_count: Arc::clone(&spawn_count),
+                ready_urls: None,
+            });
+            (platform, spawn_count)
+        }
+
+        fn emitting_ready(
+            web_url: String,
+            auth_url: String,
+        ) -> (Arc<Self>, Arc<std::sync::atomic::AtomicUsize>) {
+            let spawn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let platform = Arc::new(Self {
+                spawn_count: Arc::clone(&spawn_count),
+                ready_urls: Some((web_url, auth_url)),
+            });
+            (platform, spawn_count)
+        }
+    }
+
+    impl RuntimePlatform for StubPrivateSupervisorPlatform {
+        fn now(&self) -> std::time::Instant {
+            SystemPlatform.now()
+        }
+
+        fn sleep(&self, duration: Duration) {
+            SystemPlatform.sleep(duration);
+        }
+
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            SystemPlatform.create_dir_all(path)
+        }
+
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            SystemPlatform.read(path)
+        }
+
+        fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+            SystemPlatform.read_dir(path)
+        }
+
+        fn write(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+            SystemPlatform.write(path, contents)
+        }
+
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            SystemPlatform.remove_file(path)
+        }
+
+        fn bind_control(&self) -> io::Result<std::net::TcpListener> {
+            SystemPlatform.bind_control()
+        }
+
+        fn connect_control(&self, address: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+            SystemPlatform.connect_control(address, timeout)
+        }
+
+        fn spawn(
+            &self,
+            _command: std::process::Command,
+            containment: crate::runtime::ProcessContainment,
+        ) -> io::Result<Box<dyn process_wrap::std::ChildWrapper>> {
+            self.spawn_count.fetch_add(1, Ordering::AcqRel);
+            let Some((web_url, auth_url)) = &self.ready_urls else {
+                return Err(io::Error::other(
+                    "private runtime spawn must not be invoked",
+                ));
+            };
+            let mut command = std::process::Command::new("node");
+            command
+                .args([
+                    "-e",
+                    "process.stdout.write(`METIS_HOST_PID\\t${process.pid}\\t1\\nMETIS_READY\\t${process.argv[1]}\\t${process.argv[2]}\\t1\\n`);\
+                     const done = () => { process.stdout.write('METIS_CLEANUP_DONE\\n'); process.exit(0); };\
+                     process.stdin.setEncoding('utf8');\
+                     process.stdin.on('data', (chunk) => { if (chunk.includes('METIS_SHUTDOWN')) done(); });\
+                     process.stdin.on('end', done);\
+                     process.stdin.resume();",
+                    web_url,
+                    auth_url,
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            SystemPlatform.spawn(command, containment)
+        }
+    }
+
+    #[test]
+    fn rediscovery_waits_for_restarting_service_without_stealing_lock() {
+        let directory = TestDirectory::new("rediscover-service-restart-grace");
+        let root = directory.0.join("state");
+        let home = root.join("host");
+        fs::create_dir_all(&home).expect("create Host home");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("stub host runtime");
+        let connect_hits = Arc::new(AtomicU64::new(0));
+        let (restarted_auth_url, server_handle) = rt.block_on(spawn_stub_attach_host(
+            "restarted-service-token".to_owned(),
+            Arc::clone(&connect_hits),
+            home.to_string_lossy().into_owned(),
+        ));
+
+        // Service starts absent (`HostLock::Free`, no `connection.json`) and
+        // returns after 500ms of virtual polling, well inside SERVICE_RESTART_GRACE.
+        let service_lock_guard: Arc<Mutex<Option<File>>> = Arc::new(Mutex::new(None));
+        let platform = FakeClockPlatform::new(Some(Box::new({
+            let root = root.clone();
+            let home = home.clone();
+            let restarted_auth_url = restarted_auth_url.clone();
+            let service_lock_guard = Arc::clone(&service_lock_guard);
+            move |_step, elapsed| {
+                if elapsed >= Duration::from_millis(500) {
+                    let mut guard = lock(&service_lock_guard);
+                    if guard.is_none() {
+                        *guard = Some(hold_host_lock(&root));
+                        write_connection(
+                            &home,
+                            &connection_json_for(&restarted_auth_url, "service", 1),
+                        );
+                    }
+                }
+            }
+        })));
+        let (supervisor_platform, spawn_count) = StubPrivateSupervisorPlatform::forbidding_spawn();
+        let supervisor = DshSupervisor::new(supervisor_platform);
+
+        let config = discovery_config(&home, Duration::from_secs(30));
+        let slot = Arc::new(HostSlot::new());
+        let shared = build_shared_host_for_test(
+            &home,
+            &config,
+            &slot,
+            "http://127.0.0.1:1/connect?token=old-service-token".to_owned(),
+            LocalHostOwnership::Attached(HostMode::Service),
+            None,
+        );
+
+        let outcome = shared
+            .client
+            .rediscover_with(&supervisor, &platform)
+            .expect("reattach to restarted service");
+        assert_eq!(
+            outcome.ownership,
+            LocalHostOwnership::Attached(HostMode::Service)
+        );
+        assert!(outcome.endpoint_changed);
+        assert_eq!(outcome.revision, 1);
+        assert_eq!(shared.client.current_auth_url(), restarted_auth_url);
+        assert_eq!(
+            spawn_count.load(Ordering::Acquire),
+            0,
+            "client must never spawn a private Host while service is restarting"
+        );
+        assert!(platform.elapsed() >= Duration::from_millis(500));
+        assert!(platform.elapsed() < SERVICE_RESTART_GRACE);
+
+        drop(shared);
+        drop(service_lock_guard);
+        server_handle.abort();
+    }
+
+    #[test]
+    fn rediscovery_falls_back_to_private_after_service_restart_grace_expires() {
+        let directory = TestDirectory::new("rediscover-service-stopped-fallback");
+        let root = directory.0.join("state");
+        let home = root.join("host");
+        fs::create_dir_all(&home).expect("create Host home");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("stub host runtime");
+        let connect_hits = Arc::new(AtomicU64::new(0));
+        let (private_auth_url, server_handle) = rt.block_on(spawn_stub_attach_host(
+            "fallback-private-token".to_owned(),
+            Arc::clone(&connect_hits),
+            home.to_string_lossy().into_owned(),
+        ));
+        let private_web_url = format!(
+            "{}/",
+            private_auth_url
+                .split("/connect")
+                .next()
+                .expect("auth url origin")
+        );
+
+        let platform = FakeClockPlatform::new(None);
+        let (supervisor_platform, spawn_count) = StubPrivateSupervisorPlatform::emitting_ready(
+            private_web_url,
+            private_auth_url.clone(),
+        );
+        let supervisor = DshSupervisor::new(supervisor_platform);
+
+        let config = discovery_config(&home, Duration::from_secs(30));
+        let slot = Arc::new(HostSlot::new());
+        let shared = build_shared_host_for_test(
+            &home,
+            &config,
+            &slot,
+            "http://127.0.0.1:1/connect?token=stopped-service-token".to_owned(),
+            LocalHostOwnership::Attached(HostMode::Service),
+            None,
+        );
+
+        let outcome = shared
+            .client
+            .rediscover_with(&supervisor, &platform)
+            .expect("fall back to private Host after grace window");
+        assert_eq!(outcome.ownership, LocalHostOwnership::DesktopPrivate);
+        assert!(outcome.endpoint_changed);
+        assert_eq!(outcome.revision, 1);
+        assert_eq!(shared.client.current_auth_url(), private_auth_url);
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            platform.elapsed(),
+            SERVICE_RESTART_GRACE,
+            "fallback must wait the full service restart grace window before stealing host.lock"
+        );
+
+        drop(shared);
+        server_handle.abort();
+    }
+
+    #[test]
+    fn rediscovery_restarts_private_immediately_without_service_grace_wait() {
+        for prior_ownership in [
+            LocalHostOwnership::DesktopPrivate,
+            LocalHostOwnership::Attached(HostMode::Private),
+        ] {
+            let directory = TestDirectory::new("rediscover-private-immediate");
+            let root = directory.0.join("state");
+            let home = root.join("host");
+            fs::create_dir_all(&home).expect("create Host home");
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("stub host runtime");
+            let connect_hits = Arc::new(AtomicU64::new(0));
+            let (private_auth_url, server_handle) = rt.block_on(spawn_stub_attach_host(
+                "restarted-private-token".to_owned(),
+                Arc::clone(&connect_hits),
+                home.to_string_lossy().into_owned(),
+            ));
+            let private_web_url = format!(
+                "{}/",
+                private_auth_url
+                    .split("/connect")
+                    .next()
+                    .expect("auth url origin")
+            );
+
+            let platform = FakeClockPlatform::new(None);
+            let (supervisor_platform, spawn_count) = StubPrivateSupervisorPlatform::emitting_ready(
+                private_web_url,
+                private_auth_url.clone(),
+            );
+            let supervisor = DshSupervisor::new(supervisor_platform);
+
+            let config = discovery_config(&home, Duration::from_secs(30));
+            let slot = Arc::new(HostSlot::new());
+            let shared = build_shared_host_for_test(
+                &home,
+                &config,
+                &slot,
+                "http://127.0.0.1:1/connect?token=dead-private-token".to_owned(),
+                prior_ownership.clone(),
+                None,
+            );
+
+            let outcome = shared
+                .client
+                .rediscover_with(&supervisor, &platform)
+                .expect("immediately restart private Host");
+            assert_eq!(outcome.ownership, LocalHostOwnership::DesktopPrivate);
+            assert!(outcome.endpoint_changed);
+            assert_eq!(outcome.revision, 1);
+            assert_eq!(shared.client.current_auth_url(), private_auth_url);
+            assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+            assert_eq!(
+                platform.elapsed(),
+                Duration::ZERO,
+                "prior {prior_ownership:?} ownership must not wait for service restart grace"
+            );
+
+            drop(shared);
+            server_handle.abort();
+        }
+    }
+
+    #[test]
+    fn rediscovery_preserves_private_fallback_budget_when_timeout_within_service_grace() {
+        let directory = TestDirectory::new("rediscover-short-timeout-fallback");
+        let root = directory.0.join("state");
+        let home = root.join("host");
+        fs::create_dir_all(&home).expect("create Host home");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("stub host runtime");
+        let connect_hits = Arc::new(AtomicU64::new(0));
+        let (private_auth_url, server_handle) = rt.block_on(spawn_stub_attach_host(
+            "short-timeout-private-token".to_owned(),
+            Arc::clone(&connect_hits),
+            home.to_string_lossy().into_owned(),
+        ));
+        let private_web_url = format!(
+            "{}/",
+            private_auth_url
+                .split("/connect")
+                .next()
+                .expect("auth url origin")
+        );
+
+        let platform = FakeClockPlatform::new(None);
+        let (supervisor_platform, spawn_count) = StubPrivateSupervisorPlatform::emitting_ready(
+            private_web_url,
+            private_auth_url.clone(),
+        );
+        let supervisor = DshSupervisor::new(supervisor_platform);
+
+        // Caller timeout (10s) is shorter than SERVICE_RESTART_GRACE (20s), yet
+        // rediscovery must still leave MIN_PRIVATE_FALLBACK_BUDGET to spawn a
+        // private Host after an explicit `metis service stop`.
+        let timeout = Duration::from_secs(10);
+        let config = discovery_config(&home, timeout);
+        let slot = Arc::new(HostSlot::new());
+        let shared = build_shared_host_for_test(
+            &home,
+            &config,
+            &slot,
+            "http://127.0.0.1:1/connect?token=stopped-service-token".to_owned(),
+            LocalHostOwnership::Attached(HostMode::Service),
+            None,
+        );
+
+        let outcome = shared
+            .client
+            .rediscover_with(&supervisor, &platform)
+            .expect("fall back to private Host before overall timeout expires");
+        assert_eq!(outcome.ownership, LocalHostOwnership::DesktopPrivate);
+        assert!(outcome.endpoint_changed);
+        assert_eq!(shared.client.current_auth_url(), private_auth_url);
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            platform.elapsed(),
+            timeout.saturating_sub(MIN_PRIVATE_FALLBACK_BUDGET),
+            "grace wait must clamp to preserve private fallback budget"
+        );
+
+        drop(shared);
+        server_handle.abort();
+    }
+
+    struct FakeTunnelChild {
+        inner: std::process::Child,
+        killed: Arc<AtomicBool>,
+    }
+
+    impl FakeTunnelChild {
+        fn new(killed: Arc<AtomicBool>) -> Self {
+            #[cfg(unix)]
+            let mut cmd = std::process::Command::new("true");
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut c = std::process::Command::new("cmd");
+                c.args(["/C", "exit", "0"]);
+                c
+            };
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let mut inner = cmd.spawn().expect("spawn inert child");
+            let _ = inner.wait();
+            Self { inner, killed }
+        }
+    }
+
+    impl fmt::Debug for FakeTunnelChild {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("FakeTunnelChild").finish_non_exhaustive()
+        }
+    }
+
+    impl process_wrap::std::ChildWrapper for FakeTunnelChild {
+        fn inner(&self) -> &dyn process_wrap::std::ChildWrapper {
+            &self.inner
+        }
+
+        fn inner_mut(&mut self) -> &mut dyn process_wrap::std::ChildWrapper {
+            &mut self.inner
+        }
+
+        fn into_inner(self: Box<Self>) -> Box<dyn process_wrap::std::ChildWrapper> {
+            Box::new(self.inner)
+        }
+
+        fn start_kill(&mut self) -> io::Result<()> {
+            self.killed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+            if self.killed.load(Ordering::SeqCst) {
+                Ok(Some(self.inner.wait().expect("inert exit status")))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+            self.killed.store(true, Ordering::SeqCst);
+            self.inner.wait()
+        }
+    }
+
+    struct RemotePlan {
+        bytes: Vec<u8>,
+        local_port: u16,
+        killed: Arc<AtomicBool>,
+    }
+
+    struct StubRemoteSshRunner {
+        plans: Mutex<std::collections::VecDeque<RemotePlan>>,
+        next_port: Mutex<Option<(u16, Arc<AtomicBool>)>>,
+    }
+
+    impl StubRemoteSshRunner {
+        fn new(plans: Vec<RemotePlan>) -> Self {
+            Self {
+                plans: Mutex::new(plans.into()),
+                next_port: Mutex::new(None),
+            }
+        }
+    }
+
+    impl SshRunner for StubRemoteSshRunner {
+        fn probe_connection_bytes(
+            &self,
+            config: &RemoteSshConfig,
+        ) -> Result<Vec<u8>, crate::remote_ssh::RemoteSshError> {
+            let plan = lock(&self.plans).pop_front().ok_or_else(|| {
+                crate::remote_ssh::RemoteSshError::ProbeFailed {
+                    target: config.target.clone(),
+                    detail: "no scripted remote plan".to_owned(),
+                }
+            })?;
+            *lock(&self.next_port) = Some((plan.local_port, plan.killed));
+            Ok(plan.bytes)
+        }
+
+        fn allocate_local_port(&self) -> Result<u16, crate::remote_ssh::RemoteSshError> {
+            Ok(lock(&self.next_port).as_ref().expect("queued plan").0)
+        }
+
+        fn spawn_tunnel(
+            &self,
+            _config: &RemoteSshConfig,
+            _local_port: u16,
+            _remote_port: u16,
+        ) -> Result<crate::remote_ssh::SshTunnelProcess, crate::remote_ssh::RemoteSshError>
+        {
+            let (_, killed) = lock(&self.next_port).take().expect("queued plan");
+            Ok(crate::remote_ssh::SshTunnelProcess::new(
+                Box::new(FakeTunnelChild::new(killed)),
+                Arc::new(Mutex::new(Vec::new())),
+            ))
+        }
+
+        fn probe_local_forward(&self, _local_port: u16, _timeout: Duration) -> bool {
+            true
+        }
+    }
+
+    fn remote_plan(
+        remote_port: u16,
+        token: &str,
+        local_auth_url: &str,
+    ) -> (RemotePlan, Arc<AtomicBool>) {
+        let local_port = reqwest::Url::parse(local_auth_url)
+            .expect("local auth url")
+            .port()
+            .expect("local auth port");
+        let killed = Arc::new(AtomicBool::new(false));
+        let bytes = serde_json::to_vec(&connection_json_for(
+            &format!("http://127.0.0.1:{remote_port}/connect?token={token}"),
+            "service",
+            1,
+        ))
+        .expect("serialize remote connection.json");
+        (
+            RemotePlan {
+                bytes,
+                local_port,
+                killed: Arc::clone(&killed),
+            },
+            killed,
+        )
+    }
+
+    #[test]
+    fn remote_ssh_connect_rediscovery_swaps_tunnel_and_supports_zero_project_cold_attach() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("stub remote host runtime");
+        let hits_1 = Arc::new(AtomicU64::new(0));
+        let (auth_url_1, server_1) = rt.block_on(spawn_stub_attach_host(
+            "remote-token-1".to_owned(),
+            Arc::clone(&hits_1),
+            "/srv/repo".to_owned(),
+        ));
+        let hits_2 = Arc::new(AtomicU64::new(0));
+        let (auth_url_2, server_2) = rt.block_on(spawn_stub_attach_host(
+            "remote-token-2".to_owned(),
+            Arc::clone(&hits_2),
+            "/srv/repo".to_owned(),
+        ));
+
+        let (plan_1, killed_1) = remote_plan(41001, "remote-token-1", &auth_url_1);
+        let (plan_2, killed_2) = remote_plan(41002, "remote-token-2", &auth_url_2);
+        let runner: Arc<dyn SshRunner> = Arc::new(StubRemoteSshRunner::new(vec![plan_1, plan_2]));
+
+        let remote_cfg = RemoteSshConfig::new("alice@devbox", None)
+            .expect("remote config")
+            .with_connect_timeout(Duration::from_secs(2));
+        let config = LocalSessionConfig::remote(
+            remote_cfg,
+            None,
+            PathBuf::from("unused-local-state-root"),
+            DshClientConfig::default(),
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+        let registry = LocalHostRegistry::default();
+        let prepared = prepare(&config, &registry).expect("prepare remote zero-project");
+        let session = start_prepared(
+            &DshSupervisor::system(),
+            &SystemPlatform,
+            &runner,
+            &config,
+            prepared,
+        )
+        .expect("zero-project remote attach succeeds");
+
+        assert!(session.project().is_none());
+        assert!(session.session_id().is_none());
+        assert!(session.spawn_transport().is_none());
+        assert!(session.is_remote());
+        assert_eq!(session.host_id(), "ssh:alice@devbox");
+        assert_eq!(
+            session.ownership(),
+            LocalHostOwnership::Remote {
+                target: "alice@devbox".to_owned(),
+                remote_home: None,
+            }
+        );
+        assert_eq!(session.project_client().current_auth_url(), auth_url_1);
+        assert_eq!(hits_1.load(Ordering::Acquire), 1);
+        assert!(!killed_1.load(Ordering::SeqCst));
+
+        // Opening a remote POSIX path works verbatim over the tunnel.
+        let (project, session_id) = session
+            .project_client()
+            .open_project("/srv/repo")
+            .expect("open remote POSIX project path");
+        assert_eq!(project.project_id, "proj-refreshed");
+        assert_eq!(session_id, "sess-refreshed");
+
+        // Rediscovery rotates to the new remote port + token and drops/kills
+        // the superseded SSH tunnel child cleanly.
+        let outcome = session
+            .rediscover()
+            .expect("remote rediscovery rotates tunnel");
+        assert_eq!(
+            outcome.ownership,
+            LocalHostOwnership::Remote {
+                target: "alice@devbox".to_owned(),
+                remote_home: None,
+            }
+        );
+        assert!(outcome.endpoint_changed);
+        assert_eq!(outcome.revision, 1);
+        assert_eq!(session.project_client().current_auth_url(), auth_url_2);
+        assert!(
+            killed_1.load(Ordering::SeqCst),
+            "old SSH tunnel must be killed when replaced by rediscovery"
+        );
+        assert!(!killed_2.load(Ordering::SeqCst));
+        assert_eq!(hits_2.load(Ordering::Acquire), 1);
+
+        drop(session);
+        assert!(
+            killed_2.load(Ordering::SeqCst),
+            "active SSH tunnel must be killed when last session handle drops"
+        );
+        server_1.abort();
+        server_2.abort();
+    }
+
+    #[test]
+    fn remote_hosts_with_different_remote_homes_use_distinct_slots_and_host_ids() {
+        let registry = LocalHostRegistry::default();
+        let make_cfg = |home: Option<&str>| {
+            LocalSessionConfig::remote(
+                RemoteSshConfig::new("alice@devbox", home.map(str::to_owned)).expect("remote cfg"),
+                None,
+                PathBuf::from("unused"),
+                DshClientConfig::default(),
+                std::time::SystemTime::UNIX_EPOCH,
+            )
+        };
+
+        let cfg_default = make_cfg(None);
+        let cfg_home_a = make_cfg(Some("/srv/metis-a"));
+        let cfg_home_a_slash = make_cfg(Some("/srv/metis-a///"));
+        let cfg_home_b = make_cfg(Some("/srv/metis-b"));
+
+        assert_eq!(cfg_default.host_id(), "ssh:alice@devbox");
+        assert_eq!(cfg_home_a.host_id(), "ssh:alice@devbox?home=/srv/metis-a");
+        assert_eq!(cfg_home_a_slash.host_id(), cfg_home_a.host_id());
+        assert_eq!(cfg_home_b.host_id(), "ssh:alice@devbox?home=/srv/metis-b");
+
+        let ownership_a = LocalHostOwnership::Remote {
+            target: "alice@devbox".to_owned(),
+            remote_home: Some("/srv/metis-a".to_owned()),
+        };
+        assert_eq!(ownership_a.host_id(), cfg_home_a.host_id());
+
+        let prep_default = prepare(&cfg_default, &registry).expect("prepare default");
+        let prep_a = prepare(&cfg_home_a, &registry).expect("prepare a");
+        let prep_a_slash = prepare(&cfg_home_a_slash, &registry).expect("prepare a slash");
+        let prep_b = prepare(&cfg_home_b, &registry).expect("prepare b");
+
+        assert_ne!(prep_default.slot_key, prep_a.slot_key);
+        assert_ne!(prep_a.slot_key, prep_b.slot_key);
+        assert_eq!(prep_a.slot_key, prep_a_slash.slot_key);
+        assert!(
+            Arc::ptr_eq(&prep_a.slot, &prep_a_slash.slot),
+            "normalized identical remote_home must share one HostSlot"
+        );
+        assert!(
+            !Arc::ptr_eq(&prep_a.slot, &prep_b.slot),
+            "different remote_home on same target must isolate HostSlots"
+        );
+        assert!(!Arc::ptr_eq(&prep_default.slot, &prep_a.slot));
+    }
+
+    async fn spawn_malformed_ready_host() -> (String, tokio::task::JoinHandle<()>) {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if req.starts_with("GET /connect") {
+                        let response = concat!(
+                            "HTTP/1.1 302 Found\r\n",
+                            "Location: /\r\n",
+                            "Set-Cookie: dsh_session=ok; HttpOnly\r\n",
+                            "Content-Length: 0\r\n",
+                            "Connection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        return;
+                    }
+                    let ws_key = req
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| v.trim().to_owned())
+                        })
+                        .unwrap_or_default();
+                    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                        ws_key.as_bytes(),
+                    );
+                    let response = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    if stream.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                        stream,
+                        tokio_tungstenite::tungstenite::protocol::Role::Server,
+                        None,
+                    )
+                    .await;
+                    if let Some(Ok(Message::Text(text))) = ws.next().await
+                        && let Ok(frame) = serde_json::from_str::<Value>(&text)
+                        && let Some(stream_id) = frame.get("streamId").and_then(Value::as_str)
+                    {
+                        let malformed = json!({
+                            "type": "item",
+                            "streamId": stream_id,
+                            "value": { "type": "ready" }
+                        });
+                        let _ = ws.send(Message::Text(malformed.to_string().into())).await;
+                    }
+                });
+            }
+        });
+        (
+            format!("http://127.0.0.1:{}/connect?token=t", addr.port()),
+            handle,
+        )
+    }
+
+    #[test]
+    fn zero_project_shared_reuse_propagates_non_rediscovery_errors() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("stub runtime");
+
+        // Respond to `/connect` with a valid 302 + cookie, accept WebSocket
+        // upgrade, then send a malformed `$events` ready frame missing
+        // `clientId` — classified by `ClientError::classify()` as
+        // `Terminal(ProtocolError)` rather than `RediscoverHost`.
+        let (auth_url, server_handle) = rt.block_on(spawn_malformed_ready_host());
+
+        let remote_cfg = RemoteSshConfig::new("alice@devbox", None)
+            .expect("remote config")
+            .with_connect_timeout(Duration::from_secs(2));
+        let config = LocalSessionConfig::remote(
+            remote_cfg.clone(),
+            None,
+            PathBuf::from("unused"),
+            DshClientConfig::default(),
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+        let registry = LocalHostRegistry::default();
+        let slot_key = HostSlotKey::Remote {
+            target: remote_cfg.target.clone(),
+            remote_home: None,
+        };
+        let slot = registry.slot(slot_key);
+        let runner: Arc<dyn SshRunner> = Arc::new(StubRemoteSshRunner::new(vec![]));
+        let shared = build_remote_shared_host(
+            &remote_cfg,
+            Arc::clone(&runner),
+            DshClientConfig::default(),
+            &slot,
+            auth_url,
+            SshTunnelGuard::from_child(
+                Box::new(FakeTunnelChild::new(Arc::new(AtomicBool::new(false)))),
+                55500,
+            ),
+        );
+        *lock(&slot.shared) = Arc::downgrade(&shared);
+
+        let prepared = prepare(&config, &registry).expect("prepare cached zero-project");
+        let Err(err) = start_prepared(
+            &DshSupervisor::system(),
+            &SystemPlatform,
+            &runner,
+            &config,
+            prepared,
+        ) else {
+            panic!("non-RediscoverHost error must propagate in zero-project branch");
+        };
+        assert!(
+            err.is_terminal(),
+            "expected terminal protocol error to propagate, got {err:?}"
+        );
+        server_handle.abort();
+    }
+
+    #[test]
+    fn remote_discover_and_rediscover_retry_connect_after_stale_token_and_drop_first_tunnel() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("stub remote host runtime");
+        let hits = Arc::new(AtomicU64::new(0));
+        let (auth_url_fresh, server) = rt.block_on(spawn_stub_attach_host(
+            "fresh-token".to_owned(),
+            Arc::clone(&hits),
+            "/srv/repo".to_owned(),
+        ));
+
+        // Attempt 1 advertises a rotated/stale token against the live Host port
+        // (HTTP 401 -> `RediscoverHost`); attempt 2 re-probes the rotated token
+        // and succeeds.
+        let (stale_plan, killed_stale) = remote_plan(41010, "stale-token", &auth_url_fresh);
+        let (fresh_plan, killed_fresh) = remote_plan(41010, "fresh-token", &auth_url_fresh);
+        // Same sequence for `rediscover()`.
+        let (stale_rediscover, killed_rediscover_stale) =
+            remote_plan(41011, "stale-token-2", &auth_url_fresh);
+        let (fresh_rediscover, killed_rediscover_fresh) =
+            remote_plan(41011, "fresh-token", &auth_url_fresh);
+        let runner: Arc<dyn SshRunner> = Arc::new(StubRemoteSshRunner::new(vec![
+            stale_plan,
+            fresh_plan,
+            stale_rediscover,
+            fresh_rediscover,
+        ]));
+
+        let remote_cfg = RemoteSshConfig::new("alice@devbox", Some("/srv/custom/".to_owned()))
+            .expect("remote config")
+            .with_connect_timeout(Duration::from_secs(3));
+        let config = LocalSessionConfig::remote(
+            remote_cfg,
+            None,
+            PathBuf::from("unused"),
+            DshClientConfig::default(),
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+        let registry = LocalHostRegistry::default();
+        let prepared = prepare(&config, &registry).expect("prepare");
+        let session = start_prepared(
+            &DshSupervisor::system(),
+            &SystemPlatform,
+            &runner,
+            &config,
+            prepared,
+        )
+        .expect("discover_remote retries stale token and succeeds on attempt 2");
+
+        assert!(
+            killed_stale.load(Ordering::SeqCst),
+            "first tunnel must be dropped/killed immediately after stale-token connect failure"
+        );
+        assert!(!killed_fresh.load(Ordering::SeqCst));
+        assert_eq!(session.host_id(), "ssh:alice@devbox?home=/srv/custom");
+        assert_eq!(session.ownership().host_id(), config.host_id());
+
+        let outcome = session
+            .rediscover()
+            .expect("rediscover_remote retries stale token and succeeds on attempt 2");
+        assert!(
+            killed_rediscover_stale.load(Ordering::SeqCst),
+            "stale rediscovery tunnel must be killed before retrying"
+        );
+        assert!(
+            killed_fresh.load(Ordering::SeqCst),
+            "prior active tunnel must be killed once rediscovery installs the replacement"
+        );
+        assert!(!killed_rediscover_fresh.load(Ordering::SeqCst));
+        assert_eq!(outcome.ownership.host_id(), config.host_id());
+
+        drop(session);
+        assert!(killed_rediscover_fresh.load(Ordering::SeqCst));
+        server.abort();
     }
 }

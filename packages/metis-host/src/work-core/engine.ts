@@ -572,6 +572,12 @@ export class WorkEngine {
   private readonly clock: Clock;
   private readonly defaultLeaseTtlMs: number;
   private readonly listeners = new Set<WorkChangeListener>();
+  private readonly activeVerifiers = new Map<
+    string,
+    { itemId: string; controller: AbortController; done: Promise<void> }
+  >();
+  private closing = false;
+  private closed = false;
 
   constructor(options: WorkEngineOptions) {
     this.store = options.store;
@@ -979,6 +985,9 @@ export class WorkEngine {
         itemId: updated.id,
         at: now,
       });
+      if (targetState === "dropped") {
+        this.emitParentGoalReadyIfApplicable(updated, now, emit);
+      }
       return updated;
     });
   }
@@ -1434,7 +1443,10 @@ export class WorkEngine {
         }
       }
 
-      const { suggestedItemIds: _clearedSuggestedIds, ...batchWithoutSuggested } = existing;
+      const {
+        suggestedItemIds: _clearedSuggestedIds,
+        ...batchWithoutSuggested
+      } = existing;
       const saved = this.store.putBatch({
         ...batchWithoutSuggested,
         state: nextState,
@@ -1463,9 +1475,7 @@ export class WorkEngine {
     }
 
     return this.runTx((emit) => {
-      const targetBatch = batchId !== null
-        ? this.requireAssignableBatch(batchId)
-        : null;
+      const targetBatch = batchId !== null ? this.requireAssignableBatch(batchId) : null;
       const now = this.clock.nowIso();
       const updatedItems: WorkItem[] = [];
 
@@ -1852,6 +1862,13 @@ export class WorkEngine {
     id: string,
     input: DeliverItemInput,
   ): Promise<DeliverItemResult> {
+    if (this.closing || this.closed) {
+      throw new WorkError(
+        "work/invalid-transition",
+        "WorkEngine is shutting down and cannot accept new deliveries",
+        { itemId: id, closing: this.closing, closed: this.closed },
+      );
+    }
     const actor = assertNonEmptyText(input.actor, "actor");
     const summary = assertNonEmptyText(input.summary, "summary");
     if (typeof input.howToExperience !== "string") {
@@ -1942,6 +1959,13 @@ export class WorkEngine {
     }
 
     const started = this.runTx((emit) => {
+      if (this.closing || this.closed) {
+        throw new WorkError(
+          "work/invalid-transition",
+          "WorkEngine is shutting down and cannot accept new deliveries",
+          { itemId: id, closing: this.closing, closed: this.closed },
+        );
+      }
       const current = this.requireItem(id);
       const nowDate = this.clock.now();
       const nowIso = nowDate.toISOString();
@@ -2016,36 +2040,67 @@ export class WorkEngine {
     let verificationError: unknown = null;
     let finalizedResult: DeliverItemResult | null = null;
 
-    try {
-      const verifyInput: VerificationInput = {
-        item: started.item,
-        space,
-        spec: started.effectiveSpec,
-        artifacts: persistedArtifacts,
-        deliveryId: started.delivery.id,
-      };
-      if (input.signal !== undefined) {
-        verifyInput.signal = input.signal;
+    const controller = new AbortController();
+    let unlinkSignal: (() => void) | undefined;
+    if (input.signal !== undefined) {
+      if (input.signal.aborted) {
+        controller.abort(input.signal.reason);
+      } else {
+        const callerSignal = input.signal;
+        const onAbort = (): void => {
+          controller.abort(callerSignal.reason);
+        };
+        callerSignal.addEventListener("abort", onAbort, { once: true });
+        unlinkSignal = () => {
+          callerSignal.removeEventListener("abort", onAbort);
+        };
       }
-      verificationResult = await this.verifier.verify(verifyInput);
-    } catch (error: unknown) {
-      verificationError = error;
-    } finally {
-      const finalVerification = verificationResult
-        ?? buildUnexpectedVerificationError(
-          started.effectiveSpec,
-          verifyStartedAt,
-          this.clock.nowIso(),
-          verificationError
-            ?? new Error("Verification did not return a result"),
-        );
+    }
 
-      finalizedResult = this.finalizeDelivery(
-        started.item,
-        started.delivery.id,
-        finalVerification,
-        persistedArtifacts,
-      );
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    this.activeVerifiers.set(started.delivery.id, {
+      itemId: started.item.id,
+      controller,
+      done,
+    });
+
+    try {
+      try {
+        const verifyInput: VerificationInput = {
+          item: started.item,
+          space,
+          spec: started.effectiveSpec,
+          artifacts: persistedArtifacts,
+          deliveryId: started.delivery.id,
+          signal: controller.signal,
+        };
+        verificationResult = await this.verifier.verify(verifyInput);
+      } catch (error: unknown) {
+        verificationError = error;
+      } finally {
+        const finalVerification = verificationResult
+          ?? buildUnexpectedVerificationError(
+            started.effectiveSpec,
+            verifyStartedAt,
+            this.clock.nowIso(),
+            verificationError
+              ?? new Error("Verification did not return a result"),
+          );
+
+        finalizedResult = this.finalizeDelivery(
+          started.item,
+          started.delivery.id,
+          finalVerification,
+          persistedArtifacts,
+        );
+      }
+    } finally {
+      unlinkSignal?.();
+      this.activeVerifiers.delete(started.delivery.id);
+      resolveDone();
     }
 
     return finalizedResult;
@@ -2085,6 +2140,7 @@ export class WorkEngine {
 
       if (input.decision === "approve") {
         assertTransitionAllowed(item.state, "done");
+        this.assertNoIncompleteChildren(item, "approve");
         const updatedDelivery = this.store.updateDelivery({
           ...delivery,
           status: "accepted",
@@ -2500,7 +2556,100 @@ export class WorkEngine {
     return await this.artifacts.deleteUnreferenced(referenced);
   }
 
+  listActiveVerifications(): readonly {
+    deliveryId: string;
+    itemId: string;
+  }[] {
+    const active: { deliveryId: string; itemId: string }[] = [];
+    for (const [deliveryId, entry] of this.activeVerifiers) {
+      active.push({ deliveryId, itemId: entry.itemId });
+    }
+    return active;
+  }
+
+  recoverStaleVerifyingDeliveries(): number {
+    if (this.closed) return 0;
+    return this.runTx((emit) => {
+      const stale = this.store.listDeliveriesByStatus("verifying");
+      if (stale.length === 0) return 0;
+      const nowIso = this.clock.nowIso();
+      const summary = "Verification interrupted by Metis Host restart before completion.";
+      for (const delivery of stale) {
+        const item = this.store.getItem(delivery.itemId);
+        const existing = delivery.verification;
+        const startedAt = existing?.startedAt ?? delivery.createdAt;
+        const elapsedMs = Date.parse(nowIso) - Date.parse(startedAt);
+        const durationMs = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 0;
+        const verification: VerificationResult = {
+          status: "error",
+          kind: existing?.kind ?? item?.verification.kind ?? "none",
+          command: existing?.command ?? null,
+          exitCode: existing?.exitCode ?? null,
+          durationMs,
+          outputSummary: summary,
+          outputSha256: existing?.outputSha256 ?? null,
+          gitDiffSummary: existing?.gitDiffSummary ?? null,
+          startedAt,
+          finishedAt: nowIso,
+        };
+        this.store.updateDelivery({
+          ...delivery,
+          status: "verification_failed",
+          verification,
+          finalizedAt: nowIso,
+        });
+        if (item !== null) {
+          this.store.putItem({
+            ...item,
+            updatedAt: nowIso,
+          });
+          emit({
+            spaceId: item.spaceId,
+            type: "delivery.failed",
+            itemId: item.id,
+            at: nowIso,
+          });
+        }
+      }
+      return stale.length;
+    });
+  }
+
+  async shutdown(timeoutMs = 5_000): Promise<void> {
+    this.closing = true;
+    if (this.closed) return;
+    const pending: Promise<void>[] = [];
+    const abortReason = new Error(
+      "Verification aborted because Metis Host is shutting down.",
+    );
+    for (const entry of this.activeVerifiers.values()) {
+      if (!entry.controller.signal.aborted) {
+        entry.controller.abort(abortReason);
+      }
+      pending.push(entry.done);
+    }
+    if (pending.length > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, timeoutMs));
+        timer.unref?.();
+      });
+      try {
+        await Promise.race([
+          Promise.allSettled(pending).then(() => undefined),
+          timeoutPromise,
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+    this.close();
+  }
+
   close(): void {
+    if (this.closed) return;
+    this.closing = true;
+    this.closed = true;
     this.listeners.clear();
     this.store.close();
   }
@@ -2595,6 +2744,51 @@ export class WorkEngine {
     return map;
   }
 
+  private listIncompleteChildren(goal: WorkItem): WorkItem[] {
+    if (goal.kind !== "goal") {
+      return [];
+    }
+    const children = this.store.listItems({
+      spaceId: goal.spaceId,
+      parentId: goal.id,
+      includeArchived: true,
+    });
+    // Dropped children were intentionally abandoned and must not block goal completion;
+    // deferred/inbox/todo/in_progress/review children remain unresolved.
+    return children
+      .filter(
+        (child) => child.state !== "done" && child.state !== "dropped",
+      )
+      .sort((a, b) => compareItemIds(a.id, b.id));
+  }
+
+  private assertNoIncompleteChildren(
+    item: WorkItem,
+    action: "deliver" | "approve",
+  ): void {
+    const incompleteChildren = this.listIncompleteChildren(item);
+    if (incompleteChildren.length > 0) {
+      const summary = incompleteChildren
+        .map((child) => `${child.id} (${child.state})`)
+        .join(", ");
+      const verb = action === "deliver" ? "deliver" : "approve delivery for";
+      throw new WorkError(
+        "work/blocked",
+        `Cannot ${verb} goal ${item.id} while child task(s) are not done: ${summary}`,
+        {
+          itemId: item.id,
+          incompleteChildIds: incompleteChildren.map(
+            (child) => child.id,
+          ),
+          incompleteChildren: incompleteChildren.map((child) => ({
+            id: child.id,
+            state: child.state,
+          })),
+        },
+      );
+    }
+  }
+
   private assertDeliverable(
     item: WorkItem,
     actor: string,
@@ -2618,6 +2812,7 @@ export class WorkEngine {
         { itemId: item.id, lease: item.lease },
       );
     }
+    this.assertNoIncompleteChildren(item, "deliver");
   }
 
   private finalizeDelivery(
@@ -2626,6 +2821,39 @@ export class WorkEngine {
     verification: VerificationResult,
     persistedArtifacts: ArtifactRecord[],
   ): DeliverItemResult {
+    if (this.closed) {
+      const finalizedAt = this.clock.nowIso();
+      const annotatedVerification: VerificationResult = {
+        ...verification,
+        status: verification.status === "passed"
+          ? "error"
+          : verification.status,
+        outputSummary: verification.outputSummary.length > 0
+          ? verification.outputSummary
+          : "Verification finalized after WorkEngine closed.",
+        finishedAt: verification.finishedAt ?? finalizedAt,
+      };
+      return {
+        item: startedItem,
+        delivery: {
+          id: deliveryId,
+          itemId: startedItem.id,
+          attempt: 0,
+          actor: startedItem.lease?.actor ?? startedItem.createdBy,
+          sessionId: startedItem.lease?.sessionId ?? null,
+          summary: "",
+          howToExperience: "",
+          artifactIds: persistedArtifacts.map((record) => record.id),
+          verification: annotatedVerification,
+          status: "verification_failed",
+          reviewNote: null,
+          reviewedBy: null,
+          createdAt: finalizedAt,
+          finalizedAt,
+        },
+        artifacts: persistedArtifacts,
+      };
+    }
     return this.runTx((emit) => {
       const itemId = startedItem.id;
       const item = this.store.getItem(itemId);
@@ -2639,7 +2867,9 @@ export class WorkEngine {
           : `Delivery ${deliveryId} disappeared during verification.`;
         const annotatedVerification: VerificationResult = {
           ...verification,
-          status: verification.status === "passed" ? "error" : verification.status,
+          status: verification.status === "passed"
+            ? "error"
+            : verification.status,
           outputSummary: verification.outputSummary.length > 0
             ? `${verification.outputSummary}\n${note}`
             : note,
@@ -2655,7 +2885,9 @@ export class WorkEngine {
             sessionId: startedItem.lease?.sessionId ?? null,
             summary: "",
             howToExperience: "",
-            artifactIds: persistedArtifacts.map((record) => record.id),
+            artifactIds: persistedArtifacts.map(
+              (record) => record.id,
+            ),
             verification: annotatedVerification,
             status: "verification_failed",
             reviewNote: null,
@@ -2668,13 +2900,21 @@ export class WorkEngine {
       }
 
       const targetState: ItemState = item?.intent.reviewPolicy === "human" ? "review" : "done";
+      const incompleteChildren = item !== null ? this.listIncompleteChildren(item) : [];
       const itemChangedConcurrently = item === null
         || item.state !== "in_progress"
-        || !isTransitionAllowed(item.state, targetState);
+        || !isTransitionAllowed(item.state, targetState)
+        || incompleteChildren.length > 0;
 
       if (itemChangedConcurrently) {
         const note = item === null
           ? `Concurrent state change during verification: item ${itemId} was deleted; delivery not applied.`
+          : incompleteChildren.length > 0
+          ? `Concurrent child task change during verification: goal ${itemId} has incomplete child task(s): ${
+            incompleteChildren
+              .map((child) => `${child.id} (${child.state})`)
+              .join(", ")
+          }; delivery not applied.`
           : `Concurrent state change during verification: item ${itemId} is now "${item.state}" (expected "in_progress"); delivery not applied.`;
         const annotatedVerification: VerificationResult = {
           ...verification,
@@ -2812,10 +3052,13 @@ export class WorkEngine {
       parentId: parent.id,
       includeArchived: true,
     });
-    if (children.length === 0) {
+    const activeChildren = children.filter(
+      (child) => child.state !== "dropped",
+    );
+    if (activeChildren.length === 0) {
       return;
     }
-    const allDone = children.every((child) => child.state === "done");
+    const allDone = activeChildren.every((child) => child.state === "done");
     if (!allDone) {
       return;
     }
@@ -2854,7 +3097,10 @@ export class WorkEngine {
       let total = 0;
       let done = 0;
       for (const candidate of spaceItems.values()) {
-        if (candidate.parentId === item.id) {
+        if (
+          candidate.parentId === item.id
+          && candidate.state !== "dropped"
+        ) {
           total += 1;
           if (candidate.state === "done") {
             done += 1;

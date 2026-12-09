@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -21,9 +19,7 @@ use metis::{
     },
     headless::HostMode,
     runtime::DshRuntimeConfig,
-    session_transport::{
-        HostConfigError, LocalHostRegistry, LocalSessionConfig, TransportCommand, TransportEvent,
-    },
+    session_transport::{LocalHostRegistry, LocalSessionConfig, TransportCommand, TransportEvent},
 };
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -75,8 +71,8 @@ fn metis_binary() -> PathBuf {
 
 fn cold_start_config(directory: &TestDirectory) -> LocalSessionConfig {
     let layout = crate::HostLayout::locate_from(metis_binary()).expect("locate source Host layout");
-    LocalSessionConfig {
-        runtime: DshRuntimeConfig {
+    LocalSessionConfig::local_path(
+        DshRuntimeConfig {
             metis_executable: layout.executable,
             node_executable: layout.node_executable,
             host_entrypoint: layout.host_entrypoint,
@@ -84,10 +80,11 @@ fn cold_start_config(directory: &TestDirectory) -> LocalSessionConfig {
             startup_timeout: WAIT,
             shutdown_timeout: Duration::from_secs(15),
         },
-        client: DshClientConfig::default(),
-        project_path: directory.path.clone(),
-        started_at: UNIX_EPOCH,
-    }
+        &directory.path,
+        DshClientConfig::default(),
+        UNIX_EPOCH,
+    )
+    .expect("UTF-8 test directory path")
 }
 
 fn model_fixture_config(directory: &TestDirectory) -> LocalSessionConfig {
@@ -136,11 +133,19 @@ import {{ pathToFileURL }} from 'node:url';
 await writeFile(join(process.env.DSH_HOME, 'cordis.patch.yml'), JSON.stringify({patch}));
 await import(pathToFileURL({entrypoint}));
 ",
-            entrypoint = json!(config.runtime.host_entrypoint),
+            entrypoint = json!(
+                config
+                    .local_runtime()
+                    .expect("local runtime")
+                    .host_entrypoint
+            ),
         ),
     )
     .expect("write model fixture Host wrapper");
-    config.runtime.host_entrypoint = wrapper;
+    config
+        .local_runtime_mut()
+        .expect("local runtime")
+        .host_entrypoint = wrapper;
     config
 }
 
@@ -263,6 +268,10 @@ fn assert_host_access(
     });
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(unix)]
 fn process_running(pid: u32) -> bool {
     let pid = i32::try_from(pid).expect("Host PID fits in i32");
     !matches!(
@@ -271,12 +280,44 @@ fn process_running(pid: u32) -> bool {
     )
 }
 
+#[cfg(windows)]
+fn process_running(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt as _;
+
+    let output = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .expect("query Windows process table with tasklist");
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout).contains(&format!(",\"{pid}\","))
+}
+
+#[cfg(unix)]
+fn force_kill_process(pid: u32) {
+    let pid = i32::try_from(pid).expect("Host PID fits in i32");
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+}
+
+#[cfg(windows)]
+fn force_kill_process(pid: u32) {
+    use std::os::windows::process::CommandExt as _;
+
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
 #[gpui_kit::test]
 #[allow(clippy::too_many_lines)] // Keep the real-Host lifecycle assertions in order.
 fn real_host_cold_start_projects_notices_and_cleans_up_on_window_close(cx: &mut TestAppContext) {
     let directory = TestDirectory::new("success");
     let config = cold_start_config(&directory);
-    let home = config.runtime.home.clone();
+    let home = config.local_runtime().expect("local runtime").home.clone();
     let (handle, view) = open_cold_start(cx, config);
     let mut cx = visual(handle, cx);
     // Assert the initial frame before yielding to Host startup.
@@ -471,7 +512,10 @@ fn stage_project_fixture(path: &Path) {
             .args(["--no-pager", "--no-optional-locks"])
             .args(args)
             .current_dir(path)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .expect("run Git fixture command");
@@ -492,7 +536,7 @@ fn real_host_opens_another_project_and_reviews_its_worktree_diff(cx: &mut TestAp
     let second_project = directory.path.join("第二个项目 with spaces");
     stage_project_fixture(&second_project);
     let config = cold_start_config(&directory);
-    let home = config.runtime.home.clone();
+    let home = config.local_runtime().expect("local runtime").home.clone();
     let (handle, view) = open_cold_start(cx, config);
     let mut cx = visual(handle, cx);
     wait_for(&mut cx, "the initial Host snapshot", |cx| {
@@ -777,7 +821,7 @@ fn closed_transport_reconnects_automatically_and_preserves_the_draft(cx: &mut Te
         let host = view.host.as_ref().unwrap();
         (
             host.local.runtime().auth_url().to_owned(),
-            host.local.session_id().to_owned(),
+            host.local.session_id().expect("initial session").to_owned(),
         )
     });
     tokio::runtime::Builder::new_current_thread()
@@ -1398,10 +1442,10 @@ fn assert_host_inbox_contains(
     expected_text: &str,
 ) {
     let (url, id) = view.read_with(cx, |view, _| {
-        let host = view.host.as_ref().expect("private Host");
+        let host = view.host.as_ref().expect("active Host");
         (
             host.local.runtime().auth_url().to_owned(),
-            host.local.session_id().to_owned(),
+            host.local.session_id().expect("initial session").to_owned(),
         )
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1430,8 +1474,11 @@ fn assert_host_inbox_contains(
 fn cold_start_failure_stays_offline_and_retains_the_stable_home(cx: &mut TestAppContext) {
     let directory = TestDirectory::new("failure");
     let mut config = cold_start_config(&directory);
-    config.runtime.metis_executable = directory.path.join("missing-metis");
-    let home = config.runtime.home.clone();
+    config
+        .local_runtime_mut()
+        .expect("local runtime")
+        .metis_executable = directory.path.join("missing-metis");
+    let home = config.local_runtime().expect("local runtime").home.clone();
     let (handle, view) = open_cold_start(cx, config);
     let mut cx = visual(handle, cx);
     wait_for(&mut cx, "the startup failure", |cx| {
@@ -1461,7 +1508,7 @@ fn cold_start_failure_stays_offline_and_retains_the_stable_home(cx: &mut TestApp
 fn closing_before_startup_finishes_still_cleans_up_the_late_result(cx: &mut TestAppContext) {
     let directory = TestDirectory::new("close-during-startup");
     let config = cold_start_config(&directory);
-    let home = config.runtime.home.clone();
+    let home = config.local_runtime().expect("local runtime").home.clone();
     let completed = COLD_START_RESULTS.with(std::cell::Cell::get);
     let (handle, view) = open_cold_start(cx, config);
     let mut cx = visual(handle, cx);
@@ -1950,12 +1997,15 @@ fn provider_bridge_offline_workbench_reports_offline_for_host_config_calls(
 ) {
     let directory = TestDirectory::new("provider-bridge-offline");
     let mut config = cold_start_config(&directory);
-    config.runtime.metis_executable = directory.path.join("missing-metis");
+    config
+        .local_runtime_mut()
+        .expect("local runtime")
+        .metis_executable = directory.path.join("missing-metis");
     let (handle, view) = open_cold_start(cx, config);
     let mut cx = visual(handle, cx);
     wait_for(&mut cx, "startup failure offline state", |cx| {
         view.read_with(cx, |view, _| {
-            view.host_access() == Some(HostAccessState::Offline(None))
+            view.host_access() == Some(&HostAccessState::Offline(None))
         })
     });
 
@@ -2025,7 +2075,7 @@ fn provider_bridge_real_host_cross_window_broadcast_refreshes_catalog_without_re
     let registry = LocalHostRegistry::default();
     let config_a = cold_start_config(&directory);
     let mut config_b = cold_start_config(&directory);
-    config_b.project_path = second_project;
+    config_b.project_path = Some(second_project.to_string_lossy().into_owned());
 
     let (handle_a, view_a) = open_cold_start_shared(cx, config_a, &registry);
     let mut cx_a = visual(handle_a, cx);
@@ -2206,11 +2256,13 @@ fn provider_bridge_real_host_cross_window_broadcast_refreshes_catalog_without_re
     );
 }
 
+#[cfg(unix)]
 struct ReadOnlyDirGuard {
     path: PathBuf,
     original_mode: u32,
 }
 
+#[cfg(unix)]
 impl ReadOnlyDirGuard {
     fn lock(path: PathBuf) -> Self {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2228,6 +2280,7 @@ impl ReadOnlyDirGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ReadOnlyDirGuard {
     fn drop(&mut self) {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2236,12 +2289,19 @@ impl Drop for ReadOnlyDirGuard {
     }
 }
 
+#[cfg(unix)]
 #[gpui_kit::test]
 #[allow(clippy::too_many_lines)] // Keep real-Host read-only settings and credential assertions together.
 fn provider_bridge_real_host_readonly_storage_maps_to_readonly_error(cx: &mut TestAppContext) {
+    use metis::session_transport::HostConfigError;
+
     let directory = TestDirectory::new("provider-bridge-readonly");
     let config = cold_start_config(&directory);
-    let profile_dir = config.runtime.home.join("host-profile");
+    let profile_dir = config
+        .local_runtime()
+        .expect("local runtime")
+        .home
+        .join("host-profile");
     let state_dir = directory.path.join("state");
     let (handle, view) = open_cold_start(cx, config);
     let mut cx = visual(handle, cx);
@@ -3261,8 +3321,6 @@ fn jobs_rail_real_host_workbench_live_output_stop_and_tool_call_identity(cx: &mu
 }
 
 fn write_private_connection_json(home: &Path, value: &serde_json::Value) {
-    use std::os::unix::fs::PermissionsExt as _;
-
     fs::create_dir_all(home).expect("create Host home");
     let path = home.join(metis::headless::CONNECTION_FILE_NAME);
     fs::write(
@@ -3270,24 +3328,31 @@ fn write_private_connection_json(home: &Path, value: &serde_json::Value) {
         serde_json::to_vec(value).expect("serialize connection fixture"),
     )
     .expect("write connection.json");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-        .expect("chmod 0600 connection.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 connection.json");
+    }
 }
 
 fn hold_private_host_lock(state_root: &Path) -> fs::File {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-
     fs::create_dir_all(state_root).expect("create state root");
     let path = state_root.join(metis::headless::HOST_LOCK_FILE_NAME);
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&path)
-        .expect("open host.lock");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod 0600 host.lock");
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).expect("open host.lock");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 host.lock");
+    }
     file.try_lock().expect("acquire host.lock");
     file
 }
@@ -3361,7 +3426,7 @@ fn inject_closed_bridge(
 fn rediscover_host_close_rediscovers_host_and_updates_ownership(cx: &mut TestAppContext) {
     let directory = TestDirectory::new("rediscover-ownership");
     let config = cold_start_config(&directory);
-    let home = config.runtime.home.clone();
+    let home = config.local_runtime().expect("local runtime").home.clone();
     let (handle, view) = open_cold_start(cx, config);
     let mut cx = visual(handle, cx);
     wait_for(&mut cx, "initial online private Host Session", |cx| {
@@ -3695,7 +3760,7 @@ fn manual_retry_now_cancels_backoff_and_reconnects_immediately(cx: &mut TestAppC
 fn cold_start_failure_exposes_retry_and_recovers_on_manual_retry(cx: &mut TestAppContext) {
     let directory = TestDirectory::new("cold-start-manual-retry");
     let config = cold_start_config(&directory);
-    let home = config.runtime.home.clone();
+    let home = config.local_runtime().expect("local runtime").home.clone();
     let state_root = home.parent().expect("state root").to_owned();
 
     // Stage an incompatible service Host lock + connection.json so initial cold start fails immediately.
@@ -4119,8 +4184,12 @@ fn catalog_real_host_streams_list_workspace_control_and_dual_layer_search(cx: &m
     let (workspace_id, initial_session_id, client) = view.read_with(&cx, |view, _| {
         let host = view.host.as_ref().expect("active Host");
         (
-            host.local.project().project_id.clone(),
-            host.local.session_id().to_owned(),
+            host.local
+                .project()
+                .expect("initial project")
+                .project_id
+                .clone(),
+            host.local.session_id().expect("initial session").to_owned(),
             host.client(),
         )
     });
@@ -4285,8 +4354,12 @@ fn catalog_real_host_cold_attach_and_lru_eviction_protects_active_and_selected_s
     let (workspace_id, initial_session_id, client) = view.read_with(&cx, |view, _| {
         let host = view.host.as_ref().expect("active Host");
         (
-            host.local.project().project_id.clone(),
-            host.local.session_id().to_owned(),
+            host.local
+                .project()
+                .expect("initial project")
+                .project_id
+                .clone(),
+            host.local.session_id().expect("initial session").to_owned(),
             host.client(),
         )
     });
@@ -4457,8 +4530,12 @@ fn catalog_real_host_archive_unarchive_pin_and_fork_emit_fact_receipts(cx: &mut 
     let (workspace_id, session_id) = view.read_with(&cx, |view, _| {
         let host = view.host.as_ref().expect("active Host");
         (
-            host.local.project().project_id.clone(),
-            host.local.session_id().to_owned(),
+            host.local
+                .project()
+                .expect("initial project")
+                .project_id
+                .clone(),
+            host.local.session_id().expect("initial session").to_owned(),
         )
     });
     wait_for(&mut cx, "initial session visible in catalog", |cx| {
@@ -4527,8 +4604,12 @@ fn catalog_ui_real_host_sidebar_actions_and_timeline_checkpoint_fork(cx: &mut Te
     let (workspace_id, session_id) = view.read_with(&cx, |view, _| {
         let host = view.host.as_ref().expect("active Host");
         (
-            host.local.project().project_id.clone(),
-            host.local.session_id().to_owned(),
+            host.local
+                .project()
+                .expect("initial project")
+                .project_id
+                .clone(),
+            host.local.session_id().expect("initial session").to_owned(),
         )
     });
     wait_for(&mut cx, "workspace baseline visible in sidebar", |cx| {
@@ -4641,7 +4722,7 @@ fn catalog_worker_rediscovers_host_with_zero_attached_sessions_and_refreshes_acc
     wait_for(&mut cx, "initial session and catalog baseline", |cx| {
         view.read_with(cx, |view, _| {
             view.host.as_ref().is_some_and(|host| {
-                let session_id = host.local.session_id();
+                let session_id = host.local.session_id().expect("initial session");
                 find_catalog_entry(view, session_id).is_some()
             })
         })
@@ -4652,7 +4733,11 @@ fn catalog_worker_rediscovers_host_with_zero_attached_sessions_and_refreshes_acc
             let host = view.host.as_ref().expect("active Host");
             let runtime = host.local.runtime();
             (
-                host.local.project().project_id.clone(),
+                host.local
+                    .project()
+                    .expect("initial project")
+                    .project_id
+                    .clone(),
                 host.local.endpoint_revision(),
                 runtime.id(),
                 runtime.host_process_id().expect("running Node Host PID"),
@@ -4673,11 +4758,7 @@ fn catalog_worker_rediscovers_host_with_zero_attached_sessions_and_refreshes_acc
     });
 
     for pid in [host_process, watchdog] {
-        let pid = i32::try_from(pid).expect("Host PID fits in i32");
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGKILL,
-        );
+        force_kill_process(pid);
     }
 
     wait_for(
@@ -5310,11 +5391,19 @@ import {{ pathToFileURL }} from 'node:url';
 await writeFile(join(process.env.DSH_HOME, 'cordis.patch.yml'), JSON.stringify({patch}));
 await import(pathToFileURL({entrypoint}));
 ",
-            entrypoint = json!(config.runtime.host_entrypoint),
+            entrypoint = json!(
+                config
+                    .local_runtime()
+                    .expect("local runtime")
+                    .host_entrypoint
+            ),
         ),
     )
     .expect("write compaction fixture Host wrapper");
-    config.runtime.host_entrypoint = wrapper;
+    config
+        .local_runtime_mut()
+        .expect("local runtime")
+        .host_entrypoint = wrapper;
     config
 }
 
@@ -5951,11 +6040,19 @@ import {{ pathToFileURL }} from 'node:url';
 await writeFile(join(process.env.DSH_HOME, 'cordis.patch.yml'), JSON.stringify({patch}));
 await import(pathToFileURL({entrypoint}));
 ",
-            entrypoint = json!(config.runtime.host_entrypoint),
+            entrypoint = json!(
+                config
+                    .local_runtime()
+                    .expect("local runtime")
+                    .host_entrypoint
+            ),
         ),
     )
     .expect("write attachment workbench Host wrapper");
-    config.runtime.host_entrypoint = wrapper;
+    config
+        .local_runtime_mut()
+        .expect("local runtime")
+        .host_entrypoint = wrapper;
     config
 }
 
@@ -6444,7 +6541,7 @@ fn diff_budget_real_host_workbench_overview_file_diff_and_preview(cx: &mut TestA
     fs::write(repo_dir.path.join("new_note.md"), "# Note\nUntracked\n").expect("write new_note.md");
 
     let mut config = cold_start_config(&host_dir);
-    config.project_path = repo_dir.path.clone();
+    config.project_path = Some(repo_dir.path.to_string_lossy().into_owned());
     let (handle, view) = open_cold_start(cx, config);
     let mut cx = visual(handle, cx);
     wait_for(&mut cx, "session online for diff budget helpers", |cx| {
@@ -6572,7 +6669,7 @@ fn review_rail_diff_budget_real_host_fallback_untracked_and_per_file_load(cx: &m
     fs::write(repo_dir.path.join("blob.bin"), BINARY_BYTES).expect("write blob.bin");
 
     let mut config = cold_start_config(&host_dir);
-    config.project_path = repo_dir.path.clone();
+    config.project_path = Some(repo_dir.path.to_string_lossy().into_owned());
     let (handle, view) = open_cold_start(cx, config);
     let mut cx = visual(handle, cx);
     wait_for(
@@ -6778,4 +6875,241 @@ fn review_rail_diff_budget_real_host_fallback_untracked_and_per_file_load(cx: &m
             .is_some_and(|path| path.ends_with("blob.bin")),
         "expected copied path to resolve blob.bin, got {copied:?}"
     );
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)] // End-to-end zero-initial-project remote SSH cold-start + startup restore isolation test.
+fn remote_zero_project_cold_start_attaches_catalog_restores_session_and_isolates_host_id(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::rc::Rc;
+
+    use gpui_kit::SharedString;
+    use metis::{remote_ssh::RemoteSshConfig, runtime::DshSupervisor};
+
+    use super::{
+        logical_id,
+        restore_state::{
+            LOCAL_HOST_ID, RestoreStateStore, WorkbenchRestoreState, restore_state_path_for_host,
+        },
+    };
+
+    let directory = TestDirectory::new("remote-zero-project-restore");
+    let remote_state_root = directory.path.join("remote-home");
+    let remote_project = directory.path.join("remote-repo");
+    let local_state_root = directory.path.join("local-home");
+    fs::create_dir_all(&remote_project).expect("create remote project dir");
+    fs::create_dir_all(&local_state_root).expect("create local state root");
+
+    // 1. Boot a real Host in `remote-home/host` and create a session so the remote
+    //    catalog has a real persisted session & workspace to restore.
+    let layout = crate::HostLayout::locate_from(metis_binary()).expect("locate source Host layout");
+    let seed_config = LocalSessionConfig::local_path(
+        DshRuntimeConfig {
+            metis_executable: layout.executable,
+            node_executable: layout.node_executable.clone(),
+            host_entrypoint: layout.host_entrypoint,
+            home: remote_state_root.join("host"),
+            startup_timeout: WAIT,
+            shutdown_timeout: Duration::from_secs(15),
+        },
+        &remote_project,
+        DshClientConfig::default(),
+        UNIX_EPOCH,
+    )
+    .expect("seed Host config");
+    let seed_session =
+        metis::session_transport::LocalSession::start(&DshSupervisor::system(), &seed_config)
+            .expect("start Host");
+    let seeded_session_id = seed_session
+        .session_id()
+        .expect("seeded session id")
+        .to_owned();
+    let seeded_workspace_id = seed_session
+        .project()
+        .expect("seeded project")
+        .project_id
+        .clone();
+
+    // 2. Write a lightweight executable fake `ssh` shim backed by Node.js that:
+    //    - In probe mode: executes the remote `sh -c ...` command with stdin
+    //      forwarded so the stdin-fed `remote_home` path is exercised end-to-end.
+    //    - In tunnel mode (`-L 127.0.0.1:<local>:127.0.0.1:<remote>`): opens a
+    //      loopback TCP forwarder until killed.
+    let fake_ssh_js = directory.path.join("fake-ssh.mjs");
+    let fake_ssh = directory.path.join("fake-ssh.sh");
+    let connection_json_path = remote_state_root.join("host").join("connection.json");
+    let script = "\
+import { spawnSync } from 'node:child_process';
+import net from 'node:net';
+const args = process.argv.slice(2);
+const forwardIndex = args.indexOf('-L');
+if (forwardIndex >= 0) {
+  const spec = args[forwardIndex + 1];
+  const parts = spec.split(':');
+  const localPort = Number(parts[1]);
+  const remotePort = Number(parts[3]);
+  const server = net.createServer((client) => {
+    const upstream = net.connect({ host: '127.0.0.1', port: remotePort });
+    client.pipe(upstream);
+    upstream.pipe(client);
+    client.on('error', () => upstream.destroy());
+    upstream.on('error', () => client.destroy());
+  });
+  server.listen(localPort, '127.0.0.1');
+  process.on('SIGTERM', () => process.exit(0));
+  process.on('SIGINT', () => process.exit(0));
+} else {
+  const sepIndex = args.indexOf('--');
+  const remoteCmd = sepIndex >= 0 ? args[sepIndex + 2] : args.at(-1);
+  const result = spawnSync('sh', ['-c', remoteCmd ?? ''], { stdio: 'inherit' });
+  process.exit(result.status ?? 1);
+}
+";
+    fs::write(&fake_ssh_js, script).expect("write fake ssh js");
+    fs::write(
+        &fake_ssh,
+        format!(
+            "#!/bin/sh\nexec '{}' '{}' \"$@\"\n",
+            layout.node_executable.display(),
+            fake_ssh_js.display()
+        ),
+    )
+    .expect("write fake ssh wrapper");
+    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake ssh wrapper");
+
+    // 3. Seed isolated remote restore state keyed by `remote_ssh.host_id()`
+    //    (and verify local `workbench-state.json` stays untouched).
+    let remote_target = "dev@linux";
+    let remote_ssh = RemoteSshConfig::new(
+        remote_target,
+        Some(remote_state_root.to_string_lossy().into_owned()),
+    )
+    .expect("valid RemoteSshConfig")
+    .with_ssh_binary(fake_ssh)
+    .with_connect_timeout(WAIT);
+    let remote_host_id = remote_ssh.host_id();
+    let clock = Rc::new(|| UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    let remote_store = RestoreStateStore::for_host(&local_state_root, &remote_host_id, clock);
+    remote_store
+        .save(&WorkbenchRestoreState {
+            selected_session_id: Some(seeded_session_id.clone()),
+            selected_workspace_root: Some(remote_project.to_string_lossy().into_owned()),
+            attached_session_ids: vec![seeded_session_id.clone()],
+            ..WorkbenchRestoreState::default()
+        })
+        .expect("seed remote restore state");
+    let local_restore_path = restore_state_path_for_host(&local_state_root, LOCAL_HOST_ID);
+    assert!(!local_restore_path.exists());
+
+    // 4. Cold-start Workbench in remote mode with `project_path: None` (zero initial project).
+    let remote_config = LocalSessionConfig::remote(
+        remote_ssh,
+        None,
+        local_state_root.clone(),
+        DshClientConfig::default(),
+        UNIX_EPOCH,
+    );
+
+    let (handle, view) = open_cold_start(cx, remote_config);
+    let mut cx = visual(handle, cx);
+
+    // Wait for remote Host connection first so any SSH or catalog issue fails clearly.
+    wait_for(
+        &mut cx,
+        "remote zero-project cold-start connects to remote Host",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                assert!(
+                    !view
+                        .host_access
+                        .as_ref()
+                        .is_some_and(HostAccessState::is_offline),
+                    "remote cold-start went offline: access={:?} notice={:?}",
+                    view.host_access,
+                    view.status_notice
+                );
+                view.host_access == Some(HostAccessState::ConnectedRemote(remote_target.to_owned()))
+                    && view
+                        .host
+                        .as_ref()
+                        .is_some_and(|host| host.local.project().is_none())
+            })
+        },
+    );
+
+    // Wait for catalog-driven startup restore of the saved remote session.
+    wait_for(
+        &mut cx,
+        "remote zero-project cold-start attaches catalog and restores saved session",
+        |cx| {
+            view.read_with(cx, |view, _| {
+                view.current_projection().is_some_and(|session| {
+                    session.key.session_id == seeded_session_id
+                        && session.key.worktree.project.host_id == remote_host_id
+                        && session.connection == ConnectionState::Online
+                })
+            })
+        },
+    );
+
+    render(&mut cx);
+    assert_host_access(
+        &view,
+        &mut cx,
+        HostAccessState::ConnectedRemote(remote_target.to_owned()),
+        "Connected · Remote: dev@linux",
+    );
+
+    view.read_with(&cx, |view, cx| {
+        assert_eq!(view.host_id(), remote_host_id);
+        let tree = view.navigation.read(cx).tree_state(cx);
+        let tree_read = tree.read(cx);
+        assert!(
+            tree_read
+                .index_of(&SharedString::from(logical_id("host", &[&remote_host_id])))
+                .is_some(),
+            "remote host node must be present in sidebar"
+        );
+        assert!(
+            tree_read
+                .index_of(&SharedString::from(logical_id(
+                    "project",
+                    &[&remote_host_id, &seeded_workspace_id]
+                )))
+                .is_some(),
+            "remote workspace node must be keyed by remote host_id"
+        );
+        assert!(
+            tree_read
+                .index_of(&SharedString::from(logical_id("host", &["local"])))
+                .is_none(),
+            "sidebar must not contain a `local` host node in remote mode"
+        );
+    });
+    assert!(
+        !local_restore_path.exists(),
+        "remote session must never write to local workbench-state.json"
+    );
+
+    // Close the Workbench window and tear down its remote tunnel + background
+    // sync workers before stopping `seed_session`; stopping the seeded Host
+    // first lets still-live catalog/work workers observe the disconnect and
+    // burn sequential `WAIT` (30s) remote rediscovery timeouts during teardown.
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(
+        view.read_with(&*cx, |view, _| view.host.is_none()),
+        "closing the Workbench window must release its remote Host handle"
+    );
+    drop(view);
+    assert!(
+        connection_json_path.is_file(),
+        "closing a remote Workbench window must not stop the remote Host"
+    );
+
+    drop(seed_session);
 }

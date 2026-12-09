@@ -360,7 +360,10 @@ export type WorkArtifactResponse =
     readonly artifact: ArtifactRecord;
     readonly contentBase64: string;
   }
-  | { readonly action: "list"; readonly artifacts: readonly ArtifactRecord[] };
+  | {
+    readonly action: "list";
+    readonly artifacts: readonly ArtifactRecord[];
+  };
 
 export interface WorkFollowRequest extends WorkSpaceSelector {
   readonly afterSeq?: number;
@@ -368,7 +371,8 @@ export interface WorkFollowRequest extends WorkSpaceSelector {
 
 // Compile-time check: every WorkErrorCode in work-core is registered on RemoteErrorDetailsMap.
 type _AssertAllWorkErrorsRegistered = WorkErrorCode extends
-  keyof import("@deepseek-ai/dsh-typert-protocol").RemoteErrorDetailsMap ? true : never;
+  keyof import("@deepseek-ai/dsh-typert-protocol").RemoteErrorDetailsMap ? true
+  : never;
 const _ALL_WORK_ERRORS_REGISTERED: _AssertAllWorkErrorsRegistered = true;
 void _ALL_WORK_ERRORS_REGISTERED;
 
@@ -421,10 +425,7 @@ function requireObject(value: unknown, label: string): Record<string, unknown> {
   return value;
 }
 
-function normalizeNonEmptyString(
-  value: unknown,
-  field: string,
-): string {
+function normalizeNonEmptyString(value: unknown, field: string): string {
   if (typeof value !== "string") {
     invalid(`${field} must be a non-empty string`);
   }
@@ -565,9 +566,7 @@ function fail(error: unknown): never {
 }
 
 function resolveStateRoot(config?: WorkServiceConfig): string {
-  const fromConfig = typeof config?.stateRoot === "string"
-    ? config.stateRoot.trim()
-    : "";
+  const fromConfig = typeof config?.stateRoot === "string" ? config.stateRoot.trim() : "";
   if (fromConfig.length > 0) {
     return fromConfig;
   }
@@ -618,7 +617,12 @@ export async function resolveContainedArtifactFilePath(
     throw new WorkError(
       "work/invalid-input",
       `${field} "${rawFilePath}" must stay within space root "${canonicalRoot}"`,
-      { field, itemId: item.id, spaceId: space.id, filePath: rawFilePath },
+      {
+        field,
+        itemId: item.id,
+        spaceId: space.id,
+        filePath: rawFilePath,
+      },
     );
   }
   let canonicalCandidate: string;
@@ -633,7 +637,12 @@ export async function resolveContainedArtifactFilePath(
         throw new WorkError(
           "work/invalid-input",
           `${field} "${rawFilePath}" must stay within space root "${canonicalRoot}"`,
-          { field, itemId: item.id, spaceId: space.id, filePath: rawFilePath },
+          {
+            field,
+            itemId: item.id,
+            spaceId: space.id,
+            filePath: rawFilePath,
+          },
         );
       }
       throw new WorkError(
@@ -646,7 +655,12 @@ export async function resolveContainedArtifactFilePath(
     throw new WorkError(
       "work/invalid-input",
       `${field} "${rawFilePath}" cannot be resolved: ${error instanceof Error ? error.message : String(error)}`,
-      { field, itemId: item.id, spaceId: space.id, filePath: rawFilePath },
+      {
+        field,
+        itemId: item.id,
+        spaceId: space.id,
+        filePath: rawFilePath,
+      },
       error instanceof Error ? { cause: error } : undefined,
     );
   }
@@ -654,7 +668,12 @@ export async function resolveContainedArtifactFilePath(
     throw new WorkError(
       "work/invalid-input",
       `${field} "${rawFilePath}" resolves outside space root "${canonicalRoot}"`,
-      { field, itemId: item.id, spaceId: space.id, filePath: rawFilePath },
+      {
+        field,
+        itemId: item.id,
+        spaceId: space.id,
+        filePath: rawFilePath,
+      },
     );
   }
   return canonicalCandidate;
@@ -738,15 +757,24 @@ export class WorkService extends TypertRemoteService {
       store: this.store,
       artifacts: this.artifactStore,
     });
-    this.ctx.effect(() => () => {
-      if (this.disposed) return;
-      this.disposed = true;
-      for (const closeStream of this.activeStreams) {
-        closeStream();
-      }
-      this.activeStreams.clear();
-      this.workEngine.close();
-    }, "metisWork:dispose");
+    // Self-heal any deliveries left in "verifying" by an unclean prior Host exit.
+    this.workEngine.recoverStaleVerifyingDeliveries();
+    this.ctx.effect(
+      () => async () => {
+        if (this.disposed) return;
+        this.disposed = true;
+        for (const closeStream of this.activeStreams) {
+          closeStream();
+        }
+        this.activeStreams.clear();
+        await this.workEngine.shutdown();
+      },
+      "metisWork:dispose",
+    );
+  }
+
+  get stateRootPath(): string {
+    return this.stateRoot;
   }
 
   get engine(): WorkEngine {
@@ -778,11 +806,20 @@ export class WorkService extends TypertRemoteService {
     return this.principal();
   }
 
-  private validateSpaceSelector(raw: unknown, label: string): WorkSpaceSelector {
+  private validateSpaceSelector(
+    raw: unknown,
+    label: string,
+  ): WorkSpaceSelector {
     if (raw === undefined) return {};
     const obj = requireObject(raw, label);
-    const spaceId = normalizeOptionalString(obj.spaceId, `${label}.spaceId`);
-    const projectId = normalizeOptionalString(obj.projectId, `${label}.projectId`);
+    const spaceId = normalizeOptionalString(
+      obj.spaceId,
+      `${label}.spaceId`,
+    );
+    const projectId = normalizeOptionalString(
+      obj.projectId,
+      `${label}.projectId`,
+    );
     const cwd = normalizeOptionalString(obj.cwd, `${label}.cwd`);
     const global = normalizeOptionalBoolean(obj.global, `${label}.global`);
     const name = normalizeOptionalString(obj.name, `${label}.name`);
@@ -831,7 +868,9 @@ export class WorkService extends TypertRemoteService {
     }
 
     if (selector.cwd !== undefined) {
-      const input: { path: string; name?: string } = { path: selector.cwd };
+      const input: { path: string; name?: string } = {
+        path: selector.cwd,
+      };
       if (selector.name !== undefined) input.name = selector.name;
       return await this.workEngine.resolveSpace(input);
     }
@@ -870,7 +909,10 @@ export class WorkService extends TypertRemoteService {
       if (action === "get") {
         const spaceId = selector.spaceId
           ?? normalizeNonEmptyString(obj.spaceId, "work/space.spaceId");
-        return { action: "get", space: this.workEngine.getSpace(spaceId) };
+        return {
+          action: "get",
+          space: this.workEngine.getSpace(spaceId),
+        };
       }
       if (action === "resolve") {
         const space = await this.resolveSpaceFromSelector(selector);
@@ -899,7 +941,10 @@ export class WorkService extends TypertRemoteService {
       }
       return {
         ...overview,
-        recentDone: this.workEngine.listRecentDone(space.id, recentDoneLimit),
+        recentDone: this.workEngine.listRecentDone(
+          space.id,
+          recentDoneLimit,
+        ),
       };
     } catch (error: unknown) {
       fail(error);
@@ -910,7 +955,10 @@ export class WorkService extends TypertRemoteService {
   async list(request?: WorkListRequest): Promise<ItemView[]> {
     const obj = request === undefined ? {} : requireObject(request, "work/list");
     const selector = this.validateSpaceSelector(obj, "work/list");
-    const states = normalizeOptionalItemStates(obj.states, "work/list.states");
+    const states = normalizeOptionalItemStates(
+      obj.states,
+      "work/list.states",
+    );
     const includeDone = normalizeOptionalBoolean(
       obj.includeDone,
       "work/list.includeDone",
@@ -919,13 +967,22 @@ export class WorkService extends TypertRemoteService {
       obj.includeArchived,
       "work/list.includeArchived",
     );
-    const parentId = normalizeNullableString(obj.parentId, "work/list.parentId");
-    const batchId = normalizeNullableString(obj.batchId, "work/list.batchId");
+    const parentId = normalizeNullableString(
+      obj.parentId,
+      "work/list.parentId",
+    );
+    const batchId = normalizeNullableString(
+      obj.batchId,
+      "work/list.batchId",
+    );
     const kind = normalizeOptionalString(obj.kind, "work/list.kind");
     if (kind !== undefined && !VALID_ITEM_KINDS.has(kind)) {
       invalid(`work/list.kind must be "goal" or "task"`);
     }
-    const limit = normalizeOptionalPositiveInt(obj.limit, "work/list.limit");
+    const limit = normalizeOptionalPositiveInt(
+      obj.limit,
+      "work/list.limit",
+    );
 
     try {
       const spaceId = await this.resolveOptionalSpaceId(selector);
@@ -933,7 +990,9 @@ export class WorkService extends TypertRemoteService {
       if (spaceId !== undefined) filter.spaceId = spaceId;
       if (states !== undefined) filter.states = states;
       if (includeDone !== undefined) filter.includeDone = includeDone;
-      if (includeArchived !== undefined) filter.includeArchived = includeArchived;
+      if (includeArchived !== undefined) {
+        filter.includeArchived = includeArchived;
+      }
       if (parentId !== undefined) filter.parentId = parentId;
       if (batchId !== undefined) filter.batchId = batchId;
       if (kind !== undefined) filter.kind = kind as ItemKind;
@@ -969,28 +1028,48 @@ export class WorkService extends TypertRemoteService {
     if (kind !== undefined && !VALID_ITEM_KINDS.has(kind)) {
       invalid(`work/add.kind must be "goal" or "task"`);
     }
-    const parentId = normalizeNullableString(obj.parentId, "work/add.parentId");
-    const batchId = normalizeNullableString(obj.batchId, "work/add.batchId");
+    const parentId = normalizeNullableString(
+      obj.parentId,
+      "work/add.parentId",
+    );
+    const batchId = normalizeNullableString(
+      obj.batchId,
+      "work/add.batchId",
+    );
     const why = normalizeOptionalString(obj.why, "work/add.why");
     const goal = normalizeOptionalString(obj.goal, "work/add.goal");
     const reviewPolicy = normalizeOptionalString(
       obj.reviewPolicy,
       "work/add.reviewPolicy",
     );
-    const priority = normalizeOptionalString(obj.priority, "work/add.priority");
+    const priority = normalizeOptionalString(
+      obj.priority,
+      "work/add.priority",
+    );
     const createdBy = normalizeOptionalString(
       obj.createdBy,
       "work/add.createdBy",
     );
     const actor = normalizeOptionalString(obj.actor, "work/add.actor");
-    const approve = normalizeOptionalBoolean(obj.approve, "work/add.approve");
-    const inScope = normalizeOptionalBoolean(obj.inScope, "work/add.inScope");
+    const approve = normalizeOptionalBoolean(
+      obj.approve,
+      "work/add.approve",
+    );
+    const inScope = normalizeOptionalBoolean(
+      obj.inScope,
+      "work/add.inScope",
+    );
     const initialState = normalizeOptionalString(
       obj.initialState,
       "work/add.initialState",
     );
-    if (initialState !== undefined && !VALID_ITEM_STATES.has(initialState)) {
-      invalid(`work/add.initialState "${initialState}" is not a valid state`);
+    if (
+      initialState !== undefined
+      && !VALID_ITEM_STATES.has(initialState)
+    ) {
+      invalid(
+        `work/add.initialState "${initialState}" is not a valid state`,
+      );
     }
     if (
       initialState !== undefined
@@ -1041,7 +1120,9 @@ export class WorkService extends TypertRemoteService {
       }
       if (obj.refs !== undefined) input.refs = obj.refs as ItemRef[];
       if (tags !== undefined) input.tags = tags;
-      if (priority !== undefined) input.priority = priority as ItemPriority;
+      if (priority !== undefined) {
+        input.priority = priority as ItemPriority;
+      }
       if (obj.verification !== undefined) {
         input.verification = obj.verification as unknown as VerificationSpec;
       }
@@ -1069,7 +1150,9 @@ export class WorkService extends TypertRemoteService {
       patch.title = normalizeNonEmptyString(obj.title, "work/edit.title");
     }
     if (obj.why !== undefined) {
-      if (typeof obj.why !== "string") invalid("work/edit.why must be a string");
+      if (typeof obj.why !== "string") {
+        invalid("work/edit.why must be a string");
+      }
       patch.why = obj.why;
     }
     if (obj.goal !== undefined) {
@@ -1085,7 +1168,9 @@ export class WorkService extends TypertRemoteService {
       ) as ReviewPolicy;
     }
     if (obj.refs !== undefined) {
-      if (!Array.isArray(obj.refs)) invalid("work/edit.refs must be an array");
+      if (!Array.isArray(obj.refs)) {
+        invalid("work/edit.refs must be an array");
+      }
       patch.refs = obj.refs as ItemRef[];
     }
     if (obj.tags !== undefined) {
@@ -1120,16 +1205,12 @@ export class WorkService extends TypertRemoteService {
       ) ?? [];
     }
     if (obj.batchId !== undefined) {
-      patch.batchId = normalizeNullableString(
-        obj.batchId,
-        "work/edit.batchId",
-      ) ?? null;
+      patch.batchId = normalizeNullableString(obj.batchId, "work/edit.batchId")
+        ?? null;
     }
     if (obj.parentId !== undefined) {
-      patch.parentId = normalizeNullableString(
-        obj.parentId,
-        "work/edit.parentId",
-      ) ?? null;
+      patch.parentId = normalizeNullableString(obj.parentId, "work/edit.parentId")
+        ?? null;
     }
 
     try {
@@ -1143,8 +1224,14 @@ export class WorkService extends TypertRemoteService {
   approve(request: WorkApproveRequest): WorkItem {
     this.requireOwner("work/approve");
     const obj = requireObject(request, "work/approve");
-    const itemId = normalizeNonEmptyString(obj.itemId, "work/approve.itemId");
-    const reason = normalizeOptionalString(obj.reason, "work/approve.reason");
+    const itemId = normalizeNonEmptyString(
+      obj.itemId,
+      "work/approve.itemId",
+    );
+    const reason = normalizeOptionalString(
+      obj.reason,
+      "work/approve.reason",
+    );
     try {
       return this.workEngine.decideItem(itemId, "approve", {
         principal: this.principal(),
@@ -1191,20 +1278,32 @@ export class WorkService extends TypertRemoteService {
   decide(request: WorkDecideRequest): WorkItem {
     this.requireOwner("work/decide");
     const obj = requireObject(request, "work/decide");
-    const itemId = normalizeNonEmptyString(obj.itemId, "work/decide.itemId");
+    const itemId = normalizeNonEmptyString(
+      obj.itemId,
+      "work/decide.itemId",
+    );
     const decision = normalizeNonEmptyString(
       obj.decision,
       "work/decide.decision",
     );
     if (!VALID_ITEM_DECISIONS.has(decision)) {
-      invalid(`work/decide.decision must be "approve", "defer", or "drop"`);
+      invalid(
+        `work/decide.decision must be "approve", "defer", or "drop"`,
+      );
     }
-    const reason = normalizeOptionalString(obj.reason, "work/decide.reason");
+    const reason = normalizeOptionalString(
+      obj.reason,
+      "work/decide.reason",
+    );
     try {
-      return this.workEngine.decideItem(itemId, decision as ItemDecision, {
-        principal: this.principal(),
-        ...(reason === undefined ? {} : { reason }),
-      });
+      return this.workEngine.decideItem(
+        itemId,
+        decision as ItemDecision,
+        {
+          principal: this.principal(),
+          ...(reason === undefined ? {} : { reason }),
+        },
+      );
     } catch (error: unknown) {
       fail(error);
     }
@@ -1214,7 +1313,10 @@ export class WorkService extends TypertRemoteService {
   delete(request: WorkDeleteRequest): DeleteItemResult {
     this.requireOwner("work/delete");
     const obj = requireObject(request, "work/delete");
-    const itemId = normalizeNonEmptyString(obj.itemId, "work/delete.itemId");
+    const itemId = normalizeNonEmptyString(
+      obj.itemId,
+      "work/delete.itemId",
+    );
     try {
       return this.workEngine.deleteItem(itemId, {
         principal: this.principal(),
@@ -1228,8 +1330,14 @@ export class WorkService extends TypertRemoteService {
   reopen(request: WorkReopenRequest): WorkItem {
     this.requireOwner("work/reopen");
     const obj = requireObject(request, "work/reopen");
-    const itemId = normalizeNonEmptyString(obj.itemId, "work/reopen.itemId");
-    const reason = normalizeNonEmptyString(obj.reason, "work/reopen.reason");
+    const itemId = normalizeNonEmptyString(
+      obj.itemId,
+      "work/reopen.itemId",
+    );
+    const reason = normalizeNonEmptyString(
+      obj.reason,
+      "work/reopen.reason",
+    );
     const actor = normalizeOptionalString(obj.actor, "work/reopen.actor");
     try {
       return this.workEngine.reopenItem(itemId, {
@@ -1246,7 +1354,10 @@ export class WorkService extends TypertRemoteService {
   review(request: WorkReviewRequest): ReviewDeliveryResult {
     this.requireOwner("work/review");
     const obj = requireObject(request, "work/review");
-    const itemId = normalizeNonEmptyString(obj.itemId, "work/review.itemId");
+    const itemId = normalizeNonEmptyString(
+      obj.itemId,
+      "work/review.itemId",
+    );
     const rawDecision = normalizeNonEmptyString(
       obj.decision,
       "work/review.decision",
@@ -1254,7 +1365,10 @@ export class WorkService extends TypertRemoteService {
     let decision: DeliveryReviewDecision;
     if (rawDecision === "approve") {
       decision = "approve";
-    } else if (rawDecision === "reject" || rawDecision === "request_changes") {
+    } else if (
+      rawDecision === "reject"
+      || rawDecision === "request_changes"
+    ) {
       decision = "reject";
     } else {
       invalid(
@@ -1292,7 +1406,10 @@ export class WorkService extends TypertRemoteService {
       obj.sessionId,
       "work/start.sessionId",
     );
-    const ttlMs = normalizeOptionalPositiveInt(obj.ttlMs, "work/start.ttlMs");
+    const ttlMs = normalizeOptionalPositiveInt(
+      obj.ttlMs,
+      "work/start.ttlMs",
+    );
     const force = normalizeOptionalBoolean(obj.force, "work/start.force");
     if (force === true) {
       this.requireOwner("work/start:force");
@@ -1312,7 +1429,10 @@ export class WorkService extends TypertRemoteService {
   @Remote
   heartbeat(request: WorkHeartbeatRequest): WorkItem {
     const obj = requireObject(request, "work/heartbeat");
-    const itemId = normalizeNonEmptyString(obj.itemId, "work/heartbeat.itemId");
+    const itemId = normalizeNonEmptyString(
+      obj.itemId,
+      "work/heartbeat.itemId",
+    );
     const actor = normalizeOptionalString(obj.actor, "work/heartbeat.actor")
       ?? this.defaultActor();
     const sessionId = normalizeNullableString(
@@ -1337,7 +1457,10 @@ export class WorkService extends TypertRemoteService {
   @Remote
   release(request: WorkReleaseRequest): WorkItem {
     const obj = requireObject(request, "work/release");
-    const itemId = normalizeNonEmptyString(obj.itemId, "work/release.itemId");
+    const itemId = normalizeNonEmptyString(
+      obj.itemId,
+      "work/release.itemId",
+    );
     const actor = normalizeOptionalString(obj.actor, "work/release.actor");
     const force = normalizeOptionalBoolean(obj.force, "work/release.force");
     if (force === true) {
@@ -1346,7 +1469,9 @@ export class WorkService extends TypertRemoteService {
     const effectiveActor = force === true ? actor : (actor ?? this.defaultActor());
     try {
       return this.workEngine.releaseItem(itemId, {
-        ...(effectiveActor === undefined ? {} : { actor: effectiveActor }),
+        ...(effectiveActor === undefined
+          ? {}
+          : { actor: effectiveActor }),
         ...(force === undefined ? {} : { force }),
       });
     } catch (error: unknown) {
@@ -1357,7 +1482,10 @@ export class WorkService extends TypertRemoteService {
   @Remote
   handoff(request: WorkHandoffRequest): HandoffEntry {
     const obj = requireObject(request, "work/handoff");
-    const itemId = normalizeNonEmptyString(obj.itemId, "work/handoff.itemId");
+    const itemId = normalizeNonEmptyString(
+      obj.itemId,
+      "work/handoff.itemId",
+    );
     const kind = (normalizeOptionalString(obj.kind, "work/handoff.kind")
       ?? "handoff") as HandoffKind;
     const actor = normalizeOptionalString(obj.actor, "work/handoff.actor")
@@ -1427,7 +1555,10 @@ export class WorkService extends TypertRemoteService {
   plan(request: WorkPlanRequest): WorkItem {
     const obj = requireObject(request, "work/plan");
     const itemId = normalizeNonEmptyString(obj.itemId, "work/plan.itemId");
-    const summary = normalizeNonEmptyString(obj.summary, "work/plan.summary");
+    const summary = normalizeNonEmptyString(
+      obj.summary,
+      "work/plan.summary",
+    );
     if (!Array.isArray(obj.steps)) {
       invalid("work/plan.steps must be an array");
     }
@@ -1445,10 +1576,8 @@ export class WorkService extends TypertRemoteService {
     if (obj.verification !== undefined && !isRecord(obj.verification)) {
       invalid("work/plan.verification must be an object");
     }
-    const updatedBy = normalizeOptionalString(
-      obj.updatedBy,
-      "work/plan.updatedBy",
-    ) ?? this.defaultActor();
+    const updatedBy = normalizeOptionalString(obj.updatedBy, "work/plan.updatedBy")
+      ?? this.defaultActor();
 
     try {
       return this.workEngine.updatePlan(itemId, {
@@ -1461,7 +1590,9 @@ export class WorkService extends TypertRemoteService {
           : { estimatedSize: estimatedSize as EstimatedSize }),
         ...(obj.verification === undefined
           ? {}
-          : { verification: obj.verification as unknown as VerificationSpec }),
+          : {
+            verification: obj.verification as unknown as VerificationSpec,
+          }),
       });
     } catch (error: unknown) {
       fail(error);
@@ -1474,7 +1605,10 @@ export class WorkService extends TypertRemoteService {
     signal: AbortSignal,
   ): Promise<DeliverItemResult> {
     const obj = requireObject(request, "work/deliver");
-    const itemId = normalizeNonEmptyString(obj.itemId, "work/deliver.itemId");
+    const itemId = normalizeNonEmptyString(
+      obj.itemId,
+      "work/deliver.itemId",
+    );
     const actor = normalizeOptionalString(obj.actor, "work/deliver.actor")
       ?? this.defaultActor();
     const sessionId = normalizeNullableString(
@@ -1497,7 +1631,10 @@ export class WorkService extends TypertRemoteService {
         invalid("work/deliver.artifacts must be an array");
       }
       artifacts = obj.artifacts.map((entry, index) => {
-        const art = requireObject(entry, `work/deliver.artifacts[${index}]`);
+        const art = requireObject(
+          entry,
+          `work/deliver.artifacts[${index}]`,
+        );
         const name = normalizeNonEmptyString(
           art.name,
           `work/deliver.artifacts[${index}].name`,
@@ -1527,7 +1664,9 @@ export class WorkService extends TypertRemoteService {
           );
         } else if (hasContent) {
           if (typeof art.content !== "string") {
-            invalid(`work/deliver.artifacts[${index}].content must be a string`);
+            invalid(
+              `work/deliver.artifacts[${index}].content must be a string`,
+            );
           }
           mapped.content = art.content;
         }
@@ -1543,7 +1682,10 @@ export class WorkService extends TypertRemoteService {
     }
 
     try {
-      if (artifacts !== undefined && artifacts.some((art) => art.filePath !== undefined)) {
+      if (
+        artifacts !== undefined
+        && artifacts.some((art) => art.filePath !== undefined)
+      ) {
         const item = this.workEngine.getItem(itemId);
         if (item === null) {
           throw new WorkError(
@@ -1614,9 +1756,15 @@ export class WorkService extends TypertRemoteService {
       switch (action) {
         case "create": {
           this.requireOwner("work/batch:create");
-          const selector = this.validateSpaceSelector(obj, "work/batch");
+          const selector = this.validateSpaceSelector(
+            obj,
+            "work/batch",
+          );
           const space = await this.resolveSpaceFromSelector(selector);
-          const title = normalizeNonEmptyString(obj.title, "work/batch.title");
+          const title = normalizeNonEmptyString(
+            obj.title,
+            "work/batch.title",
+          );
           const rationale = normalizeOptionalString(
             obj.rationale,
             "work/batch.rationale",
@@ -1638,7 +1786,9 @@ export class WorkService extends TypertRemoteService {
             title,
             principal: this.principal(),
             ...(rationale === undefined ? {} : { rationale }),
-            ...(sharedApproach === undefined ? {} : { sharedApproach }),
+            ...(sharedApproach === undefined
+              ? {}
+              : { sharedApproach }),
             ...(itemIds === undefined ? {} : { itemIds }),
             ...(createdBy === undefined ? {} : { createdBy }),
           });
@@ -1646,9 +1796,15 @@ export class WorkService extends TypertRemoteService {
         }
 
         case "suggest": {
-          const selector = this.validateSpaceSelector(obj, "work/batch");
+          const selector = this.validateSpaceSelector(
+            obj,
+            "work/batch",
+          );
           const space = await this.resolveSpaceFromSelector(selector);
-          const title = normalizeNonEmptyString(obj.title, "work/batch.title");
+          const title = normalizeNonEmptyString(
+            obj.title,
+            "work/batch.title",
+          );
           const rationale = normalizeOptionalString(
             obj.rationale,
             "work/batch.rationale",
@@ -1713,7 +1869,9 @@ export class WorkService extends TypertRemoteService {
             "work/batch.batchId",
           );
           if (batchId === undefined) {
-            invalid("work/batch assign requires batchId (string or null)");
+            invalid(
+              "work/batch assign requires batchId (string or null)",
+            );
           }
           const itemIds = normalizeOptionalStringArray(
             obj.itemIds,
@@ -1727,13 +1885,19 @@ export class WorkService extends TypertRemoteService {
         }
 
         case "list": {
-          const selector = this.validateSpaceSelector(obj, "work/batch");
+          const selector = this.validateSpaceSelector(
+            obj,
+            "work/batch",
+          );
           const spaceId = await this.resolveOptionalSpaceId(selector);
           const states = normalizeOptionalBatchStates(
             obj.states,
             "work/batch.states",
           );
-          const batches = this.workEngine.listBatches(spaceId, states);
+          const batches = this.workEngine.listBatches(
+            spaceId,
+            states,
+          );
           return { action: "list", batches };
         }
 
@@ -1742,7 +1906,10 @@ export class WorkService extends TypertRemoteService {
             obj.batchId,
             "work/batch.batchId",
           );
-          return { action: "get", batch: this.workEngine.getBatch(batchId) };
+          return {
+            action: "get",
+            batch: this.workEngine.getBatch(batchId),
+          };
         }
 
         default:
@@ -1757,7 +1924,10 @@ export class WorkService extends TypertRemoteService {
   async search(request: WorkSearchRequest): Promise<SearchHit[]> {
     const obj = requireObject(request, "work/search");
     const selector = this.validateSpaceSelector(obj, "work/search");
-    const queryText = normalizeNonEmptyString(obj.query, "work/search.query");
+    const queryText = normalizeNonEmptyString(
+      obj.query,
+      "work/search.query",
+    );
     const states = normalizeOptionalItemStates(
       obj.states,
       "work/search.states",
@@ -1771,7 +1941,10 @@ export class WorkService extends TypertRemoteService {
       obj.createdBefore,
       "work/search.createdBefore",
     );
-    const limit = normalizeOptionalPositiveInt(obj.limit, "work/search.limit");
+    const limit = normalizeOptionalPositiveInt(
+      obj.limit,
+      "work/search.limit",
+    );
 
     try {
       const spaceId = await this.resolveOptionalSpaceId(selector);
@@ -1780,7 +1953,9 @@ export class WorkService extends TypertRemoteService {
       if (states !== undefined) query.states = states;
       if (tags !== undefined) query.tags = tags;
       if (createdAfter !== undefined) query.createdAfter = createdAfter;
-      if (createdBefore !== undefined) query.createdBefore = createdBefore;
+      if (createdBefore !== undefined) {
+        query.createdBefore = createdBefore;
+      }
       if (limit !== undefined) query.limit = limit;
       return this.workEngine.search(query);
     } catch (error: unknown) {
@@ -1792,10 +1967,7 @@ export class WorkService extends TypertRemoteService {
   async export(request?: WorkExportRequest): Promise<WorkExportResponse> {
     const obj = request === undefined ? {} : requireObject(request, "work/export");
     const selector = this.validateSpaceSelector(obj, "work/export");
-    const rawFormat = normalizeOptionalString(
-      obj.format,
-      "work/export.format",
-    ) ?? "json";
+    const rawFormat = normalizeOptionalString(obj.format, "work/export.format") ?? "json";
     if (rawFormat !== "json" && rawFormat !== "markdown") {
       invalid(`work/export.format must be "json" or "markdown"`);
     }
@@ -1811,9 +1983,14 @@ export class WorkService extends TypertRemoteService {
   }
 
   @Remote
-  async artifact(request: WorkArtifactRequest): Promise<WorkArtifactResponse> {
+  async artifact(
+    request: WorkArtifactRequest,
+  ): Promise<WorkArtifactResponse> {
     const obj = requireObject(request, "work/artifact");
-    const action = normalizeNonEmptyString(obj.action, "work/artifact.action");
+    const action = normalizeNonEmptyString(
+      obj.action,
+      "work/artifact.action",
+    );
 
     try {
       switch (action) {
@@ -1845,7 +2022,10 @@ export class WorkService extends TypertRemoteService {
               );
             }
           }
-          const name = normalizeNonEmptyString(obj.name, "work/artifact.name");
+          const name = normalizeNonEmptyString(
+            obj.name,
+            "work/artifact.name",
+          );
           const filePath = normalizeOptionalString(
             obj.filePath,
             "work/artifact.filePath",
@@ -1892,7 +2072,9 @@ export class WorkService extends TypertRemoteService {
               )
               : typeof obj.contentText === "string"
               ? Buffer.from(obj.contentText, "utf8")
-              : invalid("work/artifact.contentText must be a string");
+              : invalid(
+                "work/artifact.contentText must be a string",
+              );
             record = await this.artifactStore.putFromBuffer({
               id: artifactId,
               itemId,
@@ -1912,9 +2094,7 @@ export class WorkService extends TypertRemoteService {
             obj.artifactId,
             "work/artifact.artifactId",
           );
-          const { record, content } = await this.workEngine.readArtifact(
-            artifactId,
-          );
+          const { record, content } = await this.workEngine.readArtifact(artifactId);
           return {
             action: "read",
             artifact: record,
@@ -1931,7 +2111,10 @@ export class WorkService extends TypertRemoteService {
             obj.deliveryId,
             "work/artifact.deliveryId",
           );
-          if (itemId !== undefined && this.workEngine.getItem(itemId) === null) {
+          if (
+            itemId !== undefined
+            && this.workEngine.getItem(itemId) === null
+          ) {
             throw new WorkError(
               "work/not-found",
               `Work item "${itemId}" not found`,
@@ -1993,7 +2176,10 @@ export class WorkService extends TypertRemoteService {
     // Subscribe before replaying persisted events so nothing committed between
     // the SQLite query and live subscription can be missed; deduplicate via seq.
     const unsubscribe = this.workEngine.onChange((event) => {
-      if (filterSpaceId !== undefined && event.spaceId !== filterSpaceId) {
+      if (
+        filterSpaceId !== undefined
+        && event.spaceId !== filterSpaceId
+      ) {
         return;
       }
       queue.push(event);
@@ -2010,7 +2196,10 @@ export class WorkService extends TypertRemoteService {
       if (afterSeq !== undefined) {
         let backlog: WorkChangeEvent[];
         try {
-          backlog = this.workEngine.listEventsAfter(afterSeq, filterSpaceId);
+          backlog = this.workEngine.listEventsAfter(
+            afterSeq,
+            filterSpaceId,
+          );
         } catch (error: unknown) {
           fail(error);
         }

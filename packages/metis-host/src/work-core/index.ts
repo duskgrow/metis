@@ -79,7 +79,7 @@ export {
   isTransitionAllowed,
   resolveChildTaskInitialState,
 } from "./rules.js";
-export { SqliteWorkStore } from "./sqlite-store.js";
+export { SCHEMA_VERSION, SqliteWorkStore } from "./sqlite-store.js";
 export type { SqliteWorkStoreOptions } from "./sqlite-store.js";
 export type {
   ArtifactRecord,

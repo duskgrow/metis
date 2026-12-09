@@ -38,8 +38,49 @@ const HOST_LOCK_CONFLICT_EXIT_CODE: u8 = 75;
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
 struct Cli {
+    /// Attach the workbench to a remote Host over SSH (e.g. `user@host` or an SSH config alias)
+    #[arg(long, value_name = "TARGET")]
+    remote: Option<String>,
+    /// Remote `METIS_HOME` directory containing `host/connection.json` (defaults to `$HOME/.metis`)
+    #[arg(long, value_name = "PATH", requires = "remote")]
+    remote_home: Option<String>,
+    /// Initial project directory to open on the target Host
+    #[arg(long, value_name = "PATH")]
+    project: Option<String>,
     #[command(subcommand)]
     command: Option<CliCommand>,
+}
+
+#[cfg(feature = "workbench")]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct WorkbenchLaunchArgs {
+    remote: Option<String>,
+    remote_home: Option<String>,
+    project: Option<String>,
+}
+
+impl Cli {
+    fn validate_for_dispatch(&self) -> miette::Result<()> {
+        if self.command.is_some()
+            && (self.remote.is_some() || self.remote_home.is_some() || self.project.is_some())
+        {
+            return Err(miette::miette!(
+                code = "metis::cli_flag_conflict",
+                help = "omit the subcommand when launching the workbench with `--remote`, `--remote-home`, or `--project`",
+                "`--remote`, `--remote-home`, and `--project` only apply when launching the workbench"
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "workbench")]
+    fn into_workbench_args(self) -> WorkbenchLaunchArgs {
+        WorkbenchLaunchArgs {
+            remote: self.remote,
+            remote_home: self.remote_home,
+            project: self.project,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -107,6 +148,10 @@ struct WatchdogArgs {
 
 fn main() -> ExitCode {
     init_tracing();
+    #[cfg(windows)]
+    if let Ok(current_exe) = std::env::current_exe() {
+        cleanup_stale_windows_update_backups(&current_exe);
+    }
     let result = run();
     let exit_code = termination_code(&result);
     if let Err(error) = result {
@@ -119,8 +164,48 @@ fn main() -> ExitCode {
     ExitCode::from(exit_code)
 }
 
+/// Best-effort cleanup of `<exe>.old` and `<exe>.old.<suffix>` files left by
+/// Windows Rename-Aside updates once the previous process has exited.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cleanup_stale_windows_update_backups(current_exe: &Path) {
+    let Some(parent) = current_exe.parent() else {
+        return;
+    };
+    let Some(exe_name) = current_exe.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let old_exact = format!("{exe_name}.old");
+    let old_prefix_dot = format!("{old_exact}.").to_ascii_lowercase();
+
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let is_backup = name.eq_ignore_ascii_case(&old_exact)
+            || name.to_ascii_lowercase().starts_with(&old_prefix_dot);
+        if !is_backup {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        // Ignore errors such as sharing violations if an older process is still exiting.
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 fn run() -> miette::Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    cli.validate_for_dispatch()?;
+    match cli.command {
         Some(CliCommand::Host(args)) => run_host(args),
         #[cfg(target_os = "linux")]
         Some(CliCommand::Service(args)) => run_service(args),
@@ -135,7 +220,7 @@ fn run() -> miette::Result<()> {
         }
         #[cfg(feature = "design-probe")]
         Some(CliCommand::DesignProbe(args)) => design_probe::run(args),
-        None => run_entrypoint(),
+        None => run_entrypoint(cli),
     }
 }
 
@@ -155,38 +240,116 @@ fn termination_code(result: &miette::Result<()>) -> u8 {
 }
 
 #[cfg(target_os = "linux")]
+fn print_service_status(status: service::ServiceStatus) {
+    use service::HostDiscovery;
+
+    println!("unit.active={}", status.unit.active);
+    println!("unit.enabled={}", status.unit.enabled);
+    if let Some(exec_start) = status.unit.exec_start {
+        println!("unit.execStart={exec_start}");
+    }
+    let discovery = match status.host.discovery {
+        HostDiscovery::NotFound => "not-found",
+        HostDiscovery::Found => "found",
+        HostDiscovery::Invalid => "invalid",
+    };
+    println!("host.discovery={discovery}");
+    println!("host.ready={}", status.host.ready);
+    let mode = match status.host.mode {
+        Some(metis::headless::HostMode::Service) => "service",
+        Some(metis::headless::HostMode::Private) => "private",
+        None => "none",
+    };
+    println!("host.mode={mode}");
+    if let Some(version) = status.host.version {
+        println!("host.version={version}");
+    }
+    if let Some(build_id) = status.host.build_id {
+        println!("host.buildId={build_id}");
+    }
+    if let Some(pid) = status.host.pid {
+        println!("host.pid={pid}");
+    }
+    if let Some(started_at) = status.host.started_at {
+        println!("host.startedAt={started_at}");
+    }
+    if let Some(detail) = status.host.detail {
+        println!("host.detail={detail}");
+    }
+    if let Some(upgrade) = status.last_upgrade {
+        println!("upgrade.id={}", upgrade.id);
+        println!("upgrade.status={}", upgrade.status.as_str());
+        println!("upgrade.startedAt={}", upgrade.started_at);
+        if let Some(finished_at) = upgrade.finished_at {
+            println!("upgrade.finishedAt={finished_at}");
+        }
+        if let Some(from) = upgrade.from {
+            println!("upgrade.from={}", from.summary());
+        }
+        if let Some(to) = upgrade.to {
+            println!("upgrade.to={}", to.summary());
+        }
+        if let Some(backup_path) = upgrade.backup_path {
+            println!("upgrade.backupPath={}", backup_path.display());
+        }
+        if let Some(error) = upgrade.error {
+            println!("upgrade.error={error}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run_service(args: service::ServiceArgs) -> miette::Result<()> {
-    use service::{HostDiscovery, ServiceReport};
+    use service::ServiceReport;
 
     match service::run(args)? {
         ServiceReport::Installed { unit_path } => {
             println!("installed unit: {}", unit_path.display());
         }
-        ServiceReport::Status(status) => {
-            println!("unit.active={}", status.unit.active);
-            println!("unit.enabled={}", status.unit.enabled);
-            let discovery = match status.host.discovery {
-                HostDiscovery::NotFound => "not-found",
-                HostDiscovery::Found => "found",
-                HostDiscovery::Invalid => "invalid",
-            };
-            println!("host.discovery={discovery}");
-            println!("host.ready={}", status.host.ready);
-            let mode = match status.host.mode {
-                Some(metis::headless::HostMode::Service) => "service",
-                Some(metis::headless::HostMode::Private) => "private",
-                None => "none",
-            };
-            println!("host.mode={mode}");
-            if let Some(detail) = status.host.detail {
-                println!("host.detail={detail}");
-            }
-        }
+        ServiceReport::Status(status) => print_service_status(status),
         ServiceReport::Started => println!("service started"),
         ServiceReport::Stopped => println!("service stopped"),
         ServiceReport::Restarted => println!("service restarted"),
         ServiceReport::Uninstalled { unit_path } => {
             println!("uninstalled unit: {}", unit_path.display());
+        }
+        ServiceReport::UpgradeDetached {
+            upgrade_id,
+            unit_name,
+            target,
+        } => {
+            println!(
+                "upgrade detached: id={upgrade_id} unit={unit_name} target={}",
+                target.summary()
+            );
+            println!("check progress with: metis service status");
+            println!("inspect logs with: journalctl --user-unit={unit_name} -n 50 --no-pager");
+        }
+        ServiceReport::Upgraded { record } => {
+            println!(
+                "service upgraded: id={} to={}",
+                record.id,
+                record
+                    .to
+                    .as_ref()
+                    .map_or_else(|| "unknown".to_owned(), service::ReleaseRecord::summary)
+            );
+            if let Some(backup) = record.backup_path {
+                println!("ledger backup: {}", backup.display());
+            }
+        }
+        ServiceReport::RolledBack { record } => {
+            println!(
+                "service rolled back: id={} to={}",
+                record.id,
+                record
+                    .to
+                    .as_ref()
+                    .map_or_else(|| "unknown".to_owned(), service::ReleaseRecord::summary)
+            );
+            if let Some(backup) = record.backup_path {
+                println!("ledger backup: {}", backup.display());
+            }
         }
     }
     Ok(())
@@ -368,12 +531,46 @@ impl HostLayout {
 }
 
 #[cfg(feature = "workbench")]
-fn workbench_session_config() -> metis::Result<metis::session_transport::LocalSessionConfig> {
+fn workbench_session_config(
+    args: WorkbenchLaunchArgs,
+) -> miette::Result<metis::session_transport::LocalSessionConfig> {
+    let local_state_root = metis_home()?;
+    if let Some(target) = args.remote {
+        let remote = metis::remote_ssh::RemoteSshConfig::new(target, args.remote_home).map_err(
+            |error| {
+                miette::miette!(
+                    code = "metis::remote_ssh_config",
+                    help = "pass a valid SSH host or `user@host` target without leading `-` or control characters",
+                    "{error}"
+                )
+            },
+        )?;
+        return Ok(metis::session_transport::LocalSessionConfig::remote(
+            remote,
+            args.project,
+            local_state_root,
+            metis::client::DshClientConfig::default(),
+            SystemTime::now(),
+        ));
+    }
+
     let packaged = HostLayout::locate()?;
-    let project_path = std::env::current_dir().map_err(metis::Error::RuntimeLocate)?;
-    let home = metis_home()?.join(metis::headless::HOST_HOME_NAME);
-    Ok(metis::session_transport::LocalSessionConfig {
-        runtime: metis::runtime::DshRuntimeConfig {
+    let project_path = if let Some(path) = args.project {
+        Some(path)
+    } else {
+        let cwd = std::env::current_dir().map_err(metis::Error::RuntimeLocate)?;
+        let utf8 = cwd.to_str().ok_or_else(|| {
+            miette::miette!(
+                code = "metis::project_path_not_utf8",
+                help = "start Metis from a UTF-8 directory or pass `--project <PATH>`",
+                "the current working directory is not valid UTF-8"
+            )
+        })?;
+        Some(utf8.to_owned())
+    };
+    let home = local_state_root.join(metis::headless::HOST_HOME_NAME);
+    Ok(metis::session_transport::LocalSessionConfig::local(
+        metis::runtime::DshRuntimeConfig {
             metis_executable: packaged.executable,
             node_executable: packaged.node_executable,
             host_entrypoint: packaged.host_entrypoint,
@@ -381,10 +578,10 @@ fn workbench_session_config() -> metis::Result<metis::session_transport::LocalSe
             startup_timeout: Duration::from_secs(30),
             shutdown_timeout: Duration::from_secs(15),
         },
-        client: metis::client::DshClientConfig::default(),
         project_path,
-        started_at: SystemTime::now(),
-    })
+        metis::client::DshClientConfig::default(),
+        SystemTime::now(),
+    ))
 }
 
 fn metis_home() -> metis::Result<PathBuf> {
@@ -449,12 +646,12 @@ async fn shutdown_signal(signals: &mut ShutdownSignals) -> io::Result<()> {
 }
 
 #[cfg(feature = "workbench")]
-fn run_entrypoint() -> miette::Result<()> {
-    run_workbench()
+fn run_entrypoint(cli: Cli) -> miette::Result<()> {
+    run_workbench(cli.into_workbench_args())
 }
 
 #[cfg(not(feature = "workbench"))]
-fn run_entrypoint() -> miette::Result<()> {
+fn run_entrypoint(_cli: Cli) -> miette::Result<()> {
     Err(metis::Error::RuntimeUnavailable.into())
 }
 
@@ -540,7 +737,7 @@ fn open_desktop_window_request(
     cx: &mut gpui_kit::App,
 ) -> Result<gpui_kit::WindowHandle<gpui_kit::base::Root>, String> {
     let mut config = template.clone();
-    request.project_path().clone_into(&mut config.project_path);
+    config.project_path = Some(request.project_path().to_string_lossy().into_owned());
     open_forwarded_window(closing, cx, |cx| {
         open_workbench_window(config, registry, cx)
     })
@@ -554,7 +751,42 @@ fn desktop_diagnostic(
 }
 
 #[cfg(feature = "workbench")]
-fn run_workbench() -> miette::Result<()> {
+enum DesktopAcquireOutcome {
+    Owner(Option<metis::session_transport::host_discovery::DesktopInstanceOwner>),
+    Forwarded,
+}
+
+#[cfg(feature = "workbench")]
+fn acquire_desktop_instance(
+    session_config: &metis::session_transport::LocalSessionConfig,
+) -> miette::Result<DesktopAcquireOutcome> {
+    if session_config.is_remote() {
+        // Remote SSH windows stay independent of the local `desktop.lock`
+        // single-instance forwarder so they never collide with or forward into
+        // a local Workbench window.
+        return Ok(DesktopAcquireOutcome::Owner(None));
+    }
+    let project_path = session_config
+        .project_path
+        .as_deref()
+        .map_or_default(PathBuf::from);
+    match metis::session_transport::host_discovery::DesktopInstance::acquire_project(
+        &session_config.local_state_root,
+        &project_path,
+        session_config.target.startup_timeout(),
+    ) {
+        Ok(metis::session_transport::host_discovery::DesktopInstance::Owner(owner)) => {
+            Ok(DesktopAcquireOutcome::Owner(Some(owner)))
+        }
+        Ok(metis::session_transport::host_discovery::DesktopInstance::Forwarded) => {
+            Ok(DesktopAcquireOutcome::Forwarded)
+        }
+        Err(error) => Err(desktop_diagnostic(error)),
+    }
+}
+
+#[cfg(feature = "workbench")]
+fn run_workbench(args: WorkbenchLaunchArgs) -> miette::Result<()> {
     use gpui_kit::init;
 
     #[cfg(target_os = "linux")]
@@ -574,27 +806,11 @@ fn run_workbench() -> miette::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let application = gpui_kit::application();
 
-    let session_config = workbench_session_config()?;
-    let state_root = session_config
-        .runtime
-        .home
-        .parent()
-        .expect("the fixed Host home has a state root")
-        .to_owned();
-    let mut desktop_owner =
-        match metis::session_transport::host_discovery::DesktopInstance::acquire_project(
-            &state_root,
-            &session_config.project_path,
-            session_config.runtime.startup_timeout,
-        ) {
-            Ok(metis::session_transport::host_discovery::DesktopInstance::Owner(owner)) => {
-                Some(owner)
-            }
-            Ok(metis::session_transport::host_discovery::DesktopInstance::Forwarded) => {
-                return Ok(());
-            }
-            Err(error) => return Err(desktop_diagnostic(error)),
-        };
+    let session_config = workbench_session_config(args)?;
+    let mut desktop_owner = match acquire_desktop_instance(&session_config)? {
+        DesktopAcquireOutcome::Owner(owner) => owner,
+        DesktopAcquireOutcome::Forwarded => return Ok(()),
+    };
     let registry = metis::session_transport::LocalHostRegistry::default();
     let launching = Arc::new(AtomicBool::new(true));
     let launch_state = Arc::clone(&launching);
@@ -608,10 +824,15 @@ fn run_workbench() -> miette::Result<()> {
         }
     }));
 
+    let quit_mode = if desktop_owner.is_some() {
+        gpui_kit::QuitMode::Explicit
+    } else {
+        gpui_kit::QuitMode::LastWindowClosed
+    };
     let result = catch_unwind(AssertUnwindSafe(move || {
         application
             .with_assets(workbench::WorkbenchAssets)
-            .with_quit_mode(gpui_kit::QuitMode::Explicit)
+            .with_quit_mode(quit_mode)
             .run(move |cx| {
                 init(cx);
                 let quit_protocol = desktop_owner.as_ref().map(|owner| {
@@ -825,15 +1046,183 @@ mod tests {
         assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
         let help = error.to_string();
         assert!(help.contains("Usage: metis service"), "{help}");
-        for command in ["install", "status", "start", "stop", "restart", "uninstall"] {
+        for command in [
+            "install",
+            "status",
+            "start",
+            "stop",
+            "restart",
+            "uninstall",
+            "upgrade",
+            "rollback",
+        ] {
             assert!(help.contains(command), "missing {command} help: {help}");
+        }
+        assert!(
+            !help.contains("apply-upgrade"),
+            "apply-upgrade must stay hidden from user help: {help}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_upgrade_rollback_and_hidden_apply_upgrade_cli_parse() {
+        let cli = super::Cli::try_parse_from([
+            "metis",
+            "service",
+            "--home",
+            "/state/metis",
+            "upgrade",
+            "/tmp/release.tar.gz",
+            "--detach",
+            "--drain",
+            "--drain-timeout",
+            "90",
+            "--force",
+        ])
+        .expect("parse service upgrade");
+        match cli.command {
+            Some(super::CliCommand::Service(args)) => {
+                assert_eq!(args.home, Some(PathBuf::from("/state/metis")));
+                assert_eq!(
+                    args.command,
+                    super::service::ServiceCommand::Upgrade(super::service::UpgradeArgs {
+                        source: PathBuf::from("/tmp/release.tar.gz"),
+                        detach: true,
+                        drain: true,
+                        drain_timeout: 90,
+                        force: true,
+                    })
+                );
+            }
+            _ => panic!("expected service command"),
+        }
+
+        let cli =
+            super::Cli::try_parse_from(["metis", "service", "rollback", "--detach", "--force"])
+                .expect("parse service rollback");
+        assert!(matches!(
+            cli.command,
+            Some(super::CliCommand::Service(super::service::ServiceArgs {
+                command: super::service::ServiceCommand::Rollback(super::service::RollbackArgs {
+                    detach: true,
+                    force: true,
+                }),
+                ..
+            }))
+        ));
+
+        let cli = super::Cli::try_parse_from([
+            "metis",
+            "service",
+            "--home",
+            "/state/metis",
+            "apply-upgrade",
+            "--upgrade-id",
+            "20261209T050000Z-1",
+            "--release-dir",
+            "/state/metis/releases/r1",
+            "--release-id",
+            "r1",
+            "--target-binary",
+            "/state/metis/releases/r1/bin/metis",
+            "--version",
+            "0.2.0",
+            "--build-id",
+            "abc123",
+            "--drain",
+            "--drain-timeout",
+            "30",
+        ])
+        .expect("parse hidden apply-upgrade");
+        assert!(matches!(
+            cli.command,
+            Some(super::CliCommand::Service(super::service::ServiceArgs {
+                command: super::service::ServiceCommand::ApplyUpgrade(_),
+                ..
+            }))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_not_ready_error_preserves_miette_diagnostic() {
+        let result: miette::Result<()> = Err(super::service::ServiceError::HostNotReady {
+            timeout_secs: 30,
+            detail: "no live service Host connection metadata was published".to_owned(),
+        }
+        .into());
+        assert_eq!(super::termination_code(&result), 1);
+        let diagnostic = format!("{:?}", result.as_ref().expect_err("host not ready"));
+        assert!(
+            diagnostic.contains("metis::service_host_not_ready"),
+            "missing diagnostic code: {diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("metis service status"),
+            "missing diagnostic help: {diagnostic}"
+        );
+    }
+
+    #[test]
+    fn workbench_remote_and_project_flags_parse_and_reject_invalid_combinations() {
+        let cli = super::Cli::try_parse_from([
+            "metis",
+            "--remote",
+            "alice@devbox",
+            "--remote-home",
+            "/srv/metis",
+            "--project",
+            "/srv/repo",
+        ])
+        .expect("parse remote workbench flags");
+        cli.validate_for_dispatch()
+            .expect("remote workbench flags without subcommand are valid");
+        assert!(cli.command.is_none());
+        assert_eq!(cli.remote.as_deref(), Some("alice@devbox"));
+        assert_eq!(cli.remote_home.as_deref(), Some("/srv/metis"));
+        assert_eq!(cli.project.as_deref(), Some("/srv/repo"));
+
+        let local_project =
+            super::Cli::try_parse_from(["metis", "--project", "/tmp/work"]).expect("local project");
+        local_project
+            .validate_for_dispatch()
+            .expect("local --project without subcommand is valid");
+        assert!(local_project.remote.is_none());
+        assert_eq!(local_project.project.as_deref(), Some("/tmp/work"));
+
+        // `--remote-home` without `--remote` is rejected by clap.
+        let Err(missing_remote) =
+            super::Cli::try_parse_from(["metis", "--remote-home", "/srv/metis"])
+        else {
+            panic!("--remote-home requires --remote");
+        };
+        assert_eq!(
+            missing_remote.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        // Passing workbench flags together with a subcommand is rejected cleanly.
+        for argv in [
+            vec!["metis", "--remote", "alice@devbox", "host"],
+            vec!["metis", "--project", "/tmp/work", "host"],
+        ] {
+            let parsed = super::Cli::try_parse_from(argv).expect("clap parses before dispatch");
+            let err = parsed
+                .validate_for_dispatch()
+                .expect_err("subcommand + workbench flag must be rejected");
+            let diagnostic = format!("{err:?}");
+            assert!(
+                diagnostic.contains("metis::cli_flag_conflict"),
+                "missing conflict code: {diagnostic}"
+            );
         }
     }
 
     #[cfg(all(feature = "workbench", unix))]
     fn real_workbench_config(
         root: &Path,
-        project_path: PathBuf,
+        project_path: &Path,
     ) -> metis::session_transport::LocalSessionConfig {
         let test_binary = std::env::current_exe().expect("locate forwarding test binary");
         let mut executable = None;
@@ -848,8 +1237,8 @@ mod tests {
             executable.expect("normal Metis binary beside the forwarding test"),
         )
         .expect("locate source Host layout");
-        metis::session_transport::LocalSessionConfig {
-            runtime: metis::runtime::DshRuntimeConfig {
+        metis::session_transport::LocalSessionConfig::local_path(
+            metis::runtime::DshRuntimeConfig {
                 metis_executable: layout.executable,
                 node_executable: layout.node_executable,
                 host_entrypoint: layout.host_entrypoint,
@@ -857,10 +1246,11 @@ mod tests {
                 startup_timeout: std::time::Duration::from_secs(30),
                 shutdown_timeout: std::time::Duration::from_secs(15),
             },
-            client: metis::client::DshClientConfig::default(),
             project_path,
-            started_at: std::time::UNIX_EPOCH,
-        }
+            metis::client::DshClientConfig::default(),
+            std::time::UNIX_EPOCH,
+        )
+        .expect("UTF-8 test project path")
     }
 
     #[cfg(all(feature = "workbench", unix))]
@@ -1008,9 +1398,13 @@ mod tests {
         let second_project = root.join("second project 路径");
         std::fs::create_dir_all(&first_project).expect("create first project");
         std::fs::create_dir_all(&second_project).expect("create second project");
-        let session_config = real_workbench_config(&root, first_project.clone());
-        let home = session_config.runtime.home.clone();
-        let state_root = home.parent().expect("desktop state root").to_owned();
+        let session_config = real_workbench_config(&root, &first_project);
+        let home = session_config
+            .local_runtime()
+            .expect("local test runtime")
+            .home
+            .clone();
+        let state_root = session_config.local_state_root.clone();
         let DesktopInstance::Owner(mut owner) =
             DesktopInstance::acquire_project(&state_root, &first_project, Duration::from_secs(1))
                 .expect("acquire desktop owner")
@@ -1177,6 +1571,68 @@ mod tests {
             Err(DesktopInstanceError::WindowOpen { .. })
         ));
         drop(owner);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_stale_windows_update_backups_removes_only_matching_regular_files() {
+        let root = std::env::temp_dir().join(format!(
+            "metis-windows-update-cleanup-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after epoch")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp test dir");
+
+        let current_exe = root.join("metis.exe");
+        let old_exact = root.join("metis.exe.old");
+        let old_pid = root.join("metis.exe.old.12345");
+        let old_mixed_case = root.join("METIS.EXE.OLD.99");
+        let unrelated_other = root.join("other.exe.old");
+        let unrelated_suffix = root.join("metis.exe.oldish");
+        let backup_dir = root.join("metis.exe.old.dir");
+
+        std::fs::write(&current_exe, b"current").expect("write current exe");
+        std::fs::write(&old_exact, b"old").expect("write exact backup");
+        std::fs::write(&old_pid, b"old-pid").expect("write suffixed backup");
+        std::fs::write(&old_mixed_case, b"old-case").expect("write mixed-case backup");
+        std::fs::write(&unrelated_other, b"other").expect("write unrelated exe backup");
+        std::fs::write(&unrelated_suffix, b"oldish").expect("write unrelated suffix");
+        std::fs::create_dir_all(&backup_dir).expect("create backup-named dir");
+
+        #[cfg(unix)]
+        let (symlink_target, symlink_backup) = {
+            let target = root.join("keep-target");
+            let link = root.join("metis.exe.old.link");
+            std::fs::write(&target, b"target").expect("write symlink target");
+            std::os::unix::fs::symlink(&target, &link).expect("create backup-named symlink");
+            (target, link)
+        };
+
+        super::cleanup_stale_windows_update_backups(&current_exe);
+
+        assert!(!old_exact.exists(), "exact .old backup should be removed");
+        assert!(!old_pid.exists(), "suffixed .old.<pid> should be removed");
+        assert!(
+            !old_mixed_case.exists(),
+            "case-insensitive .old.<suffix> should be removed"
+        );
+        assert!(current_exe.exists(), "current executable must stay");
+        assert!(unrelated_other.exists(), "other.exe.old must stay");
+        assert!(unrelated_suffix.exists(), "metis.exe.oldish must stay");
+        assert!(backup_dir.is_dir(), "directory matching .old.* must stay");
+        #[cfg(unix)]
+        {
+            assert!(
+                std::fs::symlink_metadata(&symlink_backup).is_ok(),
+                "symlink matching .old.* must stay"
+            );
+            assert!(symlink_target.exists(), "symlink target must stay");
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

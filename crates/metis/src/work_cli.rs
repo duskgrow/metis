@@ -26,9 +26,10 @@ use thiserror::Error;
 use crate::{
     client::{ClientError, DshClient, DshClientConfig},
     headless::{
-        HOST_LOCK_FILE_NAME, open_existing_private_lock_file, read_connection_bytes,
-        read_connection_document,
+        ConnectionReadError, HOST_LOCK_FILE_NAME, HostMode, open_existing_private_lock_file,
+        read_connection_bytes, read_connection_document,
     },
+    runtime::SUPPORTED_HOST_PROTOCOL,
 };
 
 const DEFAULT_RECENT_DONE_LIMIT: usize = 5;
@@ -295,6 +296,8 @@ pub enum BatchCommand {
     Create(BatchCreateArgs),
     /// Accept a suggested batch
     Accept(BatchAcceptArgs),
+    /// Mark an active batch as completed
+    Complete(BatchCompleteArgs),
     /// Dismiss a suggested or active batch
     Dismiss(BatchDismissArgs),
     /// Assign one or more items to a batch
@@ -340,6 +343,13 @@ pub struct BatchAcceptArgs {
     /// Optional explicit item IDs to assign when accepting; repeatable
     #[arg(long = "item", value_name = "ID")]
     pub items: Vec<String>,
+}
+
+/// Arguments for `metis work batch complete <BATCH_ID>`.
+#[derive(Debug, Args)]
+pub struct BatchCompleteArgs {
+    /// Batch ID to mark as completed
+    pub batch_id: String,
 }
 
 /// Arguments for `metis work batch dismiss <BATCH_ID>`.
@@ -591,7 +601,7 @@ pub enum WorkCliError {
         source: io::Error,
     },
 
-    /// Host RPC transport or async runtime error after connecting to a Host.
+    /// Host discovery, protocol compatibility, RPC transport, or async runtime error.
     #[error("{message}")]
     #[diagnostic(code(metis::work::runtime))]
     Runtime {
@@ -808,7 +818,7 @@ impl WorkRouter {
             return Ok(None);
         }
 
-        let Ok(doc) = read_connection_document(&self.paths.host_home) else {
+        let Some(doc) = self.read_live_host_connection(&lock_path)? else {
             return Ok(None);
         };
         if !is_host_lock_held(&lock_path) {
@@ -853,6 +863,18 @@ impl WorkRouter {
                     .to_owned(),
             }),
         }
+    }
+
+    fn read_live_host_connection(
+        &self,
+        lock_path: &Path,
+    ) -> Result<Option<crate::headless::ConnectionDocument>, WorkCliError> {
+        read_live_host_connection_with(
+            &self.paths.host_home,
+            || read_connection_document(&self.paths.host_home),
+            |published| connection_snapshot_is_current(&self.paths.host_home, lock_path, published),
+            || is_host_lock_held(lock_path),
+        )
     }
 
     fn call_offline_bridge(&self, method: &str, request: &Value) -> Result<Value, WorkCliError> {
@@ -900,6 +922,147 @@ impl WorkRouter {
     }
 }
 
+fn read_live_host_connection_with<FRead, FCurrent, FLock>(
+    host_home: &Path,
+    mut read_doc: FRead,
+    mut snapshot_is_current: FCurrent,
+    mut lock_is_held: FLock,
+) -> Result<Option<crate::headless::ConnectionDocument>, WorkCliError>
+where
+    FRead: FnMut() -> Result<crate::headless::ConnectionDocument, ConnectionReadError>,
+    FCurrent: FnMut(&[u8]) -> bool,
+    FLock: FnMut() -> bool,
+{
+    // Retry at most once if `connection.json` rotates under a live lock so a
+    // stale incompatible snapshot is never attributed to a successor Host.
+    for _ in 0..2 {
+        match read_doc() {
+            Ok(doc) => return Ok(Some(doc)),
+            Err(ConnectionReadError::NotFound) => return Ok(None),
+            Err(ConnectionReadError::MissingProtocol {
+                version,
+                mode,
+                published,
+            }) => {
+                if snapshot_is_current(&published) {
+                    return Err(WorkCliError::Runtime {
+                        message: format!(
+                            "refusing offline fallback while a live legacy {} Host at `{}` (release {version}) holds the lock without a numeric protocol; this CLI requires protocol {SUPPORTED_HOST_PROTOCOL}",
+                            host_mode_label(mode),
+                            host_home.display(),
+                        ),
+                        help: incompatible_host_help(mode, None),
+                    });
+                }
+                if !lock_is_held() {
+                    return Ok(None);
+                }
+            }
+            Err(ConnectionReadError::UnsupportedProtocol {
+                protocol,
+                version,
+                mode,
+                published,
+            }) => {
+                if snapshot_is_current(&published) {
+                    return Err(WorkCliError::Runtime {
+                        message: format!(
+                            "refusing offline fallback while a live incompatible {} Host at `{}` uses protocol {protocol} (release {version}); this CLI supports protocol {SUPPORTED_HOST_PROTOCOL}",
+                            host_mode_label(mode),
+                            host_home.display(),
+                        ),
+                        help: incompatible_host_help(mode, Some(&protocol)),
+                    });
+                }
+                if !lock_is_held() {
+                    return Ok(None);
+                }
+            }
+            Err(error) => {
+                if !lock_is_held() {
+                    return Ok(None);
+                }
+                return Err(WorkCliError::Runtime {
+                    message: format!(
+                        "refusing offline fallback while a live Host at `{}` holds the lock with unreadable connection metadata: {}",
+                        host_home.display(),
+                        error.reason(),
+                    ),
+                    help: "check Host health with `metis service status`, verify permissions and integrity of `connection.json`, or stop the running Host before retrying".to_owned(),
+                });
+            }
+        }
+    }
+
+    if lock_is_held() {
+        return Err(WorkCliError::Runtime {
+            message: format!(
+                "refusing offline fallback while a live Host at `{}` holds the lock and `connection.json` changed repeatedly before a compatible snapshot stabilized",
+                host_home.display(),
+            ),
+            help: "retry the command once the Host finishes starting or restarting, or check Host health with `metis service status`".to_owned(),
+        });
+    }
+    Ok(None)
+}
+
+fn host_mode_label(mode: HostMode) -> &'static str {
+    match mode {
+        HostMode::Service => "service",
+        HostMode::Private => "private",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostProtocolRelation {
+    Older,
+    Newer,
+    Unknown,
+}
+
+fn classify_host_protocol(protocol: Option<&str>) -> HostProtocolRelation {
+    match protocol {
+        None => HostProtocolRelation::Older,
+        Some(raw) => match raw
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| raw.parse::<u64>().ok())
+            .flatten()
+        {
+            Some(found) if found < u64::from(SUPPORTED_HOST_PROTOCOL) => {
+                HostProtocolRelation::Older
+            }
+            Some(found) if found > u64::from(SUPPORTED_HOST_PROTOCOL) => {
+                HostProtocolRelation::Newer
+            }
+            _ => HostProtocolRelation::Unknown,
+        },
+    }
+}
+
+fn incompatible_host_help(mode: HostMode, protocol: Option<&str>) -> String {
+    match (classify_host_protocol(protocol), mode) {
+        (HostProtocolRelation::Newer, HostMode::Service) => {
+            "upgrade this `metis` CLI to match the running service, or restart the service with a matching release (`metis service restart`)".to_owned()
+        }
+        (HostProtocolRelation::Older, HostMode::Service) => {
+            "update and restart the running Metis service (`metis service install` then `metis service restart`), or stop it before running offline commands".to_owned()
+        }
+        (HostProtocolRelation::Unknown, HostMode::Service) => {
+            "inspect the running Metis service (`metis service status`) and `connection.json`, then align or stop the service before retrying".to_owned()
+        }
+        (HostProtocolRelation::Newer, HostMode::Private) => {
+            "use the newer `metis` CLI matching the running private Host, or close the Metis desktop that owns this private Host first".to_owned()
+        }
+        (HostProtocolRelation::Older, HostMode::Private) => {
+            "close the old Metis desktop that owns this private Host and restart it with a matching Metis version".to_owned()
+        }
+        (HostProtocolRelation::Unknown, HostMode::Private) => {
+            "inspect `connection.json` and the Metis desktop that owns this private Host, or close it before retrying".to_owned()
+        }
+    }
+}
+
 /// Probe whether the Host ownership lock is currently held by another process.
 ///
 /// Opens the existing lock file with private-file validation, attempts a
@@ -930,20 +1093,27 @@ fn run_bridge_process(
     timeout: Duration,
 ) -> Result<BridgeProcessOutput, WorkCliError> {
     let started = Instant::now();
-    let mut child = Command::new(node_executable)
+    let mut command = Command::new(node_executable);
+    command
         .arg(bridge_entrypoint)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|source| WorkCliError::Bridge {
-            message: format!(
-                "failed to spawn offline work bridge `{}` using `{}`: {source}",
-                bridge_entrypoint.display(),
-                node_executable.display()
-            ),
-            help: "verify Node.js is installed and matches `.node-version`".to_owned(),
-        })?;
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().map_err(|source| WorkCliError::Bridge {
+        message: format!(
+            "failed to spawn offline work bridge `{}` using `{}`: {source}",
+            bridge_entrypoint.display(),
+            node_executable.display()
+        ),
+        help: "verify Node.js is installed and matches `.node-version`".to_owned(),
+    })?;
 
     let stdin = child.stdin.take().expect("piped stdin is available");
     let stdout = child.stdout.take().expect("piped stdout is available");
@@ -1264,7 +1434,7 @@ pub fn run_with_router(
             let outcome = router.call("work/review", &Value::Object(req))?;
             write_output(out, json_mode, &outcome.value, render_review)
         }
-        WorkCommand::Batch(cmd) => run_batch(cmd, &selector, router, json_mode, out),
+        WorkCommand::Batch(cmd) => run_batch(&cmd, &selector, router, json_mode, out),
         WorkCommand::Search(cmd) => {
             let req = build_search_request(&selector, &cmd)?;
             let outcome = router.call("work/search", &req)?;
@@ -1275,14 +1445,11 @@ pub fn run_with_router(
     }
 }
 
-fn run_batch(
-    args: BatchArgs,
+fn build_batch_request(
     selector: &SpaceSelectorInput,
-    router: &WorkRouter,
-    json_mode: bool,
-    out: &mut impl io::Write,
-) -> Result<(), WorkCliError> {
-    let (req, missing_id_for_show) = match args.command {
+    command: &BatchCommand,
+) -> Result<(Value, Option<String>), WorkCliError> {
+    match command {
         BatchCommand::Ls(cmd) => {
             let mut req = selector.to_map();
             req.insert("action".to_owned(), json!("list"));
@@ -1290,14 +1457,14 @@ fn run_batch(
                 let states: Vec<&str> = cmd.states.iter().map(|s| s.as_str()).collect();
                 req.insert("states".to_owned(), json!(states));
             }
-            (Value::Object(req), None)
+            Ok((Value::Object(req), None))
         }
         BatchCommand::Show(cmd) => {
             let batch_id = require_non_empty(&cmd.batch_id, "batch ID")?.to_owned();
-            (
+            Ok((
                 json!({ "action": "get", "batchId": batch_id }),
                 Some(batch_id),
-            )
+            ))
         }
         BatchCommand::Create(cmd) => {
             let title = require_non_empty(&cmd.title, "batch title")?;
@@ -1311,7 +1478,7 @@ fn run_batch(
             if !cmd.items.is_empty() {
                 req.insert("itemIds".to_owned(), json!(cmd.items));
             }
-            (Value::Object(req), None)
+            Ok((Value::Object(req), None))
         }
         BatchCommand::Accept(cmd) => {
             let batch_id = require_non_empty(&cmd.batch_id, "batch ID")?;
@@ -1322,31 +1489,52 @@ fn run_batch(
             if !cmd.items.is_empty() {
                 req.insert("itemIds".to_owned(), json!(cmd.items));
             }
-            (Value::Object(req), None)
+            Ok((Value::Object(req), None))
+        }
+        BatchCommand::Complete(cmd) => {
+            let batch_id = require_non_empty(&cmd.batch_id, "batch ID")?;
+            Ok((
+                json!({
+                    "action": "decide",
+                    "batchId": batch_id,
+                    "decision": "complete",
+                }),
+                None,
+            ))
         }
         BatchCommand::Dismiss(cmd) => {
             let batch_id = require_non_empty(&cmd.batch_id, "batch ID")?;
-            (
+            Ok((
                 json!({
                     "action": "decide",
                     "batchId": batch_id,
                     "decision": "dismiss",
                 }),
                 None,
-            )
+            ))
         }
         BatchCommand::Assign(cmd) => {
             let batch_id = require_non_empty(&cmd.batch_id, "batch ID")?;
-            (
+            Ok((
                 json!({
                     "action": "assign",
                     "batchId": batch_id,
                     "itemIds": cmd.item_ids,
                 }),
                 None,
-            )
+            ))
         }
-    };
+    }
+}
+
+fn run_batch(
+    args: &BatchArgs,
+    selector: &SpaceSelectorInput,
+    router: &WorkRouter,
+    json_mode: bool,
+    out: &mut impl io::Write,
+) -> Result<(), WorkCliError> {
+    let (req, missing_id_for_show) = build_batch_request(selector, &args.command)?;
 
     let outcome = router.call("work/batch", &req)?;
     if let Some(batch_id) = missing_id_for_show
@@ -3124,6 +3312,87 @@ mod tests {
     }
 
     #[test]
+    fn batch_complete_parses_builds_decide_request_and_renders_completed_batch() {
+        let parsed = parse(&["batch", "complete", "B-7", "--json"]);
+        assert!(parsed.json);
+        let Some(WorkCommand::Batch(batch_args)) = parsed.command else {
+            panic!("expected Batch");
+        };
+        assert!(matches!(
+            &batch_args.command,
+            BatchCommand::Complete(BatchCompleteArgs { batch_id }) if batch_id == "B-7"
+        ));
+
+        let (req, show_id) =
+            build_batch_request(&SpaceSelectorInput::Global, &batch_args.command).unwrap();
+        assert!(show_id.is_none());
+        assert_eq!(
+            req,
+            json!({
+                "action": "decide",
+                "batchId": "B-7",
+                "decision": "complete",
+            })
+        );
+
+        let blank = BatchCommand::Complete(BatchCompleteArgs {
+            batch_id: "   ".to_owned(),
+        });
+        assert!(matches!(
+            build_batch_request(&SpaceSelectorInput::Global, &blank),
+            Err(WorkCliError::Input { .. })
+        ));
+
+        let rendered = render_batch(&json!({
+            "action": "decide",
+            "batch": {
+                "id": "B-7",
+                "state": "completed",
+                "title": "CLI Wave",
+                "rationale": "Shared work_cli polish",
+                "sharedApproach": "Single cohesive PR"
+            }
+        }));
+        assert!(rendered.contains("B-7  [completed] CLI Wave"));
+        assert!(rendered.contains("Rationale: Shared work_cli polish"));
+        assert!(rendered.contains("Approach:  Single cohesive PR"));
+    }
+
+    fn write_private_file(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(path, bytes).expect("write private file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600 private file");
+        }
+    }
+
+    fn hold_private_host_lock(state_root: &Path) -> fs::File {
+        fs::create_dir_all(state_root).expect("create state root");
+        let lock_path = state_root.join(HOST_LOCK_FILE_NAME);
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path).expect("open host.lock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600 host.lock");
+        }
+        file.try_lock().expect("acquire exclusive host.lock");
+        file
+    }
+
+    #[test]
     fn router_does_not_probe_host_when_lock_is_absent_and_reports_missing_bridge() {
         let dir = TempDir::new("missing-bridge");
         let router = WorkRouter::new(WorkRuntimePaths {
@@ -3138,5 +3407,209 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, WorkCliError::Bridge { .. }));
         assert!(err.to_string().contains("does-not-exist.js"));
+    }
+
+    fn write_connection_payload(
+        path: &Path,
+        protocol: Option<u64>,
+        version: &str,
+        mode: &str,
+        secret_token: &str,
+    ) {
+        let mut obj = Map::new();
+        obj.insert("webUrl".to_owned(), json!("http://127.0.0.1:1234/"));
+        obj.insert(
+            "authUrl".to_owned(),
+            json!(format!(
+                "http://127.0.0.1:1234/connect?token={secret_token}"
+            )),
+        );
+        if let Some(proto) = protocol {
+            obj.insert("controlAddress".to_owned(), json!("127.0.0.1:12345"));
+            obj.insert("protocol".to_owned(), json!(proto));
+        }
+        obj.insert("version".to_owned(), json!(version));
+        obj.insert("pid".to_owned(), json!(std::process::id()));
+        obj.insert("instance".to_owned(), json!(1));
+        obj.insert("mode".to_owned(), json!(mode));
+        obj.insert("startedAt".to_owned(), json!(1_700_000_000_000_u64));
+        write_private_file(path, Value::Object(obj).to_string().as_bytes());
+    }
+
+    #[test]
+    fn router_fails_closed_on_live_host_protocol_mismatch_and_corrupt_metadata() {
+        let dir = TempDir::new("host-protocol-mismatch");
+        let host_home = dir.0.join("host");
+        let connection_path = host_home.join(crate::headless::CONNECTION_FILE_NAME);
+        let router = WorkRouter::new(WorkRuntimePaths {
+            state_root: dir.0.clone(),
+            host_home,
+            node_executable: PathBuf::from("node"),
+            bridge_entrypoint: dir.0.join("does-not-exist.js"),
+        });
+        let secret_token = "super-secret-launch-token";
+
+        // 1. Live lock held + missing connection.json still falls back to offline bridge.
+        let lock = hold_private_host_lock(&dir.0);
+        let missing_conn_err = router
+            .call("work/status", &json!({ "global": true }))
+            .unwrap_err();
+        assert!(matches!(missing_conn_err, WorkCliError::Bridge { .. }));
+
+        // 2. Live lock held + unsupported protocol fails closed without invoking bridge or leaking token.
+        write_connection_payload(&connection_path, Some(99), "9.9.9", "service", secret_token);
+        let unsupported_err = router
+            .call("work/status", &json!({ "global": true }))
+            .unwrap_err();
+        assert!(matches!(unsupported_err, WorkCliError::Runtime { .. }));
+        let unsupported_msg = unsupported_err.to_string();
+        assert!(unsupported_msg.contains("protocol 99"), "{unsupported_msg}");
+        assert!(
+            unsupported_msg.contains(&format!("protocol {SUPPORTED_HOST_PROTOCOL}")),
+            "{unsupported_msg}"
+        );
+        assert!(!unsupported_msg.contains(secret_token));
+
+        // 3. Live lock held + legacy Host without protocol field fails closed.
+        write_connection_payload(&connection_path, None, "0.1.0", "private", secret_token);
+        let legacy_err = router
+            .call("work/status", &json!({ "global": true }))
+            .unwrap_err();
+        assert!(matches!(legacy_err, WorkCliError::Runtime { .. }));
+        assert!(legacy_err.to_string().contains("legacy private Host"));
+        assert!(!legacy_err.to_string().contains(secret_token));
+
+        // 4. Live lock held + non-numeric protocol fails closed with neutral inspection advice.
+        let non_numeric_payload = json!({
+            "webUrl": "http://127.0.0.1:1234/",
+            "authUrl": format!("http://127.0.0.1:1234/connect?token={secret_token}"),
+            "controlAddress": "127.0.0.1:12345",
+            "protocol": "v2-beta",
+            "version": "2.0.0-beta",
+            "pid": std::process::id(),
+            "instance": 1,
+            "mode": "service",
+            "startedAt": 1_700_000_000_000_u64,
+        });
+        write_private_file(&connection_path, non_numeric_payload.to_string().as_bytes());
+        let non_numeric_err = router
+            .call("work/status", &json!({ "global": true }))
+            .unwrap_err();
+        match &non_numeric_err {
+            WorkCliError::Runtime { message, help } => {
+                assert!(message.contains("protocol non-numeric"), "{message}");
+                assert!(!message.contains(secret_token));
+                assert!(help.contains("inspect the running Metis service"), "{help}");
+                assert!(!help.contains("update and restart"), "{help}");
+                assert!(!help.contains("upgrade this"), "{help}");
+            }
+            other => panic!("expected Runtime error, got {other:?}"),
+        }
+
+        // 5. Live lock held + corrupt connection.json fails closed.
+        write_private_file(&connection_path, b"{not-valid-json");
+        let corrupt_err = router
+            .call("work/status", &json!({ "global": true }))
+            .unwrap_err();
+        assert!(matches!(corrupt_err, WorkCliError::Runtime { .. }));
+        assert!(
+            corrupt_err
+                .to_string()
+                .contains("unreadable connection metadata")
+        );
+
+        // 6. Once lock is released, stale incompatible connection.json falls back cleanly to offline bridge.
+        write_connection_payload(&connection_path, Some(99), "9.9.9", "service", secret_token);
+        drop(lock);
+        let offline_err = router
+            .call("work/status", &json!({ "global": true }))
+            .unwrap_err();
+        assert!(matches!(offline_err, WorkCliError::Bridge { .. }));
+    }
+
+    #[test]
+    fn incompatible_host_help_distinguishes_older_newer_and_unknown_protocols() {
+        let older_service = incompatible_host_help(HostMode::Service, None);
+        assert!(
+            older_service.contains("update and restart"),
+            "{older_service}"
+        );
+        let older_numeric = incompatible_host_help(HostMode::Private, Some("0"));
+        assert!(
+            older_numeric.contains("old Metis desktop"),
+            "{older_numeric}"
+        );
+
+        let newer_service = incompatible_host_help(HostMode::Service, Some("99"));
+        assert!(
+            newer_service.contains("upgrade this `metis` CLI"),
+            "{newer_service}"
+        );
+        let newer_private = incompatible_host_help(HostMode::Private, Some("99"));
+        assert!(
+            newer_private.contains("newer `metis` CLI"),
+            "{newer_private}"
+        );
+
+        for raw in ["non-numeric", "", "1.5", "-1"] {
+            let svc_help = incompatible_host_help(HostMode::Service, Some(raw));
+            assert!(
+                svc_help.contains("inspect the running Metis service"),
+                "raw={raw}: {svc_help}"
+            );
+            assert!(
+                !svc_help.contains("update and restart"),
+                "raw={raw}: {svc_help}"
+            );
+            assert!(!svc_help.contains("upgrade this"), "raw={raw}: {svc_help}");
+
+            let priv_help = incompatible_host_help(HostMode::Private, Some(raw));
+            assert!(
+                priv_help.contains("inspect `connection.json`"),
+                "raw={raw}: {priv_help}"
+            );
+            assert!(!priv_help.contains("old Metis"), "raw={raw}: {priv_help}");
+            assert!(
+                !priv_help.contains("newer `metis`"),
+                "raw={raw}: {priv_help}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_live_host_connection_fails_closed_after_repeated_rotation_while_lock_held() {
+        let host_home = Path::new("/tmp/metis-host-rotation-test");
+        let make_err = || {
+            Err(ConnectionReadError::UnsupportedProtocol {
+                protocol: "99".to_owned(),
+                version: crate::session_transport::ReleaseVersion::from("9.9.9"),
+                mode: HostMode::Service,
+                published: b"snapshot".to_vec(),
+            })
+        };
+
+        // Both attempts see rotating incompatible snapshots while the lock stays held -> fail closed.
+        let held_err =
+            read_live_host_connection_with(host_home, make_err, |_| false, || true).unwrap_err();
+        assert!(
+            matches!(held_err, WorkCliError::Runtime { ref message, .. } if message.contains("changed repeatedly")),
+            "unexpected error: {held_err:?}"
+        );
+
+        // If the lock is released right as the second unstable read finishes -> allow offline fallback.
+        let mut lock_checks = 0_usize;
+        let released = read_live_host_connection_with(
+            host_home,
+            make_err,
+            |_| false,
+            || {
+                lock_checks += 1;
+                // True during loop iterations 1 & 2, then false on post-loop re-check.
+                lock_checks <= 2
+            },
+        )
+        .expect("free lock should allow offline fallback");
+        assert!(released.is_none());
+        assert_eq!(lock_checks, 3);
     }
 }

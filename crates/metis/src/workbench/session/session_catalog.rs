@@ -1656,4 +1656,67 @@ mod tests {
         });
         assert_eq!(catalog.sessions_needing_attention(&attached), Vec::new());
     }
+
+    #[test]
+    fn remote_host_id_propagates_without_local_leakage() {
+        let remote_host = "ssh:dev@linux";
+        let mut catalog = SessionCatalog::new(Some(remote_host.to_owned()));
+        catalog.apply_session_list(vec![summary("s-remote-1", Some("Remote Build"), 200, true)]);
+        catalog.apply_workspace_event(WorkspaceFollowEvent::Baseline(WorkspaceSnapshot {
+            items: vec![workspace(
+                "ws-remote",
+                "Remote Repo",
+                "/srv/repo",
+                &["s-remote-1"],
+            )],
+            archived_session_ids: vec![],
+            pinned_session_ids: vec![],
+        }));
+        catalog.upsert_local_session(LocalSessionUpsert {
+            session_id: "s-remote-2".to_owned(),
+            workspace_id: Some("ws-remote".to_owned()),
+            title: Some("Remote Follow-up".to_owned()),
+            updated_at: Some(300),
+            running: Some(false),
+            blank: Some(false),
+            cwd: Some("/srv/repo".to_owned()),
+            parent_session_id: None,
+            host_id: None,
+        });
+        catalog.note_forked_session(
+            "s-remote-1",
+            "s-remote-fork".to_owned(),
+            Some("Remote Fork".to_owned()),
+            Some(400),
+        );
+
+        let attached = HashSet::new();
+        let remote_groups = catalog.visible_workspaces_and_sessions(
+            &CatalogFilter {
+                host_id: Some(remote_host.to_owned()),
+                ..CatalogFilter::default()
+            },
+            &attached,
+        );
+        assert_eq!(remote_groups.len(), 1);
+        let remote_ids: Vec<&str> = remote_groups[0]
+            .sessions
+            .iter()
+            .map(|entry| entry.session_id.as_str())
+            .collect();
+        assert_eq!(
+            remote_ids,
+            vec!["s-remote-fork", "s-remote-2", "s-remote-1"]
+        );
+
+        // Filtering for `"local"` must yield zero sessions (no host leakage).
+        let local_groups = catalog.visible_workspaces_and_sessions(
+            &CatalogFilter {
+                host_id: Some("local".to_owned()),
+                ..CatalogFilter::default()
+            },
+            &attached,
+        );
+        assert!(local_groups.iter().all(|group| group.sessions.is_empty()));
+    }
 }
