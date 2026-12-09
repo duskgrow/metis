@@ -11,3 +11,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      release heading leak into the Release PR body. -->
 
 ## [Unreleased]
+## [0.1.0](https://github.com/duskgrow/metis/releases/tag/v0.1.0) - 2026-12-09
+### Ci
+- canonicalize macOS CLI test path and skip Windows design_probe tests
+- resolve Windows test compilation, macOS symlink paths, and yanked serde
+### Cli
+- add metis work CLI, retire legacy metis-work, and sync docs
+### Desktop
+- forward cwd and expose Host status
+### Features
+- add model selection, multi-project, and the design evidence loop ([#14](https://github.com/duskgrow/metis/pull/14))
+- integrate dsh sessions, projects, and recovery ([#5](https://github.com/duskgrow/metis/pull/5))
+- add workbench shell with private dsh host ([#4](https://github.com/duskgrow/metis/pull/4))
+### Host
+- add versioned self-upgrade, remote SSH attach, and Windows client support
+- add structured text budget errors, per-file diff, and untracked overview
+- persist multi-provider model config via d-sh settings
+- verify durable session history, reconnect, and pagination
+- enforce local Host security boundary and redaction
+- separate durable storages from disposable cache
+- add protocol handshake and upgrade diagnostics
+- add Linux user service management
+- Serialize forwarded windows with quit
+- Close desktop lifecycle races
+- Add desktop attach and private fallback
+- Keep Host stop bounded and resilient
+- Support service and private lifecycles
+- Serialize Host layout negotiation
+- Close startup and credential gaps
+- Hand off verified runtime cleanup
+- Harden Host cleanup and paths
+- Enforce canonical Host ownership
+- Unify Host state and ownership
+- Add portable headless runtime and package ([#6](https://github.com/duskgrow/metis/pull/6))
+### Models
+- parse nativeAuth and baseURLEnv metadata and filter pure-OAuth presets
+### Other
+- initialize metis workspace
+### Runtime
+- resolve Windows ACL/lock and macOS socket CI failures
+- decouple real-model smoke from DeepSeek defaults
+### Service
+- validate Host compatibility by protocol version
+### Session
+- wait for host idle after cancelled compaction
+### Transport
+- add dsh attachment upload, readback, imageLimits, and fileReferences
+- add dsh slash command catalog, execution, and event projection
+- wire dsh permission presets protocol and projections
+- mount job-controller and project live jobs with ToolCall identity
+- expose host provider config RPCs and hot-refresh model catalog
+### Work
+- put every host path under ~/.metis
+### Workbench
+- bundle missing composer icon assets
+- add Work view, unified Needs you, and session restore
+- add ReviewRail budget fallback, on-demand diff, and untracked files
+- add @ workspace file reference completion and Timeline chips
+- add image/file attachment UI, preview dialog, and contract docs
+- add Timeline compaction markers, /compact merge, and docs
+- add Composer slash commands and Timeline Command nodes
+- project dsh compaction events and fix cross-compaction pagination
+- project and answer standalone callId-less Host approvals
+- add permission preset selector, risk dialog, and contract docs
+- wire Host session projections for stats domains
+- add host rediscovery, history pagination, catalog, and host queue
+- unclip Models sheet footer and add Enter and inline Save key
+- add Session-scoped Jobs Rail and ToolCall job controls
+- wire user-questions protocol and Composer Question Dock
+- stop promoting dormant catalog presets by shared credentials
+- separate configured providers from dormant catalog presets
+- add schema-driven Models settings sheet
+- group model selector by provider and surface catalog failures
+- Reconnect closed Host sessions
+- stream assistant text
+- wire the session review rail ([#20](https://github.com/duskgrow/metis/pull/20))
+- group the timeline by Turn ([#19](https://github.com/duskgrow/metis/pull/19))
+- add document-flow shell probe and review rail ([#17](https://github.com/duskgrow/metis/pull/17))
+- add Stop for the active turn ([#16](https://github.com/duskgrow/metis/pull/16))
+- match gpui's headless compositor case-insensitively ([#15](https://github.com/duskgrow/metis/pull/15))
+- add the native Session and component probes ([#10](https://github.com/duskgrow/metis/pull/10))
