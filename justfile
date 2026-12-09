@@ -74,11 +74,20 @@ lint-rust:
     # The design probe is dev-only; lint it so the capture path cannot rot.
     cargo clippy -p metis --features design-probe --all-targets -- -D warnings
 
+# Run design-probe unit tests on Unix; Windows has no native capture backend.
+[unix]
+_test-design-probe:
+    cargo nextest run -p metis --features design-probe --bin metis design_probe::tests
+
+[windows]
+_test-design-probe:
+    @echo "Skipping design_probe::tests on Windows (no native capture backend)"
+
 # Run all Rust test suites (builds the dsh host plugin first via _js-host-build)
 test-rust: _js-host-build
     cargo nextest run --workspace --all-targets
     cargo nextest run -p metis --no-default-features --lib --test cli --test runtime --test work_cli
-    cargo nextest run -p metis --features design-probe --bin metis design_probe::tests
+    just _test-design-probe
     cargo test --doc --workspace
 
 # Static checks: Rust, Markdown/TOML/TypeScript/JavaScript, TS types and workflow YAML
