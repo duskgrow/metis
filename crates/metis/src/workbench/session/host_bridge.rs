@@ -1183,7 +1183,7 @@ impl HostSessionBridge {
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn cursor(&self) -> Option<i64> {
         self.reducer.cursor()
     }

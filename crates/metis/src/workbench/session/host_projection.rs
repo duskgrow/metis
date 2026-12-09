@@ -1591,7 +1591,7 @@ impl HostSessionReducer {
         self.recompute_approvals();
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn cursor(&self) -> Option<i64> {
         self.journal.cursor()
     }

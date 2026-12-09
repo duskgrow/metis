@@ -5539,12 +5539,12 @@ fn host_security_permissions_auth_control_and_project_boundaries_in_both_modes()
             .open_project(&project.to_string_lossy())
             .await
             .expect("open project");
-        let mut escaped = vec![
+        let escaped = [
             "../outside.txt".to_owned(),
             outside.to_string_lossy().into_owned(),
+            #[cfg(unix)]
+            "escape-link".to_owned(),
         ];
-        #[cfg(unix)]
-        escaped.push("escape-link".to_owned());
         for candidate in escaped {
             let read_err = client
                 .read_project_file(&opened.project_id, &candidate)
@@ -7692,7 +7692,10 @@ fn provider_config_hot_reloads_and_persists_across_private_and_service_hosts() {
     });
     first_private.shutdown().expect("stop first private Host");
     assert!(!connection_file.exists());
+    #[cfg(unix)]
     assert_unix_mode_0600(&root.join("credentials.yaml"));
+    #[cfg(windows)]
+    assert_current_user_only_acl(&root.join("credentials.yaml"));
     assert!(home.join("host-profile").join("cordis.patch.yml").is_file());
     assert!(!root.join("runs").exists());
     assert_eq!(collect_paths_under(&project), project_snapshot_before);
@@ -7719,7 +7722,10 @@ fn provider_config_hot_reloads_and_persists_across_private_and_service_hosts() {
     drop(service);
 
     assert!(!connection_file.exists());
+    #[cfg(unix)]
     assert_unix_mode_0600(&root.join("credentials.yaml"));
+    #[cfg(windows)]
+    assert_current_user_only_acl(&root.join("credentials.yaml"));
     assert!(!root.join("runs").exists());
     assert_eq!(collect_paths_under(&project), project_snapshot_before);
 }
