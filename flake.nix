@@ -32,7 +32,6 @@
               printf '%s\n' '#!/bin/sh' 'set -e' 'exec node scripts/check-commit.mjs "$1"' > .git/hooks/commit-msg
               chmod +x .git/hooks/pre-commit .git/hooks/commit-msg
             fi
-            echo "metis devShell ready (node $(node -v), pnpm $(pnpm -v))" >&2
           '';
         };
       }
