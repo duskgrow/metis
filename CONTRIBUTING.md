@@ -3,6 +3,7 @@
 ## 环境与依赖
 
 - Node.js 版本锁定在 [.node-version](./.node-version)，pnpm 版本锁定在 [package.json](./package.json) 的 `packageManager`；
+- Linux / macOS（Nix 用户）可直接运行 `nix develop` 或 `direnv allow` 进入预配置的开发环境（自动提供官方构建的 Node.js、pnpm 并安装本地 git hooks）；
 - 共享第三方依赖与底层运行时版本统一声明在 [pnpm-workspace.yaml](./pnpm-workspace.yaml) 的 `catalog:` 中，成员包使用 `"catalog:"` 引用；
 - 不要手工编辑 `pnpm-lock.yaml`，统一通过 `pnpm install` 更新；需要运行构建脚本的依赖须在 `onlyBuiltDependencies` 中显式声明。
 

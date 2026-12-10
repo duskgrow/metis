@@ -10,3 +10,4 @@ coverage/
 *.log
 .metis-data/
 .metis-dev/
+.direnv/
