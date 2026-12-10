@@ -1,0 +1,12 @@
+node_modules/
+dist/
+lib/
+*.tsbuildinfo
+.env
+.env.local
+.DS_Store
+Thumbs.db
+coverage/
+*.log
+.metis-data/
+.metis-dev/

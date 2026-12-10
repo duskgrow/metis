@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Metis Agent 底座",
+    "description": "叠加在 @deepseek-ai/dsh-base 之上的 Metis 通用 Agent 能力与自定义策略层。"
+  }
+}

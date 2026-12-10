@@ -1,0 +1,25 @@
+{
+  "name": "@metis/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/electron-main.js",
+  "scripts": {
+    "dev": "node scripts/launch-electron.mjs",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --experimental-strip-types --test --test-isolation=none test/*.test.ts"
+  },
+  "dependencies": {
+    "@metis/client-core": "workspace:*",
+    "@metis/dsh-adapter": "workspace:*",
+    "@metis/protocol": "workspace:*",
+    "@metis/server": "workspace:*"
+  },
+  "devDependencies": {
+    "@metis/agent-server": "workspace:*",
+    "@types/node": "catalog:",
+    "electron": "catalog:",
+    "typescript": "catalog:"
+  }
+}

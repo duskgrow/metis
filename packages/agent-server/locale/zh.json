@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Metis Server 桥接插件",
+    "description": "提供基于 Ed25519 设备公钥的 DSH Cookie 令牌交换、健康检查以及 Hub 心跳上报。"
+  }
+}

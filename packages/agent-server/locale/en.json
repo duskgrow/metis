@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Metis server bridge",
+    "description": "Device-key authentication exchange and Hub registration plugin for Metis nodes."
+  }
+}

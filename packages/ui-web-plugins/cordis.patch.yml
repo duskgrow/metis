@@ -1,0 +1,4 @@
+- insert:
+    - id: metis-ui-brand
+      name: '@metis/ui-web-plugins'
+      config: {}

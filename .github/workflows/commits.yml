@@ -1,0 +1,23 @@
+# Validates PR title + body as a landable Conventional Commit (squash-merge only).
+name: Conventional Commits
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  conventional-commits:
+    name: conventional commits
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: node -e "process.stdout.write((process.env.PR_TITLE || '') + '\n\n' + (process.env.PR_BODY || '') + '\n')" | node scripts/check-commit.mjs -

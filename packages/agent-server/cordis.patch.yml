@@ -1,0 +1,11 @@
+- insert:
+    - id: metis-server-bridge
+      name: '@metis/agent-server'
+      config:
+        nodeId: !!js process.env.METIS_NODE_ID
+        nodeName: !!js process.env.METIS_NODE_NAME
+        authorizedDevicesFile: !!js process.env.METIS_AUTHORIZED_DEVICES_FILE
+        hubUrl: !!js process.env.METIS_HUB_URL
+        hubToken: !!js process.env.METIS_HUB_TOKEN
+        advertisedUpstreamUrl: !!js process.env.METIS_UPSTREAM_URL
+        heartbeatIntervalMs: 15000

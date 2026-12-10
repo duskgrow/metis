@@ -1,0 +1,25 @@
+{
+  "name": "@metis/tui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "metis": "./dist/bin.js",
+    "metis-tui": "./dist/bin.js"
+  },
+  "scripts": {
+    "dev": "node --experimental-strip-types src/bin.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node -e \"console.log('@metis/tui: ok')\""
+  },
+  "dependencies": {
+    "@metis/client-core": "workspace:*",
+    "@metis/dsh-adapter": "workspace:*",
+    "@metis/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
+  }
+}

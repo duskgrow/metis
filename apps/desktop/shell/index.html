@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Metis</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="rail">
+      <div class="rail-header">
+        <div class="brand">
+          <span class="brand-mark">M</span>
+          <div>
+            <div class="brand-name">Metis</div>
+            <div class="brand-sub">Multi-Node Harness</div>
+          </div>
+        </div>
+        <button id="btn-refresh" class="icon-btn" title="刷新节点状态">↻</button>
+      </div>
+
+      <div class="rail-section-label">节点列表</div>
+      <div id="node-list" class="node-list"></div>
+
+      <div class="rail-footer">
+        <div id="hub-status" class="hub-status">Hub: 未配置</div>
+        <button id="btn-settings" class="secondary-btn">连接与设备设置</button>
+      </div>
+    </aside>
+
+    <main class="stage-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <span id="active-dot" class="dot dot-offline"></span>
+          <span id="active-name" class="active-name">未选择节点</span>
+          <span id="active-detail" class="active-detail"></span>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-reload" class="ghost-btn" title="重新认证并刷新当前节点">重连 / 刷新</button>
+          <button id="btn-devtools" class="ghost-btn" title="打开当前节点 DevTools">DevTools</button>
+        </div>
+      </header>
+
+      <div id="stage-placeholder" class="stage-placeholder">
+        <div class="placeholder-card">
+          <h2 id="placeholder-title">正在准备 Metis 节点…</h2>
+          <p id="placeholder-desc">本机私有 Server 正在后台启动，或请在左侧选择已连接的远程节点。</p>
+          <div id="placeholder-error" class="error-box hidden"></div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Settings & Device Pairing Modal -->
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>连接与设备身份设置</h3>
+        <button id="btn-close-modal" class="icon-btn">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <label class="field">
+          <span>Hub 地址（外网暴露方式无关，留空则仅使用本机私有节点）</span>
+          <input id="input-hub-url" type="url" placeholder="https://metis.example.com 或 http://127.0.0.1:4780" />
+        </label>
+
+        <label class="checkbox-field">
+          <input id="input-enable-local" type="checkbox" />
+          <span>启动时在本机自动托管私有 Metis Server（离线独立可用）</span>
+        </label>
+
+        <div class="divider"></div>
+
+        <div class="field">
+          <span>本设备 Ed25519 身份（将此公钥登记到 Hub / 节点的 authorized_devices.json）</span>
+          <div class="device-meta">
+            <code id="device-id-display"></code>
+            <button id="btn-copy-key" class="ghost-btn">复制设备公钥 JSON</button>
+          </div>
+          <textarea id="device-pubkey-display" readonly rows="4"></textarea>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <span id="save-toast" class="toast"></span>
+        <button id="btn-cancel-modal" class="ghost-btn">取消</button>
+        <button id="btn-save-settings" class="primary-btn">保存并重连</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./renderer.js"></script>
+</body>
+</html>

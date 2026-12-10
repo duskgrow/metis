@@ -1,0 +1,20 @@
+{
+  "name": "@metis/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node -e \"console.log('@metis/mobile: PWA/Capacitor shell scaffold ready')\"",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node -e \"console.log('@metis/mobile: ok')\""
+  },
+  "dependencies": {
+    "@metis/client-core": "workspace:*",
+    "@metis/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
+  }
+}

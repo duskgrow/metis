@@ -1,0 +1,156 @@
+import {
+  signAuthExchangeRequest,
+  signHubLoginRequest,
+  type ExchangeMode,
+  type InteractionRole,
+  type NodeDescriptor,
+  type NodeHealthSnapshot,
+} from '@metis/protocol'
+
+export interface DeviceCredentials {
+  readonly deviceId: string
+  readonly privateKeyPem: string
+}
+
+export interface NodeSessionCookie {
+  readonly cookieHeader: string
+  readonly muxPath: string
+}
+
+export interface MetisHubClientOptions {
+  readonly hubUrl: string
+  readonly device?: DeviceCredentials
+  readonly fetchImpl?: typeof fetch
+}
+
+/**
+ * UI-framework-agnostic client core shared by Desktop, TUI, and Mobile.
+ * Exposure-agnostic: works identically whether Hub is reached via Cloudflare Tunnel,
+ * Caddy/Nginx, FRP, Tailscale, or direct LAN/loopback.
+ */
+export class MetisClientCore {
+  private readonly hubUrl: string
+  private readonly fetchImpl: typeof fetch
+  private readonly device?: DeviceCredentials
+  private hubCookieHeader?: string
+
+  constructor(options: MetisHubClientOptions) {
+    this.hubUrl = options.hubUrl.replace(/\/+$/, '')
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch
+    this.device = options.device
+  }
+
+  /** Authenticate this device against the Hub and retain its `metis-hub-session` cookie. */
+  async loginToHub(device?: DeviceCredentials): Promise<string> {
+    const creds = device ?? this.device
+    if (!creds) {
+      throw new Error('metis-client: DeviceCredentials are required for loginToHub')
+    }
+    const target = new URL(`${this.hubUrl}/api/hub/auth/login`)
+    const signed = signHubLoginRequest({
+      host: target.host,
+      deviceId: creds.deviceId,
+      privateKeyPem: creds.privateKeyPem,
+    })
+    const res = await this.fetchImpl(target.href, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(signed),
+    })
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '')
+      throw new Error(`metis-client: Hub login failed (${res.status}): ${detail}`)
+    }
+    const setCookie = res.headers.get('set-cookie')
+    if (setCookie) {
+      this.hubCookieHeader = setCookie.split(';', 1)[0] ?? undefined
+    }
+    return this.hubCookieHeader ?? ''
+  }
+
+  /** List all nodes currently known to the Hub. */
+  async listNodes(): Promise<NodeDescriptor[]> {
+    const res = await this.fetchImpl(`${this.hubUrl}/api/hub/nodes`, {
+      headers: {
+        accept: 'application/json',
+        ...(this.hubCookieHeader ? { cookie: this.hubCookieHeader } : {}),
+      },
+    })
+    if (!res.ok) {
+      throw new Error(`metis-client: Hub listNodes failed with HTTP ${res.status}`)
+    }
+    const body = (await res.json()) as { nodes: NodeDescriptor[] }
+    return body.nodes
+  }
+
+  /** Build the proxied base URL for one node through the Hub. */
+  nodeBaseUrl(nodeId: string): string {
+    return `${this.hubUrl}/nodes/${encodeURIComponent(nodeId)}`
+  }
+
+  /** Probe a node directly (or via Hub proxy URL). */
+  async checkHealth(baseUrl: string): Promise<NodeHealthSnapshot> {
+    const clean = baseUrl.replace(/\/+$/, '')
+    const res = await this.fetchImpl(`${clean}/metis/health`, {
+      headers: {
+        accept: 'application/json',
+        ...(this.hubCookieHeader ? { cookie: this.hubCookieHeader } : {}),
+      },
+    })
+    if (!res.ok) {
+      throw new Error(`metis-client: health check failed with HTTP ${res.status}`)
+    }
+    return (await res.json()) as NodeHealthSnapshot
+  }
+
+  /**
+   * Exchange the device's Ed25519 signature for a fresh native DSH Cookie.
+   * Works transparently across DSH Host restarts because the Host mints
+   * the cookie internally with its live process launchToken.
+   */
+  async exchangeSessionCookie(params: {
+    readonly baseUrl: string
+    readonly mode: ExchangeMode
+    readonly interactions?: InteractionRole
+    readonly device?: DeviceCredentials
+  }): Promise<NodeSessionCookie> {
+    const creds = params.device ?? this.device
+    if (!creds) {
+      throw new Error('metis-client: DeviceCredentials are required for exchangeSessionCookie')
+    }
+    const target = new URL(`${params.baseUrl.replace(/\/+$/, '')}/metis/auth/exchange`)
+    const signed = signAuthExchangeRequest({
+      host: target.host,
+      deviceId: creds.deviceId,
+      privateKeyPem: creds.privateKeyPem,
+      mode: params.mode,
+      interactions: params.interactions ?? 'answer',
+    })
+
+    const res = await this.fetchImpl(target.href, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'content-type': 'application/json',
+        ...(this.hubCookieHeader ? { cookie: this.hubCookieHeader } : {}),
+      },
+      body: JSON.stringify(signed),
+    })
+
+    if (res.status !== 302 && res.status !== 303 && res.status !== 200) {
+      const detail = await res.text().catch(() => '')
+      throw new Error(`metis-client: auth exchange failed (${res.status}): ${detail}`)
+    }
+
+    const setCookie = res.headers.get('set-cookie')
+    if (!setCookie) {
+      throw new Error('metis-client: auth exchange succeeded without Set-Cookie header')
+    }
+    const nodeCookie = setCookie.split(';', 1)[0] ?? ''
+    const combinedCookie = this.hubCookieHeader
+      ? `${this.hubCookieHeader}; ${nodeCookie}`
+      : nodeCookie
+    const muxPath = res.headers.get('location') ?? './api/remote.mux'
+    return { cookieHeader: combinedCookie, muxPath }
+  }
+}

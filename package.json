@@ -1,0 +1,35 @@
+{
+  "name": "metis-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.28.5",
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "check:node": "node scripts/check-node-version.mjs",
+    "check:docs": "node scripts/check-docs.mjs",
+    "check:secrets": "node scripts/pr-guard.mjs",
+    "check:commit": "node scripts/check-commit.mjs",
+    "verify:contract": "node --experimental-strip-types scripts/verify-dsh-contract.ts",
+    "typecheck": "pnpm -r run typecheck",
+    "build": "pnpm -r run build",
+    "test": "pnpm -r run test && node --test --test-isolation=none scripts/*.test.mjs",
+    "ci:checks": "node scripts/run-steps.mjs check:node verify:contract check:docs check:secrets",
+    "ci:workspace": "node scripts/run-steps.mjs build typecheck test",
+    "ci": "node scripts/run-steps.mjs check:node verify:contract check:docs check:secrets build typecheck test",
+    "smoke:server": "node scripts/smoke-real-dsh.mjs",
+    "smoke:desktop": "node scripts/smoke-desktop-local.mjs",
+    "dev:stack": "node scripts/dev-stack.mjs",
+    "dev:hub": "pnpm --filter @metis/hub dev",
+    "dev:server": "pnpm --filter @metis/server dev",
+    "dev:desktop": "pnpm --filter @metis/desktop dev",
+    "dev:tui": "pnpm --filter @metis/tui dev",
+    "dev:mobile": "pnpm --filter @metis/mobile dev"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
+  }
+}

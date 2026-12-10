@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Metis agent base",
+    "description": "Shared Metis agent capabilities layered over @deepseek-ai/dsh-base."
+  }
+}

@@ -1,0 +1,6 @@
+- insert:
+    - id: metis-base-runtime
+      name: '@metis/agent-base'
+      config:
+        brandName: Metis
+        personaNote: ''

@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import { checkNodeVersion } from './check-node-version.mjs'
+import { validateCommitMessage } from './check-commit.mjs'
+import { parseAddedLinesFromDiff, scanLinesForSecrets } from './pr-guard.mjs'
+import { extractListedSkills, extractRelativeMarkdownLinks, parseSkillFrontmatter } from './check-docs.mjs'
+import { formatSummary, runSteps } from './run-steps.mjs'
+
+describe('engineering scripts', () => {
+  it('validates Node.js version compatibility against .node-version', () => {
+    assert.equal(checkNodeVersion({ expected: '24.21.0', actual: '24.21.0' }).ok, true)
+    assert.equal(checkNodeVersion({ expected: '24.21.0', actual: '24.22.1' }).ok, true)
+    assert.equal(checkNodeVersion({ expected: '24.21.0', actual: '22.14.0' }).ok, false)
+  })
+
+  it('validates lightweight Conventional Commits (English header + optional Chinese body)', () => {
+    assert.equal(validateCommitMessage('feat(desktop): add compact node rail').ok, true)
+    assert.equal(
+      validateCommitMessage('fix(hub): isolate node cookies (#42)\n\n修复多主机同域 Cookie 串扰。\n\n- 增加回归测试').ok,
+      true,
+    )
+    assert.equal(validateCommitMessage('feat(hub): 中文标题').ok, false)
+    assert.equal(validateCommitMessage('feat(hub): valid\n\n<!-- leftover comment -->').ok, false)
+    assert.equal(
+      validateCommitMessage('feat(hub): valid\n\nCo-Authored-By: Claude <noreply@anthropic.com>').ok,
+      false,
+    )
+  })
+
+  it('detects secret shapes while respecting pr-guard:allow markers', () => {
+    const sampleSecret = ['sk', 'live', '1234567890abcdefghijklmnop'].join('-')
+    const diff = [
+      '+++ b/example.ts',
+      '@@ -1,0 +1,3 @@',
+      `+const fake = "${sampleSecret}"`,
+      `+const docSample = "${sampleSecret}" // pr-guard:allow`,
+      '+const clean = "hello"',
+    ].join('\n')
+    const added = parseAddedLinesFromDiff(diff)
+    const findings = scanLinesForSecrets(added, 'example.ts')
+    assert.equal(findings.length, 1)
+    assert.equal(findings[0].rule, 'provider-api-key')
+  })
+
+  it('parses skill frontmatter strictly and rejects unquoted colons', () => {
+    const good = '---\nname: doc-maintenance\ndescription: "Keep docs clean: canonical rules"\n---\n# Body\n'
+    const parsedGood = parseSkillFrontmatter(good)
+    assert.deepEqual(parsedGood.errors, [])
+    assert.equal(parsedGood.fields.name, 'doc-maintenance')
+
+    const bad = '---\nname: doc-maintenance\ndescription: Keep docs clean: unquoted colon\n---\n# Body\n'
+    const parsedBad = parseSkillFrontmatter(bad)
+    assert.ok(parsedBad.errors.length > 0)
+  })
+
+  it('extracts listed skills and relative markdown links while skipping fenced code blocks', () => {
+    const agents = '## Skills\n\n- `doc-maintenance` — docs discipline\n- `review` — diff review\n'
+    assert.deepEqual(extractListedSkills(agents), ['doc-maintenance', 'review'])
+
+    const md = [
+      'See [Architecture](./docs/architecture.md) and [External](https://example.com).',
+      '```md',
+      'Ignored [broken](./does-not-exist.md)',
+      '```',
+    ].join('\n')
+    const links = extractRelativeMarkdownLinks(md)
+    assert.equal(links.length, 1)
+    assert.equal(links[0].target, './docs/architecture.md')
+  })
+
+  it('runs steps without short-circuiting and formats a readable summary', () => {
+    let t = 0
+    const summary = runSteps(['check:node', 'check:docs'], {
+      runStep: (step) => ({ status: step === 'check:node' ? 1 : 0, signal: null }),
+      now: () => (t += 100),
+      log: () => {},
+    })
+    assert.equal(summary.allPassed, false)
+    assert.equal(summary.results.length, 2)
+    assert.equal(summary.results[1].passed, true)
+    assert.match(formatSummary(summary), /Total: 1\/2 passed, 1 failed/)
+  })
+})

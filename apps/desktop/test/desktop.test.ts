@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { AuthorizedDeviceStore } from '@metis/protocol'
+import { createAuthExchangeHandler } from '@metis/agent-server'
+import { createHubServer } from '../../hub/dist/server.js'
+import {
+  DesktopConfigStore,
+  buildDesktopNodeList,
+  parseSetCookieHeader,
+  prepareNodeNavigation,
+} from '../dist/main.js'
+
+test('DesktopConfigStore generates persistent Ed25519 identity and preserves updates', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'metis-desktop-cfg-'))
+  try {
+    const store = new DesktopConfigStore(join(dir, 'desktop-config.json'))
+    const first = store.loadOrInit()
+    assert.ok(first.deviceId.startsWith('desktop-'))
+    assert.match(first.publicKeyPem, /BEGIN PUBLIC KEY/)
+    assert.match(first.privateKeyPem, /BEGIN PRIVATE KEY/)
+    assert.equal(first.enableLocalPrivate, true)
+
+    const updated = store.update({ hubUrl: 'https://metis.example.com', lastActiveNodeId: 'local-private' })
+    const reloaded = store.loadOrInit()
+    assert.equal(reloaded.deviceId, first.deviceId)
+    assert.equal(reloaded.publicKeyPem, first.publicKeyPem)
+    assert.equal(reloaded.hubUrl, 'https://metis.example.com')
+    assert.equal(updated.lastActiveNodeId, 'local-private')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('parseSetCookieHeader extracts cookie name, value, path, httpOnly, and secure flags', () => {
+  const parsed = parseSetCookieHeader(
+    'dsh-auth-abc=v1.payload.sig; Max-Age=2592000; Path=/nodes/home-mac/; HttpOnly; SameSite=Strict; Secure',
+  )
+  assert.deepEqual(parsed, {
+    name: 'dsh-auth-abc',
+    value: 'v1.payload.sig',
+    path: '/nodes/home-mac/',
+    httpOnly: true,
+    secure: true,
+  })
+})
+
+test('prepareNodeNavigation prepares local-private URL and Hub-proxied remote cookies end-to-end', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'metis-desktop-nav-'))
+  try {
+    const configStore = new DesktopConfigStore(join(dir, 'desktop-config.json'))
+    const config = configStore.loadOrInit()
+
+    // Register Desktop's public key in shared AuthorizedDeviceStore
+    const devices = new AuthorizedDeviceStore(join(dir, 'authorized_devices.json'))
+    devices.addOrUpdate({
+      deviceId: config.deviceId,
+      label: config.deviceLabel,
+      publicKeyPem: config.publicKeyPem,
+      addedAt: Date.now(),
+    })
+
+    // Mock remote node with real @metis/agent-server exchange handler
+    const exchangeHandler = createAuthExchangeHandler({
+      store: devices,
+      connection: {
+        authenticatedUrl: (base) => `${base}?token=remote-token`,
+        authorizeIndex: (_req: any, res: any) => {
+          res.writeHead(303, {
+            location: './',
+            'set-cookie': 'dsh-auth-remote=v1.browser.sig; Path=/; HttpOnly; SameSite=Strict',
+          })
+          res.end()
+          return false
+        },
+        authorizeConnect: () => {},
+      },
+    })
+
+    const mockNode = createServer(async (req, res) => {
+      if (req.url === '/metis/auth/exchange') {
+        await exchangeHandler(req, res)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => mockNode.listen(0, '127.0.0.1', resolve))
+    const nodePort = (mockNode.address() as AddressInfo).port
+
+    const { server: hub } = createHubServer({
+      nodeSecret: 'nav-secret',
+      deviceStore: devices,
+    })
+    await new Promise<void>((resolve) => hub.listen(0, '127.0.0.1', resolve))
+    const hubPort = (hub.address() as AddressInfo).port
+    const hubUrl = `http://127.0.0.1:${hubPort}`
+
+    try {
+      await fetch(`${hubUrl}/api/hub/nodes/heartbeat`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer nav-secret',
+        },
+        body: JSON.stringify({
+          nodeId: 'lab-linux',
+          name: 'Lab Linux',
+          platform: 'linux',
+          arch: 'x64',
+          dshVersion: '0.2.2-rc.5',
+          metisVersion: '0.1.0',
+          upstreamUrl: `http://127.0.0.1:${nodePort}`,
+          tags: ['gpu'],
+        }),
+      })
+
+      const fullConfig = configStore.update({ hubUrl })
+      const nodes = buildDesktopNodeList({
+        config: fullConfig,
+        localState: {
+          phase: 'ready',
+          originUrl: 'http://127.0.0.1:41000',
+          authenticatedUrl: 'http://127.0.0.1:41000/?token=local-secret',
+        },
+        hubNodes: [
+          {
+            nodeId: 'lab-linux',
+            name: 'Lab Linux',
+            platform: 'linux',
+            arch: 'x64',
+            dshVersion: '0.2.2-rc.5',
+            metisVersion: '0.1.0',
+            upstreamUrl: `http://127.0.0.1:${nodePort}`,
+            tags: ['gpu'],
+            status: 'online',
+            lastSeenAt: Date.now(),
+          },
+        ],
+      })
+
+      assert.equal(nodes.length, 2)
+      const localNav = await prepareNodeNavigation({ node: nodes[0]!, config: fullConfig })
+      assert.equal(localNav.targetUrl, 'http://127.0.0.1:41000/?token=local-secret')
+      assert.equal(localNav.cookiesToInject.length, 0)
+
+      const remoteNav = await prepareNodeNavigation({ node: nodes[1]!, config: fullConfig })
+      assert.equal(remoteNav.targetUrl, `${hubUrl}/nodes/lab-linux/`)
+      const names = remoteNav.cookiesToInject.map((c) => c.cookie.name)
+      assert.ok(names.includes('metis-hub-session'))
+      assert.ok(names.includes('dsh-auth-remote'))
+    } finally {
+      hub.close()
+      mockNode.close()
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

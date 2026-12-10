@@ -1,0 +1,19 @@
+# Hard-fail secret scan over added lines in a PR diff.
+name: PR Guard
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pr-guard:
+    name: pr guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - run: node scripts/pr-guard.mjs
