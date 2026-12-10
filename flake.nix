@@ -24,9 +24,16 @@
             node
             pkgs.pnpm
             pkgs.git
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.electron
           ];
 
           shellHook = ''
+            ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              export METIS_ELECTRON_EXECUTABLE="''${METIS_ELECTRON_EXECUTABLE:-${pkgs.electron}/bin/electron}"
+              export DSH_NODE_EXECUTABLE="''${DSH_NODE_EXECUTABLE:-${node}/bin/node}"
+            ''}
             if [ -d .git/hooks ] && [ -z "''${CI:-}" ]; then
               printf '%s\n' '#!/bin/sh' 'set -e' 'exec node scripts/pr-guard.mjs --staged' > .git/hooks/pre-commit
               printf '%s\n' '#!/bin/sh' 'set -e' 'exec node scripts/check-commit.mjs "$1"' > .git/hooks/commit-msg

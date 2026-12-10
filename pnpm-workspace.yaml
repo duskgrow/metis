@@ -25,4 +25,8 @@ catalog:
   electron: '^36.0.0'
 
 allowBuilds:
+  '@deepseek-ai/dsh-subprocess-local': true
   electron: true
+  koffi: true
+  node-pty: true
+  protobufjs: false
