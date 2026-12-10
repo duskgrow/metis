@@ -21,6 +21,7 @@
     "ci": "node scripts/run-steps.mjs check:node verify:contract check:docs check:secrets build typecheck test",
     "smoke:server": "node scripts/smoke-real-dsh.mjs",
     "smoke:desktop": "node scripts/smoke-desktop-local.mjs",
+    "package:host": "node scripts/package-host.mjs",
     "dev:stack": "node scripts/dev-stack.mjs",
     "dev:hub": "pnpm --filter @metis/hub dev",
     "dev:server": "pnpm --filter @metis/server dev",

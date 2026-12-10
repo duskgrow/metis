@@ -1,10 +1,36 @@
 # 多机部署与接入指南
 
-Metis Hub 默认仅监听本机回环地址（`127.0.0.1:4780`），本身提供完整的 Ed25519 设备鉴权与会话隔离。外网或跨网段访问通过可插拔的接入层完成，更换接入方式不需要修改 Metis 代码。
+Metis 无头服务端以**单一自包含便携包**（`metis-host-<os>-<arch>.tar.gz`）交付，内含匹配版本的 Node.js、裁剪后的运行时依赖以及统一入口 `bin/metis`，不需要在受管主机上额外安装全局 Node、pnpm、源码或外部 runtime 目录。所有运行态数据严格隔离在 `METIS_HOME`（默认 `~/.metis`）内，不触碰宿主 `~/.dsh`。
 
-架构原则与安全边界见 [系统架构](architecture.md)。以下示例均假设对外入口域名为 `https://metis.example.com`，Metis Hub 监听 `127.0.0.1:4780`。
+架构原则与三段链路安全模型见 [系统架构](architecture.md)。
 
-## 接入层通用要求
+## 1. 构建与使用自包含无头包
+
+在目标架构主机上构建便携包：
+
+```bash
+pnpm run build
+pnpm run package:host   # 产出 dist/release/metis-host-<os>-<arch>.tar.gz
+```
+
+解包后只有一个命令入口 `bin/metis`：
+
+```bash
+# 导入客户端（Desktop / 手机）的 Ed25519 公钥
+bin/metis pair --device-id desktop-win --label "Windows Desktop" --pubkey win.pub
+
+# 启动多主机网关（默认 127.0.0.1:4780）
+bin/metis hub --node-secret "<cluster-token>"
+
+# 启动受管主机节点并注册到 Hub（默认 127.0.0.1:4790）
+bin/metis server --hub-url http://127.0.0.1:4780 --hub-token "<cluster-token>" --trusted-host metis.example.com
+```
+
+在 NixOS 等声明式系统上，推荐将服务交由系统配置（例如 `systemd.user.services`）声明式管理，`ExecStart` 直接指向发行包内的 `bin/metis hub` 与 `bin/metis server`，与开发源码目录完全隔离。
+
+## 2. 外网接入层通用要求
+
+Metis Hub 默认仅监听本机回环地址（`127.0.0.1:4780`），本身提供完整的 Ed25519 设备鉴权与会话隔离。以下接入示例均假设对外入口域名为 `https://metis.example.com`，Metis Hub 监听 `127.0.0.1:4780`。
 
 无论采用哪种接入方式，只需满足四项标准条件：
 

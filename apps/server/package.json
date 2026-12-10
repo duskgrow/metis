@@ -4,18 +4,20 @@
   "private": true,
   "type": "module",
   "bin": {
+    "metis": "./dist/bin.js",
     "metis-server": "./dist/bin.js"
   },
   "scripts": {
     "dev": "node --experimental-strip-types src/bin.ts",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node -e \"console.log('@metis/server: ok')\""
+    "test": "node --experimental-strip-types --test --test-isolation=none test/*.test.ts"
   },
   "dependencies": {
     "@metis/agent-base": "workspace:*",
     "@metis/agent-server": "workspace:*",
     "@metis/dsh-adapter": "workspace:*",
+    "@metis/hub": "workspace:*",
     "@metis/protocol": "workspace:*",
     "@metis/ui-web-plugins": "workspace:*"
   },

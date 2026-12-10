@@ -101,6 +101,9 @@ importers:
       '@metis/dsh-adapter':
         specifier: workspace:*
         version: link:../../packages/dsh-adapter
+      '@metis/hub':
+        specifier: workspace:*
+        version: link:../hub
       '@metis/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol

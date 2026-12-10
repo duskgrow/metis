@@ -1,0 +1,207 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { DSH_TARGET_VERSION, METIS_PROFILE_BUNDLES, resolveMetisHome } from '@metis/dsh-adapter'
+import { AuthorizedDeviceStore, generateDeviceKeyPair } from '@metis/protocol'
+import { createHubServer } from '@metis/hub'
+import { startMetisServer } from './launcher.js'
+
+export interface CliIo {
+  readonly log: (line: string) => void
+  readonly error: (line: string) => void
+  readonly env: NodeJS.ProcessEnv
+}
+
+export function getFlag(args: readonly string[], name: string): string | undefined {
+  const index = args.indexOf(name)
+  return index >= 0 ? args[index + 1] : undefined
+}
+
+export function getAllFlags(args: readonly string[], name: string): string[] {
+  const values: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === name && args[i + 1]) {
+      values.push(args[i + 1]!)
+    }
+  }
+  return values
+}
+
+export function resolveDevicesFile(args: readonly string[], env: NodeJS.ProcessEnv): string {
+  const explicit = getFlag(args, '--devices-file') ?? env.METIS_AUTHORIZED_DEVICES_FILE
+  if (explicit) return explicit
+  return join(resolveMetisHome(env), 'authorized_devices.json')
+}
+
+export function formatHelpText(): string {
+  return `metis (headless host & hub CLI, runtime baseline ${DSH_TARGET_VERSION})
+
+Usage:
+  metis server [--host 127.0.0.1] [--port 4790] [--hub-url <url>] [--hub-token <token>] [--trusted-host <host>]
+  metis hub    [--host 127.0.0.1] [--port 4780] [--public-url <url>] [--node-secret <token>] [--disable-auth]
+  metis pair   --device-id <id> [--label <name>] [--pubkey <path-to-pem>]
+  metis revoke --device-id <id>
+  metis devices
+  metis --version
+
+Notes:
+  - \`metis start\` is accepted as an alias for \`metis server\`.
+  - All persistent state is strictly isolated under METIS_HOME (default ~/.metis).
+`
+}
+
+export async function runMetisCli(
+  argv: readonly string[],
+  io: CliIo = {
+    log: (line) => console.log(line),
+    error: (line) => console.error(line),
+    env: process.env,
+  },
+): Promise<number> {
+  const command = argv[0] ?? 'help'
+  const devicesFile = resolveDevicesFile(argv, io.env)
+
+  if (command === '--version' || command === '-v' || command === 'version') {
+    io.log(`metis 0.1.0 (runtime baseline ${DSH_TARGET_VERSION})`)
+    return 0
+  }
+
+  switch (command) {
+    case 'pair': {
+      const deviceId = getFlag(argv, '--device-id') ?? `device-${Date.now()}`
+      const label = getFlag(argv, '--label') ?? deviceId
+      const pubkeyPath = getFlag(argv, '--pubkey')
+      const store = new AuthorizedDeviceStore(devicesFile)
+
+      if (pubkeyPath) {
+        const publicKeyPem = readFileSync(pubkeyPath, 'utf8').trim()
+        if (!publicKeyPem.includes('BEGIN PUBLIC KEY')) {
+          io.error(`error: ${pubkeyPath} does not contain a PEM public key`)
+          return 1
+        }
+        store.addOrUpdate({
+          deviceId,
+          label,
+          publicKeyPem: `${publicKeyPem}\n`,
+          addedAt: Date.now(),
+        })
+        io.log(JSON.stringify({
+          ok: true,
+          message: 'Existing client public key authorized.',
+          devicesFile,
+          deviceId,
+          label,
+        }, null, 2))
+        return 0
+      }
+
+      const pair = generateDeviceKeyPair()
+      store.addOrUpdate({
+        deviceId,
+        label,
+        publicKeyPem: pair.publicKeyPem,
+        addedAt: Date.now(),
+      })
+      io.log(JSON.stringify({
+        ok: true,
+        message: 'Authorized device registered. Store privateKeyPem securely on the client device.',
+        devicesFile,
+        deviceId,
+        label,
+        privateKeyPem: pair.privateKeyPem,
+      }, null, 2))
+      return 0
+    }
+
+    case 'revoke': {
+      const deviceId = getFlag(argv, '--device-id')
+      if (!deviceId) {
+        io.error('error: --device-id is required')
+        return 1
+      }
+      const store = new AuthorizedDeviceStore(devicesFile)
+      const revoked = store.revoke(deviceId)
+      io.log(JSON.stringify({ ok: revoked, deviceId, devicesFile }, null, 2))
+      return 0
+    }
+
+    case 'devices': {
+      const store = new AuthorizedDeviceStore(devicesFile)
+      io.log(JSON.stringify(store.load(), null, 2))
+      return 0
+    }
+
+    case 'hub': {
+      const host = getFlag(argv, '--host') ?? io.env.METIS_HUB_HOST ?? '127.0.0.1'
+      const portRaw = getFlag(argv, '--port') ?? io.env.METIS_HUB_PORT ?? '4780'
+      const port = Number(portRaw)
+      const publicUrl = getFlag(argv, '--public-url') ?? io.env.METIS_PUBLIC_URL
+      const nodeSecret = getFlag(argv, '--node-secret') ?? io.env.METIS_HUB_TOKEN
+      const authDisabled = argv.includes('--disable-auth') || io.env.METIS_HUB_DISABLE_AUTH === '1'
+      const deviceStore = authDisabled ? undefined : new AuthorizedDeviceStore(devicesFile)
+
+      const { server } = createHubServer({
+        host,
+        port,
+        publicUrl,
+        nodeSecret,
+        deviceStore,
+      })
+
+      await new Promise<void>((resolveListen, rejectListen) => {
+        server.once('error', rejectListen)
+        server.listen(port, host, () => {
+          io.log(`[metis-hub] listening on http://${host}:${port}`)
+          if (publicUrl) {
+            io.log(`[metis-hub] advertised public URL: ${publicUrl}`)
+          }
+          io.log(
+            `[metis-hub] auth gate: ${authDisabled ? 'DISABLED (local dev only)' : `Ed25519 (${devicesFile})`}`,
+          )
+          resolveListen()
+        })
+      })
+      return 0
+    }
+
+    case 'server':
+    case 'start': {
+      if (argv.includes('--dry-run')) {
+        io.log(`[metis-server] dry-run mode (runtime baseline ${DSH_TARGET_VERSION})`)
+        for (const bundle of METIS_PROFILE_BUNDLES.server) {
+          io.log(`  - ${bundle}`)
+        }
+        return 0
+      }
+      const portRaw = getFlag(argv, '--port') ?? io.env.METIS_BIND_PORT
+      await startMetisServer({
+        metisHome: getFlag(argv, '--home') ?? io.env.METIS_HOME,
+        profileDir: getFlag(argv, '--profile-dir'),
+        host: getFlag(argv, '--host') ?? io.env.METIS_BIND_HOST ?? '127.0.0.1',
+        port: portRaw !== undefined ? Number(portRaw) : 4790,
+        publicUrl: getFlag(argv, '--public-url') ?? io.env.METIS_PUBLIC_URL,
+        trustedHosts: getAllFlags(argv, '--trusted-host'),
+        openBrowser: argv.includes('--open'),
+        dshInstallDir: getFlag(argv, '--dsh-dir') ?? io.env.DSH_INSTALL_DIR,
+        nodeId: getFlag(argv, '--node-id') ?? io.env.METIS_NODE_ID,
+        nodeName: getFlag(argv, '--node-name') ?? io.env.METIS_NODE_NAME,
+        hubUrl: getFlag(argv, '--hub-url') ?? io.env.METIS_HUB_URL,
+        hubToken: getFlag(argv, '--hub-token') ?? io.env.METIS_HUB_TOKEN,
+        authorizedDevicesFile: devicesFile,
+      })
+      return 0
+    }
+
+    case 'help':
+    case '--help':
+    case '-h': {
+      io.log(formatHelpText())
+      return 0
+    }
+
+    default: {
+      io.error(`error: unknown command \`${command}\`\n`)
+      io.log(formatHelpText())
+      return 1
+    }
+  }
+}

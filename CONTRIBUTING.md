@@ -15,6 +15,7 @@ pnpm install --frozen-lockfile
 pnpm run ci             # 完整本地质量门禁（非短路跑完全部检查并输出汇总表）
 pnpm run ci:checks      # 仅静态检查（Node 版本、运行时契约、文档链接、密钥扫描）
 pnpm run ci:workspace   # 构建、TypeScript 类型检查与全部测试
+pnpm run package:host   # 构建自包含无头主机发行包（dist/release/metis-host-<os>-<arch>.tar.gz）
 pnpm run smoke:server   # 真实主机运行冒烟测试
 pnpm run smoke:desktop  # Desktop 私有本地 Server 冒烟测试
 ```

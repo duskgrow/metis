@@ -39,10 +39,9 @@ pnpm run dev:desktop
 其他常用开发入口：
 
 ```bash
-pnpm run dev:stack    # 在隔离的 .metis-dev 下同时拉起开发态 Hub + Server，用于秒级联调
-pnpm run dev:hub      # 单独启动多主机网关（默认 127.0.0.1:4780）
-pnpm run dev:server   # 单独启动无头主机服务
-pnpm run dev:tui      # 启动终端客户端
+pnpm run dev:stack      # 在隔离的 .metis-dev 下同时拉起开发态 Hub + Server，用于秒级联调
+pnpm run package:host   # 打出单一自包含无头发行包（内置匹配 Node 与 bin/metis 统一入口）
+pnpm run dev:tui        # 启动终端客户端
 ```
 
 所有本地配置、设备密钥与运行时数据统一保存在 `METIS_HOME`（默认 `~/.metis`）。设置不同的 `METIS_HOME` 即可并行运行完全隔离的开发与生产实例。

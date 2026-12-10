@@ -5,6 +5,12 @@ import { validateCommitMessage } from './check-commit.mjs'
 import { parseAddedLinesFromDiff, scanLinesForSecrets } from './pr-guard.mjs'
 import { extractListedSkills, extractRelativeMarkdownLinks, parseSkillFrontmatter } from './check-docs.mjs'
 import { formatSummary, runSteps } from './run-steps.mjs'
+import {
+  readDshBaselineVersion,
+  renderPosixLauncher,
+  renderWindowsLauncher,
+  stripWorkspaceDepsForBundle,
+} from './package-host.mjs'
 
 describe('engineering scripts', () => {
   it('validates Node.js version compatibility against .node-version', () => {
@@ -79,5 +85,21 @@ describe('engineering scripts', () => {
     assert.equal(summary.results.length, 2)
     assert.equal(summary.results[1].passed, true)
     assert.match(formatSummary(summary), /Total: 1\/2 passed, 1 failed/)
+  })
+
+  it('generates self-contained host launchers and strips workspace/dev fields for bundle manifests', () => {
+    assert.match(readDshBaselineVersion(), /^\d+\.\d+\.\d+/)
+    assert.match(renderPosixLauncher(), /runtime\/node.*@metis\/server\/dist\/bin\.js/)
+    assert.match(renderWindowsLauncher(), /runtime\\node\.exe.*@metis\\server\\dist\\bin\.js/)
+    const cleaned = stripWorkspaceDepsForBundle({
+      name: '@metis/server',
+      version: '0.1.0',
+      dependencies: { '@metis/hub': 'workspace:*', ws: '^8.0.0' },
+      devDependencies: { typescript: 'catalog:' },
+      scripts: { build: 'tsc' },
+    })
+    assert.deepEqual(cleaned.dependencies, { ws: '^8.0.0' })
+    assert.equal(cleaned.devDependencies, undefined)
+    assert.equal(cleaned.scripts, undefined)
   })
 })
