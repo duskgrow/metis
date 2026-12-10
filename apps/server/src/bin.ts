@@ -11,18 +11,18 @@
  *   - `metis-server devices` — lists authorized / revoked devices.
  */
 
-import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { DSH_TARGET_VERSION, METIS_PROFILE_BUNDLES } from '@metis/dsh-adapter'
+import { DSH_TARGET_VERSION, METIS_PROFILE_BUNDLES, resolveMetisHome } from '@metis/dsh-adapter'
 import { AuthorizedDeviceStore, generateDeviceKeyPair } from '@metis/protocol'
 import { startMetisServer } from './launcher.js'
 
 const args = process.argv.slice(2)
 const command = args[0] ?? 'help'
 
+const metisHome = resolveMetisHome()
 const devicesFile =
   process.env.METIS_AUTHORIZED_DEVICES_FILE
-  ?? join(homedir(), '.metis', 'authorized_devices.json')
+  ?? join(metisHome, 'authorized_devices.json')
 
 function getFlag(name: string): string | undefined {
   const index = args.indexOf(name)

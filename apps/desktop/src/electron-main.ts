@@ -119,9 +119,10 @@ export async function runDesktopApp(): Promise<void> {
 
   const localServer = new PrivateLocalServerManager({
     serverBinPath: resolveServerBinPath(),
+    metisHome,
     runtimeExecutable: process.env.DSH_NODE_EXECUTABLE || process.execPath,
     dshInstallDir: process.env.DSH_INSTALL_DIR,
-    profileDir: join(metisHome, 'profiles', 'local-private'),
+    profileDir: join(metisHome, 'host', 'profile'),
     authorizedDevicesFile: localDevicesFile,
     host: '127.0.0.1',
     port: 0,

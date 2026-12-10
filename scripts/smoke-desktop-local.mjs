@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PrivateLocalServerManager } from '../apps/desktop/dist/local-server.js'
@@ -7,16 +7,22 @@ import { unlinkMetisProfileLinks } from '../apps/server/dist/launcher.js'
 import { safeRemoveTree } from './safe-rm.mjs'
 
 const tempDir = mkdtempSync(join(tmpdir(), 'metis-desktop-local-smoke-'))
-process.env.DSH_HOME = join(tempDir, 'dsh-home')
+const metisHome = join(tempDir, 'metis-home')
+const poisonDshHome = join(tempDir, 'poison-host-dsh-home')
+const profileDir = join(metisHome, 'host', 'profile')
+
+// Poison parent DSH_HOME to prove Desktop private server strictly isolates state into METIS_HOME/host.
+process.env.DSH_HOME = poisonDshHome
 process.env.DSH_TELEMETRY_DISABLED = '1'
 
 const serverBinPath = resolve('apps/server/dist/bin.js')
 const manager = new PrivateLocalServerManager({
   serverBinPath,
+  metisHome,
   runtimeExecutable: process.env.DSH_NODE_EXECUTABLE || process.execPath,
   dshInstallDir: process.env.DSH_INSTALL_DIR,
-  profileDir: join(tempDir, 'private-profile'),
-  authorizedDevicesFile: join(tempDir, 'authorized_devices.json'),
+  profileDir,
+  authorizedDevicesFile: join(metisHome, 'authorized_devices.json'),
   host: '127.0.0.1',
   port: 0,
   startupTimeoutMs: 30_000,
@@ -28,6 +34,8 @@ try {
   assert.equal(state.phase, 'ready', `Expected ready state, got ${JSON.stringify(state)}`)
   assert.ok(state.authenticatedUrl, 'Expected authenticatedUrl')
   assert.ok(state.originUrl, 'Expected originUrl')
+  assert.equal(existsSync(poisonDshHome), false, 'Desktop private server must never touch parent DSH_HOME')
+  assert.equal(existsSync(join(metisHome, 'host')), true, 'Isolated runtime home must exist under METIS_HOME/host')
 
   // Verify the spawned private server answers /metis/health
   const healthRes = await fetch(`${state.originUrl}/metis/health`)
@@ -56,7 +64,7 @@ try {
   manager.stop()
   await new Promise((r) => setTimeout(r, 300))
   try {
-    unlinkMetisProfileLinks(join(tempDir, 'private-profile'))
+    unlinkMetisProfileLinks(profileDir)
     safeRemoveTree(tempDir)
   } catch {}
   process.exit(exitCode)

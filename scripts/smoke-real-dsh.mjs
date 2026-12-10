@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AuthorizedDeviceStore, generateDeviceKeyPair } from '../packages/protocol/dist/index.js'
@@ -9,11 +9,13 @@ import { startMetisServer, unlinkMetisProfileLinks } from '../apps/server/dist/l
 import { safeRemoveTree } from './safe-rm.mjs'
 
 const tempDir = mkdtempSync(join(tmpdir(), 'metis-real-dsh-e2e-'))
-const devicesFile = join(tempDir, 'authorized_devices.json')
-const profileDir = join(tempDir, 'server-profile')
-const dshHome = join(tempDir, 'dsh-home')
+const metisHome = join(tempDir, 'metis-home')
+const poisonDshHome = join(tempDir, 'poison-host-dsh-home')
+const devicesFile = join(metisHome, 'authorized_devices.json')
+const profileDir = join(metisHome, 'host', 'profile')
 
-process.env.DSH_HOME = dshHome
+// Poison parent DSH_HOME to prove startMetisServer overrides it with <METIS_HOME>/host.
+process.env.DSH_HOME = poisonDshHome
 process.env.DSH_TELEMETRY_DISABLED = '1'
 
 const deviceStore = new AuthorizedDeviceStore(devicesFile)
@@ -38,6 +40,7 @@ let exitCode = 0
 
 try {
   booted = await startMetisServer({
+    metisHome,
     profileDir,
     host: '127.0.0.1',
     port: 0,
@@ -49,6 +52,8 @@ try {
     hubToken: 'smoke-secret',
     authorizedDevicesFile: devicesFile,
   })
+  assert.equal(existsSync(poisonDshHome), false, 'Metis must never read or create parent DSH_HOME')
+  assert.equal(existsSync(join(metisHome, 'host')), true, 'Isolated runtime home must live under METIS_HOME/host')
 
   const client = new MetisClientCore({
     hubUrl,

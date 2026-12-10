@@ -1,4 +1,91 @@
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+
 export const DSH_TARGET_VERSION = '0.2.2-rc.5' as const
+
+/**
+ * Environment variables that could leak host DSH state/sessions into a Metis
+ * process when launched from another DSH terminal or host environment.
+ */
+const LEAKED_DSH_ENV_KEYS = [
+  'DSH_HOME',
+  'DSH_AGENTS_HOME',
+  'DSH_PROFILE',
+  'DSH_SESSION_ID',
+  'DSH_WEB_URL',
+  'DSH_DATA_DIR',
+  'DSH_CONFIG_DIR',
+  'DSH_CACHE_DIR',
+  'DSH_STATE_DIR',
+] as const
+
+/** Resolve Metis single state root (`METIS_HOME`, defaulting to `~/.metis`). */
+export function resolveMetisHome(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.METIS_HOME?.trim()
+  return configured ? resolve(configured) : join(homedir(), '.metis')
+}
+
+/** Resolve isolated underlying host runtime home under `METIS_HOME/host`. */
+export function resolveMetisHostHome(metisHome: string): string {
+  return join(resolve(metisHome), 'host')
+}
+
+/** Resolve isolated agent configuration root under `METIS_HOME/agents`. */
+export function resolveMetisAgentsHome(metisHome: string): string {
+  return join(resolve(metisHome), 'agents')
+}
+
+export interface IsolatedRuntimeEnvOptions {
+  readonly metisHome: string
+  readonly baseEnv?: NodeJS.ProcessEnv
+  readonly dshInstallDir?: string
+  readonly agentsHome?: string
+}
+
+/**
+ * Build a sanitized process environment for the embedded runtime so Metis
+ * never reads or mutates the host machine's `~/.dsh` or `~/.agents` state
+ * (even when launched from inside another DSH session).
+ */
+export function buildIsolatedRuntimeEnv(options: IsolatedRuntimeEnvOptions): NodeJS.ProcessEnv {
+  const metisHome = resolve(options.metisHome)
+  const hostHome = resolveMetisHostHome(metisHome)
+  const agentsHome = options.agentsHome ? resolve(options.agentsHome) : resolveMetisAgentsHome(metisHome)
+
+  const env: NodeJS.ProcessEnv = { ...(options.baseEnv ?? process.env) }
+  for (const key of LEAKED_DSH_ENV_KEYS) {
+    delete env[key]
+  }
+  env.METIS_HOME = metisHome
+  env.DSH_HOME = hostHome
+  env.DSH_AGENTS_HOME = agentsHome
+  if (options.dshInstallDir) {
+    env.DSH_INSTALL_DIR = options.dshInstallDir
+  }
+  return env
+}
+
+/** Apply isolated runtime environment variables in-place to `targetEnv` (default: `process.env`). */
+export function applyIsolatedRuntimeEnv(
+  options: Omit<IsolatedRuntimeEnvOptions, 'baseEnv'>,
+  targetEnv: NodeJS.ProcessEnv = process.env,
+): { readonly metisHome: string; readonly hostHome: string; readonly agentsHome: string } {
+  const next = buildIsolatedRuntimeEnv({ ...options, baseEnv: targetEnv })
+  for (const key of LEAKED_DSH_ENV_KEYS) {
+    delete targetEnv[key]
+  }
+  targetEnv.METIS_HOME = next.METIS_HOME
+  targetEnv.DSH_HOME = next.DSH_HOME
+  targetEnv.DSH_AGENTS_HOME = next.DSH_AGENTS_HOME
+  if (next.DSH_INSTALL_DIR) {
+    targetEnv.DSH_INSTALL_DIR = next.DSH_INSTALL_DIR
+  }
+  return {
+    metisHome: next.METIS_HOME!,
+    hostHome: next.DSH_HOME!,
+    agentsHome: next.DSH_AGENTS_HOME!,
+  }
+}
 
 export const METIS_PROFILE_BUNDLES = {
   server: [
@@ -82,13 +169,22 @@ export interface DshProfileRuntime {
 }
 
 export async function loadDshProfileRuntime(installDir?: string): Promise<DshProfileRuntime> {
+  const { realpathSync } = await import('node:fs')
   const { createRequire } = await import('node:module')
   const { pathToFileURL } = await import('node:url')
   const { join, resolve } = await import('node:path')
 
-  const anchor = installDir
+  const rawAnchor = installDir
     ? join(resolve(installDir), 'package.json')
     : createRequire(import.meta.url).resolve('@deepseek-ai/dsh/package.json')
+  // Resolve pnpm symlinks to their real .pnpm store path so sibling packages
+  // like @deepseek-ai/dsh-app-boot resolve reliably on Linux/macOS.
+  let anchor = rawAnchor
+  try {
+    anchor = realpathSync(rawAnchor)
+  } catch {
+    // Keep original anchor when running inside virtual archives (e.g. app.asar).
+  }
 
   const dshRequire = createRequire(anchor)
   const profileBootEntry = dshRequire.resolve('@deepseek-ai/dsh/profile-boot')

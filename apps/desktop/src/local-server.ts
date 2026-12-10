@@ -1,11 +1,12 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import { buildIsolatedRuntimeEnv, resolveMetisHome } from '@metis/dsh-adapter'
 
 export type LocalServerPhase = 'stopped' | 'starting' | 'ready' | 'error'
 
 export interface LocalServerState {
   readonly phase: LocalServerPhase
-  /** Authenticated startup URL printed by DSH web (http://127.0.0.1:<port>/?token=...). */
+  /** Authenticated startup URL printed by the host runtime (http://127.0.0.1:<port>/?token=...). */
   readonly authenticatedUrl?: string
   /** Clean origin URL (http://127.0.0.1:<port>). */
   readonly originUrl?: string
@@ -16,9 +17,11 @@ export interface LocalServerState {
 export interface ManagedLocalNodeOptions {
   /** Path to `@metis/server` dist/bin.js. */
   readonly serverBinPath: string
+  /** Single Metis state root (`METIS_HOME`); embedded runtime state is isolated under `<metisHome>/host`. */
+  readonly metisHome?: string
   /** Executable to spawn (defaults to process.execPath with ELECTRON_RUN_AS_NODE=1). */
   readonly runtimeExecutable?: string
-  /** Optional explicit DSH_INSTALL_DIR when running against a local DSH checkout or packaged app. */
+  /** Optional explicit DSH_INSTALL_DIR when running against a local runtime install. */
   readonly dshInstallDir?: string
   /** Optional profile directory for the private local server. */
   readonly profileDir?: string
@@ -100,12 +103,18 @@ export class PrivateLocalServerManager extends EventEmitter {
 
     this.setState({ phase: 'starting' })
 
+    const metisHome = this.options.metisHome ?? resolveMetisHome()
+    const isolatedEnv = buildIsolatedRuntimeEnv({
+      metisHome,
+      baseEnv: process.env,
+      dshInstallDir: this.options.dshInstallDir,
+    })
+
     const child = spawn(execPath, cliArgs, {
       env: {
-        ...process.env,
+        ...isolatedEnv,
         ELECTRON_RUN_AS_NODE: '1',
         METIS_LOCAL_PRIVATE: '1',
-        ...(this.options.dshInstallDir ? { DSH_INSTALL_DIR: this.options.dshInstallDir } : {}),
         ...(this.options.authorizedDevicesFile
           ? { METIS_AUTHORIZED_DEVICES_FILE: this.options.authorizedDevicesFile }
           : {}),

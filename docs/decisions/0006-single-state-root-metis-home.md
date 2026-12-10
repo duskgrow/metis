@@ -14,7 +14,8 @@ Metis 产品矩阵在单台个人主机上同时包含配置、设备密钥、�
 - `authorized_devices.json`：受管主机与 Hub 共享的已配对设备公钥白名单；
 - `desktop-config.json`：Metis Desktop 设备身份与连接配置（权限限制为仅当前用户可读写）；
 - `electron-data/`：桌面端隔离的浏览器分区与视图存储；
-- `profiles/`：Metis Server 托管的运行时 profile 与用户覆盖补丁。
+- `host/`：隔离的底层主机运行时根目录（启动前强制覆盖 `DSH_HOME=$METIS_HOME/host` 并剥离父进程残留的 `DSH_*` 运行态变量，确保 Metis 绝不读写宿主的 `~/.dsh`），内部包含 `profile/`、`sessions/`、`storages/`、`cache/`；
+- `agents/`：隔离的 Metis 代理扩展目录（强制覆盖 `DSH_AGENTS_HOME=$METIS_HOME/agents`）。
 
 开发与测试场景只需设置独立的 `METIS_HOME` 即可实现完全隔离，不读取也不污染用户的默认 `~/.metis`。
 

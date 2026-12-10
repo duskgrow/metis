@@ -24,6 +24,14 @@
   - 独立 `electron@36.9.5` 配合隔离的 `userData` 目录（`$METIS_HOME/electron-data`）与按节点划分的 Chromium 分区（`persist:metis-node-<nodeId>`）成功启动并渲染完整会话界面；
   - 自动化冒烟脚本 `scripts/smoke-desktop-local.mjs` 在本机终端实测通过。
 
+### 2026-12-10：Linux x64（NixOS）无头生产部署与跨公网握手实测
+
+- 环境：Linux x64（NixOS）、`@deepseek-ai/dsh@0.2.2-rc.5`（pnpm 安装）、`systemd --user` 常驻托管 `metis-hub`（`127.0.0.1:4780`）与 `metis-server`（`127.0.0.1:4790`）。
+- 实测结论：
+  - **Linux x64 Node 补丁版本敏感**：NixOS 下的 Node.js `24.21.0` 在 `runProfile` 加载阶段触发 `node-addon-require-builtin` 失败（`Unsupported/no-getter`）；切换为官方预编译布局的 Node.js **`24.18.0`** 后启动完全正常。
+  - **pnpm 软链解析边界**：pnpm 安装的 `node_modules/@deepseek-ai/dsh` 为软链接，调用 `createRequire` 前必须对其做 `realpathSync` 才能正确解析兄弟依赖 `@deepseek-ai/dsh-app-boot`（已在 `packages/dsh-adapter` 修复）。
+  - **跨公网端到端验证通过**：Windows 本机 Metis Desktop 使用真实 Ed25519 设备私钥，经 SSH 端口转发隧道接入 `nix-home` 的 Hub，完整走通 `POST /api/hub/auth/login` → `GET /api/hub/nodes`（发现 `nix-home` 在线）→ `GET /nodes/nix-home/metis/health` → `POST /nodes/nix-home/metis/auth/exchange` 换取浏览器会话 Cookie。
+
 ## 已知平台限制与工程约束
 
 1. **Windows 不可复用已打包的宿主桌面可执行文件充当 Electron 壳**：已打包 DSH 桌面程序内置的 `resources/app.asar` 会覆盖外部 `appDir` 参数并争夺同一份 Chromium GPU 缓存；Metis Desktop 必须使用独立 `electron` 依赖并显式设置独立的 `userData` 路径。

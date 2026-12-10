@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { AuthorizedDeviceStore } from '@metis/protocol'
 import { createHubServer } from './server.js'
 
@@ -9,9 +9,12 @@ const port = Number(process.env.METIS_HUB_PORT ?? 4780)
 const publicUrl = process.env.METIS_PUBLIC_URL
 const nodeSecret = process.env.METIS_HUB_TOKEN
 const authDisabled = process.env.METIS_HUB_DISABLE_AUTH === '1'
+const metisHome = process.env.METIS_HOME?.trim()
+  ? resolve(process.env.METIS_HOME.trim())
+  : join(homedir(), '.metis')
 const devicesFile =
   process.env.METIS_AUTHORIZED_DEVICES_FILE
-  ?? join(homedir(), '.metis', 'authorized_devices.json')
+  ?? join(metisHome, 'authorized_devices.json')
 
 const deviceStore = authDisabled ? undefined : new AuthorizedDeviceStore(devicesFile)
 

@@ -36,9 +36,10 @@ export function apply(ctx: Record<string, any>, config: MetisServerConfig = {}):
   const startedAt = Date.now()
   const nodeId = config.nodeId || hostname().toLowerCase().replace(/[^a-z0-9-]/g, '-')
   const nodeName = config.nodeName || hostname()
+  const metisHome = process.env.METIS_HOME?.trim() || join(homedir(), '.metis')
   const devicesFile =
     config.authorizedDevicesFile
-    || join(homedir(), '.metis', 'authorized_devices.json')
+    || join(metisHome, 'authorized_devices.json')
 
   const store = new AuthorizedDeviceStore(devicesFile)
 

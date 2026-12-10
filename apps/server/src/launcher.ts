@@ -1,14 +1,16 @@
 import { existsSync, lstatSync, mkdirSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
-import { homedir } from 'node:os'
 import {
   DSH_TARGET_VERSION,
   METIS_PROFILE_BUNDLES,
+  applyIsolatedRuntimeEnv,
   loadDshProfileRuntime,
+  resolveMetisHome,
 } from '@metis/dsh-adapter'
 
 export interface MetisServerLaunchOptions {
+  readonly metisHome?: string
   readonly profileDir?: string
   readonly host?: string
   readonly port?: number
@@ -136,12 +138,20 @@ export function unlinkMetisProfileLinks(profileDir: string): void {
 }
 
 /**
- * Boot a real DSH profile composed with Metis base, server-auth/hub, and web UI bundles.
+ * Boot a Metis Server instance backed by an isolated underlying runtime under
+ * `$METIS_HOME/host` so host `~/.dsh` and `~/.agents` are never touched.
  */
 export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
-  const metisHome = process.env.METIS_HOME || join(homedir(), '.metis')
+  const metisHome = options.metisHome ? resolve(options.metisHome) : resolveMetisHome()
+  const dshInstallDir = options.dshInstallDir ?? process.env.DSH_INSTALL_DIR
+
+  // Enforce strict product state isolation before loading runtime env or profiles.
+  const isolated = applyIsolatedRuntimeEnv({ metisHome, dshInstallDir })
+  mkdirSync(isolated.hostHome, { recursive: true })
+  mkdirSync(isolated.agentsHome, { recursive: true })
+
   const profileDir = ensureMetisServerProfile(
-    options.profileDir ?? join(metisHome, 'profiles', 'server'),
+    options.profileDir ?? join(isolated.hostHome, 'profile'),
   )
 
   if (options.nodeId) process.env.METIS_NODE_ID = options.nodeId
@@ -152,7 +162,6 @@ export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
     process.env.METIS_AUTHORIZED_DEVICES_FILE = options.authorizedDevicesFile
   }
 
-  const dshInstallDir = options.dshInstallDir ?? process.env.DSH_INSTALL_DIR
   const runtime = await loadDshProfileRuntime(dshInstallDir)
 
   const profile = runtime.loadProfileDirectory('metis-server', profileDir, runtime.installAnchor)
@@ -167,7 +176,8 @@ export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
     webArgs.push('--trusted-host', th)
   }
 
-  console.log(`[metis-server] booting DSH runtime (baseline ${DSH_TARGET_VERSION})`)
+  console.log(`[metis-server] booting runtime (baseline ${DSH_TARGET_VERSION})`)
+  console.log(`[metis-server] state root: ${isolated.metisHome} (isolated host dir: ${isolated.hostHome})`)
   console.log(`[metis-server] profile dir: ${profileDir}`)
 
   return runtime.runProfile({

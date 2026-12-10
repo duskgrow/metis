@@ -53,12 +53,16 @@ flowchart TD
   authorized_devices.json   已配对客户端 Ed25519 公钥白名单（Server / Hub 共用）
   desktop-config.json       Metis Desktop 本机设备密钥对、Hub 地址与直连书签（0600）
   electron-data/            Desktop 独立浏览器分区与本地视图缓存
-  profiles/
-    server/                 Metis Server 托管的运行时配置与用户覆盖 patch
+  host/                     隔离后的底层主机运行时根目录（强制覆盖 DSH_HOME，绝不读写宿主 ~/.dsh）
+    profile/                Metis Server 托管的运行时 profile 与用户覆盖 patch
+    sessions/               本主机持久化的会话历史
+    storages/               持久主机存储与工作区元数据
+    cache/                  可随时清理的临时缓存
+  agents/                   隔离的 Metis 代理扩展/技能目录（强制覆盖 DSH_AGENTS_HOME）
   work/                     （规划中）跨项目 Work 任务库与托管产物（对项目目录零侵入）
 ```
 
-用户自定义扩展与模型配置写入宿主状态目录下的覆盖文件，不随 Metis 或底层运行时升级被覆盖。
+**产品状态硬隔离**：Metis 启动底层运行时前会通过 `packages/dsh-adapter` 剥离父环境中可能泄露的 `DSH_*` 运行态变量，并将底层运行时根目录强制绑定到 `$METIS_HOME/host`、代理扩展目录绑定到 `$METIS_HOME/agents`。无论宿主机是否独立安装了官方 DeepSeek Harness，Metis 均不读取、不污染 `~/.dsh` 或 `~/.agents`。
 
 ## 三段传输链路与加密威胁模型
 
