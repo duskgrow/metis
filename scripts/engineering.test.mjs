@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { resolve } from 'node:path'
 import { describe, it } from 'node:test'
+import { resolveDesktopLaunchPlan } from '../apps/desktop/scripts/launch-electron.mjs'
 import { checkNodeVersion } from './check-node-version.mjs'
 import { validateCommitMessage } from './check-commit.mjs'
 import { parseAddedLinesFromDiff, scanLinesForSecrets } from './pr-guard.mjs'
@@ -101,5 +103,30 @@ describe('engineering scripts', () => {
     assert.deepEqual(cleaned.dependencies, { ws: '^8.0.0' })
     assert.equal(cleaned.devDependencies, undefined)
     assert.equal(cleaned.scripts, undefined)
+  })
+
+  it('isolates dev:desktop METIS_HOME by default while honoring explicit overrides and --prod-home', () => {
+    const fakeAppDir = resolve('/tmp/metis-repo/apps/desktop')
+    const expectedDefault = resolve('/tmp/metis-repo/.metis-dev/desktop')
+
+    // 1. Default dev launch isolates into .metis-dev/desktop and strips ELECTRON_RUN_AS_NODE
+    const def = resolveDesktopLaunchPlan([], { ELECTRON_RUN_AS_NODE: '1' }, fakeAppDir)
+    assert.equal(def.env.METIS_HOME, expectedDefault)
+    assert.equal(def.env.ELECTRON_RUN_AS_NODE, undefined)
+    assert.deepEqual(def.passArgs, [])
+
+    // 2. Explicit METIS_HOME is preserved
+    const explicit = resolveDesktopLaunchPlan([], { METIS_HOME: '/tmp/custom-home' }, fakeAppDir)
+    assert.equal(explicit.env.METIS_HOME, '/tmp/custom-home')
+
+    // 3. --dev-home <dir> after pnpm `--` separator sets custom dir and strips both tokens
+    const custom = resolveDesktopLaunchPlan(['--', '--dev-home', '.metis-dev', '--inspect'], {}, fakeAppDir)
+    assert.equal(custom.env.METIS_HOME, resolve('.metis-dev'))
+    assert.deepEqual(custom.passArgs, ['--inspect'])
+
+    // 4. --prod-home opts out of dev isolation so Desktop falls back to ~/.metis
+    const prod = resolveDesktopLaunchPlan(['--', '--prod-home'], {}, fakeAppDir)
+    assert.equal(prod.env.METIS_HOME, undefined)
+    assert.deepEqual(prod.passArgs, [])
   })
 })

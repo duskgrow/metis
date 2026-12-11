@@ -54,7 +54,7 @@ printf '%s\n\n%s\n' "$TITLE" "$BODY" | pnpm run check:commit -- -
 
 - **生产实例常驻不动**：Linux 上的正式 `Metis Server` 与 Windows 上的日常主力 `Metis Desktop` 使用各自默认 `~/.metis` 与正式端口（`:4780`），从独立安装目录运行；不要让正在协助开发的生产 Server 直接覆写重启自身运行的 `dist/`。
 - **开发实例隔离验证**：在仓库目录中修改代码后，通过自定义 `METIS_HOME`（如 `.metis-dev`）和开发端口（`:4781`）启动开发态验证；验证稳定后再显式升级生产实例。
-- **按平台分工调试界面**：协议、Server、Hub、TUI、Mobile PWA 与 Web 插件均可在远程 Linux 直接开发并通过端口转发实时预览；涉及 Windows 原生窗口壳（`apps/desktop` 边框与布局）时，在 Windows 本机节点执行 `pnpm run dev:desktop -- --dev-home .metis-dev` 旁开开发窗口实时调校。
+- **按平台分工调试界面**：协议、Server、Hub、TUI、Mobile PWA 与 Web 插件均可在远程 Linux 直接开发并通过端口转发实时预览；涉及 Windows 原生窗口壳（`apps/desktop` 边框与布局）时，在 Windows 本机节点直接执行 `pnpm run dev:desktop`（默认隔离至 `.metis-dev/desktop`，绝不触碰 `~/.metis`；如需连指定目录可传 `METIS_HOME=...` 或 `-- --dev-home <dir>`，确需直连生产目录才显式传 `-- --prod-home`）。
 
 ## 测试与平台注意
 

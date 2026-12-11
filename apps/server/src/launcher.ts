@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -43,12 +43,52 @@ function resolveMetisBundleDirs(): Map<string, string> {
   return map
 }
 
+function normalizeTargetPath(pathValue: string): string {
+  const cleaned = pathValue.replace(/^\\\\\?\\/, '')
+  try {
+    return realpathSync(cleaned)
+  } catch {
+    return resolve(cleaned)
+  }
+}
+
 function ensureScopedSymlink(nodeModulesDir: string, pkgName: string, targetDir: string): void {
   const parts = pkgName.split('/')
   const linkPath = join(nodeModulesDir, ...parts)
-  if (existsSync(linkPath)) return
+  const expectedTarget = normalizeTargetPath(targetDir)
+
+  let stat
+  try {
+    stat = lstatSync(linkPath)
+  } catch {
+    stat = undefined
+  }
+
+  if (stat) {
+    if (stat.isSymbolicLink()) {
+      let currentTarget: string | undefined
+      try {
+        const rawTarget = readlinkSync(linkPath).replace(/^\\\\\?\\/, '')
+        const absCurrent = resolve(dirname(linkPath), rawTarget)
+        if (existsSync(linkPath)) {
+          currentTarget = normalizeTargetPath(absCurrent)
+        }
+      } catch {
+        currentTarget = undefined
+      }
+
+      if (currentTarget === expectedTarget) {
+        return
+      }
+      unlinkScopedSymlink(nodeModulesDir, pkgName)
+    } else {
+      // Preserve real directories/files placed manually or by external bundlers.
+      return
+    }
+  }
+
   mkdirSync(dirname(linkPath), { recursive: true })
-  symlinkSync(targetDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
+  symlinkSync(expectedTarget, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
 }
 
 function unlinkScopedSymlink(nodeModulesDir: string, pkgName: string): void {
