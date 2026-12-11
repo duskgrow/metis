@@ -32,7 +32,7 @@
           shellHook = ''
             ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               export METIS_ELECTRON_EXECUTABLE="''${METIS_ELECTRON_EXECUTABLE:-${pkgs.electron}/bin/electron}"
-              export DSH_NODE_EXECUTABLE="''${DSH_NODE_EXECUTABLE:-${node}/bin/node}"
+              export METIS_LOCAL_SERVER_EXECUTABLE="''${METIS_LOCAL_SERVER_EXECUTABLE:-${node}/bin/node}"
             ''}
             if [ -d .git/hooks ] && [ -z "''${CI:-}" ]; then
               printf '%s\n' '#!/bin/sh' 'set -e' 'exec node scripts/pr-guard.mjs --staged' > .git/hooks/pre-commit

@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { LEAKED_DSH_ENV_KEYS } from '@metis/dsh-adapter'
 
 const scriptDir = dirname(fileURLToPath(import.meta.url))
 const appDir = resolve(scriptDir, '..')
@@ -42,6 +43,11 @@ export function resolveDesktopLaunchPlan(rawArgs, baseEnv = process.env, targetA
   const env = { ...baseEnv }
   // Ensure the GUI host launches in Electron GUI mode, NOT ELECTRON_RUN_AS_NODE mode.
   delete env.ELECTRON_RUN_AS_NODE
+  // Strip leaked host DSH_* variables so dev launches exercise the true self-contained
+  // Electron runtime rather than borrowing a parent DSH shell's executable or app.asar.
+  for (const key of LEAKED_DSH_ENV_KEYS) {
+    delete env[key]
+  }
   // Enable console logging on Windows GUI subsystem builds so errors are never silent.
   env.ELECTRON_ENABLE_LOGGING = env.ELECTRON_ENABLE_LOGGING ?? '1'
 

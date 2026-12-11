@@ -1,16 +1,35 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { LEAKED_DSH_ENV_KEYS } from '../packages/dsh-adapter/dist/index.js'
 import { PrivateLocalServerManager } from '../apps/desktop/dist/local-server.js'
 import { unlinkMetisProfileLinks } from '../apps/server/dist/launcher.js'
 import { safeRemoveTree } from './safe-rm.mjs'
 
+function resolveDesktopElectronBinary() {
+  if (process.env.METIS_ELECTRON_EXECUTABLE) {
+    return realpathSync(process.env.METIS_ELECTRON_EXECUTABLE)
+  }
+  const req = createRequire(resolve('apps/desktop/package.json'))
+  const electronPath = req('electron')
+  assert.equal(typeof electronPath, 'string', 'Expected electron package to export binary path')
+  assert.equal(existsSync(electronPath), true, `Electron binary not found at ${electronPath}`)
+  return realpathSync(electronPath)
+}
+
+const electronExecutable = resolveDesktopElectronBinary()
 const tempDir = mkdtempSync(join(tmpdir(), 'metis-desktop-local-smoke-'))
 const metisHome = join(tempDir, 'metis-home')
 const poisonDshHome = join(tempDir, 'poison-host-dsh-home')
 const profileDir = join(metisHome, 'host', 'profile')
 
+// Strip leaked host DSH_* vars so smoke:desktop exercises the real self-contained
+// Electron binary (ELECTRON_RUN_AS_NODE=1) rather than a parent shell's Node/DSH.
+for (const key of LEAKED_DSH_ENV_KEYS) {
+  delete process.env[key]
+}
 // Poison parent DSH_HOME to prove Desktop private server strictly isolates state into METIS_HOME/host.
 process.env.DSH_HOME = poisonDshHome
 process.env.DSH_TELEMETRY_DISABLED = '1'
@@ -19,8 +38,7 @@ const serverBinPath = resolve('apps/server/dist/bin.js')
 const manager = new PrivateLocalServerManager({
   serverBinPath,
   metisHome,
-  runtimeExecutable: process.env.DSH_NODE_EXECUTABLE || process.execPath,
-  dshInstallDir: process.env.DSH_INSTALL_DIR,
+  runtimeExecutable: electronExecutable,
   profileDir,
   authorizedDevicesFile: join(metisHome, 'authorized_devices.json'),
   host: '127.0.0.1',

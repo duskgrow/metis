@@ -37,7 +37,8 @@
 1. **Windows 不可复用已打包的宿主桌面可执行文件充当 Electron 壳**：已打包 DSH 桌面程序内置的 `resources/app.asar` 会覆盖外部 `appDir` 参数并争夺同一份 Chromium GPU 缓存；Metis Desktop 必须使用独立 `electron` 依赖并显式设置独立的 `userData` 路径。
 2. **Windows NTFS Junction 清理边界**：`ensureMetisServerProfile` 在测试与本地开发阶段会向临时 profile 的 `node_modules/@metis/*` 写入 NTFS Junction。Node.js 的递归 `rmSync` 在特定环境下可能穿透 Junction 删除工作区源码包；所有清理逻辑必须先调用 `unlinkMetisProfileLinks` 或使用 `scripts/safe-rm.mjs` 的 `safeRemoveTree`。
 3. **Windows 沙箱内下载可执行文件的完整性级别**：在受限沙箱内安装 Electron 二进制时，Windows 可能给可执行文件打上 `Low Mandatory Level` 标签，导致正常终端启动时触发 Chromium 沙箱崩溃或目录创建 `EPERM`。正常开发环境下安装或使用 `icacls ... /setintegritylevel Medium /T` 修复后恢复正常。
-4. **上游公开接口演进风险**：DSH 仍处于 `0.2.x` 预发布迭代期。Metis 仅允许在 `packages/dsh-adapter` 内引用上游运行时加载接口，并通过 `scripts/verify-dsh-contract.ts` 在每次构建与 CI 中核验版本锁定与 Bundle 声明一致性。
+4. **Electron 精确版本锁定与原生 ABI 探针**：`@deepseek-ai/dsh@0.2.2-rc.5` 依赖的 `node-addon-require-builtin@0.1.10` 对 Electron 按精确版本号校验 V8/Node 运行时指纹（支持 `43.0.0`、`44.0.0`、`44.7.0`、`44.11.5`、`45.0.0-alpha.6`）。为保持 Metis Desktop 单一运行时自包含、不依赖外部 Node.js，根目录 [pnpm-workspace.yaml](../../pnpm-workspace.yaml) 将 `electron` 精确锁定为 `44.11.5`（禁止 `^`/`~` 浮动范围，由 `pnpm run verify:contract` 强制校验）；同时通过 `apps/desktop/test/electron-runtime.test.ts` 在 `pnpm run test` / 三平台 CI 中以 `ELECTRON_RUN_AS_NODE=1` 实时探活 `node-addon-require-builtin`，并由 `pnpm run smoke:desktop` 剥离宿主 `DSH_*` 环境变量后直接使用项目自带 Electron 拉起真实本机私有 Server。
+5. **上游公开接口演进风险**：DSH 仍处于 `0.2.x` 预发布迭代期。Metis 仅允许在 `packages/dsh-adapter` 内引用上游运行时加载接口，并通过 `scripts/verify-dsh-contract.ts` 在每次构建与 CI 中核验版本锁定与 Bundle 声明一致性。
 
 ## 待补充验证项
 

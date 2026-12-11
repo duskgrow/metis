@@ -2,6 +2,42 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { buildIsolatedRuntimeEnv, resolveMetisHome } from '@metis/dsh-adapter'
 
+function isPlainNodeBinary(executablePath: string): boolean {
+  const base = executablePath.split(/[\\/]/).pop() ?? ''
+  return /^node(?:\.exe)?$/i.test(base)
+}
+
+/**
+ * Resolve the runtime executable for spawning `@metis/server`.
+ * Metis Desktop is self-contained: by default it reuses its own pinned Electron
+ * executable (`process.execPath`) with `ELECTRON_RUN_AS_NODE=1` and never depends
+ * on a system-installed `node` binary on PATH. Only an explicit `runtimeExecutable`
+ * or `METIS_LOCAL_SERVER_EXECUTABLE` overrides this.
+ */
+export function resolveLocalServerExecutable(options: {
+  readonly explicitExecutable?: string
+  readonly env?: NodeJS.ProcessEnv
+  readonly currentExecPath?: string
+  readonly isElectronHost?: boolean
+}): { readonly executable: string; readonly useElectronRunAsNode: boolean } {
+  const env = options.env ?? process.env
+  const currentExecPath = options.currentExecPath ?? process.execPath
+  const isElectronHost = options.isElectronHost ?? typeof process.versions.electron === 'string'
+
+  const explicit = options.explicitExecutable?.trim() || env.METIS_LOCAL_SERVER_EXECUTABLE?.trim()
+  if (explicit) {
+    return {
+      executable: explicit,
+      useElectronRunAsNode: !isPlainNodeBinary(explicit),
+    }
+  }
+
+  return {
+    executable: currentExecPath,
+    useElectronRunAsNode: isElectronHost || !isPlainNodeBinary(currentExecPath),
+  }
+}
+
 export type LocalServerPhase = 'stopped' | 'starting' | 'ready' | 'error'
 
 export interface LocalServerState {
@@ -19,7 +55,11 @@ export interface ManagedLocalNodeOptions {
   readonly serverBinPath: string
   /** Single Metis state root (`METIS_HOME`); embedded runtime state is isolated under `<metisHome>/host`. */
   readonly metisHome?: string
-  /** Executable to spawn (defaults to process.execPath with ELECTRON_RUN_AS_NODE=1). */
+  /**
+   * Executable to spawn for `@metis/server`.
+   * Defaults to `METIS_LOCAL_SERVER_EXECUTABLE` if explicitly set, otherwise
+   * `process.execPath` (with `ELECTRON_RUN_AS_NODE=1` when hosted inside Electron).
+   */
   readonly runtimeExecutable?: string
   /** Optional explicit DSH_INSTALL_DIR when running against a local runtime install. */
   readonly dshInstallDir?: string
@@ -84,7 +124,10 @@ export class PrivateLocalServerManager extends EventEmitter {
     const host = this.options.host ?? '127.0.0.1'
     const port = this.options.port ?? 0
     const timeoutMs = this.options.startupTimeoutMs ?? 30_000
-    const execPath = this.options.runtimeExecutable ?? process.execPath
+    const runtime = resolveLocalServerExecutable({
+      explicitExecutable: this.options.runtimeExecutable,
+      env: process.env,
+    })
 
     const cliArgs = [
       this.options.serverBinPath,
@@ -110,15 +153,21 @@ export class PrivateLocalServerManager extends EventEmitter {
       dshInstallDir: this.options.dshInstallDir,
     })
 
-    const child = spawn(execPath, cliArgs, {
-      env: {
-        ...isolatedEnv,
-        ELECTRON_RUN_AS_NODE: '1',
-        METIS_LOCAL_PRIVATE: '1',
-        ...(this.options.authorizedDevicesFile
-          ? { METIS_AUTHORIZED_DEVICES_FILE: this.options.authorizedDevicesFile }
-          : {}),
-      },
+    const spawnEnv: NodeJS.ProcessEnv = {
+      ...isolatedEnv,
+      METIS_LOCAL_PRIVATE: '1',
+      ...(this.options.authorizedDevicesFile
+        ? { METIS_AUTHORIZED_DEVICES_FILE: this.options.authorizedDevicesFile }
+        : {}),
+    }
+    if (runtime.useElectronRunAsNode) {
+      spawnEnv.ELECTRON_RUN_AS_NODE = '1'
+    } else {
+      delete spawnEnv.ELECTRON_RUN_AS_NODE
+    }
+
+    const child = spawn(runtime.executable, cliArgs, {
+      env: spawnEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     this.child = child
@@ -137,6 +186,14 @@ export class PrivateLocalServerManager extends EventEmitter {
       }
 
       const timer = setTimeout(() => {
+        if (this.child === child) {
+          this.child = undefined
+        }
+        try {
+          child.kill()
+        } catch {
+          // Ignore already-exited child.
+        }
         finish({
           phase: 'error',
           error: `Local private server timed out after ${timeoutMs}ms`,
@@ -198,7 +255,7 @@ export class PrivateLocalServerManager extends EventEmitter {
             phase: 'error',
             error: `Local server exited early (code=${String(code)}, signal=${String(signal)})${tail ? `\n${tail}` : ''}`,
           })
-        } else if (this.state.phase !== 'stopped') {
+        } else if (this.state.phase === 'ready') {
           this.setState({
             phase: 'error',
             error: `Local server exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,

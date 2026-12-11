@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path'
 import {
   DSH_TARGET_VERSION,
   DSH_UPSTREAM_CONTRACT,
+  ELECTRON_TARGET_VERSION,
   METIS_PROFILE_BUNDLES,
 } from '../packages/dsh-adapter/src/index.ts'
 
@@ -11,15 +12,36 @@ const workspaceYaml = readFileSync(join(root, 'pnpm-workspace.yaml'), 'utf8')
 
 const errors: string[] = []
 
+const catalogBlockMatch = /^catalog:\r?\n((?:[ \t]+.*\r?\n?)*)/m.exec(workspaceYaml)
+const catalogBlock = catalogBlockMatch?.[1] ?? ''
+
 // 1. Verify catalog pins match DSH_TARGET_VERSION
 for (const pkg of DSH_UPSTREAM_CONTRACT.packages) {
   const escaped = pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const match = new RegExp(`['"]${escaped}['"]:\\s*['"]([^'"]+)['"]`).exec(workspaceYaml)
+  const match = new RegExp(`['"]${escaped}['"]:\\s*['"]([^'"]+)['"]`).exec(catalogBlock)
   if (!match) {
     errors.push(`pnpm-workspace.yaml catalog is missing required DSH package: ${pkg}`)
   } else if (match[1] !== DSH_TARGET_VERSION) {
     errors.push(
       `catalog version drift for ${pkg}: expected ${DSH_TARGET_VERSION}, found ${match[1]}`,
+    )
+  }
+}
+
+// 1b. Verify Electron is pinned to an exact version matching ELECTRON_TARGET_VERSION
+// (floating ranges like ^36.0.0 can drift outside node-addon-require-builtin's ABI fingerprint table)
+const electronMatch = /^[ \t]+electron:\s*['"]?([^'"\s#]+)['"]?/m.exec(catalogBlock)
+if (!electronMatch || !electronMatch[1]) {
+  errors.push('pnpm-workspace.yaml catalog is missing required exact pin for electron')
+} else {
+  const pinned = electronMatch[1]
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(pinned)) {
+    errors.push(
+      `pnpm-workspace.yaml catalog electron must be an exact version (no range operators like ^ or ~): found ${pinned}`,
+    )
+  } else if (pinned !== ELECTRON_TARGET_VERSION) {
+    errors.push(
+      `catalog version drift for electron: expected ${ELECTRON_TARGET_VERSION}, found ${pinned}`,
     )
   }
 }
@@ -61,5 +83,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `[verify:contract] OK (DSH baseline ${DSH_TARGET_VERSION}, ${DSH_UPSTREAM_CONTRACT.packages.length} upstream contracts, ${allBundles.size} profile bundles verified)`,
+  `[verify:contract] OK (DSH baseline ${DSH_TARGET_VERSION}, Electron ${ELECTRON_TARGET_VERSION}, ${DSH_UPSTREAM_CONTRACT.packages.length} upstream contracts, ${allBundles.size} profile bundles verified)`,
 )

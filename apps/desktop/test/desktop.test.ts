@@ -13,6 +13,7 @@ import {
   buildDesktopNodeList,
   parseSetCookieHeader,
   prepareNodeNavigation,
+  resolveLocalServerExecutable,
 } from '../dist/main.js'
 
 test('DesktopConfigStore generates persistent Ed25519 identity and preserves updates', () => {
@@ -160,4 +161,51 @@ test('prepareNodeNavigation prepares local-private URL and Hub-proxied remote co
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('resolveLocalServerExecutable stays self-contained on Electron and ignores leaked DSH_NODE_EXECUTABLE', () => {
+  // 1. Under Electron without explicit override, always reuse process.execPath with ELECTRON_RUN_AS_NODE=1
+  //    (never scan system PATH or obey leaked host DSH_NODE_EXECUTABLE)
+  assert.deepEqual(
+    resolveLocalServerExecutable({
+      env: {
+        PATH: '/usr/bin',
+        DSH_NODE_EXECUTABLE: 'D:\\app\\dsh\\DeepSeek Harness.exe',
+      },
+      currentExecPath: 'C:\\app\\electron.exe',
+      isElectronHost: true,
+    }),
+    { executable: 'C:\\app\\electron.exe', useElectronRunAsNode: true },
+  )
+
+  // 2. Explicit METIS_LOCAL_SERVER_EXECUTABLE overrides with plain node (no ELECTRON_RUN_AS_NODE)
+  assert.deepEqual(
+    resolveLocalServerExecutable({
+      env: { METIS_LOCAL_SERVER_EXECUTABLE: '/opt/node24/bin/node' },
+      currentExecPath: '/app/electron',
+      isElectronHost: true,
+    }),
+    { executable: '/opt/node24/bin/node', useElectronRunAsNode: false },
+  )
+
+  // 3. Explicit Electron runtimeExecutable sets ELECTRON_RUN_AS_NODE=1 even when invoked from plain Node
+  assert.deepEqual(
+    resolveLocalServerExecutable({
+      explicitExecutable: 'C:\\app\\electron.exe',
+      env: {},
+      currentExecPath: 'C:\\nodejs\\node.exe',
+      isElectronHost: false,
+    }),
+    { executable: 'C:\\app\\electron.exe', useElectronRunAsNode: true },
+  )
+
+  // 4. Non-Electron host uses process.execPath directly without ELECTRON_RUN_AS_NODE
+  assert.deepEqual(
+    resolveLocalServerExecutable({
+      env: {},
+      currentExecPath: '/usr/local/bin/node',
+      isElectronHost: false,
+    }),
+    { executable: '/usr/local/bin/node', useElectronRunAsNode: false },
+  )
 })

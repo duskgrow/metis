@@ -110,14 +110,32 @@ describe('engineering scripts', () => {
     const expectedDefault = resolve('/tmp/metis-repo/.metis-dev/desktop')
 
     // 1. Default dev launch isolates into .metis-dev/desktop and strips ELECTRON_RUN_AS_NODE
-    const def = resolveDesktopLaunchPlan([], { ELECTRON_RUN_AS_NODE: '1' }, fakeAppDir)
+    //    plus leaked host DSH_* variables so Desktop runs self-contained.
+    const def = resolveDesktopLaunchPlan(
+      [],
+      {
+        ELECTRON_RUN_AS_NODE: '1',
+        DSH_NODE_EXECUTABLE: 'D:\\app\\dsh\\DeepSeek Harness.exe',
+        DSH_INSTALL_DIR: 'D:\\app\\dsh\\resources\\app.asar\\dsh',
+        DSH_HOME: 'C:\\Users\\dev\\.dsh',
+      },
+      fakeAppDir,
+    )
     assert.equal(def.env.METIS_HOME, expectedDefault)
     assert.equal(def.env.ELECTRON_RUN_AS_NODE, undefined)
+    assert.equal(def.env.DSH_NODE_EXECUTABLE, undefined)
+    assert.equal(def.env.DSH_INSTALL_DIR, undefined)
+    assert.equal(def.env.DSH_HOME, undefined)
     assert.deepEqual(def.passArgs, [])
 
-    // 2. Explicit METIS_HOME is preserved
-    const explicit = resolveDesktopLaunchPlan([], { METIS_HOME: '/tmp/custom-home' }, fakeAppDir)
+    // 2. Explicit METIS_HOME and METIS_LOCAL_SERVER_EXECUTABLE are preserved
+    const explicit = resolveDesktopLaunchPlan(
+      [],
+      { METIS_HOME: '/tmp/custom-home', METIS_LOCAL_SERVER_EXECUTABLE: '/custom/node' },
+      fakeAppDir,
+    )
     assert.equal(explicit.env.METIS_HOME, '/tmp/custom-home')
+    assert.equal(explicit.env.METIS_LOCAL_SERVER_EXECUTABLE, '/custom/node')
 
     // 3. --dev-home <dir> after pnpm `--` separator sets custom dir and strips both tokens
     const custom = resolveDesktopLaunchPlan(['--', '--dev-home', '.metis-dev', '--inspect'], {}, fakeAppDir)

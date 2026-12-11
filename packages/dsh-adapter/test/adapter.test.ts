@@ -35,6 +35,8 @@ test('buildIsolatedRuntimeEnv isolates DSH_HOME and strips leaked host DSH env v
     DSH_SESSION_ID: 'parent-session-leak',
     DSH_WEB_URL: 'http://127.0.0.1:9999',
     DSH_PROFILE: 'web',
+    DSH_NODE_EXECUTABLE: '/app/dsh/DeepSeek Harness',
+    DSH_INSTALL_DIR: '/app/dsh/resources/app.asar/dsh',
   }
 
   const clean = buildIsolatedRuntimeEnv({
@@ -53,6 +55,13 @@ test('buildIsolatedRuntimeEnv isolates DSH_HOME and strips leaked host DSH env v
   assert.equal(clean.DSH_SESSION_ID, undefined)
   assert.equal(clean.DSH_WEB_URL, undefined)
   assert.equal(clean.DSH_PROFILE, undefined)
+  assert.equal(clean.DSH_NODE_EXECUTABLE, undefined)
+
+  const withoutExplicitInstall = buildIsolatedRuntimeEnv({
+    metisHome,
+    baseEnv: dirtyParentEnv,
+  })
+  assert.equal(withoutExplicitInstall.DSH_INSTALL_DIR, undefined)
 })
 
 test('applyIsolatedRuntimeEnv mutates target env in-place and removes leaked vars', () => {
