@@ -27,12 +27,44 @@ Metis 在单一仓库中维护以下产品与共享能力，共用同一套协�
 - [x] 实现 `@metis/server` 与 `@metis/agent-server`：基于固定版本底层运行时引导完整主机能力，提供 `/metis/health`、`/metis/auth/exchange` 与 Hub 周期心跳，并提供 `pair` / `revoke` / `devices` / `start` 命令行入口。
 - [x] 建立 `@metis/dsh-adapter` 隔离边界与 `verify:contract` 升级门禁，通过真实运行时端到端冒烟验证。
 
-### 里程碑 2：桌面工作台与本地自举（基础可用，体验打磨中）
+### 里程碑 2：桌面工作台与原生界面（阶段二 Wave 0–3 已完成，余多机常驻运维）
+
+**阶段一自举基线（已完成）**：
 
 - [x] 实现 `@metis/desktop`：持久化 Ed25519 设备身份，启动时自动托管本机私有 Metis Server，并通过独立存储分区的节点视图承载本机与远程主机。
 - [x] 跑通离线单机模式与 Hub 远程节点自动鉴权换取会话链路，Metis Desktop 已可用于日常自举开发。
-- [ ] **桌面壳界面打磨**：按 [界面设计指南](design/guide.md) 收敛为超窄图标节点切换条、统一深浅色语义令牌与紧凑标题栏，消除双层外框割裂感。
+
+**阶段二原生界面演进路线（Route 3：Wave 0 → Wave 3，单一执行跟踪板）**：
+
+按 [ADR 0004](decisions/0004-progressive-desktop-shell-evolution.md) 与 [界面设计指南](design/guide.md) 分四个 Wave 推进单层原生桌面架构落地：
+
+- **Wave 0：设计与协议探针（已完成）**
+  - [x] 完成阶段二原生 UI/UX 设计基线与规范入档（[界面设计指南](design/guide.md)、[ADR 0004](decisions/0004-progressive-desktop-shell-evolution.md)）。
+  - [x] 完成单进程多节点协议探针（实测本机直连 + Hub 代理双节点并发 `installConnection`、Node 24 原生 WebSocket Cookie 握手、二进制读取与 22 项 `settings/describe`）。
+  - [x] 输出最小前端技术栈与 Wave 1–3 并行拆分方案。
+- **Wave 1：底座、多节点连接池与视觉自测闭环（已完成）**
+  - [x] `packages/dsh-adapter` 多节点连接池（按节点隔离会话状态、无感 Cookie 续期与 `Origin` / `Sec-Fetch-Site` 信任封装）。
+  - [x] `@metis/client-core` 无界面跨端状态层。
+  - [x] Electron 主进程类型化 IPC 与双模式切换（`METIS_DESKTOP_UI=native`）。
+  - [x] Desktop 单层原生外壳与 `--metis-*` OKLCH 浅色/深色语义令牌。
+  - [x] `playwright-core` 复用 Electron Chromium 自动化视觉自测（6 态 × 深浅色 × 常规/窄窗）及 `verify:contract` 禁止跨边界导入扫描。
+- **Wave 2：核心 MVP 闭环并切换默认原生界面（已完成）**
+  - [x] 完整会话流与悬浮输入区（流式 Markdown / 同步代码高亮、工具时间线、四态发送/停止/排队/插队、锚定弹层、底部遥测条）。
+  - [x] 底部单槽位分级审批与 `AskUserQuestion`，以及跨机即时提醒胶囊。
+  - [x] 侧栏会话行完整操控（静息两行与单指标、悬停零抖动双按钮与 Peek 预览、右键/`···` 菜单、IME 安全行内重命名、空闲归档 5 秒撤销与运行态归档二次确认、`/` 快捷筛选与同工作区拖拽重排）。
+  - [x] 统一设置中心（Hub / Ed25519 / 直连书签 / 节点模型与 MCP / Schemastery 自动表单）。
+  - [x] 切换原生界面为默认并保留 `METIS_DESKTOP_LEGACY_SHELL=1` 应急回退；完成 **Human Gate #2 真机手感验收**。
+- **Wave 3：开发者高阶工作台与旧壳清理（已完成）**
+  - [x] 右侧可拖宽及全宽 `Diff` 批注与 `Files` 预览。
+  - [x] 底部节点级内嵌终端（`MessagePort` + xterm）。
+  - [x] 移除旧 `apps/desktop/shell/` 与 `WebContentsView`。
+  - [x] 服务端可选纯无头精简模式。
+
+**配套常驻运维**：
+
 - [ ] **多机常驻运维**：补充 Linux `systemd`、macOS `launchd` 与 Windows 后台服务模板，补齐 Hub 内置登录与节点发现引导页。
+
+> **与后续里程碑（M3 / M4 / M5）的衔接**：Wave 3 完成 Metis Desktop 的理想单层原生架构；后续里程碑在其底座上增量叠加、无需返工——**M3（TUI）**复用 `@metis/client-core` 与多节点连接协议，**M4（Mobile PWA）**复用 `@metis/client-core` 及 `--metis-*` 语义令牌与交互原语，**M5（Work 与分发）**将 `packages/work-core` 接入 Desktop 已预留的 `Work 任务` 一级主视图，并叠加出站 WSS 反向隧道与跨平台独立分发。
 
 ### 里程碑 3：终端客户端（Metis TUI）
 
@@ -42,13 +74,12 @@ Metis 在单一仓库中维护以下产品与共享能力，共用同一套协�
 
 ### 里程碑 4：移动端轻量客户端（Metis Mobile）
 
-- [ ] 实现无需 VPN 的移动端 PWA 界面，聚焦节点总览、审批收件箱、提问作答与简短任务下发。
+- [ ] 复用 `@metis/client-core` 与 `--metis-*` 语义令牌/基础原语，实现无需 VPN 的移动端 PWA 界面，聚焦节点总览、审批收件箱、提问作答与简短任务下发。
 - [ ] 支持移动端设备扫码或密钥导入配对与无感会话恢复。
 - [ ] 提供可选原生壳封装与消息提醒能力。
 
 ### 里程碑 5：内置 Work 任务能力与独立分发
 
-- [ ] 按 [Work 任务能力设计](work-system.md) 在主机与各客户端内置跨项目宿主持久化任务能力（`@metis/work-core` + Server 插件工具 + 多端收件箱视图）。
+- [ ] 按 [Work 任务能力设计](work-system.md) 在主机与各客户端内置跨项目宿主持久化任务能力（`packages/work-core` + Server 插件工具 + 接入 Desktop 预留的 `Work 任务` 一级主视图及多端收件箱）。
 - [ ] 支持受管主机主动向 Hub 建立出站 WSS 加密反向隧道，消除跨主机内网明文依赖与入站端口暴露。
-- [ ] 按高频痛点将桌面工作台逐步演进为统一体验的 Metis 原生视图，参见 [ADR 0004](decisions/0004-progressive-desktop-shell-evolution.md)。
 - [ ] 为四项用户交付物（Desktop、TUI、Server 含 Hub 模式、Mobile PWA）补齐跨平台独立分发包与升级校验流水线，参见 [ADR 0007](decisions/0007-distribution-and-isolated-bootstrapping.md)。
