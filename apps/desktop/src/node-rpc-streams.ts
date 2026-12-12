@@ -1,0 +1,231 @@
+import type { MetisNodeHandle, MetisRemoteStream } from '@metis/dsh-adapter'
+import type { IpcResult, StreamEvent } from './ipc-contract.js'
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v)
+
+export async function readFirstStreamFrame<T = unknown>(
+  stream: MetisRemoteStream<T, unknown>,
+): Promise<T | undefined> {
+  const iterator = stream[Symbol.asyncIterator]()
+  try {
+    const first = await iterator.next()
+    return first.done ? undefined : first.value
+  } finally {
+    try { await iterator.return?.() } catch { /* ignore */ }
+    try { stream.dispose() } catch { /* ignore */ }
+  }
+}
+
+function extractChunkPayload(chunk: unknown): {
+  kind: 'text' | 'reasoning' | 'tool-call' | 'usage' | 'other'
+  text?: string
+  tool?: Record<string, unknown>
+  usage?: Record<string, unknown>
+} {
+  if (typeof chunk === 'string') return { kind: 'text', text: chunk }
+  if (!isRecord(chunk)) return { kind: 'other' }
+  const ctype = typeof chunk.type === 'string' ? chunk.type : ''
+  if (ctype === 'reasoning-delta' || ctype === 'thinking-delta') {
+    const t = typeof chunk.text === 'string' ? chunk.text : typeof chunk.delta === 'string' ? chunk.delta : ''
+    return { kind: 'reasoning', text: t }
+  }
+  if (ctype === 'text-delta') {
+    const t = typeof chunk.text === 'string' ? chunk.text : typeof chunk.delta === 'string' ? chunk.delta : ''
+    return { kind: 'text', text: t }
+  }
+  if (ctype === 'tool-call-delta' || ctype === 'tool-call' || ctype === 'tool_use') {
+    return { kind: 'tool-call', tool: chunk }
+  }
+  if (ctype === 'block-end' && isRecord(chunk.block)) {
+    const bt = typeof chunk.block.type === 'string' ? chunk.block.type : ''
+    if (bt === 'tool-call' || bt === 'tool_use') return { kind: 'tool-call', tool: chunk.block }
+    return { kind: 'other' }
+  }
+  if (ctype === 'usage' && isRecord(chunk.usage)) {
+    return { kind: 'usage', usage: chunk.usage }
+  }
+  if (ctype === 'block-start' || ctype === 'finish') return { kind: 'other' }
+  if (typeof chunk.delta === 'string') return { kind: 'text', text: chunk.delta }
+  if (typeof chunk.text === 'string') return { kind: 'text', text: chunk.text }
+  if (typeof chunk.content === 'string') return { kind: 'text', text: chunk.content }
+  if (isRecord(chunk.delta) && typeof chunk.delta.text === 'string') return { kind: 'text', text: chunk.delta.text }
+  return { kind: 'other' }
+}
+
+interface AttachedTerminal {
+  readonly sessionId: string
+  readonly stream: MetisRemoteStream<unknown, unknown>
+  seq: number
+}
+
+export class NodeStreamManager {
+  private readonly nodeId: string
+  private readonly emit: (event: StreamEvent) => void
+  private readonly now: () => number
+  private readonly sessionFollows = new Map<string, MetisRemoteStream<unknown, unknown>>()
+  private readonly projectionFollows = new Map<string, MetisRemoteStream<unknown, unknown>>()
+  private readonly terminals = new Map<string, AttachedTerminal>()
+  private disposed = false
+
+  constructor(nodeId: string, emit: (event: StreamEvent) => void, now: () => number) {
+    this.nodeId = nodeId
+    this.emit = emit
+    this.now = now
+  }
+
+  followSession(handle: MetisNodeHandle, sessionId: string): IpcResult<{ readonly following: true; readonly sessionId: string }> {
+    this.unfollowSession()
+    const stream = handle.openStream('session', 'follow', [
+      { address: { kind: 'session', sessionId }, activate: true, assistantStream: true },
+    ])
+    this.sessionFollows.set(sessionId, stream)
+    void this.pumpSessionFollow(sessionId, stream)
+    try {
+      const projStream = handle.openStream('session', 'observeProjections', [{ sessionId }])
+      this.projectionFollows.set(sessionId, projStream)
+      void this.pumpProjectionFollow(sessionId, projStream)
+    } catch { /* observeProjections unavailable */ }
+    return { ok: true, data: { following: true, sessionId } }
+  }
+
+  private disposeMapEntry(map: Map<string, MetisRemoteStream<unknown, unknown>>, key?: string): void {
+    if (key !== undefined) {
+      const s = map.get(key)
+      if (s) { map.delete(key); try { s.dispose() } catch { /* ignore */ } }
+      return
+    }
+    for (const [, s] of map) { try { s.dispose() } catch { /* ignore */ } }
+    map.clear()
+  }
+
+  unfollowSession(sessionId?: string): IpcResult<{ readonly unfollowed: true }> {
+    this.disposeMapEntry(this.sessionFollows, sessionId)
+    this.disposeMapEntry(this.projectionFollows, sessionId)
+    return { ok: true, data: { unfollowed: true } }
+  }
+
+  private async pumpProjectionFollow(sessionId: string, stream: MetisRemoteStream<unknown, unknown>): Promise<void> {
+    try {
+      for await (const frame of stream) {
+        if (this.disposed || this.projectionFollows.get(sessionId) !== stream) break
+        if (isRecord(frame) && frame.type === 'projection') {
+          this.emit({ nodeId: this.nodeId, sessionId, timestamp: this.now(), type: 'session.projections', payload: frame })
+        }
+      }
+    } catch { /* closed or disposed */ } finally {
+      if (this.projectionFollows.get(sessionId) === stream) this.projectionFollows.delete(sessionId)
+    }
+  }
+
+  private async pumpSessionFollow(sessionId: string, stream: MetisRemoteStream<unknown, unknown>): Promise<void> {
+    try {
+      for await (const frame of stream) {
+        if (this.disposed || this.sessionFollows.get(sessionId) !== stream) break
+        this.forwardSessionFrame(sessionId, frame)
+      }
+    } catch { /* closed or disposed */ } finally {
+      if (this.sessionFollows.get(sessionId) === stream) this.sessionFollows.delete(sessionId)
+    }
+  }
+
+  private forwardSessionFrame(sessionId: string, frame: unknown): void {
+    if (!isRecord(frame)) return
+    const base = { nodeId: this.nodeId, sessionId, timestamp: this.now() }
+    if (frame.type === 'snapshot') {
+      this.emit({ ...base, type: 'session.snapshot', payload: frame })
+    } else if (frame.type === 'event') {
+      this.emit({ ...base, type: 'session.event', payload: frame })
+    } else if (frame.type === 'assistant-stream' && isRecord(frame.frame)) {
+      const sub = frame.frame
+      if (sub.type === 'chunk') {
+        const parsed = extractChunkPayload(sub.chunk)
+        if (parsed.kind === 'text' && parsed.text) {
+          this.emit({ ...base, type: 'conversation.delta', payload: { ...sub, deltaKind: 'text', delta: parsed.text, text: parsed.text } })
+        } else if (parsed.kind === 'reasoning' && parsed.text) {
+          this.emit({ ...base, type: 'conversation.delta', payload: { ...sub, deltaKind: 'reasoning', reasoningDelta: parsed.text } })
+        } else if (parsed.kind === 'tool-call' && parsed.tool) {
+          this.emit({ ...base, type: 'conversation.delta', payload: { ...sub, deltaKind: 'tool-call', tool: parsed.tool } })
+        } else if (parsed.kind === 'usage' && parsed.usage) {
+          this.emit({ ...base, type: 'conversation.delta', payload: { ...sub, deltaKind: 'usage', usage: parsed.usage } })
+        }
+      } else if (sub.type === 'end') {
+        this.emit({ ...base, type: 'assistant.stepEnd', payload: sub })
+      }
+    }
+  }
+
+  async openTerminal(handle: MetisNodeHandle, sessionId: string, id: string, cols: number, rows: number, shellPath?: string): Promise<IpcResult<unknown>> {
+    const created = await handle.invoke('terminal', 'create', [sessionId, { id, cols, rows, ...(shellPath ? { shellPath } : {}) }])
+    const terminalId = isRecord(created) && typeof created.id === 'string' ? created.id : id
+    const existing = this.terminals.get(terminalId)
+    if (existing) { this.terminals.delete(terminalId); try { existing.stream.dispose() } catch { /* ignore */ } }
+    const stream = handle.openStream('terminal', 'attach', [sessionId, terminalId])
+    this.terminals.set(terminalId, { sessionId, stream, seq: 0 })
+    void this.pumpTerminalAttach(sessionId, terminalId, stream)
+    return { ok: true, data: isRecord(created) ? { ...created, terminalId } : { id: terminalId, terminalId } }
+  }
+
+  writeTerminal(terminalId: string, data: string): IpcResult<{ readonly sequence: number }> {
+    const entry = this.terminals.get(terminalId)
+    if (!entry) return { ok: false, error: `terminal_not_attached:${terminalId}`, code: 'TERMINAL_NOT_FOUND' }
+    entry.seq += 1
+    entry.stream.send({ type: 'write', sequence: entry.seq, data, typed: true })
+    return { ok: true, data: { sequence: entry.seq } }
+  }
+
+  resizeTerminal(terminalId: string, cols: number, rows: number): IpcResult<{ readonly sequence: number }> {
+    const entry = this.terminals.get(terminalId)
+    if (!entry) return { ok: false, error: `terminal_not_attached:${terminalId}`, code: 'TERMINAL_NOT_FOUND' }
+    entry.seq += 1
+    entry.stream.send({ type: 'resize', sequence: entry.seq, cols, rows })
+    return { ok: true, data: { sequence: entry.seq } }
+  }
+
+  async closeTerminal(handle: MetisNodeHandle, sessionId: string | undefined, terminalId: string): Promise<IpcResult<unknown>> {
+    const entry = this.terminals.get(terminalId)
+    const targetSessionId = sessionId ?? entry?.sessionId ?? ''
+    if (entry) {
+      this.terminals.delete(terminalId)
+      try { entry.stream.dispose() } catch { /* ignore */ }
+    }
+    return { ok: true, data: await handle.invoke('terminal', 'close', [targetSessionId, terminalId]) }
+  }
+
+  private async pumpTerminalAttach(sessionId: string, terminalId: string, stream: MetisRemoteStream<unknown, unknown>): Promise<void> {
+    try {
+      for await (const frame of stream) {
+        if (this.disposed || this.terminals.get(terminalId)?.stream !== stream) break
+        this.forwardTerminalFrame(sessionId, terminalId, frame)
+      }
+    } catch { /* terminated or disposed */ } finally {
+      if (this.terminals.get(terminalId)?.stream === stream) this.terminals.delete(terminalId)
+    }
+  }
+
+  private forwardTerminalFrame(sessionId: string, terminalId: string, frame: unknown): void {
+    if (!isRecord(frame)) return
+    const base = { nodeId: this.nodeId, ...(sessionId ? { sessionId } : {}), terminalId, timestamp: this.now() }
+    const emitExitIfTerminal = (info: unknown): void => {
+      if (isRecord(info) && (info.state === 'exited' || info.state === 'failed')) {
+        this.emit({ ...base, type: 'terminal.exit', payload: { terminalId, state: info.state, exitCode: info.exitCode ?? null, error: info.error } })
+      }
+    }
+    if (frame.type === 'snapshot') {
+      const data = typeof frame.screen === 'string' ? frame.screen : ''
+      this.emit({ ...base, type: 'terminal.data', payload: { terminalId, data, sequence: frame.sequence, snapshot: true, info: frame.info } })
+      emitExitIfTerminal(frame.info)
+    } else if (frame.type === 'output') {
+      this.emit({ ...base, type: 'terminal.data', payload: { terminalId, data: typeof frame.data === 'string' ? frame.data : '', sequence: frame.sequence } })
+    } else if (frame.type === 'state') {
+      emitExitIfTerminal(frame.info)
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true
+    this.unfollowSession()
+    for (const [, entry] of this.terminals) { try { entry.stream.dispose() } catch { /* ignore */ } }
+    this.terminals.clear()
+  }
+}

@@ -1,0 +1,105 @@
+import type {
+  ConfigurableProviderInfo,
+  DesktopSnapshot,
+  ModelCatalogEntry,
+  RemoteDirectoryListing,
+  RendererBridge,
+} from './types'
+
+export type MockProviderActions = Pick<
+  RendererBridge,
+  | 'saveCustomProvider'
+  | 'deleteCustomProvider'
+  | 'discoverProviderModels'
+  | 'browseRemoteDirectory'
+>
+
+function buildMockListing(path?: string): RemoteDirectoryListing {
+  const home = '/home/dev'
+  const current = path?.trim() || home
+  const parts = current.split('/').filter(Boolean)
+  const crumbs: Array<{ name: string; path: string }> = [{ name: '/', path: '/' }]
+  let acc = ''
+  for (const seg of parts) {
+    acc += `/${seg}`
+    crumbs.push({ name: seg, path: acc })
+  }
+  const base = current === '/' ? '' : current.replace(/\/+$/, '')
+  return {
+    path: current,
+    home,
+    crumbs,
+    entries: [
+      { name: 'projects', path: `${base}/projects`, hidden: false },
+      { name: 'metis', path: `${base}/metis`, hidden: false },
+      { name: '.config', path: `${base}/.config`, hidden: true },
+    ],
+    truncated: false,
+  }
+}
+
+export function createMockProviderActions(
+  state: DesktopSnapshot,
+  emit: () => void,
+): MockProviderActions {
+  return {
+    async saveCustomProvider(nodeId, input) {
+      const raw = input as { routeId?: string; provider?: string; id?: string; displayName?: string; name?: string }
+      const routeId = (raw.routeId ?? raw.provider ?? raw.id ?? '').trim()
+      const baseURL = input.baseURL.trim()
+      if (!routeId || !baseURL) return { ok: false, error: '请填写完整的 Route ID 和 Base URL。' }
+      const displayName = (raw.displayName ?? raw.name ?? '').trim() || routeId
+      const models = input.models.map((id) => id.trim()).filter(Boolean).map((id) => ({ id }))
+      const apiKeyRef = `CUSTOM_${routeId.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`
+      const list = state.providersByNode[nodeId] ?? []
+      const existing = list.find((p) => p.provider === routeId)
+      const nextProv: ConfigurableProviderInfo = {
+        provider: routeId,
+        displayName,
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', routeId],
+        apiKeyRef,
+        hasKey: Boolean(input.apiKey?.trim()) || existing?.hasKey === true,
+        baseURL,
+        models,
+        isCustom: true,
+        api: input.api,
+      }
+      state.providersByNode[nodeId] = existing
+        ? list.map((p) => (p.provider === routeId ? nextProv : p))
+        : [...list, nextProv]
+      const cat = (state.modelCatalogByNode[nodeId] ?? []).filter((m) => m.provider !== routeId)
+      const added: ModelCatalogEntry[] = models.map((m) => ({
+        id: m.id,
+        provider: routeId,
+        providerName: displayName,
+        displayName: m.id,
+        supportsTools: true,
+        reasoning: { kind: 'none' },
+        configured: nextProv.hasKey,
+      }))
+      state.modelCatalogByNode[nodeId] = [...cat, ...added]
+      emit()
+      return { ok: true }
+    },
+    async deleteCustomProvider(nodeId, routeId) {
+      const id = routeId.trim()
+      state.providersByNode[nodeId] = (state.providersByNode[nodeId] ?? []).filter((p) => p.provider !== id)
+      state.modelCatalogByNode[nodeId] = (state.modelCatalogByNode[nodeId] ?? []).filter((m) => m.provider !== id)
+      emit()
+      return { ok: true }
+    },
+    async discoverProviderModels(nodeId, input) {
+      const cat = state.modelCatalogByNode[nodeId] ?? []
+      const matched = input.provider
+        ? cat.filter((m) => m.provider === input.provider).map((m) => ({ id: m.id, name: m.displayName }))
+        : cat.slice(0, 4).map((m) => ({ id: m.id, name: m.displayName }))
+      const models = matched.length > 0 ? matched : [{ id: 'gpt-4o-mini', name: 'GPT-4o Mini' }]
+      return { ok: true, models }
+    },
+    async browseRemoteDirectory(_nodeId, path) {
+      const listing = buildMockListing(path)
+      return { ok: true, listing, ...listing }
+    },
+  }
+}

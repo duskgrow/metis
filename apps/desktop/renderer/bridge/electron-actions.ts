@@ -1,0 +1,161 @@
+import { applyPublicConfig, hydrateNodeModelsAndSettings } from './electron-hydrate'
+import { safeInvoke, type CoordinatorSnapshot, type ElectronDesktopApi, type ElectronIpcResult } from './electron-ipc-types'
+import { createElectronProviderActions } from './electron-provider-actions'
+import { writeClipboardText } from './snapshot-utils'
+import type { DesktopSnapshot, DiffFileEntry, RendererBridge, WorkspaceFileNode } from './types'
+
+export interface ElectronActionDeps {
+  readonly api: ElectronDesktopApi
+  readonly state: DesktopSnapshot
+  readonly emit: () => void
+  readonly recordError: (res: ElectronIpcResult | undefined, fallback: string) => void
+  readonly applyCoordinator: (coord: CoordinatorSnapshot, hydrateNew?: boolean) => void
+  readonly hydrateAndSync: (nodeId: string) => Promise<void>
+  readonly refreshLiveState: () => Promise<void>
+}
+
+export type ElectronExtraActions = Pick<
+  RendererBridge,
+  | 'createWorkspace'
+  | 'selectModel'
+  | 'saveProviderConfig'
+  | 'saveCustomProvider'
+  | 'deleteCustomProvider'
+  | 'discoverProviderModels'
+  | 'browseRemoteDirectory'
+  | 'updateSettingsNamespace'
+  | 'updateHubConfig'
+  | 'setZoomFactor'
+  | 'setThemePreference'
+  | 'setDefaultDensity'
+  | 'hideHost'
+  | 'unhideHost'
+  | 'removeHost'
+  | 'dismissError'
+  | 'getWorkspaceDiff'
+  | 'getWorkspaceFiles'
+  | 'readWorkspaceFile'
+  | 'reconnectHost'
+  | 'copyPublicKey'
+>
+
+export function createElectronExtraActions(deps: ElectronActionDeps): ElectronExtraActions {
+  const { api, state, emit, recordError, applyCoordinator, hydrateAndSync, refreshLiveState } = deps
+  const providerActions = createElectronProviderActions({ api, state, emit, recordError })
+
+  return {
+    ...providerActions,
+    async createWorkspace(nodeId, explicitPath) {
+      let targetPath = explicitPath?.trim()
+      if (!targetPath) {
+        const picked = await safeInvoke(() => api.workspaces?.pickDir({ nodeId }))
+        if (!picked?.ok) {
+          recordError(picked, '选择工作区目录失败')
+          return false
+        }
+        const rec = typeof picked.data === 'object' && picked.data !== null ? (picked.data as Record<string, unknown>) : null
+        targetPath = typeof picked.data === 'string' ? picked.data.trim() : typeof rec?.path === 'string' ? rec.path.trim() : undefined
+        if (!targetPath) return false
+      }
+      const res = await safeInvoke(() => api.workspaces?.create({ nodeId, path: targetPath }))
+      if (!res?.ok) { recordError(res, '创建工作区失败'); return false }
+      await hydrateAndSync(nodeId)
+      return true
+    },
+    async selectModel(nodeId, provider, model, reasoningEffort, sessionId) {
+      const sid = sessionId ?? state.activeSessionId ?? undefined
+      const res = await safeInvoke(() => api.models?.select({ nodeId, provider, model, reasoningEffort, sessionId: sid }))
+      if (!res?.ok) { recordError(res, '切换模型失败'); return false }
+      state.activeProvider = provider
+      const target = sid ? state.sessions.find((s) => s.id === sid) : undefined
+      if (target) { target.provider = provider; target.model = model; if (reasoningEffort) target.effort = reasoningEffort }
+      if (reasoningEffort) {
+        state.effortByModel[`${provider}/${model}`] = reasoningEffort
+        void safeInvoke(() => api.config?.update({ effortByModel: state.effortByModel }))
+      }
+      emit()
+      return true
+    },
+    async updateSettingsNamespace(nodeId, namespace, values) {
+      const res = await safeInvoke(() => api.settings?.update({ nodeId, namespace, patch: values }))
+      if (!res?.ok) { recordError(res, '保存宿主设置失败'); return }
+      await hydrateNodeModelsAndSettings(api, state, nodeId)
+      emit()
+    },
+    async updateHubConfig(patch) {
+      const ipcPatch: Record<string, unknown> = {}
+      if (patch.hubUrl !== undefined) ipcPatch.hubUrl = patch.hubUrl
+      if (patch.directNodes !== undefined) {
+        ipcPatch.directNodes = patch.directNodes.map((n, i) => ({ id: n.id ?? `direct-${i + 1}`, name: n.label, url: n.url }))
+      }
+      const res = await safeInvoke(() => api.config?.update(ipcPatch))
+      if (!res?.ok) { recordError(res, '更新 Hub 配置失败'); return }
+      await refreshLiveState()
+    },
+    async setZoomFactor(zoom) {
+      const res = await safeInvoke(() => api.view?.setZoom({ zoomFactor: zoom }))
+      if (!res?.ok) { recordError(res, '调整缩放比例失败'); return }
+      state.zoomFactor = res.data?.zoomFactor ?? zoom
+      emit()
+    },
+    async setThemePreference(theme) {
+      const res = await safeInvoke(() => api.config?.update({ theme }))
+      if (!res?.ok) { recordError(res, '保存主题偏好失败'); return }
+      state.themePreference = theme
+      emit()
+    },
+    async setDefaultDensity(density) {
+      const res = await safeInvoke(() => api.config?.update({ defaultDensity: density }))
+      if (!res?.ok) { recordError(res, '保存阅读密度偏好失败'); return }
+      state.defaultDensity = density
+      emit()
+    },
+    async hideHost(hostId) {
+      const res = await safeInvoke(() => api.hosts?.hide({ nodeId: hostId }))
+      if (!res?.ok || !res.data) { recordError(res, '隐藏宿主失败'); return }
+      applyPublicConfig(state, res.data.config)
+      applyCoordinator(res.data.snapshot, false)
+    },
+    async unhideHost(hostId) {
+      const res = await safeInvoke(() => api.hosts?.unhide({ nodeId: hostId }))
+      if (!res?.ok || !res.data) { recordError(res, '恢复显示宿主失败'); return }
+      applyPublicConfig(state, res.data.config)
+      applyCoordinator(res.data.snapshot, false)
+      await hydrateAndSync(hostId)
+    },
+    async removeHost(hostId) {
+      const res = await safeInvoke(() => api.hosts?.remove({ nodeId: hostId }))
+      if (!res?.ok || !res.data) { recordError(res, '移除宿主失败'); return }
+      applyPublicConfig(state, res.data.config)
+      state.sessions = state.sessions.filter((s) => s.hostId !== hostId)
+      if (state.activeSessionId && !state.sessions.some((s) => s.id === state.activeSessionId)) {
+        state.activeSessionId = state.sessions.find((s) => !s.archived)?.id ?? null
+      }
+      applyCoordinator(res.data.snapshot, false)
+    },
+    dismissError() { state.lastError = null; emit() },
+    async getWorkspaceDiff(nodeId, workspaceId) {
+      const res = await safeInvoke(() => api.workspace?.diff({ nodeId, path: workspaceId }))
+      return res?.ok && Array.isArray(res.data) ? (res.data as DiffFileEntry[]) : []
+    },
+    async getWorkspaceFiles(nodeId, workspaceId) {
+      const res = await safeInvoke(() => api.workspace?.files({ nodeId, dir: workspaceId }))
+      return res?.ok && Array.isArray(res.data) ? (res.data as WorkspaceFileNode[]) : []
+    },
+    async readWorkspaceFile(nodeId, path) {
+      const res = await safeInvoke(() => api.workspace?.readFile({ nodeId, path }))
+      return res?.ok && typeof res.data === 'string' ? res.data : null
+    },
+    async reconnectHost(hostId) {
+      const res = await safeInvoke(() => api.nodes?.refresh())
+      if (res?.ok && res.data) applyCoordinator(res.data, false)
+      if (api.reloadNode) await api.reloadNode(hostId).catch(() => undefined)
+      await hydrateAndSync(hostId)
+    },
+    async copyPublicKey() {
+      if (api.copyPublicKey) { await api.copyPublicKey().catch(() => undefined); return true }
+      if (state.publicKeyPem) return writeClipboardText(state.publicKeyPem)
+      return false
+    },
+  }
+}

@@ -1,0 +1,62 @@
+export type FocusRegionId =
+  | 'sidebar'
+  | 'stream'
+  | 'composer'
+  | 'bottom-dock'
+  | 'inspector'
+  | 'terminal'
+
+export type ApprovalRiskLevel = 'none' | 'standard' | 'destructive'
+
+export interface KeyContext {
+  region: FocusRegionId
+  isTextInput: boolean
+  isComposing: boolean
+  hasOverlay: boolean
+  hasPendingApproval: boolean
+  approvalRisk: ApprovalRiskLevel
+  hasPendingQuestion: boolean
+  isStreaming: boolean
+  chordPrefix: string | null
+}
+
+export type CommandCategory = '导航' | '会话' | '输入' | '审批' | '审阅' | '视图'
+
+export interface CommandDefinition {
+  id: string
+  title: string
+  category: CommandCategory
+  defaultBindings: readonly string[]
+  when?: (ctx: KeyContext) => boolean
+  regions?: readonly FocusRegionId[]
+  priority?: number
+  terminalSafe?: boolean
+  inputSafe?: boolean
+  run: () => void
+}
+
+export interface KeyEventLike {
+  key: string
+  code?: string
+  metaKey?: boolean
+  ctrlKey?: boolean
+  altKey?: boolean
+  shiftKey?: boolean
+  isComposing?: boolean
+  keyCode?: number
+}
+
+export type EscapeAction =
+  | 'noop'
+  | 'close-overlay'
+  | 'cancel-chord'
+  | 'blur-input'
+  | 'confirm-stop'
+  | 'stop-run'
+  | 'return-stream'
+
+export interface ChordHintEntry {
+  key: string
+  label: string
+  binding: string
+}

@@ -3,6 +3,13 @@ import { dirname, join } from 'node:path'
 import { homedir, hostname } from 'node:os'
 import { generateDeviceKeyPair } from '@metis/protocol'
 
+export type DesktopTheme = 'system' | 'light' | 'dark'
+export type DesktopDensity = 'compact' | 'standard' | 'detailed'
+
+export const MIN_ZOOM_FACTOR = 0.75
+export const MAX_ZOOM_FACTOR = 2.0
+export const DEFAULT_ZOOM_FACTOR = 1.0
+
 export interface DesktopDirectNodeConfig {
   readonly id: string
   readonly name: string
@@ -23,6 +30,71 @@ export interface DesktopConfig {
   readonly enableLocalPrivate: boolean
   /** Last active node id for restoring selection on restart. */
   readonly lastActiveNodeId?: string
+  /** Saved renderer zoom factor clamped to [0.75, 2.0]. Default: 1.0. */
+  readonly zoomFactor?: number
+  /** Persisted UI color theme preference. Default: 'system'. */
+  readonly theme?: DesktopTheme
+  /** Default message/list density preference. Default: 'standard'. */
+  readonly defaultDensity?: DesktopDensity
+  /** Persisted hidden host node IDs excluded from healthy counts/alerts. */
+  readonly hiddenNodeIds?: string[]
+  /** Per provider/model user-chosen reasoning effort map. */
+  readonly effortByModel?: Record<string, string>
+}
+
+export function clampZoomFactor(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_ZOOM_FACTOR
+  const clamped = Math.min(MAX_ZOOM_FACTOR, Math.max(MIN_ZOOM_FACTOR, value))
+  return Math.round(clamped * 100) / 100
+}
+
+export function sanitizeTheme(value: unknown): DesktopTheme | undefined {
+  return value === 'system' || value === 'light' || value === 'dark' ? value : undefined
+}
+
+export function sanitizeDensity(value: unknown): DesktopDensity | undefined {
+  return value === 'compact' || value === 'standard' || value === 'detailed' ? value : undefined
+}
+
+export function sanitizeDirectNodes(value: unknown): DesktopDirectNodeConfig[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: DesktopDirectNodeConfig[] = []
+  for (const item of value) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    if (typeof rec.id !== 'string' || typeof rec.name !== 'string' || typeof rec.url !== 'string') continue
+    const id = rec.id.trim()
+    const name = rec.name.trim()
+    const url = rec.url.trim()
+    if (id && name && url) out.push({ id, name, url })
+  }
+  return out
+}
+
+export function sanitizeHiddenNodeIds(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
+}
+
+export function sanitizeEffortByModel(value: unknown): Record<string, string> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const key = k.trim()
+    if (!key || typeof v !== 'string') continue
+    const effort = v.trim()
+    if (effort) out[key] = effort
+  }
+  return out
 }
 
 export function resolveMetisHome(): string {
@@ -64,9 +136,14 @@ export class DesktopConfigStore {
           publicKeyPem: parsed.publicKeyPem,
           privateKeyPem: parsed.privateKeyPem,
           hubUrl: parsed.hubUrl,
-          directNodes: Array.isArray(parsed.directNodes) ? parsed.directNodes : [],
+          directNodes: sanitizeDirectNodes(parsed.directNodes) ?? [],
           enableLocalPrivate: parsed.enableLocalPrivate ?? true,
           lastActiveNodeId: parsed.lastActiveNodeId,
+          zoomFactor: typeof parsed.zoomFactor === 'number' ? clampZoomFactor(parsed.zoomFactor) : DEFAULT_ZOOM_FACTOR,
+          theme: sanitizeTheme(parsed.theme) ?? 'system',
+          defaultDensity: sanitizeDensity(parsed.defaultDensity) ?? 'standard',
+          hiddenNodeIds: sanitizeHiddenNodeIds(parsed.hiddenNodeIds) ?? [],
+          effortByModel: sanitizeEffortByModel(parsed.effortByModel) ?? {},
         }
       }
     }
@@ -82,6 +159,11 @@ export class DesktopConfigStore {
       hubUrl: process.env.METIS_HUB_URL || undefined,
       directNodes: [],
       enableLocalPrivate: true,
+      zoomFactor: DEFAULT_ZOOM_FACTOR,
+      theme: 'system',
+      defaultDensity: 'standard',
+      hiddenNodeIds: [],
+      effortByModel: {},
     }
     this.save(fresh)
     return fresh
@@ -101,8 +183,30 @@ export class DesktopConfigStore {
       ...current,
       ...patch,
       version: 1,
+      directNodes: 'directNodes' in patch
+        ? (sanitizeDirectNodes(patch.directNodes) ?? current.directNodes)
+        : current.directNodes,
+      zoomFactor: 'zoomFactor' in patch
+        ? (typeof patch.zoomFactor === 'number' ? clampZoomFactor(patch.zoomFactor) : DEFAULT_ZOOM_FACTOR)
+        : (current.zoomFactor ?? DEFAULT_ZOOM_FACTOR),
+      theme: 'theme' in patch
+        ? (sanitizeTheme(patch.theme) ?? 'system')
+        : (current.theme ?? 'system'),
+      defaultDensity: 'defaultDensity' in patch
+        ? (sanitizeDensity(patch.defaultDensity) ?? 'standard')
+        : (current.defaultDensity ?? 'standard'),
+      hiddenNodeIds: 'hiddenNodeIds' in patch
+        ? (sanitizeHiddenNodeIds(patch.hiddenNodeIds) ?? [])
+        : (current.hiddenNodeIds ?? []),
+      effortByModel: 'effortByModel' in patch
+        ? (sanitizeEffortByModel(patch.effortByModel) ?? {})
+        : (current.effortByModel ?? {}),
     }
     this.save(next)
     return next
+  }
+
+  updateConfig(patch: Partial<Omit<DesktopConfig, 'version'>>): DesktopConfig {
+    return this.update(patch)
   }
 }

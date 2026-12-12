@@ -1,0 +1,205 @@
+import { createMockProviderActions } from './mock-provider-actions'
+import { buildNodeSettingsSchemas } from './mock-settings'
+import { getMockWorkspaceDiff, getMockWorkspaceFiles, readMockWorkspaceFile } from './mock-workspace'
+import {
+  formatSessionMarkdown,
+  nextSeqFor,
+  recomputeHostCounts,
+  writeClipboardText,
+} from './snapshot-utils'
+import type {
+  ApprovalDecision,
+  AuditReceipt,
+  DesktopSnapshot,
+  HostNode,
+  RendererBridge,
+  SessionItem,
+} from './types'
+
+export { formatSessionMarkdown, nextSeqFor, recomputeHostCounts, writeClipboardText }
+
+export const APPROVAL_LABEL: Record<ApprovalDecision, string> = {
+  allow_once: '批准本次执行 (allow_once)',
+  allow_session: '本会话内允许 (allow_session)',
+  deny: '已拒绝执行 (deny)',
+}
+
+export function buildNewSession(id: string, host: HostNode, workspaceId: string): SessionItem {
+  return {
+    id,
+    title: `${workspaceId} 新会话`,
+    hostId: host.id,
+    hostName: host.name,
+    isRemote: !host.isLocal,
+    project: workspaceId,
+    cwd: host.isLocal ? `~/project/${workspaceId}` : `/srv/${workspaceId}`,
+    branch: 'main',
+    status: 'idle',
+    unread: false,
+    pinned: false,
+    archived: false,
+    updatedLabel: '刚刚',
+    provider: 'anthropic',
+    model: 'claude-sonnet-4-6',
+    permissionPreset: 'default',
+    effort: 'high',
+    telemetry: {
+      hostName: host.name,
+      branch: 'main',
+      mcpConnected: 2,
+      backgroundJobs: 0,
+      tokPerSec: 0,
+      cacheHitPct: 0,
+      contextPct: 4,
+      contextTokens: '5.1k / 200k',
+    },
+  }
+}
+
+export function appendReceiptMessage(
+  state: DesktopSnapshot,
+  sessionId: string,
+  id: string,
+  content: string,
+  receipt: AuditReceipt,
+): void {
+  const list = state.messagesBySession[sessionId] ?? []
+  list.push({ id, seq: nextSeqFor(list), role: 'assistant', timestamp: '刚刚', content, receipt })
+  state.messagesBySession[sessionId] = list
+}
+
+export type MockExtraActions = Pick<
+  RendererBridge,
+  | 'createWorkspace'
+  | 'selectModel'
+  | 'saveProviderConfig'
+  | 'saveCustomProvider'
+  | 'deleteCustomProvider'
+  | 'discoverProviderModels'
+  | 'browseRemoteDirectory'
+  | 'updateSettingsNamespace'
+  | 'updateHubConfig'
+  | 'setZoomFactor'
+  | 'setThemePreference'
+  | 'setDefaultDensity'
+  | 'hideHost'
+  | 'unhideHost'
+  | 'removeHost'
+  | 'dismissError'
+  | 'getWorkspaceDiff'
+  | 'getWorkspaceFiles'
+  | 'readWorkspaceFile'
+  | 'reconnectHost'
+  | 'copyPublicKey'
+>
+
+export function createMockExtraActions(state: DesktopSnapshot, emit: () => void): MockExtraActions {
+  return {
+    ...createMockProviderActions(state, emit),
+    async createWorkspace(nodeId, path) {
+      const host = state.hosts.find((h) => h.id === nodeId) ?? state.hosts[0]
+      if (!host) return false
+      const name = path?.trim().split(/[/\\]/).filter(Boolean).pop() || `workspace-${host.projects.length + 1}`
+      if (!host.projects.includes(name)) host.projects.push(name)
+      emit()
+      return true
+    },
+    async selectModel(_nodeId, provider, model, reasoningEffort, sessionId) {
+      state.activeProvider = provider
+      const sid = sessionId ?? state.activeSessionId
+      const target = sid ? state.sessions.find((s) => s.id === sid) : undefined
+      if (target) {
+        target.provider = provider
+        target.model = model
+        if (reasoningEffort) target.effort = reasoningEffort
+      }
+      if (reasoningEffort) state.effortByModel[`${provider}/${model}`] = reasoningEffort
+      emit()
+      return true
+    },
+    async saveProviderConfig(nodeId, input) {
+      const list = state.providersByNode[nodeId] ?? []
+      state.providersByNode[nodeId] = list.map((p) => {
+        if (p.settingsNs !== input.settingsNs || p.settingsPath.join('.') !== input.settingsPath.join('.')) return p
+        const hasKey = input.unsetApiKey ? false : input.apiKey ? true : p.hasKey
+        return {
+          ...p,
+          hasKey,
+          baseURL: input.baseURL !== undefined ? (input.baseURL.trim() || undefined) : p.baseURL,
+        }
+      })
+      const cat = state.modelCatalogByNode[nodeId] ?? []
+      const provKey = state.providersByNode[nodeId]?.find(
+        (p) => p.settingsNs === input.settingsNs && p.settingsPath.join('.') === input.settingsPath.join('.'),
+      )
+      if (provKey) {
+        state.modelCatalogByNode[nodeId] = cat.map((m) =>
+          m.provider === provKey.provider ? { ...m, configured: provKey.hasKey } : m,
+        )
+      }
+      emit()
+      return { ok: true }
+    },
+    async updateSettingsNamespace(nodeId, namespace, values) {
+      const list = state.settingsByNode[nodeId] ?? buildNodeSettingsSchemas(nodeId)
+      const target = list.find((s) => s.namespace === namespace)
+      if (target) target.values = { ...target.values, ...structuredClone(values) }
+      state.settingsByNode[nodeId] = list
+      emit()
+    },
+    async updateHubConfig(patch) {
+      if (patch.hubUrl !== undefined) {
+        state.hubUrl = patch.hubUrl.trim()
+        state.hubConnected = Boolean(state.hubUrl)
+      }
+      if (patch.directNodes !== undefined) {
+        state.directNodes = patch.directNodes.map((n, i) => ({
+          id: n.id ?? `direct-${i + 1}`,
+          label: n.label,
+          url: n.url,
+        }))
+      }
+      emit()
+    },
+    async setZoomFactor(zoom) {
+      state.zoomFactor = Math.min(2, Math.max(0.75, Math.round(zoom * 100) / 100))
+      emit()
+    },
+    async setThemePreference(theme) { state.themePreference = theme; emit() },
+    async setDefaultDensity(density) { state.defaultDensity = density; emit() },
+    async hideHost(hostId) {
+      if (!state.hiddenHostIds.includes(hostId)) state.hiddenHostIds.push(hostId)
+      const host = state.hosts.find((h) => h.id === hostId)
+      if (host) host.lifecycle = 'hidden'
+      emit()
+    },
+    async unhideHost(hostId) {
+      state.hiddenHostIds = state.hiddenHostIds.filter((id) => id !== hostId)
+      const host = state.hosts.find((h) => h.id === hostId)
+      if (host) host.lifecycle = 'active'
+      emit()
+    },
+    async removeHost(hostId) {
+      state.hosts = state.hosts.filter((h) => h.id !== hostId)
+      state.hiddenHostIds = state.hiddenHostIds.filter((id) => id !== hostId)
+      state.sessions = state.sessions.filter((s) => s.hostId !== hostId)
+      if (state.activeSessionId && !state.sessions.some((s) => s.id === state.activeSessionId)) {
+        state.activeSessionId = state.sessions.find((s) => !s.archived)?.id ?? null
+      }
+      emit()
+    },
+    dismissError() { state.lastError = null; emit() },
+    async getWorkspaceDiff(nodeId, workspaceId) { return getMockWorkspaceDiff(nodeId, workspaceId) },
+    async getWorkspaceFiles(nodeId, workspaceId) { return getMockWorkspaceFiles(nodeId, workspaceId) },
+    async readWorkspaceFile(nodeId, path) { return readMockWorkspaceFile(nodeId, path) },
+    async reconnectHost(hostId) {
+      const host = state.hosts.find((h) => h.id === hostId)
+      if (host) host.status = 'online'
+      emit()
+    },
+    async copyPublicKey() {
+      await writeClipboardText(state.publicKeyPem ?? state.identityFingerprint)
+      return true
+    },
+  }
+}

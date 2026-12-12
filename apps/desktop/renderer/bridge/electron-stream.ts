@@ -1,0 +1,235 @@
+import {
+  applyToolResultToMessages, cloneBlocks, ensureBlocks, extractContentText, mergeAssistantMessageIntoList,
+  normalizeApprovalPayload, normalizeChatHistory, normalizeQuestionPayload, normalizeWireEventMessage,
+} from './dsh-event-normalizers'
+import { formatClockTime, normalizeMcpStatus } from './dsh-normalizers'
+import {
+  applyProjectionChangesToTelemetry, applyProjectionsToTelemetry, applyRequestContextToTelemetry,
+  applyUsageToTelemetry, extractReasoningDelta, extractSessionError, extractStreamDelta, extractTurnEndError,
+} from './dsh-telemetry'
+import { mapHostStatus, type CoordinatorSnapshot, type ElectronStreamBatch } from './electron-ipc-types'
+import { nextSeqFor } from './snapshot-utils'
+import type { DesktopSnapshot, MessageItem, ToolCallItem } from './types'
+
+type Rec = Record<string, unknown>
+const isRec = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v)
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
+const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+const nowClock = (): string => formatClockTime(Date.now())
+const turnStartsByState = new WeakMap<DesktopSnapshot, Map<string, number>>()
+const getTurnStarts = (state: DesktopSnapshot): Map<string, number> => {
+  let m = turnStartsByState.get(state)
+  if (!m) { m = new Map(); turnStartsByState.set(state, m) }
+  return m
+}
+
+export interface StreamHooks {
+  readonly onCoordinator: (coord: CoordinatorSnapshot) => void
+  readonly onHydrateNode: (nodeId: string) => void
+  readonly onRefreshModelsAndSettings: (nodeId: string) => void
+}
+
+function ensureStreamingAssistant(state: DesktopSnapshot, sessionId: string, batchSeq: number): MessageItem {
+  const list = state.messagesBySession[sessionId] ?? [], turnStart = getTurnStarts(state).get(sessionId)
+  let target = list[list.length - 1]
+  if (!target || target.role !== 'assistant' || target.receipt || target.systemContext) {
+    target = { id: `stream-${batchSeq}-${list.length}`, seq: nextSeqFor(list), role: 'assistant', content: '', blocks: [], committedBlocks: [], timestamp: nowClock(), createdAt: Date.now(), startedAt: turnStart ?? Date.now(), streaming: true }
+    list.push(target)
+  } else {
+    if (!target.committedBlocks) target.committedBlocks = cloneBlocks(ensureBlocks(target))
+    if (!target.blocks) target.blocks = cloneBlocks(target.committedBlocks)
+    if (!target.startedAt) target.startedAt = turnStart ?? Date.now()
+    target.streaming = true
+  }
+  state.messagesBySession[sessionId] = list
+  const session = state.sessions.find((s) => s.id === sessionId)
+  if (session && session.status !== 'archived') session.status = 'running'
+  return target
+}
+
+function appendStreamingBlock(state: DesktopSnapshot, sessionId: string, kind: 'text' | 'reasoning', delta: string, batchSeq: number): void {
+  const target = ensureStreamingAssistant(state, sessionId, batchSeq)
+  if (kind === 'text') target.content += delta; else target.thinking = (target.thinking ?? '') + delta
+  const blocks = target.blocks ?? [], last = blocks[blocks.length - 1]
+  if (last?.kind === kind) last.text += delta; else blocks.push({ kind, text: delta })
+  target.blocks = blocks
+}
+
+function appendStreamingToolCall(state: DesktopSnapshot, sessionId: string, tool: ToolCallItem, batchSeq: number): void {
+  const target = ensureStreamingAssistant(state, sessionId, batchSeq)
+  const calls = [...(target.toolCalls ?? target.tools ?? [])], idx = calls.findIndex((t) => t.id === tool.id)
+  if (idx >= 0) calls[idx] = { ...calls[idx]!, ...tool, status: 'running' }; else calls.push({ ...tool, status: 'running' })
+  target.toolCalls = calls; target.tools = calls.map((t) => ({ ...t }))
+  const blocks = target.blocks ?? [], last = blocks[blocks.length - 1]
+  if (last?.kind === 'tools') {
+    const bi = last.tools.findIndex((t) => t.id === tool.id)
+    if (bi >= 0) last.tools[bi] = { ...last.tools[bi]!, ...tool, status: 'running' }; else last.tools.push({ ...tool, status: 'running' })
+  } else blocks.push({ kind: 'tools', tools: [{ ...tool, status: 'running' }] })
+  target.blocks = blocks
+}
+
+function appendErrorNotice(state: DesktopSnapshot, sessionId: string, errMsg: string, batchSeq: number): void {
+  const list = state.messagesBySession[sessionId] ?? [], content = `执行失败：${errMsg}`
+  const last = list[list.length - 1]
+  if (last && last.role === 'assistant' && last.content === content) return
+  list.push({ id: `err-${batchSeq}-${list.length}`, seq: nextSeqFor(list), role: 'assistant', content, timestamp: nowClock(), createdAt: Date.now() })
+  state.messagesBySession[sessionId] = list
+}
+
+const markStepEnded = (state: DesktopSnapshot, sessionId: string): void => {
+  for (const m of state.messagesBySession[sessionId] ?? []) m.streaming = false
+}
+
+function finishStreaming(state: DesktopSnapshot, sessionId: string): void {
+  markStepEnded(state, sessionId)
+  const session = state.sessions.find((s) => s.id === sessionId)
+  if (session && session.status === 'running') session.status = 'idle'
+}
+
+function recordTurnElapsed(state: DesktopSnapshot, sessionId: string, rawEndTime: unknown): void {
+  const starts = getTurnStarts(state), endTime = num(rawEndTime) ?? Date.now(), list = state.messagesBySession[sessionId] ?? []
+  let target: MessageItem | undefined
+  for (let i = list.length - 1; i >= 0; i -= 1) { const m = list[i]; if (m && m.role === 'assistant' && !m.receipt && !m.systemContext) { target = m; break } }
+  const startTime = starts.get(sessionId) ?? target?.startedAt
+  if (target && startTime !== undefined) target.elapsedMs = Math.max(0, Math.round(endTime - startTime))
+  starts.delete(sessionId)
+}
+
+function extractToolCallFromStream(payload: unknown): ToolCallItem | null {
+  if (!isRec(payload)) return null
+  const inner = isRec(payload.frame) ? payload.frame : payload
+  const candidate = isRec(inner.tool) ? inner.tool : isRec(inner.chunk) ? inner.chunk : inner
+  const t = str(candidate.type)
+  if (t !== 'tool-call' && t !== 'tool_use' && t !== 'toolCall' && t !== 'tool-call-delta') return null
+  if (t === 'tool-call-delta') { const id = str(candidate.id), name = str(candidate.name); return id && name ? { id, name, summary: name, status: 'running', durationMs: 0 } : null }
+  return extractContentText([candidate]).tools[0] ?? null
+}
+
+function applySessionSnapshot(state: DesktopSnapshot, sessionId: string, rawPayload: Rec): void {
+  const payload = isRec(rawPayload.snapshot) ? rawPayload.snapshot : rawPayload
+  const session = state.sessions.find((s) => s.id === sessionId)
+  const msgs = normalizeChatHistory(payload.records ?? payload.messages ?? payload.events ?? payload, session?.telemetry)
+  if (msgs.length > 0 || !state.messagesBySession[sessionId]) state.messagesBySession[sessionId] = msgs
+  if (session) {
+    const title = str(payload.title); if (title) session.title = title
+    if (typeof payload.running === 'boolean' && !session.archived) session.status = payload.running ? 'running' : 'idle'
+    const model = isRec(payload.model) ? payload.model : null
+    if (model) {
+      if (str(model.provider)) session.provider = str(model.provider)
+      if (str(model.model)) session.model = str(model.model)
+      if (str(model.reasoningEffort)) session.effort = str(model.reasoningEffort)
+    }
+    if (isRec(payload.projections) && isRec(payload.projections.values)) applyProjectionsToTelemetry(session.telemetry, payload.projections.values)
+  }
+  const hostName = session?.hostName ?? ''
+  if (payload.pendingApproval) { const ap = normalizeApprovalPayload(hostName, sessionId, payload.pendingApproval); if (ap) state.pendingApproval = ap }
+  if (payload.pendingQuestion) { const q = normalizeQuestionPayload(sessionId, payload.pendingQuestion); if (q) state.pendingQuestion = q }
+}
+
+function upsertWireMessage(state: DesktopSnapshot, sessionId: string, msg: MessageItem): void {
+  const list = state.messagesBySession[sessionId] ?? [], existingIdx = list.findIndex((m) => m.id === msg.id)
+  if (existingIdx >= 0) list[existingIdx] = msg
+  else {
+    const last = list[list.length - 1]
+    if (msg.role === 'user' && last?.role === 'user' && last.id.startsWith('u-') && last.content.trim() === msg.content.trim()) list[list.length - 1] = msg
+    else if (msg.role === 'assistant') mergeAssistantMessageIntoList(list, msg)
+    else list.push(msg)
+  }
+  state.messagesBySession[sessionId] = list
+}
+
+function applyStreamChunk(state: DesktopSnapshot, sessionId: string, payload: unknown, batchSeq: number): boolean {
+  let hit = false
+  if (isRec(payload)) {
+    const u = isRec(payload.usage) ? payload.usage : isRec(payload.chunk) && isRec(payload.chunk.usage) ? payload.chunk.usage : null
+    const session = u ? state.sessions.find((s) => s.id === sessionId) : undefined
+    if (u && session && applyUsageToTelemetry(session.telemetry, u)) hit = true
+  }
+  const tool = extractToolCallFromStream(payload); if (tool) { appendStreamingToolCall(state, sessionId, tool, batchSeq); hit = true }
+  const reasoning = extractReasoningDelta(payload); if (reasoning) { appendStreamingBlock(state, sessionId, 'reasoning', reasoning, batchSeq); hit = true }
+  const delta = extractStreamDelta(payload); if (delta) { appendStreamingBlock(state, sessionId, 'text', delta, batchSeq); hit = true }
+  return hit
+}
+
+function applySessionEvent(state: DesktopSnapshot, sessionId: string, rawPayload: Rec, batchSeq: number): boolean {
+  const payload = isRec(rawPayload.event) ? rawPayload.event : rawPayload, kind = str(payload.type) ?? str(payload.kind) ?? ''
+  const session = state.sessions.find((x) => x.id === sessionId)
+  if (kind === 'assistant-stream' || isRec(payload.frame)) {
+    const sub = isRec(payload.frame) ? payload.frame : payload, subType = str(sub.type) ?? ''
+    if (subType === 'start') { if (session && !session.archived) { session.status = 'running'; return true }; return false }
+    if (subType === 'end') {
+      markStepEnded(state, sessionId)
+      const err = extractTurnEndError({ type: 'turn/end', data: sub })
+      if (err) { state.lastError = err; appendErrorNotice(state, sessionId, err, batchSeq) }
+      return true
+    }
+    return applyStreamChunk(state, sessionId, sub, batchSeq)
+  }
+  if (kind === 'text-delta' || kind === 'delta' || kind === 'assistant-delta' || kind === 'chunk') return applyStreamChunk(state, sessionId, payload, batchSeq)
+  if (kind === 'request/context') return session ? applyRequestContextToTelemetry(session.telemetry, payload.data ?? payload) : false
+  if (kind === 'turn/start' || kind === 'running') {
+    getTurnStarts(state).set(sessionId, num(payload.time) ?? Date.now())
+    if (session && !session.archived) { session.status = 'running'; return true }
+    return false
+  }
+  if (kind === 'turn/end' || kind === 'completed' || kind === 'finish') {
+    recordTurnElapsed(state, sessionId, payload.time); finishStreaming(state, sessionId)
+    const err = extractTurnEndError(payload); if (err) { state.lastError = err; appendErrorNotice(state, sessionId, err, batchSeq) }
+    return true
+  }
+  if (kind === 'tool/result' || kind === 'tool_result') return applyToolResultToMessages(state.messagesBySession[sessionId] ?? [], payload)
+  const usage = isRec(payload.data) && isRec(payload.data.usage) ? payload.data.usage : isRec(payload.usage) ? payload.usage : null
+  const usageChanged = Boolean(usage && session && applyUsageToTelemetry(session.telemetry, usage))
+  const msg = normalizeWireEventMessage(rawPayload, nextSeqFor(state.messagesBySession[sessionId] ?? []))
+  if (msg) { upsertWireMessage(state, sessionId, { ...msg, timestamp: msg.timestamp || nowClock() }); return true }
+  return usageChanged
+}
+
+export function applyElectronStreamBatch(batch: ElectronStreamBatch, state: DesktopSnapshot, hooks: StreamHooks): boolean {
+  let changed = false
+  for (const ev of batch.events) {
+    const p = isRec(ev.payload) ? ev.payload : null
+    if (ev.type === 'workbench:snapshot' && p && Array.isArray(p.nodes)) { hooks.onCoordinator(ev.payload as CoordinatorSnapshot); continue }
+    if (ev.type === 'view.zoom' && p && typeof p.zoomFactor === 'number' && Number.isFinite(p.zoomFactor)) { state.zoomFactor = p.zoomFactor; changed = true; continue }
+    if ((ev.type === 'node.state' || ev.type === 'node.status') && ev.nodeId && p) {
+      const raw = str(p.state) ?? str(p.status), host = raw ? state.hosts.find((h) => h.id === ev.nodeId) : undefined
+      if (host && raw) {
+        const nextStatus = mapHostStatus(raw), becameOnline = host.status !== 'online' && nextStatus === 'online'
+        host.status = nextStatus; changed = true; if (becameOnline && host.lifecycle !== 'hidden') hooks.onHydrateNode(ev.nodeId)
+      }
+      continue
+    }
+    if ((ev.type === 'settings.updated' || ev.type === 'models.updated') && ev.nodeId) { hooks.onRefreshModelsAndSettings(ev.nodeId); continue }
+    if ((ev.type === 'mcp.status' || ev.type === 'mcp.updated') && ev.nodeId) { const servers = normalizeMcpStatus(ev.payload); if (servers.length > 0) { state.mcpServersByNode[ev.nodeId] = servers; changed = true }; continue }
+    if (ev.type === 'terminal.data' || ev.type === 'terminal.exit') { const tid = ev.terminalId ?? (p ? str(p.terminalId) : undefined), tab = tid ? state.terminals.find((t) => t.id === tid) : undefined; if (tab) { tab.status = ev.type === 'terminal.exit' ? 'exited' : 'open'; changed = true }; continue }
+    if ((ev.type === 'session.added' || ev.type === 'session.created' || ev.type === 'session.removed' || ev.type === 'session.deleted') && ev.nodeId) { hooks.onHydrateNode(ev.nodeId); continue }
+    const sid = ev.sessionId ?? (p ? str(p.sessionId) : undefined) ?? (Array.isArray(ev.payload) && typeof ev.payload[0] === 'string' ? ev.payload[0] : undefined)
+    if (ev.type === 'conversation.error' || ev.type === 'session.error') {
+      const errMsg = extractSessionError(ev.payload); if (sid) { finishStreaming(state, sid); appendErrorNotice(state, sid, errMsg, batch.seq) }
+      state.lastError = errMsg; changed = true; continue
+    }
+    if (!sid) continue
+    const session = state.sessions.find((s) => s.id === sid), hostName = session?.hostName ?? state.hosts.find((h) => h.id === ev.nodeId)?.name ?? ''
+    if (ev.type === 'session.snapshot' && p) { applySessionSnapshot(state, sid, p); changed = true }
+    else if (ev.type === 'session.projections' && p && session) { if (Array.isArray(p.changes) ? applyProjectionChangesToTelemetry(session.telemetry, p.changes) : isRec(p.values) ? applyProjectionsToTelemetry(session.telemetry, p.values) : false) changed = true }
+    else if (ev.type === 'session.status' && p && typeof p.running === 'boolean' && session) {
+      if (session.status !== 'archived' && session.status !== 'approval' && session.status !== 'question') { if (p.running) session.status = 'running'; else finishStreaming(state, sid); changed = true }
+    } else if (ev.type === 'assistant.stepEnd') {
+      markStepEnded(state, sid); const err = p ? extractTurnEndError({ type: 'turn/end', data: p }) : null
+      if (err) { state.lastError = err; appendErrorNotice(state, sid, err, batch.seq) }
+      changed = true
+    } else if (ev.type === 'session.event' && p) { if (applySessionEvent(state, sid, p, batch.seq)) changed = true }
+    else if (ev.type === 'conversation.delta' || ev.type === 'chat.delta' || ev.type === 'session.delta') { if (applyStreamChunk(state, sid, ev.payload, batch.seq)) changed = true }
+    else if (ev.type === 'conversation.message' && p) { if (applySessionEvent(state, sid, { ...p, type: 'message' }, batch.seq)) changed = true }
+    else if (ev.type === 'conversation.completed' || ev.type === 'chat.done' || ev.type === 'session.done') {
+      recordTurnElapsed(state, sid, p?.time); finishStreaming(state, sid)
+      const err = p ? extractTurnEndError({ type: 'turn/end', data: p }) : null
+      if (err) { state.lastError = err; appendErrorNotice(state, sid, err, batch.seq) }
+      changed = true
+    } else if (ev.type === 'approval.requested') { const ap = normalizeApprovalPayload(hostName, sid, ev.payload); if (ap) { state.pendingApproval = ap; if (session && !session.archived) session.status = 'approval'; changed = true } }
+    else if (ev.type === 'approval.resolved') { if (state.pendingApproval?.sessionId === sid) state.pendingApproval = null; if (session && session.status === 'approval') session.status = 'idle'; changed = true }
+    else if (ev.type === 'question.requested') { const q = normalizeQuestionPayload(sid, ev.payload); if (q) { state.pendingQuestion = q; if (session && !session.archived) session.status = 'question'; changed = true } }
+    else if (ev.type === 'question.resolved') { if (state.pendingQuestion?.sessionId === sid) state.pendingQuestion = null; if (session && session.status === 'question') session.status = 'idle'; changed = true }
+  }
+  return changed
+}

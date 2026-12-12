@@ -1,0 +1,132 @@
+/* Base Reset, Inverted-L Shell, TopBar & Main Canvas */
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body, #root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--metis-font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  color: var(--metis-text-primary);
+  background: var(--metis-bg-chrome);
+}
+
+button, input, textarea, select { font-family: inherit; color: inherit; }
+button { cursor: pointer; background: transparent; border: none; padding: 0; }
+button:disabled { cursor: not-allowed; opacity: 0.45; }
+button:focus-visible, input:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--metis-focus-ring);
+  outline-offset: 1px;
+}
+
+/* Wrapper-bordered inputs delegate focus indication to their outer card/container */
+.composer-textarea:focus-visible,
+.cmdk-input:focus-visible,
+.sidebar-filter-input:focus-visible,
+.host-search-input:focus-visible,
+.diff-comment-input:focus-visible,
+.model-search-input:focus-visible {
+  outline: none;
+}
+
+.sidebar-filter-box:focus-within,
+.host-search-box:focus-within,
+.diff-comment-box:focus-within,
+.model-search-box:focus-within {
+  border-color: var(--metis-accent);
+}
+
+/* Keyboard-only active focus region ring (silent on mouse clicks) */
+html[data-kb-nav='true'] [data-region-active='true'] {
+  box-shadow: inset 0 0 0 1.5px var(--metis-focus-ring);
+}
+
+.mono { font-family: var(--metis-font-mono); font-variant-numeric: tabular-nums; }
+.tnum { font-variant-numeric: tabular-nums; }
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--metis-border-subtle); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: var(--metis-border-strong); }
+
+.metis-shell { display: flex; flex-direction: column; width: 100%; height: 100%; background: var(--metis-bg-chrome); }
+
+.topbar {
+  height: 40px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.topbar-left, .topbar-right { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.topbar-center { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 0 1 auto; }
+
+.breadcrumb { display: flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--metis-text-secondary); min-width: 0; }
+.breadcrumb-sep { color: var(--metis-text-muted); flex-shrink: 0; }
+.breadcrumb-current { color: var(--metis-text-primary); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
+
+.cmdk-trigger {
+  height: 26px;
+  width: clamp(160px, 24vw, 260px);
+  padding: 0 8px 0 10px;
+  border-radius: var(--metis-radius-sm);
+  border: 1px solid var(--metis-border-subtle);
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-muted);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cmdk-trigger:hover { border-color: var(--metis-border-strong); color: var(--metis-text-secondary); }
+
+.attention-pill {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--metis-border-subtle);
+  background: var(--metis-bg-elevated);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+.attention-pill.has-approval { border-color: color-mix(in oklch, var(--metis-status-approval) 45%, transparent); color: var(--metis-status-approval); }
+.attention-pill.has-working { border-color: color-mix(in oklch, var(--metis-status-working) 40%, transparent); color: var(--metis-status-working); }
+
+.layout-toggles {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--metis-border-subtle);
+  background: var(--metis-bg-hover);
+  gap: 2px;
+}
+.layout-toggles .icon-btn { width: 24px; height: 22px; border-radius: 5px; }
+.layout-toggles .icon-btn.active { background: var(--metis-bg-canvas); color: var(--metis-text-primary); }
+
+.workspace-body { flex: 1; display: flex; min-height: 0; padding: 0 8px 8px 0; }
+.workspace-body.sidebar-collapsed { padding-left: 8px; }
+
+.main-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--metis-bg-canvas);
+  border: 1px solid var(--metis-border-subtle);
+  border-radius: var(--metis-radius-md);
+  overflow: hidden;
+  position: relative;
+}

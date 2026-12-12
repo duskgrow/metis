@@ -1,0 +1,83 @@
+/* Metis OKLCH Semantic Tokens — Light & Dark Parity (v2 Baseline) */
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --metis-bg-chrome: oklch(0.165 0.008 264);
+  --metis-bg-canvas: oklch(0.195 0.009 264);
+  --metis-bg-elevated: oklch(0.232 0.012 266);
+  --metis-bg-hover: oklch(1 0 0 / 0.048);
+  --metis-bg-active: oklch(1 0 0 / 0.088);
+  --metis-row-bg-hover: oklch(0.215 0.01 264);
+  --metis-row-bg-active: oklch(0.265 0.012 264);
+
+  --metis-border-subtle: oklch(1 0 0 / 0.08);
+  --metis-border-strong: oklch(1 0 0 / 0.15);
+
+  --metis-text-primary: oklch(0.945 0.006 264);
+  --metis-text-secondary: oklch(0.705 0.014 262);
+  --metis-text-muted: oklch(0.53 0.015 262);
+
+  --metis-accent: oklch(0.585 0.145 272);
+  --metis-accent-subtle: oklch(0.585 0.145 272 / 0.16);
+  --metis-accent-fg: oklch(0.985 0.004 264);
+  --metis-focus-ring: oklch(0.62 0.155 272 / 0.5);
+
+  --metis-status-online: oklch(0.68 0.145 152);
+  --metis-status-working: oklch(0.76 0.145 78);
+  --metis-status-approval: oklch(0.69 0.165 44);
+  --metis-status-unread: oklch(0.685 0.155 256);
+  --metis-status-degraded: oklch(0.72 0.145 64);
+  --metis-status-offline: oklch(0.54 0.015 262);
+  --metis-status-danger: oklch(0.64 0.19 25);
+
+  --metis-shadow-popover: 0 12px 32px oklch(0 0 0 / 0.45), 0 0 0 1px var(--metis-border-subtle);
+  --metis-shadow-composer: 0 8px 28px oklch(0 0 0 / 0.32);
+
+  --metis-radius-sm: 6px;
+  --metis-radius-md: 10px;
+  --metis-radius-lg: 16px;
+  --metis-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+  --metis-font-mono: 'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace;
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+  --metis-bg-chrome: oklch(0.97 0.004 264);
+  --metis-bg-canvas: oklch(1 0 0);
+  --metis-bg-elevated: oklch(1 0 0);
+  --metis-bg-hover: oklch(0 0 0 / 0.038);
+  --metis-bg-active: oklch(0 0 0 / 0.072);
+  --metis-row-bg-hover: oklch(0.942 0.006 264);
+  --metis-row-bg-active: oklch(0.918 0.009 264);
+
+  --metis-border-subtle: oklch(0 0 0 / 0.08);
+  --metis-border-strong: oklch(0 0 0 / 0.15);
+
+  --metis-text-primary: oklch(0.2 0.01 264);
+  --metis-text-secondary: oklch(0.46 0.015 264);
+  --metis-text-muted: oklch(0.62 0.015 264);
+
+  --metis-accent: oklch(0.515 0.165 272);
+  --metis-accent-subtle: oklch(0.515 0.165 272 / 0.12);
+  --metis-accent-fg: oklch(0.99 0.002 264);
+  --metis-focus-ring: oklch(0.515 0.165 272 / 0.38);
+
+  --metis-status-online: oklch(0.52 0.14 148);
+  --metis-status-working: oklch(0.59 0.145 72);
+  --metis-status-approval: oklch(0.56 0.165 42);
+  --metis-status-unread: oklch(0.53 0.185 260);
+  --metis-status-degraded: oklch(0.57 0.145 64);
+  --metis-status-offline: oklch(0.6 0.012 262);
+  --metis-status-danger: oklch(0.55 0.205 26);
+
+  --metis-shadow-popover: 0 10px 28px oklch(0.2 0.01 264 / 0.12), 0 0 0 1px var(--metis-border-subtle);
+  --metis-shadow-composer: 0 8px 24px oklch(0.2 0.01 264 / 0.08);
+}
+
+/* Synchronized 2-frame theme toggle lock (zero staggered repaint) */
+[data-theme-switching],
+[data-theme-switching] *,
+[data-theme-switching] *::before,
+[data-theme-switching] *::after {
+  transition: none !important;
+}

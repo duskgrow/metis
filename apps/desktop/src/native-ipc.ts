@@ -1,0 +1,236 @@
+import {
+  DEFAULT_ZOOM_FACTOR, clampZoomFactor, sanitizeDensity, sanitizeDirectNodes,
+  sanitizeEffortByModel, sanitizeHiddenNodeIds, sanitizeTheme,
+  type DesktopConfig, type DesktopConfigStore,
+} from './config-store.js'
+import type { DesktopSnapshot } from './coordinator.js'
+import {
+  METIS_IPC_CHANNELS, type DesktopConfigPatch, type DesktopPublicConfig,
+  type DesktopPublicSnapshot, type HostMutationResult, type IpcResult,
+  type StreamEvent, type StreamEventBatch,
+} from './ipc-contract.js'
+import { StreamCoalescer } from './stream-coalescer.js'
+
+export interface NativeIpcMain {
+  handle(channel: string, listener: (_event: unknown, ...args: unknown[]) => unknown): void
+  removeHandler(channel: string): void
+}
+
+export interface NativeNodeRpcAdapter {
+  call<T = unknown>(nodeId: string, method: string, params: unknown): Promise<IpcResult<T>>
+}
+
+export interface NativeIpcDeps {
+  readonly ipcMain: NativeIpcMain
+  readonly configStore: DesktopConfigStore
+  readonly getSnapshot: () => DesktopSnapshot
+  readonly refreshNodes: () => Promise<void>
+  readonly onConfigUpdated?: (patch: DesktopConfigPatch) => Promise<DesktopConfig> | DesktopConfig
+  readonly nodeRpc?: NativeNodeRpcAdapter
+  readonly pickLocalDirectory?: (opts: { readonly defaultPath?: string; readonly title?: string }) => Promise<string | null>
+  readonly sendStreamBatch?: (batch: StreamEventBatch) => void
+  readonly getZoomFactor?: () => number
+  readonly applyZoomFactor?: (zoomFactor: number) => void
+  readonly coalesceWindowMs?: number
+  readonly schedule?: (callback: () => void, delayMs: number) => unknown
+  readonly cancel?: (handle: unknown) => void
+  readonly now?: () => number
+}
+
+export interface NativeIpcHandle {
+  readonly channels: readonly string[]
+  emitStreamEvent(event: StreamEvent): void
+  flushStream(): void
+  dispose(): void
+}
+
+const NON_RPC_CHANNELS = new Set<string>([
+  METIS_IPC_CHANNELS.workbenchSnapshot, METIS_IPC_CHANNELS.nodesRefresh,
+  METIS_IPC_CHANNELS.configGet, METIS_IPC_CHANNELS.configUpdate,
+  METIS_IPC_CHANNELS.viewGetZoom, METIS_IPC_CHANNELS.viewSetZoom,
+  METIS_IPC_CHANNELS.hostsHide, METIS_IPC_CHANNELS.hostsUnhide, METIS_IPC_CHANNELS.hostsRemove,
+  METIS_IPC_CHANNELS.workspacesPickDir, METIS_IPC_CHANNELS.streamBatch,
+])
+
+const NODE_RPC_ROUTES: ReadonlyArray<readonly [channel: string, method: string]> = Object.values(METIS_IPC_CHANNELS)
+  .filter((channel) => !NON_RPC_CHANNELS.has(channel))
+  .map((channel) => [channel, channel.replace(/^metis:/, '')] as const)
+
+export function toPublicDesktopConfig(config: DesktopConfig): DesktopPublicConfig {
+  const { privateKeyPem: _redacted, ...pub } = config
+  return pub
+}
+
+export function toPublicDesktopSnapshot(snapshot: DesktopSnapshot): DesktopPublicSnapshot {
+  return {
+    ...snapshot,
+    nodes: snapshot.nodes.map(({ authenticatedUrl: _redacted, ...node }) => node),
+  }
+}
+
+type MutableConfigPatch = { -readonly [K in keyof Omit<DesktopConfig, 'version'>]?: DesktopConfig[K] }
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+const errorMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e))
+const extractNodeId = (p: unknown): string => (isRecord(p) && typeof p.nodeId === 'string' ? p.nodeId.trim() : '')
+const optStr = (r: Record<string, unknown>, k: string): string | undefined =>
+  typeof r[k] === 'string' && (r[k] as string).trim() ? (r[k] as string).trim() : undefined
+const INVALID_REQ: IpcResult<never> = { ok: false, error: 'invalid_request', code: 'INVALID_REQUEST' }
+
+function sanitizeConfigPatch(raw: unknown): DesktopConfigPatch {
+  if (!isRecord(raw)) return {}
+  const patch: MutableConfigPatch = {}
+  const label = optStr(raw, 'deviceLabel'); if (label) patch.deviceLabel = label
+  if ('hubUrl' in raw) patch.hubUrl = typeof raw.hubUrl === 'string' ? raw.hubUrl.trim() || undefined : undefined
+  if ('directNodes' in raw) { const n = sanitizeDirectNodes(raw.directNodes); if (n) patch.directNodes = n }
+  if (typeof raw.enableLocalPrivate === 'boolean') patch.enableLocalPrivate = raw.enableLocalPrivate
+  if ('lastActiveNodeId' in raw) patch.lastActiveNodeId = typeof raw.lastActiveNodeId === 'string' ? raw.lastActiveNodeId.trim() || undefined : undefined
+  if (typeof raw.zoomFactor === 'number' && Number.isFinite(raw.zoomFactor)) patch.zoomFactor = clampZoomFactor(raw.zoomFactor)
+  if ('theme' in raw) { const t = sanitizeTheme(raw.theme); if (t) patch.theme = t }
+  if ('defaultDensity' in raw) { const d = sanitizeDensity(raw.defaultDensity); if (d) patch.defaultDensity = d }
+  if ('hiddenNodeIds' in raw) { const h = sanitizeHiddenNodeIds(raw.hiddenNodeIds); if (h) patch.hiddenNodeIds = h }
+  if ('effortByModel' in raw) { const e = sanitizeEffortByModel(raw.effortByModel); if (e) patch.effortByModel = e }
+  return patch
+}
+
+export function toConfigStorePatch(patch: DesktopConfigPatch): MutableConfigPatch {
+  const next: MutableConfigPatch = {}
+  if (patch.deviceLabel !== undefined) next.deviceLabel = patch.deviceLabel
+  if ('hubUrl' in patch) next.hubUrl = patch.hubUrl
+  if (patch.directNodes !== undefined) next.directNodes = [...patch.directNodes]
+  if (patch.enableLocalPrivate !== undefined) next.enableLocalPrivate = patch.enableLocalPrivate
+  if ('lastActiveNodeId' in patch) next.lastActiveNodeId = patch.lastActiveNodeId
+  if (patch.zoomFactor !== undefined) next.zoomFactor = clampZoomFactor(patch.zoomFactor)
+  if (patch.theme !== undefined) next.theme = patch.theme
+  if (patch.defaultDensity !== undefined) next.defaultDensity = patch.defaultDensity
+  if (patch.hiddenNodeIds !== undefined) next.hiddenNodeIds = [...patch.hiddenNodeIds]
+  if (patch.effortByModel !== undefined) next.effortByModel = { ...patch.effortByModel }
+  return next
+}
+
+export function registerNativeIpc(deps: NativeIpcDeps): NativeIpcHandle {
+  const registeredChannels: string[] = []
+  const now = deps.now ?? (() => Date.now())
+  let batchSeq = 0
+  let disposed = false
+
+  const coalescer = new StreamCoalescer<StreamEvent>({
+    windowMs: deps.coalesceWindowMs, schedule: deps.schedule, cancel: deps.cancel,
+    onFlush: (events) => {
+      if (!deps.sendStreamBatch) return
+      batchSeq += 1
+      deps.sendStreamBatch({ seq: batchSeq, flushedAt: now(), events })
+    },
+  })
+
+  const bind = (channel: string, handler: (payload: unknown) => Promise<IpcResult<unknown>> | IpcResult<unknown>): void => {
+    deps.ipcMain.handle(channel, async (_event, payload) => {
+      try { return await handler(payload) }
+      catch (error) { return { ok: false, error: errorMessage(error), code: 'INTERNAL_ERROR' } }
+    })
+    registeredChannels.push(channel)
+  }
+
+  const applyHostMutation = async (patch: DesktopConfigPatch): Promise<IpcResult<HostMutationResult>> => {
+    const updated = deps.onConfigUpdated ? await deps.onConfigUpdated(patch) : deps.configStore.updateConfig(toConfigStorePatch(patch))
+    if (!deps.onConfigUpdated) await deps.refreshNodes()
+    return { ok: true, data: { config: toPublicDesktopConfig(updated), snapshot: toPublicDesktopSnapshot(deps.getSnapshot()) } }
+  }
+
+  bind(METIS_IPC_CHANNELS.workbenchSnapshot, () => ({ ok: true, data: toPublicDesktopSnapshot(deps.getSnapshot()) }))
+  bind(METIS_IPC_CHANNELS.nodesRefresh, async () => { await deps.refreshNodes(); return { ok: true, data: toPublicDesktopSnapshot(deps.getSnapshot()) } })
+  bind(METIS_IPC_CHANNELS.configGet, () => ({ ok: true, data: toPublicDesktopConfig(deps.configStore.loadOrInit()) }))
+  bind(METIS_IPC_CHANNELS.configUpdate, async (payload) => {
+    const patch = sanitizeConfigPatch(payload)
+    const updated = deps.onConfigUpdated
+      ? await deps.onConfigUpdated(patch)
+      : deps.configStore.updateConfig(toConfigStorePatch(patch))
+    if (patch.zoomFactor !== undefined) {
+      const zoomFactor = clampZoomFactor(updated.zoomFactor ?? patch.zoomFactor)
+      deps.applyZoomFactor?.(zoomFactor)
+      coalescer.push({ type: 'view.zoom', timestamp: now(), payload: { zoomFactor } })
+    }
+    return { ok: true, data: toPublicDesktopConfig(updated) }
+  })
+
+  bind(METIS_IPC_CHANNELS.viewGetZoom, () => ({
+    ok: true,
+    data: { zoomFactor: clampZoomFactor(deps.getZoomFactor?.() ?? deps.configStore.loadOrInit().zoomFactor ?? DEFAULT_ZOOM_FACTOR) },
+  }))
+  bind(METIS_IPC_CHANNELS.viewSetZoom, (payload) => {
+    if (!isRecord(payload) || typeof payload.zoomFactor !== 'number' || !Number.isFinite(payload.zoomFactor)) {
+      return { ok: false, error: 'invalid_zoom_factor', code: 'INVALID_REQUEST' }
+    }
+    const zoomFactor = clampZoomFactor(payload.zoomFactor)
+    deps.applyZoomFactor?.(zoomFactor)
+    deps.configStore.updateConfig({ zoomFactor })
+    coalescer.push({ type: 'view.zoom', timestamp: now(), payload: { zoomFactor } })
+    return { ok: true, data: { zoomFactor } }
+  })
+
+  bind(METIS_IPC_CHANNELS.hostsHide, async (payload) => {
+    const nodeId = extractNodeId(payload)
+    if (!nodeId) return INVALID_REQ
+    const cur = deps.configStore.loadOrInit()
+    return applyHostMutation({ hiddenNodeIds: [...new Set([...(cur.hiddenNodeIds ?? []), nodeId])] })
+  })
+  bind(METIS_IPC_CHANNELS.hostsUnhide, async (payload) => {
+    const nodeId = extractNodeId(payload)
+    if (!nodeId) return INVALID_REQ
+    const cur = deps.configStore.loadOrInit()
+    return applyHostMutation({ hiddenNodeIds: (cur.hiddenNodeIds ?? []).filter((id) => id !== nodeId) })
+  })
+  bind(METIS_IPC_CHANNELS.hostsRemove, async (payload) => {
+    const nodeId = extractNodeId(payload)
+    if (!nodeId) return INVALID_REQ
+    const cur = deps.configStore.loadOrInit()
+    const directId = nodeId.startsWith('direct:') ? nodeId.slice('direct:'.length) : nodeId
+    const directNodes = cur.directNodes.filter((n) => n.id !== directId && `direct:${n.id}` !== nodeId)
+    const removedDirect = directNodes.length !== cur.directNodes.length
+    const baseHidden = (cur.hiddenNodeIds ?? []).filter((id) => id !== nodeId && id !== `direct:${directId}`)
+    const hiddenNodeIds = removedDirect ? baseHidden : [...new Set([...baseHidden, nodeId])]
+    const patch: MutableConfigPatch = { directNodes, hiddenNodeIds }
+    if (cur.lastActiveNodeId === nodeId || (removedDirect && cur.lastActiveNodeId === `direct:${directId}`)) {
+      patch.lastActiveNodeId = undefined
+    }
+    return applyHostMutation(patch)
+  })
+
+  bind(METIS_IPC_CHANNELS.workspacesPickDir, async (payload) => {
+    const nodeId = extractNodeId(payload)
+    if (!nodeId) return INVALID_REQ
+    if (nodeId === 'local-private' && deps.pickLocalDirectory) {
+      const rec = isRecord(payload) ? payload : {}
+      const defaultPath = optStr(rec, 'defaultPath') ?? optStr(rec, 'dir')
+      const title = optStr(rec, 'title')
+      const selectedPath = await deps.pickLocalDirectory({ ...(defaultPath ? { defaultPath } : {}), ...(title ? { title } : {}) })
+      return { ok: true, data: { path: selectedPath } }
+    }
+    if (!deps.nodeRpc) return { ok: false, error: 'not_connected', code: 'NOT_CONNECTED' }
+    const res = await deps.nodeRpc.call(nodeId, 'workspaces:pickDir', payload)
+    if (!res.ok && nodeId !== 'local-private' && res.code !== 'NODE_OFFLINE' && res.code !== 'NODE_NOT_FOUND') {
+      return { ok: false, code: 'BROWSE_REQUIRED', error: 'REMOTE_BROWSE_REQUIRED' }
+    }
+    return res
+  })
+
+  for (const [channel, method] of NODE_RPC_ROUTES) {
+    bind(channel, async (payload) => {
+      const nodeId = extractNodeId(payload)
+      if (!nodeId) return INVALID_REQ
+      if (!deps.nodeRpc) return { ok: false, error: 'not_connected', code: 'NOT_CONNECTED' }
+      return deps.nodeRpc.call(nodeId, method, payload)
+    })
+  }
+
+  return {
+    channels: registeredChannels,
+    emitStreamEvent(event: StreamEvent): void { coalescer.push(event) },
+    flushStream(): void { coalescer.flush() },
+    dispose(): void {
+      if (disposed) return
+      disposed = true; coalescer.dispose()
+      for (const channel of registeredChannels) deps.ipcMain.removeHandler(channel)
+    },
+  }
+}

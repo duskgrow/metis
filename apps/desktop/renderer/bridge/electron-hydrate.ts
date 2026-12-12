@@ -1,0 +1,183 @@
+import {
+  extractCredentialRefs, normalizeConfigurableProviders, normalizeMcpStatus,
+  normalizeModelCatalog, normalizeSessions, normalizeSettingsDescribe, normalizeWorkspaces,
+  type NormalizedWorkspaceData,
+} from './dsh-normalizers'
+import { safeInvoke, type ElectronDesktopApi, type ElectronPublicConfig } from './electron-ipc-types'
+import { formatUserError } from './error-messages'
+import type { DesktopSnapshot, SessionItem } from './types'
+
+export function buildInitialLiveSnapshot(): DesktopSnapshot {
+  return {
+    fixture: 'normal',
+    isLiveMode: true,
+    zoomFactor: 1,
+    themePreference: 'system',
+    defaultDensity: 'standard',
+    hiddenHostIds: [],
+    effortByModel: {},
+    modelCatalogByNode: {},
+    providersByNode: {},
+    mcpServersByNode: {},
+    activeProvider: undefined,
+    lastError: null,
+    hosts: [],
+    sessions: [],
+    activeSessionId: null,
+    messagesBySession: {},
+    pendingApproval: null,
+    pendingQuestion: null,
+    workItems: [],
+    identityFingerprint: '',
+    publicKeyPem: undefined,
+    hubUrl: '',
+    hubConnected: false,
+    directNodes: [],
+    settingsByNode: {},
+    terminals: [],
+    lastUndoArchive: null,
+  }
+}
+
+export function applyPublicConfig(state: DesktopSnapshot, cfg: ElectronPublicConfig): void {
+  if (cfg.hubUrl !== undefined) state.hubUrl = cfg.hubUrl
+  if (cfg.publicKeyPem) state.publicKeyPem = cfg.publicKeyPem
+  if (cfg.deviceId) state.identityFingerprint = `ed25519:${cfg.deviceId.slice(0, 19)}`
+  if (cfg.directNodes) {
+    state.directNodes = cfg.directNodes.map((n) => ({ id: n.id, label: n.name, url: n.url }))
+  }
+  if (typeof cfg.zoomFactor === 'number' && Number.isFinite(cfg.zoomFactor)) {
+    state.zoomFactor = cfg.zoomFactor
+  }
+  if (cfg.theme === 'system' || cfg.theme === 'light' || cfg.theme === 'dark') {
+    state.themePreference = cfg.theme
+  }
+  if (cfg.defaultDensity === 'compact' || cfg.defaultDensity === 'standard' || cfg.defaultDensity === 'detailed') {
+    state.defaultDensity = cfg.defaultDensity
+  }
+  if (Array.isArray(cfg.hiddenNodeIds)) {
+    state.hiddenHostIds = [...cfg.hiddenNodeIds]
+  }
+  if (cfg.effortByModel && typeof cfg.effortByModel === 'object') {
+    state.effortByModel = { ...cfg.effortByModel }
+  }
+}
+
+function mergeNodeSessions(existing: SessionItem[], nodeId: string, incoming: SessionItem[]): SessionItem[] {
+  const prevMap = new Map(existing.filter((s) => s.hostId === nodeId).map((s) => [s.id, s]))
+  const mergedIncoming = incoming.map((s) => {
+    const prev = prevMap.get(s.id)
+    if (!prev) return s
+    return {
+      ...s,
+      unread: prev.unread,
+      status:
+        prev.status === 'approval' || prev.status === 'question'
+          ? prev.status
+          : prev.status === 'running' && !s.archived
+            ? 'running'
+            : s.status,
+      provider: s.provider ?? prev.provider,
+      model: s.model ?? prev.model,
+      effort: s.effort ?? prev.effort,
+      permissionPreset: s.permissionPreset ?? prev.permissionPreset,
+      telemetry: {
+        ...prev.telemetry,
+        hostName: s.telemetry.hostName || prev.telemetry.hostName,
+        branch: s.telemetry.branch || prev.telemetry.branch,
+        mcpConnected: s.telemetry.mcpConnected > 0 ? s.telemetry.mcpConnected : prev.telemetry.mcpConnected,
+        backgroundJobs: s.status === 'running'
+          ? Math.max(s.telemetry.backgroundJobs, prev.telemetry.backgroundJobs)
+          : s.telemetry.backgroundJobs,
+      },
+    }
+  })
+  const others = existing.filter((s) => s.hostId !== nodeId)
+  return [...others, ...mergedIncoming]
+}
+
+export async function hydrateNodeModelsAndSettings(
+  api: ElectronDesktopApi,
+  state: DesktopSnapshot,
+  nodeId: string,
+): Promise<void> {
+  const [modelsRes, cfgProvRes, settingsRes] = await Promise.all([
+    safeInvoke(() => api.models?.list({ nodeId })),
+    safeInvoke(() => api.models?.listConfigurable({ nodeId })),
+    safeInvoke(() => api.settings?.describe({ nodeId })),
+  ])
+  const routableProviders = new Set<string>()
+  let failuresByProvider: Record<string, string> = {}
+  if (modelsRes?.ok && modelsRes.data !== undefined) {
+    const rawCatalog = modelsRes.data as Record<string, unknown>
+    if (typeof rawCatalog === 'object' && rawCatalog !== null && Array.isArray(rawCatalog.routableProviders)) {
+      for (const p of rawCatalog.routableProviders) if (typeof p === 'string') routableProviders.add(p)
+    }
+    const { entries, defaultSelection, failuresByProvider: failures } = normalizeModelCatalog(modelsRes.data)
+    failuresByProvider = failures
+    state.modelCatalogByNode[nodeId] = entries
+    if (defaultSelection && entries.some((e) => e.configured) && !state.activeProvider) {
+      state.activeProvider = defaultSelection.provider
+    }
+  }
+  if (settingsRes?.ok && settingsRes.data !== undefined) {
+    state.settingsByNode[nodeId] = normalizeSettingsDescribe(settingsRes.data)
+  }
+  if (cfgProvRes?.ok && cfgProvRes.data !== undefined) {
+    const refs = extractCredentialRefs(cfgProvRes.data, settingsRes?.data)
+    const credRes = refs.length > 0
+      ? await safeInvoke(() => api.credentials?.describe({ nodeId, refs }))
+      : undefined
+    state.providersByNode[nodeId] = normalizeConfigurableProviders(
+      cfgProvRes.data,
+      settingsRes?.data,
+      credRes?.ok ? credRes.data : undefined,
+      routableProviders,
+      failuresByProvider,
+    )
+  }
+}
+
+function shouldSurfaceError(res: { ok: boolean; code?: string } | undefined): boolean {
+  return Boolean(res && !res.ok && res.code !== 'UNSUPPORTED_METHOD' && res.code !== 'NOT_CONNECTED')
+}
+
+export async function hydrateNodeData(
+  api: ElectronDesktopApi,
+  state: DesktopSnapshot,
+  nodeId: string,
+): Promise<NormalizedWorkspaceData | undefined> {
+  const host = state.hosts.find((h) => h.id === nodeId)
+  if (!host || host.status !== 'online' || host.lifecycle === 'hidden') return undefined
+
+  const [wsRes, sessRes, mcpRes] = await Promise.all([
+    safeInvoke(() => api.workspaces?.list({ nodeId })),
+    safeInvoke(() => api.sessions?.list({ nodeId })),
+    safeInvoke(() => api.mcp?.status({ nodeId })),
+    hydrateNodeModelsAndSettings(api, state, nodeId),
+  ])
+
+  const wsData = normalizeWorkspaces(wsRes?.ok ? wsRes.data : undefined)
+  if (wsData.projects.length > 0) host.projects = wsData.projects
+
+  if (sessRes?.ok && sessRes.data !== undefined) {
+    const normalized = normalizeSessions(sessRes.data, host, wsData)
+    state.sessions = mergeNodeSessions(state.sessions, nodeId, normalized)
+    const activeMcp = (state.mcpServersByNode[nodeId] ?? []).filter((m) => m.status === 'connected').length
+    for (const s of state.sessions) {
+      if (s.hostId === nodeId) s.telemetry.mcpConnected = activeMcp
+    }
+  } else if (shouldSurfaceError(sessRes)) {
+    state.lastError = sessRes?.error ? formatUserError(sessRes.error) : `加载节点 ${host.name} 会话列表失败`
+  }
+
+  if (mcpRes?.ok && mcpRes.data !== undefined) {
+    const servers = normalizeMcpStatus(mcpRes.data)
+    state.mcpServersByNode[nodeId] = servers
+    const activeMcp = servers.filter((m) => m.status === 'connected').length
+    for (const s of state.sessions) {
+      if (s.hostId === nodeId) s.telemetry.mcpConnected = activeMcp
+    }
+  }
+  return wsData
+}

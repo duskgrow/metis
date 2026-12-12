@@ -26,12 +26,25 @@ test('DesktopConfigStore generates persistent Ed25519 identity and preserves upd
     assert.match(first.privateKeyPem, /BEGIN PRIVATE KEY/)
     assert.equal(first.enableLocalPrivate, true)
 
-    const updated = store.update({ hubUrl: 'https://metis.example.com', lastActiveNodeId: 'local-private' })
+    const updated = store.updateConfig({
+      hubUrl: 'https://metis.example.com',
+      lastActiveNodeId: 'local-private',
+      zoomFactor: 3.5,
+      theme: 'dark',
+      defaultDensity: 'detailed',
+      hiddenNodeIds: [' hub:a ', 'hub:a', '', 'direct:b'],
+      effortByModel: { 'deepseek/r1': 'high', '': 'ignored' },
+    })
     const reloaded = store.loadOrInit()
     assert.equal(reloaded.deviceId, first.deviceId)
     assert.equal(reloaded.publicKeyPem, first.publicKeyPem)
     assert.equal(reloaded.hubUrl, 'https://metis.example.com')
     assert.equal(updated.lastActiveNodeId, 'local-private')
+    assert.equal(reloaded.zoomFactor, 2)
+    assert.equal(reloaded.theme, 'dark')
+    assert.equal(reloaded.defaultDensity, 'detailed')
+    assert.deepEqual(reloaded.hiddenNodeIds, ['hub:a', 'direct:b'])
+    assert.deepEqual(reloaded.effortByModel, { 'deepseek/r1': 'high' })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

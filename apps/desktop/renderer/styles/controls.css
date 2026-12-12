@@ -1,0 +1,142 @@
+/* Shared Controls, Status Dots, Anchored Popovers & Modal Primitives */
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--metis-radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--metis-text-secondary);
+  transition: background 95ms ease, color 95ms ease;
+  flex-shrink: 0;
+}
+.icon-btn:hover { background: var(--metis-bg-hover); color: var(--metis-text-primary); }
+.icon-btn.active { background: var(--metis-bg-active); color: var(--metis-text-primary); }
+.icon-btn-sm { width: 24px; height: 24px; }
+
+.btn-primary, .btn-secondary, .btn-danger {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background-color 95ms ease, border-color 95ms ease, color 95ms ease;
+}
+.btn-primary { background: var(--metis-accent); color: var(--metis-accent-fg); }
+.btn-primary:hover { filter: brightness(1.08); }
+.btn-secondary { border: 1px solid var(--metis-border-strong); background: var(--metis-bg-elevated); color: var(--metis-text-primary); }
+.btn-secondary:hover { background: var(--metis-bg-hover); }
+.btn-danger {
+  border: 1px solid color-mix(in oklch, var(--metis-status-danger) 42%, transparent);
+  background: color-mix(in oklch, var(--metis-status-danger) 12%, transparent);
+  color: var(--metis-status-danger);
+}
+.btn-danger:hover { background: color-mix(in oklch, var(--metis-status-danger) 20%, transparent); }
+
+.kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--metis-border-subtle);
+  background: var(--metis-bg-canvas);
+  font-size: 10.5px;
+  color: var(--metis-text-muted);
+}
+
+.status-dot { width: 7px; height: 7px; border-radius: 999px; flex-shrink: 0; display: inline-block; }
+.dot-online { background: var(--metis-status-online); }
+.dot-working { background: var(--metis-status-working); }
+.dot-approval { background: var(--metis-status-approval); }
+.dot-offline { background: var(--metis-status-offline); }
+
+/* Per-trigger anchored popovers */
+.pop-anchor { position: relative; display: inline-flex; align-items: center; }
+.popover-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  min-width: 210px;
+  padding: 6px;
+  border-radius: var(--metis-radius-md);
+  background: var(--metis-bg-elevated);
+  box-shadow: var(--metis-shadow-popover);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.popover-menu.align-right { left: auto; right: 0; }
+.popover-menu.drop-down { bottom: auto; top: calc(100% + 6px); }
+.popover-item {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--metis-text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  transition: background-color 95ms ease, border-color 95ms ease, color 95ms ease;
+}
+.popover-item:hover { background: var(--metis-bg-hover); }
+.popover-item.active { background: var(--metis-accent-subtle); color: var(--metis-text-primary); }
+.popover-sep { height: 1px; background: var(--metis-border-subtle); margin: 4px 2px; }
+.popover-label { padding: 4px 8px; font-size: 11px; color: var(--metis-text-muted); font-weight: 600; }
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: oklch(0 0 0 / 0.52);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 60;
+  padding: 20px;
+}
+.modal-panel {
+  width: min(640px, 100%);
+  max-height: 82vh;
+  overflow-y: auto;
+  border-radius: 14px;
+  background: var(--metis-bg-elevated);
+  border: 1px solid var(--metis-border-strong);
+  box-shadow: var(--metis-shadow-popover);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 12px;
+  padding: 32px;
+}
+
+.spin-icon { flex-shrink: 0; }
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes metis-spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+  @keyframes metis-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+  }
+  .spin-icon { animation: metis-spin 900ms linear infinite; }
+  .dot-working { animation: metis-pulse 1.5s ease-in-out infinite; }
+}

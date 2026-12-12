@@ -6,20 +6,34 @@
   "main": "./dist/electron-main.js",
   "scripts": {
     "dev": "node scripts/launch-electron.mjs",
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --experimental-strip-types --test --test-isolation=none test/*.test.ts"
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.preload.json && vite build",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.preload.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "test": "node --experimental-strip-types --test --test-isolation=none test/*.test.ts",
+    "verify:ui": "node scripts/verify-ui.mjs"
   },
   "dependencies": {
     "@metis/client-core": "workspace:*",
     "@metis/dsh-adapter": "workspace:*",
     "@metis/protocol": "workspace:*",
-    "@metis/server": "workspace:*"
+    "@metis/server": "workspace:*",
+    "@xterm/addon-fit": "catalog:",
+    "@xterm/xterm": "catalog:",
+    "highlight.js": "catalog:",
+    "lucide-react": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:",
+    "react-markdown": "catalog:",
+    "remark-gfm": "catalog:"
   },
   "devDependencies": {
     "@metis/agent-server": "workspace:*",
     "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "@vitejs/plugin-react": "catalog:",
     "electron": "catalog:",
-    "typescript": "catalog:"
+    "playwright-core": "catalog:",
+    "typescript": "catalog:",
+    "vite": "catalog:"
   }
 }

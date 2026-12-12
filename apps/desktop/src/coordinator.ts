@@ -65,8 +65,8 @@ export function parseSetCookieHeader(raw: string, fallbackPath = '/'): ParsedCoo
 }
 
 /**
- * Resolve a Desktop node's initial URL and browser cookies so an Electron WebContentsView
- * can open the node seamlessly (both local private servers and Ed25519-protected remote nodes).
+ * Resolve a Desktop node's target URL and session cookies for authenticated navigation
+ * (supporting both local private servers and Ed25519-protected remote nodes).
  */
 export async function prepareNodeNavigation(params: {
   readonly node: DesktopNodeItem

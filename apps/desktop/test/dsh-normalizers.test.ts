@@ -1,0 +1,364 @@
+import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
+import { registerHooks } from 'node:module'
+import test from 'node:test'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      (specifier.startsWith('./') || specifier.startsWith('../')) &&
+      !/\.[a-z]+$/i.test(specifier) &&
+      context.parentURL?.includes('/renderer/bridge/')
+    ) {
+      const candidate = new URL(`${specifier}.ts`, context.parentURL)
+      if (existsSync(fileURLToPath(candidate))) {
+        return { url: pathToFileURL(fileURLToPath(candidate)).href, shortCircuit: true }
+      }
+    }
+    return nextResolve(specifier, context)
+  },
+})
+
+const { formatUserError } = await import('../renderer/bridge/error-messages.ts')
+const { extractSessionError, extractTurnEndError, normalizeChatHistory } =
+  await import('../renderer/bridge/dsh-event-normalizers.ts')
+const { normalizeConfigurableProviders, normalizeSettingsDescribe } =
+  await import('../renderer/bridge/dsh-normalizers.ts')
+const { applyProjectionsToTelemetry, formatTokenCount } = await import('../renderer/bridge/dsh-telemetry.ts')
+const { applyElectronStreamBatch } = await import('../renderer/bridge/electron-stream.ts')
+const { buildInitialLiveSnapshot } = await import('../renderer/bridge/electron-hydrate.ts')
+const { createElectronSessionActions } = await import('../renderer/bridge/electron-session-actions.ts')
+
+const noopHooks = { onCoordinator: () => {}, onHydrateNode: () => {}, onRefreshModelsAndSettings: () => {} }
+
+test('formatUserError translates known upstream/network/RPC errors and cleans fallbacks', () => {
+  const cases: ReadonlyArray<readonly [string | null, string]> = [
+    ['directoryPicker.pick needs the native capability', '无法调用系统文件夹选择窗，请通过目录浏览选择项目路径。'],
+    ['REMOTE_BROWSE_REQUIRED', '无法调用系统文件夹选择窗，请通过目录浏览选择项目路径。'],
+    ['Session has no provider/model configured', '当前尚未配置可用模型或 API Key，请先在「设置 → 模型」中完成配置。'],
+    ['MISSING_CREDENTIAL: anthropic', '当前尚未配置可用模型或 API Key，请先在「设置 → 模型」中完成配置。'],
+    ['HTTP 401 Unauthorized: invalid api key', '当前尚未配置可用模型或 API Key，请先在「设置 → 模型」中完成配置。'],
+    ['workspace/not-found: /tmp/missing', '未找到对应项目目录，请重新添加项目工作区。'],
+    ['connect ECONNREFUSED 127.0.0.1:4096', '当前主机未连接，请检查主机状态后重试。'],
+    ['NODE_OFFLINE', '当前主机未连接，请检查主机状态后重试。'],
+    ['workspace/session-active', '该会话正在运行，请先停止后再归档。'],
+    ["Error invoking remote method 'metis:chat:send': RpcError: rate limited\n    at foo.js:12:3", 'rate limited'],
+    ['', '操作失败，请稍后重试。'],
+    [null, '操作失败，请稍后重试。'],
+  ]
+  for (const [raw, expected] of cases) assert.equal(formatUserError(raw), expected)
+})
+
+test('normalizeChatHistory parses DSH user/message, assistant/message, tool/result, and turn/end error', () => {
+  const history = normalizeChatHistory({
+    events: [
+      { seq: 1, type: 'user/message', data: { content: [{ type: 'text', text: '检查 git 状态' }] } },
+      {
+        seq: 2, type: 'assistant/message',
+        data: {
+          message: {
+            content: [
+              { type: 'thinking', thinking: '先执行 git status' },
+              { type: 'text', text: '我来检查当前仓库状态。' },
+              { type: 'tool_use', id: 'tc-1', name: 'bash', input: { command: 'git status' } },
+              { type: 'tool-call', id: 'tc-2', name: 'read_file', arguments: { path: 'README.md' } },
+            ],
+          },
+        },
+      },
+      { seq: 3, type: 'tool/result', data: { toolCallId: 'tc-1', content: 'On branch main', isError: false } },
+      { seq: 4, type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'MISSING_CREDENTIAL', message: 'no provider/model' } } } },
+    ],
+  })
+  assert.equal(history.length, 3)
+  assert.equal(history[0]?.role, 'user')
+  assert.equal(history[0]?.content, '检查 git 状态')
+  assert.equal(history[1]?.role, 'assistant')
+  assert.equal(history[1]?.content, '我来检查当前仓库状态。')
+  assert.equal(history[1]?.thinking, '先执行 git status')
+  assert.equal(history[1]?.toolCalls?.length, 2)
+  assert.equal(history[1]?.toolCalls?.[0]?.outputPreview, 'On branch main')
+  assert.match(history[1]?.toolCalls?.[1]?.inputPreview ?? '', /README\.md/)
+  assert.match(history[2]?.content ?? '', /当前尚未配置可用模型或 API Key/)
+})
+
+test('normalizeChatHistory reads DSH records[], renders internal system-reminder as collapsible systemContext, separates reasoning from text, and preserves ordered turn blocks', () => {
+  const sampleTime = new Date(2026, 11, 12, 23, 18, 0).getTime()
+  const history = normalizeChatHistory({
+    cursor: 12,
+    hasMore: false,
+    records: [
+      {
+        type: 'event',
+        event: {
+          seq: 4,
+          time: sampleTime,
+          type: 'user/message',
+          data: {
+            source: { kind: 'runtime-context', form: 'instructions' },
+            content: [{ type: 'text', text: '<system-reminder>\nInstructions from: AGENTS.md\n</system-reminder>' }],
+          },
+        },
+      },
+      {
+        type: 'event',
+        event: {
+          seq: 5,
+          time: sampleTime,
+          type: 'user/message',
+          data: { source: { kind: 'user' }, content: [{ type: 'text', text: '测试连接' }] },
+        },
+      },
+      {
+        type: 'event',
+        event: {
+          seq: 6,
+          time: sampleTime,
+          type: 'assistant/message',
+          data: {
+            message: {
+              content: [
+                { type: 'reasoning', text: 'Let me inspect the workspace first.' },
+                { type: 'tool-call', id: 'tc-bash', name: 'bash', arguments: JSON.stringify({ description: 'Check dir', command: 'pwd' }) },
+              ],
+            },
+          },
+        },
+      },
+      {
+        type: 'event',
+        event: {
+          seq: 7,
+          time: sampleTime,
+          type: 'tool/result',
+          data: { toolCallId: 'tc-bash', content: '/home/duskgrow/project/metis', isError: false },
+        },
+      },
+      {
+        type: 'event',
+        event: {
+          seq: 8,
+          time: sampleTime,
+          type: 'assistant/message',
+          data: {
+            message: {
+              content: [
+                { type: 'reasoning', text: 'Workspace looks clean, ready to reply.' },
+                { type: 'text', text: '连接正常 ✅' },
+              ],
+            },
+          },
+        },
+      },
+    ],
+  })
+  assert.equal(history.length, 3)
+  assert.equal(history[0]?.systemContext?.label, '已加载工作区指令 · AGENTS.md')
+  assert.equal(history[1]?.role, 'user')
+  assert.equal(history[1]?.content, '测试连接')
+  assert.equal(history[1]?.seq, 5)
+  assert.equal(history[1]?.timestamp, '23:18')
+  const reply = history[2]
+  assert.equal(reply?.role, 'assistant')
+  assert.equal(reply?.seq, 8)
+  assert.equal(reply?.timestamp, '23:18')
+  assert.equal(reply?.content, '连接正常 ✅')
+  assert.deepEqual(
+    reply?.blocks?.map((b) => b.kind),
+    ['reasoning', 'tools', 'reasoning', 'text'],
+  )
+  assert.equal(reply?.toolCalls?.[0]?.summary, 'Check dir · pwd')
+  assert.equal(reply?.toolCalls?.[0]?.outputPreview, '/home/duskgrow/project/metis')
+})
+
+test('extractTurnEndError and extractSessionError handle object and 2-element array payloads', () => {
+  assert.equal(
+    extractTurnEndError({ type: 'turn/end', data: { reason: { kind: 'error', error: { message: 'HTTP 401' } } } }),
+    '当前尚未配置可用模型或 API Key，请先在「设置 → 模型」中完成配置。',
+  )
+  assert.equal(extractTurnEndError({ type: 'turn/end', data: { reason: { kind: 'completed' } } }), null)
+  assert.equal(
+    extractSessionError(['sess-1', { message: 'Session has no provider/model configured' }]),
+    '当前尚未配置可用模型或 API Key，请先在「设置 → 模型」中完成配置。',
+  )
+  assert.equal(extractSessionError({ message: 'workspace/not-found' }), '未找到对应项目目录，请重新添加项目工作区。')
+})
+
+test('applyElectronStreamBatch handles assistant-stream frames, turn/end error, and session.error arrays', () => {
+  const state = buildInitialLiveSnapshot()
+  state.sessions.push({
+    id: 's-1', title: 'Test', hostId: 'local', hostName: '本机', isRemote: false,
+    project: 'metis', cwd: '/repo', branch: 'main', status: 'running', unread: false,
+    pinned: false, archived: false, updatedLabel: '刚刚',
+    telemetry: { hostName: '本机', branch: 'main', mcpConnected: 0, backgroundJobs: 0, tokPerSec: 0, cacheHitPct: 0, contextPct: 0, contextTokens: '' },
+  })
+  applyElectronStreamBatch(
+    {
+      seq: 1, flushedAt: 1000,
+      events: [
+        { type: 'session.event', nodeId: 'local', sessionId: 's-1', timestamp: 1000, payload: { type: 'event', event: { type: 'assistant-stream', frame: { type: 'chunk', chunk: { delta: '你好，' } } } } },
+        { type: 'conversation.delta', nodeId: 'local', sessionId: 's-1', timestamp: 1001, payload: { delta: '世界' } },
+      ],
+    },
+    state, noopHooks,
+  )
+  assert.equal(state.messagesBySession['s-1']?.[0]?.content, '你好，世界')
+  assert.equal(state.messagesBySession['s-1']?.[0]?.streaming, true)
+
+  applyElectronStreamBatch(
+    {
+      seq: 2, flushedAt: 1010,
+      events: [{ type: 'session.event', nodeId: 'local', sessionId: 's-1', timestamp: 1010, payload: { type: 'event', event: { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'ECONNREFUSED' } } } } } }],
+    },
+    state, noopHooks,
+  )
+  assert.equal(state.sessions[0]?.status, 'idle')
+  assert.equal(state.messagesBySession['s-1']?.[0]?.streaming, false)
+  assert.equal(state.lastError, '当前主机未连接，请检查主机状态后重试。')
+  assert.match(state.messagesBySession['s-1']?.[1]?.content ?? '', /执行失败：当前主机未连接/)
+
+  state.lastError = null
+  state.sessions[0]!.status = 'running'
+  applyElectronStreamBatch(
+    { seq: 3, flushedAt: 1020, events: [{ type: 'session.error', nodeId: 'local', timestamp: 1020, payload: ['s-1', { message: 'Session has no provider/model' }] }] },
+    state, noopHooks,
+  )
+  assert.equal(state.sessions[0]?.status, 'idle')
+  assert.equal(state.lastError, '当前尚未配置可用模型或 API Key，请先在「设置 → 模型」中完成配置。')
+})
+
+test('normalizeSettingsDescribe excludes autoGenerate=false and ui-*/llm-* noise and maps Chinese titles', () => {
+  const schemas = normalizeSettingsDescribe({
+    namespaces: [
+      { ns: 'ui-theme', autoGenerate: false, schema: { dict: {} }, value: {} },
+      { ns: 'ui-layout', schema: { dict: {} }, value: {} },
+      { ns: 'locale', autoGenerate: false, schema: { dict: {} }, value: {} },
+      { ns: 'llm-pi-ai', autoGenerate: false, schema: { dict: {} }, value: {} },
+      { ns: 'agent-default-model', schema: { dict: {} }, value: {} },
+      { ns: 'permission', schema: { dict: {} }, value: {} },
+      { ns: 'agent-preset-registry', schema: { dict: {} }, value: {} },
+      { ns: 'mcp-manager', autoGenerate: true, schema: { dict: {} }, value: {} },
+      { ns: 'bash-sandbox', autoGenerate: true, schema: { dict: {} }, value: {} },
+      { ns: 'agent-loop', autoGenerate: true, schema: { dict: {} }, value: {} },
+      { ns: 'subagent', autoGenerate: true, schema: { dict: {} }, value: {} },
+      { ns: 'web', autoGenerate: true, schema: { dict: {} }, value: {} },
+      { ns: 'custom-team-plugin', autoGenerate: true, schema: { meta: { title: 'Team Plugin', description: 'Custom' }, dict: {} }, value: {} },
+    ],
+  })
+  assert.deepEqual(schemas.map((s) => s.namespace), ['mcp-manager', 'bash-sandbox', 'agent-loop', 'subagent', 'web', 'custom-team-plugin'])
+  assert.equal(schemas[0]?.title, 'MCP 工具服务')
+  assert.equal(schemas[1]?.title, '命令执行沙箱')
+  assert.equal(schemas[2]?.title, '运行轮次与限制')
+  assert.equal(schemas[3]?.title, '子智能体')
+  assert.equal(schemas[4]?.title, '联网搜索与抓取')
+  assert.equal(schemas[5]?.title, 'Team Plugin')
+})
+
+test('normalizeConfigurableProviders surfaces custom llm-pi-ai providers and sendMessage guards 0 models', async () => {
+  const providers = normalizeConfigurableProviders(
+    [],
+    {
+      namespaces: [{
+        ns: 'llm-pi-ai',
+        value: { providers: { mygateway: { displayName: 'My Gateway', api: 'openai-completions', baseURL: 'https://gw.example/v1', apiKeyEnv: 'CUSTOM_MYGATEWAY_API_KEY', models: [{ id: 'gpt-4.1' }] } } },
+      }],
+    },
+    { CUSTOM_MYGATEWAY_API_KEY: { configured: true } },
+  )
+  assert.equal(providers.length, 1)
+  assert.equal(providers[0]?.isCustom, true)
+  assert.equal(providers[0]?.api, 'openai-completions')
+  assert.equal(providers[0]?.hasKey, true)
+
+  const state = buildInitialLiveSnapshot()
+  state.modelCatalogByNode['local'] = []
+  let sendCalled = false
+  const actions = createElectronSessionActions({
+    api: { chat: { history: async () => ({ ok: true }), send: async () => { sendCalled = true; return { ok: true } }, steer: async () => ({ ok: true }), queue: async () => ({ ok: true }), abort: async () => ({ ok: true }), exportMarkdown: async () => ({ ok: true }) } },
+    state, emit: () => {}, recordError: () => {}, nodeIdFor: () => 'local',
+    resolveWorkspaceId: () => undefined, followActive: async () => {}, hydrateAndSync: async () => {},
+  })
+  await actions.sendMessage('s-1', 'hello')
+  assert.equal(sendCalled, false)
+  assert.equal(state.lastError, '当前尚未配置可用模型或 API Key，请先在「设置 → 模型」中完成配置。')
+})
+
+test('multi-step streaming preserves committed blocks across steps, keeps running on assistant.stepEnd, and computes turn elapsedMs', () => {
+  const state = buildInitialLiveSnapshot()
+  state.sessions.push({
+    id: 's-ms', title: 'Multi-step', hostId: 'local', hostName: '本机', isRemote: false,
+    project: 'metis', cwd: '/repo', branch: 'main', status: 'idle', unread: false,
+    pinned: false, archived: false, updatedLabel: '刚刚',
+    telemetry: { hostName: '本机', branch: 'main', mcpConnected: 0, backgroundJobs: 0, tokPerSec: 0, cacheHitPct: 0, contextPct: 0, contextTokens: '' },
+  })
+  const emit = (seq: number, events: Parameters<typeof applyElectronStreamBatch>[0]['events']) =>
+    applyElectronStreamBatch({ seq, flushedAt: 10_000 + seq * 100, events }, state, noopHooks)
+
+  emit(1, [
+    { type: 'session.event', nodeId: 'local', sessionId: 's-ms', timestamp: 10_000, payload: { type: 'event', event: { type: 'turn/start', time: 10_000 } } },
+    { type: 'conversation.delta', nodeId: 'local', sessionId: 's-ms', timestamp: 10_100, payload: { deltaKind: 'reasoning', reasoningDelta: 'Step 1 think' } },
+    { type: 'conversation.delta', nodeId: 'local', sessionId: 's-ms', timestamp: 10_200, payload: { deltaKind: 'tool-call', tool: { type: 'tool-call', id: 'tc-1', name: 'read_file', arguments: { path: 'a.ts' } } } },
+  ])
+  assert.equal(state.sessions[0]?.status, 'running')
+
+  emit(2, [
+    { type: 'session.event', nodeId: 'local', sessionId: 's-ms', timestamp: 10_500, payload: { type: 'event', event: { seq: 10, type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'Step 1 think' }, { type: 'tool-call', id: 'tc-1', name: 'read_file', arguments: { path: 'a.ts' } }] } } } } },
+    { type: 'assistant.stepEnd', nodeId: 'local', sessionId: 's-ms', timestamp: 10_510, payload: { type: 'end', outcome: { kind: 'committed' } } },
+    { type: 'session.event', nodeId: 'local', sessionId: 's-ms', timestamp: 10_800, payload: { type: 'event', event: { seq: 11, type: 'tool/result', data: { toolCallId: 'tc-1', content: 'file a content', isError: false, durationMs: 42 } } } },
+  ])
+  assert.equal(state.sessions[0]?.status, 'running')
+
+  emit(3, [
+    { type: 'conversation.delta', nodeId: 'local', sessionId: 's-ms', timestamp: 11_000, payload: { deltaKind: 'reasoning', reasoningDelta: 'Step 2 think' } },
+    { type: 'conversation.delta', nodeId: 'local', sessionId: 's-ms', timestamp: 11_100, payload: { deltaKind: 'tool-call', tool: { type: 'tool-call', id: 'tc-2', name: 'bash', arguments: { command: 'pnpm test' } } } },
+    { type: 'session.event', nodeId: 'local', sessionId: 's-ms', timestamp: 11_500, payload: { type: 'event', event: { seq: 12, type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'Step 2 think' }, { type: 'tool-call', id: 'tc-2', name: 'bash', arguments: { command: 'pnpm test' } }] } } } } },
+    { type: 'assistant.stepEnd', nodeId: 'local', sessionId: 's-ms', timestamp: 11_510, payload: { type: 'end', outcome: { kind: 'committed' } } },
+    { type: 'session.event', nodeId: 'local', sessionId: 's-ms', timestamp: 12_000, payload: { type: 'event', event: { seq: 13, type: 'tool/result', data: { toolCallId: 'tc-2', content: 'all passed', isError: false, durationMs: 120 } } } },
+  ])
+  assert.equal(state.sessions[0]?.status, 'running')
+  const midMsg = state.messagesBySession['s-ms']?.[0]
+  assert.deepEqual(midMsg?.blocks?.map((b) => b.kind), ['reasoning', 'tools', 'reasoning', 'tools'])
+
+  emit(4, [
+    { type: 'conversation.delta', nodeId: 'local', sessionId: 's-ms', timestamp: 13_000, payload: { deltaKind: 'text', delta: '全部完成' } },
+    { type: 'session.event', nodeId: 'local', sessionId: 's-ms', timestamp: 14_000, payload: { type: 'event', event: { seq: 14, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '全部完成' }] } } } } },
+    { type: 'session.event', nodeId: 'local', sessionId: 's-ms', timestamp: 14_500, payload: { type: 'event', event: { seq: 15, type: 'turn/end', time: 14_500, data: { reason: { kind: 'completed' } } } } },
+  ])
+  assert.equal(state.sessions[0]?.status, 'idle')
+  const finalMsg = state.messagesBySession['s-ms']?.[0]
+  assert.equal(finalMsg?.elapsedMs, 4500)
+  assert.equal(finalMsg?.content, '全部完成')
+  assert.deepEqual(finalMsg?.blocks?.map((b) => b.kind), ['reasoning', 'tools', 'reasoning', 'tools', 'text'])
+  assert.equal(finalMsg?.toolCalls?.[0]?.outputPreview, 'file a content')
+  assert.equal(finalMsg?.toolCalls?.[1]?.outputPreview, 'all passed')
+})
+
+test('applyProjectionsToTelemetry maps real DSH projections and preserves TPS when idle', () => {
+  assert.equal(formatTokenCount(1240), '1.2k')
+  assert.equal(formatTokenCount(48200), '48.2k')
+  assert.equal(formatTokenCount(1_048_576), '1.0M')
+  const t = { hostName: 'local', branch: 'main', mcpConnected: 1, backgroundJobs: 0, tokPerSec: 0, cacheHitPct: 0, contextPct: 0, contextTokens: '' }
+  const ok = applyProjectionsToTelemetry(t, {
+    contextPressure: { contextWindow: 1_048_576, projectedTokens: 104_858 },
+    contextBreakdown: { systemTokens: 12_000, toolsTokens: 18_500, messageTokens: 74_358 },
+    tokenUsage: { uncachedInputTokens: 10_000, cacheReadTokens: 80_000, cacheWriteTokens: 10_000, outputTokens: 4_200 },
+    sessionStats: { decodeTokens: 420, decodeMs: 5000, ttftMs: 1200, ttftSteps: 3, llmMs: 8400, toolMs: 1100 },
+  })
+  assert.equal(ok, true)
+  assert.equal(t.contextWindow, 1_048_576)
+  assert.equal(t.contextUsedTokens, 104_858)
+  assert.equal(t.contextTokens, '104.9k')
+  assert.equal(t.contextPct, 10)
+  assert.equal(t.systemTokens, 12_000)
+  assert.equal(t.toolsTokens, 18_500)
+  assert.equal(t.messageTokens, 74_358)
+  assert.equal(t.cacheHitPct, 80)
+  assert.equal(t.tokPerSec, 84)
+  assert.equal(t.ttftMs, 400)
+  assert.equal(t.llmMs, 8400)
+  assert.equal(t.toolMs, 1100)
+
+  applyProjectionsToTelemetry(t, { sessionStats: { decodeTokens: 0, decodeMs: 0, llmMs: 8400, toolMs: 1100 } })
+  assert.equal(t.tokPerSec, 84)
+})

@@ -1,0 +1,139 @@
+export type ComposerAttachmentKind = 'file' | 'paste' | 'quote' | 'diff_comments'
+
+export interface SessionTelemetry {
+  hostName: string
+  branch: string
+  mcpConnected: number
+  backgroundJobs: number
+  tokPerSec: number
+  ttftMs?: number
+  llmMs?: number
+  toolMs?: number
+  cacheHitPct: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  uncachedInputTokens?: number
+  outputTokens?: number
+  contextPct: number
+  contextTokens: string
+  contextUsedTokens?: number
+  contextWindow?: number
+  systemTokens?: number
+  toolsTokens?: number
+  messageTokens?: number
+}
+
+export interface ToolCallItem {
+  id: string
+  name: string
+  summary: string
+  status: 'done' | 'running' | 'error'
+  durationMs: number
+  inputPreview?: string
+  outputPreview?: string
+}
+
+export type ToolTrace = ToolCallItem
+
+export interface TurnDeliverable {
+  path: string
+  added: number
+  removed: number
+  status: 'modified' | 'added' | 'deleted'
+}
+
+export interface AuditReceipt {
+  kind: 'approval' | 'question'
+  decision: string
+  detail?: string
+  hostLabel: string
+  cwd?: string
+}
+
+export interface ComposerAttachment {
+  id: string
+  kind: ComposerAttachmentKind
+  label: string
+  detail?: string
+  count?: number
+}
+
+export type AssistantBlock =
+  | { kind: 'reasoning'; text: string }
+  | { kind: 'tools'; tools: ToolCallItem[] }
+  | { kind: 'text'; text: string }
+
+export interface SystemContextNote {
+  label: string
+  detail: string
+  form?: string
+}
+
+export interface MessageItem {
+  id: string
+  seq: number
+  role: 'user' | 'assistant'
+  content: string
+  thinking?: string
+  blocks?: AssistantBlock[]
+  committedBlocks?: AssistantBlock[]
+  systemContext?: SystemContextNote
+  timestamp: string
+  createdAt?: number
+  startedAt?: number
+  elapsedMs?: number
+  codeSnippet?: string
+  tools?: ToolTrace[]
+  toolCalls?: ToolCallItem[]
+  deliverables?: TurnDeliverable[]
+  receipt?: AuditReceipt
+  attachments?: ComposerAttachment[]
+  streaming?: boolean
+  mode?: 'send' | 'queue' | 'steer'
+}
+
+export interface PendingApproval {
+  id: string
+  sessionId: string
+  hostName: string
+  cwd: string
+  toolName: string
+  command: string
+  riskLevel: 'destructive' | 'write'
+  reason: string
+}
+
+export interface PendingQuestion {
+  id: string
+  sessionId: string
+  prompt: string
+  options: Array<{ key: string; label: string; detail: string }>
+}
+
+export interface WorkItemPreview {
+  id: string
+  title: string
+  hostName: string
+  project: string
+  state: 'running' | 'queued' | 'done'
+  updatedLabel: string
+}
+
+export interface ArchiveSessionResult {
+  ok: boolean
+  requiresConfirm?: boolean
+  undoId?: string
+}
+
+export interface ForkSessionOptions {
+  atSeq?: number
+  prefillDraft?: string
+}
+
+export interface SendMessageOptions {
+  mode?: 'send' | 'queue' | 'steer'
+  attachments?: ComposerAttachment[]
+  permissionPreset?: string
+  model?: string
+  effort?: string
+}

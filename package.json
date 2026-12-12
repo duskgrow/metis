@@ -13,6 +13,7 @@
     "check:secrets": "node scripts/pr-guard.mjs",
     "check:commit": "node scripts/check-commit.mjs",
     "verify:contract": "node --experimental-strip-types scripts/verify-dsh-contract.ts",
+    "verify:ui": "pnpm --filter @metis/desktop run verify:ui",
     "typecheck": "pnpm -r run typecheck",
     "build": "pnpm -r run build",
     "test": "pnpm -r run test && node --test --test-isolation=none scripts/*.test.mjs",

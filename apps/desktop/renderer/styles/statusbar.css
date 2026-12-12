@@ -1,0 +1,185 @@
+/* 26px Global Bottom Status Bar, Anchored Popovers, ShortcutSheet & ChordHint */
+[data-kb-nav='false'] *:focus-visible { outline: none; }
+
+.global-statusbar {
+  height: 26px;
+  padding: 0 8px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--metis-bg-chrome);
+  border-top: 1px solid var(--metis-border-subtle);
+  font-size: 11.5px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  position: relative;
+  z-index: 30;
+  user-select: none;
+}
+
+.sb-left, .sb-center, .sb-right { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.sb-center { flex: 0 1 auto; justify-content: center; }
+.sb-anchor { position: relative; display: inline-flex; align-items: center; flex-shrink: 0; }
+
+.sb-slot {
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--metis-text-secondary);
+  white-space: nowrap;
+  transition: background 90ms ease, color 90ms ease;
+}
+.sb-slot:hover, .sb-slot.open { background: var(--metis-bg-hover); color: var(--metis-text-primary); }
+.sb-slot-icon { width: 22px; padding: 0; justify-content: center; }
+.sb-truncate { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.sb-dot { width: 6px; height: 6px; border-radius: 999px; flex-shrink: 0; }
+.sb-dot.online { background: var(--metis-status-online); }
+.sb-dot.degraded { background: var(--metis-status-degraded); }
+.sb-dot.offline { background: var(--metis-status-danger); }
+
+.sb-host-degraded {
+  color: var(--metis-status-degraded);
+  background: color-mix(in oklch, var(--metis-status-degraded) 14%, transparent);
+}
+.sb-host-offline {
+  color: var(--metis-status-danger);
+  background: color-mix(in oklch, var(--metis-status-danger) 14%, transparent);
+}
+
+.sb-hint {
+  height: 18px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-family: var(--metis-font-mono);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--metis-accent-subtle);
+  color: var(--metis-text-primary);
+}
+.sb-hint-stop {
+  background: color-mix(in oklch, var(--metis-status-working) 18%, transparent);
+  color: var(--metis-status-working);
+}
+
+.sb-ctx-normal { color: var(--metis-text-secondary); }
+.sb-ctx-warn { color: var(--metis-status-working); }
+.sb-ctx-danger { color: var(--metis-status-danger); }
+.sb-zoom-badge { color: var(--metis-accent); font-weight: 500; }
+
+/* Anchored Status Bar Popovers */
+.sb-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  min-width: 224px;
+  max-width: 310px;
+  padding: 6px;
+  border-radius: var(--metis-radius-md);
+  background: var(--metis-bg-elevated);
+  box-shadow: var(--metis-shadow-popover);
+  z-index: 50;
+  white-space: normal;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.sb-popover.align-right { left: auto; right: 0; }
+.sb-pop-title { padding: 3px 6px 4px; font-size: 11px; font-weight: 600; color: var(--metis-text-muted); }
+.sb-pop-row {
+  width: 100%;
+  padding: 5px 7px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--metis-text-primary);
+  text-align: left;
+}
+button.sb-pop-row:hover { background: var(--metis-bg-hover); }
+.sb-pop-row.active { background: var(--metis-accent-subtle); }
+.sb-pop-meta { color: var(--metis-text-secondary); font-size: 11.5px; word-break: break-all; }
+.sb-pop-sep { height: 1px; background: var(--metis-border-subtle); margin: 3px 2px; }
+.sb-pop-inline { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.sb-pop-action {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--metis-border-strong);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.sb-pop-action:hover { background: var(--metis-bg-hover); }
+
+/* ShortcutSheet Modal */
+.shortcut-sheet {
+  width: min(680px, 94vw);
+  max-height: 78vh;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  border-radius: 14px;
+  background: var(--metis-bg-elevated);
+  border: 1px solid var(--metis-border-strong);
+  box-shadow: var(--metis-shadow-popover);
+}
+.shortcut-sheet-head { display: flex; align-items: center; gap: 10px; }
+.shortcut-sheet-search {
+  flex: 1;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--metis-border-strong);
+  background: var(--metis-bg-canvas);
+  font-size: 12.5px;
+}
+.shortcut-sheet-body { overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding-right: 2px; }
+.shortcut-group-title { font-size: 11px; font-weight: 600; color: var(--metis-text-muted); margin-bottom: 6px; }
+.shortcut-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 14px; }
+.shortcut-row { padding: 5px 8px; border-radius: 6px; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; }
+.shortcut-row:hover { background: var(--metis-bg-hover); }
+.shortcut-keys { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+
+/* Helix / Zed Floating Chord Hint */
+.chord-hint {
+  position: fixed;
+  bottom: 34px;
+  left: 50%;
+  transform: translateX(-50%);
+  min-width: 280px;
+  padding: 10px 12px;
+  border-radius: var(--metis-radius-md);
+  background: var(--metis-bg-elevated);
+  box-shadow: var(--metis-shadow-popover);
+  z-index: 55;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.chord-hint-head { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--metis-text-secondary); }
+.chord-hint-grid { display: grid; grid-template-columns: repeat(2, minmax(120px, 1fr)); gap: 5px 14px; }
+.chord-hint-item { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--metis-text-primary); }
+
+/* Deterministic Responsive Shedding (Degraded Host Alerts NEVER Shed) */
+@media (max-width: 1079px) { .sb-shed-1 { display: none !important; } }
+@media (max-width: 959px) { .sb-shed-2 { display: none !important; } }
+@media (max-width: 819px) { .sb-shed-3 { display: none !important; } }
+@media (max-width: 600px) { .shortcut-grid { grid-template-columns: 1fr; } }
+
+/* Micro-Motion Keyframes (Reduced-Motion Gated) */
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes metis-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  @keyframes metis-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+}

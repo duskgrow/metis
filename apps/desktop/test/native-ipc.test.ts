@@ -1,0 +1,232 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import {
+  DesktopConfigStore, METIS_IPC_CHANNELS, StreamCoalescer, buildDesktopNodeList,
+  launchNativeDesktopWindow, registerNativeIpc, resolveDesktopUiMode,
+  resolveWindowBackgroundColor, toPublicDesktopSnapshot,
+  type DesktopPublicConfig, type DesktopPublicSnapshot, type DesktopSnapshot,
+  type HostMutationResult, type NativeBrowserWindowLike, type NativeIpcMain,
+  type StreamEventBatch,
+} from '../dist/main.js'
+
+function createFakeTimerDriver() {
+  let nextId = 1
+  const pending = new Map<number, { delayMs: number; fn: () => void }>()
+  const cancelled: number[] = []
+  return {
+    pending, cancelled,
+    schedule(fn: () => void, delayMs: number): number { const id = nextId++; pending.set(id, { delayMs, fn }); return id },
+    cancel(handle: unknown): void { if (pending.delete(handle as number)) cancelled.push(handle as number) },
+    runNext(): boolean {
+      const first = pending.entries().next(); if (first.done) return false
+      pending.delete(first.value[0]); first.value[1].fn(); return true
+    },
+  }
+}
+
+function createFakeIpcMain() {
+  const handlers = new Map<string, (_event: unknown, ...args: unknown[]) => unknown>()
+  const removed: string[] = []
+  const ipcMain: NativeIpcMain = {
+    handle(channel, listener) { handlers.set(channel, listener) },
+    removeHandler(channel) { if (handlers.delete(channel)) removed.push(channel) },
+  }
+  const invoke = async <T = unknown>(channel: string, payload?: unknown): Promise<T> => {
+    const fn = handlers.get(channel); assert.ok(fn, `expected IPC handler for ${channel}`)
+    return (await fn({}, payload)) as T
+  }
+  return { ipcMain, handlers, removed, invoke }
+}
+
+function makeSnapshot(configStore: DesktopConfigStore): DesktopSnapshot {
+  const cfg = configStore.loadOrInit()
+  return {
+    deviceId: cfg.deviceId, deviceLabel: cfg.deviceLabel, publicKeyPem: cfg.publicKeyPem,
+    hubUrl: cfg.hubUrl, hubConnected: false, activeNodeId: cfg.lastActiveNodeId,
+    nodes: buildDesktopNodeList({
+      config: cfg,
+      localState: { phase: 'ready', originUrl: 'http://127.0.0.1:4781', authenticatedUrl: 'http://127.0.0.1:4781/?token=secret-local-token' },
+      hubNodes: [],
+    }),
+  }
+}
+
+test('resolveDesktopUiMode returns native and StreamCoalescer batches/flushes deterministically', () => {
+  for (const env of [{}, { METIS_DESKTOP_UI: 'legacy' }, { METIS_DESKTOP_LEGACY_SHELL: '1' }]) {
+    assert.equal(resolveDesktopUiMode(env), 'native')
+  }
+  const timers = createFakeTimerDriver()
+  const batches: Array<readonly string[]> = []
+  const coalescer = new StreamCoalescer<string>({
+    windowMs: 16, schedule: timers.schedule, cancel: timers.cancel, onFlush: (events) => batches.push(events),
+  })
+  coalescer.push('a'); coalescer.pushMany(['b', 'c'])
+  assert.equal(timers.pending.values().next().value?.delayMs, 16)
+  assert.equal(timers.runNext(), true)
+  assert.deepEqual(batches, [['a', 'b', 'c']])
+  coalescer.push('d'); coalescer.flush()
+  assert.equal(timers.cancelled.length, 1)
+  coalescer.push('e'); coalescer.dispose()
+  assert.equal(coalescer.isDisposed, true)
+  assert.deepEqual(batches, [['a', 'b', 'c'], ['d'], ['e']])
+  coalescer.push('f'); assert.equal(coalescer.pendingCount, 0)
+})
+
+test('registerNativeIpc wires all channels, protects secrets, handles zoom/hosts, and delegates RPCs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'metis-native-ipc-'))
+  try {
+    const configStore = new DesktopConfigStore(join(dir, 'desktop-config.json'))
+    const initial = configStore.update({ directNodes: [{ id: 'lab', name: 'Lab Box', url: 'http://10.0.0.5:4781' }] })
+    const fakeIpc = createFakeIpcMain()
+    const timers = createFakeTimerDriver()
+    const streamBatches: StreamEventBatch[] = []
+    const appliedZooms: number[] = []
+    let refreshCount = 0
+    const getSnapshot = () => makeSnapshot(configStore)
+
+    const handle = registerNativeIpc({
+      ipcMain: fakeIpc.ipcMain, configStore, getSnapshot,
+      refreshNodes: async () => { refreshCount += 1 },
+      applyZoomFactor: (z) => appliedZooms.push(z),
+      sendStreamBatch: (batch) => streamBatches.push(batch),
+      schedule: timers.schedule, cancel: timers.cancel, now: () => 1_700_000_000_000,
+    })
+
+    const expectedInvoke = Object.values(METIS_IPC_CHANNELS).filter((ch) => ch !== METIS_IPC_CHANNELS.streamBatch)
+    assert.equal(fakeIpc.handlers.size, expectedInvoke.length)
+    for (const ch of expectedInvoke) assert.ok(fakeIpc.handlers.has(ch))
+
+    const snapRes = await fakeIpc.invoke<{ ok: boolean; data?: DesktopPublicSnapshot }>(METIS_IPC_CHANNELS.workbenchSnapshot)
+    assert.equal(snapRes.ok, true); assert.equal(snapRes.data?.deviceId, initial.deviceId)
+    assert.equal(snapRes.data?.nodes.every((n) => !('authenticatedUrl' in n)), true)
+    assert.equal(JSON.stringify(snapRes.data).includes('secret-local-token'), false)
+    assert.equal(toPublicDesktopSnapshot(getSnapshot()).nodes.every((n) => !('authenticatedUrl' in n)), true)
+
+    const cfgRes = await fakeIpc.invoke<{ ok: boolean; data?: DesktopPublicConfig }>(METIS_IPC_CHANNELS.configGet)
+    assert.equal(cfgRes.ok, true); assert.equal('privateKeyPem' in (cfgRes.data ?? {}), false); assert.equal(cfgRes.data?.zoomFactor, 1)
+
+    const updRes = await fakeIpc.invoke<{ ok: boolean; data?: DesktopPublicConfig }>(
+      METIS_IPC_CHANNELS.configUpdate,
+      { hubUrl: 'https://hub.example.com', theme: 'light', defaultDensity: 'compact', effortByModel: { 'deepseek/r1': 'high' } },
+    )
+    assert.equal(updRes.ok, true); assert.equal(updRes.data?.theme, 'light')
+    assert.equal(updRes.data?.defaultDensity, 'compact'); assert.deepEqual(updRes.data?.effortByModel, { 'deepseek/r1': 'high' })
+
+    assert.deepEqual(await fakeIpc.invoke(METIS_IPC_CHANNELS.viewGetZoom), { ok: true, data: { zoomFactor: 1 } })
+    assert.deepEqual(await fakeIpc.invoke(METIS_IPC_CHANNELS.viewSetZoom, { zoomFactor: 5 }), { ok: true, data: { zoomFactor: 2 } })
+    assert.deepEqual(await fakeIpc.invoke(METIS_IPC_CHANNELS.viewSetZoom, { zoomFactor: 0.2 }), { ok: true, data: { zoomFactor: 0.75 } })
+    assert.deepEqual(await fakeIpc.invoke(METIS_IPC_CHANNELS.viewSetZoom, { zoomFactor: 'bad' }), { ok: false, error: 'invalid_zoom_factor', code: 'INVALID_REQUEST' })
+    assert.equal(configStore.loadOrInit().zoomFactor, 0.75); assert.deepEqual(appliedZooms, [2, 0.75])
+    handle.flushStream(); assert.equal(streamBatches.at(-1)?.events.some((e) => e.type === 'view.zoom'), true)
+
+    const hideRes = await fakeIpc.invoke<{ ok: boolean; data?: HostMutationResult }>(METIS_IPC_CHANNELS.hostsHide, { nodeId: 'direct:lab' })
+    assert.equal(hideRes.ok, true); assert.deepEqual(hideRes.data?.config.hiddenNodeIds, ['direct:lab']); assert.equal(refreshCount, 1)
+    const unhideRes = await fakeIpc.invoke<{ ok: boolean; data?: HostMutationResult }>(METIS_IPC_CHANNELS.hostsUnhide, { nodeId: 'direct:lab' })
+    assert.deepEqual(unhideRes.data?.config.hiddenNodeIds, [])
+    const rmRes = await fakeIpc.invoke<{ ok: boolean; data?: HostMutationResult }>(METIS_IPC_CHANNELS.hostsRemove, { nodeId: 'direct:lab' })
+    assert.equal(rmRes.data?.config.directNodes.length, 0)
+    assert.equal(rmRes.data?.snapshot.nodes.every((n) => n.id !== 'direct:lab'), true)
+
+    handle.dispose(); handle.dispose()
+    assert.equal(fakeIpc.handlers.size, 0); assert.equal(fakeIpc.removed.length, expectedInvoke.length)
+
+    const rpcCalls: Array<{ nodeId: string; method: string; params: unknown }> = []
+    let pickedValue: string | null = '/home/user/proj'
+    const rpcHandle = registerNativeIpc({
+      ipcMain: fakeIpc.ipcMain, configStore, getSnapshot, refreshNodes: async () => {},
+      pickLocalDirectory: async () => pickedValue,
+      nodeRpc: {
+        async call(nodeId, method, params) {
+          rpcCalls.push({ nodeId, method, params })
+          if (method === 'workspaces:pickDir' && nodeId !== 'local-private') return { ok: false, error: 'unsupported', code: 'UNSUPPORTED_METHOD' }
+          return { ok: true, data: { ok: 1 } as never }
+        },
+      },
+    })
+    assert.deepEqual(await fakeIpc.invoke(METIS_IPC_CHANNELS.workspacesPickDir, { nodeId: 'local-private' }), { ok: true, data: { path: '/home/user/proj' } })
+    pickedValue = null
+    assert.deepEqual(await fakeIpc.invoke(METIS_IPC_CHANNELS.workspacesPickDir, { nodeId: 'local-private' }), { ok: true, data: { path: null } })
+    assert.equal(rpcCalls.length, 0)
+    assert.deepEqual(await fakeIpc.invoke(METIS_IPC_CHANNELS.workspacesPickDir, { nodeId: 'direct:lab' }), { ok: false, code: 'BROWSE_REQUIRED', error: 'REMOTE_BROWSE_REQUIRED' })
+    const newChannels: Array<[string, Record<string, unknown>, string]> = [
+      [METIS_IPC_CHANNELS.workspacesList, { nodeId: 'local-private' }, 'workspaces:list'],
+      [METIS_IPC_CHANNELS.workspacesCreate, { nodeId: 'local-private', path: '/tmp/a' }, 'workspaces:create'],
+      [METIS_IPC_CHANNELS.workspacesBrowseDir, { nodeId: 'local-private', path: '/tmp' }, 'workspaces:browseDir'],
+      [METIS_IPC_CHANNELS.sessionsFollow, { nodeId: 'local-private', sessionId: 's1' }, 'sessions:follow'],
+      [METIS_IPC_CHANNELS.sessionsUnfollow, { nodeId: 'local-private', sessionId: 's1' }, 'sessions:unfollow'],
+      [METIS_IPC_CHANNELS.sessionsReorder, { nodeId: 'local-private', workspaceId: 'w1', sessionId: 's1' }, 'sessions:reorder'],
+      [METIS_IPC_CHANNELS.modelsListConfigurable, { nodeId: 'local-private' }, 'models:listConfigurable'],
+      [METIS_IPC_CHANNELS.modelsDiscover, { nodeId: 'local-private', settingsNs: 'llm' }, 'models:discover'],
+      [METIS_IPC_CHANNELS.modelsSelect, { nodeId: 'local-private', provider: 'deepseek', model: 'r1' }, 'models:select'],
+      [METIS_IPC_CHANNELS.credentialsDescribe, { nodeId: 'local-private', refs: ['k1'] }, 'credentials:describe'],
+      [METIS_IPC_CHANNELS.credentialsSet, { nodeId: 'local-private', ref: 'k1', value: 'v1' }, 'credentials:set'],
+      [METIS_IPC_CHANNELS.credentialsUnset, { nodeId: 'local-private', ref: 'k1' }, 'credentials:unset'],
+      [METIS_IPC_CHANNELS.settingsMutate, { nodeId: 'local-private', namespace: 'default', ops: [] }, 'settings:mutate'],
+    ]
+    for (const [channel, payload, expectedMethod] of newChannels) {
+      assert.equal((await fakeIpc.invoke<{ ok: boolean }>(channel, payload)).ok, true)
+      assert.equal(rpcCalls.at(-1)?.method, expectedMethod)
+    }
+    rpcHandle.dispose()
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('launchNativeDesktopWindow hides OS menu bar on Linux/Windows, syncs theme bg, and handles zoom shortcuts', async () => {
+  assert.equal(resolveWindowBackgroundColor('light', true), '#fafafa')
+  assert.equal(resolveWindowBackgroundColor('dark', false), '#0d0f13')
+  assert.equal(resolveWindowBackgroundColor('system', true), '#0d0f13')
+  assert.equal(resolveWindowBackgroundColor('system', false), '#fafafa')
+  const dir = mkdtempSync(join(tmpdir(), 'metis-native-win-'))
+  try {
+    writeFileSync(join(dir, 'preload-native.cjs'), '')
+    const configStore = new DesktopConfigStore(join(dir, 'desktop-config.json'))
+    configStore.updateConfig({ theme: 'light', zoomFactor: 1.2 })
+    const fakeIpc = createFakeIpcMain()
+    const winOptions: Record<string, unknown>[] = []
+    const menuCalls: unknown[] = []; const menuVisCalls: boolean[] = []
+    const zoomHistory: number[] = []; const sentBatches: StreamEventBatch[] = []
+    const dialogOpts: unknown[] = []
+    const wcListeners = new Map<string, Array<(...args: unknown[]) => void>>()
+    class FakeWindow implements NativeBrowserWindowLike {
+      readonly webContents = {
+        loadURL: async () => {},
+        send: (_ch: string, batch: unknown) => { sentBatches.push(batch as StreamEventBatch) },
+        setWindowOpenHandler: () => {},
+        setZoomFactor: (f: number) => { zoomHistory.push(f) },
+        getZoomFactor: () => zoomHistory.at(-1) ?? 1,
+        on: (ev: string, fn: (...args: unknown[]) => void) => { const list = wcListeners.get(ev) ?? []; list.push(fn); wcListeners.set(ev, list) },
+      }
+      constructor(opts: Record<string, unknown>) { winOptions.push(opts) }
+      loadURL = async () => {}; loadFile = async () => {}; on = () => {}
+      setMenuBarVisibility = (visible: boolean) => { menuVisCalls.push(visible) }
+    }
+    const session = await launchNativeDesktopWindow({
+      BrowserWindow: FakeWindow, ipcMain: fakeIpc.ipcMain, shell: { openExternal: async () => {} },
+      dialog: { showOpenDialog: async (_win, opts) => { dialogOpts.push(opts); return { canceled: false, filePaths: ['/picked/ws'] } } },
+      currentDir: dir, configStore, getSnapshot: () => makeSnapshot(configStore),
+      refreshNodes: async () => {}, onConfigUpdated: async (p) => configStore.updateConfig(p as never),
+      nodeRpc: { call: async () => ({ ok: true, data: {} as never }) },
+      env: { METIS_RENDERER_DEV_URL: 'http://127.0.0.1:5173' },
+      platform: 'linux', setApplicationMenu: (m) => menuCalls.push(m), nativeTheme: { shouldUseDarkColors: true },
+    })
+    assert.equal(winOptions[0]?.backgroundColor, '#fafafa'); assert.equal(winOptions[0]?.autoHideMenuBar, true)
+    assert.deepEqual(menuCalls, [null]); assert.deepEqual(menuVisCalls, [false]); assert.equal(zoomHistory[0], 1.2)
+    assert.deepEqual(await fakeIpc.invoke(METIS_IPC_CHANNELS.workspacesPickDir, { nodeId: 'local-private' }), { ok: true, data: { path: '/picked/ws' } })
+    assert.deepEqual((dialogOpts[0] as { properties?: unknown })?.properties, ['openDirectory', 'createDirectory'])
+    let prevented = 0
+    const fireKey = (input: Record<string, unknown>) => {
+      for (const fn of wcListeners.get('before-input-event') ?? []) fn({ preventDefault: () => { prevented += 1 } }, { type: 'keyDown', ...input })
+    }
+    fireKey({ control: true, key: '=' }); assert.equal(configStore.loadOrInit().zoomFactor, 1.3)
+    fireKey({ meta: true, key: '-' }); assert.equal(configStore.loadOrInit().zoomFactor, 1.2)
+    fireKey({ control: true, key: '0' }); assert.equal(configStore.loadOrInit().zoomFactor, 1)
+    assert.equal(prevented, 3)
+    session.nativeIpc.flushStream()
+    const zoomEvents = sentBatches.flatMap((b) => b.events).filter((e) => e.type === 'view.zoom')
+    assert.deepEqual(zoomEvents.map((e) => e.payload), [{ zoomFactor: 1.3 }, { zoomFactor: 1.2 }, { zoomFactor: 1 }])
+    session.dispose()
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

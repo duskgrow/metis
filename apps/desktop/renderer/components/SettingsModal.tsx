@@ -1,0 +1,208 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Check, ChevronDown, ChevronRight, Copy, Cpu, Eye, EyeOff, KeyRound, Palette, Plus, RefreshCw, Server, SlidersHorizontal, Trash2, X } from 'lucide-react'
+import { useMetisBridge } from '../bridge/context'
+import type { DesktopSnapshot, HostNode, ReadingDensity, ThemeMode, ThemePreference } from '../bridge/types'
+import { isMacPlatform } from '../keyboard/registry'
+import '../styles/settings.css'
+import { ModelSettingsTab } from './ModelSettingsTab'
+import { SchemaForm } from './SchemaForm'
+
+export type SettingsTab = 'models' | 'appearance' | 'hosts' | 'identity' | 'runtime'
+
+export interface SettingsModalProps {
+  snapshot: DesktopSnapshot; theme: ThemeMode; onChangeTheme: (next: ThemeMode) => void
+  onReconnectHost: (hostId: string) => void; onCopyPublicKey: () => Promise<boolean>
+  onClose: () => void; initialTab?: SettingsTab; initialProvider?: string; initialNodeId?: string
+}
+
+const NAV_ITEMS: Array<{ id: SettingsTab; label: string }> = [
+  { id: 'models', label: '模型' }, { id: 'appearance', label: '外观' },
+  { id: 'hosts', label: '节点' }, { id: 'identity', label: '身份' }, { id: 'runtime', label: '主机高级' },
+]
+const THEME_OPTIONS: Array<{ id: ThemePreference; label: string }> = [
+  { id: 'system', label: '跟随系统' }, { id: 'light', label: '浅色' }, { id: 'dark', label: '深色' },
+]
+const ZOOM_PRESETS: readonly number[] = [0.9, 1, 1.1, 1.25, 1.5]
+const DENSITY_OPTIONS: Array<{ id: ReadingDensity; label: string }> = [
+  { id: 'compact', label: '精简' }, { id: 'standard', label: '标准' }, { id: 'detailed', label: '详细' },
+]
+const formatHostStatus = (host: HostNode): string => {
+  if (host.status === 'offline') return '离线'
+  if (host.status === 'degraded') return '连接中'
+  const latency = (host as HostNode & { latencyMs?: number }).latencyMs
+  return typeof latency === 'number' && Number.isFinite(latency) ? `在线 · ${Math.round(latency)}ms` : '在线'
+}
+const resolveThemeMode = (pref: ThemePreference): ThemeMode =>
+  pref === 'light' || pref === 'dark' ? pref : (window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
+
+export function SettingsModal({
+  snapshot, onChangeTheme, onReconnectHost, onCopyPublicKey, onClose, initialTab, initialProvider, initialNodeId,
+}: SettingsModalProps) {
+  const { bridge } = useMetisBridge()
+  const [tab, setTab] = useState<SettingsTab>(initialTab ?? 'models')
+  const [copied, setCopied] = useState<{ key?: boolean; pair?: boolean; hub?: boolean }>({})
+  const [hubDraft, setHubDraft] = useState(snapshot.hubUrl)
+  const [newDirect, setNewDirect] = useState({ label: '', url: '' })
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null)
+  const [hiddenOpen, setHiddenOpen] = useState(false)
+  const [nodeId, setNodeId] = useState(() => initialNodeId || snapshot.hosts[0]?.id || Object.keys(snapshot.settingsByNode)[0] || 'local')
+  const [activeNs, setActiveNs] = useState('')
+  const timersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
+  const isMac = useMemo(() => isMacPlatform(), [])
+
+  useEffect(() => { if (initialTab) setTab(initialTab) }, [initialTab])
+  useEffect(() => () => { for (const id of Object.values(timersRef.current)) clearTimeout(id); timersRef.current = {} }, [])
+  useEffect(() => { setHubDraft(snapshot.hubUrl) }, [snapshot.hubUrl])
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => { if (e.key === 'Escape' && !e.isComposing) onClose() }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [onClose])
+
+  const hiddenSet = useMemo(() => new Set(snapshot.hiddenHostIds), [snapshot.hiddenHostIds])
+  const visibleHosts = useMemo(() => snapshot.hosts.filter((h) => !hiddenSet.has(h.id) && h.lifecycle !== 'hidden'), [snapshot.hosts, hiddenSet])
+  const hiddenHosts = useMemo(() => snapshot.hosts.filter((h) => hiddenSet.has(h.id) || h.lifecycle === 'hidden'), [snapshot.hosts, hiddenSet])
+  const effectiveNodeId = snapshot.hosts.some((h) => h.id === nodeId) ? nodeId : (visibleHosts[0]?.id ?? snapshot.hosts[0]?.id ?? nodeId)
+  const schemas = useMemo(() => snapshot.settingsByNode[effectiveNodeId] ?? [], [snapshot.settingsByNode, effectiveNodeId])
+  const currentSchema = useMemo(() => schemas.find((s) => s.namespace === activeNs) ?? schemas[0] ?? null, [schemas, activeNs])
+  const currentNav = NAV_ITEMS.find((item) => item.id === tab) ?? NAV_ITEMS[0]
+  const deviceId = snapshot.identityFingerprint.replace(/^ed25519:/, '')
+  const pairCommand = `metis-server pair --hub ${snapshot.hubUrl || 'https://hub.example.com'} --device ${deviceId}`
+
+  const flash = (field: 'key' | 'pair' | 'hub') => {
+    const prev = timersRef.current[field]; if (prev !== undefined) clearTimeout(prev)
+    setCopied((c) => ({ ...c, [field]: true }))
+    timersRef.current[field] = setTimeout(() => { delete timersRef.current[field]; setCopied((c) => ({ ...c, [field]: false })) }, 1800)
+  }
+  const handleSelectTheme = (pref: ThemePreference) => { onChangeTheme(resolveThemeMode(pref)); void bridge.setThemePreference(pref) }
+  const handleCopyKey = async () => { if (await onCopyPublicKey()) flash('key') }
+  const handleCopyPair = async () => {
+    if (!navigator.clipboard?.writeText) return
+    try { await navigator.clipboard.writeText(pairCommand); flash('pair') } catch { /* ignore */ }
+  }
+  const handleSaveHub = async () => { await bridge.updateHubConfig({ hubUrl: hubDraft.trim() }); flash('hub') }
+  const handleAddDirect = async () => {
+    const label = newDirect.label.trim(), url = newDirect.url.trim()
+    if (!label || !url) return
+    await bridge.updateHubConfig({ directNodes: [...snapshot.directNodes, { label, url }] })
+    setNewDirect({ label: '', url: '' })
+  }
+  const navIcon = (id: SettingsTab) =>
+    id === 'models' ? <Cpu size={14} /> : id === 'appearance' ? <Palette size={14} /> : id === 'hosts' ? <Server size={14} /> : id === 'identity' ? <KeyRound size={14} /> : <SlidersHorizontal size={14} />
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="设置" onClick={onClose}>
+      <div className="settings-shell settings-modal" onClick={(e) => e.stopPropagation()}>
+        <nav className="settings-nav" aria-label="设置分类">
+          <div className="settings-nav-head"><div className="settings-nav-title">设置</div></div>
+          {NAV_ITEMS.map((item) => <button key={item.id} type="button" className={`settings-nav-item ${tab === item.id ? 'active' : ''}`} onClick={() => setTab(item.id)}>{navIcon(item.id)}<span>{item.label}</span></button>)}
+        </nav>
+        <div className="settings-main">
+          <header className="settings-header"><h2>{currentNav?.label}</h2><button type="button" className="icon-btn" onClick={onClose} aria-label="关闭设置" title="关闭 (Esc)"><X size={15} /></button></header>
+          <div className="settings-body">
+            {tab === 'models' && <ModelSettingsTab snapshot={snapshot} nodeId={effectiveNodeId} onChangeNodeId={setNodeId} initialProvider={initialProvider} />}
+            {tab === 'appearance' && (
+              <>
+                <section className="st-section">
+                  <div className="st-section-title">主题</div>
+                  <div className="st-theme-grid">
+                    {THEME_OPTIONS.map((opt) => (
+                      <button key={opt.id} type="button" className={`st-theme-card ${snapshot.themePreference === opt.id ? 'active' : ''}`} onClick={() => handleSelectTheme(opt.id)}>
+                        <span className={`st-theme-swatch swatch-${opt.id}`} aria-hidden="true"><span className="swatch-rail" /><span className="swatch-canvas"><span className="swatch-bar" /></span></span>
+                        <span className="st-row-label">{opt.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+                <section className="st-section"><div className="st-list">
+                  <div className="st-row">
+                    <div className="st-row-meta"><span className="st-row-label">缩放比例</span><span className="st-row-desc mono">{isMac ? '⌘ +/-/0' : 'Ctrl +/-/0'}</span></div>
+                    <div className="st-seg" role="group" aria-label="缩放比例">{ZOOM_PRESETS.map((z) => { const pct = Math.round(z * 100); return <button key={z} type="button" className={`tnum ${Math.round(snapshot.zoomFactor * 100) === pct ? 'active' : ''}`} onClick={() => void bridge.setZoomFactor(z)}>{pct}%</button> })}</div>
+                  </div>
+                  <div className="st-row">
+                    <span className="st-row-label">默认显示密度</span>
+                    <div className="st-seg" role="group" aria-label="默认显示密度">{DENSITY_OPTIONS.map((opt) => <button key={opt.id} type="button" className={snapshot.defaultDensity === opt.id ? 'active' : ''} onClick={() => void bridge.setDefaultDensity(opt.id)}>{opt.label}</button>)}</div>
+                  </div>
+                </div></section>
+              </>
+            )}
+            {tab === 'hosts' && (
+              <>
+                <div className="st-hint-banner">本机已自动就绪；如需远程操作其他电脑，可接入中转网关（Hub）或添加直连地址（支持 http:// 与 https://）。</div>
+                <section className="st-section">
+                  <div className="st-section-head"><span className="st-section-title">中转网关（Hub）</span><span className={`st-pill ${snapshot.hubConnected ? 'online' : 'offline'}`}>{snapshot.hubConnected ? '已连接' : '未连接'}</span></div>
+                  <div className="st-inline-form">
+                    <input type="text" className="st-input st-input-grow mono" aria-label="Hub 地址" value={hubDraft} onChange={(e) => setHubDraft(e.target.value)} placeholder="https://hub.example.com 或 http://192.168.1.10:4780" />
+                    <button type="button" className="btn-primary st-btn-sm" disabled={hubDraft.trim() === snapshot.hubUrl} onClick={() => void handleSaveHub()}>{copied.hub ? <Check size={12} /> : null}<span>{copied.hub ? '已保存' : '保存'}</span></button>
+                  </div>
+                </section>
+                <section className="st-section">
+                  <div className="st-section-title">直连节点</div>
+                  <div className="st-list">
+                    {snapshot.directNodes.length === 0 ? <div className="st-row"><span className="st-muted">暂无直连节点</span></div> : snapshot.directNodes.map((dn, idx) => (
+                      <div key={dn.id ?? `${dn.label}-${idx}`} className="st-row">
+                        <div className="st-row-meta"><span className="st-row-label">{dn.label}</span><span className="st-row-desc mono">{dn.url}</span></div>
+                        <button type="button" className="icon-btn icon-btn-sm" aria-label={`移除 ${dn.label}`} title="移除" onClick={() => void bridge.updateHubConfig({ directNodes: snapshot.directNodes.filter((_, i) => i !== idx) })}><Trash2 size={13} /></button>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="st-inline-form">
+                    <input type="text" className="st-input" style={{ width: 136 }} aria-label="节点名称" placeholder="名称" value={newDirect.label} onChange={(e) => setNewDirect((p) => ({ ...p, label: e.target.value }))} />
+                    <input type="text" className="st-input st-input-grow mono" aria-label="节点 URL" placeholder="http://192.168.1.20:4790" value={newDirect.url} onChange={(e) => setNewDirect((p) => ({ ...p, url: e.target.value }))} />
+                    <button type="button" className="btn-secondary st-btn-sm" disabled={!newDirect.label.trim() || !newDirect.url.trim()} onClick={() => void handleAddDirect()}><Plus size={12} /><span>添加</span></button>
+                  </div>
+                </section>
+                <section className="st-section">
+                  <div className="st-section-title">已发现与在线主机</div>
+                  <div className="st-list">
+                    {visibleHosts.map((host) => (
+                      <div key={host.id} className="st-row">
+                        <div className="st-row-meta">
+                          <div className="st-row-ctrl"><span className={`status-dot ${host.status === 'online' ? 'dot-online' : host.status === 'degraded' ? 'dot-degraded' : 'dot-offline'}`} /><span className="st-row-label">{host.name}</span><span className={`st-pill tnum ${host.status}`}>{formatHostStatus(host)}</span></div>
+                          <span className="st-row-desc mono">{host.endpoint}</span>
+                        </div>
+                        <div className="st-row-ctrl">
+                          {confirmRemoveId === host.id ? (
+                            <><button type="button" className="st-ghost-btn danger" onClick={() => { setConfirmRemoveId(null); void bridge.removeHost(host.id) }}>确认移除</button><button type="button" className="st-ghost-btn" onClick={() => setConfirmRemoveId(null)}>取消</button></>
+                          ) : (
+                            <><button type="button" className="st-ghost-btn" onClick={() => onReconnectHost(host.id)}><RefreshCw size={12} /><span>重连</span></button>{!host.isLocal && <><button type="button" className="st-ghost-btn" onClick={() => void bridge.hideHost(host.id)}><EyeOff size={12} /><span>隐藏</span></button><button type="button" className="st-ghost-btn danger" onClick={() => setConfirmRemoveId(host.id)}>移除</button></>}</>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  {hiddenHosts.length > 0 && (
+                    <div className="st-hidden-block">
+                      <button type="button" className="st-hidden-toggle" aria-expanded={hiddenOpen} onClick={() => setHiddenOpen((v) => !v)}>{hiddenOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<span>已隐藏主机 ({hiddenHosts.length})</span></button>
+                      {hiddenOpen && <div className="st-list">{hiddenHosts.map((host) => <div key={host.id} className="st-row"><div className="st-row-meta"><span className="st-row-label">{host.name}</span><span className="st-row-desc mono">{host.endpoint}</span></div><button type="button" className="st-ghost-btn" onClick={() => void bridge.unhideHost(host.id)}><Eye size={12} /><span>恢复显示</span></button></div>)}</div>}
+                    </div>
+                  )}
+                </section>
+              </>
+            )}
+            {tab === 'identity' && (
+              <>
+                <div className="st-hint-banner">这是本台电脑的设备通行证（Ed25519 公钥）。仅在需要连接远程主机时，将下方配对命令复制到目标主机终端执行一次即可；单机使用无需操作。</div>
+                <section className="st-section"><div className="st-list">
+                  <div className="st-row"><span className="st-row-label">设备 ID</span><span className="mono">{deviceId}</span></div>
+                  <div className="st-row"><div className="st-row-meta"><span className="st-row-label">公钥指纹</span><span className="st-row-desc mono">{snapshot.identityFingerprint}</span></div><button type="button" className="btn-secondary st-btn-sm" onClick={() => void handleCopyKey()}>{copied.key ? <Check size={12} /> : <Copy size={12} />}<span>{copied.key ? '已复制' : '复制公钥'}</span></button></div>
+                </div></section>
+                <section className="st-section"><div className="st-section-title">远程主机配对命令</div><div className="st-code-box"><code>{pairCommand}</code><button type="button" className="icon-btn icon-btn-sm" aria-label="复制配对命令" title="复制" onClick={() => void handleCopyPair()}>{copied.pair ? <Check size={13} /> : <Copy size={13} />}</button></div></section>
+              </>
+            )}
+            {tab === 'runtime' && (
+              <>
+                <div className="st-hint-banner">调整当前宿主机上 Agent 的工具沙箱、MCP 服务与运行限制。</div>
+                <section className="st-section">
+                  {snapshot.hosts.length > 1 && <div className="st-row st-row-top"><span className="st-row-label">目标节点</span><select className="st-select" aria-label="目标节点" value={effectiveNodeId} onChange={(e) => { setNodeId(e.target.value); setActiveNs('') }}>{snapshot.hosts.map((h) => <option key={h.id} value={h.id}>{h.name} ({h.status === 'online' ? '在线' : '离线'})</option>)}</select></div>}
+                  {schemas.length > 0 && <div className="st-ns-tabs" role="tablist" aria-label="配置分组">{schemas.map((s) => <button key={s.namespace} type="button" role="tab" aria-selected={currentSchema?.namespace === s.namespace} className={`st-ns-tab ${currentSchema?.namespace === s.namespace ? 'active' : ''}`} onClick={() => setActiveNs(s.namespace)}><span>{s.title || s.namespace}</span>{s.namespace.startsWith('plugin.') && <span className="st-pill">插件</span>}</button>)}</div>}
+                </section>
+                {currentSchema ? <>{currentSchema.description && <div className="st-muted">{currentSchema.description}</div>}<SchemaForm key={`${effectiveNodeId}:${currentSchema.namespace}`} schema={currentSchema} onSave={(vals) => bridge.updateSettingsNamespace(effectiveNodeId, currentSchema.namespace, vals)} /></> : <div className="st-muted">当前宿主机暂无可调整的高级配置项。</div>}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}

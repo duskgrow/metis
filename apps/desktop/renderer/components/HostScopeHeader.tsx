@@ -1,0 +1,167 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { ChevronDown, ChevronRight, FolderPlus, Plus, Search, Server } from 'lucide-react'
+import { useMetisBridge } from '../bridge/context'
+import type { HostNode } from '../bridge/types'
+import { RemoteDirModal } from './RemoteDirModal'
+
+interface HostScopeHeaderProps {
+  hosts: HostNode[]
+  hostScope: string
+  onChangeHostScope: (scope: string) => void
+  onCreateSession: (hostId: string, project: string) => void
+  hiddenHostIds?: readonly string[]
+  onUnhideHost?: (hostId: string) => void
+  onAddWorkspace?: (nodeId: string) => void
+}
+
+export function HostScopeHeader({
+  hosts, hostScope, onChangeHostScope, onCreateSession, hiddenHostIds = [], onUnhideHost,
+}: HostScopeHeaderProps) {
+  const { bridge } = useMetisBridge()
+  const [hostMenuOpen, setHostMenuOpen] = useState(false)
+  const [newMenuOpen, setNewMenuOpen] = useState(false)
+  const [hiddenExpanded, setHiddenExpanded] = useState(false)
+  const [hostQuery, setHostQuery] = useState('')
+  const [remoteHost, setRemoteHost] = useState<HostNode | null>(null)
+  const rootRef = useRef<HTMLDivElement>(null)
+
+  const hiddenSet = useMemo(() => new Set(hiddenHostIds), [hiddenHostIds])
+  const activeHosts = useMemo(() => hosts.filter((h) => !hiddenSet.has(h.id) && h.lifecycle !== 'hidden'), [hosts, hiddenSet])
+  const hiddenHosts = useMemo(() => hosts.filter((h) => hiddenSet.has(h.id) || h.lifecycle === 'hidden'), [hosts, hiddenSet])
+
+  const onlineHosts = activeHosts.filter((h) => h.status === 'online').length
+  const selectedHost = activeHosts.find((h) => h.id === hostScope)
+  const query = hostQuery.trim().toLowerCase()
+  const filteredHosts = query
+    ? activeHosts.filter((h) => h.name.toLowerCase().includes(query) || h.projects.some((p) => p.toLowerCase().includes(query)))
+    : activeHosts
+
+  useEffect(() => {
+    if (!hostMenuOpen && !newMenuOpen) return
+    const onPointerDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) { setHostMenuOpen(false); setNewMenuOpen(false) }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { setHostMenuOpen(false); setNewMenuOpen(false) }
+    }
+    window.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => { window.removeEventListener('mousedown', onPointerDown); window.removeEventListener('keydown', onKeyDown) }
+  }, [hostMenuOpen, newMenuOpen])
+
+  const finishAddWorkspace = async (hostId: string, path?: string) => {
+    const ok = await bridge.createWorkspace(hostId, path)
+    if (!ok) return
+    const snap = await bridge.getSnapshot()
+    const host = snap.hosts.find((h) => h.id === hostId)
+    const proj = host?.projects[host.projects.length - 1]
+    if (proj && !snap.sessions.some((s) => s.hostId === hostId && s.project === proj && !s.archived)) {
+      onCreateSession(hostId, proj)
+    }
+  }
+
+  const handlePickProject = (host: HostNode) => {
+    setNewMenuOpen(false)
+    if (!host.isLocal) { setRemoteHost(host); return }
+    void finishAddWorkspace(host.id)
+  }
+
+  return (
+    <div className="host-scope-row" ref={rootRef}>
+      <div className="pop-anchor" style={{ flex: 1, minWidth: 0 }}>
+        <button
+          type="button" className="host-dropdown-btn" aria-expanded={hostMenuOpen} aria-label="选择主机范围"
+          onClick={() => { setHostMenuOpen((v) => !v); setNewMenuOpen(false); setHostQuery(''); setHiddenExpanded(false) }}
+        >
+          <span className="host-dropdown-label">
+            <Server size={13} style={{ flexShrink: 0, color: 'var(--metis-text-muted)' }} />
+            <span className="host-dropdown-name">{selectedHost ? selectedHost.name : `全部主机 (${activeHosts.length})`}</span>
+          </span>
+          <ChevronDown size={13} style={{ flexShrink: 0, color: 'var(--metis-text-muted)' }} />
+        </button>
+
+        {hostMenuOpen && (
+          <div className="popover-menu drop-down" style={{ width: '100%' }}>
+            {activeHosts.length > 2 && (
+              <div className="host-search-box">
+                <Search size={12} style={{ color: 'var(--metis-text-muted)', flexShrink: 0 }} />
+                <input type="text" value={hostQuery} onChange={(e) => setHostQuery(e.target.value)} placeholder="搜索主机…" className="host-search-input" autoFocus />
+              </div>
+            )}
+            <button type="button" className={`popover-item ${hostScope === 'all' || !selectedHost ? 'active' : ''}`} onClick={() => { onChangeHostScope('all'); setHostMenuOpen(false) }}>
+              <span>全部主机</span>
+              <span className="tnum" style={{ color: 'var(--metis-text-muted)' }}>{onlineHosts}/{activeHosts.length}</span>
+            </button>
+            <div className="popover-sep" />
+            {filteredHosts.map((host) => (
+              <button key={host.id} type="button" className={`popover-item ${hostScope === host.id ? 'active' : ''}`} onClick={() => { onChangeHostScope(host.id); setHostMenuOpen(false) }}>
+                <span className="menu-item-label">
+                  <span className={`status-dot ${host.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
+                  <span>{host.name}</span>
+                </span>
+                <span className="tnum" style={{ fontSize: 11, color: 'var(--metis-text-muted)' }}>
+                  {host.status === 'offline' ? '离线' : host.pendingCount > 0 ? `待处理 ${host.pendingCount}` : host.runningCount > 0 ? `运行 ${host.runningCount}` : '在线'}
+                </span>
+              </button>
+            ))}
+            {hiddenHosts.length > 0 && (
+              <>
+                <div className="popover-sep" />
+                <button type="button" className="hidden-hosts-toggle" aria-expanded={hiddenExpanded} onClick={() => setHiddenExpanded((v) => !v)}>
+                  {hiddenExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                  <span>已隐藏 ({hiddenHosts.length})</span>
+                </button>
+                {hiddenExpanded && hiddenHosts.map((host) => (
+                  <div key={host.id} className="hidden-host-row">
+                    <span className="hidden-host-name">{host.name}</span>
+                    {onUnhideHost && <button type="button" className="hidden-host-restore" onClick={() => onUnhideHost(host.id)}>恢复</button>}
+                  </div>
+                ))}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="pop-anchor">
+        <button type="button" className="icon-btn new-session-btn" aria-expanded={newMenuOpen} aria-label="新建会话" title="新建会话" onClick={() => { setNewMenuOpen((v) => !v); setHostMenuOpen(false) }}>
+          <Plus size={14} />
+        </button>
+
+        {newMenuOpen && (
+          <div className="popover-menu drop-down align-right">
+            <div className="popover-label">新建会话</div>
+            {activeHosts.map((host) => (
+              host.projects.length > 0 ? (
+                <div key={host.id}>
+                  {host.projects.map((proj) => (
+                    <button key={`${host.id}:${proj}`} type="button" className="popover-item" disabled={host.status === 'offline'} onClick={() => { onCreateSession(host.id, proj); setNewMenuOpen(false) }}>
+                      <span>{host.name} / {proj}</span>
+                      {host.status === 'offline' && <span style={{ fontSize: 11 }}>离线</span>}
+                    </button>
+                  ))}
+                  <button type="button" className="popover-item" disabled={host.status === 'offline'} onClick={() => handlePickProject(host)}>
+                    <span className="menu-item-label"><FolderPlus size={12} /><span>{host.name} · 添加项目文件夹…</span></span>
+                  </button>
+                </div>
+              ) : (
+                <button key={`${host.id}:pick`} type="button" className="popover-item" disabled={host.status === 'offline'} onClick={() => handlePickProject(host)}>
+                  <span className="menu-item-label"><FolderPlus size={12} /><span>{host.name} · 选择项目文件夹开始</span></span>
+                  {host.status === 'offline' && <span style={{ fontSize: 11 }}>离线</span>}
+                </button>
+              )
+            ))}
+          </div>
+        )}
+      </div>
+
+      {remoteHost && (
+        <RemoteDirModal
+          nodeId={remoteHost.id} hostName={remoteHost.name}
+          onSelectPath={(path) => finishAddWorkspace(remoteHost.id, path)}
+          onClose={() => setRemoteHost(null)}
+        />
+      )}
+    </div>
+  )
+}

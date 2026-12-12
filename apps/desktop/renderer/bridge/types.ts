@@ -1,0 +1,231 @@
+import type {
+  ConfigurableProviderInfo,
+  CustomProviderInput,
+  HostLifecycleState,
+  McpServerSummary,
+  ModelCatalogEntry,
+  RemoteDirectoryListing,
+  SaveProviderConfigInput,
+  ThemePreference,
+} from './types-models'
+import type {
+  ArchiveSessionResult,
+  ForkSessionOptions,
+  MessageItem,
+  PendingApproval,
+  PendingQuestion,
+  SendMessageOptions,
+  SessionTelemetry,
+  WorkItemPreview,
+} from './types-session'
+import type {
+  DiffFileEntry,
+  DirectNodeConfig,
+  HubConfigPatch,
+  SettingsNamespaceSchema,
+  TerminalTab,
+  WorkspaceFileNode,
+} from './types-workspace'
+
+export type {
+  ConfigurableProviderInfo,
+  CustomProviderInput,
+  CustomProviderWireApi,
+  EffortOption,
+  HostLifecycleState,
+  McpServerSummary,
+  ModelCatalogEntry,
+  ReasoningCapability,
+  RemoteDirectoryListing,
+  SaveProviderConfigInput,
+  ThemePreference,
+} from './types-models'
+
+export type {
+  ArchiveSessionResult,
+  AssistantBlock,
+  SystemContextNote,
+  AuditReceipt,
+  ComposerAttachment,
+  ComposerAttachmentKind,
+  ForkSessionOptions,
+  MessageItem,
+  PendingApproval,
+  PendingQuestion,
+  SendMessageOptions,
+  SessionTelemetry,
+  ToolCallItem,
+  ToolTrace,
+  TurnDeliverable,
+  WorkItemPreview,
+} from './types-session'
+
+export type {
+  DiffFileEntry,
+  DiffHunk,
+  DiffLine,
+  DirectNodeConfig,
+  HubConfigPatch,
+  InlineDiffComment,
+  SchemaFieldDescriptor,
+  SchemaFieldType,
+  SchemaSelectOption,
+  SettingsNamespaceSchema,
+  TerminalTab,
+  WorkspaceFileNode,
+} from './types-workspace'
+
+export type ThemeMode = 'light' | 'dark'
+export type FixtureName = 'normal' | 'empty' | 'running' | 'approval' | 'question' | 'offline'
+export type PrimaryTab = 'sessions' | 'work'
+export type SessionGroupBy = 'status' | 'project'
+export type ReadingDensity = 'compact' | 'standard' | 'detailed'
+export type PermissionMode = 'plan' | 'default' | 'auto-edit' | 'full-access'
+export type ReasoningEffort = string
+export type HostStatus = 'online' | 'degraded' | 'offline'
+export type SessionStatus = 'idle' | 'running' | 'approval' | 'question' | 'archived'
+export type ApprovalDecision = 'allow_once' | 'allow_session' | 'deny'
+
+export interface HostNode {
+  id: string
+  name: string
+  isLocal: boolean
+  status: HostStatus
+  endpoint: string
+  projects: string[]
+  pendingCount: number
+  runningCount: number
+  kind?: 'local-private' | 'hub' | 'direct'
+  lifecycle?: HostLifecycleState
+  endpointUrl?: string
+  errorMessage?: string
+}
+
+export type HostInfo = HostNode
+
+export interface SessionItem {
+  id: string
+  title: string
+  hostId: string
+  hostName: string
+  isRemote: boolean
+  project: string
+  workspaceId?: string
+  cwd: string
+  branch: string
+  status: SessionStatus
+  unread: boolean
+  pinned: boolean
+  archived: boolean
+  elapsed?: string
+  diffStat?: string
+  updatedLabel: string
+  telemetry: SessionTelemetry
+  parentSessionId?: string
+  forkedAtSeq?: number
+  draftPrefill?: string
+  provider?: string
+  model?: string
+  permissionPreset?: PermissionMode
+  effort?: ReasoningEffort
+  queuedCount?: number
+}
+
+export interface DesktopSnapshot {
+  fixture: FixtureName
+  isLiveMode: boolean
+  zoomFactor: number
+  themePreference: ThemePreference
+  defaultDensity: ReadingDensity
+  hiddenHostIds: string[]
+  effortByModel: Record<string, string>
+  modelCatalogByNode: Record<string, ModelCatalogEntry[]>
+  providersByNode: Record<string, ConfigurableProviderInfo[]>
+  mcpServersByNode: Record<string, McpServerSummary[]>
+  activeProvider?: string
+  lastError?: string | null
+  hosts: HostNode[]
+  sessions: SessionItem[]
+  activeSessionId: string | null
+  messagesBySession: Record<string, MessageItem[]>
+  pendingApproval: PendingApproval | null
+  pendingQuestion: PendingQuestion | null
+  workItems: WorkItemPreview[]
+  identityFingerprint: string
+  publicKeyPem?: string
+  hubUrl: string
+  hubConnected: boolean
+  directNodes: DirectNodeConfig[]
+  settingsByNode: Record<string, SettingsNamespaceSchema[]>
+  terminals: TerminalTab[]
+  lastUndoArchive?: { undoId: string; sessionId: string; title: string } | null
+}
+
+export type WorkbenchSnapshot = DesktopSnapshot
+
+export interface RendererBridge {
+  getSnapshot(): Promise<DesktopSnapshot>
+  refreshLiveState(): Promise<void>
+  selectSession(sessionId: string): Promise<void>
+  createSession(nodeId: string, workspaceId: string): Promise<SessionItem | null>
+  createWorkspace(nodeId: string, path?: string): Promise<boolean>
+  renameSession(sessionId: string, title: string): Promise<void>
+  toggleArchiveSession(sessionId: string): Promise<void>
+  archiveSession(sessionId: string, opts?: { force?: boolean }): Promise<ArchiveSessionResult>
+  restoreSession(sessionId: string): Promise<void>
+  togglePinSession(sessionId: string): Promise<void>
+  reorderSessionInWorkspace(workspaceId: string, fromSessionId: string, toSessionId: string): Promise<void>
+  forkSession(sessionId: string, opts?: ForkSessionOptions): Promise<SessionItem | null>
+  stopRun(sessionId: string): Promise<void>
+  stopSession(sessionId: string): Promise<void>
+  sendPrompt(sessionId: string, text: string, mode: 'send' | 'queue' | 'steer'): Promise<void>
+  sendMessage(sessionId: string, content: string, opts?: SendMessageOptions): Promise<void>
+  resolveApproval(approvalId: string, decision: 'allow' | 'deny', redirectNote?: string): Promise<void>
+  respondApproval(itemId: string, decision: ApprovalDecision, redirectNote?: string): Promise<void>
+  answerQuestion(questionId: string, answer: string): Promise<void>
+  respondQuestion(itemId: string, answer: string): Promise<void>
+  exportMarkdown(sessionId: string): string
+  selectModel(
+    nodeId: string,
+    provider: string,
+    model: string,
+    reasoningEffort?: string,
+    sessionId?: string,
+  ): Promise<boolean>
+  saveProviderConfig(
+    nodeId: string,
+    input: SaveProviderConfigInput,
+  ): Promise<{ ok: boolean; error?: string }>
+  saveCustomProvider?(
+    nodeId: string,
+    input: CustomProviderInput,
+  ): Promise<{ ok: boolean; error?: string }>
+  deleteCustomProvider?(
+    nodeId: string,
+    routeId: string,
+    apiKeyRef?: string,
+  ): Promise<{ ok: boolean; error?: string }>
+  discoverProviderModels?(
+    nodeId: string,
+    input: { settingsNs?: string; provider?: string; baseURL?: string; api?: string; apiKey?: string },
+  ): Promise<{ ok: boolean; models: readonly { id: string; name?: string }[]; error?: string }>
+  browseRemoteDirectory?(
+    nodeId: string,
+    path?: string,
+  ): Promise<{ ok: boolean; listing?: RemoteDirectoryListing; error?: string }>
+  updateSettingsNamespace(nodeId: string, namespace: string, values: Record<string, unknown>): Promise<void>
+  updateHubConfig(patch: HubConfigPatch): Promise<void>
+  setZoomFactor(zoom: number): Promise<void>
+  setThemePreference(theme: ThemePreference): Promise<void>
+  setDefaultDensity(density: ReadingDensity): Promise<void>
+  hideHost(hostId: string): Promise<void>
+  unhideHost(hostId: string): Promise<void>
+  removeHost(hostId: string): Promise<void>
+  dismissError(): void
+  getWorkspaceDiff(nodeId: string, workspaceId: string): Promise<DiffFileEntry[]>
+  getWorkspaceFiles(nodeId: string, workspaceId: string): Promise<WorkspaceFileNode[]>
+  readWorkspaceFile(nodeId: string, path: string): Promise<string | null>
+  reconnectHost(hostId: string): Promise<void>
+  copyPublicKey(): Promise<boolean>
+  subscribe(listener: (snapshot: DesktopSnapshot) => void): () => void
+}

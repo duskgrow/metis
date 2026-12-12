@@ -1,0 +1,62 @@
+const ERROR_RULES: ReadonlyArray<{
+  readonly match: RegExp
+  readonly message: string
+}> = [
+  {
+    match: /directoryPicker\.pick\s+needs\s+the\s+native\s+capability|REMOTE_BROWSE_REQUIRED/i,
+    message: '无法调用系统文件夹选择窗，请通过目录浏览选择项目路径。',
+  },
+  {
+    match: /contains characters no HTTP header can carry|INVALID_CREDENTIAL/i,
+    message: 'API Key 包含换行、空格或非法字符，请重新粘贴纯密钥文本。',
+  },
+  {
+    match: /has\s+no\s+provider\/model|no\s+provider\/model|MISSING_CREDENTIAL|api[\s_-]*key|\b401\b/i,
+    message: '当前尚未配置可用模型或 API Key，请先在「设置 → 模型」中完成配置。',
+  },
+  {
+    match: /workspace\/not-found/i,
+    message: '未找到对应项目目录，请重新添加项目工作区。',
+  },
+  {
+    match: /NODE_NOT_FOUND|NODE_OFFLINE|not_connected|ECONNREFUSED/i,
+    message: '当前主机未连接，请检查主机状态后重试。',
+  },
+  {
+    match: /workspace\/session-active|session-active/i,
+    message: '该会话正在运行，请先停止后再归档。',
+  },
+]
+
+const PREFIX_PATTERNS: readonly RegExp[] = [
+  /^Error invoking remote method ['"][^'"]+['"]:\s*/i,
+  /^(?:RpcError|RemoteError|IpcError|TypeError|Error):\s*/i,
+  /^(?:Invoke failed|Request failed):\s*/i,
+]
+
+function cleanFallback(raw: string): string {
+  const withoutStack = raw.split(/\r?\n\s+at\s+/)[0] ?? raw
+  let text = withoutStack.replace(/\s+/g, ' ').trim()
+  for (let i = 0; i < 3; i += 1) {
+    let changed = false
+    for (const pat of PREFIX_PATTERNS) {
+      const next = text.replace(pat, '').trim()
+      if (next !== text) {
+        text = next
+        changed = true
+      }
+    }
+    if (!changed) break
+  }
+  if (!text) return '操作失败，请稍后重试。'
+  return text.length > 180 ? `${text.slice(0, 179)}…` : text
+}
+
+export function formatUserError(raw?: string | null): string {
+  if (typeof raw !== 'string' || !raw.trim()) return '操作失败，请稍后重试。'
+  const text = raw.trim()
+  for (const rule of ERROR_RULES) {
+    if (rule.match.test(text)) return rule.message
+  }
+  return cleanFallback(text)
+}

@@ -1,0 +1,208 @@
+import { useEffect, useRef, useState } from 'react'
+import { Archive, MoreHorizontal, Pin, RotateCcw } from 'lucide-react'
+import type { SessionGroupBy, SessionItem } from '../bridge/types'
+
+export interface RowDragHandlers {
+  onStart: (session: SessionItem, e: React.DragEvent<HTMLDivElement>) => void
+  onOver: (session: SessionItem, e: React.DragEvent<HTMLDivElement>) => void
+  onLeave: (sessionId: string) => void
+  onDrop: (session: SessionItem, e: React.DragEvent<HTMLDivElement>) => void
+  onEnd: () => void
+}
+
+interface SidebarRowProps {
+  session: SessionItem
+  active: boolean
+  isCursor?: boolean
+  isPrimaryFocus?: boolean
+  groupBy: SessionGroupBy
+  isRenaming: boolean
+  draggable: boolean
+  isDragOver: boolean
+  onSelect: (id: string) => void
+  onFocusRow?: (id: string) => void
+  onMoveCursor?: (delta: 1 | -1) => void
+  onRequestArchive: (session: SessionItem) => void
+  onRestore: (session: SessionItem) => void
+  onPinToggle: (id: string) => void
+  onFork?: (session: SessionItem) => void
+  onStartRename: (id: string) => void
+  onCommitRename: (id: string, title: string) => void
+  onCancelRename: () => void
+  onOpenContextMenu: (session: SessionItem, x: number, y: number) => void
+  onShowPeek: (session: SessionItem, rect: DOMRect, source: 'hover' | 'keyboard') => void
+  onHidePeek: (sessionId: string) => void
+  onToggleSpacePeek: (session: SessionItem, rect: DOMRect) => void
+  drag: RowDragHandlers
+}
+
+function renderRightMetric(session: SessionItem) {
+  if (session.status === 'approval') return <span className="session-metric mono metric-approval">待审批</span>
+  if (session.status === 'question') return <span className="session-metric mono metric-approval">待输入</span>
+  if (session.status === 'running') {
+    const label = session.elapsed ? session.elapsed : '运行中'
+    return <span className="session-metric mono metric-working" title={session.elapsed ? `运行中 ${session.elapsed}` : '运行中'}>{label}</span>
+  }
+  if (session.diffStat) {
+    const m = /^(\+\d+)\s+(-\d+)$/.exec(session.diffStat.trim())
+    if (m?.[1] && m[2]) {
+      return <span className="session-metric mono"><span className="diff-add">{m[1]}</span> <span className="diff-del">{m[2]}</span></span>
+    }
+    return <span className="session-metric mono">{session.diffStat}</span>
+  }
+  return <span className="session-metric mono">{session.updatedLabel}</span>
+}
+
+export function SidebarRow({
+  session, active, isCursor = false, isPrimaryFocus = false, groupBy, isRenaming, draggable, isDragOver,
+  onSelect, onFocusRow, onMoveCursor, onRequestArchive, onRestore, onPinToggle, onFork,
+  onStartRename, onCommitRename, onCancelRename, onOpenContextMenu,
+  onShowPeek, onHidePeek, onToggleSpacePeek, drag,
+}: SidebarRowProps) {
+  const rowRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const peekTimerRef = useRef<number | null>(null)
+  const composingRef = useRef(false)
+  const cancelledRef = useRef(false)
+  const committedRef = useRef(false)
+  const [draft, setDraft] = useState(session.title)
+
+  const isBusy = session.status === 'running' || session.status === 'approval' || session.status === 'question'
+  const clearPeekTimer = () => {
+    if (peekTimerRef.current !== null) { window.clearTimeout(peekTimerRef.current); peekTimerRef.current = null }
+  }
+
+  useEffect(() => {
+    if (!isCursor) return
+    rowRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [isCursor])
+
+  useEffect(() => {
+    if (!isRenaming) return
+    clearPeekTimer(); setDraft(session.title)
+    cancelledRef.current = false; committedRef.current = false; composingRef.current = false
+    const frame = requestAnimationFrame(() => { inputRef.current?.focus(); inputRef.current?.select() })
+    return () => cancelAnimationFrame(frame)
+  }, [isRenaming, session.title])
+
+  useEffect(() => () => clearPeekTimer(), [])
+
+  const commitRename = () => {
+    if (cancelledRef.current || committedRef.current) return
+    committedRef.current = true
+    const trimmed = draft.trim()
+    if (trimmed && trimmed !== session.title) onCommitRename(session.id, trimmed)
+    else onCancelRename()
+  }
+
+  return (
+    <div
+      ref={rowRef}
+      className={`session-row ${active ? 'active' : ''} ${isCursor ? 'cursor' : ''} ${isDragOver ? 'drag-over' : ''}`}
+      role="button"
+      tabIndex={isRenaming ? -1 : 0}
+      draggable={draggable && !isRenaming}
+      data-session-id={session.id}
+      data-focus-primary={isPrimaryFocus ? 'true' : undefined}
+      onFocus={() => { if (!isRenaming) onFocusRow?.(session.id) }}
+      onClick={() => { if (!isRenaming) { onHidePeek(session.id); onSelect(session.id) } }}
+      onContextMenu={(e) => {
+        e.preventDefault(); clearPeekTimer(); onHidePeek(session.id)
+        onOpenContextMenu(session, e.clientX, e.clientY)
+      }}
+      onMouseEnter={() => {
+        if (active || isRenaming) return
+        clearPeekTimer()
+        peekTimerRef.current = window.setTimeout(() => {
+          const rect = rowRef.current?.getBoundingClientRect()
+          if (rect) onShowPeek(session, rect, 'hover')
+        }, 700)
+      }}
+      onMouseLeave={() => { clearPeekTimer(); onHidePeek(session.id) }}
+      onMouseDown={() => clearPeekTimer()}
+      onBlur={() => onHidePeek(session.id)}
+      onDragStart={(e) => { clearPeekTimer(); onHidePeek(session.id); drag.onStart(session, e) }}
+      onDragOver={(e) => drag.onOver(session, e)}
+      onDragLeave={() => drag.onLeave(session.id)}
+      onDrop={(e) => drag.onDrop(session, e)}
+      onDragEnd={drag.onEnd}
+      onKeyDown={(e) => {
+        if (isRenaming || e.nativeEvent.isComposing || e.metaKey || e.ctrlKey || e.altKey) return
+        const k = e.key
+        if (k === 'F2') { e.preventDefault(); onStartRename(session.id) }
+        else if (k === 'Enter') { e.preventDefault(); onHidePeek(session.id); onSelect(session.id) }
+        else if (k === ' ') { e.preventDefault(); const rect = rowRef.current?.getBoundingClientRect(); if (rect) onToggleSpacePeek(session, rect) }
+        else if (k === 'j' || k === 'J' || k === 'ArrowDown') { e.preventDefault(); onHidePeek(session.id); onMoveCursor?.(1) }
+        else if (k === 'k' || k === 'K' || k === 'ArrowUp') { e.preventDefault(); onHidePeek(session.id); onMoveCursor?.(-1) }
+        else if (k === 'e' || k === 'E') { e.preventDefault(); onHidePeek(session.id); if (session.archived) onRestore(session); else onRequestArchive(session) }
+        else if (k === 'p' || k === 'P') { e.preventDefault(); onPinToggle(session.id) }
+        else if ((k === 'f' || k === 'F') && onFork) { e.preventDefault(); onFork(session) }
+        else if (k === 'Escape') onHidePeek(session.id)
+      }}
+    >
+      <span className="session-slot" aria-hidden="true">
+        {session.status === 'approval' || session.status === 'question' ? (
+          <span className="status-dot dot-approval" />
+        ) : session.status === 'running' ? (
+          <span className="status-dot dot-working" />
+        ) : session.pinned ? (
+          <Pin size={11} className="pin-slot-icon" />
+        ) : null}
+      </span>
+
+      <div className="session-content">
+        <div className="session-line1">
+          {isRenaming ? (
+            <input
+              ref={inputRef} type="text" className="session-rename-input" aria-label="重命名会话"
+              value={draft} onChange={(e) => setDraft(e.target.value)}
+              onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}
+              onCompositionStart={() => { composingRef.current = true }}
+              onCompositionEnd={() => { composingRef.current = false }}
+              onBlur={commitRename}
+              onKeyDown={(e) => {
+                e.stopPropagation()
+                if (e.key === 'Enter') {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229 || composingRef.current) return
+                  e.preventDefault(); commitRename()
+                } else if (e.key === 'Escape') {
+                  e.preventDefault(); cancelledRef.current = true; onCancelRename()
+                }
+              }}
+            />
+          ) : (
+            <>
+              <span className={`session-title ${session.unread ? 'unread' : ''}`} onDoubleClick={(e) => { e.stopPropagation(); onStartRename(session.id) }}>
+                {session.title}
+              </span>
+              {renderRightMetric(session)}
+            </>
+          )}
+        </div>
+
+        <div className="session-line2">
+          {session.isRemote && <span className="host-chip">{session.hostName}</span>}
+          <span className="session-meta-text mono">{groupBy === 'status' ? session.project : session.branch}</span>
+        </div>
+      </div>
+
+      {!isRenaming && (
+        <div className="session-hover-actions" onClick={(e) => e.stopPropagation()}>
+          {session.archived ? (
+            <button type="button" className="icon-btn icon-btn-sm" onClick={() => onRestore(session)} aria-label="恢复会话" title="恢复"><RotateCcw size={13} /></button>
+          ) : isBusy ? (
+            <button type="button" className="icon-btn icon-btn-sm" onClick={() => onPinToggle(session.id)} aria-label={session.pinned ? '取消置顶' : '置顶会话'} title={session.pinned ? '取消置顶' : '置顶'}><Pin size={13} /></button>
+          ) : (
+            <button type="button" className="icon-btn icon-btn-sm" onClick={() => onRequestArchive(session)} aria-label="归档会话" title="归档"><Archive size={13} /></button>
+          )}
+          <button
+            type="button" className="icon-btn icon-btn-sm" aria-label="更多操作" title="更多操作"
+            onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); onOpenContextMenu(session, r.right - 180, r.bottom + 4) }}
+          >
+            <MoreHorizontal size={13} />
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
