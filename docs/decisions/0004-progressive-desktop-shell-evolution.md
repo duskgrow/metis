@@ -23,4 +23,4 @@
 
 ## 演进现状
 
-阶段二（Route 3 独立单渲染原生架构）已完成 Wave 1–3 全部落地：旧过渡壳 `apps/desktop/shell/` 及主进程多 `WebContentsView` 分支已移除，Metis Desktop 统一直接启动单窗口原生渲染进程，同时 `@metis/server` 已提供可选纯无头精简模式（`--headless` / `METIS_SERVER_HEADLESS=1`）。
+阶段二（Route 3 独立单渲染原生架构）已完成 Wave 1–3 全部落地：旧过渡壳 `apps/desktop/shell/`、主进程多 `WebContentsView` 分支及旧 Web UI 插件包 `packages/ui-web-plugins` 均已移除，Metis Desktop 统一直接启动单窗口原生渲染进程；同时 `@metis/server` 默认以纯 API 无头模式运行并禁用 DSH 自带 Web UI（仅保留 `--legacy-web-ui` / `METIS_LEGACY_WEB_UI=1` 应急回退）。

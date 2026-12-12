@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { AuthorizedDeviceStore, generateDeviceKeyPair } from '../packages/protocol/dist/index.js'
+import {
+  AuthorizedDeviceStore,
+  generateDeviceKeyPair,
+  signAuthExchangeRequest,
+} from '../packages/protocol/dist/index.js'
 import { MetisClientCore } from '../packages/client-core/dist/index.js'
 import { createHubServer } from '../apps/hub/dist/server.js'
 import { startMetisServer, unlinkMetisProfileLinks } from '../apps/server/dist/launcher.js'
@@ -59,7 +63,7 @@ try {
     hubUrl,
     device: { deviceId: 'smoke-device', privateKeyPem: keys.privateKeyPem },
   })
-  await client.loginToHub()
+  const hubCookie = await client.loginToHub()
 
   let nodes = await client.listNodes()
   for (let i = 0; i < 30 && nodes.length === 0; i++) {
@@ -75,31 +79,51 @@ try {
   assert.equal(health.ok, true)
   assert.equal(health.nodeId, 'local-smoke')
 
-  // 2. Exchange Ed25519 signature for a real DSH API v2 Cookie through Hub
-  const apiSession = await client.exchangeSessionCookie({
-    baseUrl: nodeBase,
+  // 2. Verify POST /metis/auth/exchange with mode='browser' returns 403 in API-only default mode
+  const hubHost = new URL(nodeBase).host
+  const browserReq = signAuthExchangeRequest({
+    host: hubHost,
+    deviceId: 'smoke-device',
+    privateKeyPem: keys.privateKeyPem,
+    mode: 'browser',
+  })
+  const browserRes = await fetch(`${nodeBase}/metis/auth/exchange`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: hubCookie },
+    body: JSON.stringify(browserReq),
+    redirect: 'manual',
+  })
+  assert.equal(browserRes.status, 403, `Expected 403 for mode='browser', got ${browserRes.status}`)
+  assert.match(await browserRes.text(), /browser-mode-disabled/)
+
+  // 3. Exchange Ed25519 signature for a real DSH API v2 Cookie through Hub (302/303 + dsh-auth-*)
+  const apiReq = signAuthExchangeRequest({
+    host: hubHost,
+    deviceId: 'smoke-device',
+    privateKeyPem: keys.privateKeyPem,
     mode: 'api',
     interactions: 'answer',
   })
-  assert.match(apiSession.cookieHeader, /dsh-auth-/)
-
-  // 3. Exchange Ed25519 signature for a real DSH Browser v1 Cookie through Hub
-  const browserSession = await client.exchangeSessionCookie({
-    baseUrl: nodeBase,
-    mode: 'browser',
+  const apiRes = await fetch(`${nodeBase}/metis/auth/exchange`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: hubCookie },
+    body: JSON.stringify(apiReq),
+    redirect: 'manual',
   })
-  assert.match(browserSession.cookieHeader, /dsh-auth-/)
+  assert.ok(
+    apiRes.status === 302 || apiRes.status === 303,
+    `Expected 302/303 for mode='api', got ${apiRes.status}`,
+  )
+  const nodeCookie = (apiRes.headers.get('set-cookie') ?? '').split(';', 1)[0]
+  assert.match(nodeCookie, /^dsh-auth-/)
 
-  // 4. Verify real DSH Web UI root `/` loads with the exchanged Browser Cookie (200 HTML)
+  // 4. Verify DSH Web UI root `/` returns 404 (completely disabled by default)
   const indexRes = await fetch(`${nodeBase}/`, {
-    headers: { cookie: browserSession.cookieHeader },
+    headers: { cookie: `${hubCookie}; ${nodeCookie}` },
   })
-  assert.equal(indexRes.status, 200, `Expected DSH Web UI index 200, got ${indexRes.status}`)
-  const html = await indexRes.text()
-  assert.match(html, /__DSH_BOOT__/i)
-  assert.match(html, /@metis\/ui-web-plugins/)
+  assert.equal(indexRes.status, 404, `Expected DSH Web UI index 404 in API-only mode, got ${indexRes.status}`)
 
-  console.log('[smoke:real-dsh] PASS: real DSH 0.2.2-rc.5 booted with @metis bundles, registered with Hub, exchanged Ed25519 -> DSH cookies, and served Web UI with @metis/ui-web-plugins!')
+  console.log(`[smoke:real-dsh] PASS: real DSH 0.2.2-rc.5 booted in default API-only headless mode, registered with Hub, verified /metis/health, 403 browser-mode rejection, ${apiRes.status} API cookie exchange, and 404 on GET /!`)
 } catch (error) {
   exitCode = 1
   console.error('[smoke:real-dsh] FAIL:', error)

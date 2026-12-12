@@ -14,14 +14,12 @@ export const METIS_PROFILE_BUNDLES = {
     '@deepseek-ai/dsh-web-app',
     '@metis/agent-base',
     '@metis/agent-server',
-    '@metis/ui-web-plugins',
   ],
   localPrivate: [
     '@deepseek-ai/dsh-base',
     '@deepseek-ai/dsh-web-app',
     '@metis/agent-base',
     '@metis/agent-server',
-    '@metis/ui-web-plugins',
   ],
   headless: [
     '@deepseek-ai/dsh-base',

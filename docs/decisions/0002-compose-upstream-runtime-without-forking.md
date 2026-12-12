@@ -13,7 +13,7 @@ Metis 的核心价值在于跨主机、多终端（Desktop / TUI / Mobile）的�
 
 1. **版本单一事实源**：所有上游运行时包版本统一锁定在根目录 `pnpm-workspace.yaml` 的 `catalog:` 中；
 2. **唯一适配层**：所有对上游启动入口与运行契约的引用收口在 `packages/dsh-adapter`，业务包与应用层不得直接散落依赖上游内部细节；
-3. **组合叠加扩展**：Metis 自有能力以独立 Bundle（`@metis/agent-base`、`@metis/agent-server`、`@metis/ui-web-plugins`）叠加在应用自有 profile 之上，并由 `scripts/verify-dsh-contract.ts` 在每次 CI 中检查版本锁定与清单一致性。
+3. **组合叠加扩展**：Metis 自有能力以独立 Bundle（`@metis/agent-base`、`@metis/agent-server`）叠加在应用自有 profile 之上，并由 `scripts/verify-dsh-contract.ts` 在每次 CI 中检查版本锁定与清单一致性。
 
 ## 影响
 

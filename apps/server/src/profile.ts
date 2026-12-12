@@ -30,11 +30,12 @@ export function buildApiOnlyPatchContent(): string {
 /**
  * Resolve the DSH profile bundle list for `@metis/server`.
  *
- * - Default (`headless = false`): full legacy server bundle with `@metis/ui-web-plugins`.
- * - API-only (`headless = true`): keeps `@deepseek-ai/dsh-web-app` + `@metis/agent-server`
- *   for HTTP/WS + `/api/remote.mux` + API controllers while disabling browser UI rows via patch.
+ * - Default (`headless = true`): API-only headless mode — keeps `@deepseek-ai/dsh-web-app`
+ *   + `@metis/agent-server` for HTTP/WS + `/api/remote.mux` + API controllers while
+ *   disabling browser UI rows via patch.
+ * - Legacy (`headless = false`): keeps the same HTTP/WS bundles without disabling browser UI rows.
  */
-export function resolveServerProfileBundles(headless = false): readonly string[] {
+export function resolveServerProfileBundles(headless = true): readonly string[] {
   return headless ? METIS_PROFILE_BUNDLES.headless : METIS_PROFILE_BUNDLES.server
 }
 
@@ -139,7 +140,7 @@ export function ensureMetisServerProfile(
   options: EnsureMetisServerProfileOptions = {},
 ): string {
   const absDir = resolve(profileDir)
-  const headless = Boolean(options.headless)
+  const headless = options.headless ?? true
   const bundles = resolveServerProfileBundles(headless)
   mkdirSync(absDir, { recursive: true })
 

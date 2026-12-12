@@ -8,7 +8,7 @@ Metis 在单一 monorepo 中维护两层结构：共享内核包（`packages/`�
 
 - **协议与身份层 (`packages/protocol`)**：定义节点元数据、设备白名单（`authorized_devices.json`）以及 Ed25519 签名/验签规则。
 - **客户端核心 (`packages/client-core`)**：无界面依赖的跨端连接层，供 Desktop、TUI 与 Mobile 共同复用，负责 Hub 登录、节点列表拉取、健康探测与节点会话换取。
-- **主机运行时与适配层 (`packages/dsh-adapter`、`packages/agent-base`、`packages/agent-server`、`packages/ui-web-plugins`)**：将底层 DeepSeek Harness 运行时封装在唯一适配边界后，以组合方式叠加 Metis 通用智能体行为、节点鉴权交换端点、心跳上报与渐进式界面扩展，参见 [ADR 0002](decisions/0002-compose-upstream-runtime-without-forking.md)。
+- **主机运行时与适配层 (`packages/dsh-adapter`、`packages/agent-base`、`packages/agent-server`)**：将底层 DeepSeek Harness 运行时封装在唯一适配边界后，以组合方式叠加 Metis 通用智能体行为、节点鉴权交换端点与心跳上报，参见 [ADR 0002](decisions/0002-compose-upstream-runtime-without-forking.md)。
 - **后端服务 (`apps/server`、`apps/hub`)**：分别承担单机主机执行与多主机聚合路由。
 - **用户端产品 (`apps/desktop`、`apps/tui`、`apps/mobile`)**：面向桌面主力开发、命令行操作与移动碎片化审批三种交互形态。
 

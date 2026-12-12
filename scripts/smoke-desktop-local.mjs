@@ -4,11 +4,19 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { LEAKED_DSH_ENV_KEYS } from '../packages/dsh-adapter/dist/index.js'
+import {
+  AuthorizedDeviceStore,
+  generateDeviceKeyPair,
+  signAuthExchangeRequest,
+} from '../packages/protocol/dist/index.js'
 import { PrivateLocalServerManager } from '../apps/desktop/dist/local-server.js'
 import { unlinkMetisProfileLinks } from '../apps/server/dist/launcher.js'
 import { safeRemoveTree } from './safe-rm.mjs'
 
-function resolveDesktopElectronBinary() {
+function resolveDesktopRuntimeBinary() {
+  if (process.env.METIS_LOCAL_SERVER_EXECUTABLE) {
+    return realpathSync(process.env.METIS_LOCAL_SERVER_EXECUTABLE)
+  }
   if (process.env.METIS_ELECTRON_EXECUTABLE) {
     return realpathSync(process.env.METIS_ELECTRON_EXECUTABLE)
   }
@@ -19,7 +27,7 @@ function resolveDesktopElectronBinary() {
   return realpathSync(electronPath)
 }
 
-const electronExecutable = resolveDesktopElectronBinary()
+const runtimeExecutable = resolveDesktopRuntimeBinary()
 const tempDir = mkdtempSync(join(tmpdir(), 'metis-desktop-local-smoke-'))
 const metisHome = join(tempDir, 'metis-home')
 const poisonDshHome = join(tempDir, 'poison-host-dsh-home')
@@ -34,13 +42,23 @@ for (const key of LEAKED_DSH_ENV_KEYS) {
 process.env.DSH_HOME = poisonDshHome
 process.env.DSH_TELEMETRY_DISABLED = '1'
 
+const authorizedDevicesFile = join(metisHome, 'authorized_devices.json')
+const deviceKeys = generateDeviceKeyPair()
+const deviceStore = new AuthorizedDeviceStore(authorizedDevicesFile)
+deviceStore.addOrUpdate({
+  deviceId: 'smoke-desktop-device',
+  label: 'Smoke Desktop Device',
+  publicKeyPem: deviceKeys.publicKeyPem,
+  addedAt: Date.now(),
+})
+
 const serverBinPath = resolve('apps/server/dist/bin.js')
 const manager = new PrivateLocalServerManager({
   serverBinPath,
   metisHome,
-  runtimeExecutable: electronExecutable,
+  runtimeExecutable,
   profileDir,
-  authorizedDevicesFile: join(metisHome, 'authorized_devices.json'),
+  authorizedDevicesFile,
   host: '127.0.0.1',
   port: 0,
   startupTimeoutMs: 30_000,
@@ -50,31 +68,61 @@ let exitCode = 0
 try {
   const state = await manager.start()
   assert.equal(state.phase, 'ready', `Expected ready state, got ${JSON.stringify(state)}`)
-  assert.ok(state.authenticatedUrl, 'Expected authenticatedUrl')
   assert.ok(state.originUrl, 'Expected originUrl')
+  assert.equal(state.authenticatedUrl, undefined, 'API-only mode must not emit launchToken authenticatedUrl')
   assert.equal(existsSync(poisonDshHome), false, 'Desktop private server must never touch parent DSH_HOME')
   assert.equal(existsSync(join(metisHome, 'host')), true, 'Isolated runtime home must exist under METIS_HOME/host')
 
-  // Verify the spawned private server answers /metis/health
+  const host = new URL(state.originUrl).host
+
+  // 1. Verify the spawned private server answers /metis/health
   const healthRes = await fetch(`${state.originUrl}/metis/health`)
   assert.equal(healthRes.status, 200)
   const health = await healthRes.json()
   assert.equal(health.ok, true)
 
-  // Verify the authenticated URL exchanges token -> DSH Browser Cookie (303 redirect to ./)
-  const authRes = await fetch(state.authenticatedUrl, { redirect: 'manual' })
-  assert.equal(authRes.status, 303)
-  const cookie = (authRes.headers.get('set-cookie') ?? '').split(';', 1)[0]
+  // 2. Verify POST /metis/auth/exchange rejects mode='browser' with 403 in API-only default mode
+  const browserReq = signAuthExchangeRequest({
+    host,
+    deviceId: 'smoke-desktop-device',
+    privateKeyPem: deviceKeys.privateKeyPem,
+    mode: 'browser',
+  })
+  const browserRes = await fetch(`${state.originUrl}/metis/auth/exchange`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(browserReq),
+    redirect: 'manual',
+  })
+  assert.equal(browserRes.status, 403)
+  assert.match(await browserRes.text(), /browser-mode-disabled/)
+
+  // 3. Verify POST /metis/auth/exchange with mode='api' returns 302/303 + dsh-auth-* cookie
+  const apiReq = signAuthExchangeRequest({
+    host,
+    deviceId: 'smoke-desktop-device',
+    privateKeyPem: deviceKeys.privateKeyPem,
+    mode: 'api',
+    interactions: 'answer',
+  })
+  const apiRes = await fetch(`${state.originUrl}/metis/auth/exchange`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(apiReq),
+    redirect: 'manual',
+  })
+  assert.ok(
+    apiRes.status === 302 || apiRes.status === 303,
+    `Expected 302/303 from mode='api' auth exchange, got ${apiRes.status}`,
+  )
+  const cookie = (apiRes.headers.get('set-cookie') ?? '').split(';', 1)[0]
   assert.match(cookie, /^dsh-auth-/)
 
-  // Verify DSH Web UI HTML loads with the cookie and includes @metis/ui-web-plugins
+  // 4. Verify GET / returns 404 (DSH Web UI is completely disabled by default)
   const pageRes = await fetch(`${state.originUrl}/`, { headers: { cookie } })
-  assert.equal(pageRes.status, 200)
-  const html = await pageRes.text()
-  assert.match(html, /__DSH_BOOT__/i)
-  assert.match(html, /@metis\/ui-web-plugins/)
+  assert.equal(pageRes.status, 404, `Expected GET / to return 404 in API-only mode, got ${pageRes.status}`)
 
-  console.log(`[smoke:desktop-local] PASS: PrivateLocalServerManager spawned real Metis Server at ${state.originUrl}, verified /metis/health + DSH auth + Web UI!`)
+  console.log(`[smoke:desktop-local] PASS: PrivateLocalServerManager spawned API-only Metis Server at ${state.originUrl}, verified /metis/health, 403 browser-mode rejection, ${apiRes.status} API cookie exchange, and 404 on GET /!`)
 } catch (error) {
   exitCode = 1
   console.error('[smoke:desktop-local] FAIL:', error)

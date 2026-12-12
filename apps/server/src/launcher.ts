@@ -51,7 +51,7 @@ export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
   const dshInstallDir = options.dshInstallDir ?? process.env.DSH_INSTALL_DIR
   const headless =
     options.headless
-    ?? (process.env.METIS_SERVER_HEADLESS === '1' || process.env.METIS_LOCAL_PRIVATE === '1')
+    ?? !(process.env.METIS_LEGACY_WEB_UI === '1' || process.env.METIS_SERVER_HEADLESS === '0')
 
   // Enforce strict product state isolation before loading runtime env or profiles.
   const isolated = applyIsolatedRuntimeEnv({ metisHome, dshInstallDir })

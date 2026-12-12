@@ -18,8 +18,7 @@
     "@metis/agent-server": "workspace:*",
     "@metis/dsh-adapter": "workspace:*",
     "@metis/hub": "workspace:*",
-    "@metis/protocol": "workspace:*",
-    "@metis/ui-web-plugins": "workspace:*"
+    "@metis/protocol": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "catalog:",

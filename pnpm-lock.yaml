@@ -200,9 +200,6 @@ importers:
       '@metis/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
-      '@metis/ui-web-plugins':
-        specifier: workspace:*
-        version: link:../../packages/ui-web-plugins
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -301,8 +298,6 @@ importers:
       typescript:
         specifier: 'catalog:'
         version: 5.9.3
-
-  packages/ui-web-plugins: {}
 
 packages:
 

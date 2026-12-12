@@ -66,7 +66,7 @@ test('ensureMetisServerProfile refreshes stale and dangling symlinks without clo
   const metisScopeDir = join(profileDir, 'node_modules', '@metis')
   const staleTarget = join(tempDir, 'old-install-agent-base')
   const missingTarget = join(tempDir, 'deleted-install-agent-server')
-  const realDir = join(metisScopeDir, 'ui-web-plugins')
+  const realDir = join(metisScopeDir, 'protocol')
   const linkType = process.platform === 'win32' ? 'junction' : 'dir'
 
   try {
@@ -100,10 +100,11 @@ test('API-only headless mode keeps HTTP/WS bundles, disables browser UI rows via
   assert.equal(resolveServerProfileBundles(true).includes('@metis/agent-server'), true)
   assert.equal(resolveServerProfileBundles(true).includes('@metis/ui-web-plugins'), false)
 
-  assert.equal(isHeadlessServerMode(['server'], {}), false)
+  assert.equal(isHeadlessServerMode(['server'], {}), true)
   assert.equal(isHeadlessServerMode(['server', '--headless'], {}), true)
-  assert.equal(isHeadlessServerMode(['server'], { METIS_SERVER_HEADLESS: '1' }), true)
-  assert.equal(isHeadlessServerMode(['server'], { METIS_LOCAL_PRIVATE: '1' }), true)
+  assert.equal(isHeadlessServerMode(['server', '--legacy-web-ui'], {}), false)
+  assert.equal(isHeadlessServerMode(['server'], { METIS_LEGACY_WEB_UI: '1' }), false)
+  assert.equal(isHeadlessServerMode(['server'], { METIS_SERVER_HEADLESS: '0' }), false)
   assert.equal(isHeadlessServerMode(['server', '--legacy-web-ui'], { METIS_SERVER_HEADLESS: '1' }), false)
 
   const tempDir = mkdtempSync(join(tmpdir(), 'metis-headless-profile-'))
@@ -144,7 +145,7 @@ test('API-only headless mode keeps HTTP/WS bundles, disables browser UI rows via
     assert.equal(readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8'), customPatch)
 
     const flagLogs: string[] = []
-    const flagCode = await runMetisCli(['server', '--dry-run', '--headless'], {
+    const flagCode = await runMetisCli(['server', '--dry-run'], {
       log: (line) => flagLogs.push(line),
       error: () => {},
       env: { METIS_HOME: join(tempDir, 'home') },

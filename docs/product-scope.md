@@ -58,7 +58,7 @@ Metis 在单一仓库中维护以下产品与共享能力，共用同一套协�
   - [x] 右侧可拖宽及全宽 `Diff` 批注与 `Files` 预览。
   - [x] 底部节点级内嵌终端（`MessagePort` + xterm）。
   - [x] 移除旧 `apps/desktop/shell/` 与 `WebContentsView`。
-  - [x] 服务端可选纯无头精简模式。
+  - [x] 服务端默认切换为纯 API 无头模式（默认禁用 DSH Web UI 并移除 `packages/ui-web-plugins`，保留 `--legacy-web-ui` 应急回退）。
 
 **配套常驻运维**：
 

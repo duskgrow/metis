@@ -29,11 +29,6 @@ export const HEADLESS_WORKSPACE_PACKAGES = [
     relDir: 'packages/agent-server',
     assets: ['package.json', 'cordis.patch.yml', 'dist', 'locale'],
   },
-  {
-    name: '@metis/ui-web-plugins',
-    relDir: 'packages/ui-web-plugins',
-    assets: ['package.json', 'cordis.patch.yml', 'index.js', 'client.js', 'locale'],
-  },
   { name: '@metis/hub', relDir: 'apps/hub', assets: ['package.json', 'dist'] },
   { name: '@metis/server', relDir: 'apps/server', assets: ['package.json', 'dist'] },
 ]

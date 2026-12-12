@@ -33,11 +33,10 @@ export function resolveDevicesFile(args: readonly string[], env: NodeJS.ProcessE
 }
 
 export function isHeadlessServerMode(args: readonly string[], env: NodeJS.ProcessEnv): boolean {
-  if (args.includes('--legacy-web-ui')) return false
-  return (
-    args.includes('--headless')
-    || env.METIS_SERVER_HEADLESS === '1'
-    || env.METIS_LOCAL_PRIVATE === '1'
+  return !(
+    args.includes('--legacy-web-ui')
+    || env.METIS_LEGACY_WEB_UI === '1'
+    || env.METIS_SERVER_HEADLESS === '0'
   )
 }
 
@@ -45,7 +44,7 @@ export function formatHelpText(): string {
   return `metis (headless host & hub CLI, runtime baseline ${DSH_TARGET_VERSION})
 
 Usage:
-  metis server [--host 127.0.0.1] [--port 4790] [--headless | --legacy-web-ui] [--hub-url <url>] [--hub-token <token>] [--trusted-host <host>]
+  metis server [--host 127.0.0.1] [--port 4790] [--legacy-web-ui] [--hub-url <url>] [--hub-token <token>] [--trusted-host <host>]
   metis hub    [--host 127.0.0.1] [--port 4780] [--public-url <url>] [--node-secret <token>] [--disable-auth]
   metis pair   --device-id <id> [--label <name>] [--pubkey <path-to-pem>]
   metis revoke --device-id <id>
@@ -54,6 +53,7 @@ Usage:
 
 Notes:
   - \`metis start\` is accepted as an alias for \`metis server\`.
+  - \`metis server\` runs in API-only headless mode by default (pass \`--legacy-web-ui\` to opt in to legacy DSH Web UI).
   - All persistent state is strictly isolated under METIS_HOME (default ~/.metis).
 `
 }
