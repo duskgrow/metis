@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import { generateDeviceKeyPair, signAuthExchangeRequest } from '@metis/protocol'
-import { AuthorizedDeviceStore, createAuthExchangeHandler } from '../dist/index.js'
+import { apply, AuthorizedDeviceStore, createAuthExchangeHandler } from '../dist/index.js'
 
 function mockResponse() {
   let status = 0
@@ -31,6 +31,13 @@ function mockResponse() {
   }
 }
 
+function makeSignedPost(body: unknown) {
+  return Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+    method: 'POST',
+    headers: { host: 'metis.example.com' },
+  })
+}
+
 test('POST /metis/auth/exchange verifies Ed25519 and delegates to DSH authorizeConnect', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'metis-auth-'))
   try {
@@ -46,6 +53,7 @@ test('POST /metis/auth/exchange verifies Ed25519 and delegates to DSH authorizeC
     let capturedConnectUrl = ''
     const handler = createAuthExchangeHandler({
       store,
+      env: {},
       connection: {
         authenticatedUrl: (base) => `${base}?token=secret-launch-token`,
         authorizeIndex: () => true,
@@ -68,23 +76,123 @@ test('POST /metis/auth/exchange verifies Ed25519 and delegates to DSH authorizeC
       interactions: 'answer',
     })
 
-    const makeReq = () =>
-      Object.assign(Readable.from([Buffer.from(JSON.stringify(signed))]), {
-        method: 'POST',
-        headers: { host: 'metis.example.com' },
-      })
-
     const res1 = mockResponse()
-    await handler(makeReq() as any, res1 as any)
+    await handler(makeSignedPost(signed) as any, res1 as any)
     assert.equal(res1.status, 302)
     assert.equal(capturedConnectUrl, '/connect?token=secret-launch-token&interactions=answer')
     assert.match(res1.headers['set-cookie'] ?? '', /^dsh-auth-mock=/)
 
     const res2 = mockResponse()
-    await handler(makeReq() as any, res2 as any)
+    await handler(makeSignedPost(signed) as any, res2 as any)
     assert.equal(res2.status, 401)
     assert.match(res2.body, /replayed-nonce/)
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('POST /metis/auth/exchange rejects mode=browser with 403 when METIS_API_ONLY=1 or METIS_SERVER_HEADLESS=1', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'metis-auth-apionly-'))
+  try {
+    const store = new AuthorizedDeviceStore(join(dir, 'authorized_devices.json'))
+    const keys = generateDeviceKeyPair()
+    store.addOrUpdate({
+      deviceId: 'desktop-1',
+      label: 'Desktop',
+      publicKeyPem: keys.publicKeyPem,
+      addedAt: Date.now(),
+    })
+
+    let authorizeIndexCalls = 0
+    let authorizeConnectCalls = 0
+    const connection = {
+      authenticatedUrl: (base: string) => `${base}?token=secret-launch-token`,
+      authorizeIndex: (_req: any, res: any) => {
+        authorizeIndexCalls += 1
+        res.writeHead(302, { 'set-cookie': 'dsh-auth-browser=v1.legacy' })
+        res.end()
+        return true
+      },
+      authorizeConnect: (_req: any, res: any) => {
+        authorizeConnectCalls += 1
+        res.writeHead(302, { 'set-cookie': 'dsh-auth-api=v2.api' })
+        res.end()
+      },
+    }
+
+    for (const env of [{ METIS_API_ONLY: '1' }, { METIS_SERVER_HEADLESS: '1' }]) {
+      const handler = createAuthExchangeHandler({ store, connection, env })
+      const browserReq = signAuthExchangeRequest({
+        host: 'metis.example.com',
+        deviceId: 'desktop-1',
+        privateKeyPem: keys.privateKeyPem,
+        mode: 'browser',
+      })
+      const browserRes = mockResponse()
+      await handler(makeSignedPost(browserReq) as any, browserRes as any)
+      assert.equal(browserRes.status, 403)
+      assert.deepEqual(JSON.parse(browserRes.body), { ok: false, error: 'browser-mode-disabled' })
+      assert.equal(authorizeIndexCalls, 0)
+
+      const apiReq = signAuthExchangeRequest({
+        host: 'metis.example.com',
+        deviceId: 'desktop-1',
+        privateKeyPem: keys.privateKeyPem,
+        mode: 'api',
+      })
+      const apiRes = mockResponse()
+      await handler(makeSignedPost(apiReq) as any, apiRes as any)
+      assert.equal(apiRes.status, 302)
+    }
+    assert.equal(authorizeConnectCalls, 2)
+
+    // Full mode allows browser exchange when neither flag is set
+    const fullHandler = createAuthExchangeHandler({ store, connection, env: {} })
+    const allowedBrowserReq = signAuthExchangeRequest({
+      host: 'metis.example.com',
+      deviceId: 'desktop-1',
+      privateKeyPem: keys.privateKeyPem,
+      mode: 'browser',
+    })
+    const fullRes = mockResponse()
+    await fullHandler(makeSignedPost(allowedBrowserReq) as any, fullRes as any)
+    assert.equal(fullRes.status, 302)
+    assert.equal(authorizeIndexCalls, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('agent-server apply logs [metis-server] listening: <originUrl> without launchToken', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'metis-agent-server-log-'))
+  const logged: string[] = []
+  const origLog = console.log
+  console.log = (...args: unknown[]) => {
+    logged.push(args.map(String).join(' '))
+  }
+  try {
+    const effects: Array<() => void> = []
+    const ctx = {
+      webServer: {
+        register: () => () => {},
+        getOrigin: () => 'http://127.0.0.1:4790',
+      },
+      connection: {
+        authenticatedUrl: (base: string) => `${base}?token=top-secret-launch-token`,
+        authorizeIndex: () => true,
+        authorizeConnect: () => {},
+      },
+      effect: (fn: () => (() => void) | void) => {
+        const dispose = fn()
+        if (typeof dispose === 'function') effects.push(dispose)
+      },
+    }
+    apply(ctx, { authorizedDevicesFile: join(dir, 'devices.json') })
+    for (const dispose of effects) dispose()
+    assert.ok(logged.includes('[metis-server] listening: http://127.0.0.1:4790'))
+    assert.equal(logged.some((line) => line.includes('top-secret-launch-token')), false)
+  } finally {
+    console.log = origLog
     rmSync(dir, { recursive: true, force: true })
   }
 })

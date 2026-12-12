@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { DSH_TARGET_VERSION, METIS_PROFILE_BUNDLES, resolveMetisHome } from '@metis/dsh-adapter'
+import { DSH_TARGET_VERSION, resolveMetisHome } from '@metis/dsh-adapter'
 import { AuthorizedDeviceStore, generateDeviceKeyPair } from '@metis/protocol'
 import { createHubServer } from '@metis/hub'
-import { startMetisServer } from './launcher.js'
+import { resolveServerProfileBundles, startMetisServer } from './launcher.js'
 
 export interface CliIo {
   readonly log: (line: string) => void
@@ -32,11 +32,20 @@ export function resolveDevicesFile(args: readonly string[], env: NodeJS.ProcessE
   return join(resolveMetisHome(env), 'authorized_devices.json')
 }
 
+export function isHeadlessServerMode(args: readonly string[], env: NodeJS.ProcessEnv): boolean {
+  if (args.includes('--legacy-web-ui')) return false
+  return (
+    args.includes('--headless')
+    || env.METIS_SERVER_HEADLESS === '1'
+    || env.METIS_LOCAL_PRIVATE === '1'
+  )
+}
+
 export function formatHelpText(): string {
   return `metis (headless host & hub CLI, runtime baseline ${DSH_TARGET_VERSION})
 
 Usage:
-  metis server [--host 127.0.0.1] [--port 4790] [--hub-url <url>] [--hub-token <token>] [--trusted-host <host>]
+  metis server [--host 127.0.0.1] [--port 4790] [--headless | --legacy-web-ui] [--hub-url <url>] [--hub-token <token>] [--trusted-host <host>]
   metis hub    [--host 127.0.0.1] [--port 4780] [--public-url <url>] [--node-secret <token>] [--disable-auth]
   metis pair   --device-id <id> [--label <name>] [--pubkey <path-to-pem>]
   metis revoke --device-id <id>
@@ -145,6 +154,7 @@ export async function runMetisCli(
         publicUrl,
         nodeSecret,
         deviceStore,
+        disableAuth: authDisabled,
       })
 
       await new Promise<void>((resolveListen, rejectListen) => {
@@ -165,9 +175,13 @@ export async function runMetisCli(
 
     case 'server':
     case 'start': {
+      const headless = isHeadlessServerMode(argv, io.env)
+      const bundles = resolveServerProfileBundles(headless)
       if (argv.includes('--dry-run')) {
-        io.log(`[metis-server] dry-run mode (runtime baseline ${DSH_TARGET_VERSION})`)
-        for (const bundle of METIS_PROFILE_BUNDLES.server) {
+        io.log(
+          `[metis-server] dry-run mode (${headless ? 'headless' : 'full'}, runtime baseline ${DSH_TARGET_VERSION})`,
+        )
+        for (const bundle of bundles) {
           io.log(`  - ${bundle}`)
         }
         return 0
@@ -181,6 +195,7 @@ export async function runMetisCli(
         publicUrl: getFlag(argv, '--public-url') ?? io.env.METIS_PUBLIC_URL,
         trustedHosts: getAllFlags(argv, '--trusted-host'),
         openBrowser: argv.includes('--open'),
+        headless,
         dshInstallDir: getFlag(argv, '--dsh-dir') ?? io.env.DSH_INSTALL_DIR,
         nodeId: getFlag(argv, '--node-id') ?? io.env.METIS_NODE_ID,
         nodeName: getFlag(argv, '--node-name') ?? io.env.METIS_NODE_NAME,

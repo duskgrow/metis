@@ -154,3 +154,8 @@ export class MetisClientCore {
     return { cookieHeader: combinedCookie, muxPath }
   }
 }
+
+export * from './external-store.js'
+export * from './workbench-types.js'
+export * from './workbench-selectors.js'
+export * from './workbench-store.js'

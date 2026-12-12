@@ -81,6 +81,30 @@ export function apply(ctx: Record<string, any>, config: MetisServerConfig = {}):
     }),
   )
 
+  ctx.effect?.(() => {
+    let cancelled = false
+    const announceListening = (): void => {
+      if (cancelled || typeof ctx.webServer?.getOrigin !== 'function') return
+      try {
+        const originUrl = ctx.webServer.getOrigin() as string
+        if (originUrl) {
+          console.log(`[metis-server] listening: ${originUrl}`)
+        }
+      } catch {
+        // Listener not bound yet (e.g. unit tests with stub webServer).
+      }
+    }
+    const settled = ctx.get?.('loader')?.await?.() as Promise<unknown> | undefined
+    if (settled && typeof settled.then === 'function') {
+      void settled.then(() => announceListening(), () => {})
+    } else {
+      announceListening()
+    }
+    return () => {
+      cancelled = true
+    }
+  })
+
   if (config.hubUrl) {
     const hubUrl = config.hubUrl.replace(/\/+$/, '')
     const intervalMs = config.heartbeatIntervalMs ?? 15_000

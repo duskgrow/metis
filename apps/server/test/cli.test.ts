@@ -1,11 +1,21 @@
 import assert from 'node:assert/strict'
-import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
+import {
+  DSH_WEB_UI_DISABLED_ROW_IDS,
+  METIS_PROFILE_BUNDLES,
+  loadDshProfileRuntime,
+} from '@metis/dsh-adapter'
 import { generateDeviceKeyPair } from '@metis/protocol'
-import { runMetisCli } from '../dist/cli.js'
-import { ensureMetisServerProfile, unlinkMetisProfileLinks } from '../dist/launcher.js'
+import { isHeadlessServerMode, runMetisCli } from '../dist/cli.js'
+import {
+  buildApiOnlyPatchContent,
+  ensureMetisServerProfile,
+  resolveServerProfileBundles,
+  unlinkMetisProfileLinks,
+} from '../dist/launcher.js'
 
 test('metis CLI supports pair --pubkey, devices, and revoke under isolated METIS_HOME', async () => {
   const tempDir = mkdtempSync(join(tmpdir(), 'metis-cli-test-'))
@@ -65,9 +75,7 @@ test('ensureMetisServerProfile refreshes stale and dangling symlinks without clo
     mkdirSync(realDir, { recursive: true })
     writeFileSync(join(realDir, 'keep.txt'), 'user-owned', 'utf8')
 
-    // 1. Stale symlink pointing to an older install / dev repo
     symlinkSync(staleTarget, join(metisScopeDir, 'agent-base'), linkType)
-    // 2. Dangling symlink pointing to a removed directory
     symlinkSync(missingTarget, join(metisScopeDir, 'agent-server'), linkType)
 
     ensureMetisServerProfile(profileDir)
@@ -77,9 +85,75 @@ test('ensureMetisServerProfile refreshes stale and dangling symlinks without clo
 
     assert.equal(realpathSync(join(metisScopeDir, 'agent-base')), expectedBase)
     assert.equal(realpathSync(join(metisScopeDir, 'agent-server')), expectedServer)
-    // Real directory must stay untouched (not converted into a symlink)
     assert.equal(lstatSync(realDir).isSymbolicLink(), false)
     assert.equal(lstatSync(realDir).isDirectory(), true)
+  } finally {
+    unlinkMetisProfileLinks(profileDir)
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('API-only headless mode keeps HTTP/WS bundles, disables browser UI rows via cordis.patch.yml, and loads in DSH', async () => {
+  assert.deepEqual(resolveServerProfileBundles(false), METIS_PROFILE_BUNDLES.server)
+  assert.deepEqual(resolveServerProfileBundles(true), METIS_PROFILE_BUNDLES.headless)
+  assert.equal(resolveServerProfileBundles(true).includes('@deepseek-ai/dsh-web-app'), true)
+  assert.equal(resolveServerProfileBundles(true).includes('@metis/agent-server'), true)
+  assert.equal(resolveServerProfileBundles(true).includes('@metis/ui-web-plugins'), false)
+
+  assert.equal(isHeadlessServerMode(['server'], {}), false)
+  assert.equal(isHeadlessServerMode(['server', '--headless'], {}), true)
+  assert.equal(isHeadlessServerMode(['server'], { METIS_SERVER_HEADLESS: '1' }), true)
+  assert.equal(isHeadlessServerMode(['server'], { METIS_LOCAL_PRIVATE: '1' }), true)
+  assert.equal(isHeadlessServerMode(['server', '--legacy-web-ui'], { METIS_SERVER_HEADLESS: '1' }), false)
+
+  const tempDir = mkdtempSync(join(tmpdir(), 'metis-headless-profile-'))
+  const profileDir = join(tempDir, 'profile')
+  try {
+    ensureMetisServerProfile(profileDir, { headless: true })
+    const manifest = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8')) as {
+      dsh?: { profile?: { bundles?: string[] } }
+    }
+    assert.deepEqual(manifest.dsh?.profile?.bundles, [...METIS_PROFILE_BUNDLES.headless])
+
+    const patchContent = readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8')
+    assert.equal(patchContent, buildApiOnlyPatchContent())
+    for (const rowId of DSH_WEB_UI_DISABLED_ROW_IDS) {
+      assert.match(patchContent, new RegExp(`- id: ${rowId}\\n  disabled: true`))
+    }
+
+    // Verify DSH profile loader parses all bundles + the 4 API-only disable patches cleanly
+    const runtime = await loadDshProfileRuntime()
+    const loaded = runtime.loadProfileDirectory('metis-server', profileDir, runtime.installAnchor) as {
+      readonly skippedBundles: readonly unknown[]
+      readonly patches: ReadonlyArray<{ readonly id?: string; readonly disabled?: boolean }>
+    }
+    assert.deepEqual(loaded.skippedBundles, [])
+    assert.deepEqual(
+      loaded.patches.map((p) => ({ id: p.id, disabled: p.disabled })),
+      DSH_WEB_UI_DISABLED_ROW_IDS.map((id) => ({ id, disabled: true })),
+    )
+
+    // Switching back to full mode restores default empty patch if unmodified
+    ensureMetisServerProfile(profileDir, { headless: false })
+    assert.match(readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8'), /\[\]\n$/u)
+
+    // User-customized cordis.patch.yml is preserved
+    const customPatch = '- id: custom-row\n  disabled: true\n'
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), customPatch, 'utf8')
+    ensureMetisServerProfile(profileDir, { headless: true })
+    assert.equal(readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8'), customPatch)
+
+    const flagLogs: string[] = []
+    const flagCode = await runMetisCli(['server', '--dry-run', '--headless'], {
+      log: (line) => flagLogs.push(line),
+      error: () => {},
+      env: { METIS_HOME: join(tempDir, 'home') },
+    })
+    assert.equal(flagCode, 0)
+    assert.ok(flagLogs.some((line) => line.includes('headless')))
+    assert.ok(flagLogs.some((line) => line.includes('@deepseek-ai/dsh-web-app')))
+    assert.ok(flagLogs.some((line) => line.includes('@metis/agent-server')))
+    assert.equal(flagLogs.some((line) => line.includes('@metis/ui-web-plugins')), false)
   } finally {
     unlinkMetisProfileLinks(profileDir)
     rmSync(tempDir, { recursive: true, force: true })

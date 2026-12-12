@@ -24,6 +24,7 @@ const { server } = createHubServer({
   publicUrl,
   nodeSecret,
   deviceStore,
+  disableAuth: authDisabled,
 })
 
 server.listen(port, host, () => {

@@ -1,0 +1,227 @@
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import test from 'node:test'
+import {
+  DSH_UPSTREAM_CONTRACT,
+  DSH_WEB_UI_DISABLED_ROW_IDS,
+  MetisNodeConnectionPool,
+  normalizeNodeBaseUrl,
+  type NodeConnectionState,
+  type NodeWebSocketInit,
+} from '../dist/index.js'
+import { loadDshApiRemotesClient } from '../dist/dsh-remotes-loader.js'
+import { createDeferredCookieWebSocketClass } from '../dist/deferred-cookie-ws.js'
+import { MockWebSocket, waitFor } from './mock-ws.ts'
+
+test('normalizeNodeBaseUrl enforces trailing slash for direct and Hub /nodes/<id> URLs', () => {
+  assert.equal(normalizeNodeBaseUrl('http://127.0.0.1:4310'), 'http://127.0.0.1:4310/')
+  assert.equal(normalizeNodeBaseUrl('http://127.0.0.1:4310/'), 'http://127.0.0.1:4310/')
+  const hubNormalized = normalizeNodeBaseUrl('https://hub.example.com/nodes/node-42')
+  assert.equal(hubNormalized, 'https://hub.example.com/nodes/node-42/')
+  assert.equal(new URL('api/remote.mux', hubNormalized).href, 'https://hub.example.com/nodes/node-42/api/remote.mux')
+  assert.equal(normalizeNodeBaseUrl('https://hub.example.com/nodes/n1///?token=abc#frag'), 'https://hub.example.com/nodes/n1/')
+  assert.throws(() => normalizeNodeBaseUrl('ws://127.0.0.1:4310'), /http: or https:/u)
+  assert.throws(() => normalizeNodeBaseUrl('   '), /must not be empty/u)
+  for (const rowId of DSH_WEB_UI_DISABLED_ROW_IDS) {
+    assert.ok(DSH_UPSTREAM_CONTRACT.referencedRowIds.dshWebApp.includes(rowId))
+  }
+})
+
+test('loadDshApiRemotesClient loads in same V8 realm, caches module, and preserves Uint8Array identity', () => {
+  const first = loadDshApiRemotesClient()
+  assert.equal(first, loadDshApiRemotesClient())
+  assert.equal(typeof first.apply, 'function')
+  assert.deepEqual(first.inject, ['remote'])
+  const req = createRequire(import.meta.url)
+  const connPkg = req.resolve('@deepseek-ai/dsh-client-connection/package.json')
+  const zod = createRequire(connPkg)('zod') as {
+    instanceof: (ctor: typeof Uint8Array) => { safeParse: (v: unknown) => { success: boolean } }
+  }
+  assert.equal(zod.instanceof(Uint8Array).safeParse(new Uint8Array([1, 2, 3])).success, true)
+})
+
+test('DeferredCookieWebSocket injects initial cookie and invokes refreshCookie on reconnect', async () => {
+  const created: MockWebSocket[] = []
+  class CapturingSocket extends MockWebSocket {
+    constructor(url: string, options?: NodeWebSocketInit) { super(url, options); created.push(this) }
+  }
+  let initialCalls = 0
+  let refreshCalls = 0
+  const WsClass = createDeferredCookieWebSocketClass(
+    async () => { initialCalls += 1; return 'dsh_sid=initial-cookie' },
+    async () => { refreshCalls += 1; return `dsh_sid=refreshed-${String(refreshCalls)}` },
+    { BaseWebSocket: CapturingSocket },
+  )
+  const ws1 = new WsClass('wss://hub.example.com/nodes/n1/api/remote.mux')
+  await waitFor(() => created.length === 1)
+  assert.equal(initialCalls, 1)
+  assert.deepEqual(created[0]?.options, { headers: { cookie: 'dsh_sid=initial-cookie' } })
+  ws1.close()
+
+  const ws2 = new WsClass('wss://hub.example.com/nodes/n1/api/remote.mux')
+  await waitFor(() => created.length === 2)
+  assert.equal(refreshCalls, 1)
+  assert.deepEqual(created[1]?.options, { headers: { cookie: 'dsh_sid=refreshed-1' } })
+  ws2.close()
+
+  let releaseCookie: ((value: string) => void) | undefined
+  const PendingWs = createDeferredCookieWebSocketClass(
+    () => new Promise<string>((r) => { releaseCookie = r }),
+    undefined,
+    { BaseWebSocket: CapturingSocket },
+  )
+  const ws3 = new PendingWs('ws://127.0.0.1:4310/api/remote.mux')
+  await waitFor(() => releaseCookie !== undefined)
+  let closed = false
+  ws3.addEventListener('close', () => { closed = true }, { once: true })
+  ws3.close()
+  releaseCookie!('dsh_sid=late')
+  await waitFor(() => closed)
+  assert.equal(created.length, 2)
+})
+
+test('MetisNodeConnectionPool isolates cookies, tracks state transitions, and disposes cleanly', async () => {
+  const pool = new MetisNodeConnectionPool()
+  const hubSockets: MockWebSocket[] = []
+  const directSockets: MockWebSocket[] = []
+  const fetchCalls: Array<{ url: string; cookie: string | null }> = []
+  class HubSocket extends MockWebSocket {
+    constructor(url: string, options?: NodeWebSocketInit) { super(url, options); hubSockets.push(this) }
+  }
+  class DirectSocket extends MockWebSocket {
+    constructor(url: string, options?: NodeWebSocketInit) { super(url, options); directSockets.push(this) }
+  }
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    fetchCalls.push({ url, cookie: new Headers(init?.headers).get('cookie') })
+    return new Response(JSON.stringify({ ok: true, url }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+
+  const hubHandle = await pool.connectNode({
+    nodeId: 'node-hub',
+    baseUrl: 'https://hub.example.com/nodes/node-hub',
+    getCookieHeader: () => 'dsh_sid=hub-secret',
+    refreshCookie: async () => 'dsh_sid=hub-refreshed',
+    fetchImpl: mockFetch,
+    webSocketImpl: HubSocket,
+  })
+  const directHandle = await pool.connectNode({
+    nodeId: 'node-local',
+    baseUrl: 'http://127.0.0.1:4310',
+    getCookieHeader: () => '',
+    fetchImpl: mockFetch,
+    webSocketImpl: DirectSocket,
+  })
+
+  const states: NodeConnectionState[] = []
+  hubHandle.onStateChange((state) => states.push(state))
+  await waitFor(() => hubSockets.length === 1)
+  const firstHubSock = hubSockets[0]!
+  firstHubSock.triggerOpen()
+  await waitFor(() => firstHubSock.sent.length >= 1)
+  const openFrame = JSON.parse(firstHubSock.sent[0]!) as { streamId: string }
+  firstHubSock.triggerMessage({ type: 'item', streamId: openFrame.streamId, value: { type: 'ready', clientId: 'c-1', host: { home: '/home/hub' } } })
+  await waitFor(() => hubHandle.getState() === 'connected')
+  firstHubSock.triggerDrop()
+  await waitFor(() => hubHandle.getState() === 'reconnecting')
+  assert.deepEqual(states, ['connected', 'reconnecting'])
+
+  const hubRes = await hubHandle.fetchJson<{ ok: boolean; url: string }>('/api/health')
+  const directRes = await directHandle.fetchJson<{ ok: boolean; url: string }>('/api/health')
+  assert.equal(hubRes.url, 'https://hub.example.com/nodes/node-hub/api/health')
+  assert.equal(directRes.url, 'http://127.0.0.1:4310/api/health')
+  assert.deepEqual(fetchCalls, [
+    { url: 'https://hub.example.com/nodes/node-hub/api/health', cookie: 'dsh_sid=hub-secret' },
+    { url: 'http://127.0.0.1:4310/api/health', cookie: null },
+  ])
+  await waitFor(() => directSockets.length === 1)
+  assert.equal(directSockets[0]?.options, undefined)
+
+  await pool.dispose()
+  assert.equal(hubHandle.getState(), 'disconnected')
+  assert.deepEqual(pool.listNodeIds(), [])
+  await assert.rejects(() => hubHandle.fetchJson('/api/health'), /disposed/u)
+})
+
+test('MetisNodeHandle supports agent context waterfall, openStream bidirectional IO, and fetchText', async () => {
+  const pool = new MetisNodeConnectionPool()
+  const sockets: MockWebSocket[] = []
+  const rpcPosts: Array<{ url: string; body: unknown; cookie: string | null }> = []
+  class CapturingSocket extends MockWebSocket {
+    constructor(url: string, options?: NodeWebSocketInit) { super(url, options); sockets.push(this) }
+  }
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    const cookie = new Headers(init?.headers).get('cookie')
+    if (url.includes('/api/session.markdown')) {
+      return new Response('# Session Transcript\nHello', { status: 200, headers: { 'content-type': 'text/markdown' } })
+    }
+    const body = init?.body !== undefined
+      ? (await new Response(init.body).json().catch(() => undefined)) as { rpcId?: string; payload?: { args?: unknown } } | undefined
+      : undefined
+    rpcPosts.push({ url, body, cookie })
+    return new Response(JSON.stringify({ type: 'client-response', rpcId: body?.rpcId ?? 'r1', result: { ok: true, value: null } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+
+  const handle = await pool.connectNode({
+    nodeId: 'node-1', baseUrl: 'https://hub.example.com/nodes/node-1',
+    getCookieHeader: () => 'dsh_sid=live-cookie', fetchImpl: mockFetch, webSocketImpl: CapturingSocket,
+  })
+  try {
+    await waitFor(() => sockets.length === 1)
+    const sock = sockets[0]!
+    sock.triggerOpen()
+    await waitFor(() => sock.sent.length >= 1)
+    const eventsOpen = JSON.parse(sock.sent[0]!) as { streamId: string; endpoint: string }
+    assert.equal(eventsOpen.endpoint, '$events')
+    sock.triggerMessage({ type: 'item', streamId: eventsOpen.streamId, value: { type: 'ready', clientId: 'client-wf', host: { home: '/home/n1' } } })
+    await waitFor(() => handle.getState() === 'connected')
+
+    const seenMeta: Array<{ agentId?: string; hasSignal: boolean; keys: string[] }> = []
+    const offFirst = handle.onWaterfall<{ tool: string }, { decision: string }>('approval/request', async (payload, meta) => {
+      seenMeta.push({ agentId: meta.agentId, hasSignal: meta.signal instanceof AbortSignal, keys: Object.keys(payload) })
+      return undefined
+    })
+    const offSecond = handle.onWaterfall<{ tool: string }, { decision: string }>('approval/request', async (payload, meta) => {
+      assert.equal(meta.agentId, 'session-99')
+      assert.equal(payload.tool, 'bash')
+      return { decision: 'allow' }
+    })
+
+    sock.triggerMessage({
+      type: 'item', streamId: eventsOpen.streamId,
+      value: { type: 'waterfall', event: 'approval/request', eventId: 'ev-42', agentId: 'session-99', request: { tool: 'bash' } },
+    })
+    await waitFor(() => rpcPosts.some((p) => p.url.endsWith('/api/$events/result')))
+    const wfPost = rpcPosts.find((p) => p.url.endsWith('/api/$events/result'))!
+    assert.equal(wfPost.cookie, 'dsh_sid=live-cookie')
+    assert.deepEqual(seenMeta, [{ agentId: 'session-99', hasSignal: true, keys: ['tool'] }])
+    assert.deepEqual((wfPost.body as { payload?: { args?: unknown } }).payload?.args, {
+      clientId: 'client-wf', eventId: 'ev-42', outcome: { kind: 'result', value: { decision: 'allow' } },
+    })
+    offFirst()
+    offSecond()
+
+    const stream = handle.openStream<{ seq: number }, { ping: boolean }>('mcpManager', 'watch')
+    await waitFor(() => sock.sent.some((raw) => raw.includes('"mcpManager/watch"')))
+    const watchOpen = sock.sent
+      .map((raw) => JSON.parse(raw) as { type: string; streamId: string; endpoint?: string })
+      .find((f) => f.type === 'open' && f.endpoint === 'mcpManager/watch')!
+    stream.send({ ping: true })
+    stream.end()
+    await waitFor(() => sock.sent.some((raw) => raw.includes('"ping":true')))
+    sock.triggerMessage({ type: 'item', streamId: watchOpen.streamId, value: { seq: 1 } })
+    sock.triggerMessage({ type: 'end', streamId: watchOpen.streamId })
+    const received: Array<{ seq: number }> = []
+    for await (const item of stream) received.push(item)
+    assert.deepEqual(received, [{ seq: 1 }])
+
+    const md = await handle.fetchText('/api/session.markdown?sessionId=session-99')
+    assert.equal(md, '# Session Transcript\nHello')
+  } finally {
+    await pool.dispose()
+  }
+})

@@ -17,7 +17,11 @@
     "test": "node --experimental-strip-types --test --test-isolation=none test/*.test.ts"
   },
   "dependencies": {
-    "@deepseek-ai/dsh": "catalog:"
+    "@deepseek-ai/cordis": "catalog:",
+    "@deepseek-ai/dsh": "catalog:",
+    "@deepseek-ai/dsh-api-remotes": "catalog:",
+    "@deepseek-ai/dsh-client-connection": "catalog:",
+    "@deepseek-ai/schemastery": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:",

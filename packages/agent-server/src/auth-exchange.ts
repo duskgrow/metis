@@ -37,6 +37,14 @@ export interface ExchangeHandlerOptions {
   readonly store: AuthorizedDeviceStore
   readonly connection: HostConnectionLike
   readonly maxSkewMs?: number
+  readonly apiOnly?: boolean
+  readonly env?: NodeJS.ProcessEnv
+}
+
+function isBrowserModeDisabled(options: ExchangeHandlerOptions): boolean {
+  if (options.apiOnly !== undefined) return options.apiOnly
+  const env = options.env ?? process.env
+  return env.METIS_API_ONLY === '1' || env.METIS_SERVER_HEADLESS === '1'
 }
 
 export function createAuthExchangeHandler(options: ExchangeHandlerOptions) {
@@ -93,10 +101,13 @@ export function createAuthExchangeHandler(options: ExchangeHandlerOptions) {
       return
     }
 
-    const launchToken = extractProcessLaunchToken(options.connection)
-    const interactions = body.interactions ?? 'answer'
-
     if (body.mode === 'browser') {
+      if (isBrowserModeDisabled(options)) {
+        res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ ok: false, error: 'browser-mode-disabled' }))
+        return
+      }
+      const launchToken = extractProcessLaunchToken(options.connection)
       const syntheticReq = {
         method: 'GET',
         url: `/?token=${encodeURIComponent(launchToken)}`,
@@ -106,6 +117,8 @@ export function createAuthExchangeHandler(options: ExchangeHandlerOptions) {
       return
     }
 
+    const launchToken = extractProcessLaunchToken(options.connection)
+    const interactions = body.interactions ?? 'answer'
     const syntheticReq = {
       method: 'GET',
       url: `/connect?token=${encodeURIComponent(launchToken)}&interactions=${encodeURIComponent(interactions)}`,
