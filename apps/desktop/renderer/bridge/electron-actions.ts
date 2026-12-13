@@ -1,10 +1,10 @@
-import { normalizeWorkspaceFiles, normalizeWorkspaceFileText } from './dsh-normalizers'
+import { normalizeWorkspaceDiff, normalizeWorkspaceFiles, normalizeWorkspaceFileText } from './dsh-normalizers'
 import { applyPublicConfig, hydrateNodeModelsAndSettings } from './electron-hydrate'
 import { safeInvoke, type CoordinatorSnapshot, type ElectronDesktopApi, type ElectronIpcResult } from './electron-ipc-types'
 import { createElectronProviderActions } from './electron-provider-actions'
 import { formatUserError } from './error-messages'
 import { writeClipboardText } from './snapshot-utils'
-import type { DesktopSnapshot, DiffFileEntry, RendererBridge } from './types'
+import type { DesktopSnapshot, RendererBridge } from './types'
 
 export interface ElectronActionDeps {
   readonly api: ElectronDesktopApi
@@ -140,9 +140,22 @@ export function createElectronExtraActions(deps: ElectronActionDeps): ElectronEx
       applyCoordinator(res.data.snapshot, false)
     },
     dismissError() { state.lastError = null; emit() },
-    async getWorkspaceDiff(nodeId, workspaceId) {
-      const res = await safeInvoke(() => api.workspace?.diff({ nodeId, path: workspaceId }))
-      return res?.ok && Array.isArray(res.data) ? (res.data as DiffFileEntry[]) : []
+    async getWorkspaceDiff(nodeId, _workspaceId, opts) {
+      const sid = opts?.sessionId ?? state.activeSessionId ?? undefined
+      const mode = opts?.mode ?? (opts?.seq !== undefined ? 'turn' : 'working-tree')
+      const req = {
+        nodeId,
+        sessionId: sid,
+        seq: opts?.seq,
+        mode,
+        path: opts?.path,
+        oldPath: opts?.oldPath,
+        summaryOnly: opts?.summaryOnly,
+        fileIndex: opts?.fileIndex,
+      }
+      const res = await safeInvoke(() => api.workspace?.diff(req))
+      if (!res?.ok) throw new Error(res?.error ? formatUserError(res.error) : '获取工作区变更失败')
+      return normalizeWorkspaceDiff(res.data)
     },
     async getWorkspaceFiles(nodeId, dir, sessionId) {
       const sid = sessionId ?? state.activeSessionId ?? undefined

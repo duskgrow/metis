@@ -1,6 +1,7 @@
 import {
-  absorbLeadingSystemContext, applyToolResultToMessages, cloneBlocks, ensureBlocks, extractContentText, mergeAssistantMessageIntoList,
-  normalizeApprovalPayload, normalizeChatHistory, normalizeQuestionPayload, normalizeWireEventMessage,
+  absorbLeadingSystemContext, applyToolResultToMessages, cloneBlocks, ensureBlocks, extractContentText, extractTurnChanges,
+  mergeAssistantMessageIntoList, normalizeApprovalPayload, normalizeChatHistory, normalizeQuestionPayload,
+  normalizeWireEventMessage, stampTurnChangesOnAssistant,
 } from './dsh-event-normalizers'
 import { formatClockTime, normalizeMcpStatus } from './dsh-normalizers'
 import {
@@ -180,12 +181,26 @@ function preserveSnapshotRenderKeys(prevMsgs: readonly MessageItem[] | undefined
 function applySessionSnapshot(state: DesktopSnapshot, sessionId: string, rawPayload: Rec): void {
   const payload = isRec(rawPayload.snapshot) ? rawPayload.snapshot : rawPayload
   const session = state.sessions.find((s) => s.id === sessionId)
-  const msgs = normalizeChatHistory(payload.records ?? payload.messages ?? payload.events ?? payload, session?.telemetry)
+  const rawHistory = payload.records ?? payload.messages ?? payload.events ?? payload
+  const msgs = normalizeChatHistory(rawHistory, session?.telemetry)
   if (msgs.length > 0 || !state.messagesBySession[sessionId]) {
     preserveSnapshotRenderKeys(state.messagesBySession[sessionId], msgs)
     state.messagesBySession[sessionId] = msgs
   }
   if (session) {
+    const rawList = Array.isArray(rawHistory)
+      ? rawHistory
+      : isRec(rawHistory)
+        ? (Array.isArray(rawHistory.records)
+          ? rawHistory.records
+          : Array.isArray(rawHistory.events)
+            ? rawHistory.events
+            : Array.isArray(rawHistory.messages)
+              ? rawHistory.messages
+              : [])
+        : []
+    const changes = extractTurnChanges(rawList)
+    if (changes.length > 0) session.turnChanges = changes
     const title = str(payload.title); if (title) session.title = title
     if (typeof payload.running === 'boolean' && !session.archived) session.status = payload.running ? 'running' : 'idle'
     const model = isRec(payload.model) ? payload.model : null
@@ -256,9 +271,25 @@ function applyStreamChunk(state: DesktopSnapshot, sessionId: string, payload: un
   return hit
 }
 
-function applySessionEvent(state: DesktopSnapshot, sessionId: string, rawPayload: Rec, batchSeq: number): boolean {
+export function applySessionEvent(state: DesktopSnapshot, sessionId: string, rawPayload: Rec, batchSeq: number): boolean {
   const payload = isRec(rawPayload.event) ? rawPayload.event : rawPayload, kind = str(payload.type) ?? str(payload.kind) ?? ''
   const session = state.sessions.find((x) => x.id === sessionId)
+  if (kind === 'workspace/changes') {
+    const data = isRec(payload.data) ? payload.data : payload
+    const evSeq = num(payload.seq) ?? num(rawPayload.seq) ?? num(data.seq)
+    const turn = num(data.turn) ?? num(payload.turn)
+    if (evSeq !== undefined && turn !== undefined) {
+      if (session) {
+        const next = (session.turnChanges ?? []).filter((entry) => entry.turn !== turn)
+        next.push({ seq: evSeq, turn })
+        next.sort((a, b) => a.turn - b.turn)
+        session.turnChanges = next
+      }
+      stampTurnChangesOnAssistant(state.messagesBySession[sessionId] ?? [], evSeq, turn)
+      return true
+    }
+    return false
+  }
   if (kind === 'assistant-stream' || isRec(payload.frame)) {
     const sub = isRec(payload.frame) ? payload.frame : payload, subType = str(sub.type) ?? ''
     if (subType === 'start') { if (session && !session.archived) { session.status = 'running'; return true }; return false }
@@ -325,6 +356,7 @@ export function applyElectronStreamBatch(batch: ElectronStreamBatch, state: Desk
       if (err) { state.lastError = err; appendErrorNotice(state, sid, err, batch.seq) }
       changed = true
     } else if (ev.type === 'session.event' && p) { if (applySessionEvent(state, sid, p, batch.seq)) changed = true }
+    else if (ev.type === 'workspace/changes' && p) { if (applySessionEvent(state, sid, { ...p, type: 'workspace/changes' }, batch.seq)) changed = true }
     else if (ev.type === 'conversation.delta' || ev.type === 'chat.delta' || ev.type === 'session.delta') { if (applyStreamChunk(state, sid, ev.payload, batch.seq)) changed = true }
     else if (ev.type === 'conversation.message' && p) { if (applySessionEvent(state, sid, { ...p, type: 'message' }, batch.seq)) changed = true }
     else if (ev.type === 'conversation.completed' || ev.type === 'chat.done' || ev.type === 'session.done') {

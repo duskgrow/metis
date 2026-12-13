@@ -79,8 +79,23 @@ async function dispatchConfigAndWorkspace(
       if (name) return ok(await handle.invoke('mcpManager', 'probe', [name]))
       return ok((await readFirstStreamFrame(handle.openStream('mcpManager', 'watch', []))) ?? [])
     }
-    case 'workspace:diff':
-      return ok(await fetchWorkspaceDiff(handle, sessionId, parseIntOpt(p.seq), strTrim(p, 'path')))
+    case 'workspace:diff': {
+      const seq = parseIntOpt(p.seq)
+      const mode = p.mode === 'turn'
+        ? 'turn'
+        : p.mode === 'working-tree'
+          ? 'working-tree'
+          : seq !== undefined ? 'turn' : 'working-tree'
+      return ok(await fetchWorkspaceDiff(handle, {
+        sessionId,
+        seq,
+        pathFilter: strTrim(p, 'path'),
+        oldPathFilter: strTrim(p, 'oldPath'),
+        mode,
+        summaryOnly: Boolean(p.summaryOnly),
+        fileIndex: parseIntOpt(p.fileIndex),
+      }))
+    }
     case 'workspace:files': {
       const dir = strTrim(p, 'dir') ?? '.'
       return ok(await handle.invoke('workspaceFiles', 'list', [sessionId ?? '', dir]))

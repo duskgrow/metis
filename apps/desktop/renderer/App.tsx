@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
 import { useMetisBridge } from './bridge/context'
-import type { DesktopSnapshot, HostNode, InlineDiffComment, PrimaryTab, ThemeMode, ThemePreference } from './bridge/types'
+import type { ComposerAttachment, DesktopSnapshot, HostNode, InlineDiffComment, PrimaryTab, ThemeMode, ThemePreference } from './bridge/types'
+import type { DiffCommentPayload } from './bridge/types-session'
 import { ChordHint } from './components/ChordHint'
 import { CommandPalette } from './components/CommandPalette'
-import { ConversationPane } from './components/ConversationPane'
-import type { ComposerDraftOverride } from './components/FloatingComposer'
+import { ConversationPane, type FocusedMessageTarget } from './components/ConversationPane'
 import { GlobalStatusBar } from './components/GlobalStatusBar'
-import { InspectorPane, type InspectorTab } from './components/InspectorPane'
+import { InspectorPane, type AvailableTurn, type FocusedDiffTarget, type FocusedFileTarget, type InspectorTab } from './components/InspectorPane'
 import { RemoteDirModal } from './components/RemoteDirModal'
+import { installSelectionEnvironment } from './components/selection-utils'
 import { SettingsModal, type SettingsTab } from './components/SettingsModal'
 import { ShortcutSheet } from './components/ShortcutSheet'
 import { Sidebar } from './components/Sidebar'
@@ -32,15 +33,28 @@ function DesktopWorkspace({
   const { bridge, theme, setTheme } = useMetisBridge()
   const kb = useKeyboard()
   const [primaryTab, setPrimaryTab] = useState<PrimaryTab>('sessions'); const [sidebarOpen, setSidebarOpen] = useState(true)
-  const [diffOpen, setDiffOpen] = useState(false); const [inspectorTab, setInspectorTab] = useState<InspectorTab>('diff')
-  const [inspectorFull, setInspectorFull] = useState(false); const [focusedDiffFile, setFocusedDiffFile] = useState<string | null>(null)
-  const [comments, setComments] = useState<InlineDiffComment[]>([]); const [draftOverride, setDraftOverride] = useState<ComposerDraftOverride | null>(null)
+  const [diffOpen, setDiffOpen] = useState(false); const [inspectorMounted, setInspectorMounted] = useState(false); const [inspectorTab, setInspectorTab] = useState<InspectorTab>('diff')
+  const [inspectorFull, setInspectorFull] = useState(false)
+  const [focusedFileTarget, setFocusedFileTarget] = useState<FocusedFileTarget | null>(null)
+  const [focusedDiffTarget, setFocusedDiffTarget] = useState<FocusedDiffTarget | null>(null)
+  const [focusedMessageTarget, setFocusedMessageTarget] = useState<FocusedMessageTarget | null>(null)
+  const [comments, setComments] = useState<InlineDiffComment[]>([])
+  const [incomingAttachment, setIncomingAttachment] = useState<{ item: ComposerAttachment; nonce: number } | null>(null)
   const [terminalOpen, setTerminalOpen] = useState(false); const [terminalMounted, setTerminalMounted] = useState(false); const [remoteDirHost, setRemoteDirHost] = useState<HostNode | null>(null)
   const commentSeqRef = useRef(0)
+  const attachmentSeqRef = useRef(0)
+  const jumpSeqRef = useRef(0)
 
+  useEffect(() => { if (diffOpen) setInspectorMounted(true) }, [diffOpen])
   useEffect(() => { if (terminalOpen) setTerminalMounted(true) }, [terminalOpen])
 
-  useEffect(() => { setFocusedDiffFile(null); setComments([]) }, [snapshot.activeSessionId])
+  useEffect(() => {
+    setFocusedFileTarget(null)
+    setFocusedDiffTarget(null)
+    setFocusedMessageTarget(null)
+    setComments([])
+    setIncomingAttachment(null)
+  }, [snapshot.activeSessionId])
 
   const hiddenSet = useMemo(() => new Set(snapshot.hiddenHostIds), [snapshot.hiddenHostIds])
   const visibleHosts = useMemo(() => snapshot.hosts.filter((h) => !hiddenSet.has(h.id) && h.lifecycle !== 'hidden'), [snapshot.hosts, hiddenSet])
@@ -51,6 +65,32 @@ function DesktopWorkspace({
   const activeHostName = activeSession?.hostName ?? activeHost?.name ?? '本机'
   const activeWorkspaceId = activeSession?.project ?? activeHost?.projects[0] ?? ''
   const activeCwd = activeSession?.cwd ?? (activeWorkspaceId ? `~/${activeWorkspaceId}` : '~')
+  const availableTurns = useMemo<AvailableTurn[]>(() => {
+    if (!activeSession) return []
+    const byTurn = new Map<number, AvailableTurn>()
+    const seenSeqs = new Set<number>()
+    if (activeSession.turnChanges) {
+      for (const entry of activeSession.turnChanges) {
+        if (typeof entry.seq === 'number' && typeof entry.turn === 'number') {
+          byTurn.set(entry.turn, { seq: entry.seq, turn: entry.turn })
+          seenSeqs.add(entry.seq)
+        }
+      }
+    }
+    const sessionMsgs = snapshot.messagesBySession[activeSession.id] ?? []
+    let runningTurn = 0
+    for (const msg of sessionMsgs) {
+      if (!msg.receipt && !msg.systemContext && msg.role === 'user') runningTurn += 1
+      if (typeof msg.turnChangesSeq === 'number') {
+        const turn = typeof msg.turnNumber === 'number' ? msg.turnNumber : (runningTurn > 0 ? runningTurn : 1)
+        if (!byTurn.has(turn) && !seenSeqs.has(msg.turnChangesSeq)) {
+          byTurn.set(turn, { seq: msg.turnChangesSeq, turn })
+          seenSeqs.add(msg.turnChangesSeq)
+        }
+      }
+    }
+    return Array.from(byTurn.values()).sort((a, b) => a.turn - b.turn)
+  }, [activeSession, snapshot.messagesBySession])
 
   const openSettings = useCallback((tab: SettingsTab = 'models', provider?: string) => {
     setCmdOpen(false); kb.setShortcutSheetOpen(false); setSettingsTarget({ tab, provider }); setSettingsOpen(true)
@@ -76,13 +116,76 @@ function DesktopWorkspace({
   })
 
   const toggleDiff = () => setDiffOpen((open) => { if (open) setInspectorFull(false); return !open })
-  const openDiffFile = (path: string) => { setFocusedDiffFile(path); setInspectorTab('diff'); setDiffOpen(true) }
-  const addComment = (c: Omit<InlineDiffComment, 'id'>) => { commentSeqRef.current += 1; setComments((p) => [...p, { ...c, id: `cmt-${commentSeqRef.current}` }]) }
+  const openDiffFile = useCallback((path: string, turnSeq?: number) => {
+    jumpSeqRef.current += 1
+    setFocusedDiffTarget({ path, turnSeq: turnSeq ?? null, nonce: jumpSeqRef.current })
+    setInspectorTab('diff')
+    setDiffOpen(true)
+  }, [])
+  const addComment = useCallback((c: Omit<InlineDiffComment, 'id'>) => {
+    commentSeqRef.current += 1
+    setComments((p) => [...p, { ...c, id: `cmt-${commentSeqRef.current}` }])
+  }, [])
+  const removeComment = useCallback((id: string) => {
+    setComments((p) => p.filter((c) => c.id !== id))
+  }, [])
+  const handleJumpToAttachment = useCallback((att: ComposerAttachment, specificComment?: DiffCommentPayload) => {
+    jumpSeqRef.current += 1
+    const nonce = jumpSeqRef.current
+    if (att.kind === 'quote' && att.sourceMessageId) {
+      setPrimaryTab('sessions')
+      setFocusedMessageTarget({ messageId: att.sourceMessageId, nonce })
+      return
+    }
+    if ((att.kind === 'file_snippet' || att.kind === 'file') && att.filePath) {
+      setDiffOpen(true)
+      setInspectorTab('files')
+      setFocusedFileTarget({
+        path: att.filePath,
+        startLine: att.startLine,
+        endLine: att.endLine,
+        nonce,
+      })
+      return
+    }
+    if (att.kind === 'diff_snippet' && att.filePath) {
+      setDiffOpen(true)
+      setInspectorTab('diff')
+      setFocusedDiffTarget({
+        path: att.filePath,
+        line: att.startLine,
+        turnSeq: null,
+        nonce,
+      })
+      return
+    }
+    if (att.kind === 'diff_comments') {
+      const target = specificComment ?? att.comments?.[0]
+      if (target?.filePath) {
+        setDiffOpen(true)
+        setInspectorTab('diff')
+        setFocusedDiffTarget({
+          path: target.filePath,
+          line: target.endLine ?? target.line,
+          turnSeq: null,
+          nonce,
+        })
+      }
+    }
+  }, [])
+  const addComposerAttachment = useCallback((item: ComposerAttachment) => {
+    attachmentSeqRef.current += 1
+    setIncomingAttachment({ item, nonce: attachmentSeqRef.current })
+    setPrimaryTab('sessions')
+  }, [])
+  const handleIncomingAttachmentConsumed = useCallback(() => {
+    setIncomingAttachment(null)
+  }, [])
   const sendComments = () => {
     if (comments.length === 0) return
-    const lines = comments.map((c) => `- ${c.filePath}:${c.line} ${c.body}`)
-    setDraftOverride({ text: `请根据以下 ${comments.length} 条 Diff 行内批注进行修改：\n${lines.join('\n')}`, nonce: Date.now() })
-    setInspectorFull(false); setPrimaryTab('sessions')
+    setInspectorFull(false)
+    setPrimaryTab('sessions')
+    requestAnimationFrame(() => kb.focusRegion('composer'))
   }
   const selectSession = (id: string) => { setPrimaryTab('sessions'); void bridge.selectSession(id) }
   const createSession = (hostId: string, project: string) => { setPrimaryTab('sessions'); void bridge.createSession(hostId, project) }
@@ -146,21 +249,27 @@ function DesktopWorkspace({
                 onResolveApproval={(id, d, n) => void bridge.resolveApproval(id, d, n)}
                 onAnswerQuestion={(id, a) => void bridge.answerQuestion(id, a)}
                 onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
-                onOpenDiffFile={openDiffFile} diffCommentsCount={comments.length} onClearDiffComments={() => setComments([])}
-                draftOverride={draftOverride} onDraftConsumed={() => setDraftOverride(null)}
+                onOpenDiffFile={openDiffFile} diffComments={comments} diffCommentsCount={comments.length}
+                onClearDiffComments={() => setComments([])} onRemoveDiffComment={removeComment}
+                focusedMessageTarget={focusedMessageTarget} onJumpToAttachment={handleJumpToAttachment}
+                incomingAttachment={incomingAttachment} onIncomingAttachmentConsumed={handleIncomingAttachmentConsumed}
                 composerTextareaRef={composerRef} onFocusComposer={() => kb.focusRegion('composer')}
                 onOpenModelSettings={(provider) => openSettings('models', provider)}
                 isRegionActive={kb.activeRegion === 'stream'}
               />
             )}
-            {diffOpen && (
+            {(inspectorMounted || diffOpen) && (
               <InspectorPane
+                visible={diffOpen}
                 nodeId={activeNodeId} workspaceId={activeWorkspaceId} sessionId={activeSession?.id} hostName={activeHostName}
-                activeTab={inspectorTab} onChangeTab={setInspectorTab} focusedFilePath={focusedDiffFile}
+                activeTab={inspectorTab} onChangeTab={setInspectorTab}
+                focusedDiffTarget={focusedDiffTarget} focusedFileTarget={focusedFileTarget}
+                availableTurns={availableTurns}
                 inlineComments={comments} onAddComment={addComment}
-                onRemoveComment={(id) => setComments((p) => p.filter((c) => c.id !== id))}
+                onRemoveComment={removeComment}
                 onSendComments={sendComments} fullWidth={inspectorFull}
                 onToggleFullWidth={() => setInspectorFull((v) => !v)}
+                onAddAttachment={addComposerAttachment}
                 onClose={() => { setDiffOpen(false); setInspectorFull(false) }}
               />
             )}
@@ -206,6 +315,8 @@ export function App() {
   const approvalRisk: ApprovalRiskLevel = activeApproval?.riskLevel === 'destructive' ? 'destructive' : activeApproval ? 'standard' : 'none'
   const closeOverlay = useCallback(() => { if (cmdOpen) setCmdOpen(false); else if (settingsOpen) setSettingsOpen(false) }, [cmdOpen, settingsOpen])
   const onFocusRegion = useCallback((region: FocusRegionId) => { if (region === 'composer') composerRef.current?.focus({ preventScroll: true }) }, [])
+
+  useEffect(() => installSelectionEnvironment(), [])
 
   if (!snapshot) return <div className="metis-shell" style={{ alignItems: 'center', justifyContent: 'center' }}><span style={{ color: 'var(--metis-text-muted)' }}>正在初始化 Metis 工作台…</span></div>
   return (

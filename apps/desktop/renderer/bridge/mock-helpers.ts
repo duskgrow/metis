@@ -192,7 +192,32 @@ export function createMockExtraActions(state: DesktopSnapshot, emit: () => void)
       emit()
     },
     dismissError() { state.lastError = null; emit() },
-    async getWorkspaceDiff(nodeId, workspaceId) { return getMockWorkspaceDiff(nodeId, workspaceId) },
+    async getWorkspaceDiff(nodeId, workspaceId, opts) {
+      const sid = opts?.sessionId ?? state.activeSessionId
+      const project = workspaceId ?? state.sessions.find((s) => s.id === sid)?.project ?? 'metis'
+      const allFiles = getMockWorkspaceDiff(nodeId, project).map((file, index) => ({
+        ...file,
+        fileIndex: index,
+      }))
+      let selected = allFiles
+      if (opts?.path) {
+        selected = allFiles.filter((f) => f.path === opts.path)
+      } else if (opts?.fileIndex !== undefined) {
+        const byIdx = allFiles[opts.fileIndex]
+        selected = byIdx ? [byIdx] : []
+      }
+      const files = opts?.summaryOnly
+        ? selected.map((f) => ({ ...f, hunks: [], hunksLoaded: false }))
+        : selected.map((f) => ({ ...f, hunksLoaded: true }))
+      const scope = opts?.mode ?? (opts?.seq !== undefined ? 'turn' : 'working-tree')
+      return {
+        scope,
+        baseSha: 'mock123',
+        ...(scope === 'turn' && opts?.seq !== undefined ? { turnSeq: opts.seq } : {}),
+        isGitRepo: true,
+        files,
+      }
+    },
     async getWorkspaceFiles(nodeId, dir, sessionId) {
       const sid = sessionId ?? state.activeSessionId
       const project = state.sessions.find((s) => s.id === sid)?.project ?? 'metis'

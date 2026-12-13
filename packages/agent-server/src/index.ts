@@ -9,9 +9,29 @@ import {
 } from '@metis/protocol'
 import { DSH_TARGET_VERSION } from '@metis/dsh-adapter'
 import { createAuthExchangeHandler } from './auth-exchange.js'
+import {
+  WORKSPACE_DIFF_PATH,
+  computeWorkspaceGitDiff,
+  createWorkspaceDiffFetchHandler,
+  parseUnifiedGitDiff,
+  type ComputeWorkspaceGitDiffOptions,
+  type WorkingTreeDiffFile,
+  type WorkingTreeDiffHunk,
+  type WorkingTreeDiffWireResponse,
+} from './workspace-git-diff.js'
 
 export { AuthorizedDeviceStore } from '@metis/protocol'
 export { createAuthExchangeHandler } from './auth-exchange.js'
+export {
+  WORKSPACE_DIFF_PATH,
+  computeWorkspaceGitDiff,
+  createWorkspaceDiffFetchHandler,
+  parseUnifiedGitDiff,
+  type ComputeWorkspaceGitDiffOptions,
+  type WorkingTreeDiffFile,
+  type WorkingTreeDiffHunk,
+  type WorkingTreeDiffWireResponse,
+}
 
 export const name = 'metis-server'
 export const inject = ['webServer', 'connection']
@@ -80,6 +100,46 @@ export function apply(ctx: Record<string, any>, config: MetisServerConfig = {}):
       handler: exchangeHandler,
     }),
   )
+
+  const workspaceDiffFetchHandler = createWorkspaceDiffFetchHandler()
+  if (typeof ctx.connection?.fetch?.register === 'function') {
+    ctx.connection.fetch.register({
+      path: WORKSPACE_DIFF_PATH,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: workspaceDiffFetchHandler,
+    })
+  } else if (typeof ctx.connection?.admit === 'function' && typeof ctx.webServer?.register === 'function') {
+    ctx.effect?.(() =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: WORKSPACE_DIFF_PATH,
+        handler: async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+          const admission = ctx.connection.admit(req)
+          if ('rejection' in admission) {
+            res.writeHead(admission.rejection, { 'cache-control': 'no-store' })
+            res.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden')
+            return
+          }
+          if (admission.peer?.principal?.kind !== 'owner') {
+            res.writeHead(403, { 'cache-control': 'no-store' })
+            res.end('forbidden')
+            return
+          }
+          const request = new Request(new URL(req.url ?? WORKSPACE_DIFF_PATH, 'http://127.0.0.1'), {
+            method: req.method ?? 'GET',
+          })
+          const response = await workspaceDiffFetchHandler(request)
+          const headers: Record<string, string> = {}
+          response.headers.forEach((value, key) => {
+            headers[key] = value
+          })
+          res.writeHead(response.status, headers)
+          res.end(await response.text())
+        },
+      }),
+    )
+  }
 
   ctx.effect?.(() => {
     let cancelled = false

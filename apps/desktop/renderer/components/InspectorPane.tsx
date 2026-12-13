@@ -1,12 +1,26 @@
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { FileDiff, FolderTree, Maximize2, Minimize2, X } from 'lucide-react'
-import type { InlineDiffComment } from '../bridge/types'
+import type { ComposerAttachment, InlineDiffComment } from '../bridge/types'
 import { DiffView } from './DiffView'
-import { FilesView } from './FilesView'
+import { FilesView, type FocusedFileTarget } from './FilesView'
 
+export type { FocusedFileTarget }
 export type InspectorTab = 'diff' | 'files'
 
+export interface FocusedDiffTarget {
+  path: string
+  line?: number
+  turnSeq?: number | null
+  nonce: number
+}
+
+export interface AvailableTurn {
+  seq: number
+  turn: number
+}
+
 interface InspectorPaneProps {
+  visible?: boolean
   nodeId: string
   workspaceId: string
   sessionId?: string
@@ -14,12 +28,16 @@ interface InspectorPaneProps {
   activeTab: InspectorTab
   onChangeTab: (tab: InspectorTab) => void
   focusedFilePath?: string | null
+  focusedDiffTarget?: FocusedDiffTarget | null
+  focusedFileTarget?: FocusedFileTarget | null
+  availableTurns?: AvailableTurn[]
   inlineComments: InlineDiffComment[]
   onAddComment: (comment: Omit<InlineDiffComment, 'id'>) => void
   onRemoveComment: (id: string) => void
   onSendComments: () => void
   fullWidth: boolean
   onToggleFullWidth: () => void
+  onAddAttachment?: (item: ComposerAttachment) => void
   onClose: () => void
 }
 
@@ -27,16 +45,32 @@ const MIN_WIDTH = 320
 const MAX_WIDTH = 680
 
 export function InspectorPane({
-  nodeId, workspaceId, sessionId, hostName, activeTab, onChangeTab, focusedFilePath,
+  visible = true,
+  nodeId, workspaceId, sessionId, hostName, activeTab, onChangeTab,
+  focusedFilePath, focusedDiffTarget, focusedFileTarget, availableTurns,
   inlineComments, onAddComment, onRemoveComment, onSendComments,
-  fullWidth, onToggleFullWidth, onClose,
+  fullWidth, onToggleFullWidth, onAddAttachment, onClose,
 }: InspectorPaneProps) {
   const [width, setWidth] = useState(440)
   const [dragging, setDragging] = useState(false)
+  const [diffMounted, setDiffMounted] = useState(activeTab === 'diff')
+  const [filesMounted, setFilesMounted] = useState(activeTab === 'files')
   const dragStartRef = useRef<{ x: number; width: number } | null>(null)
 
   useEffect(() => {
-    if (!dragging) return
+    if (activeTab === 'diff') setDiffMounted(true)
+    else if (activeTab === 'files') setFilesMounted(true)
+  }, [activeTab])
+
+  useEffect(() => {
+    if (!visible) {
+      setDragging(false)
+      dragStartRef.current = null
+    }
+  }, [visible])
+
+  useEffect(() => {
+    if (!dragging || !visible) return
     const onMove = (e: MouseEvent) => {
       const start = dragStartRef.current
       if (start) setWidth(Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, start.width + (start.x - e.clientX))))
@@ -52,17 +86,26 @@ export function InspectorPane({
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
-  }, [dragging])
+  }, [dragging, visible])
 
   const startResize = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (!visible) return
     e.preventDefault()
     dragStartRef.current = { x: e.clientX, width }
     setDragging(true)
   }
 
+  const effectiveFullWidth = fullWidth && visible
+  const isWide = fullWidth || width >= 540
+  const asideStyle = !visible
+    ? { display: 'none' }
+    : effectiveFullWidth
+      ? undefined
+      : { width }
+
   return (
     <>
-      {!fullWidth && (
+      {visible && !effectiveFullWidth && (
         <div
           className={`inspector-resizer ${dragging ? 'dragging' : ''}`}
           role="separator" aria-orientation="vertical" aria-label="调整右侧审阅面板宽度"
@@ -71,8 +114,9 @@ export function InspectorPane({
       )}
 
       <aside
-        className={`inspector-pane ${fullWidth ? 'full-width' : ''}`}
-        style={fullWidth ? undefined : { width }}
+        className={`inspector-pane ${effectiveFullWidth ? 'full-width' : ''}`}
+        style={asideStyle}
+        aria-hidden={!visible || undefined}
         data-testid="inspector-pane" aria-label="右侧 Diff 与文件审阅面板"
       >
         <header className="inspector-header">
@@ -114,14 +158,52 @@ export function InspectorPane({
         </header>
 
         <div className="inspector-body">
-          {activeTab === 'diff' ? (
-            <DiffView
-              nodeId={nodeId} workspaceId={workspaceId} focusedFilePath={focusedFilePath}
-              inlineComments={inlineComments} onAddComment={onAddComment}
-              onRemoveComment={onRemoveComment} onSendComments={onSendComments}
-            />
-          ) : (
-            <FilesView nodeId={nodeId} workspaceId={workspaceId} sessionId={sessionId} wide={fullWidth || width >= 540} />
+          {(diffMounted || activeTab === 'diff') && (
+            <div
+              style={{
+                display: activeTab === 'diff' ? 'flex' : 'none',
+                flex: 1,
+                minHeight: 0,
+                flexDirection: 'column',
+              }}
+            >
+              <DiffView
+                nodeId={nodeId}
+                workspaceId={workspaceId}
+                sessionId={sessionId}
+                wide={isWide}
+                focusedFilePath={focusedDiffTarget?.path ?? focusedFilePath ?? null}
+                focusedLine={focusedDiffTarget?.line}
+                focusedNonce={focusedDiffTarget?.nonce}
+                focusedTurnSeq={focusedDiffTarget?.turnSeq}
+                availableTurns={availableTurns}
+                comments={inlineComments}
+                onAddComment={onAddComment}
+                onRemoveComment={onRemoveComment}
+                onSendComments={onSendComments}
+                onAddAttachment={onAddAttachment}
+              />
+            </div>
+          )}
+          {(filesMounted || activeTab === 'files') && (
+            <div
+              style={{
+                display: activeTab === 'files' ? 'flex' : 'none',
+                flex: 1,
+                minHeight: 0,
+                flexDirection: 'column',
+              }}
+            >
+              <FilesView
+                nodeId={nodeId}
+                workspaceId={workspaceId}
+                sessionId={sessionId}
+                wide={isWide}
+                active={visible && activeTab === 'files'}
+                focusedFileTarget={focusedFileTarget}
+                onAddAttachment={onAddAttachment}
+              />
+            </div>
           )}
         </div>
       </aside>

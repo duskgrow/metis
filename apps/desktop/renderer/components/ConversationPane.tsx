@@ -1,13 +1,22 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { AlertCircle, ArrowDown, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, FileText, FolderPlus, GitFork, HelpCircle, Pencil, Plus, RefreshCw, ShieldAlert, WifiOff } from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { AlertCircle, ArrowDown, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, CornerUpRight, FolderPlus, GitFork, HelpCircle, Pencil, Plus, Quote, RefreshCw, ShieldAlert, WifiOff, X } from 'lucide-react'
 import { useMetisBridge } from '../bridge/context'
-import type { AuditReceipt, ComposerAttachment, DesktopSnapshot, MessageItem, ReadingDensity, SendMessageOptions, SessionItem, WorkspaceFileNode } from '../bridge/types'
+import type { AuditReceipt, ComposerAttachment, DesktopSnapshot, InlineDiffComment, MessageItem, ReadingDensity, SendMessageOptions, SessionItem, WorkspaceFileNode } from '../bridge/types'
+import type { DiffCommentPayload } from '../bridge/types-session'
+import { formatBinding } from '../keyboard/registry'
 import { AssistantBlocks, SystemContextRow } from './AssistantBlocks'
 import { BottomDock } from './BottomDock'
 import { DeliverablesCard } from './DeliverablesCard'
-import { FloatingComposer, type ComposerDraftOverride, type ComposerTextareaRef } from './FloatingComposer'
+import { AttachmentKindIcon, FloatingComposer, type ComposerDraftOverride, type ComposerTextareaRef, type IncomingComposerAttachment } from './FloatingComposer'
+import { SelectionPopover, type SelectionPopoverAction } from './SelectionPopover'
+import { getSelectionRect } from './selection-utils'
 import { ThreadHeader } from './ThreadHeader'
 import '../styles/stream.css'
+
+export interface FocusedMessageTarget {
+  messageId: string
+  nonce: number
+}
 
 interface ConversationPaneProps {
   snapshot: DesktopSnapshot; session: SessionItem | null; sidebarOpen: boolean
@@ -16,10 +25,185 @@ interface ConversationPaneProps {
   onSendPrompt: (id: string, text: string, mode: 'send' | 'queue' | 'steer') => void; onStopRun: (id: string) => void
   onResolveApproval: (id: string, decision: 'allow' | 'deny', redirectNote?: string) => void
   onAnswerQuestion: (id: string, answer: string) => void; onReconnectHost: (hostId: string) => void
-  onOpenDiffFile?: (path: string) => void; diffCommentsCount?: number; onClearDiffComments?: () => void
+  onOpenDiffFile?: (path: string, turnSeq?: number) => void; diffComments?: readonly InlineDiffComment[]; diffCommentsCount?: number; onClearDiffComments?: () => void
+  onRemoveDiffComment?: (id: string) => void
+  focusedMessageTarget?: FocusedMessageTarget | null
+  onJumpToAttachment?: (att: ComposerAttachment, specificComment?: DiffCommentPayload) => void
   draftOverride?: ComposerDraftOverride | null; onDraftConsumed?: () => void
+  incomingAttachment?: IncomingComposerAttachment | null; onIncomingAttachmentConsumed?: () => void
+  onAddAttachment?: (item: ComposerAttachment) => void
   composerTextareaRef?: ComposerTextareaRef; onFocusComposer?: () => void
   onOpenModelSettings?: (provider?: string) => void; isRegionActive?: boolean
+}
+
+interface ActiveQuoteSelection {
+  text: string
+  rect: DOMRect
+  boundsRect: DOMRect
+  messageId: string
+  role: 'user' | 'assistant'
+  turnIndex?: number
+}
+
+function nodeToElement(node: Node | null): Element | null {
+  if (!node) return null
+  return node instanceof Element ? node : node.parentElement
+}
+
+function isEditableDescendant(el: Element | null): boolean {
+  if (!el) return false
+  return Boolean(el.closest('input, textarea, [contenteditable="true"], [contenteditable=""]'))
+}
+
+function canJumpSentAttachment(att: ComposerAttachment): boolean {
+  if (att.kind === 'quote') return Boolean(att.sourceMessageId)
+  if (att.kind === 'file_snippet' || att.kind === 'file' || att.kind === 'diff_snippet') {
+    return Boolean(att.filePath)
+  }
+  return false
+}
+
+function formatSentCommentRange(c: { filePath: string; line: number; endLine?: number }): string {
+  const lineRange = typeof c.endLine === 'number' && c.endLine !== c.line ? `L${c.line}–L${c.endLine}` : `L${c.line}`
+  return `${c.filePath}:${lineRange}`
+}
+
+function UserMessageAttachments({
+  attachments,
+  onJumpToAttachment,
+}: {
+  attachments: readonly ComposerAttachment[]
+  onJumpToAttachment?: (att: ComposerAttachment, specificComment?: DiffCommentPayload) => void
+}) {
+  const [expandedId, setExpandedId] = useState<string | null>(null)
+  const activeAtt = expandedId ? attachments.find((a) => a.id === expandedId) ?? null : null
+  const activeIsCode = activeAtt
+    ? activeAtt.kind === 'file_snippet' || activeAtt.kind === 'diff_snippet' || activeAtt.kind === 'paste'
+    : false
+  const activeBody = activeAtt ? (activeAtt.content ?? activeAtt.detail ?? '') : ''
+
+  return (
+    <>
+      <div className="msg-user-atts">
+        {attachments.map((att) => {
+          const hasPreview = Boolean(att.content || att.detail || (att.comments && att.comments.length > 0))
+          const isDiff = att.kind === 'diff_snippet' || att.kind === 'diff_comments'
+          const isOpen = expandedId === att.id
+          if (!hasPreview) {
+            if (onJumpToAttachment && canJumpSentAttachment(att)) {
+              return (
+                <button
+                  key={att.id}
+                  type="button"
+                  className={`msg-user-att-chip clickable mono ${isDiff ? 'diff' : ''}`}
+                  title={`跳转到 ${att.filePath ?? att.label}`}
+                  onClick={() => onJumpToAttachment(att)}
+                >
+                  <AttachmentKindIcon kind={att.kind} size={11} />
+                  <span className="composer-att-label">{att.label}</span>
+                </button>
+              )
+            }
+            return (
+              <span key={att.id} className={`msg-user-att-chip mono ${isDiff ? 'diff' : ''}`} title={att.label}>
+                <AttachmentKindIcon kind={att.kind} size={11} />
+                <span className="composer-att-label">{att.label}</span>
+              </span>
+            )
+          }
+          return (
+            <button
+              key={att.id}
+              type="button"
+              className={`msg-user-att-chip clickable mono ${isDiff ? 'diff' : ''} ${isOpen ? 'open' : ''}`}
+              aria-expanded={isOpen}
+              title={att.detail ?? att.label}
+              onClick={() => setExpandedId((cur) => (cur === att.id ? null : att.id))}
+            >
+              <AttachmentKindIcon kind={att.kind} size={11} />
+              <span className="composer-att-label">{att.label}</span>
+            </button>
+          )
+        })}
+      </div>
+      {activeAtt && (
+        <div className="msg-user-att-preview" data-testid="msg-att-preview">
+          <div className="msg-user-att-preview-head">
+            <span className="msg-user-att-preview-title mono">
+              <AttachmentKindIcon kind={activeAtt.kind} size={11} />
+              <span>{activeAtt.label}</span>
+            </span>
+            <span className="msg-user-att-preview-actions">
+              {onJumpToAttachment && canJumpSentAttachment(activeAtt) && (
+                <button
+                  type="button"
+                  className="msg-user-att-jump"
+                  data-testid="msg-att-jump"
+                  onClick={() => onJumpToAttachment(activeAtt)}
+                >
+                  <CornerUpRight size={10} />
+                  <span>跳转</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="composer-att-remove"
+                aria-label="收起附件预览"
+                onClick={() => setExpandedId(null)}
+              >
+                <X size={11} />
+              </button>
+            </span>
+          </div>
+          {activeAtt.kind === 'diff_snippet' && (activeAtt.focusText || activeAtt.hunkHeader) && (
+            <div className="msg-user-att-preview-sub mono">
+              {activeAtt.focusText && (
+                <span className="composer-att-pop-focus" title={activeAtt.focusText}>
+                  焦点: {activeAtt.focusText}
+                </span>
+              )}
+              {activeAtt.hunkHeader && (
+                <span className="composer-att-pop-hunk" title={activeAtt.hunkHeader}>
+                  {activeAtt.hunkHeader}
+                </span>
+              )}
+            </div>
+          )}
+          {activeAtt.kind === 'diff_comments' && activeAtt.comments && activeAtt.comments.length > 0 ? (
+            <div className="composer-att-pop-comments">
+              {activeAtt.comments.map((c, idx) => (
+                <div
+                  key={c.id || `${c.filePath}:${c.line}:${idx}`}
+                  className={`composer-att-pop-comment ${onJumpToAttachment ? 'clickable' : ''}`}
+                >
+                  {onJumpToAttachment ? (
+                    <button
+                      type="button"
+                      className="composer-att-pop-comment-main"
+                      onClick={() => onJumpToAttachment(activeAtt, c)}
+                      title={`跳转到 ${formatSentCommentRange(c)}`}
+                    >
+                      <span className="composer-att-pop-comment-loc mono">{formatSentCommentRange(c)}</span>
+                      <span className="composer-att-pop-comment-body">{c.body}</span>
+                    </button>
+                  ) : (
+                    <div className="composer-att-pop-comment-main">
+                      <span className="composer-att-pop-comment-loc mono">{formatSentCommentRange(c)}</span>
+                      <span className="composer-att-pop-comment-body">{c.body}</span>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : activeIsCode ? (
+            <pre className="msg-user-att-preview-code">{activeBody}</pre>
+          ) : (
+            <div className="msg-user-att-preview-body">{activeBody}</div>
+          )}
+        </div>
+      )}
+    </>
+  )
 }
 
 const STARTER_PROMPTS = ['梳理当前工作区结构与核心入口', '检查最近改动并排查潜在回归', '运行测试并定位失败原因'] as const
@@ -96,25 +280,222 @@ function ReceiptCard({ receipt, timestamp, density = 'standard' }: { receipt: Au
 
 export function ConversationPane({
   snapshot, session, sidebarOpen, onRenameSession, onArchiveToggle, onCreateSession, onPickProjectFolder, onCompactContext,
-  onSendPrompt, onStopRun, onResolveApproval, onAnswerQuestion, onReconnectHost, onOpenDiffFile, diffCommentsCount,
-  onClearDiffComments, draftOverride, onDraftConsumed, composerTextareaRef, onFocusComposer, onOpenModelSettings, isRegionActive,
+  onSendPrompt, onStopRun, onResolveApproval, onAnswerQuestion, onReconnectHost, onOpenDiffFile, diffComments, diffCommentsCount,
+  onClearDiffComments, onRemoveDiffComment, focusedMessageTarget, onJumpToAttachment,
+  draftOverride, onDraftConsumed, incomingAttachment, onIncomingAttachmentConsumed, onAddAttachment,
+  composerTextareaRef, onFocusComposer, onOpenModelSettings, isRegionActive,
 }: ConversationPaneProps) {
   const { bridge } = useMetisBridge()
   const [densityOverride, setDensityOverride] = useState<ReadingDensity | null>(null)
   const density: ReadingDensity = densityOverride ?? snapshot.defaultDensity ?? 'standard'
   const [showJumpBottom, setShowJumpBottom] = useState(false)
   const [localDraft, setLocalDraft] = useState<ComposerDraftOverride | null>(null), [workspaceFiles, setWorkspaceFiles] = useState<string[]>([])
+  const [localAttachment, setLocalAttachment] = useState<IncomingComposerAttachment | null>(null)
+  const [quoteSel, setQuoteSel] = useState<ActiveQuoteSelection | null>(null)
+  const [flashingMessageId, setFlashingMessageId] = useState<string | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const columnRef = useRef<HTMLDivElement | null>(null)
   const stickToBottomRef = useRef(true)
   const programmaticScrollUntilRef = useRef(0)
   const msgRefs = useRef<Record<string, HTMLElement | null>>({})
+  const quoteSeqRef = useRef(0)
+  const rafSelectionRef = useRef<number | null>(null)
+  const flashTimerRef = useRef<number | undefined>(undefined)
+  const flashRafRef = useRef<number | null>(null)
 
   const sessionId = session?.id ?? null
+  const hostOffline = session ? snapshot.hosts.find((h) => h.id === session.hostId)?.status === 'offline' : false
+  const approval = session && snapshot.pendingApproval?.sessionId === session.id ? snapshot.pendingApproval : null
+  const question = session && snapshot.pendingQuestion?.sessionId === session.id ? snapshot.pendingQuestion : null
+  const canQuoteToComposer = Boolean(session && !hostOffline && !approval && !question)
   const sessionMessages = sessionId ? (snapshot.messagesBySession[sessionId] ?? []) : []
   const hasMessages = sessionMessages.length > 0
   const lastSessionMsg = sessionMessages[sessionMessages.length - 1]
   const scrollSignal = `${sessionMessages.length}:${lastSessionMsg?.id ?? ''}:${lastSessionMsg?.content.length ?? 0}:${lastSessionMsg?.thinking?.length ?? 0}:${lastSessionMsg?.blocks?.length ?? 0}:${lastSessionMsg?.toolCalls?.length ?? 0}`
+
+  const inspectConversationSelection = useCallback((): ActiveQuoteSelection | null => {
+    const scrollEl = scrollRef.current
+    if (!scrollEl || typeof window === 'undefined') return null
+    const sel = window.getSelection()
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null
+    const trimmed = sel.toString().trim()
+    if (trimmed.length < 2) return null
+
+    const anchorEl = nodeToElement(sel.anchorNode)
+    const focusEl = nodeToElement(sel.focusNode)
+    if (!anchorEl || !focusEl) return null
+    if (!scrollEl.contains(anchorEl) || !scrollEl.contains(focusEl)) return null
+    if (isEditableDescendant(anchorEl) || isEditableDescendant(focusEl)) return null
+
+    const anchorMsg = anchorEl.closest<HTMLElement>('[data-message-id]')
+    const focusMsg = focusEl.closest<HTMLElement>('[data-message-id]')
+    if (!anchorMsg || !focusMsg || anchorMsg !== focusMsg) return null
+
+    const range = sel.getRangeAt(0)
+    const rect = getSelectionRect(range)
+    if (!rect) return null
+    const boundsRect = scrollEl.getBoundingClientRect()
+    if (rect.bottom <= boundsRect.top || rect.top >= boundsRect.bottom) return null
+
+    const messageId = anchorMsg.dataset.messageId ?? ''
+    if (!messageId) return null
+    const role: 'user' | 'assistant' = anchorMsg.dataset.messageRole === 'user' ? 'user' : 'assistant'
+    const rawTurn = anchorMsg.dataset.turnIndex ? Number.parseInt(anchorMsg.dataset.turnIndex, 10) : NaN
+    return {
+      text: trimmed,
+      rect,
+      boundsRect,
+      messageId,
+      role,
+      turnIndex: Number.isInteger(rawTurn) && rawTurn > 0 ? rawTurn : undefined,
+    }
+  }, [])
+
+  const scheduleInspectSelection = useCallback(() => {
+    if (rafSelectionRef.current !== null) window.cancelAnimationFrame(rafSelectionRef.current)
+    rafSelectionRef.current = window.requestAnimationFrame(() => {
+      rafSelectionRef.current = null
+      setQuoteSel(inspectConversationSelection())
+    })
+  }, [inspectConversationSelection])
+
+  const captureSelectionToComposer = useCallback((candidate?: ActiveQuoteSelection | null): boolean => {
+    if (!canQuoteToComposer) return false
+    const target = candidate ?? inspectConversationSelection()
+    if (!target) return false
+    quoteSeqRef.current += 1
+    const roleLabel = target.role === 'user' ? '你' : '助手'
+    const singleLine = target.text.replace(/\s+/g, ' ').trim()
+    const excerptPreview = singleLine.length > 26 ? `${singleLine.slice(0, 26)}…` : singleLine
+    const attachment: ComposerAttachment = {
+      id: `quote-${Date.now()}-${quoteSeqRef.current}`,
+      kind: 'quote',
+      label: `${roleLabel} · "${excerptPreview}"`,
+      detail: target.text.length > 160 ? `${target.text.slice(0, 160)}…` : target.text,
+      content: target.text,
+      sourceMessageId: target.messageId,
+      sourceRole: target.role,
+      sourceTurnIndex: target.turnIndex,
+    }
+    if (onAddAttachment) {
+      onAddAttachment(attachment)
+    } else {
+      setLocalAttachment({ item: attachment, nonce: Date.now() * 1000 + (quoteSeqRef.current % 1000) })
+    }
+    window.getSelection()?.removeAllRanges()
+    setQuoteSel(null)
+    onFocusComposer?.()
+    window.setTimeout(() => composerTextareaRef?.current?.focus(), 0)
+    return true
+  }, [canQuoteToComposer, composerTextareaRef, inspectConversationSelection, onAddAttachment, onFocusComposer])
+
+  useEffect(() => () => {
+    if (rafSelectionRef.current !== null) window.cancelAnimationFrame(rafSelectionRef.current)
+    if (flashTimerRef.current !== undefined) window.clearTimeout(flashTimerRef.current)
+    if (flashRafRef.current !== null) window.cancelAnimationFrame(flashRafRef.current)
+  }, [])
+
+  useEffect(() => {
+    setQuoteSel(null)
+    setLocalAttachment(null)
+    setFlashingMessageId(null)
+    if (flashTimerRef.current !== undefined) {
+      window.clearTimeout(flashTimerRef.current)
+      flashTimerRef.current = undefined
+    }
+    if (flashRafRef.current !== null) {
+      window.cancelAnimationFrame(flashRafRef.current)
+      flashRafRef.current = null
+    }
+  }, [sessionId])
+
+  useEffect(() => {
+    if (!focusedMessageTarget) return
+    const { messageId } = focusedMessageTarget
+    const scrollEl = scrollRef.current
+    if (!scrollEl) return
+    let targetEl: HTMLElement | null = null
+    const nodes = scrollEl.querySelectorAll<HTMLElement>('[data-message-id]')
+    for (const node of nodes) {
+      if (node.dataset.messageId === messageId) {
+        targetEl = node
+        break
+      }
+    }
+    if (!targetEl) {
+      targetEl = msgRefs.current[messageId] ?? null
+    }
+    if (!targetEl) return
+    stickToBottomRef.current = false
+    targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    if (flashTimerRef.current !== undefined) window.clearTimeout(flashTimerRef.current)
+    if (flashRafRef.current !== null) window.cancelAnimationFrame(flashRafRef.current)
+    setFlashingMessageId(null)
+    flashRafRef.current = window.requestAnimationFrame(() => {
+      flashRafRef.current = null
+      setFlashingMessageId(messageId)
+      flashTimerRef.current = window.setTimeout(() => {
+        setFlashingMessageId(null)
+        flashTimerRef.current = undefined
+      }, 1400)
+    })
+  }, [focusedMessageTarget?.messageId, focusedMessageTarget?.nonce])
+
+  useEffect(() => {
+    const onSelectionChange = () => {
+      const sel = window.getSelection()
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0 || sel.toString().trim().length < 2) {
+        setQuoteSel((prev) => (prev ? null : prev))
+        return
+      }
+      const scrollEl = scrollRef.current
+      const anchorEl = nodeToElement(sel.anchorNode)
+      if (!scrollEl || !anchorEl || !scrollEl.contains(anchorEl)) {
+        setQuoteSel((prev) => (prev ? null : prev))
+      }
+    }
+    const onQuoteShortcut = (e: Event) => {
+      if (e.defaultPrevented || !canQuoteToComposer) return
+      const active = inspectConversationSelection()
+      if (!active) return
+      if (captureSelectionToComposer(active)) {
+        e.preventDefault()
+      }
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    window.addEventListener('metis:quote-selection', onQuoteShortcut)
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange)
+      window.removeEventListener('metis:quote-selection', onQuoteShortcut)
+    }
+  }, [canQuoteToComposer, captureSelectionToComposer, inspectConversationSelection])
+
+  const selectionActions = useMemo<readonly SelectionPopoverAction[]>(() => {
+    if (!quoteSel) return []
+    const actions: SelectionPopoverAction[] = []
+    if (canQuoteToComposer) {
+      actions.push({
+        id: 'quote',
+        label: '引用到对话',
+        primary: true,
+        shortcut: formatBinding('mod+.'),
+        icon: <Quote size={12} />,
+        onSelect: () => {
+          captureSelectionToComposer(quoteSel)
+        },
+      })
+    }
+    actions.push({
+      id: 'copy',
+      label: '复制',
+      icon: <Copy size={12} />,
+      onSelect: () => {
+        void navigator.clipboard?.writeText(quoteSel.text).catch(() => {})
+        setQuoteSel(null)
+      },
+    })
+    return actions
+  }, [canQuoteToComposer, captureSelectionToComposer, quoteSel])
 
   const snapToBottom = useCallback(() => {
     const el = scrollRef.current
@@ -125,6 +506,7 @@ export function ConversationPane({
   }, [])
 
   const handleScroll = useCallback(() => {
+    setQuoteSel((prev) => (prev ? null : prev))
     const el = scrollRef.current
     if (!el) return
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight
@@ -205,10 +587,17 @@ export function ConversationPane({
     )
   }
 
-  const hostOffline = snapshot.hosts.find((h) => h.id === session.hostId)?.status === 'offline', messages = snapshot.messagesBySession[session.id] ?? []
-  const approval = snapshot.pendingApproval?.sessionId === session.id ? snapshot.pendingApproval : null, question = snapshot.pendingQuestion?.sessionId === session.id ? snapshot.pendingQuestion : null
+  const messages = sessionMessages
   const streamGap = density === 'compact' ? 8 : density === 'detailed' ? 26 : 20, nodeModels = snapshot.modelCatalogByNode[session.hostId] ?? [], nodeProviders = snapshot.providersByNode[session.hostId] ?? []
   const userTurns = messages.filter((msg) => msg.role === 'user' && !msg.systemContext && !msg.receipt)
+  const turnIndexById = new Map<string, number>()
+  let runningTurnIdx = 0
+  for (const m of messages) {
+    if (m.receipt || m.systemContext) continue
+    if (m.role === 'user') runningTurnIdx += 1
+    turnIndexById.set(m.id, runningTurnIdx > 0 ? runningTurnIdx : 1)
+  }
+  const activeIncomingAttachment = localAttachment ?? incomingAttachment ?? null
   const lastCompletedId = (() => { for (let i = messages.length - 1; i >= 0; i--) { const m = messages[i]; if (!m || m.role !== 'assistant' || m.receipt || m.systemContext || m.streaming || (session.status === 'running' && i === messages.length - 1)) continue; return m.id } return null })()
   const handleExportMarkdown = (id: string) => {
     const md = bridge.exportMarkdown(id); if (!md) return
@@ -238,8 +627,15 @@ export function ConversationPane({
       <div className="thread-stage" data-density={density}>
         <div
           className="thread-scroll"
+          data-select-scope="conversation"
           ref={scrollRef}
           onScroll={handleScroll}
+          onMouseUp={scheduleInspectSelection}
+          onKeyUp={(e) => {
+            if (e.shiftKey || e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') {
+              scheduleInspectSelection()
+            }
+          }}
           onWheel={() => { programmaticScrollUntilRef.current = 0 }}
           onTouchStart={() => { programmaticScrollUntilRef.current = 0 }}
         >
@@ -250,9 +646,10 @@ export function ConversationPane({
               {!hostOffline && <div className="session-empty-prompts">{STARTER_PROMPTS.map((p) => <button key={p} type="button" className="session-prompt-chip" onClick={() => setLocalDraft({ text: p, nonce: Date.now() })}>{p}</button>)}</div>}
             </div>
           ) : (
-            <div className="thread-column" ref={columnRef} style={density === 'compact' ? undefined : { gap: streamGap }}>
+            <div className="thread-column" data-select-all-root="true" ref={columnRef} style={density === 'compact' ? undefined : { gap: streamGap }}>
               {messages.map((msg, idx) => {
                 const prevSeq = idx > 0 ? (messages[idx - 1]?.seq ?? 0) : 0
+                const turnIdx = turnIndexById.get(msg.id)
                 if (msg.receipt) return <div key={msg.renderKey ?? msg.id} ref={(el) => { msgRefs.current[msg.id] = el }}><ReceiptCard receipt={msg.receipt} timestamp={msg.timestamp} density={density} /></div>
                 if (msg.systemContext) {
                   return <div key={msg.renderKey ?? msg.id} ref={(el) => { msgRefs.current[msg.id] = el }}><SystemContextRow note={msg.systemContext} density={density} /></div>
@@ -260,8 +657,15 @@ export function ConversationPane({
                 if (msg.role === 'user') return (
                   <div key={msg.renderKey ?? msg.id} className="msg-user-wrap" ref={(el) => { msgRefs.current[msg.id] = el }}>
                     <div className="msg-user-box">
-                      <div className="msg-user-card">
-                        {msg.attachments && msg.attachments.length > 0 && <div className="msg-user-atts">{msg.attachments.map((att) => <span key={att.id} className="composer-att-chip mono"><FileText size={11} /><span>{att.label}</span></span>)}</div>}
+                      <div
+                        className={`msg-user-card${flashingMessageId === msg.id ? ' msg-jump-flash' : ''}`}
+                        data-message-id={msg.id}
+                        data-message-role="user"
+                        data-turn-index={turnIdx}
+                      >
+                        {msg.attachments && msg.attachments.length > 0 && (
+                          <UserMessageAttachments attachments={msg.attachments} onJumpToAttachment={onJumpToAttachment} />
+                        )}
                         <div>{msg.content}</div>
                       </div>
                       <div className="msg-hover-bar"><button type="button" className="msg-action-btn" onClick={() => handleEditAndFork(prevSeq, msg.content, msg.attachments)}><Pencil size={11} /><span>编辑并 Fork</span></button></div>
@@ -270,10 +674,23 @@ export function ConversationPane({
                 )
                 const isActiveTurn = Boolean(msg.streaming || (session.status === 'running' && idx === messages.length - 1))
                 return (
-                  <article key={msg.renderKey ?? msg.id} className="msg-assistant" ref={(el) => { msgRefs.current[msg.id] = el }}>
+                  <article
+                    key={msg.renderKey ?? msg.id}
+                    className={`msg-assistant${flashingMessageId === msg.id ? ' msg-jump-flash' : ''}`}
+                    data-message-id={msg.id}
+                    data-message-role="assistant"
+                    data-turn-index={turnIdx}
+                    ref={(el) => { msgRefs.current[msg.id] = el }}
+                  >
                     <AssistantBlocks msg={msg} density={density} />
                     {msg.codeSnippet && !msg.content.includes('```') && <pre className="msg-code mono">{msg.codeSnippet}</pre>}
-                    {msg.deliverables && <DeliverablesCard deliverables={msg.deliverables} density={density} onOpenDiffFile={onOpenDiffFile} />}
+                    {msg.deliverables && (
+                      <DeliverablesCard
+                        deliverables={msg.deliverables}
+                        density={density}
+                        onOpenDiffFile={onOpenDiffFile ? (filePath) => onOpenDiffFile(filePath, msg.turnChangesSeq) : undefined}
+                      />
+                    )}
                     <AssistantFooter msg={msg} isActiveTurn={isActiveTurn} isLatestCompleted={msg.id === lastCompletedId} onFork={() => void bridge.forkSession(session.id, { atSeq: msg.seq })} />
                   </article>
                 )
@@ -281,6 +698,13 @@ export function ConversationPane({
             </div>
           )}
         </div>
+        <SelectionPopover
+          rect={quoteSel?.rect ?? null}
+          boundsRect={quoteSel?.boundsRect ?? null}
+          actions={selectionActions}
+          onDismiss={() => setQuoteSel(null)}
+          testId="conversation-selection-popover"
+        />
         {userTurns.length > 1 && (
           <nav className="turn-rail" aria-label="轮次定位轨">
             {userTurns.map((msg, idx) => {
@@ -317,7 +741,13 @@ export function ConversationPane({
           <FloatingComposer
             session={session} disabled={Boolean(hostOffline)} isLiveMode={snapshot.isLiveMode} onSend={handleSend} onStop={() => onStopRun(session.id)}
             draftOverride={draftOverride ?? localDraft} onDraftConsumed={() => { setLocalDraft(null); onDraftConsumed?.() }}
-            diffCommentsCount={diffCommentsCount} onClearDiffComments={onClearDiffComments} workspaceFiles={workspaceFiles}
+            incomingAttachment={activeIncomingAttachment}
+            onIncomingAttachmentConsumed={() => {
+              if (localAttachment) setLocalAttachment(null)
+              else onIncomingAttachmentConsumed?.()
+            }}
+            diffComments={diffComments} diffCommentsCount={diffCommentsCount} onClearDiffComments={onClearDiffComments}
+            onRemoveDiffComment={onRemoveDiffComment} onJumpToAttachment={onJumpToAttachment} workspaceFiles={workspaceFiles}
             textareaRef={composerTextareaRef} onFocusComposer={onFocusComposer} onOpenModelSettings={onOpenModelSettings} onCompactContext={onCompactContext}
             activeModels={nodeModels} configurableProviders={nodeProviders} effortByModel={snapshot.effortByModel}
             activeProvider={session.provider ?? snapshot.activeProvider} onSelectModel={(p, m, eff) => void bridge.selectModel(session.hostId, p, m, eff, session.id)}

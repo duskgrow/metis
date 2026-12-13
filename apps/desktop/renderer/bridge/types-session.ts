@@ -1,4 +1,29 @@
-export type ComposerAttachmentKind = 'file' | 'paste' | 'quote' | 'diff_comments'
+export type ComposerAttachmentKind =
+  | 'file'
+  | 'file_snippet'
+  | 'paste'
+  | 'quote'
+  | 'diff_snippet'
+  | 'diff_comments'
+
+export interface TurnChangeAnnouncement {
+  seq: number
+  turn: number
+}
+
+export interface DiffCommentPayload {
+  id: string
+  filePath: string
+  line: number
+  endLine?: number
+  side?: 'old' | 'new'
+  hunkHeader?: string
+  scope?: 'working-tree' | 'turn'
+  baseSha?: string
+  turn?: number
+  body: string
+  codeExcerpt?: string
+}
 
 export interface SessionTelemetry {
   hostName: string
@@ -54,8 +79,29 @@ export interface ComposerAttachment {
   id: string
   kind: ComposerAttachmentKind
   label: string
+  /** Short UI preview / tooltip */
   detail?: string
   count?: number
+  /** Full text content preserved for serialization (quotes, pastes, code snippets) */
+  content?: string
+  /** Workspace-relative POSIX file path for file / file_snippet / diff_snippet */
+  filePath?: string
+  startLine?: number
+  endLine?: number
+  side?: 'old' | 'new'
+  hunkHeader?: string
+  scope?: 'working-tree' | 'turn'
+  baseSha?: string
+  turn?: number
+  focusText?: string
+  /** Truncation flag when a very large snippet (>400 lines / >32KiB) was capped */
+  truncated?: boolean
+  /** Conversation quote provenance */
+  sourceMessageId?: string
+  sourceRole?: 'user' | 'assistant' | 'tool'
+  sourceTurnIndex?: number
+  /** Structured diff comments carried when kind === 'diff_comments' */
+  comments?: DiffCommentPayload[]
 }
 
 export type AssistantBlock =
@@ -93,6 +139,8 @@ export interface MessageItem {
   attachments?: ComposerAttachment[]
   streaming?: boolean
   mode?: 'send' | 'queue' | 'steer'
+  turnChangesSeq?: number
+  turnNumber?: number
 }
 
 export interface PendingApproval {

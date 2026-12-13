@@ -22,6 +22,10 @@
   --metis-accent-fg: oklch(0.985 0.004 264);
   --metis-focus-ring: oklch(0.62 0.155 272 / 0.5);
 
+  --metis-selection-bg: color-mix(in oklch, var(--metis-accent) 28%, transparent);
+  --metis-selection-bg-code: color-mix(in oklch, var(--metis-accent) 24%, transparent);
+  --metis-selection-bg-inactive: color-mix(in oklch, var(--metis-text-muted) 20%, transparent);
+
   --metis-status-online: oklch(0.68 0.145 152);
   --metis-status-working: oklch(0.76 0.145 78);
   --metis-status-approval: oklch(0.69 0.165 44);
@@ -61,6 +65,10 @@
   --metis-accent-subtle: oklch(0.515 0.165 272 / 0.12);
   --metis-accent-fg: oklch(0.99 0.002 264);
   --metis-focus-ring: oklch(0.515 0.165 272 / 0.38);
+
+  --metis-selection-bg: color-mix(in oklch, var(--metis-accent) 20%, transparent);
+  --metis-selection-bg-code: color-mix(in oklch, var(--metis-accent) 18%, transparent);
+  --metis-selection-bg-inactive: color-mix(in oklch, var(--metis-text-muted) 18%, transparent);
 
   --metis-status-online: oklch(0.52 0.14 148);
   --metis-status-working: oklch(0.59 0.145 72);

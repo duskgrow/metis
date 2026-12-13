@@ -141,14 +141,15 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       if (!trimmed && (!opts?.attachments || opts.attachments.length === 0)) return
       const list = state.messagesBySession[sessionId] ?? []
       const mode = opts?.mode ?? 'send'
+      const attachments = opts?.attachments && opts.attachments.length > 0 ? structuredClone(opts.attachments) : undefined
       list.push({
         id: nextId('m'),
         seq: nextSeqFor(list),
         role: 'user',
-        content: mode === 'steer' ? `[即时纠偏] ${trimmed}` : trimmed,
+        content: mode === 'steer' ? (trimmed ? `[即时纠偏] ${trimmed}` : '[即时纠偏]') : trimmed,
         timestamp: '刚刚',
         mode,
-        attachments: opts?.attachments ? structuredClone(opts.attachments) : undefined,
+        attachments,
       })
       state.messagesBySession[sessionId] = list
       const session = state.sessions.find((s) => s.id === sessionId)

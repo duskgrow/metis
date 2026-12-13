@@ -1,20 +1,103 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react'
-import { ChevronDown, ChevronRight, FileText, Folder, Loader2, RefreshCw, X } from 'lucide-react'
+import { ChevronDown, ChevronRight, Copy, FileText, Folder, Loader2, Quote, RefreshCw, X } from 'lucide-react'
 import { useMetisBridge } from '../bridge/context'
-import type { WorkspaceFileNode } from '../bridge/types'
+import type { ComposerAttachment, WorkspaceFileNode } from '../bridge/types'
+import { formatBinding } from '../keyboard/registry'
+import { SelectionPopover, type SelectionPopoverAction } from './SelectionPopover'
+import { buildSnippetContent, getSelectionRect, normalizeCodeLineRange } from './selection-utils'
+
+export interface FocusedFileTarget {
+  path: string
+  startLine?: number
+  endLine?: number
+  nonce: number
+}
 
 interface FilesViewProps {
   nodeId: string
   workspaceId: string
   sessionId?: string
   wide?: boolean
+  active?: boolean
+  focusedFileTarget?: FocusedFileTarget | null
+  onAddAttachment?: (item: ComposerAttachment) => void
+}
+
+interface SelectionPopoverState {
+  mode: 'text' | 'gutter'
+  startLine: number
+  endLine: number
+  rect: DOMRect
+  selectedText?: string
+}
+
+function getBasename(filePath: string): string {
+  const idx = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'))
+  return idx >= 0 ? filePath.slice(idx + 1) : filePath
+}
+
+function formatLineTag(startLine: number, endLine: number): string {
+  return startLine === endLine ? `L${startLine}` : `L${startLine}–L${endLine}`
+}
+
+function createFileSnippetAttachment(
+  filePath: string,
+  lines: readonly string[],
+  startLine: number,
+  endLine: number,
+): ComposerAttachment {
+  const maxLine = Math.max(1, lines.length)
+  const start = Math.max(1, Math.min(startLine, maxLine))
+  const end = Math.max(start, Math.min(endLine, maxLine))
+  const basename = getBasename(filePath)
+  const { content, truncated } = buildSnippetContent(lines, start, end)
+  return {
+    id: `fs-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    kind: 'file_snippet',
+    label: start === end ? `${basename}:${start}` : `${basename}:${start}–${end}`,
+    detail: start === end ? `${filePath}:${start}` : `${filePath}:${start}-${end}`,
+    filePath,
+    startLine: start,
+    endLine: end,
+    content,
+    truncated,
+  }
+}
+
+const MAX_TREE_CACHE_ENTRIES = 24
+const MAX_FILE_CONTENT_CACHE_ENTRIES = 60
+
+const treeCache = new Map<string, WorkspaceFileNode[]>()
+const expandedCache = new Map<string, Record<string, boolean>>()
+const fileContentCache = new Map<string, string>()
+
+function setBoundedCache<T>(cache: Map<string, T>, key: string, value: T, maxEntries: number): void {
+  if (cache.has(key)) {
+    cache.delete(key)
+  }
+  cache.set(key, value)
+  while (cache.size > maxEntries) {
+    const oldestKey = cache.keys().next().value
+    if (oldestKey === undefined) break
+    cache.delete(oldestKey)
+  }
+}
+
+function invalidateScopeFileContentCache(scopeKey: string): void {
+  const prefix = `${scopeKey}::`
+  for (const key of Array.from(fileContentCache.keys())) {
+    if (key.startsWith(prefix)) {
+      fileContentCache.delete(key)
+    }
+  }
 }
 
 const RESIZER_SIZE = 7
@@ -57,6 +140,28 @@ function setDirChildren(nodes: WorkspaceFileNode[], targetPath: string, children
     if (node.children) return { ...node, children: setDirChildren(node.children, targetPath, children) }
     return node
   })
+}
+
+function getAncestorDirPaths(filePath: string): string[] {
+  const normalized = filePath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+  const parts = normalized.split('/')
+  const ancestors: string[] = []
+  for (let i = 1; i < parts.length; i += 1) {
+    ancestors.push(parts.slice(0, i).join('/'))
+  }
+  return ancestors
+}
+
+function findDirNode(nodes: readonly WorkspaceFileNode[], dirPath: string): WorkspaceFileNode | null {
+  for (const node of nodes) {
+    if (node.kind !== 'dir') continue
+    if (node.path === dirPath) return node
+    if (node.children) {
+      const hit = findDirNode(node.children, dirPath)
+      if (hit) return hit
+    }
+  }
+  return null
 }
 
 interface TreeRowsProps {
@@ -115,17 +220,28 @@ function TreeRows({ nodes, depth, expanded, loadingDirs, selectedPath, onToggleD
   )
 }
 
-export function FilesView({ nodeId, sessionId, wide = false }: FilesViewProps) {
+export function FilesView({ nodeId, sessionId, wide = false, active = true, focusedFileTarget, onAddAttachment }: FilesViewProps) {
   const { bridge, snapshot } = useMetisBridge()
   const effectiveSessionId = sessionId ?? snapshot?.activeSessionId ?? undefined
-  const scopeKey = `${nodeId}\0${effectiveSessionId ?? ''}`
-  const [tree, setTree] = useState<WorkspaceFileNode[]>([])
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const scopeKey = `${nodeId}::${effectiveSessionId ?? ''}`
+  const missingLiveSession = Boolean(snapshot?.isLiveMode) && !effectiveSessionId
+  const [tree, setTree] = useState<WorkspaceFileNode[]>(() => (
+    !missingLiveSession ? (treeCache.get(scopeKey) ?? []) : []
+  ))
+  const [expanded, setExpanded] = useState<Record<string, boolean>>(() => {
+    if (missingLiveSession) return {}
+    const cachedNodes = treeCache.get(scopeKey)
+    if (!cachedNodes) return {}
+    return { ...(expandedCache.get(scopeKey) ?? collectInitialDirs(cachedNodes)) }
+  })
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({})
   const [selectedState, setSelectedState] = useState<{ scope: string; path: string } | null>(null)
   const [content, setContent] = useState<string | null>(null)
-  const [loadingTree, setLoadingTree] = useState(true)
+  const [loadedFilePath, setLoadedFilePath] = useState<string | null>(null)
+  const [loadingTree, setLoadingTree] = useState<boolean>(() => !missingLiveSession && !treeCache.has(scopeKey))
+  const [refreshingTree, setRefreshingTree] = useState(false)
   const [loadingFile, setLoadingFile] = useState(false)
+  const [refreshingFile, setRefreshingFile] = useState(false)
   const [treeError, setTreeError] = useState<string | null>(null)
   const [fileError, setFileError] = useState<string | null>(null)
   const [reloadTick, setReloadTick] = useState(0)
@@ -133,21 +249,82 @@ export function FilesView({ nodeId, sessionId, wide = false }: FilesViewProps) {
   const [treeHeight, setTreeHeight] = useState(DEFAULT_TREE_H)
   const [treeWidth, setTreeWidth] = useState(DEFAULT_TREE_W)
   const [dragging, setDragging] = useState(false)
+  const [lineRange, setLineRange] = useState<{ anchor: number; focus: number } | null>(null)
+  const [flashLineRange, setFlashLineRange] = useState<{ start: number; end: number } | null>(null)
+  const [popover, setPopover] = useState<SelectionPopoverState | null>(null)
 
   const shellRef = useRef<HTMLDivElement | null>(null)
   const treeRef = useRef<HTMLDivElement | null>(null)
+  const viewerRef = useRef<HTMLDivElement | null>(null)
+  const codeScrollRef = useRef<HTMLDivElement | null>(null)
   const dragStartRef = useRef<{ wide: boolean; startPos: number; startSize: number; containerSize: number } | null>(null)
   const restoreFocusRafRef = useRef<number | null>(null)
+  const draggingGutterRef = useRef(false)
+  const selectingTextRef = useRef(false)
+  const lineRangeRef = useRef<{ anchor: number; focus: number } | null>(null)
+  const prevScopeKeyRef = useRef<string>(scopeKey)
+  const scopeKeyRef = useRef<string>(scopeKey)
+  scopeKeyRef.current = scopeKey
+  const handledReloadTickRef = useRef<number>(0)
+  const handledFileReloadTickRef = useRef<number>(0)
+  const focusedFileTargetRef = useRef<FocusedFileTarget | null | undefined>(focusedFileTarget)
+  focusedFileTargetRef.current = focusedFileTarget
+  const treeStateRef = useRef<WorkspaceFileNode[]>(tree)
+  treeStateRef.current = tree
+  const loadedFileRef = useRef<{ path: string | null; hasContent: boolean }>({ path: loadedFilePath, hasContent: content !== null })
+  loadedFileRef.current = { path: loadedFilePath, hasContent: content !== null }
+  const handledJumpNonceRef = useRef<number | null>(null)
+  const flashTimerRef = useRef<number | undefined>(undefined)
+  const flashRafRef = useRef<number | null>(null)
 
   const selectedPath = selectedState && selectedState.scope === scopeKey ? selectedState.path : null
-  const missingLiveSession = Boolean(snapshot?.isLiveMode) && !effectiveSessionId
+  const lines = useMemo(() => (content !== null ? content.split('\n') : []), [content])
+
+  const clearFlashState = useCallback(() => {
+    if (flashTimerRef.current !== undefined) {
+      window.clearTimeout(flashTimerRef.current)
+      flashTimerRef.current = undefined
+    }
+    if (flashRafRef.current !== null) {
+      window.cancelAnimationFrame(flashRafRef.current)
+      flashRafRef.current = null
+    }
+    setFlashLineRange(null)
+  }, [])
+
+  const clearSelectionState = useCallback(() => {
+    draggingGutterRef.current = false
+    selectingTextRef.current = false
+    lineRangeRef.current = null
+    setLineRange(null)
+    setPopover(null)
+    clearFlashState()
+  }, [clearFlashState])
+
+  const dismissPopover = useCallback(() => {
+    setPopover(null)
+  }, [])
 
   const handleSelectFile = useCallback((path: string) => {
     setSelectedState({ scope: scopeKey, path })
   }, [scopeKey])
 
+  const handleRefreshTree = useCallback(() => {
+    treeCache.delete(scopeKey)
+    expandedCache.delete(scopeKey)
+    invalidateScopeFileContentCache(scopeKey)
+    setReloadTick((n) => n + 1)
+  }, [scopeKey])
+
+  const handleRefreshFile = useCallback(() => {
+    if (!selectedPath) return
+    fileContentCache.delete(`${scopeKey}::${selectedPath}`)
+    setFileReloadTick((n) => n + 1)
+  }, [scopeKey, selectedPath])
+
   const closePreview = useCallback(() => {
     const prevPath = selectedPath
+    clearSelectionState()
     setDragging(false)
     dragStartRef.current = null
     setSelectedState(null)
@@ -177,16 +354,30 @@ export function FilesView({ nodeId, sessionId, wide = false }: FilesViewProps) {
         treeEl.focus({ preventScroll: true })
       }
     })
-  }, [selectedPath])
+  }, [selectedPath, clearSelectionState])
+
+  useEffect(() => {
+    clearSelectionState()
+  }, [selectedPath, scopeKey, clearSelectionState])
 
   useEffect(() => () => {
     if (restoreFocusRafRef.current !== null) {
       window.cancelAnimationFrame(restoreFocusRafRef.current)
     }
+    if (flashTimerRef.current !== undefined) {
+      window.clearTimeout(flashTimerRef.current)
+    }
+    if (flashRafRef.current !== null) {
+      window.cancelAnimationFrame(flashRafRef.current)
+    }
   }, [])
 
   useEffect(() => {
+    if (prevScopeKeyRef.current === scopeKey) return
+    prevScopeKeyRef.current = scopeKey
+    handledJumpNonceRef.current = null
     setSelectedState(null)
+    setLoadedFilePath(null)
     setDragging(false)
     dragStartRef.current = null
   }, [scopeKey])
@@ -197,60 +388,233 @@ export function FilesView({ nodeId, sessionId, wide = false }: FilesViewProps) {
   }, [wide])
 
   useEffect(() => {
+    if (active) return
+    draggingGutterRef.current = false
+    selectingTextRef.current = false
+    setDragging(false)
+    dragStartRef.current = null
+    setPopover(null)
+  }, [active])
+
+  useEffect(() => {
     if (missingLiveSession) {
       setTree([])
       setExpanded({})
       setLoadingDirs({})
       setSelectedState(null)
       setContent(null)
+      setLoadedFilePath(null)
       setTreeError(null)
       setLoadingTree(false)
+      setRefreshingTree(false)
       return
     }
+    const isManualRefresh = reloadTick !== handledReloadTickRef.current
+    if (isManualRefresh) {
+      handledReloadTickRef.current = reloadTick
+    } else {
+      const cachedNodes = treeCache.get(scopeKey)
+      if (cachedNodes) {
+        setBoundedCache(treeCache, scopeKey, cachedNodes, MAX_TREE_CACHE_ENTRIES)
+        const restoredExpanded = { ...(expandedCache.get(scopeKey) ?? collectInitialDirs(cachedNodes)) }
+        const jumpPath = focusedFileTargetRef.current?.path
+        if (jumpPath) {
+          for (const dir of getAncestorDirPaths(jumpPath)) {
+            restoredExpanded[dir] = true
+          }
+        }
+        setBoundedCache(expandedCache, scopeKey, restoredExpanded, MAX_TREE_CACHE_ENTRIES)
+        setTree(cachedNodes)
+        setExpanded(restoredExpanded)
+        setLoadingDirs({})
+        setTreeError(null)
+        setLoadingTree(false)
+        setRefreshingTree(false)
+        return
+      }
+    }
     let alive = true
-    setLoadingTree(true)
+    const keepVisibleWhileRefreshing = isManualRefresh && treeStateRef.current.length > 0
+    if (keepVisibleWhileRefreshing) {
+      setRefreshingTree(true)
+    } else {
+      setLoadingTree(true)
+    }
     setTreeError(null)
     setLoadingDirs({})
     void bridge.getWorkspaceFiles(nodeId, '', effectiveSessionId)
       .then((nodes) => {
         if (!alive) return
+        setBoundedCache(treeCache, scopeKey, nodes, MAX_TREE_CACHE_ENTRIES)
         setTree(nodes)
-        setExpanded(collectInitialDirs(nodes))
+        const initialExpanded = collectInitialDirs(nodes)
+        const jumpPath = focusedFileTargetRef.current?.path
+        if (jumpPath) {
+          for (const dir of getAncestorDirPaths(jumpPath)) {
+            initialExpanded[dir] = true
+          }
+        }
+        setBoundedCache(expandedCache, scopeKey, initialExpanded, MAX_TREE_CACHE_ENTRIES)
+        setExpanded(initialExpanded)
         setLoadingTree(false)
+        setRefreshingTree(false)
       })
       .catch((err: unknown) => {
         if (!alive) return
-        setTree([])
-        setExpanded({})
-        setSelectedState(null)
+        if (!keepVisibleWhileRefreshing) {
+          setTree([])
+          setExpanded({})
+          setSelectedState(null)
+          setLoadedFilePath(null)
+        }
         setTreeError(err instanceof Error && err.message ? err.message : '加载工作区文件列表失败')
         setLoadingTree(false)
+        setRefreshingTree(false)
       })
     return () => { alive = false }
-  }, [bridge, nodeId, effectiveSessionId, missingLiveSession, reloadTick])
+  }, [bridge, nodeId, effectiveSessionId, scopeKey, missingLiveSession, reloadTick])
 
   useEffect(() => {
-    if (!selectedPath) { setContent(null); setFileError(null); return }
+    if (!selectedPath) {
+      setContent(null)
+      setLoadedFilePath(null)
+      setFileError(null)
+      setLoadingFile(false)
+      setRefreshingFile(false)
+      return
+    }
+    const contentKey = `${scopeKey}::${selectedPath}`
+    const isManualRefresh = fileReloadTick !== handledFileReloadTickRef.current
+    if (isManualRefresh) {
+      handledFileReloadTickRef.current = fileReloadTick
+      fileContentCache.delete(contentKey)
+    } else {
+      const cachedText = fileContentCache.get(contentKey)
+      if (cachedText !== undefined) {
+        setBoundedCache(fileContentCache, contentKey, cachedText, MAX_FILE_CONTENT_CACHE_ENTRIES)
+        setContent(cachedText)
+        setLoadedFilePath(selectedPath)
+        setFileError(null)
+        setLoadingFile(false)
+        setRefreshingFile(false)
+        return
+      }
+    }
     let alive = true
-    setLoadingFile(true)
+    const keepContentWhileRefreshing =
+      isManualRefresh && loadedFileRef.current.path === selectedPath && loadedFileRef.current.hasContent
+    if (keepContentWhileRefreshing) {
+      setRefreshingFile(true)
+    } else {
+      setLoadingFile(true)
+    }
     setFileError(null)
     void bridge.readWorkspaceFile(nodeId, selectedPath, effectiveSessionId)
       .then((text) => {
         if (!alive) return
+        if (text !== null) {
+          setBoundedCache(fileContentCache, contentKey, text, MAX_FILE_CONTENT_CACHE_ENTRIES)
+        }
         setContent(text)
+        setLoadedFilePath(selectedPath)
         setLoadingFile(false)
+        setRefreshingFile(false)
       })
       .catch((err: unknown) => {
         if (!alive) return
         setContent(null)
+        setLoadedFilePath(null)
         setFileError(err instanceof Error && err.message ? err.message : '读取文件内容失败')
         setLoadingFile(false)
+        setRefreshingFile(false)
       })
     return () => { alive = false }
-  }, [bridge, nodeId, selectedPath, effectiveSessionId, fileReloadTick])
+  }, [bridge, nodeId, selectedPath, effectiveSessionId, scopeKey, fileReloadTick])
 
   useEffect(() => {
-    if (!dragging || !selectedPath) return
+    if (!focusedFileTarget?.path || missingLiveSession) return
+    const targetPath = focusedFileTarget.path
+    setSelectedState({ scope: scopeKey, path: targetPath })
+    const ancestors = getAncestorDirPaths(targetPath)
+    if (ancestors.length === 0) return
+    setExpanded((prev) => {
+      let changed = false
+      const next = { ...prev }
+      for (const dir of ancestors) {
+        if (!next[dir]) {
+          next[dir] = true
+          changed = true
+        }
+      }
+      if (!changed) return prev
+      setBoundedCache(expandedCache, scopeKey, next, MAX_TREE_CACHE_ENTRIES)
+      return next
+    })
+  }, [focusedFileTarget?.path, focusedFileTarget?.nonce, scopeKey, missingLiveSession])
+
+  useEffect(() => {
+    if (!focusedFileTarget?.path || loadingTree || missingLiveSession) return
+    const ancestors = getAncestorDirPaths(focusedFileTarget.path)
+    if (ancestors.length === 0) return
+    let alive = true
+    const requestScopeKey = scopeKey
+    const loadMissingAncestors = async () => {
+      let currentNodes: WorkspaceFileNode[] = treeStateRef.current
+      for (const dirPath of ancestors) {
+        if (!alive) return
+        const dirNode = findDirNode(currentNodes, dirPath)
+        if (!dirNode) break
+        if (dirNode.children !== undefined) continue
+        try {
+          const children = await bridge.getWorkspaceFiles(nodeId, dirPath, effectiveSessionId)
+          if (!alive) return
+          currentNodes = setDirChildren(currentNodes, dirPath, children)
+          setTree((prev) => {
+            const next = setDirChildren(prev, dirPath, children)
+            setBoundedCache(treeCache, requestScopeKey, next, MAX_TREE_CACHE_ENTRIES)
+            return next
+          })
+        } catch {
+          break
+        }
+      }
+    }
+    void loadMissingAncestors()
+    return () => { alive = false }
+  }, [bridge, nodeId, effectiveSessionId, scopeKey, focusedFileTarget?.path, focusedFileTarget?.nonce, loadingTree, missingLiveSession])
+
+  useEffect(() => {
+    if (!active || !focusedFileTarget || loadingFile || content === null) return
+    if (loadedFilePath !== focusedFileTarget.path) return
+    if (handledJumpNonceRef.current === focusedFileTarget.nonce) return
+    handledJumpNonceRef.current = focusedFileTarget.nonce
+
+    if (typeof focusedFileTarget.startLine !== 'number' || focusedFileTarget.startLine < 1) {
+      if (codeScrollRef.current) codeScrollRef.current.scrollTop = 0
+      return
+    }
+
+    const maxLine = Math.max(1, lines.length)
+    const start = Math.max(1, Math.min(focusedFileTarget.startLine, maxLine))
+    const rawEnd = typeof focusedFileTarget.endLine === 'number' ? focusedFileTarget.endLine : start
+    const end = Math.max(start, Math.min(rawEnd, maxLine))
+
+    clearFlashState()
+    flashRafRef.current = window.requestAnimationFrame(() => {
+      flashRafRef.current = null
+      const scrollEl = codeScrollRef.current
+      const rowEl = scrollEl?.querySelector<HTMLElement>(`[data-line-number="${start}"]`)
+      rowEl?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      setFlashLineRange({ start, end })
+      flashTimerRef.current = window.setTimeout(() => {
+        setFlashLineRange(null)
+        flashTimerRef.current = undefined
+      }, 1500)
+    })
+  }, [active, focusedFileTarget, loadingFile, content, loadedFilePath, lines.length, clearFlashState])
+
+  useEffect(() => {
+    if (!active || !dragging || !selectedPath) return
     const onMove = (e: MouseEvent) => {
       const start = dragStartRef.current
       if (!start) return
@@ -275,7 +639,7 @@ export function FilesView({ nodeId, sessionId, wide = false }: FilesViewProps) {
       window.removeEventListener('mouseup', onUp)
       window.removeEventListener('blur', onUp)
     }
-  }, [dragging, wide, selectedPath])
+  }, [active, dragging, wide, selectedPath])
 
   const startResize = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
@@ -325,33 +689,248 @@ export function FilesView({ nodeId, sessionId, wide = false }: FilesViewProps) {
     else setTreeHeight(next)
   }
 
+  const syncTextSelection = useCallback(() => {
+    if (draggingGutterRef.current) return
+    const scrollEl = codeScrollRef.current
+    if (!scrollEl || !selectedPath || content === null) {
+      setPopover((prev) => (prev?.mode === 'text' ? null : prev))
+      return
+    }
+    const sel = window.getSelection()
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      setPopover((prev) => (prev?.mode === 'text' ? null : prev))
+      return
+    }
+    const range = sel.getRangeAt(0)
+    if (!scrollEl.contains(range.startContainer) || !scrollEl.contains(range.endContainer)) {
+      setPopover((prev) => (prev?.mode === 'text' ? null : prev))
+      return
+    }
+    const normalized = normalizeCodeLineRange(range, 'data-line-number')
+    if (!normalized) {
+      setPopover((prev) => (prev?.mode === 'text' ? null : prev))
+      return
+    }
+    const rect = getSelectionRect(range)
+    if (!rect) {
+      setPopover((prev) => (prev?.mode === 'text' ? null : prev))
+      return
+    }
+    lineRangeRef.current = null
+    setLineRange(null)
+    setPopover({
+      mode: 'text',
+      startLine: normalized.startLine,
+      endLine: normalized.endLine,
+      rect,
+      selectedText: sel.toString(),
+    })
+  }, [selectedPath, content])
+
+  useEffect(() => {
+    if (!active || !selectedPath) return
+    const onWindowMouseUp = () => {
+      if (draggingGutterRef.current) {
+        draggingGutterRef.current = false
+        const current = lineRangeRef.current
+        const scrollEl = codeScrollRef.current
+        if (!current || !scrollEl) return
+        const startLine = Math.min(current.anchor, current.focus)
+        const endLine = Math.max(current.anchor, current.focus)
+        const bounds = scrollEl.getBoundingClientRect()
+        let anchorRect: DOMRect | null = null
+        for (let ln = endLine; ln >= startLine; ln -= 1) {
+          const rowEl = scrollEl.querySelector<HTMLElement>(`[data-line-number="${ln}"]`)
+          if (!rowEl) continue
+          const r = rowEl.getBoundingClientRect()
+          if (r.bottom > bounds.top && r.top < bounds.bottom) {
+            anchorRect = r
+            break
+          }
+        }
+        if (!anchorRect) {
+          const fallbackEl =
+            scrollEl.querySelector<HTMLElement>(`[data-line-number="${endLine}"]`) ??
+            scrollEl.querySelector<HTMLElement>(`[data-line-number="${startLine}"]`)
+          if (fallbackEl) anchorRect = fallbackEl.getBoundingClientRect()
+        }
+        if (anchorRect) {
+          setPopover({ mode: 'gutter', startLine, endLine, rect: anchorRect })
+        }
+        return
+      }
+      if (selectingTextRef.current) {
+        selectingTextRef.current = false
+        syncTextSelection()
+      }
+    }
+    const onWindowBlur = () => {
+      draggingGutterRef.current = false
+      selectingTextRef.current = false
+    }
+    window.addEventListener('mouseup', onWindowMouseUp)
+    window.addEventListener('blur', onWindowBlur)
+    return () => {
+      window.removeEventListener('mouseup', onWindowMouseUp)
+      window.removeEventListener('blur', onWindowBlur)
+    }
+  }, [active, selectedPath, syncTextSelection])
+
+  // First Esc clears active gutter lineRange before SelectionPopover or closePreview consumes it.
+  useEffect(() => {
+    if (!active || !lineRange) return
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
+      if (e.key !== 'Escape' || e.metaKey || e.ctrlKey || e.altKey) return
+      e.preventDefault()
+      e.stopPropagation()
+      e.stopImmediatePropagation()
+      clearSelectionState()
+    }
+    window.addEventListener('keydown', onEscape, true)
+    return () => {
+      window.removeEventListener('keydown', onEscape, true)
+    }
+  }, [active, lineRange, clearSelectionState])
+
+  useEffect(() => {
+    if (!active || !selectedPath || content === null || !onAddAttachment) return
+    const onQuoteSelection = (e: Event) => {
+      if (e.defaultPrevented) return
+      if (lineRangeRef.current) {
+        const startLine = Math.min(lineRangeRef.current.anchor, lineRangeRef.current.focus)
+        const endLine = Math.max(lineRangeRef.current.anchor, lineRangeRef.current.focus)
+        e.preventDefault()
+        onAddAttachment(createFileSnippetAttachment(selectedPath, lines, startLine, endLine))
+        window.getSelection()?.removeAllRanges()
+        clearSelectionState()
+        return
+      }
+      const scrollEl = codeScrollRef.current
+      const sel = window.getSelection()
+      if (!scrollEl || !sel || sel.isCollapsed || sel.rangeCount === 0) return
+      const range = sel.getRangeAt(0)
+      if (!scrollEl.contains(range.startContainer) || !scrollEl.contains(range.endContainer)) return
+      const normalized = normalizeCodeLineRange(range, 'data-line-number')
+      if (!normalized) return
+      e.preventDefault()
+      onAddAttachment(createFileSnippetAttachment(selectedPath, lines, normalized.startLine, normalized.endLine))
+      sel.removeAllRanges()
+      clearSelectionState()
+    }
+    window.addEventListener('metis:quote-selection', onQuoteSelection)
+    return () => {
+      window.removeEventListener('metis:quote-selection', onQuoteSelection)
+    }
+  }, [active, selectedPath, content, lines, onAddAttachment, clearSelectionState])
+
+  const handleCodeMouseDown = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    if (e.target instanceof Element && e.target.closest('.files-line-no')) return
+    clearFlashState()
+    if (lineRangeRef.current !== null) {
+      lineRangeRef.current = null
+      setLineRange(null)
+      setPopover(null)
+    }
+    selectingTextRef.current = true
+  }
+
+  const handleCodeMouseUp = () => {
+    if (draggingGutterRef.current) return
+    selectingTextRef.current = false
+    syncTextSelection()
+  }
+
+  const handleGutterMouseDown = (e: ReactMouseEvent<HTMLSpanElement>, lineNo: number) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    window.getSelection()?.removeAllRanges()
+    clearFlashState()
+    setPopover(null)
+    viewerRef.current?.focus({ preventScroll: true })
+    const prev = lineRangeRef.current
+    const next = e.shiftKey && prev ? { anchor: prev.anchor, focus: lineNo } : { anchor: lineNo, focus: lineNo }
+    lineRangeRef.current = next
+    setLineRange(next)
+    draggingGutterRef.current = true
+  }
+
+  const handleRowMouseEnter = (lineNo: number) => {
+    if (!draggingGutterRef.current) return
+    const prev = lineRangeRef.current
+    if (!prev || prev.focus === lineNo) return
+    const next = { anchor: prev.anchor, focus: lineNo }
+    lineRangeRef.current = next
+    setLineRange(next)
+  }
+
+  const handleQuoteWholeFile = () => {
+    if (!selectedPath || !onAddAttachment) return
+    onAddAttachment({
+      id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      kind: 'file',
+      label: selectedPath,
+      filePath: selectedPath,
+    })
+  }
+
   const handleShellKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return
     if (e.key !== 'Escape' || !selectedPath) return
     if (e.metaKey || e.ctrlKey || e.altKey) return
     e.preventDefault()
     e.stopPropagation()
+    if (lineRangeRef.current !== null || popover !== null) {
+      clearSelectionState()
+      return
+    }
     closePreview()
   }
 
   const handleToggleDir = (dirNode: WorkspaceFileNode) => {
+    const requestScopeKey = scopeKey
     const isOpen = Boolean(expanded[dirNode.path])
     if (isOpen) {
-      setExpanded((prev) => ({ ...prev, [dirNode.path]: false }))
+      setExpanded((prev) => {
+        const next = { ...prev, [dirNode.path]: false }
+        setBoundedCache(expandedCache, requestScopeKey, next, MAX_TREE_CACHE_ENTRIES)
+        return next
+      })
       return
     }
-    setExpanded((prev) => ({ ...prev, [dirNode.path]: true }))
+    setExpanded((prev) => {
+      const next = { ...prev, [dirNode.path]: true }
+      setBoundedCache(expandedCache, requestScopeKey, next, MAX_TREE_CACHE_ENTRIES)
+      return next
+    })
     if (dirNode.children !== undefined || loadingDirs[dirNode.path]) return
     setLoadingDirs((prev) => ({ ...prev, [dirNode.path]: true }))
     void bridge.getWorkspaceFiles(nodeId, dirNode.path, effectiveSessionId)
       .then((children) => {
-        setTree((prev) => setDirChildren(prev, dirNode.path, children))
+        const cachedBase = treeCache.get(requestScopeKey)
+        if (cachedBase) {
+          setBoundedCache(treeCache, requestScopeKey, setDirChildren(cachedBase, dirNode.path, children), MAX_TREE_CACHE_ENTRIES)
+        }
+        if (scopeKeyRef.current !== requestScopeKey) return
+        setTree((prev) => {
+          const next = setDirChildren(prev, dirNode.path, children)
+          setBoundedCache(treeCache, requestScopeKey, next, MAX_TREE_CACHE_ENTRIES)
+          return next
+        })
       })
       .catch((err: unknown) => {
-        setExpanded((prev) => ({ ...prev, [dirNode.path]: false }))
+        if (scopeKeyRef.current !== requestScopeKey) return
+        setExpanded((prev) => {
+          const next = { ...prev, [dirNode.path]: false }
+          setBoundedCache(expandedCache, requestScopeKey, next, MAX_TREE_CACHE_ENTRIES)
+          return next
+        })
         setTreeError(err instanceof Error && err.message ? err.message : `加载目录 ${dirNode.path} 失败`)
       })
       .finally(() => {
+        if (scopeKeyRef.current !== requestScopeKey) return
         setLoadingDirs((prev) => {
           const next = { ...prev }
           delete next[dirNode.path]
@@ -368,18 +947,85 @@ export function FilesView({ nodeId, sessionId, wide = false }: FilesViewProps) {
     return (
       <div className="empty-state" style={{ color: 'var(--metis-text-muted)', display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'center' }}>
         <span>{treeError}</span>
-        <button type="button" className="btn-secondary" onClick={() => setReloadTick((n) => n + 1)}>
+        <button type="button" className="btn-secondary" onClick={handleRefreshTree}>
           <RefreshCw size={12} /><span>重试</span>
         </button>
       </div>
     )
   }
-  if (tree.length === 0) return <div className="empty-state" style={{ color: 'var(--metis-text-muted)' }}>工作区为空</div>
+  if (tree.length === 0) {
+    return (
+      <div className="empty-state" style={{ color: 'var(--metis-text-muted)', display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'center' }}>
+        <span>工作区为空</span>
+        <button type="button" className="btn-secondary" onClick={handleRefreshTree}>
+          <RefreshCw size={12} /><span>刷新</span>
+        </button>
+      </div>
+    )
+  }
 
-  const lines = content !== null ? content.split('\n') : []
   const isSolo = selectedPath === null
   const shellClass = ['files-shell', wide ? 'wide' : '', isSolo ? 'solo' : ''].filter(Boolean).join(' ')
   const treeStyle = isSolo ? undefined : (wide ? { width: treeWidth } : { height: treeHeight })
+  const normalizedLineRange = lineRange
+    ? { start: Math.min(lineRange.anchor, lineRange.focus), end: Math.max(lineRange.anchor, lineRange.focus) }
+    : null
+  const quoteShortcut = formatBinding('mod+.')
+
+  const popoverActions: SelectionPopoverAction[] = []
+  if (popover && selectedPath && content !== null) {
+    const lineTag = formatLineTag(popover.startLine, popover.endLine)
+    if (popover.mode === 'text') {
+      if (onAddAttachment) {
+        popoverActions.push({
+          id: 'quote',
+          label: `引用到对话 (${lineTag})`,
+          shortcut: quoteShortcut,
+          icon: <Quote size={12} />,
+          primary: true,
+          onSelect: () => {
+            onAddAttachment(createFileSnippetAttachment(selectedPath, lines, popover.startLine, popover.endLine))
+            window.getSelection()?.removeAllRanges()
+            clearSelectionState()
+          },
+        })
+      }
+      popoverActions.push({
+        id: 'copy',
+        label: '复制',
+        icon: <Copy size={12} />,
+        onSelect: () => {
+          const text = popover.selectedText ?? window.getSelection()?.toString() ?? ''
+          if (text) void navigator.clipboard?.writeText(text).catch(() => {})
+          dismissPopover()
+        },
+      })
+    } else {
+      if (onAddAttachment) {
+        popoverActions.push({
+          id: 'quote',
+          label: `引用 ${lineTag} 到对话`,
+          shortcut: quoteShortcut,
+          icon: <Quote size={12} />,
+          primary: true,
+          onSelect: () => {
+            onAddAttachment(createFileSnippetAttachment(selectedPath, lines, popover.startLine, popover.endLine))
+            clearSelectionState()
+          },
+        })
+      }
+      popoverActions.push({
+        id: 'copy',
+        label: '复制行',
+        icon: <Copy size={12} />,
+        onSelect: () => {
+          const text = lines.slice(popover.startLine - 1, popover.endLine).join('\n')
+          void navigator.clipboard?.writeText(text).catch(() => {})
+          dismissPopover()
+        },
+      })
+    }
+  }
 
   return (
     <div
@@ -396,6 +1042,34 @@ export function FilesView({ nodeId, sessionId, wide = false }: FilesViewProps) {
         aria-label="工作区文件树"
         tabIndex={-1}
       >
+        <div
+          style={{
+            height: 28,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 6,
+            padding: '0 4px 4px 8px',
+            marginBottom: 4,
+            borderBottom: '1px solid var(--metis-border-subtle)',
+            flexShrink: 0,
+          }}
+        >
+          <span style={{ fontSize: 11, fontWeight: 500, color: 'var(--metis-text-muted)' }}>
+            工作区文件
+          </span>
+          <button
+            type="button"
+            className="icon-btn icon-btn-sm files-viewer-close"
+            onClick={handleRefreshTree}
+            disabled={loadingTree || refreshingTree}
+            aria-label="刷新文件树"
+            title="刷新文件树"
+            data-testid="files-tree-refresh"
+          >
+            <RefreshCw size={12} />
+          </button>
+        </div>
         {treeError && (
           <div style={{ padding: '6px 8px', fontSize: 11.5, color: 'var(--metis-danger, var(--metis-text-muted))' }}>
             {treeError}
@@ -423,12 +1097,35 @@ export function FilesView({ nodeId, sessionId, wide = false }: FilesViewProps) {
             onDoubleClick={handleResizerDoubleClick}
             onKeyDown={handleResizerKeyDown}
           />
-          <div className="files-viewer" tabIndex={-1}>
+          <div ref={viewerRef} className="files-viewer" tabIndex={-1} onKeyUp={syncTextSelection}>
             <div className="files-viewer-head mono">
               <span className="diff-file-path" title={selectedPath}>{selectedPath}</span>
               <div className="files-viewer-head-actions">
                 {!loadingFile && content !== null && (
                   <span className="tnum" style={{ color: 'var(--metis-text-muted)', flexShrink: 0 }}>{lines.length} 行</span>
+                )}
+                <button
+                  type="button"
+                  className="icon-btn icon-btn-sm files-viewer-close"
+                  onClick={handleRefreshFile}
+                  disabled={loadingFile || refreshingFile}
+                  aria-label="重新读取文件"
+                  title="重新读取文件"
+                  data-testid="files-viewer-refresh"
+                >
+                  <RefreshCw size={12} />
+                </button>
+                {onAddAttachment && (
+                  <button
+                    type="button"
+                    className="icon-btn icon-btn-sm files-viewer-close"
+                    onClick={handleQuoteWholeFile}
+                    aria-label="引用整个文件到对话"
+                    title="引用整个文件到对话"
+                    data-testid="files-quote-whole-file"
+                  >
+                    <Quote size={12} />
+                  </button>
                 )}
                 <button
                   type="button"
@@ -442,27 +1139,65 @@ export function FilesView({ nodeId, sessionId, wide = false }: FilesViewProps) {
                 </button>
               </div>
             </div>
-            <div className="files-code-scroll">
+            <div
+              ref={codeScrollRef}
+              className="files-code-scroll"
+              data-select-scope="files"
+              data-select-all-root="true"
+              onMouseDown={handleCodeMouseDown}
+              onMouseUp={handleCodeMouseUp}
+              onScroll={dismissPopover}
+            >
               {loadingFile ? (
                 <div className="empty-state" style={{ color: 'var(--metis-text-muted)' }}>读取中…</div>
               ) : fileError ? (
                 <div className="empty-state" style={{ color: 'var(--metis-text-muted)', display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'center' }}>
                   <span>{fileError}</span>
-                  <button type="button" className="btn-secondary" onClick={() => setFileReloadTick((n) => n + 1)}>
+                  <button type="button" className="btn-secondary" onClick={handleRefreshFile}>
                     <RefreshCw size={12} /><span>重试</span>
                   </button>
                 </div>
               ) : content === null ? (
                 <div className="empty-state" style={{ color: 'var(--metis-text-muted)' }}>无法读取该文件内容</div>
               ) : (
-                lines.map((line, idx) => (
-                  <div key={idx} className="files-code-row mono">
-                    <span className="files-line-no tnum">{idx + 1}</span>
-                    <span className="files-line-text">{line || ' '}</span>
-                  </div>
-                ))
+                lines.map((line, idx) => {
+                  const lineNo = idx + 1
+                  const isRowSelected =
+                    (normalizedLineRange !== null &&
+                      lineNo >= normalizedLineRange.start &&
+                      lineNo <= normalizedLineRange.end) ||
+                    (flashLineRange !== null &&
+                      lineNo >= flashLineRange.start &&
+                      lineNo <= flashLineRange.end)
+                  return (
+                    <div
+                      key={idx}
+                      className={`files-code-row mono${isRowSelected ? ' selected' : ''}`}
+                      data-line-number={lineNo}
+                      onMouseEnter={() => handleRowMouseEnter(lineNo)}
+                    >
+                      <span
+                        className="files-line-no tnum"
+                        role="button"
+                        tabIndex={-1}
+                        aria-label={`选择第 ${lineNo} 行`}
+                        onMouseDown={(e) => handleGutterMouseDown(e, lineNo)}
+                      >
+                        {lineNo}
+                      </span>
+                      <span className="files-line-text">{line || ' '}</span>
+                    </div>
+                  )
+                })
               )}
             </div>
+            <SelectionPopover
+              rect={active ? (popover?.rect ?? null) : null}
+              boundsRect={active && popover ? codeScrollRef.current?.getBoundingClientRect() ?? null : null}
+              actions={popoverActions}
+              onDismiss={dismissPopover}
+              testId="files-selection-popover"
+            />
           </div>
         </>
       )}

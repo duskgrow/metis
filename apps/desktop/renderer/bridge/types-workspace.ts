@@ -46,18 +46,43 @@ export interface DiffHunk {
   lines: DiffLine[]
 }
 
+export type WorkspaceDiffScope = 'working-tree' | 'turn'
+
 export interface DiffFileEntry {
   path: string
+  oldPath?: string
   status: 'modified' | 'added' | 'deleted' | 'renamed'
   added: number
   removed: number
+  kind?: 'text' | 'binary' | 'oversized'
+  coarse?: boolean
+  fileIndex?: number
+  hunksLoaded?: boolean
   hunks: DiffHunk[]
+}
+
+export interface WorkspaceDiffResult {
+  scope: WorkspaceDiffScope
+  baseSha?: string
+  turn?: number
+  turnSeq?: number
+  isGitRepo?: boolean
+  expired?: boolean
+  truncated?: boolean
+  files: DiffFileEntry[]
 }
 
 export interface InlineDiffComment {
   id: string
   filePath: string
   line: number
+  endLine?: number
+  side?: 'old' | 'new'
+  hunkHeader?: string
+  codeExcerpt?: string
+  scope?: WorkspaceDiffScope
+  baseSha?: string
+  turn?: number
   body: string
 }
 

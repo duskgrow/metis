@@ -1,10 +1,15 @@
 import type {
+  DiffFileEntry,
+  DiffHunk,
+  DiffLine,
   HostNode,
   McpServerSummary,
   SchemaFieldDescriptor,
   SchemaSelectOption,
   SessionItem,
   SettingsNamespaceSchema,
+  WorkspaceDiffResult,
+  WorkspaceDiffScope,
   WorkspaceFileNode,
 } from './types'
 
@@ -354,6 +359,180 @@ export function normalizeWorkspaceFileText(raw: unknown): string | null {
   if (typeof raw === 'string') return raw
   if (isRec(raw) && typeof raw.text === 'string') return raw.text
   return null
+}
+
+function normalizeDiffLines(rawLines: unknown, oldStart: number, newStart: number): DiffLine[] {
+  if (!Array.isArray(rawLines)) return []
+  const lines: DiffLine[] = []
+  let oldCursor = oldStart
+  let newCursor = newStart
+  for (const item of rawLines) {
+    if (typeof item === 'string') {
+      if (item.startsWith('+')) {
+        lines.push({ type: 'add', newLine: newCursor, content: item.slice(1) })
+        newCursor += 1
+      } else if (item.startsWith('-')) {
+        lines.push({ type: 'del', oldLine: oldCursor, content: item.slice(1) })
+        oldCursor += 1
+      } else if (item.startsWith(' ')) {
+        lines.push({ type: 'context', oldLine: oldCursor, newLine: newCursor, content: item.slice(1) })
+        oldCursor += 1
+        newCursor += 1
+      } else if (item === '') {
+        lines.push({ type: 'context', oldLine: oldCursor, newLine: newCursor, content: '' })
+        oldCursor += 1
+        newCursor += 1
+      } else if (item.startsWith('\\')) {
+        continue
+      } else {
+        lines.push({ type: 'context', oldLine: oldCursor, newLine: newCursor, content: item })
+        oldCursor += 1
+        newCursor += 1
+      }
+      continue
+    }
+    if (!isRec(item)) continue
+    const rawType = item.type
+    if (rawType !== 'add' && rawType !== 'del' && rawType !== 'context') continue
+    const content = typeof item.content === 'string' ? item.content : ''
+    if (rawType === 'add') {
+      const newLine = num(item.newLine) ?? newCursor
+      newCursor = newLine + 1
+      lines.push({ type: 'add', newLine, content })
+    } else if (rawType === 'del') {
+      const oldLine = num(item.oldLine) ?? oldCursor
+      oldCursor = oldLine + 1
+      lines.push({ type: 'del', oldLine, content })
+    } else {
+      const oldLine = num(item.oldLine) ?? oldCursor
+      const newLine = num(item.newLine) ?? newCursor
+      oldCursor = oldLine + 1
+      newCursor = newLine + 1
+      lines.push({ type: 'context', oldLine, newLine, content })
+    }
+  }
+  return lines
+}
+
+function normalizeDiffHunks(rawHunks: unknown): DiffHunk[] {
+  if (!Array.isArray(rawHunks)) return []
+  const hunks: DiffHunk[] = []
+  for (const rawHunk of rawHunks) {
+    if (!isRec(rawHunk)) continue
+    const oldStart = num(rawHunk.oldStart) ?? 0
+    const oldLines = num(rawHunk.oldLines) ?? 0
+    const newStart = num(rawHunk.newStart) ?? 0
+    const newLines = num(rawHunk.newLines) ?? 0
+    const header = str(rawHunk.header) ?? `@@ -${oldStart},${oldLines} +${newStart},${newLines} @@`
+    const lines = normalizeDiffLines(rawHunk.lines, oldStart, newStart)
+    hunks.push({ header, oldStart, oldLines, newStart, newLines, lines })
+  }
+  return hunks
+}
+
+function normalizeDiffFileEntry(raw: unknown): DiffFileEntry | null {
+  if (!isRec(raw)) return null
+  const path = str(raw.path) ?? str(raw.display)
+  if (!path) return null
+  const oldPath = str(raw.oldPath)
+  const diffObj = isRec(raw.diff) ? raw.diff : null
+  const rawKind = str(raw.kind) ?? (diffObj ? str(diffObj.kind) : undefined)
+  const kind: DiffFileEntry['kind'] =
+    rawKind === 'text' || rawKind === 'binary' || rawKind === 'oversized' ? rawKind : undefined
+  const coarse =
+    typeof raw.coarse === 'boolean'
+      ? raw.coarse
+      : diffObj && typeof diffObj.coarse === 'boolean'
+        ? diffObj.coarse
+        : undefined
+  const fileIndex = num(raw.fileIndex)
+  const hunks = normalizeDiffHunks(Array.isArray(raw.hunks) ? raw.hunks : diffObj?.hunks)
+  const hunksLoaded =
+    typeof raw.hunksLoaded === 'boolean'
+      ? raw.hunksLoaded
+      : (diffObj !== null || hunks.length > 0 || kind === 'binary' || kind === 'oversized')
+  let hunkAdded = 0
+  let hunkRemoved = 0
+  for (const h of hunks) {
+    for (const l of h.lines) {
+      if (l.type === 'add') hunkAdded += 1
+      else if (l.type === 'del') hunkRemoved += 1
+    }
+  }
+  const added = num(raw.added) ?? hunkAdded
+  const removed = num(raw.removed) ?? num(raw.deleted) ?? hunkRemoved
+  const rawStatus = str(raw.status)
+  let status: DiffFileEntry['status']
+  if (rawStatus === 'modified' || rawStatus === 'added' || rawStatus === 'deleted' || rawStatus === 'renamed') {
+    status = rawStatus
+  } else if (diffObj && ('before' in diffObj || 'after' in diffObj)) {
+    status = !diffObj.before ? 'added' : !diffObj.after ? 'deleted' : 'modified'
+  } else if ('before' in raw || 'after' in raw) {
+    status = !raw.before ? 'added' : !raw.after ? 'deleted' : 'modified'
+  } else if (oldPath && oldPath !== path) {
+    status = 'renamed'
+  } else if (added > 0 && removed === 0 && raw.isNew === true) {
+    status = 'added'
+  } else {
+    status = 'modified'
+  }
+  return {
+    path,
+    ...(oldPath ? { oldPath } : {}),
+    status,
+    added,
+    removed,
+    ...(kind ? { kind } : {}),
+    ...(coarse !== undefined ? { coarse } : {}),
+    ...(fileIndex !== undefined ? { fileIndex } : {}),
+    hunksLoaded,
+    hunks,
+  }
+}
+
+export function normalizeWorkspaceDiff(raw: unknown): WorkspaceDiffResult {
+  if (Array.isArray(raw)) {
+    const files: DiffFileEntry[] = []
+    for (const item of raw) {
+      const normalized = normalizeDiffFileEntry(item)
+      if (normalized) files.push(normalized)
+    }
+    return { scope: 'working-tree', isGitRepo: true, files }
+  }
+  if (!isRec(raw)) {
+    return { scope: 'working-tree', files: [] }
+  }
+  const scope: WorkspaceDiffScope =
+    raw.scope === 'turn'
+      ? 'turn'
+      : raw.scope === 'working-tree'
+        ? 'working-tree'
+        : num(raw.turn) !== undefined || num(raw.turnSeq) !== undefined || typeof raw.expired === 'boolean'
+          ? 'turn'
+          : 'working-tree'
+  const baseSha = str(raw.baseSha)
+  const turn = num(raw.turn)
+  const turnSeq = num(raw.turnSeq) ?? (scope === 'turn' ? num(raw.seq) : undefined)
+  const isGitRepo = typeof raw.isGitRepo === 'boolean' ? raw.isGitRepo : undefined
+  const expired = typeof raw.expired === 'boolean' ? raw.expired : undefined
+  const truncated = typeof raw.truncated === 'boolean' ? raw.truncated : undefined
+  const files: DiffFileEntry[] = []
+  if (Array.isArray(raw.files)) {
+    for (const item of raw.files) {
+      const normalized = normalizeDiffFileEntry(item)
+      if (normalized) files.push(normalized)
+    }
+  }
+  return {
+    scope,
+    ...(baseSha ? { baseSha } : {}),
+    ...(turn !== undefined ? { turn } : {}),
+    ...(turnSeq !== undefined ? { turnSeq } : {}),
+    ...(isGitRepo !== undefined ? { isGitRepo } : {}),
+    ...(expired !== undefined ? { expired } : {}),
+    ...(truncated !== undefined ? { truncated } : {}),
+    files,
+  }
 }
 
 export function normalizeMcpStatus(raw: unknown): McpServerSummary[] {

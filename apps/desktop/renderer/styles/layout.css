@@ -13,6 +13,58 @@ html, body, #root {
   -webkit-font-smoothing: antialiased;
   color: var(--metis-text-primary);
   background: var(--metis-bg-chrome);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Native Desktop Selection Whitelist & Calibrated OKLCH ::selection */
+input,
+textarea,
+[contenteditable='true'],
+[data-selectable='true'] {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+button,
+[data-non-selectable='true'] {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+::selection {
+  background-color: var(--metis-selection-bg);
+  color: inherit;
+}
+
+.md-code-block pre::selection,
+.md-code-block pre ::selection,
+.files-code-scroll ::selection,
+.diff-hunks-scroll ::selection,
+.tool-pre::selection,
+.tool-pre ::selection,
+.tool-io-pre::selection,
+.tool-io-pre ::selection {
+  background-color: var(--metis-selection-bg-code);
+  color: inherit;
+}
+
+html[data-window-focused='false'] ::selection {
+  background-color: var(--metis-selection-bg-inactive);
+}
+
+/* Cross-pane drag-bleed lock */
+html[data-select-drag-scope='conversation'] [data-select-scope]:not([data-select-scope='conversation']),
+html[data-select-drag-scope='files'] [data-select-scope]:not([data-select-scope='files']),
+html[data-select-drag-scope='diff'] [data-select-scope]:not([data-select-scope='diff']) {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+html[data-select-drag-scope='conversation'] [data-select-scope]:not([data-select-scope='conversation']) *,
+html[data-select-drag-scope='files'] [data-select-scope]:not([data-select-scope='files']) *,
+html[data-select-drag-scope='diff'] [data-select-scope]:not([data-select-scope='diff']) * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
 }
 
 button, input, textarea, select { font-family: inherit; color: inherit; }

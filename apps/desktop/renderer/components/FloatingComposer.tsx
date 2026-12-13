@@ -1,23 +1,152 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type MutableRefObject, type RefObject } from 'react'
-import { AlertCircle, ArrowUp, CornerDownRight, FileDiff, FileText, Paperclip, Plus, Quote, Shield, Square, X } from 'lucide-react'
-import type { ComposerAttachment, ConfigurableProviderInfo, ModelCatalogEntry, PermissionMode, ReasoningEffort, SendMessageOptions, SessionItem } from '../bridge/types'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type MutableRefObject, type RefObject } from 'react'
+import { AlertCircle, ArrowUp, ClipboardList, Code2, CornerDownRight, CornerUpRight, FileDiff, FileText, Paperclip, Plus, Quote, Shield, Square, X } from 'lucide-react'
+import type { ComposerAttachment, ConfigurableProviderInfo, InlineDiffComment, ModelCatalogEntry, PermissionMode, ReasoningEffort, SendMessageOptions, SessionItem } from '../bridge/types'
+import type { DiffCommentPayload } from '../bridge/types-session'
 import { isMacPlatform } from '../keyboard/registry'
 import { EffortPicker, ModelPicker } from './ModelEffortPicker'
 import { SessionTelemetryStrip } from './SessionTelemetryStrip'
 
 export interface ComposerDraftOverride { text: string; attachments?: ComposerAttachment[]; nonce: number }
+export interface IncomingComposerAttachment { item: ComposerAttachment; nonce: number }
 export type ComposerTextareaRef = MutableRefObject<HTMLTextAreaElement | null> | RefObject<HTMLTextAreaElement>
 interface FloatingComposerProps {
   session: SessionItem; disabled: boolean; isLiveMode?: boolean
   onSend: (text: string, mode: 'send' | 'queue' | 'steer', opts?: SendMessageOptions) => void
   onStop: () => void; draftOverride?: ComposerDraftOverride | null; onDraftConsumed?: () => void
-  diffCommentsCount?: number; onClearDiffComments?: () => void; workspaceFiles?: string[]
+  incomingAttachment?: IncomingComposerAttachment | null; onIncomingAttachmentConsumed?: () => void
+  diffComments?: readonly InlineDiffComment[]
+  diffCommentsCount?: number; onClearDiffComments?: () => void; onRemoveDiffComment?: (id: string) => void
+  onJumpToAttachment?: (att: ComposerAttachment, specificComment?: DiffCommentPayload) => void
+  workspaceFiles?: string[]
   textareaRef?: ComposerTextareaRef; onFocusComposer?: () => void; onOpenModelSettings?: (provider?: string) => void
   onCompactContext?: () => void
   activeModels?: readonly ModelCatalogEntry[]; configurableProviders?: readonly ConfigurableProviderInfo[]
   effortByModel?: Readonly<Record<string, string>>; activeProvider?: string
   onSelectModel?: (provider: string, model: string, effort?: string) => void
 }
+
+export function AttachmentKindIcon({ kind, size = 11 }: { kind: ComposerAttachment['kind']; size?: number }) {
+  if (kind === 'quote') return <Quote size={size} className="composer-att-icon" />
+  if (kind === 'file_snippet') return <Code2 size={size} className="composer-att-icon" />
+  if (kind === 'diff_snippet' || kind === 'diff_comments') return <FileDiff size={size} className="composer-att-icon" />
+  if (kind === 'paste') return <ClipboardList size={size} className="composer-att-icon" />
+  return <FileText size={size} className="composer-att-icon" />
+}
+
+function findMatchingAttachment(
+  list: readonly ComposerAttachment[],
+  incoming: ComposerAttachment,
+): ComposerAttachment | undefined {
+  return list.find((a) => {
+    if (a.kind !== incoming.kind) return false
+    if (incoming.kind === 'file_snippet') {
+      return (
+        a.filePath === incoming.filePath &&
+        a.startLine === incoming.startLine &&
+        a.endLine === incoming.endLine
+      )
+    }
+    if (incoming.kind === 'diff_snippet') {
+      return (
+        a.filePath === incoming.filePath &&
+        a.startLine === incoming.startLine &&
+        a.endLine === incoming.endLine &&
+        a.side === incoming.side &&
+        a.focusText === incoming.focusText
+      )
+    }
+    if (incoming.kind === 'quote') {
+      const aBody = a.content ?? a.detail ?? a.label
+      const bBody = incoming.content ?? incoming.detail ?? incoming.label
+      return a.sourceMessageId === incoming.sourceMessageId && aBody === bBody
+    }
+    if (incoming.kind === 'file') {
+      return (a.filePath ?? a.label) === (incoming.filePath ?? incoming.label)
+    }
+    if (incoming.kind === 'paste') {
+      return Boolean(incoming.content && a.content === incoming.content)
+    }
+    return a.id === incoming.id
+  })
+}
+
+function formatAttachmentMeta(att: ComposerAttachment): string | null {
+  if (att.truncated) return '已截断'
+  if (att.filePath && typeof att.startLine === 'number') {
+    const range =
+      typeof att.endLine === 'number' && att.endLine !== att.startLine
+        ? `L${att.startLine}-${att.endLine}`
+        : `L${att.startLine}`
+    return `${att.filePath}:${range}`
+  }
+  if (att.sourceRole) {
+    const roleLabel = att.sourceRole === 'user' ? '用户消息' : att.sourceRole === 'tool' ? '工具输出' : '助手回复'
+    return typeof att.sourceTurnIndex === 'number' ? `${roleLabel} #${att.sourceTurnIndex}` : roleLabel
+  }
+  return null
+}
+
+function canJumpAttachment(att: ComposerAttachment): boolean {
+  if (att.kind === 'quote') return Boolean(att.sourceMessageId)
+  if (att.kind === 'file_snippet' || att.kind === 'file' || att.kind === 'diff_snippet') {
+    return Boolean(att.filePath)
+  }
+  return false
+}
+
+function formatCommentRange(c: { filePath: string; line: number; endLine?: number }): string {
+  const lineRange = typeof c.endLine === 'number' && c.endLine !== c.line ? `L${c.line}–L${c.endLine}` : `L${c.line}`
+  return `${c.filePath}:${lineRange}`
+}
+
+function pickConsistentValue<T>(values: readonly (T | undefined)[]): T | undefined {
+  if (values.length === 0) return undefined
+  const first = values[0]
+  if (first === undefined) return undefined
+  return values.every((v) => v === first) ? first : undefined
+}
+
+function toDiffCommentPayload(c: InlineDiffComment): DiffCommentPayload {
+  return {
+    id: c.id,
+    filePath: c.filePath,
+    line: c.line,
+    ...(c.endLine !== undefined ? { endLine: c.endLine } : {}),
+    ...(c.side !== undefined ? { side: c.side } : {}),
+    ...(c.hunkHeader !== undefined ? { hunkHeader: c.hunkHeader } : {}),
+    ...(c.codeExcerpt !== undefined ? { codeExcerpt: c.codeExcerpt } : {}),
+    ...(c.scope !== undefined ? { scope: c.scope } : {}),
+    ...(c.baseSha !== undefined ? { baseSha: c.baseSha } : {}),
+    ...(c.turn !== undefined ? { turn: c.turn } : {}),
+    body: c.body,
+  }
+}
+
+function buildDiffCommentsAttachment(
+  diffComments: readonly InlineDiffComment[] | undefined,
+  count: number,
+  id: string,
+): ComposerAttachment {
+  const hasList = Boolean(diffComments && diffComments.length > 0)
+  const scope = hasList ? pickConsistentValue(diffComments!.map((c) => c.scope)) : undefined
+  const baseSha = hasList ? pickConsistentValue(diffComments!.map((c) => c.baseSha)) : undefined
+  const turn = hasList ? pickConsistentValue(diffComments!.map((c) => c.turn)) : undefined
+  return {
+    id,
+    kind: 'diff_comments',
+    label: `Diff 批注 (${count})`,
+    count,
+    ...(scope !== undefined ? { scope } : {}),
+    ...(baseSha !== undefined ? { baseSha } : {}),
+    ...(turn !== undefined ? { turn } : {}),
+    detail: hasList
+      ? diffComments!.map((c) => `${formatCommentRange(c)} ${c.body}`).join('\n')
+      : undefined,
+    comments: hasList ? diffComments!.map(toDiffCommentPayload) : undefined,
+  }
+}
+
+const VIRTUAL_DIFF_CHIP_ID = '__diff_comments__'
 
 const PERM_OPTIONS: ReadonlyArray<{ mode: PermissionMode; label: string; desc: string }> = [
   { mode: 'plan', label: 'Plan', desc: '只读规划，不修改文件' },
@@ -33,22 +162,39 @@ const SLASH_CMDS = [
 ]
 
 export function FloatingComposer({
-  session, disabled, isLiveMode = false, onSend, onStop, draftOverride, onDraftConsumed, diffCommentsCount = 0,
-  onClearDiffComments, workspaceFiles = [], textareaRef: externalTaRef, onFocusComposer, onOpenModelSettings,
+  session, disabled, isLiveMode = false, onSend, onStop, draftOverride, onDraftConsumed,
+  incomingAttachment, onIncomingAttachmentConsumed, diffComments, diffCommentsCount = 0,
+  onClearDiffComments, onRemoveDiffComment, onJumpToAttachment, workspaceFiles = [], textareaRef: externalTaRef, onFocusComposer, onOpenModelSettings,
   onCompactContext, activeModels = [], configurableProviders = [], effortByModel = {}, activeProvider, onSelectModel,
 }: FloatingComposerProps) {
   const [draft, setDraft] = useState(session.draftPrefill ?? ''); const [attachments, setAttachments] = useState<ComposerAttachment[]>([])
   const [openPop, setOpenPop] = useState<'attach' | 'perm' | 'model' | 'effort' | null>(null); const [confirmFull, setConfirmFull] = useState(false)
+  const [previewChipId, setPreviewChipId] = useState<string | null>(null)
+  const [pulsingChipId, setPulsingChipId] = useState<string | null>(null)
   const [permMode, setPermMode] = useState<PermissionMode>(session.permissionPreset ?? 'default')
   const [provider, setProvider] = useState<string | undefined>(session.provider ?? activeProvider)
   const [modelName, setModelName] = useState<string | undefined>(session.model); const [effort, setEffort] = useState<ReasoningEffort | undefined>(session.effort)
   const [modHeld, setModHeld] = useState(false); const [suggestIdx, setSuggestIdx] = useState(0); const [needModelWarn, setNeedModelWarn] = useState(false)
   const cardRef = useRef<HTMLDivElement | null>(null); const taRef = useRef<HTMLTextAreaElement | null>(null)
+  const attachmentsRef = useRef<ComposerAttachment[]>(attachments)
+  attachmentsRef.current = attachments
+  const pulseTimerRef = useRef<number | undefined>(undefined)
   const bindTextarea = (el: HTMLTextAreaElement | null) => { taRef.current = el; if (externalTaRef) (externalTaRef as MutableRefObject<HTMLTextAreaElement | null>).current = el }
+
+  const triggerChipPulse = useCallback((id: string) => {
+    setPulsingChipId(id)
+    if (pulseTimerRef.current !== undefined) window.clearTimeout(pulseTimerRef.current)
+    pulseTimerRef.current = window.setTimeout(() => setPulsingChipId(null), 900)
+  }, [])
+
+  useEffect(() => () => {
+    if (pulseTimerRef.current !== undefined) window.clearTimeout(pulseTimerRef.current)
+  }, [])
 
   useEffect(() => {
     setPermMode(session.permissionPreset ?? 'default'); setProvider(session.provider ?? activeProvider)
     setModelName(session.model); setEffort(session.effort); setDraft(session.draftPrefill ?? ''); setAttachments([]); setNeedModelWarn(false)
+    setPreviewChipId(null); setPulsingChipId(null)
     if (session.draftPrefill) window.setTimeout(() => taRef.current?.focus(), 0)
   }, [session.id, session.draftPrefill])
   useEffect(() => {
@@ -60,6 +206,20 @@ export function FloatingComposer({
     setDraft(draftOverride.text); if (draftOverride.attachments) setAttachments(draftOverride.attachments)
     onDraftConsumed?.(); window.setTimeout(() => taRef.current?.focus(), 0)
   }, [draftOverride?.nonce])
+  useEffect(() => {
+    if (!incomingAttachment) return
+    const existing = findMatchingAttachment(attachmentsRef.current, incomingAttachment.item)
+    if (existing) {
+      triggerChipPulse(existing.id)
+    } else {
+      setAttachments((prev) => {
+        if (findMatchingAttachment(prev, incomingAttachment.item)) return prev
+        return [...prev, incomingAttachment.item]
+      })
+    }
+    onIncomingAttachmentConsumed?.()
+    window.setTimeout(() => taRef.current?.focus(), 0)
+  }, [incomingAttachment?.nonce, triggerChipPulse])
   useLayoutEffect(() => {
     const el = taRef.current; if (!el) return
     el.style.height = 'auto'; el.style.height = `${Math.min(160, Math.max(44, el.scrollHeight))}px`
@@ -69,7 +229,7 @@ export function FloatingComposer({
     const kd = (e: globalThis.KeyboardEvent) => { if (e.key === 'Meta' || e.key === 'Control') setModHeld(true) }
     const ku = (e: globalThis.KeyboardEvent) => { if (e.key === 'Meta' || e.key === 'Control') setModHeld(false) }
     const bl = () => setModHeld(false)
-    const md = (e: MouseEvent) => { if (cardRef.current && !cardRef.current.contains(e.target as Node)) { setOpenPop(null); setConfirmFull(false) } }
+    const md = (e: MouseEvent) => { if (cardRef.current && !cardRef.current.contains(e.target as Node)) { setOpenPop(null); setConfirmFull(false); setPreviewChipId(null) } }
     window.addEventListener('keydown', kd); window.addEventListener('keyup', ku); window.addEventListener('blur', bl); window.addEventListener('mousedown', md)
     return () => { window.removeEventListener('keydown', kd); window.removeEventListener('keyup', ku); window.removeEventListener('blur', bl); window.removeEventListener('mousedown', md) }
   }, [])
@@ -87,28 +247,39 @@ export function FloatingComposer({
       : workspaceFiles.filter((f) => f.toLowerCase().includes(q)).slice(0, 6).map((f) => ({ id: f, label: `@${f}`, detail: '引用工作区文件', kind: 'file' as const }))
   }, [activeToken, workspaceFiles])
 
+  const effectiveDiffCommentsCount = diffComments ? diffComments.length : diffCommentsCount
   const isRunning = session.status === 'running'
-  const hasContent = draft.trim().length > 0 || attachments.length > 0 || diffCommentsCount > 0
+  const hasSubmittableAttachment =
+    effectiveDiffCommentsCount > 0 ||
+    attachments.some((a) => a.kind === 'paste' || a.kind === 'diff_comments')
+  const hasContent = draft.trim().length > 0 || hasSubmittableAttachment
   const permLabel = PERM_OPTIONS.find((p) => p.mode === permMode)?.label ?? '默认审批'
   const activeMode: 'send' | 'queue' | 'steer' = isRunning ? (modHeld ? 'steer' : 'queue') : 'send'
   const mod = isMacPlatform() ? '⌘' : 'Ctrl+'
 
+  const removeAttachment = (id: string) => {
+    setAttachments((p) => p.filter((x) => x.id !== id))
+    setPreviewChipId((cur) => (cur === id ? null : cur))
+  }
   const applySuggestion = (item: { id: string; label: string; kind: 'cmd' | 'file' }) => {
     if (!activeToken) return
     const start = draft.lastIndexOf(activeToken)
     if (item.kind === 'file') {
       setDraft(draft.slice(0, start).trimEnd())
-      setAttachments((p) => (p.some((a) => a.label === item.id) ? p : [...p, { id: `att-${Date.now()}`, kind: 'file', label: item.id }]))
+      setAttachments((p) => (p.some((a) => a.kind === 'file' && (a.filePath ?? a.label) === item.id) ? p : [...p, { id: `att-${Date.now()}`, kind: 'file', label: item.id, filePath: item.id }]))
     } else setDraft(`${draft.slice(0, start)}${item.label} `)
     setSuggestIdx(0); taRef.current?.focus()
   }
   const submit = (mode: 'send' | 'queue' | 'steer') => {
     const clean = draft.trim()
-    if ((!clean && attachments.length === 0 && diffCommentsCount === 0) || disabled) return
+    if ((!clean && !hasSubmittableAttachment) || disabled) return
     if (noModelConfigured) { setNeedModelWarn(true); return }
-    const merged: ComposerAttachment[] = [...attachments, ...(diffCommentsCount > 0 ? [{ id: `diff-${Date.now()}`, kind: 'diff_comments' as const, label: `Diff 批注 (${diffCommentsCount})`, count: diffCommentsCount }] : [])]
+    const diffAttachment: ComposerAttachment[] = effectiveDiffCommentsCount > 0
+      ? [buildDiffCommentsAttachment(diffComments, effectiveDiffCommentsCount, `diff-${Date.now()}`)]
+      : []
+    const merged: ComposerAttachment[] = [...attachments, ...diffAttachment]
     onSend(clean, mode, { mode, attachments: merged.length ? merged : undefined, permissionPreset: permMode, model: modelName, effort })
-    setDraft(''); setAttachments([]); if (diffCommentsCount > 0) onClearDiffComments?.()
+    setDraft(''); setAttachments([]); setPreviewChipId(null); if (effectiveDiffCommentsCount > 0) onClearDiffComments?.()
   }
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return
@@ -118,16 +289,18 @@ export function FloatingComposer({
       if (e.key === 'Escape') { e.preventDefault(); setDraft((d) => `${d} `); return }
       if (e.key === 'Enter' && !e.shiftKey) { const hit = suggestions[Math.min(suggestIdx, suggestions.length - 1)]; if (hit) { e.preventDefault(); applySuggestion(hit); return } }
     }
-    if (e.key === 'Escape' && openPop) { setOpenPop(null); setConfirmFull(false); return }
+    if (e.key === 'Escape' && (openPop || previewChipId)) { e.preventDefault(); setOpenPop(null); setConfirmFull(false); setPreviewChipId(null); return }
     if (e.key !== 'Enter' || e.shiftKey) return
     e.preventDefault(); submit(isRunning ? (e.metaKey || e.ctrlKey ? 'steer' : 'queue') : 'send')
   }
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const text = e.clipboardData.getData('text/plain')
     if (text.length < 260 && text.split('\n').length < 6) return
-    e.preventDefault(); setAttachments((p) => [...p, { id: `paste-${Date.now()}`, kind: 'paste', label: `粘贴片段 (${text.split('\n').length} 行)`, detail: text.slice(0, 120) }])
+    e.preventDefault()
+    const lineCount = text.split('\n').length
+    setAttachments((p) => [...p, { id: `paste-${Date.now()}`, kind: 'paste', label: `粘贴片段 (${lineCount} 行)`, detail: text.slice(0, 120), content: text }])
   }
-  const togglePop = (pop: 'attach' | 'perm') => { setOpenPop(openPop === pop ? null : pop); setConfirmFull(false) }
+  const togglePop = (pop: 'attach' | 'perm') => { setOpenPop(openPop === pop ? null : pop); setConfirmFull(false); setPreviewChipId(null) }
   const appendTrigger = (sym: string) => { setDraft((d) => `${d}${d && !d.endsWith(' ') ? ' ' : ''}${sym}`); setOpenPop(null); taRef.current?.focus() }
   const placeholder = disabled ? '节点已离线，重连后可继续' : noModelConfigured ? '请先配置模型后再发送消息…' : isRunning ? `继续输入… Enter 排队 · ${mod}Enter Steer` : '输入消息，/ 命令，@ 文件…'
 
@@ -140,10 +313,207 @@ export function FloatingComposer({
         </div>
       )}
       <div className="composer-card" ref={cardRef}>
-        {(attachments.length > 0 || diffCommentsCount > 0) && (
+        {(attachments.length > 0 || effectiveDiffCommentsCount > 0) && (
           <div className="composer-tray" data-testid="composer-tray">
-            {attachments.map((att) => <span key={att.id} className="composer-att-chip mono" title={att.detail ?? att.label}>{att.kind === 'quote' ? <Quote size={11} /> : <FileText size={11} />}<span className="composer-att-label">{att.label}</span><button type="button" className="composer-att-remove" aria-label={`移除 ${att.label}`} onClick={() => setAttachments((p) => p.filter((x) => x.id !== att.id))}><X size={11} /></button></span>)}
-            {diffCommentsCount > 0 && <span className="composer-att-chip diff mono"><FileDiff size={11} /><span className="composer-att-label">Diff 批注 ({diffCommentsCount})</span>{onClearDiffComments && <button type="button" className="composer-att-remove" aria-label="清空 Diff 批注" onClick={onClearDiffComments}><X size={11} /></button>}</span>}
+            {attachments.map((att) => {
+              const isOpen = previewChipId === att.id
+              const isDiff = att.kind === 'diff_snippet' || att.kind === 'diff_comments'
+              const isCode = att.kind === 'file_snippet' || att.kind === 'diff_snippet' || att.kind === 'paste'
+              const meta = formatAttachmentMeta(att)
+              const bodyText = att.content ?? att.detail ?? att.filePath ?? att.label
+              return (
+                <div key={att.id} className="composer-att-anchor">
+                  <span className={`composer-att-chip mono ${isDiff ? 'diff' : ''} ${att.kind === 'quote' ? 'quote' : ''} ${isOpen ? 'open' : ''} ${pulsingChipId === att.id ? 'pulse' : ''}`}>
+                    <button
+                      type="button"
+                      className="composer-att-trigger"
+                      aria-expanded={isOpen}
+                      title={att.detail ?? att.label}
+                      onClick={() => { setOpenPop(null); setPreviewChipId((cur) => (cur === att.id ? null : att.id)) }}
+                    >
+                      <AttachmentKindIcon kind={att.kind} size={11} />
+                      <span className="composer-att-label">{att.label}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="composer-att-remove"
+                      aria-label={`移除 ${att.label}`}
+                      onClick={(e) => { e.stopPropagation(); removeAttachment(att.id) }}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                  {isOpen && (
+                    <div className="composer-att-popover" role="dialog" aria-label={att.label} data-testid="composer-att-popover">
+                      <div className="composer-att-pop-head">
+                        <span className="composer-att-pop-title">
+                          <AttachmentKindIcon kind={att.kind} size={12} />
+                          <span className="composer-att-pop-title-text mono">{att.label}</span>
+                          {meta && <span className="composer-att-pop-meta mono">{meta}</span>}
+                        </span>
+                        <span className="composer-att-pop-actions">
+                          {onJumpToAttachment && canJumpAttachment(att) && (
+                            <button
+                              type="button"
+                              className="composer-att-pop-jump"
+                              data-testid="composer-att-jump"
+                              onClick={() => {
+                                onJumpToAttachment(att)
+                                setPreviewChipId(null)
+                              }}
+                            >
+                              <CornerUpRight size={11} />
+                              <span>跳转</span>
+                            </button>
+                          )}
+                          <button type="button" className="composer-att-pop-remove" onClick={() => removeAttachment(att.id)}>移除</button>
+                        </span>
+                      </div>
+                      {att.kind === 'diff_snippet' && (att.focusText || att.hunkHeader) && (
+                        <div className="composer-att-pop-sub mono">
+                          {att.focusText && (
+                            <span className="composer-att-pop-focus" title={att.focusText}>
+                              焦点: {att.focusText}
+                            </span>
+                          )}
+                          {att.hunkHeader && (
+                            <span className="composer-att-pop-hunk" title={att.hunkHeader}>
+                              {att.hunkHeader}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <div className="composer-att-pop-body">
+                        {att.kind === 'diff_comments' && att.comments && att.comments.length > 0 ? (
+                          <div className="composer-att-pop-comments">
+                            {att.comments.map((c, idx) => (
+                              <div
+                                key={c.id || `${c.filePath}:${c.line}:${idx}`}
+                                className={`composer-att-pop-comment ${onJumpToAttachment ? 'clickable' : ''}`}
+                              >
+                                {onJumpToAttachment ? (
+                                  <button
+                                    type="button"
+                                    className="composer-att-pop-comment-main"
+                                    onClick={() => {
+                                      onJumpToAttachment(att, c)
+                                      setPreviewChipId(null)
+                                    }}
+                                    title={`跳转到 ${formatCommentRange(c)}`}
+                                  >
+                                    <span className="composer-att-pop-comment-loc mono">{formatCommentRange(c)}</span>
+                                    <span className="composer-att-pop-comment-body">{c.body}</span>
+                                  </button>
+                                ) : (
+                                  <div className="composer-att-pop-comment-main">
+                                    <span className="composer-att-pop-comment-loc mono">{formatCommentRange(c)}</span>
+                                    <span className="composer-att-pop-comment-body">{c.body}</span>
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        ) : isCode ? (
+                          <pre className="composer-att-pop-code">{bodyText}</pre>
+                        ) : (
+                          <div className="composer-att-pop-text">{bodyText}</div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+            {effectiveDiffCommentsCount > 0 && (
+              <div className="composer-att-anchor">
+                <span className={`composer-att-chip diff mono ${previewChipId === VIRTUAL_DIFF_CHIP_ID ? 'open' : ''}`}>
+                  <button
+                    type="button"
+                    className="composer-att-trigger"
+                    aria-expanded={previewChipId === VIRTUAL_DIFF_CHIP_ID}
+                    onClick={() => { setOpenPop(null); setPreviewChipId((cur) => (cur === VIRTUAL_DIFF_CHIP_ID ? null : VIRTUAL_DIFF_CHIP_ID)) }}
+                  >
+                    <FileDiff size={11} className="composer-att-icon" />
+                    <span className="composer-att-label">Diff 批注 ({effectiveDiffCommentsCount})</span>
+                  </button>
+                  {onClearDiffComments && (
+                    <button
+                      type="button"
+                      className="composer-att-remove"
+                      aria-label="清空 Diff 批注"
+                      onClick={(e) => { e.stopPropagation(); setPreviewChipId((cur) => (cur === VIRTUAL_DIFF_CHIP_ID ? null : cur)); onClearDiffComments() }}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </span>
+                {previewChipId === VIRTUAL_DIFF_CHIP_ID && (
+                  <div className="composer-att-popover" role="dialog" aria-label="Diff 批注预览" data-testid="composer-att-popover">
+                    <div className="composer-att-pop-head">
+                      <span className="composer-att-pop-title">
+                        <FileDiff size={12} className="composer-att-icon" />
+                        <span className="composer-att-pop-title-text">Diff 批注 ({effectiveDiffCommentsCount})</span>
+                      </span>
+                      {onClearDiffComments && (
+                        <button
+                          type="button"
+                          className="composer-att-pop-remove"
+                          onClick={() => { setPreviewChipId(null); onClearDiffComments() }}
+                        >
+                          移除
+                        </button>
+                      )}
+                    </div>
+                    <div className="composer-att-pop-body">
+                      {diffComments && diffComments.length > 0 ? (
+                        <div className="composer-att-pop-comments">
+                          {diffComments.map((c) => (
+                              <div key={c.id} className={`composer-att-pop-comment ${onJumpToAttachment ? 'clickable' : ''}`}>
+                                {onJumpToAttachment ? (
+                                  <button
+                                    type="button"
+                                    className="composer-att-pop-comment-main"
+                                    onClick={() => {
+                                      const virtualAtt = buildDiffCommentsAttachment(diffComments, effectiveDiffCommentsCount, VIRTUAL_DIFF_CHIP_ID)
+                                      onJumpToAttachment(virtualAtt, toDiffCommentPayload(c))
+                                      setPreviewChipId(null)
+                                    }}
+                                    title={`跳转到 ${formatCommentRange(c)}`}
+                                  >
+                                    <span className="composer-att-pop-comment-loc mono">{formatCommentRange(c)}</span>
+                                    <span className="composer-att-pop-comment-body">{c.body}</span>
+                                  </button>
+                                ) : (
+                                  <div className="composer-att-pop-comment-main">
+                                    <span className="composer-att-pop-comment-loc mono">{formatCommentRange(c)}</span>
+                                    <span className="composer-att-pop-comment-body">{c.body}</span>
+                                  </div>
+                                )}
+                                {onRemoveDiffComment && (
+                                  <button
+                                    type="button"
+                                    className="composer-att-remove composer-att-pop-comment-del"
+                                    aria-label={`移除 ${formatCommentRange(c)} 批注`}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      if (diffComments.length <= 1) setPreviewChipId(null)
+                                      onRemoveDiffComment(c.id)
+                                    }}
+                                  >
+                                    <X size={11} />
+                                  </button>
+                                )}
+                              </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="composer-att-pop-text">共 {effectiveDiffCommentsCount} 条 Diff 行内批注将在发送时附带。</div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
         <div className="composer-editor-anchor">
@@ -162,7 +532,21 @@ export function FloatingComposer({
               {openPop === 'attach' && (
                 <div className="popover-menu">
                   <button type="button" className="popover-item" onClick={() => appendTrigger('@')}><span className="composer-inline"><Paperclip size={13} /> 引用工作区文件</span><span className="kbd mono">@</span></button>
-                  <button type="button" className="popover-item" onClick={() => { setAttachments((p) => [...p, { id: `q-${Date.now()}`, kind: 'quote', label: `上下文引用 · ${session.branch}` }]); setOpenPop(null) }}><span className="composer-inline"><Quote size={13} /> 引用当前分支</span></button>
+                  <button type="button" className="popover-item" onClick={() => {
+                    const branchNote = `当前分支: ${session.branch}`
+                    const nextAtt: ComposerAttachment = {
+                      id: `q-${Date.now()}`,
+                      kind: 'quote',
+                      label: `上下文引用 · ${session.branch}`,
+                      detail: branchNote,
+                      content: branchNote,
+                    }
+                    const existing = findMatchingAttachment(attachmentsRef.current, nextAtt)
+                    if (existing) triggerChipPulse(existing.id)
+                    else setAttachments((p) => [...p, nextAtt])
+                    setOpenPop(null)
+                    taRef.current?.focus()
+                  }}><span className="composer-inline"><Quote size={13} /> 引用当前分支</span></button>
                   <button type="button" className="popover-item" onClick={() => appendTrigger('/')}><span>插入命令</span><span className="kbd mono">/</span></button>
                 </div>
               )}

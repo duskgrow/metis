@@ -1,3 +1,4 @@
+import { serializePromptWithAttachments } from './context-serialization'
 import { formatClockTime } from './dsh-normalizers'
 import { safeInvoke, type ElectronDesktopApi, type ElectronIpcResult } from './electron-ipc-types'
 import { formatUserError } from './error-messages'
@@ -175,7 +176,9 @@ export function createElectronSessionActions(deps: ElectronSessionActionDeps): E
         emit()
         return
       }
-      const req = { nodeId, sessionId, text: content, attachments: opts?.attachments }
+      const attachments = opts?.attachments && opts.attachments.length > 0 ? structuredClone(opts.attachments) : undefined
+      const serializedText = serializePromptWithAttachments(content, attachments)
+      const req = { nodeId, sessionId, text: serializedText, attachments: undefined }
       const mode = opts?.mode ?? 'send'
       const res = await safeInvoke(() =>
         mode === 'steer' ? api.chat?.steer(req) : mode === 'queue' ? api.chat?.queue(req) : api.chat?.send(req),
@@ -186,7 +189,16 @@ export function createElectronSessionActions(deps: ElectronSessionActionDeps): E
         return
       }
       const list = state.messagesBySession[sessionId] ?? []
-      list.push({ id: `u-${Date.now()}`, seq: nextSeqFor(list), role: 'user', content, timestamp: formatClockTime(Date.now()), createdAt: Date.now(), mode })
+      list.push({
+        id: `u-${Date.now()}`,
+        seq: nextSeqFor(list),
+        role: 'user',
+        content,
+        ...(attachments ? { attachments } : {}),
+        timestamp: formatClockTime(Date.now()),
+        createdAt: Date.now(),
+        mode,
+      })
       state.messagesBySession[sessionId] = list
       if (session && !session.archived) session.status = 'running'
       emit()

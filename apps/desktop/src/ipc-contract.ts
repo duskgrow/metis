@@ -143,7 +143,15 @@ export interface ModelsSelectRequest extends NodeScopedRequest { readonly sessio
 export interface CredentialsDescribeRequest extends NodeScopedRequest { readonly refs: readonly string[] }
 export interface CredentialsSetRequest extends NodeScopedRequest { readonly ref: string; readonly value: string }
 export interface CredentialsUnsetRequest extends NodeScopedRequest { readonly ref: string }
-export interface WorkspaceDiffRequest extends NodeScopedRequest { readonly sessionId?: string; readonly path?: string }
+export interface WorkspaceDiffRequest extends NodeScopedRequest {
+  readonly sessionId?: string
+  readonly path?: string
+  readonly oldPath?: string
+  readonly seq?: number
+  readonly mode?: 'working-tree' | 'turn'
+  readonly summaryOnly?: boolean
+  readonly fileIndex?: number
+}
 export interface WorkspaceFilesRequest extends NodeScopedRequest { readonly sessionId?: string; readonly dir?: string }
 export interface WorkspaceReadFileRequest extends NodeScopedRequest { readonly sessionId?: string; readonly path: string }
 export interface TerminalOpenRequest extends NodeScopedRequest { readonly sessionId?: string; readonly cwd?: string; readonly cols?: number; readonly rows?: number; readonly shellPath?: string; readonly title?: string }

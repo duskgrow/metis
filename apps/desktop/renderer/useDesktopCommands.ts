@@ -168,8 +168,23 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
       { id: 'approval.next', title: '跳转到下一个待处理', category: '审批', defaultBindings: ['mod+shift+a'], inputSafe: true, run: () => ref.current.focusNextAttention() },
       { id: 'input.cycle-effort', title: '切换推理强度', category: '输入', defaultBindings: ['mod+shift+e'], inputSafe: true, run: () => cycleActiveEffort(ref.current.snapshot, ref.current.activeSession, ref.current.bridge) },
       {
-        id: 'session.stop', title: '中断当前运行', category: '会话', defaultBindings: ['mod+.'], inputSafe: true,
-        run: () => { const s = ref.current; if (s.activeSession?.status === 'running') void s.bridge.stopSession(s.activeSession.id) },
+        id: 'input.quote-selection',
+        title: '引用选中内容 / 中断当前运行',
+        category: '输入',
+        defaultBindings: ['mod+.'],
+        inputSafe: true,
+        regions: ['stream', 'inspector'],
+        run: () => {
+          const quoteEvent = new CustomEvent('metis:quote-selection', { cancelable: true })
+          window.dispatchEvent(quoteEvent)
+          if (quoteEvent.defaultPrevented) return
+          const s = ref.current
+          if (s.activeSession?.status === 'running') {
+            void s.bridge.stopSession(s.activeSession.id)
+            return
+          }
+          focusComposer()
+        },
       },
       { id: 'input.focus-composer', title: '聚焦输入框', category: '输入', defaultBindings: ['i'], when: (ctx) => !ctx.hasOverlay && !ctx.isTextInput, regions: ['stream', 'composer'], run: focusComposer },
       { id: 'chord.sessions', title: '前往会话视图', category: '导航', defaultBindings: ['g s'], when: (ctx) => !ctx.hasOverlay, run: () => { ref.current.setPrimaryTab('sessions'); ref.current.kb.focusRegion('stream') } },

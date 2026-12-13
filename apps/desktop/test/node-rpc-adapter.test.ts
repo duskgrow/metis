@@ -150,10 +150,21 @@ test('dispatches real DSH 0.2.2-rc.5 RPCs, streams, HTTP diff/markdown, and erro
   assert.deepEqual(await adapter.call('local-private', 'mcp:status', { nodeId: 'local-private' }), { ok: true, data: [{ name: 'github', configured: true, status: { state: 'ready' } }] })
   assert.equal(mcpStream.isDisposed(), true)
   assert.deepEqual(await adapter.call('local-private', 'workspace:files', { nodeId: 'local-private', sessionId: 's1', dir: '.' }), { ok: true, data: { service: 'workspaceFiles', method: 'list', args: ['s1', '.'] } })
-  assert.deepEqual(await adapter.call('local-private', 'workspace:diff', { nodeId: 'local-private', sessionId: 's1' }), { ok: true, data: { files: [] } })
-  const diffRes = await adapter.call<{ files: Array<{ diff?: unknown }> }>('local-private', 'workspace:diff', { nodeId: 'local-private', sessionId: 's1', seq: 4 })
+  assert.deepEqual(await adapter.call('local-private', 'workspace:diff', { nodeId: 'local-private', sessionId: 's1' }), { ok: true, data: { scope: 'working-tree', isGitRepo: false, total: 0, added: 0, deleted: 0, files: [] } })
+  const diffRes = await adapter.call<{ scope: string; turnSeq: number; files: Array<{ diff?: unknown }> }>('local-private', 'workspace:diff', { nodeId: 'local-private', sessionId: 's1', seq: 4 })
   assert.equal(diffRes.ok, true)
-  if (diffRes.ok) assert.ok(diffRes.data.files[0]?.diff)
+  if (diffRes.ok) {
+    assert.equal(diffRes.data.scope, 'turn')
+    assert.equal(diffRes.data.turnSeq, 4)
+    assert.ok(diffRes.data.files[0]?.diff)
+  }
+  const turnDiffRes = await adapter.call<{ scope: string; turnSeq: number; files: Array<{ diff?: unknown }> }>('local-private', 'workspace:diff', { nodeId: 'local-private', sessionId: 's1', mode: 'turn', seq: 4 })
+  assert.equal(turnDiffRes.ok, true)
+  if (turnDiffRes.ok) {
+    assert.equal(turnDiffRes.data.scope, 'turn')
+    assert.equal(turnDiffRes.data.turnSeq, 4)
+    assert.ok(turnDiffRes.data.files[0]?.diff)
+  }
   assert.deepEqual(await adapter.call('local-private', 'sessions:archive', { nodeId: 'local-private', sessionId: 'busy' }), { ok: false, error: 'Session is active', code: 'workspace/session-active' })
   assert.deepEqual(await adapter.call('hub:sleeping', 'sessions:list', { nodeId: 'hub:sleeping' }), { ok: false, error: 'Node hub:sleeping is offline', code: 'NODE_OFFLINE' })
   await adapter.dispose()
@@ -222,4 +233,150 @@ test('handles session follow, bidirectional terminal PTY, waterfalls, and clean 
   assert.equal(termStream.isDisposed(), true); assert.ok(invoked.some((c) => c.service === 'terminal' && c.method === 'close'))
   await adapter.dispose()
   assert.equal(fakePool.isDisposed(), true); assert.equal(followStreams[1]!.isDisposed(), true)
+})
+
+test('workspace:diff supports summaryOnly (1 RTT in turn mode), single-file fileIndex/path fetch, and working-tree query forwarding', async () => {
+  const fetchedUrls: string[] = []
+  const fakePool = createFakePool((cfg) => createFakeHandle(cfg.nodeId, {
+    invoke: (service, method) => {
+      if (service === 'session' && method === 'list') {
+        return { items: [{ sessionId: 's1', cwd: '/srv/repo' }] }
+      }
+      return {}
+    },
+    fetchJson: (path) => {
+      fetchedUrls.push(path)
+      if (path.startsWith('/api/changes.summary?sessionId=s1&seq=8')) {
+        return {
+          turn: 3,
+          total: 3,
+          added: 12,
+          deleted: 4,
+          files: [
+            { path: 'src/a.ts', display: 'src/a.ts', added: 5, deleted: 1 },
+            { path: 'src/b.ts', display: 'src/b.ts', added: 4, deleted: 2 },
+            { path: 'src/c.ts', display: 'src/c.ts', added: 3, deleted: 1 },
+          ],
+        }
+      }
+      if (path === '/api/changes.diff?sessionId=s1&seq=8&index=0') {
+        return { kind: 'text', hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: ['+a'] }] }
+      }
+      if (path === '/api/changes.diff?sessionId=s1&seq=8&index=1') {
+        return { kind: 'text', hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: ['+b'] }] }
+      }
+      if (path === '/api/changes.diff?sessionId=s1&seq=8&index=2') {
+        return { kind: 'text', hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: ['+c'] }] }
+      }
+      if (path.startsWith('/api/metis/workspace-diff?')) {
+        return { scope: 'working-tree', isGitRepo: true, total: 1, added: 1, deleted: 0, files: [] }
+      }
+      throw new Error(`HTTP 404 Not Found: ${path}`)
+    },
+  }))
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => 'dsh_sid=local',
+    nextId: () => 'id-1',
+  })
+
+  // 1. Turn summaryOnly: strictly 1 RTT (/api/changes.summary only, zero /api/changes.diff)
+  fetchedUrls.length = 0
+  const summaryRes = await adapter.call<{
+    scope: string
+    turnSeq: number
+    files: Array<{ path: string; fileIndex?: number; hunksLoaded?: boolean; diff?: unknown }>
+  }>('local-private', 'workspace:diff', {
+    nodeId: 'local-private',
+    sessionId: 's1',
+    mode: 'turn',
+    seq: 8,
+    summaryOnly: true,
+  })
+  assert.equal(summaryRes.ok, true)
+  assert.deepEqual(fetchedUrls, ['/api/changes.summary?sessionId=s1&seq=8'])
+  if (summaryRes.ok) {
+    assert.equal(summaryRes.data.scope, 'turn')
+    assert.equal(summaryRes.data.files.length, 3)
+    assert.deepEqual(
+      summaryRes.data.files.map((f) => ({ path: f.path, fileIndex: f.fileIndex, hunksLoaded: f.hunksLoaded, hasDiff: Boolean(f.diff) })),
+      [
+        { path: 'src/a.ts', fileIndex: 0, hunksLoaded: false, hasDiff: false },
+        { path: 'src/b.ts', fileIndex: 1, hunksLoaded: false, hasDiff: false },
+        { path: 'src/c.ts', fileIndex: 2, hunksLoaded: false, hasDiff: false },
+      ],
+    )
+  }
+
+  // 2. Turn single-file fetch by fileIndex: only fetches index=1
+  fetchedUrls.length = 0
+  const byIdxRes = await adapter.call<{
+    files: Array<{ path: string; fileIndex?: number; hunksLoaded?: boolean; diff?: unknown }>
+  }>('local-private', 'workspace:diff', {
+    nodeId: 'local-private',
+    sessionId: 's1',
+    mode: 'turn',
+    seq: 8,
+    fileIndex: 1,
+  })
+  assert.equal(byIdxRes.ok, true)
+  assert.deepEqual(fetchedUrls, [
+    '/api/changes.summary?sessionId=s1&seq=8',
+    '/api/changes.diff?sessionId=s1&seq=8&index=1',
+  ])
+  if (byIdxRes.ok) {
+    assert.equal(byIdxRes.data.files.length, 1)
+    assert.equal(byIdxRes.data.files[0]?.path, 'src/b.ts')
+    assert.equal(byIdxRes.data.files[0]?.fileIndex, 1)
+    assert.equal(byIdxRes.data.files[0]?.hunksLoaded, true)
+    assert.ok(byIdxRes.data.files[0]?.diff)
+  }
+
+  // 3. Turn single-file fetch by path filter: only fetches index=2
+  fetchedUrls.length = 0
+  const byPathRes = await adapter.call<{
+    files: Array<{ path: string; fileIndex?: number; hunksLoaded?: boolean; diff?: unknown }>
+  }>('local-private', 'workspace:diff', {
+    nodeId: 'local-private',
+    sessionId: 's1',
+    mode: 'turn',
+    seq: 8,
+    path: 'src/c.ts',
+  })
+  assert.equal(byPathRes.ok, true)
+  assert.deepEqual(fetchedUrls, [
+    '/api/changes.summary?sessionId=s1&seq=8',
+    '/api/changes.diff?sessionId=s1&seq=8&index=2',
+  ])
+  if (byPathRes.ok) {
+    assert.equal(byPathRes.data.files.length, 1)
+    assert.equal(byPathRes.data.files[0]?.path, 'src/c.ts')
+    assert.equal(byPathRes.data.files[0]?.fileIndex, 2)
+    assert.equal(byPathRes.data.files[0]?.hunksLoaded, true)
+    assert.ok(byPathRes.data.files[0]?.diff)
+  }
+
+  // 4. Working-tree mode forwards summary=1, path, and oldPath query params
+  fetchedUrls.length = 0
+  await adapter.call('local-private', 'workspace:diff', {
+    nodeId: 'local-private',
+    sessionId: 's1',
+    mode: 'working-tree',
+    summaryOnly: true,
+  })
+  assert.equal(fetchedUrls[0], '/api/metis/workspace-diff?cwd=%2Fsrv%2Frepo&summary=1')
+
+  fetchedUrls.length = 0
+  await adapter.call('local-private', 'workspace:diff', {
+    nodeId: 'local-private',
+    sessionId: 's1',
+    mode: 'working-tree',
+    path: 'src/new.ts',
+    oldPath: 'src/old.ts',
+  })
+  assert.equal(fetchedUrls[0], '/api/metis/workspace-diff?cwd=%2Fsrv%2Frepo&path=src%2Fnew.ts&oldPath=src%2Fold.ts')
+
+  await adapter.dispose()
 })

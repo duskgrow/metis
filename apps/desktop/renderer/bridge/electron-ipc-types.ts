@@ -66,6 +66,17 @@ export interface ElectronHostMutationResult {
   readonly snapshot: CoordinatorSnapshot
 }
 
+export interface WorkspaceDiffRequest {
+  readonly nodeId: string
+  readonly sessionId?: string
+  readonly path?: string
+  readonly oldPath?: string
+  readonly seq?: number
+  readonly mode?: 'working-tree' | 'turn'
+  readonly summaryOnly?: boolean
+  readonly fileIndex?: number
+}
+
 type RpcRes<T = unknown> = Promise<ElectronIpcResult<T>>
 
 export interface ElectronDesktopApi {
@@ -144,7 +155,7 @@ export interface ElectronDesktopApi {
   readonly permissions?: { catalog(req: { nodeId: string }): RpcRes }
   readonly mcp?: { status(req: { nodeId: string }): RpcRes }
   readonly workspace?: {
-    diff(req: { nodeId: string; sessionId?: string; path?: string }): RpcRes
+    diff(req: WorkspaceDiffRequest): RpcRes
     files(req: { nodeId: string; sessionId?: string; dir?: string }): RpcRes
     readFile(req: { nodeId: string; sessionId?: string; path: string }): RpcRes
   }

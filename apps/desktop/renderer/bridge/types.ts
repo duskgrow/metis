@@ -16,14 +16,16 @@ import type {
   PendingQuestion,
   SendMessageOptions,
   SessionTelemetry,
+  TurnChangeAnnouncement,
   WorkItemPreview,
 } from './types-session'
 import type {
-  DiffFileEntry,
   DirectNodeConfig,
   HubConfigPatch,
   SettingsNamespaceSchema as BaseSettingsNamespaceSchema,
   TerminalTab,
+  WorkspaceDiffResult,
+  WorkspaceDiffScope,
   WorkspaceFileNode,
 } from './types-workspace'
 
@@ -48,6 +50,7 @@ export type {
   AuditReceipt,
   ComposerAttachment,
   ComposerAttachmentKind,
+  DiffCommentPayload,
   ForkSessionOptions,
   MessageItem,
   PendingApproval,
@@ -56,6 +59,7 @@ export type {
   SessionTelemetry,
   ToolCallItem,
   ToolTrace,
+  TurnChangeAnnouncement,
   TurnDeliverable,
   WorkItemPreview,
 } from './types-session'
@@ -71,6 +75,8 @@ export type {
   SchemaFieldType,
   SchemaSelectOption,
   TerminalTab,
+  WorkspaceDiffResult,
+  WorkspaceDiffScope,
   WorkspaceFileNode,
 } from './types-workspace'
 
@@ -134,6 +140,7 @@ export interface SessionItem {
   permissionPreset?: PermissionMode
   effort?: ReasoningEffort
   queuedCount?: number
+  turnChanges?: TurnChangeAnnouncement[]
 }
 
 export interface DesktopSnapshot {
@@ -232,7 +239,19 @@ export interface RendererBridge {
   unhideHost(hostId: string): Promise<void>
   removeHost(hostId: string): Promise<void>
   dismissError(): void
-  getWorkspaceDiff(nodeId: string, workspaceId: string): Promise<DiffFileEntry[]>
+  getWorkspaceDiff(
+    nodeId: string,
+    workspaceId?: string,
+    opts?: {
+      sessionId?: string
+      seq?: number
+      mode?: WorkspaceDiffScope
+      path?: string
+      oldPath?: string
+      summaryOnly?: boolean
+      fileIndex?: number
+    },
+  ): Promise<WorkspaceDiffResult>
   getWorkspaceFiles(nodeId: string, dir?: string, sessionId?: string): Promise<WorkspaceFileNode[]>
   readWorkspaceFile(nodeId: string, path: string, sessionId?: string): Promise<string | null>
   reconnectHost(hostId: string): Promise<void>

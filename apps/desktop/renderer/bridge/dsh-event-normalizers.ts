@@ -1,8 +1,18 @@
+import { parseSerializedPromptContext } from './context-serialization'
 import { formatClockTime } from './dsh-normalizers'
 import { applyRequestContextToTelemetry, applyUsageToTelemetry, extractReasoningDelta, extractSessionError, extractStreamDelta, extractTurnEndError, normalizeApprovalPayload, normalizeQuestionPayload } from './dsh-telemetry'
 import { mapHostStatus, type CoordinatorNode, type CoordinatorSnapshot } from './electron-ipc-types'
 import { formatUserError } from './error-messages'
-import type { AssistantBlock, HostLifecycleState, HostNode, MessageItem, SessionTelemetry, SystemContextNote, ToolCallItem } from './types'
+import type {
+  AssistantBlock,
+  HostLifecycleState,
+  HostNode,
+  MessageItem,
+  SessionTelemetry,
+  SystemContextNote,
+  ToolCallItem,
+  TurnChangeAnnouncement,
+} from './types'
 
 export { extractReasoningDelta, extractSessionError, extractStreamDelta, extractTurnEndError, normalizeApprovalPayload, normalizeQuestionPayload }
 
@@ -289,6 +299,8 @@ export function mergeAssistantMessageIntoList(list: MessageItem[], msg: MessageI
       startedAt: last.startedAt ?? msg.startedAt,
       elapsedMs: msg.elapsedMs ?? last.elapsedMs,
       streaming: msg.streaming ?? false,
+      ...(msg.turnChangesSeq !== undefined ? { turnChangesSeq: msg.turnChangesSeq } : {}),
+      ...(msg.turnNumber !== undefined ? { turnNumber: msg.turnNumber } : {}),
       ...(allTools.length > 0 ? { tools: allTools.map((t) => ({ ...t })), toolCalls: allTools.map((t) => ({ ...t })) } : {}),
     }
     return
@@ -329,11 +341,55 @@ export function normalizeWireEventMessage(entry: unknown, fallbackSeq: number): 
   const seq = num(ev.seq) ?? num(entry.seq) ?? fallbackSeq, id = str(msgObj.id) ?? str(ev.id) ?? str(entry.id) ?? `msg-${seq}`
   const rawTime = ev.time ?? entry.time ?? entry.timestamp ?? ev.timestamp ?? data.timestamp ?? msgObj.timestamp
   const createdAt = typeof rawTime === 'number' && Number.isFinite(rawTime) ? rawTime : undefined, timestamp = formatClockTime(rawTime) || ''
-  if (role === 'user') { const sysNote = buildSystemContextNote(data, msgObj, text); if (sysNote) return { id, seq, role: 'assistant', content: '', systemContext: sysNote, timestamp, ...(createdAt ? { createdAt } : {}) } }
+  if (role === 'user') {
+    const sysNote = buildSystemContextNote(data, msgObj, text)
+    if (sysNote) return { id, seq, role: 'assistant', content: '', systemContext: sysNote, timestamp, ...(createdAt ? { createdAt } : {}) }
+    const parsed = parseSerializedPromptContext(text)
+    return {
+      id,
+      seq,
+      role: 'user',
+      content: parsed.text,
+      ...(parsed.attachments.length > 0 ? { attachments: parsed.attachments } : {}),
+      timestamp,
+      ...(createdAt ? { createdAt } : {}),
+    }
+  }
   return {
     id, seq, role, content: text, ...(thinking ? { thinking } : {}), ...(role === 'assistant' && blocks.length > 0 ? { blocks } : {}),
     timestamp, ...(createdAt ? { createdAt } : {}), ...(tools.length > 0 ? { tools, toolCalls: tools.map((t) => ({ ...t })) } : {}),
   }
+}
+
+export function stampTurnChangesOnAssistant(list: MessageItem[], seq: number, turn: number): boolean {
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const m = list[i]
+    if (m && m.role === 'assistant' && !m.receipt && !m.systemContext) {
+      m.turnChangesSeq = seq
+      m.turnNumber = turn
+      return true
+    }
+  }
+  return false
+}
+
+export function extractTurnChanges(rawEvents: readonly unknown[]): TurnChangeAnnouncement[] {
+  const byTurn = new Map<number, number>()
+  for (const item of rawEvents) {
+    const ev = unwrapEvent(item)
+    if (!ev) continue
+    const kind = str(ev.type) ?? str(ev.kind) ?? ''
+    if (kind !== 'workspace/changes') continue
+    const data = isRec(ev.data) ? ev.data : ev
+    const seq = num(ev.seq) ?? (isRec(item) ? num(item.seq) : undefined) ?? num(data.seq)
+    const turn = num(data.turn) ?? num(ev.turn)
+    if (seq === undefined || turn === undefined) continue
+    const prev = byTurn.get(turn)
+    if (prev === undefined || seq >= prev) byTurn.set(turn, seq)
+  }
+  return [...byTurn.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([turn, seq]) => ({ seq, turn }))
 }
 
 export function normalizeChatHistory(raw: unknown, telemetry?: SessionTelemetry): MessageItem[] {
@@ -345,6 +401,16 @@ export function normalizeChatHistory(raw: unknown, telemetry?: SessionTelemetry)
     const ev = unwrapEvent(item), kind = ev ? (str(ev.type) ?? str(ev.kind) ?? '') : ''
     if (kind === 'turn/start') { turnStart = num(ev?.time); continue }
     if (kind === 'request/context' && telemetry && ev) { applyRequestContextToTelemetry(telemetry, ev.data ?? ev); continue }
+    if (kind === 'workspace/changes' && ev) {
+      const data = isRec(ev.data) ? ev.data : ev
+      const evSeq = num(ev.seq) ?? (isRec(item) ? num(item.seq) : undefined) ?? num(data.seq)
+      const turn = num(data.turn) ?? num(ev.turn)
+      if (evSeq !== undefined && turn !== undefined) {
+        stampTurnChangesOnAssistant(out, evSeq, turn)
+        seq = Math.max(seq + 1, evSeq + 1)
+      }
+      continue
+    }
     if (applyToolResultToMessages(out, item)) continue
     if (kind === 'turn/end') {
       const endTime = num(ev?.time)
