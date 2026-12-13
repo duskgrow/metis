@@ -4,6 +4,7 @@ import { useMetisBridge } from '../bridge/context'
 import { formatUserError } from '../bridge/error-messages'
 import type { ConfigurableProviderInfo, DesktopSnapshot, ModelCatalogEntry } from '../bridge/types'
 import { CustomProviderForm } from './CustomProviderForm'
+import { ExternalEnginesSection } from './ExternalEnginesSection'
 
 export interface ModelSettingsTabProps {
   snapshot: DesktopSnapshot
@@ -212,6 +213,10 @@ export function ModelSettingsTab({ snapshot, nodeId, onChangeNodeId, initialProv
           </div>
         )}
       </section>
+      <ExternalEnginesSection
+        nodeId={nodeId}
+        onOpenGoogleApiKey={() => setExpandedKey('google')}
+      />
     </>
   )
 }

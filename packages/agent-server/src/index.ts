@@ -8,6 +8,18 @@ import {
   type NodeRegisterPayload,
 } from '@metis/protocol'
 import { DSH_TARGET_VERSION } from '@metis/dsh-adapter'
+import {
+  ACP_ROUTES,
+  MetisAcpService,
+  createAcpFetchHandler,
+  type AcpEngineSummary,
+  type AcpEnginesConfigFile,
+  type AcpPendingPermissionView,
+  type AcpSessionEventEnvelope,
+  type AcpSessionSummary,
+  type MetisAcpServiceOptions,
+  type StoredCustomDriver,
+} from './acp-service.js'
 import { createAuthExchangeHandler } from './auth-exchange.js'
 import {
   WORKSPACE_DIFF_PATH,
@@ -21,6 +33,18 @@ import {
 } from './workspace-git-diff.js'
 
 export { AuthorizedDeviceStore } from '@metis/protocol'
+export {
+  ACP_ROUTES,
+  MetisAcpService,
+  createAcpFetchHandler,
+  type AcpEngineSummary,
+  type AcpEnginesConfigFile,
+  type AcpPendingPermissionView,
+  type AcpSessionEventEnvelope,
+  type AcpSessionSummary,
+  type MetisAcpServiceOptions,
+  type StoredCustomDriver,
+}
 export { createAuthExchangeHandler } from './auth-exchange.js'
 export {
   WORKSPACE_DIFF_PATH,
@@ -100,6 +124,80 @@ export function apply(ctx: Record<string, any>, config: MetisServerConfig = {}):
       handler: exchangeHandler,
     }),
   )
+
+  const acpService = new MetisAcpService({
+    configFile: join(metisHome, 'acp-engines.json'),
+  })
+  const acpFetchHandler = createAcpFetchHandler(acpService)
+
+  const acpRouteDefs: ReadonlyArray<{ readonly path: string; readonly methods: readonly string[] }> = [
+    { path: ACP_ROUTES.engines, methods: ['GET'] },
+    { path: ACP_ROUTES.engineConnect, methods: ['POST'] },
+    { path: ACP_ROUTES.engineDisconnect, methods: ['POST'] },
+    { path: ACP_ROUTES.engineCustom, methods: ['POST'] },
+    { path: ACP_ROUTES.quota, methods: ['GET'] },
+    { path: ACP_ROUTES.sessions, methods: ['GET', 'POST'] },
+    { path: ACP_ROUTES.sessionEvents, methods: ['GET'] },
+    { path: ACP_ROUTES.sessionPrompt, methods: ['POST'] },
+    { path: ACP_ROUTES.sessionConfig, methods: ['POST'] },
+    { path: ACP_ROUTES.sessionCancel, methods: ['POST'] },
+    { path: ACP_ROUTES.sessionPermission, methods: ['POST'] },
+    { path: ACP_ROUTES.sessionClose, methods: ['POST'] },
+  ]
+
+  if (typeof ctx.connection?.fetch?.register === 'function') {
+    for (const def of acpRouteDefs) {
+      ctx.connection.fetch.register({
+        path: def.path,
+        methods: [...def.methods],
+        requestBody: 'buffered',
+        fetch: acpFetchHandler,
+      })
+    }
+  } else if (typeof ctx.connection?.admit === 'function' && typeof ctx.webServer?.register === 'function') {
+    for (const def of acpRouteDefs) {
+      ctx.effect?.(() =>
+        ctx.webServer.register({
+          kind: 'exact',
+          path: def.path,
+          handler: async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+            const admission = ctx.connection.admit(req)
+            if ('rejection' in admission) {
+              res.writeHead(admission.rejection, { 'cache-control': 'no-store' })
+              res.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden')
+              return
+            }
+            if (admission.peer?.principal?.kind !== 'owner') {
+              res.writeHead(403, { 'cache-control': 'no-store' })
+              res.end('forbidden')
+              return
+            }
+            const chunks: Buffer[] = []
+            for await (const chunk of req) {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+            }
+            const method = (req.method ?? 'GET').toUpperCase()
+            const body = method === 'GET' || method === 'HEAD' ? undefined : Buffer.concat(chunks)
+            const request = new Request(new URL(req.url ?? def.path, 'http://127.0.0.1'), {
+              method,
+              ...(body && body.length > 0 ? { body, headers: { 'content-type': 'application/json' } } : {}),
+            })
+            const response = await acpFetchHandler(request)
+            const headers: Record<string, string> = {}
+            response.headers.forEach((value, key) => {
+              headers[key] = value
+            })
+            res.writeHead(response.status, headers)
+            res.end(await response.text())
+          },
+        }),
+      )
+    }
+  }
+
+  ctx.effect?.(() => () => {
+    void acpService.dispose()
+  })
 
   const workspaceDiffFetchHandler = createWorkspaceDiffFetchHandler()
   if (typeof ctx.connection?.fetch?.register === 'function') {

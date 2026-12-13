@@ -1,6 +1,7 @@
 import { normalizeChatHistory, normalizeHostNodes } from './dsh-event-normalizers'
 import type { NormalizedWorkspaceData } from './dsh-normalizers'
 import { createElectronExtraActions } from './electron-actions'
+import { createAcpSessionPoller, isAcpSessionId } from './electron-acp'
 import {
   applyPublicConfig,
   buildInitialLiveSnapshot,
@@ -44,7 +45,18 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     state.sessions.find((s) => s.id === sessionId)?.hostId
     ?? state.hosts.find((h) => h.status === 'online' && h.lifecycle !== 'hidden')?.id
 
+  const acpPoller = createAcpSessionPoller({ api, state, emit })
+
   const followActive = async (nodeId: string, sessionId: string): Promise<void> => {
+    if (isAcpSessionId(sessionId)) {
+      const target = state.sessions.find((s) => s.id === sessionId)
+      if (target?.status === 'running' || target?.status === 'approval') {
+        acpPoller.startPolling(nodeId, sessionId)
+      } else {
+        await acpPoller.pollOnce(nodeId, sessionId)
+      }
+      return
+    }
     if (followed && (followed.nodeId !== nodeId || followed.sessionId !== sessionId)) {
       const prev = followed
       followed = null
@@ -143,7 +155,7 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     api, state, emit, recordError, applyCoordinator, hydrateAndSync, refreshLiveState,
   })
   const sessionActions = createElectronSessionActions({
-    api, state, emit, recordError, nodeIdFor, resolveWorkspaceId, followActive, hydrateAndSync,
+    api, state, emit, recordError, nodeIdFor, resolveWorkspaceId, followActive, hydrateAndSync, acpPoller,
   })
 
   const bridge: RendererBridge = {
@@ -166,6 +178,25 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       const sid = state.pendingApproval?.sessionId ?? state.activeSessionId
       const nodeId = sid ? nodeIdFor(sid) : undefined
       if (!sid || !nodeId) return
+      if (isAcpSessionId(sid)) {
+        const optionId = acpPoller.resolvePermissionOptionId(itemId, decision)
+        const res = await safeInvoke(() =>
+          api.acp?.sessionPermission({
+            nodeId,
+            sessionId: sid,
+            requestId: itemId,
+            ...(optionId ? { optionId } : {}),
+            cancel: decision === 'deny' && !optionId,
+          }),
+        )
+        if (!res?.ok) { recordError(res, '提交外部引擎审批决定失败'); return }
+        if (state.pendingApproval?.id === itemId) state.pendingApproval = null
+        const target = state.sessions.find((s) => s.id === sid)
+        if (target && target.status === 'approval') target.status = 'running'
+        emit()
+        acpPoller.startPolling(nodeId, sid)
+        return
+      }
       const res = await safeInvoke(() =>
         api.attention?.respondApproval({
           nodeId, sessionId: sid, approvalId: itemId, decision: mapApprovalDecision(decision), reason: redirectNote,

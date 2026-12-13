@@ -1,5 +1,11 @@
 import { serializePromptWithAttachments } from './context-serialization'
 import { formatClockTime } from './dsh-normalizers'
+import {
+  acpDriverIdFromProvider,
+  isAcpProvider,
+  isAcpSessionId,
+  type AcpSessionPoller,
+} from './electron-acp'
 import { safeInvoke, type ElectronDesktopApi, type ElectronIpcResult } from './electron-ipc-types'
 import { formatUserError } from './error-messages'
 import { nextSeqFor } from './snapshot-utils'
@@ -14,6 +20,7 @@ export interface ElectronSessionActionDeps {
   readonly resolveWorkspaceId: (nodeId: string, ref: string) => string | undefined
   readonly followActive: (nodeId: string, sessionId: string) => Promise<void>
   readonly hydrateAndSync: (nodeId: string) => Promise<void>
+  readonly acpPoller?: AcpSessionPoller
 }
 
 export type ElectronSessionActions = Pick<
@@ -45,7 +52,7 @@ function isFilesystemPath(value: string): boolean {
 }
 
 export function createElectronSessionActions(deps: ElectronSessionActionDeps): ElectronSessionActions {
-  const { api, state, emit, recordError, nodeIdFor, resolveWorkspaceId, followActive, hydrateAndSync } = deps
+  const { api, state, emit, recordError, nodeIdFor, resolveWorkspaceId, followActive, hydrateAndSync, acpPoller } = deps
 
   const actions: ElectronSessionActions = {
     async createSession(nodeId, workspaceId) {
@@ -153,6 +160,15 @@ export function createElectronSessionActions(deps: ElectronSessionActionDeps): E
     async stopSession(sessionId) {
       const nodeId = nodeIdFor(sessionId)
       if (!nodeId) return
+      if (isAcpSessionId(sessionId)) {
+        const res = await safeInvoke(() => api.acp?.sessionCancel({ nodeId, sessionId }))
+        if (!res?.ok) { recordError(res, '停止外部引擎会话失败'); return }
+        acpPoller?.stopPolling(sessionId)
+        const target = state.sessions.find((s) => s.id === sessionId)
+        if (target && target.status === 'running') target.status = 'idle'
+        emit()
+        return
+      }
       const res = await safeInvoke(() => api.sessions?.stop({ nodeId, sessionId }))
       if (!res?.ok) {
         const abortRes = await safeInvoke(() => api.chat?.abort({ nodeId, sessionId }))
@@ -178,8 +194,83 @@ export function createElectronSessionActions(deps: ElectronSessionActionDeps): E
       }
       const attachments = opts?.attachments && opts.attachments.length > 0 ? structuredClone(opts.attachments) : undefined
       const serializedText = serializePromptWithAttachments(content, attachments)
-      const req = { nodeId, sessionId, text: serializedText, attachments: undefined }
       const mode = opts?.mode ?? 'send'
+
+      // Route to external ACP engine when the session is bound to an `acp:*` provider or `acp-*` session
+      const targetProvider = session?.provider ?? (isAcpProvider(state.activeProvider) ? state.activeProvider : undefined)
+      if (isAcpSessionId(sessionId) || isAcpProvider(targetProvider)) {
+        // Optimistically append user message & enter running state immediately so the
+        // UI transitions into the conversation view with zero perceived freeze while
+        // the external ACP subprocess cold-starts in the background.
+        const initialList = state.messagesBySession[sessionId] ?? []
+        const userMsgId = `u-${Date.now()}`
+        initialList.push({
+          id: userMsgId,
+          seq: nextSeqFor(initialList),
+          role: 'user',
+          content,
+          ...(attachments ? { attachments } : {}),
+          timestamp: formatClockTime(Date.now()),
+          createdAt: Date.now(),
+          mode,
+        })
+        state.messagesBySession[sessionId] = initialList
+        if (session && !session.archived) session.status = 'running'
+        emit()
+
+        let activeAcpId = sessionId
+        if (!isAcpSessionId(activeAcpId)) {
+          const driverId = acpDriverIdFromProvider(targetProvider!)
+          const cwd = session?.cwd?.trim() || '/'
+          const created = await safeInvoke(() => api.acp?.sessionCreate({ nodeId, driverId, cwd }))
+          const createdSess = created?.ok && typeof created.data === 'object' && created.data !== null
+            ? ((created.data as Record<string, unknown>).session as Record<string, unknown> | undefined)
+            : undefined
+          const newAcpId = typeof createdSess?.sessionId === 'string' ? createdSess.sessionId : undefined
+          if (!created?.ok || !newAcpId) {
+            if (session) session.status = 'idle'
+            recordError(created, '启动外部引擎会话失败')
+            return
+          }
+          // Apply chosen model & reasoning effort if specified (in parallel to minimize latency)
+          const cfgTasks: Promise<unknown>[] = []
+          if (session?.model && session.model !== 'default') {
+            cfgTasks.push(safeInvoke(() => api.acp?.sessionConfig({ nodeId, sessionId: newAcpId, configId: 'model', value: session.model! })))
+          }
+          if (session?.effort) {
+            cfgTasks.push(safeInvoke(() => api.acp?.sessionConfig({ nodeId, sessionId: newAcpId, configId: 'thought_level', value: session.effort! })))
+          }
+          if (cfgTasks.length > 0) await Promise.all(cfgTasks)
+
+          activeAcpId = newAcpId
+          if (session) {
+            const oldId = session.id
+            session.id = newAcpId
+            session.provider = targetProvider
+            if (state.activeSessionId === oldId) state.activeSessionId = newAcpId
+            const prevMsgs = state.messagesBySession[oldId]
+            if (prevMsgs) {
+              state.messagesBySession[newAcpId] = prevMsgs
+              delete state.messagesBySession[oldId]
+            }
+            emit()
+          }
+        }
+
+        const promptRes = await safeInvoke(() =>
+          api.acp?.sessionPrompt({ nodeId, sessionId: activeAcpId, text: serializedText, async: true }),
+        )
+        if (!promptRes?.ok) {
+          if (session) session.status = 'idle'
+          state.lastError = promptRes?.error?.trim() ? formatUserError(promptRes.error) : '发送消息到外部引擎失败'
+          emit()
+          return
+        }
+        acpPoller?.startPolling(nodeId, activeAcpId)
+        return
+      }
+
+      const req = { nodeId, sessionId, text: serializedText, attachments: undefined }
       const res = await safeInvoke(() =>
         mode === 'steer' ? api.chat?.steer(req) : mode === 'queue' ? api.chat?.queue(req) : api.chat?.send(req),
       )

@@ -2,7 +2,7 @@ import { validateApiKeyValue } from './dsh-model-normalizers'
 import { hydrateNodeModelsAndSettings } from './electron-hydrate'
 import { safeInvoke, type ElectronDesktopApi, type ElectronIpcResult } from './electron-ipc-types'
 import { formatUserError } from './error-messages'
-import type { DesktopSnapshot, RemoteDirectoryListing, RendererBridge } from './types'
+import type { DesktopSnapshot, ExternalEngineInfo, ExternalQuotaSnapshot, RemoteDirectoryListing, RendererBridge } from './types'
 
 type Rec = Record<string, unknown>
 const isRec = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -22,6 +22,12 @@ export type ElectronProviderActions = Pick<
   | 'deleteCustomProvider'
   | 'discoverProviderModels'
   | 'browseRemoteDirectory'
+  | 'listExternalEngines'
+  | 'connectExternalEngine'
+  | 'disconnectExternalEngine'
+  | 'saveCustomExternalEngine'
+  | 'deleteCustomExternalEngine'
+  | 'refreshExternalQuota'
 >
 
 function normalizeDiscoveredModels(raw: unknown): { id: string; name?: string }[] {
@@ -171,6 +177,52 @@ export function createElectronProviderActions(deps: ElectronProviderActionDeps):
       const listing = normalizeRemoteListing(res.data)
       if (!listing) return { ok: false, error: '无法解析远程目录列表。' }
       return { ok: true, listing, ...listing }
+    },
+    async listExternalEngines(nodeId, opts) {
+      if (!api.acp?.enginesList) return { ok: false, engines: [], hasEnabled: false, error: '当前宿主暂不支持外部智能体引擎。' }
+      const res = await safeInvoke(() => api.acp?.enginesList({ nodeId, probe: opts?.probe === true }))
+      if (!res?.ok) return { ok: false, engines: [], hasEnabled: false, error: formatUserError(res?.error) }
+      const data = isRec(res.data) ? res.data : {}
+      const engines = Array.isArray(data.engines) ? (data.engines as ExternalEngineInfo[]) : []
+      return { ok: true, engines, hasEnabled: data.hasEnabled === true }
+    },
+    async connectExternalEngine(nodeId, driverId, commandOverride) {
+      if (!api.acp?.engineConnect) return { ok: false, error: '当前宿主暂不支持外部智能体引擎。' }
+      const res = await safeInvoke(() => api.acp?.engineConnect({ nodeId, driverId, commandOverride }))
+      if (!res?.ok) return { ok: false, error: formatUserError(res?.error) }
+      const data = isRec(res.data) ? res.data : {}
+      await hydrateNodeModelsAndSettings(api, state, nodeId)
+      emit()
+      return { ok: true, engine: data.engine as ExternalEngineInfo | undefined }
+    },
+    async disconnectExternalEngine(nodeId, driverId) {
+      if (!api.acp?.engineDisconnect) return { ok: false, error: '当前宿主暂不支持外部智能体引擎。' }
+      const res = await safeInvoke(() => api.acp?.engineDisconnect({ nodeId, driverId }))
+      if (!res?.ok) return { ok: false, error: formatUserError(res?.error) }
+      await hydrateNodeModelsAndSettings(api, state, nodeId)
+      emit()
+      return { ok: true }
+    },
+    async saveCustomExternalEngine(nodeId, input) {
+      if (!api.acp?.engineCustom) return { ok: false, error: '当前宿主暂不支持外部智能体引擎。' }
+      const res = await safeInvoke(() => api.acp?.engineCustom({ nodeId, action: 'save', ...input }))
+      if (!res?.ok) return { ok: false, error: formatUserError(res?.error) }
+      const data = isRec(res.data) ? res.data : {}
+      return { ok: true, engine: data.engine as ExternalEngineInfo | undefined }
+    },
+    async deleteCustomExternalEngine(nodeId, driverId) {
+      if (!api.acp?.engineCustom) return { ok: false, error: '当前宿主暂不支持外部智能体引擎。' }
+      const res = await safeInvoke(() => api.acp?.engineCustom({ nodeId, action: 'delete', driverId }))
+      if (!res?.ok) return { ok: false, error: formatUserError(res?.error) }
+      return { ok: true }
+    },
+    async refreshExternalQuota(nodeId, driverId) {
+      if (!api.acp?.quota) return { ok: false, quotas: {}, error: '当前宿主暂不支持外部智能体引擎。' }
+      const res = await safeInvoke(() => api.acp?.quota({ nodeId, driverId }))
+      if (!res?.ok) return { ok: false, quotas: {}, error: formatUserError(res?.error) }
+      const data = isRec(res.data) ? res.data : {}
+      const quotas = isRec(data.quotas) ? (data.quotas as Record<string, ExternalQuotaSnapshot | null>) : {}
+      return { ok: true, quotas }
     },
   }
 }

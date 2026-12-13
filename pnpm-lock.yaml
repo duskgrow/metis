@@ -251,6 +251,15 @@ importers:
         specifier: 'catalog:'
         version: 5.9.3
 
+  packages/acp-runtime:
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 24.19.4
+      typescript:
+        specifier: 'catalog:'
+        version: 5.9.3
+
   packages/agent-base:
     devDependencies:
       '@types/node':
@@ -262,6 +271,9 @@ importers:
 
   packages/agent-server:
     dependencies:
+      '@metis/acp-runtime':
+        specifier: workspace:*
+        version: link:../acp-runtime
       '@metis/dsh-adapter':
         specifier: workspace:*
         version: link:../dsh-adapter

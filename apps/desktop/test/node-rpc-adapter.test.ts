@@ -46,7 +46,7 @@ function createFakeHandle(
   opts: {
     invoke?: (service: string, method: string, args: readonly unknown[]) => unknown
     openStream?: (service: string, method: string, args: readonly unknown[]) => MetisRemoteStream<unknown, unknown>
-    fetchJson?: (path: string) => unknown
+    fetchJson?: (path: string, init?: RequestInit) => unknown
     fetchText?: (path: string) => string
   } = {},
 ) {
@@ -75,7 +75,7 @@ function createFakeHandle(
       waterfalls.set(name, handler as MetisWaterfallHandler<unknown, unknown>)
       return () => { waterfalls.delete(name) }
     },
-    async fetchJson<T = unknown>(path: string): Promise<T> { return (opts.fetchJson ? await opts.fetchJson(path) : {}) as T },
+    async fetchJson<T = unknown>(path: string, init?: RequestInit): Promise<T> { return (opts.fetchJson ? await opts.fetchJson(path, init) : {}) as T },
     async fetchText(path: string): Promise<string> { return opts.fetchText ? opts.fetchText(path) : '' },
     async dispose() { disposed = true; state = 'disconnected'; stateListeners.clear(); eventListeners.clear(); waterfalls.clear() },
   }
@@ -379,4 +379,48 @@ test('workspace:diff supports summaryOnly (1 RTT in turn mode), single-file file
   assert.equal(fetchedUrls[0], '/api/metis/workspace-diff?cwd=%2Fsrv%2Frepo&path=src%2Fnew.ts&oldPath=src%2Fold.ts')
 
   await adapter.dispose()
+})
+
+test('dispatches acp:* RPCs to /api/metis/acp/* endpoints on the target node', async () => {
+  const calls: Array<{ path: string; method?: string; body?: string }> = []
+  const fakePool = createFakePool((cfg) => createFakeHandle(cfg.nodeId, {
+    fetchJson: (path, init) => {
+      calls.push({ path, method: init?.method, body: typeof init?.body === 'string' ? init.body : undefined })
+      return { ok: true, path }
+    },
+  }))
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => 'dsh_sid=local',
+    nextId: () => 'id-acp',
+  })
+
+  try {
+    const r1 = await adapter.call('local-private', 'acp:enginesList', { nodeId: 'local-private', probe: true })
+    assert.equal(r1.ok, true)
+    assert.equal(calls[0]?.path, '/api/metis/acp/engines?probe=1')
+
+    const r2 = await adapter.call('local-private', 'acp:engineConnect', { nodeId: 'local-private', driverId: 'agy' })
+    assert.equal(r2.ok, true)
+    assert.equal(calls[1]?.path, '/api/metis/acp/engines/connect')
+    assert.equal(calls[1]?.method, 'POST')
+    assert.deepEqual(JSON.parse(calls[1]?.body ?? '{}'), { driverId: 'agy' })
+
+    const r3 = await adapter.call('local-private', 'acp:quota', { nodeId: 'local-private', driverId: 'agy' })
+    assert.equal(r3.ok, true)
+    assert.equal(calls[2]?.path, '/api/metis/acp/quota?driverId=agy')
+
+    const r4 = await adapter.call('local-private', 'acp:sessionCreate', {
+      nodeId: 'local-private',
+      driverId: 'agy',
+      cwd: '/srv/repo',
+    })
+    assert.equal(r4.ok, true)
+    assert.equal(calls[3]?.path, '/api/metis/acp/sessions')
+    assert.deepEqual(JSON.parse(calls[3]?.body ?? '{}'), { driverId: 'agy', cwd: '/srv/repo' })
+  } finally {
+    await adapter.dispose()
+  }
 })

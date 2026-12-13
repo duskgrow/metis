@@ -1,0 +1,299 @@
+/**
+ * Engine-agnostic Metis contracts for external ACP agent runtimes.
+ * Aligned with ADR 0008, ACP v1/v2 semantics, and ACP Quotas & Limits RFD.
+ */
+
+export type AcpProtocolVersion = 1 | 2
+
+export type AcpEngineStatus =
+  | 'not_installed'
+  | 'installed'
+  | 'connecting'
+  | 'auth_required'
+  | 'ineligible'
+  | 'ready'
+  | 'error'
+
+export interface AcpAuthMethod {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+  readonly type?: 'agent' | 'terminal' | string
+  readonly args?: readonly string[]
+  readonly env?: Readonly<Record<string, string>>
+}
+
+export interface AcpAgentCapabilities {
+  readonly protocolVersion: AcpProtocolVersion
+  readonly agentName: string
+  readonly agentVersion?: string
+  readonly supportsList: boolean
+  readonly supportsLoad: boolean
+  readonly supportsResume: boolean
+  readonly supportsFork: boolean
+  readonly supportsClose: boolean
+  readonly supportsDelete: boolean
+  readonly supportsAdditionalDirectories: boolean
+  readonly supportsImagePrompt: boolean
+  readonly supportsAudioPrompt: boolean
+  readonly supportsEmbeddedContext: boolean
+  readonly supportsHttpMcp: boolean
+  readonly supportsStdioMcp: boolean
+  readonly supportsLogout: boolean
+  readonly supportsAuthStatus: boolean
+  readonly supportsQuotaStatus: boolean
+  readonly supportsSubagents: boolean
+  readonly vendorMeta?: Readonly<Record<string, unknown>>
+}
+
+export interface AcpConfigOptionChoice {
+  readonly value: string
+  readonly name: string
+  readonly description?: string
+}
+
+export interface AcpConfigOption {
+  readonly id: string
+  readonly name: string
+  readonly category?: string
+  readonly type: string
+  readonly currentValue?: string
+  readonly options: readonly AcpConfigOptionChoice[]
+}
+
+export interface AcpSlashCommand {
+  readonly name: string
+  readonly description?: string
+}
+
+export type AcpMcpServerSpec =
+  | {
+      readonly transport?: 'stdio'
+      readonly name: string
+      readonly command: string
+      readonly args?: readonly string[]
+      readonly env?: ReadonlyArray<{ readonly name: string; readonly value: string }>
+      readonly estimatedSchemaBytes?: number
+    }
+  | {
+      readonly transport: 'http'
+      readonly name: string
+      readonly url: string
+      readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>
+      readonly estimatedSchemaBytes?: number
+    }
+
+export type AcpPromptBlock =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'image'; readonly mimeType: string; readonly data: string }
+  | {
+      readonly type: 'resource'
+      readonly resource: {
+        readonly uri: string
+        readonly mimeType?: string
+        readonly text: string
+      }
+    }
+  | {
+      readonly type: 'resource_link'
+      readonly uri: string
+      readonly name?: string
+      readonly mimeType?: string
+    }
+
+export type AcpSessionState = 'idle' | 'running' | 'requires_action' | 'unknown'
+
+export type AcpStopReason =
+  | 'end_turn'
+  | 'max_tokens'
+  | 'max_turn_requests'
+  | 'refusal'
+  | 'cancelled'
+  | 'error'
+  | string
+
+export interface AcpToolCallSnapshot {
+  readonly toolCallId: string
+  readonly name?: string
+  readonly title?: string
+  readonly kind?: string
+  readonly status?: 'pending' | 'in_progress' | 'completed' | 'failed' | 'cancelled' | 'paused' | string
+  readonly rawInput?: unknown
+  readonly rawOutput?: unknown
+  readonly content?: readonly unknown[]
+  readonly locations?: readonly unknown[]
+}
+
+export interface AcpTierInfo {
+  readonly id: string
+  readonly name: string
+  readonly upgradeUri?: string
+}
+
+export interface AcpUsageSnapshot {
+  readonly contextUsedTokens?: number
+  readonly contextWindowTokens?: number
+  readonly costUsd?: number
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly cachedReadTokens?: number
+  readonly cachedWriteTokens?: number
+  readonly thoughtTokens?: number
+  readonly totalTokens?: number
+}
+
+/** Aligned with ACP Quotas & Limits RFD (2026-12-07). */
+export type QuotaPoolState = 'available' | 'exhausted' | 'unavailable'
+export type QuotaMeterStatus = 'ok' | 'warning' | 'exceeded'
+
+export interface QuotaMeter {
+  readonly meterId: string
+  readonly label?: string
+  readonly usedPercent?: number
+  readonly used?: number
+  readonly limit?: number
+  readonly remaining?: number
+  readonly unit?: string
+  readonly window?: string
+  readonly resetsAt?: string
+  readonly status?: QuotaMeterStatus
+}
+
+export interface QuotaPool {
+  readonly poolId: string
+  readonly label?: string
+  readonly description?: string
+  readonly url?: string
+  readonly state?: QuotaPoolState
+  readonly meters: readonly QuotaMeter[]
+}
+
+export interface QuotaSnapshot {
+  readonly source: 'acp_protocol' | 'cli_probe' | 'local_estimate'
+  readonly capturedAtMs: number
+  readonly pools: readonly QuotaPool[]
+}
+
+export interface AcpTurnTelemetry {
+  readonly turnId: string
+  readonly sessionId: string
+  readonly startedAtMs: number
+  readonly firstChunkAtMs?: number
+  readonly completedAtMs: number
+  readonly ttftMs?: number
+  readonly totalMs: number
+  readonly toolDurationMs: number
+  readonly toolCallCount: number
+  readonly outputChars: number
+  readonly estimatedTokPerSec?: number
+  readonly stopReason?: AcpStopReason
+  readonly usage?: AcpUsageSnapshot
+}
+
+export type NormalizedSessionEvent =
+  | { readonly kind: 'state_update'; readonly sessionId: string; readonly state: AcpSessionState; readonly stopReason?: AcpStopReason; readonly error?: { readonly code: number; readonly message: string; readonly data?: unknown } }
+  | { readonly kind: 'message_chunk'; readonly sessionId: string; readonly role: 'user' | 'assistant'; readonly messageId?: string; readonly text: string }
+  | { readonly kind: 'thought_chunk'; readonly sessionId: string; readonly messageId?: string; readonly text: string }
+  | { readonly kind: 'tool_call'; readonly sessionId: string; readonly tool: AcpToolCallSnapshot }
+  | { readonly kind: 'config_options'; readonly sessionId: string; readonly options: readonly AcpConfigOption[] }
+  | { readonly kind: 'available_commands'; readonly sessionId: string; readonly commands: readonly AcpSlashCommand[] }
+  | { readonly kind: 'usage'; readonly sessionId: string; readonly usage: AcpUsageSnapshot }
+  | { readonly kind: 'session_info'; readonly sessionId: string; readonly title?: string }
+  | { readonly kind: 'plan'; readonly sessionId: string; readonly entries: readonly unknown[] }
+  | { readonly kind: 'subagent'; readonly sessionId: string; readonly childSessionId?: string; readonly payload: unknown }
+  | { readonly kind: 'replay_complete'; readonly sessionId: string }
+  | { readonly kind: 'ineligible_detected'; readonly sessionId: string; readonly reason: string; readonly verificationUrl?: string }
+  | { readonly kind: 'quota_update'; readonly snapshot: QuotaSnapshot }
+  | { readonly kind: 'raw_unknown'; readonly sessionId?: string; readonly updateType: string; readonly payload: unknown }
+
+export interface AcpPermissionRequest {
+  readonly sessionId: string
+  readonly toolCallId?: string
+  readonly title?: string
+  readonly options: readonly { readonly optionId: string; readonly name: string; readonly kind?: string }[]
+  readonly raw: unknown
+}
+
+export interface AcpPermissionResponse {
+  readonly outcome:
+    | { readonly outcome: 'selected'; readonly optionId: string }
+    | { readonly outcome: 'cancelled' }
+}
+
+export interface AcpElicitationRequest {
+  readonly sessionId?: string
+  readonly message: string
+  readonly mode?: 'form' | 'url' | string
+  readonly schema?: unknown
+  readonly url?: string
+  readonly raw: unknown
+}
+
+export interface AcpElicitationResponse {
+  readonly action: 'accept' | 'decline' | 'cancel'
+  readonly content?: Readonly<Record<string, unknown>>
+}
+
+export interface AcpModelCatalogItem {
+  readonly id: string
+  readonly displayName: string
+  readonly contextWindow?: number
+  readonly efforts?: readonly { readonly id: string; readonly label: string }[]
+  readonly defaultEffort?: string
+}
+
+export interface AcpEngineDriver {
+  readonly id: string
+  readonly displayName: string
+  readonly command: string
+  readonly args: readonly string[]
+  readonly preferredProtocolVersion?: AcpProtocolVersion
+  readonly minRecommendedVersion?: string
+  readonly installDocsUrl?: string
+  readonly installCommandHint?: string
+  readonly maxMcpSchemaBytes?: number
+  readonly envAllowlist?: readonly string[]
+  readonly supportsProcessPerSession?: boolean
+  readonly quotaProbeCommand?: readonly string[]
+  readonly modelsProbeCommand?: readonly string[]
+  parseQuotaProbeOutput?(stdout: string, stderr: string, nowMs: number): QuotaProbeResult
+  parseModelsProbeOutput?(stdout: string, stderr: string): readonly AcpModelCatalogItem[]
+}
+
+export type QuotaProbeResult =
+  | { readonly kind: 'ok'; readonly snapshot: QuotaSnapshot }
+  | { readonly kind: 'ineligible'; readonly reason: string; readonly verificationUrl?: string }
+  | { readonly kind: 'auth_required'; readonly reason: string }
+  | { readonly kind: 'unavailable'; readonly reason: string }
+
+export interface AcpEngineProbeReport {
+  readonly driverId: string
+  readonly status: AcpEngineStatus
+  readonly commandPath?: string
+  readonly version?: string
+  readonly versionWarning?: string
+  readonly capabilities?: AcpAgentCapabilities
+  readonly authMethods?: readonly AcpAuthMethod[]
+  readonly reason?: string
+  readonly verificationUrl?: string
+}
+
+export interface AcpSandboxSpec {
+  readonly mode: 'off' | 'workspace-write' | 'read-only'
+  readonly cwd: string
+  readonly additionalReadWriteDirs?: readonly string[]
+  readonly additionalReadOnlyDirs?: readonly string[]
+  readonly allowNetwork?: boolean
+}
+
+export interface AcpSpawnCommand {
+  readonly command: string
+  readonly args: readonly string[]
+  readonly cwd?: string
+  readonly env?: Readonly<Record<string, string | undefined>>
+}
+
+export type AcpSandboxWrapper = (
+  spawnSpec: AcpSpawnCommand,
+  sandbox: AcpSandboxSpec,
+) => AcpSpawnCommand

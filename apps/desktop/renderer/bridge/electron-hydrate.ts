@@ -3,9 +3,10 @@ import {
   normalizeModelCatalog, normalizeSessions, normalizeSettingsDescribe, normalizeWorkspaces,
   type NormalizedWorkspaceData,
 } from './dsh-normalizers'
+import { buildExternalModelEntries, isAcpSessionId, normalizeAcpSessionSummary } from './electron-acp'
 import { safeInvoke, type ElectronDesktopApi, type ElectronPublicConfig } from './electron-ipc-types'
 import { formatUserError } from './error-messages'
-import type { DesktopSnapshot, SessionItem } from './types'
+import type { DesktopSnapshot, ExternalEngineInfo, SessionItem } from './types'
 
 export function buildInitialLiveSnapshot(): DesktopSnapshot {
   return {
@@ -101,13 +102,20 @@ export async function hydrateNodeModelsAndSettings(
   state: DesktopSnapshot,
   nodeId: string,
 ): Promise<void> {
-  const [modelsRes, cfgProvRes, settingsRes] = await Promise.all([
+  const [modelsRes, cfgProvRes, settingsRes, acpEnginesRes] = await Promise.all([
     safeInvoke(() => api.models?.list({ nodeId })),
     safeInvoke(() => api.models?.listConfigurable({ nodeId })),
     safeInvoke(() => api.settings?.describe({ nodeId })),
+    safeInvoke(() => api.acp?.enginesList({ nodeId, probe: false })),
   ])
   const routableProviders = new Set<string>()
   let failuresByProvider: Record<string, string> = {}
+  const acpData = acpEnginesRes?.ok && typeof acpEnginesRes.data === 'object' && acpEnginesRes.data !== null
+    ? (acpEnginesRes.data as Record<string, unknown>)
+    : null
+  const acpEngines = Array.isArray(acpData?.engines) ? (acpData.engines as ExternalEngineInfo[]) : []
+  const externalModelEntries = buildExternalModelEntries(acpEngines)
+
   if (modelsRes?.ok && modelsRes.data !== undefined) {
     const rawCatalog = modelsRes.data as Record<string, unknown>
     if (typeof rawCatalog === 'object' && rawCatalog !== null && Array.isArray(rawCatalog.routableProviders)) {
@@ -115,10 +123,16 @@ export async function hydrateNodeModelsAndSettings(
     }
     const { entries, defaultSelection, failuresByProvider: failures } = normalizeModelCatalog(modelsRes.data)
     failuresByProvider = failures
-    state.modelCatalogByNode[nodeId] = entries
+    const mergedEntries = [...entries, ...externalModelEntries]
+    state.modelCatalogByNode[nodeId] = mergedEntries
     if (defaultSelection && entries.some((e) => e.configured) && !state.activeProvider) {
       state.activeProvider = defaultSelection.provider
+    } else if (!state.activeProvider && externalModelEntries.length > 0) {
+      state.activeProvider = externalModelEntries[0]?.provider
     }
+  } else if (externalModelEntries.length > 0) {
+    state.modelCatalogByNode[nodeId] = externalModelEntries
+    if (!state.activeProvider) state.activeProvider = externalModelEntries[0]?.provider
   }
   if (settingsRes?.ok && settingsRes.data !== undefined) {
     state.settingsByNode[nodeId] = normalizeSettingsDescribe(settingsRes.data)
@@ -150,23 +164,34 @@ export async function hydrateNodeData(
   const host = state.hosts.find((h) => h.id === nodeId)
   if (!host || host.status !== 'online' || host.lifecycle === 'hidden') return undefined
 
-  const [wsRes, sessRes, mcpRes] = await Promise.all([
+  const [wsRes, sessRes, mcpRes, acpSessRes] = await Promise.all([
     safeInvoke(() => api.workspaces?.list({ nodeId })),
     safeInvoke(() => api.sessions?.list({ nodeId })),
     safeInvoke(() => api.mcp?.status({ nodeId })),
+    safeInvoke(() => api.acp?.sessionsList({ nodeId })),
     hydrateNodeModelsAndSettings(api, state, nodeId),
   ])
 
   const wsData = normalizeWorkspaces(wsRes?.ok ? wsRes.data : undefined)
   if (wsData.projects.length > 0) host.projects = wsData.projects
 
+  const acpSessRaw =
+    acpSessRes?.ok && typeof acpSessRes.data === 'object' && acpSessRes.data !== null
+      ? (acpSessRes.data as Record<string, unknown>).sessions
+      : undefined
+  const acpSessions: SessionItem[] = Array.isArray(acpSessRaw)
+    ? acpSessRaw.map((raw) => normalizeAcpSessionSummary(raw, host)).filter((s): s is SessionItem => s !== null)
+    : state.sessions.filter((s) => s.hostId === nodeId && isAcpSessionId(s.id))
+
   if (sessRes?.ok && sessRes.data !== undefined) {
     const normalized = normalizeSessions(sessRes.data, host, wsData)
-    state.sessions = mergeNodeSessions(state.sessions, nodeId, normalized)
+    state.sessions = mergeNodeSessions(state.sessions, nodeId, [...acpSessions, ...normalized])
     const activeMcp = (state.mcpServersByNode[nodeId] ?? []).filter((m) => m.status === 'connected').length
     for (const s of state.sessions) {
       if (s.hostId === nodeId) s.telemetry.mcpConnected = activeMcp
     }
+  } else if (acpSessions.length > 0) {
+    state.sessions = mergeNodeSessions(state.sessions, nodeId, acpSessions)
   } else if (shouldSurfaceError(sessRes)) {
     state.lastError = sessRes?.error ? formatUserError(sessRes.error) : `加载节点 ${host.name} 会话列表失败`
   }

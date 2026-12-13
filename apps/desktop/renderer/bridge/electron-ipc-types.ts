@@ -154,6 +154,29 @@ export interface ElectronDesktopApi {
   }
   readonly permissions?: { catalog(req: { nodeId: string }): RpcRes }
   readonly mcp?: { status(req: { nodeId: string }): RpcRes }
+  readonly acp?: {
+    enginesList(req: { nodeId: string; probe?: boolean }): RpcRes
+    engineConnect(req: { nodeId: string; driverId: string; commandOverride?: string }): RpcRes
+    engineDisconnect(req: { nodeId: string; driverId: string }): RpcRes
+    engineCustom(req: {
+      nodeId: string
+      action?: 'save' | 'delete'
+      id?: string
+      driverId?: string
+      displayName?: string
+      command?: string
+      args?: readonly string[] | string
+    }): RpcRes
+    quota(req: { nodeId: string; driverId?: string }): RpcRes
+    sessionsList(req: { nodeId: string }): RpcRes
+    sessionCreate(req: { nodeId: string; driverId: string; cwd: string }): RpcRes
+    sessionEvents(req: { nodeId: string; sessionId: string; sinceSeq?: number }): RpcRes
+    sessionPrompt(req: { nodeId: string; sessionId: string; text?: string; async?: boolean }): RpcRes
+    sessionConfig(req: { nodeId: string; sessionId: string; configId: string; value: string }): RpcRes
+    sessionCancel(req: { nodeId: string; sessionId: string }): RpcRes
+    sessionPermission(req: { nodeId: string; sessionId: string; requestId: string; optionId?: string; cancel?: boolean }): RpcRes
+    sessionClose(req: { nodeId: string; sessionId: string }): RpcRes
+  }
   readonly workspace?: {
     diff(req: WorkspaceDiffRequest): RpcRes
     files(req: { nodeId: string; sessionId?: string; dir?: string }): RpcRes

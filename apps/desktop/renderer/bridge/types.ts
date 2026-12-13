@@ -1,6 +1,11 @@
 import type {
   ConfigurableProviderInfo,
   CustomProviderInput,
+  ExternalEngineInfo,
+  ExternalEngineStatus,
+  ExternalQuotaMeter,
+  ExternalQuotaPool,
+  ExternalQuotaSnapshot,
   HostLifecycleState,
   McpServerSummary,
   ModelCatalogEntry,
@@ -34,6 +39,11 @@ export type {
   CustomProviderInput,
   CustomProviderWireApi,
   EffortOption,
+  ExternalEngineInfo,
+  ExternalEngineStatus,
+  ExternalQuotaMeter,
+  ExternalQuotaPool,
+  ExternalQuotaSnapshot,
   HostLifecycleState,
   McpServerSummary,
   ModelCatalogEntry,
@@ -225,6 +235,31 @@ export interface RendererBridge {
     nodeId: string,
     path?: string,
   ): Promise<{ ok: boolean; listing?: RemoteDirectoryListing; error?: string }>
+  listExternalEngines?(
+    nodeId: string,
+    opts?: { probe?: boolean },
+  ): Promise<{ ok: boolean; engines: readonly ExternalEngineInfo[]; hasEnabled: boolean; error?: string }>
+  connectExternalEngine?(
+    nodeId: string,
+    driverId: string,
+    commandOverride?: string,
+  ): Promise<{ ok: boolean; engine?: ExternalEngineInfo; error?: string }>
+  disconnectExternalEngine?(
+    nodeId: string,
+    driverId: string,
+  ): Promise<{ ok: boolean; error?: string }>
+  saveCustomExternalEngine?(
+    nodeId: string,
+    input: { id: string; displayName: string; command: string; args: readonly string[] },
+  ): Promise<{ ok: boolean; engine?: ExternalEngineInfo; error?: string }>
+  deleteCustomExternalEngine?(
+    nodeId: string,
+    driverId: string,
+  ): Promise<{ ok: boolean; error?: string }>
+  refreshExternalQuota?(
+    nodeId: string,
+    driverId?: string,
+  ): Promise<{ ok: boolean; quotas: Readonly<Record<string, ExternalQuotaSnapshot | null>>; error?: string }>
   updateSettingsNamespace(
     nodeId: string,
     namespace: string,

@@ -1,4 +1,5 @@
 import { normalizeWorkspaceDiff, normalizeWorkspaceFiles, normalizeWorkspaceFileText } from './dsh-normalizers'
+import { isAcpProvider, isAcpSessionId } from './electron-acp'
 import { applyPublicConfig, hydrateNodeModelsAndSettings } from './electron-hydrate'
 import { safeInvoke, type CoordinatorSnapshot, type ElectronDesktopApi, type ElectronIpcResult } from './electron-ipc-types'
 import { createElectronProviderActions } from './electron-provider-actions'
@@ -25,6 +26,12 @@ export type ElectronExtraActions = Pick<
   | 'deleteCustomProvider'
   | 'discoverProviderModels'
   | 'browseRemoteDirectory'
+  | 'listExternalEngines'
+  | 'connectExternalEngine'
+  | 'disconnectExternalEngine'
+  | 'saveCustomExternalEngine'
+  | 'deleteCustomExternalEngine'
+  | 'refreshExternalQuota'
   | 'updateSettingsNamespace'
   | 'updateHubConfig'
   | 'setZoomFactor'
@@ -66,6 +73,32 @@ export function createElectronExtraActions(deps: ElectronActionDeps): ElectronEx
     },
     async selectModel(nodeId, provider, model, reasoningEffort, sessionId) {
       const sid = sessionId ?? state.activeSessionId ?? undefined
+      if (isAcpProvider(provider)) {
+        if (sid && isAcpSessionId(sid)) {
+          if (model !== 'default') {
+            const r = await safeInvoke(() => api.acp?.sessionConfig({ nodeId, sessionId: sid, configId: 'model', value: model }))
+            if (r && !r.ok) { recordError(r, '切换外部引擎模型失败'); return false }
+          }
+          if (reasoningEffort) {
+            const r = await safeInvoke(() => api.acp?.sessionConfig({ nodeId, sessionId: sid, configId: 'thought_level', value: reasoningEffort }))
+            if (r && !r.ok) { recordError(r, '切换思考强度失败'); return false }
+          }
+        }
+        state.activeProvider = provider
+        const target = sid ? state.sessions.find((s) => s.id === sid) : undefined
+        if (target) {
+          target.provider = provider
+          target.model = model
+          if (reasoningEffort) target.effort = reasoningEffort
+        }
+        if (reasoningEffort) {
+          state.effortByModel[`${provider}/${model}`] = reasoningEffort
+          void safeInvoke(() => api.config?.update({ effortByModel: state.effortByModel }))
+        }
+        emit()
+        return true
+      }
+
       const res = await safeInvoke(() => api.models?.select({ nodeId, provider, model, reasoningEffort, sessionId: sid }))
       if (!res?.ok) { recordError(res, '切换模型失败'); return false }
       state.activeProvider = provider

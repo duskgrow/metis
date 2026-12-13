@@ -1,0 +1,79 @@
+# 多引擎 ACP 运行时与订阅额度调研
+
+本文记录截至 **2026-12-13** 对 Google Gemini 订阅政策、Agent Client Protocol（ACP v1/v2 与 Quotas RFD）的调研结论，以及 Metis 当前已落地的外部智能体引擎接入架构与真机校准基线。架构权衡依据见 [ADR 0008](../decisions/0008-multi-engine-acp-runtime.md)。
+
+---
+
+## 1. 上游政策与三份额度池结论（2026-12-13 基线）
+
+### 1.1 合规利用三份独立额度的路径
+
+| 额度池 | 适用订阅 | 底层协议 | Metis 接入形态 | 数据条款 |
+| :--- | :--- | :--- | :--- | :--- |
+| **月度 Gemini API Credits** | AI Pro（$10/月） / AI Ultra（$40–$100/月） | 标准 Gemini REST API（`GEMINI_API_KEY`） | **原生 DSH Provider**（内置 `google` 与 Gemini 4 全系模型） | Paid API 条款，不用于训练 |
+| **Antigravity 主周配额** | Free / Plus / Pro / Ultra / Gemini Enterprise | 官方 **`agy acp`**（JSON-RPC over stdio） | **Metis ACP 运行时 → `agy acp --process-per-session`** | 个人版可于设置关闭遥测；企业版默认不训练 |
+| **AI Ultra 第三方试点月额度**（至 `2027-01-09`） | 仅个人 AI Ultra（7 家白名单工具） | 白名单官方 OAuth → Interactions API | **Metis ACP 运行时 → `opencode acp` / `openclaw acp`** | Unpaid 条款，仅建议非机密个人项目 |
+
+### 1.2 Google Antigravity 合规红线与工程边界
+
+- **条款 §6（2026-12-01 更新）**：违规仅暂停 Antigravity 权限且不连坐 Google 主账号；明确**允许**第三方 UI 通过 `agy acp` 包装原版 harness、将未修改 `agy` 作为工具/子代理调用及挂载 MCP；明确**禁止**提取 OAuth Token、将 Antigravity 改造为外部 Agent Loop 的纯模型代理（raw model proxy）以及多账号轮换/拼车。
+- **避免自定义 `--agent`（4x 配额倍率）**：`agy 1.5.17+` 对自定义 `--agent` 收取约 4 倍额度权重；Metis 默认使用原版默认 agent（1x 正常扣额），仅通过 `model`、`thought_level` 与 `mode` 控制行为。
+- **MCP Schema 预算红线（`< 12KB`）**：`agy acp` 对 `session/new` `mcpServers` 存在约 16KB 的 eager 工具截断阈值；`AGY_DRIVER` 内置 `12KB` 预算校验，超限时在建会话前直接拒绝。
+- **历史 `gemini-cli` OAuth 已停服**：`cloudcode-pa` 个人版已于 `2026-06-18` 停服，不再纳入支持范围。
+
+---
+
+## 2. ACP 协议现状结论
+
+- **v1 与 v2 Preview 共存**：ACP v2 于 `2026-11-20` 进入 Preview（新增异步 `state_update`、`replay_complete`、`idempotencyKey`、基线 `subagent_update`，并移除 v1 Client `fs/*` / `terminal/*` 回调，统一通过 MCP 扩展工具）。当前 `claude-agent-acp` / `codex-acp` 已支持 v1+v2 双栈，`agy acp` / `opencode acp` / `openclaw acp` 主力为 v1。
+- **Quotas & Limits RFD（2026-12-07）**：ACP 已在 unstable schema 标准化连接级 `quota/status`、`quota/status_update`、`QuotaPool` / `QuotaMeter` 快照与 `-32003 Quota exceeded` 错误码；Metis 内部额度结构直接与之对齐，协议普及后零改动切换。
+
+---
+
+## 3. 当前已落地架构
+
+```mermaid
+flowchart TD
+    UI[Metis Desktop 原生界面\n模型选择器 · 会话流 · 审批卡 · 外部引擎折叠设置]
+    IPC[Desktop 主进程 IPC\nmetis:acp:* 透传至目标节点]
+    UI --> IPC
+
+    IPC --> SRV[受管主机 Metis Server\n/api/metis/acp/* Owner 鉴权路由]
+    SRV --> SVC[MetisAcpService\n$METIS_HOME/acp-engines.json]
+    SVC --> RT[packages/acp-runtime\nv1/v2 双栈 · 并发闸门 · 空闲回收 · 遥测]
+
+    RT --> AGY[agy acp --process-per-session]
+    RT --> OTHER[opencode / openclaw / codex-acp / claude-agent-acp / 自定义命令]
+```
+
+- **唯一隔离层（`packages/acp-runtime`）**：零额外第三方依赖实现双向 NDJSON JSON-RPC 2.0、v1/v2 宽容归一化、TTFT/工具耗时自测、`AcpSupervisor` 并发闸门（默认 3 并发 + FIFO 队列）与空闲进程回收（运行中与排队中会话不被误杀）；`scripts/verify-dsh-contract.ts` 强制禁止外部包导入 `@agentclientprotocol/*`。
+- **受管主机服务（`packages/agent-server/src/acp-service.ts`）**：
+  - 配置持久化在 `$METIS_HOME/acp-engines.json`；未启用外部引擎时零探测、零后台进程；
+  - 协议版本动态缓存：首次连接或首个会话自动试探 v2 并记住实际协商版本，后续会话直连已知版本避免重复冷启；
+  - 防频控额度刷新：空闲期零轮询，仅在对话回合结束且距上次刷新超过 **5 分钟**时静默更新，手动刷新内置 **15 秒**冷却与并发去重。
+- **Desktop 无感融合（`apps/desktop`）**：
+  - 「设置 → 模型」底部默认折叠收纳「外部智能体引擎（订阅直连 / ACP）」，自定义路径收在卡片内「高级」折叠项；
+  - 连接就绪后，模型目录自动融入现有 `ModelPicker` 与思考强度选择器；新会话首句乐观 0ms 上屏并异步拉起底层 ACP 会话，实时呈现流式思考/正文/工具调用、本地时区额度重置时间、上下文/缓存遥测、停止运行与底部审批卡。
+
+---
+
+## 4. `agy 1.5.30` 实机校准结论（2026-12-13，Linux x64）
+
+- **v2→v1 降级重连行为**：向 `agy 1.5.30` 发 `protocolVersion: 2` 会降级返回 `protocolVersion: 1` 且因未传 v1 `clientCapabilities.auth.terminal: true` 导致 `authMethods` 丢失 `terminal-login`；`AcpClient.connectWithNegotiation` 已在检测到该降级时自动重开连接以 v1 握手恢复完整 `authMethods`。
+- **只读零消耗探针**：
+  - `agy usage --json` 返回官方结构化 `command.data.groups[].buckets[]`（含组名、模型范围说明、`remaining_fraction`、`window`、`reset_time`）；Google AI Plus（`g1-plus-tier`）仅含 `weekly` 周限桶，Pro/Ultra 新增窗口将自动按 `buckets[]` 呈现；
+  - `agy models` 返回 Tab 分隔模型清单，按后缀归并为带 `low` / `medium` / `high` / `xhigh` 思考档位的模型条目。
+- **会话元数据与精确计量**：
+  - `session/new._meta.antigravity.tier` 返回 `{ id, name, upgradeUri }`；
+  - `session/prompt` 返回体与末尾 `usage_update._meta.antigravity.turnUsage` 同步提供 `inputTokens`、`outputTokens`、`cachedReadTokens`、`cachedWriteTokens`、`thoughtTokens`、`totalTokens` 与 `1,048,576`（1M）上下文窗口；
+  - 运行期间推送 `session_info_update`（自动标题）与 `available_commands_update`（含内置命令与 `~/.agents/skills/`）。
+- **无资格账号边界（`ineligible`）**：未订阅或未满足资格的账号调用 `agy acp` `session/new` 仍会返回成功，仅在 `session/prompt` 正文输出 `⚠ Verification Required`，而 `agy usage` 报 `Eligibility check failed`；Metis 连接校验与事件归一化均已显式识别 `ineligible` 状态并提供切换账号 / 官方说明 / 改用 Google API Key 三条平级恢复动作。
+- **时延与本地 MCP 基线**：`initialize` 约 `103ms`，挂载本地 stdio MCP 的 `session/new` 约 `1.35s`。
+
+---
+
+## 5. 后续可选演进边界（当前阶段不含）
+
+- 跨引擎角色 Profile 与轻量 `metis-orchestrator` MCP 子任务委派（含最大递归深度与 Git Worktree 写隔离）；
+- 将 `Work` 与未来 `Memory` 内核以轻量本地 MCP（总 schema `< 12KB`）挂接至全部引擎；
+- 在 `AcpSupervisor` 已预留的 `sandboxWrapper` 钩子上补齐各平台 OS 级子进程沙箱实现（Linux `bubblewrap`/Landlock、macOS `sandbox-exec`、Windows 隔离作业）。

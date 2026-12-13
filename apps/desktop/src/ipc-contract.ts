@@ -47,6 +47,20 @@ export const METIS_IPC_CHANNELS = {
   permissionsCatalog: 'metis:permissions:catalog',
   mcpStatus: 'metis:mcp:status',
 
+  acpEnginesList: 'metis:acp:enginesList',
+  acpEngineConnect: 'metis:acp:engineConnect',
+  acpEngineDisconnect: 'metis:acp:engineDisconnect',
+  acpEngineCustom: 'metis:acp:engineCustom',
+  acpQuota: 'metis:acp:quota',
+  acpSessionsList: 'metis:acp:sessionsList',
+  acpSessionCreate: 'metis:acp:sessionCreate',
+  acpSessionEvents: 'metis:acp:sessionEvents',
+  acpSessionPrompt: 'metis:acp:sessionPrompt',
+  acpSessionConfig: 'metis:acp:sessionConfig',
+  acpSessionCancel: 'metis:acp:sessionCancel',
+  acpSessionPermission: 'metis:acp:sessionPermission',
+  acpSessionClose: 'metis:acp:sessionClose',
+
   workspaceDiff: 'metis:workspace:diff',
   workspaceFiles: 'metis:workspace:files',
   workspaceReadFile: 'metis:workspace:readFile',
@@ -164,6 +178,38 @@ export interface TerminalWriteRequest extends NodeScopedRequest { readonly termi
 export interface TerminalResizeRequest extends NodeScopedRequest { readonly terminalId: string; readonly cols: number; readonly rows: number }
 export interface TerminalCloseRequest extends NodeScopedRequest { readonly sessionId?: string; readonly terminalId: string }
 
+export interface AcpEnginesListRequest extends NodeScopedRequest { readonly probe?: boolean }
+export interface AcpEngineConnectRequest extends NodeScopedRequest { readonly driverId: string; readonly commandOverride?: string }
+export interface AcpEngineDisconnectRequest extends NodeScopedRequest { readonly driverId: string }
+export interface AcpEngineCustomRequest extends NodeScopedRequest {
+  readonly action?: 'save' | 'delete'
+  readonly id?: string
+  readonly driverId?: string
+  readonly displayName?: string
+  readonly command?: string
+  readonly args?: readonly string[] | string
+}
+export interface AcpQuotaRequest extends NodeScopedRequest { readonly driverId?: string }
+export interface AcpSessionCreateRequest extends NodeScopedRequest {
+  readonly driverId: string
+  readonly cwd: string
+  readonly additionalDirectories?: readonly string[]
+  readonly mcpServers?: readonly unknown[]
+}
+export interface AcpSessionEventsRequest extends SessionScopedRequest { readonly sinceSeq?: number }
+export interface AcpSessionPromptRequest extends SessionScopedRequest {
+  readonly text?: string
+  readonly blocks?: readonly unknown[]
+  readonly idempotencyKey?: string
+  readonly async?: boolean
+}
+export interface AcpSessionConfigRequest extends SessionScopedRequest { readonly configId: string; readonly value: string }
+export interface AcpSessionPermissionRequest extends SessionScopedRequest {
+  readonly requestId: string
+  readonly optionId?: string
+  readonly cancel?: boolean
+}
+
 export interface MetisDesktopBridge {
   readonly workbench: { snapshot(): Promise<IpcResult<DesktopPublicSnapshot>> }
   readonly nodes: { refresh(): Promise<IpcResult<DesktopPublicSnapshot>> }
@@ -220,6 +266,21 @@ export interface MetisDesktopBridge {
   }
   readonly permissions: { catalog(req: NodeScopedRequest): RpcRes }
   readonly mcp: { status(req: NodeScopedRequest): RpcRes }
+  readonly acp: {
+    enginesList(req: AcpEnginesListRequest): RpcRes
+    engineConnect(req: AcpEngineConnectRequest): RpcRes
+    engineDisconnect(req: AcpEngineDisconnectRequest): RpcRes
+    engineCustom(req: AcpEngineCustomRequest): RpcRes
+    quota(req: AcpQuotaRequest): RpcRes
+    sessionsList(req: NodeScopedRequest): RpcRes
+    sessionCreate(req: AcpSessionCreateRequest): RpcRes
+    sessionEvents(req: AcpSessionEventsRequest): RpcRes
+    sessionPrompt(req: AcpSessionPromptRequest): RpcRes
+    sessionConfig(req: AcpSessionConfigRequest): RpcRes
+    sessionCancel(req: SessionScopedRequest): RpcRes
+    sessionPermission(req: AcpSessionPermissionRequest): RpcRes
+    sessionClose(req: SessionScopedRequest): RpcRes
+  }
   readonly workspace: {
     diff(req: WorkspaceDiffRequest): RpcRes
     files(req: WorkspaceFilesRequest): RpcRes

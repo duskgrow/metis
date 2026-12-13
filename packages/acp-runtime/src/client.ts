@@ -1,0 +1,593 @@
+import { randomUUID } from 'node:crypto'
+import type { Readable, Writable } from 'node:stream'
+import { JsonRpcError, NdjsonJsonRpcConnection } from './jsonrpc.ts'
+import {
+  extractTierInfo,
+  extractTurnUsage,
+  normalizeConfigOptions,
+  normalizeInitializeResult,
+  normalizeQuotaSnapshot,
+  normalizeSessionUpdate,
+  normalizeSlashCommands,
+} from './normalizer.ts'
+import type {
+  AcpAgentCapabilities,
+  AcpAuthMethod,
+  AcpConfigOption,
+  AcpElicitationRequest,
+  AcpElicitationResponse,
+  AcpMcpServerSpec,
+  AcpPermissionRequest,
+  AcpPermissionResponse,
+  AcpPromptBlock,
+  AcpProtocolVersion,
+  AcpSlashCommand,
+  AcpStopReason,
+  AcpTierInfo,
+  AcpTurnTelemetry,
+  AcpUsageSnapshot,
+  NormalizedSessionEvent,
+  QuotaSnapshot,
+} from './types.ts'
+
+export interface AcpTransport {
+  readonly input: Readable
+  readonly output: Writable
+  dispose(): void
+}
+
+export interface AcpClientOptions {
+  readonly transport: AcpTransport
+  readonly clientName?: string
+  readonly clientTitle?: string
+  readonly clientVersion?: string
+  readonly now?: () => number
+  readonly defaultTimeoutMs?: number
+  readonly promptTimeoutMs?: number
+  readonly onEvent?: (event: NormalizedSessionEvent) => void
+  readonly onPermissionRequest?: (req: AcpPermissionRequest) => Promise<AcpPermissionResponse> | AcpPermissionResponse
+  readonly onElicitationRequest?: (req: AcpElicitationRequest) => Promise<AcpElicitationResponse> | AcpElicitationResponse
+  readonly onClose?: (error?: Error) => void
+}
+
+export interface AcpInitializeOptions {
+  readonly preferredVersion?: AcpProtocolVersion
+  readonly advertiseTerminalAuth?: boolean
+}
+
+export interface AcpCreateSessionParams {
+  readonly cwd: string
+  readonly additionalDirectories?: readonly string[]
+  readonly mcpServers?: readonly AcpMcpServerSpec[]
+}
+
+export interface AcpCreateSessionResult {
+  readonly sessionId: string
+  readonly configOptions: readonly AcpConfigOption[]
+  readonly availableCommands: readonly AcpSlashCommand[]
+  readonly tier?: AcpTierInfo
+}
+
+export interface AcpSendPromptResult {
+  readonly turnId: string
+  readonly messageId?: string
+  readonly stopReason?: AcpStopReason
+  readonly telemetry: AcpTurnTelemetry
+  readonly ineligible?: { readonly reason: string; readonly verificationUrl?: string }
+}
+
+interface ActiveTurnTracker {
+  readonly turnId: string
+  readonly sessionId: string
+  readonly startedAtMs: number
+  firstChunkAtMs?: number
+  outputChars: number
+  toolStarts: Map<string, number>
+  toolDurationMs: number
+  toolCallCount: number
+  lastUsage?: AcpUsageSnapshot
+  ineligible?: { readonly reason: string; readonly verificationUrl?: string }
+  v2Resolve?: (info: { readonly stopReason?: AcpStopReason }) => void
+}
+
+function isRec(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+function str(v: unknown): string | undefined {
+  return typeof v === 'string' && v.trim() ? v.trim() : undefined
+}
+
+function toWireMcpServers(servers: readonly AcpMcpServerSpec[]): Record<string, unknown>[] {
+  return servers.map((server) => {
+    if (server.transport === 'http') {
+      return {
+        type: 'http',
+        name: server.name,
+        url: server.url,
+        headers: server.headers ?? [],
+      }
+    }
+    return {
+      name: server.name,
+      command: server.command,
+      args: server.args ?? [],
+      env: server.env ?? [],
+    }
+  })
+}
+
+/**
+ * Dual-stack ACP v1/v2 client wrapping a single bidirectional stdio transport.
+ * Normalizes both v1 blocking-prompt turns and v2 async state_update turns into
+ * one uniform event and telemetry stream.
+ */
+export class AcpClient {
+  private readonly transport: AcpTransport
+  private readonly rpc: NdjsonJsonRpcConnection
+  private readonly clientName: string
+  private readonly clientTitle: string
+  private readonly clientVersion: string
+  private readonly now: () => number
+  private readonly promptTimeoutMs: number
+  private readonly onEvent?: (event: NormalizedSessionEvent) => void
+  private readonly onPermissionRequest?: AcpClientOptions['onPermissionRequest']
+  private readonly onElicitationRequest?: AcpClientOptions['onElicitationRequest']
+
+  private capabilitiesValue?: AcpAgentCapabilities
+  private authMethodsValue: readonly AcpAuthMethod[] = []
+  private readonly activeTurns = new Map<string, ActiveTurnTracker>()
+
+  constructor(options: AcpClientOptions) {
+    this.transport = options.transport
+    this.clientName = options.clientName ?? 'metis'
+    this.clientTitle = options.clientTitle ?? 'Metis'
+    this.clientVersion = options.clientVersion ?? '0.1.0'
+    this.now = options.now ?? (() => Date.now())
+    this.promptTimeoutMs = options.promptTimeoutMs ?? 0
+    this.onEvent = options.onEvent
+    this.onPermissionRequest = options.onPermissionRequest
+    this.onElicitationRequest = options.onElicitationRequest
+
+    this.rpc = new NdjsonJsonRpcConnection({
+      input: options.transport.input,
+      output: options.transport.output,
+      defaultTimeoutMs: options.defaultTimeoutMs ?? 30_000,
+      onRequest: (method, params) => this.handleAgentRequest(method, params),
+      onNotification: (method, params) => this.handleAgentNotification(method, params),
+      onClose: (err) => {
+        for (const tracker of this.activeTurns.values()) {
+          tracker.v2Resolve?.({ stopReason: 'error' })
+        }
+        this.activeTurns.clear()
+        options.onClose?.(err)
+      },
+    })
+  }
+
+  get capabilities(): AcpAgentCapabilities | undefined {
+    return this.capabilitiesValue
+  }
+
+  get authMethods(): readonly AcpAuthMethod[] {
+    return this.authMethodsValue
+  }
+
+  get isClosed(): boolean {
+    return this.rpc.isClosed
+  }
+
+  async initialize(options: AcpInitializeOptions = {}): Promise<{
+    readonly capabilities: AcpAgentCapabilities
+    readonly authMethods: readonly AcpAuthMethod[]
+  }> {
+    const preferredVersion: AcpProtocolVersion = options.preferredVersion ?? 2
+    const advertiseTerminalAuth = options.advertiseTerminalAuth ?? true
+
+    const params =
+      preferredVersion === 2
+        ? {
+            protocolVersion: 2,
+            info: {
+              name: this.clientName,
+              title: this.clientTitle,
+              version: this.clientVersion,
+            },
+            capabilities: {
+              ...(advertiseTerminalAuth ? { auth: { terminal: {} } } : {}),
+              elicitation: { form: {}, url: {} },
+            },
+          }
+        : {
+            protocolVersion: 1,
+            clientInfo: {
+              name: this.clientName,
+              version: this.clientVersion,
+            },
+            clientCapabilities: {
+              ...(advertiseTerminalAuth ? { auth: { terminal: true } } : {}),
+              elicitation: { form: {}, url: {} },
+            },
+          }
+
+    const raw = await this.rpc.request('initialize', params)
+    const normalized = normalizeInitializeResult(raw)
+    this.capabilitiesValue = normalized.capabilities
+    this.authMethodsValue = normalized.authMethods
+    return normalized
+  }
+
+  /**
+   * Connect with automatic v2 -> v1 clean reconnect:
+   * Per ACP v2 migration rules & agy 1.5.30 field probe, a v1-only agent that
+   * downgrades a v2 initialize ignores v2 `capabilities`, losing v1 client
+   * capabilities like `auth.terminal` (so `terminal-login` disappears).
+   * When that downgrade is detected, this factory cleanly reopens a fresh
+   * transport and initializes natively as v1.
+   */
+  static async connectWithNegotiation(
+    createTransport: () => AcpTransport,
+    options: Omit<AcpClientOptions, 'transport'> & AcpInitializeOptions = {},
+  ): Promise<{
+    readonly client: AcpClient
+    readonly capabilities: AcpAgentCapabilities
+    readonly authMethods: readonly AcpAuthMethod[]
+    readonly renegotiatedAsV1: boolean
+  }> {
+    const preferredVersion = options.preferredVersion ?? 2
+    const advertiseTerminalAuth = options.advertiseTerminalAuth ?? true
+
+    const firstClient = new AcpClient({ ...options, transport: createTransport() })
+    try {
+      const first = await firstClient.initialize({ preferredVersion, advertiseTerminalAuth })
+      if (preferredVersion === 2 && first.capabilities.protocolVersion === 1 && advertiseTerminalAuth) {
+        const hasTerminalAuth = first.authMethods.some((m) => m.type === 'terminal')
+        if (!hasTerminalAuth) {
+          firstClient.close()
+          const v1Client = new AcpClient({ ...options, transport: createTransport() })
+          try {
+            const v1 = await v1Client.initialize({ preferredVersion: 1, advertiseTerminalAuth })
+            return {
+              client: v1Client,
+              capabilities: v1.capabilities,
+              authMethods: v1.authMethods,
+              renegotiatedAsV1: true,
+            }
+          } catch (err) {
+            v1Client.close()
+            throw err
+          }
+        }
+      }
+      return {
+        client: firstClient,
+        capabilities: first.capabilities,
+        authMethods: first.authMethods,
+        renegotiatedAsV1: false,
+      }
+    } catch (err) {
+      firstClient.close()
+      throw err
+    }
+  }
+
+  async createSession(params: AcpCreateSessionParams): Promise<AcpCreateSessionResult> {
+    const wireParams: Record<string, unknown> = {
+      cwd: params.cwd,
+      mcpServers: toWireMcpServers(params.mcpServers ?? []),
+    }
+    if (params.additionalDirectories && params.additionalDirectories.length > 0) {
+      wireParams.additionalDirectories = [...params.additionalDirectories]
+    }
+    const raw = await this.rpc.request('session/new', wireParams)
+    if (!isRec(raw) || typeof raw.sessionId !== 'string') {
+      throw new JsonRpcError(-32603, 'ACP session/new returned no sessionId')
+    }
+    const tier = extractTierInfo(raw)
+    return {
+      sessionId: raw.sessionId,
+      configOptions: normalizeConfigOptions(raw.configOptions),
+      availableCommands: normalizeSlashCommands(raw.availableCommands),
+      ...(tier ? { tier } : {}),
+    }
+  }
+
+  async setConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string,
+    type = 'select',
+  ): Promise<readonly AcpConfigOption[]> {
+    const isV2 = this.capabilitiesValue?.protocolVersion === 2
+    const raw = await this.rpc.request('session/set_config_option', {
+      sessionId,
+      configId,
+      value,
+      ...(isV2 ? { type } : {}),
+    })
+    return isRec(raw) ? normalizeConfigOptions(raw.configOptions) : []
+  }
+
+  async listSessions(): Promise<unknown> {
+    return this.rpc.request('session/list', {})
+  }
+
+  async resumeSession(sessionId: string, replayFromStart = false): Promise<unknown> {
+    const isV2 = this.capabilitiesValue?.protocolVersion === 2
+    return this.rpc.request('session/resume', {
+      sessionId,
+      ...(isV2 && replayFromStart ? { replayFrom: { type: 'start' } } : {}),
+    })
+  }
+
+  async forkSession(sessionId: string): Promise<{ readonly sessionId: string }> {
+    const raw = await this.rpc.request('session/fork', { sessionId })
+    if (!isRec(raw) || typeof raw.sessionId !== 'string') {
+      throw new JsonRpcError(-32603, 'ACP session/fork returned no sessionId')
+    }
+    return { sessionId: raw.sessionId }
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    await this.rpc.request('session/close', { sessionId })
+  }
+
+  cancelSession(sessionId: string): void {
+    this.rpc.notify('session/cancel', { sessionId })
+  }
+
+  async getQuotaStatus(): Promise<QuotaSnapshot | null> {
+    if (!this.capabilitiesValue?.supportsQuotaStatus) return null
+    const raw = await this.rpc.request('quota/status', {})
+    return normalizeQuotaSnapshot(raw, 'acp_protocol', this.now())
+  }
+
+  async sendPrompt(
+    sessionId: string,
+    prompt: readonly AcpPromptBlock[],
+    options: { readonly idempotencyKey?: string; readonly signal?: AbortSignal } = {},
+  ): Promise<AcpSendPromptResult> {
+    const isV2 = this.capabilitiesValue?.protocolVersion === 2
+    const turnId = randomUUID()
+    const startedAtMs = this.now()
+
+    const tracker: ActiveTurnTracker = {
+      turnId,
+      sessionId,
+      startedAtMs,
+      outputChars: 0,
+      toolStarts: new Map<string, number>(),
+      toolDurationMs: 0,
+      toolCallCount: 0,
+    }
+    this.activeTurns.set(sessionId, tracker)
+
+    if (!isV2) {
+      this.emit({ kind: 'state_update', sessionId, state: 'running' })
+    }
+
+    const onAbort = (): void => {
+      this.cancelSession(sessionId)
+    }
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+
+    try {
+      const wireParams: Record<string, unknown> = {
+        sessionId,
+        prompt,
+        ...(isV2 && options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+      }
+
+      if (!isV2) {
+        const raw = await this.rpc.request('session/prompt', wireParams, {
+          timeoutMs: this.promptTimeoutMs,
+          signal: options.signal,
+        })
+        const stopReason = isRec(raw) ? str(raw.stopReason) : undefined
+        const turnUsage = extractTurnUsage(raw)
+        if (turnUsage) {
+          tracker.lastUsage = { ...tracker.lastUsage, ...turnUsage }
+          this.emit({ kind: 'usage', sessionId, usage: tracker.lastUsage })
+        }
+        this.emit({
+          kind: 'state_update',
+          sessionId,
+          state: 'idle',
+          ...(stopReason ? { stopReason } : {}),
+        })
+        const telemetry = this.finalizeTelemetry(tracker, stopReason)
+        return {
+          turnId,
+          ...(stopReason ? { stopReason } : {}),
+          telemetry,
+          ...(tracker.ineligible ? { ineligible: tracker.ineligible } : {}),
+        }
+      }
+
+      // ACP v2: `session/prompt` acknowledges insertion with `messageId`;
+      // turn completion arrives asynchronously via `state_update: idle`.
+      const idlePromise = new Promise<{ readonly stopReason?: AcpStopReason }>((resolve) => {
+        tracker.v2Resolve = resolve
+      })
+      const ack = await this.rpc.request('session/prompt', wireParams, {
+        timeoutMs: 30_000,
+        signal: options.signal,
+      })
+      const messageId = isRec(ack) ? str(ack.messageId) : undefined
+      const done = await idlePromise
+      const telemetry = this.finalizeTelemetry(tracker, done.stopReason)
+      return {
+        turnId,
+        ...(messageId ? { messageId } : {}),
+        ...(done.stopReason ? { stopReason: done.stopReason } : {}),
+        telemetry,
+        ...(tracker.ineligible ? { ineligible: tracker.ineligible } : {}),
+      }
+    } finally {
+      options.signal?.removeEventListener('abort', onAbort)
+      this.activeTurns.delete(sessionId)
+    }
+  }
+
+  close(): void {
+    this.rpc.close()
+    this.transport.dispose()
+  }
+
+  private emit(event: NormalizedSessionEvent): void {
+    try {
+      this.onEvent?.(event)
+    } catch {
+      // Keep wire alive even if a UI subscriber throws.
+    }
+  }
+
+  private finalizeTelemetry(
+    tracker: ActiveTurnTracker,
+    stopReason?: AcpStopReason,
+  ): AcpTurnTelemetry {
+    const completedAtMs = this.now()
+    for (const started of tracker.toolStarts.values()) {
+      tracker.toolDurationMs += Math.max(0, completedAtMs - started)
+    }
+    tracker.toolStarts.clear()
+
+    const totalMs = Math.max(0, completedAtMs - tracker.startedAtMs)
+    const ttftMs =
+      tracker.firstChunkAtMs !== undefined
+        ? Math.max(0, tracker.firstChunkAtMs - tracker.startedAtMs)
+        : undefined
+    const genWindowMs =
+      tracker.firstChunkAtMs !== undefined
+        ? Math.max(1, completedAtMs - tracker.firstChunkAtMs - tracker.toolDurationMs)
+        : Math.max(1, totalMs - tracker.toolDurationMs)
+    const estimatedTokens = tracker.lastUsage?.outputTokens ?? Math.round(tracker.outputChars / 4)
+    const estimatedTokPerSec =
+      estimatedTokens > 0 ? Math.round((estimatedTokens / (genWindowMs / 1000)) * 10) / 10 : undefined
+
+    return {
+      turnId: tracker.turnId,
+      sessionId: tracker.sessionId,
+      startedAtMs: tracker.startedAtMs,
+      ...(tracker.firstChunkAtMs !== undefined ? { firstChunkAtMs: tracker.firstChunkAtMs } : {}),
+      completedAtMs,
+      ...(ttftMs !== undefined ? { ttftMs } : {}),
+      totalMs,
+      toolDurationMs: tracker.toolDurationMs,
+      toolCallCount: tracker.toolCallCount,
+      outputChars: tracker.outputChars,
+      ...(estimatedTokPerSec !== undefined ? { estimatedTokPerSec } : {}),
+      ...(stopReason ? { stopReason } : {}),
+      ...(tracker.lastUsage ? { usage: tracker.lastUsage } : {}),
+    }
+  }
+
+  private handleAgentNotification(method: string, params: unknown): void {
+    if (method === 'quota/status_update') {
+      const snapshot = normalizeQuotaSnapshot(params, 'acp_protocol', this.now())
+      this.emit({ kind: 'quota_update', snapshot })
+      return
+    }
+
+    if (method !== 'session/update' || !isRec(params)) {
+      return
+    }
+
+    const sessionId = str(params.sessionId)
+    if (!sessionId) return
+    const events = normalizeSessionUpdate(sessionId, params.update)
+    const tracker = this.activeTurns.get(sessionId)
+
+    for (const event of events) {
+      if (tracker) {
+        this.recordTelemetryEvent(tracker, event)
+      }
+      this.emit(event)
+      if (tracker && event.kind === 'state_update' && event.state === 'idle') {
+        tracker.v2Resolve?.({ stopReason: event.stopReason })
+        tracker.v2Resolve = undefined
+      }
+    }
+  }
+
+  private recordTelemetryEvent(tracker: ActiveTurnTracker, event: NormalizedSessionEvent): void {
+    const t = this.now()
+    if (event.kind === 'message_chunk' && event.role === 'assistant') {
+      if (tracker.firstChunkAtMs === undefined) tracker.firstChunkAtMs = t
+      tracker.outputChars += event.text.length
+    } else if (event.kind === 'thought_chunk') {
+      if (tracker.firstChunkAtMs === undefined) tracker.firstChunkAtMs = t
+      tracker.outputChars += event.text.length
+    } else if (event.kind === 'tool_call') {
+      const id = event.tool.toolCallId
+      const status = event.tool.status
+      if (!tracker.toolStarts.has(id) && status !== 'completed' && status !== 'failed' && status !== 'cancelled') {
+        tracker.toolStarts.set(id, t)
+        tracker.toolCallCount += 1
+      } else if (
+        tracker.toolStarts.has(id) &&
+        (status === 'completed' || status === 'failed' || status === 'cancelled')
+      ) {
+        const started = tracker.toolStarts.get(id)!
+        tracker.toolDurationMs += Math.max(0, t - started)
+        tracker.toolStarts.delete(id)
+      }
+    } else if (event.kind === 'usage') {
+      tracker.lastUsage = { ...tracker.lastUsage, ...event.usage }
+    } else if (event.kind === 'ineligible_detected') {
+      tracker.ineligible = {
+        reason: event.reason,
+        ...(event.verificationUrl ? { verificationUrl: event.verificationUrl } : {}),
+      }
+    }
+  }
+
+  private async handleAgentRequest(method: string, params: unknown): Promise<unknown> {
+    if (method === 'session/request_permission') {
+      const rec = isRec(params) ? params : {}
+      const sessionId = str(rec.sessionId) ?? ''
+      const toolCall = isRec(rec.toolCall) ? rec.toolCall : undefined
+      const rawOptions = Array.isArray(rec.options) ? rec.options : []
+      const options = rawOptions
+        .filter(isRec)
+        .map((o) => ({
+          optionId: str(o.optionId) ?? str(o.id) ?? '',
+          name: str(o.name) ?? str(o.label) ?? '',
+          ...(str(o.kind) ? { kind: str(o.kind) } : {}),
+        }))
+        .filter((o) => o.optionId.length > 0)
+
+      const req: AcpPermissionRequest = {
+        sessionId,
+        ...(toolCall && str(toolCall.toolCallId) ? { toolCallId: str(toolCall.toolCallId) } : {}),
+        ...(str(rec.title) ?? (toolCall ? str(toolCall.title) : undefined)
+          ? { title: str(rec.title) ?? str(toolCall?.title) }
+          : {}),
+        options,
+        raw: params,
+      }
+      if (!this.onPermissionRequest) {
+        return { outcome: { outcome: 'cancelled' } } satisfies AcpPermissionResponse
+      }
+      return this.onPermissionRequest(req)
+    }
+
+    if (method === 'elicitation/create') {
+      const rec = isRec(params) ? params : {}
+      const req: AcpElicitationRequest = {
+        ...(str(rec.sessionId) ? { sessionId: str(rec.sessionId) } : {}),
+        message: str(rec.message) ?? '',
+        ...(str(rec.mode) ? { mode: str(rec.mode) } : {}),
+        ...(rec.requestedSchema !== undefined ? { schema: rec.requestedSchema } : {}),
+        ...(str(rec.url) ? { url: str(rec.url) } : {}),
+        raw: params,
+      }
+      if (!this.onElicitationRequest) {
+        return { action: 'cancel' } satisfies AcpElicitationResponse
+      }
+      return this.onElicitationRequest(req)
+    }
+
+    throw new JsonRpcError(-32601, `Client method not supported: ${method}`)
+  }
+}

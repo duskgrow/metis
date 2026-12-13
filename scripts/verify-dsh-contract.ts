@@ -17,11 +17,18 @@ export interface ForbiddenImportViolation {
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.mjs', '.cjs'])
 const SKIPPED_DIRS = new Set(['node_modules', 'dist', '.metis-dev'])
 const FORBIDDEN_PKG = '@deepseek-ai\\/(?:dsh[^\\s\'"`]*|cordis(?:[-/][^\\s\'"`]*)?|schemastery(?:[-/][^\\s\'"`]*)?)'
-const IMPORT_PATTERNS: readonly RegExp[] = [
-  new RegExp(`\\bfrom\\s+['"](${FORBIDDEN_PKG})['"]`, 'g'),
-  new RegExp(`(?:^|[;\\s])import\\s+['"](${FORBIDDEN_PKG})['"]`, 'g'),
-  new RegExp(`\\b(?:import|require(?:\\.resolve)?|import\\.meta\\.resolve)\\s*\\(\\s*['"\`](${FORBIDDEN_PKG})['"\`]`, 'g'),
-]
+const FORBIDDEN_ACP_PKG = '@agentclientprotocol\\/(?:[^\\s\'"`]+)'
+
+function makeImportPatterns(pkgPattern: string): readonly RegExp[] {
+  return [
+    new RegExp(`\\bfrom\\s+['"](${pkgPattern})['"]`, 'g'),
+    new RegExp(`(?:^|[;\\s])import\\s+['"](${pkgPattern})['"]`, 'g'),
+    new RegExp(`\\b(?:import|require(?:\\.resolve)?|import\\.meta\\.resolve)\\s*\\(\\s*['"\`](${pkgPattern})['"\`]`, 'g'),
+  ]
+}
+
+const IMPORT_PATTERNS: readonly RegExp[] = makeImportPatterns(FORBIDDEN_PKG)
+const ACP_IMPORT_PATTERNS: readonly RegExp[] = makeImportPatterns(FORBIDDEN_ACP_PKG)
 
 function stripLineComments(line: string, inBlockComment: boolean): { code: string; inBlockComment: boolean } {
   let active = line
@@ -46,7 +53,12 @@ function stripLineComments(line: string, inBlockComment: boolean): { code: strin
   return { code: active, inBlockComment: block }
 }
 
-export function findForbiddenImportsInSource(source: string, relFile: string): ForbiddenImportViolation[] {
+function findMatchingImportsInSource(
+  source: string,
+  relFile: string,
+  prefixMarker: string,
+  patterns: readonly RegExp[],
+): ForbiddenImportViolation[] {
   const violations: ForbiddenImportViolation[] = []
   const lines = source.split(/\r?\n/)
   let inBlockComment = false
@@ -54,9 +66,9 @@ export function findForbiddenImportsInSource(source: string, relFile: string): F
     const rawLine = lines[i] ?? ''
     const stripped = stripLineComments(rawLine, inBlockComment)
     inBlockComment = stripped.inBlockComment
-    if (!stripped.code.includes('@deepseek-ai/')) continue
+    if (!stripped.code.includes(prefixMarker)) continue
     const seenOnLine = new Set<string>()
-    for (const pattern of IMPORT_PATTERNS) {
+    for (const pattern of patterns) {
       pattern.lastIndex = 0
       let match: RegExpExecArray | null
       while ((match = pattern.exec(stripped.code)) !== null) {
@@ -71,16 +83,28 @@ export function findForbiddenImportsInSource(source: string, relFile: string): F
   return violations
 }
 
-export function scanForbiddenDshImports(rootDir: string): {
+export function findForbiddenImportsInSource(source: string, relFile: string): ForbiddenImportViolation[] {
+  return findMatchingImportsInSource(source, relFile, '@deepseek-ai/', IMPORT_PATTERNS)
+}
+
+export function findForbiddenAcpImportsInSource(source: string, relFile: string): ForbiddenImportViolation[] {
+  return findMatchingImportsInSource(source, relFile, '@agentclientprotocol/', ACP_IMPORT_PATTERNS)
+}
+
+function scanPackageBoundary(
+  rootDir: string,
+  allowedDir: string,
+  prefixMarker: string,
+  patterns: readonly RegExp[],
+): {
   readonly scannedFiles: number
   readonly violations: readonly ForbiddenImportViolation[]
 } {
-  const adapterRoot = resolve(rootDir, 'packages', 'dsh-adapter')
   const violations: ForbiddenImportViolation[] = []
   let scannedFiles = 0
 
   const walk = (dir: string): void => {
-    if (!existsSync(dir) || resolve(dir) === adapterRoot) return
+    if (!existsSync(dir) || resolve(dir) === allowedDir) return
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (entry.isDirectory()) {
         if (SKIPPED_DIRS.has(entry.name)) continue
@@ -92,14 +116,33 @@ export function scanForbiddenDshImports(rootDir: string): {
       scannedFiles += 1
       const relFile = relative(rootDir, fullPath).replaceAll('\\', '/')
       const source = readFileSync(fullPath, 'utf8')
-      if (!source.includes('@deepseek-ai/')) continue
-      violations.push(...findForbiddenImportsInSource(source, relFile))
+      if (!source.includes(prefixMarker)) continue
+      violations.push(...findMatchingImportsInSource(source, relFile, prefixMarker, patterns))
     }
   }
 
   walk(join(rootDir, 'packages'))
   walk(join(rootDir, 'apps'))
   return { scannedFiles, violations }
+}
+
+export function scanForbiddenDshImports(rootDir: string): {
+  readonly scannedFiles: number
+  readonly violations: readonly ForbiddenImportViolation[]
+} {
+  return scanPackageBoundary(rootDir, resolve(rootDir, 'packages', 'dsh-adapter'), '@deepseek-ai/', IMPORT_PATTERNS)
+}
+
+export function scanForbiddenAcpImports(rootDir: string): {
+  readonly scannedFiles: number
+  readonly violations: readonly ForbiddenImportViolation[]
+} {
+  return scanPackageBoundary(
+    rootDir,
+    resolve(rootDir, 'packages', 'acp-runtime'),
+    '@agentclientprotocol/',
+    ACP_IMPORT_PATTERNS,
+  )
 }
 
 function runContractVerification(): void {
@@ -168,6 +211,12 @@ function runContractVerification(): void {
   const importScan = scanForbiddenDshImports(root)
   for (const v of importScan.violations) {
     errors.push(`${v.file}:${v.line}: forbidden import "${v.specifier}" (ADR 0002: isolate inside packages/dsh-adapter)`)
+  }
+
+  // 4. Enforce ADR 0008: no @agentclientprotocol/* imports outside packages/acp-runtime
+  const acpScan = scanForbiddenAcpImports(root)
+  for (const v of acpScan.violations) {
+    errors.push(`${v.file}:${v.line}: forbidden import "${v.specifier}" (ADR 0008: isolate inside packages/acp-runtime)`)
   }
 
   if (errors.length > 0) {

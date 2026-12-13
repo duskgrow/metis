@@ -79,3 +79,70 @@ export interface SaveProviderConfigInput {
   readonly baseURL?: string
   readonly customModelId?: string
 }
+
+export type ExternalEngineStatus =
+  | 'not_installed'
+  | 'installed'
+  | 'connecting'
+  | 'auth_required'
+  | 'ineligible'
+  | 'ready'
+  | 'error'
+
+export interface ExternalQuotaMeter {
+  readonly meterId: string
+  readonly label?: string
+  readonly usedPercent?: number
+  readonly used?: number
+  readonly limit?: number
+  readonly remaining?: number
+  readonly unit?: string
+  readonly window?: string
+  readonly resetsAt?: string
+  readonly status?: 'ok' | 'warning' | 'exceeded'
+}
+
+export interface ExternalQuotaPool {
+  readonly poolId: string
+  readonly label?: string
+  readonly description?: string
+  readonly state?: 'available' | 'exhausted' | 'unavailable'
+  readonly meters: readonly ExternalQuotaMeter[]
+}
+
+export interface ExternalQuotaSnapshot {
+  readonly source: 'acp_protocol' | 'cli_probe' | 'local_estimate'
+  readonly capturedAtMs: number
+  readonly pools: readonly ExternalQuotaPool[]
+}
+
+export interface ExternalEngineModelInfo {
+  readonly id: string
+  readonly displayName: string
+  readonly contextWindow?: number
+  readonly efforts?: readonly { readonly id: string; readonly label: string }[]
+  readonly defaultEffort?: string
+}
+
+export interface ExternalEngineInfo {
+  readonly id: string
+  readonly displayName: string
+  readonly builtin: boolean
+  readonly enabled: boolean
+  readonly command: string
+  readonly commandOverride?: string
+  readonly args: readonly string[]
+  readonly status: ExternalEngineStatus
+  readonly commandPath?: string
+  readonly version?: string
+  readonly versionWarning?: string
+  readonly minRecommendedVersion?: string
+  readonly installDocsUrl?: string
+  readonly installCommandHint?: string
+  readonly models?: readonly ExternalEngineModelInfo[]
+  readonly authMethods?: readonly { readonly id: string; readonly name: string; readonly type?: string; readonly args?: readonly string[] }[]
+  readonly tier?: { readonly id: string; readonly name: string; readonly upgradeUri?: string }
+  readonly quota?: ExternalQuotaSnapshot
+  readonly reason?: string
+  readonly verificationUrl?: string
+}

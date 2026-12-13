@@ -175,7 +175,7 @@ export function ensureMetisServerProfile(
     ensureScopedSymlink(nodeModulesDir, pkgName, targetDir)
   }
   const req = createRequire(import.meta.url)
-  for (const extra of ['@metis/protocol', '@metis/dsh-adapter']) {
+  for (const extra of ['@metis/protocol', '@metis/dsh-adapter', '@metis/acp-runtime']) {
     try {
       const target = dirname(req.resolve(`${extra}/package.json`))
       ensureScopedSymlink(nodeModulesDir, extra, target)
@@ -198,6 +198,7 @@ export function unlinkMetisProfileLinks(profileDir: string): void {
     ...METIS_PROFILE_BUNDLES.headless,
     '@metis/protocol',
     '@metis/dsh-adapter',
+    '@metis/acp-runtime',
   ])
   for (const name of knownPackages) {
     if (!name.startsWith('@metis/')) continue

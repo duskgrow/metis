@@ -16,6 +16,111 @@ export interface DispatchNodeRpcContext {
   readonly nextId: () => string
 }
 
+function jsonPostInit(body: Record<string, unknown>): RequestInit {
+  return {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }
+}
+
+async function dispatchAcp(
+  handle: MetisNodeHandle,
+  method: string,
+  p: Record<string, unknown>,
+  sessionId: string | undefined,
+): Promise<IpcResult<unknown> | undefined> {
+  switch (method) {
+    case 'acp:enginesList': {
+      const qs = p.probe === true ? '?probe=1' : ''
+      return ok(await handle.fetchJson(`/api/metis/acp/engines${qs}`))
+    }
+    case 'acp:engineConnect': {
+      const driverId = strTrim(p, 'driverId')
+      if (!driverId) return invalid('missing_driver_id')
+      return ok(await handle.fetchJson('/api/metis/acp/engines/connect', jsonPostInit(compactObj({
+        driverId,
+        commandOverride: typeof p.commandOverride === 'string' ? p.commandOverride : undefined,
+      }))))
+    }
+    case 'acp:engineDisconnect': {
+      const driverId = strTrim(p, 'driverId')
+      if (!driverId) return invalid('missing_driver_id')
+      return ok(await handle.fetchJson('/api/metis/acp/engines/disconnect', jsonPostInit({ driverId })))
+    }
+    case 'acp:engineCustom':
+      return ok(await handle.fetchJson('/api/metis/acp/engines/custom', jsonPostInit(compactObj({
+        action: strTrim(p, 'action'),
+        id: strTrim(p, 'id'),
+        driverId: strTrim(p, 'driverId'),
+        displayName: strTrim(p, 'displayName'),
+        command: strTrim(p, 'command'),
+        args: Array.isArray(p.args) || typeof p.args === 'string' ? p.args : undefined,
+      }))))
+    case 'acp:quota': {
+      const driverId = strTrim(p, 'driverId')
+      const qs = driverId ? `?driverId=${encodeURIComponent(driverId)}` : ''
+      return ok(await handle.fetchJson(`/api/metis/acp/quota${qs}`))
+    }
+    case 'acp:sessionsList':
+      return ok(await handle.fetchJson('/api/metis/acp/sessions'))
+    case 'acp:sessionCreate': {
+      const driverId = strTrim(p, 'driverId')
+      const cwd = strTrim(p, 'cwd')
+      if (!driverId || !cwd) return invalid('missing_driver_or_cwd')
+      return ok(await handle.fetchJson('/api/metis/acp/sessions', jsonPostInit(compactObj({
+        driverId,
+        cwd,
+        additionalDirectories: Array.isArray(p.additionalDirectories) ? p.additionalDirectories : undefined,
+        mcpServers: Array.isArray(p.mcpServers) ? p.mcpServers : undefined,
+      }))))
+    }
+    case 'acp:sessionEvents': {
+      if (!sessionId) return invalid('missing_session_id')
+      const sinceSeq = parseIntOpt(p.sinceSeq)
+      const q = new URLSearchParams({ sessionId })
+      if (sinceSeq !== undefined) q.set('sinceSeq', String(sinceSeq))
+      return ok(await handle.fetchJson(`/api/metis/acp/sessions/events?${q.toString()}`))
+    }
+    case 'acp:sessionPrompt': {
+      if (!sessionId) return invalid('missing_session_id')
+      return ok(await handle.fetchJson('/api/metis/acp/sessions/prompt', jsonPostInit(compactObj({
+        sessionId,
+        text: typeof p.text === 'string' ? p.text : undefined,
+        blocks: Array.isArray(p.blocks) ? p.blocks : undefined,
+        idempotencyKey: strTrim(p, 'idempotencyKey'),
+        async: p.async === true ? true : undefined,
+      }))))
+    }
+    case 'acp:sessionConfig': {
+      const configId = strTrim(p, 'configId')
+      const value = strTrim(p, 'value')
+      if (!sessionId || !configId || !value) return invalid('missing_config_fields')
+      return ok(await handle.fetchJson('/api/metis/acp/sessions/config', jsonPostInit({ sessionId, configId, value })))
+    }
+    case 'acp:sessionCancel':
+      return !sessionId
+        ? invalid('missing_session_id')
+        : ok(await handle.fetchJson('/api/metis/acp/sessions/cancel', jsonPostInit({ sessionId })))
+    case 'acp:sessionPermission': {
+      const requestId = strTrim(p, 'requestId')
+      if (!sessionId || !requestId) return invalid('missing_permission_fields')
+      return ok(await handle.fetchJson('/api/metis/acp/sessions/permission', jsonPostInit(compactObj({
+        sessionId,
+        requestId,
+        optionId: strTrim(p, 'optionId'),
+        cancel: p.cancel === true ? true : undefined,
+      }))))
+    }
+    case 'acp:sessionClose':
+      return !sessionId
+        ? invalid('missing_session_id')
+        : ok(await handle.fetchJson('/api/metis/acp/sessions/close', jsonPostInit({ sessionId })))
+    default:
+      return undefined
+  }
+}
+
 async function dispatchConfigAndWorkspace(
   handle: MetisNodeHandle,
   method: string,
@@ -122,6 +227,9 @@ export async function dispatchNodeRpc(
   const sessionId = strTrim(p, 'sessionId')
 
   try {
+    const acpRes = await dispatchAcp(handle, method, p, sessionId)
+    if (acpRes !== undefined) return acpRes
+
     const secondary = await dispatchConfigAndWorkspace(handle, method, p, sessionId)
     if (secondary !== undefined) return secondary
 
