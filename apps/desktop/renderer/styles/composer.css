@@ -79,33 +79,21 @@
   background: color-mix(in oklch, var(--metis-status-danger) 10%, transparent);
   display: flex; flex-direction: column; gap: 7px; font-size: 11.5px;
 }
-.effort-segment { display: flex; align-items: center; gap: 3px; width: 100%; }
-.effort-btn {
-  flex: 1; min-width: 0; height: 24px; padding: 0 6px; border-radius: 5px; font-size: 11px;
-  color: var(--metis-text-secondary); border: 1px solid var(--metis-border-subtle);
-  transition: background-color 95ms ease, border-color 95ms ease, color 95ms ease;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.effort-btn:hover { background: var(--metis-bg-hover); color: var(--metis-text-primary); }
-.effort-btn.active { border-color: var(--metis-accent); background: var(--metis-accent-subtle); color: var(--metis-text-primary); font-weight: 500; }
-.effort-btn.active.intensive { color: var(--metis-accent); }
 .composer-action-btn { height: 28px; padding: 0 10px; }
 .composer-inline { display: inline-flex; align-items: center; gap: 6px; }
 .perm-risk-tag { font-size: 10.5px; color: var(--metis-status-danger); }
 .perm-confirm-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .perm-confirm-actions button { height: 24px; font-size: 11.5px; }
 
-/* Model & Dynamic Effort Picker */
-.mep-trigger { max-width: 230px; }
+/* Decoupled Model Picker & Effort Picker */
+.mep-trigger { max-width: 210px; }
 .mep-glyph {
   width: 15px; height: 15px; border-radius: 4px; font-size: 9.5px; font-weight: 650;
   display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
   background: var(--metis-bg-hover); border: 1px solid var(--metis-border-subtle); color: var(--metis-text-secondary);
 }
 .mep-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 146px; }
-.mep-spark { font-size: 11px; line-height: 1; color: var(--metis-text-muted); }
-.mep-spark.on { color: var(--metis-accent); }
-.mep-bars { display: inline-flex; align-items: flex-end; flex-shrink: 0; }
+.mep-chevron { color: var(--metis-text-muted); flex-shrink: 0; }
 .mep-popover { width: 320px; max-width: calc(100vw - 32px); padding: 7px; gap: 6px; }
 .model-search-box { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--metis-border-subtle); background: var(--metis-bg-canvas); }
 .model-search-input { flex: 1; min-width: 0; border: none; background: transparent; font-size: 12px; outline: none; }
@@ -119,10 +107,32 @@
 .mep-unconf-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px; font-size: 11.5px; color: var(--metis-text-muted); }
 .mep-cfg-btn { font-size: 11px; color: var(--metis-accent); padding: 2px 6px; border-radius: 4px; }
 .mep-cfg-btn:hover { background: var(--metis-accent-subtle); }
-.mep-effort-footer { border-top: 1px solid var(--metis-border-subtle); padding-top: 6px; display: flex; flex-direction: column; gap: 5px; }
-.mep-effort-head { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--metis-text-muted); padding: 0 2px; }
-.mep-toggle-pill { height: 22px; padding: 0 9px; border-radius: 999px; font-size: 11px; border: 1px solid var(--metis-border-subtle); color: var(--metis-text-secondary); }
-.mep-toggle-pill.on { border-color: var(--metis-accent); background: var(--metis-accent-subtle); color: var(--metis-accent); font-weight: 500; }
+
+.effort-chip { max-width: 128px; color: var(--metis-text-secondary); }
+.effort-chip-icon { color: var(--metis-text-muted); flex-shrink: 0; }
+.effort-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.effort-chip.on { color: var(--metis-text-primary); border-color: color-mix(in oklch, var(--metis-accent) 32%, var(--metis-border-subtle)); }
+.effort-chip.on .effort-chip-icon { color: var(--metis-accent); }
+.effort-chip.intensive {
+  color: var(--metis-text-primary);
+  border-color: color-mix(in oklch, var(--metis-accent) 42%, var(--metis-border-subtle));
+  background: color-mix(in oklch, var(--metis-accent-subtle) 65%, transparent);
+}
+.effort-chip.intensive .effort-chip-icon { color: var(--metis-accent); }
+.effort-popover { min-width: 176px; max-width: 260px; padding: 5px; gap: 2px; outline: none; }
+.effort-popover-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.effort-option { align-items: center; padding: 6px 8px; gap: 10px; }
+.effort-option-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.effort-option-head { display: inline-flex; align-items: center; gap: 6px; }
+.effort-option-label { font-size: 12px; font-weight: 500; color: var(--metis-text-primary); }
+.effort-option.intensive .effort-option-label { color: var(--metis-accent); }
+.effort-hint-tag {
+  font-size: 10px; line-height: 1.2; padding: 1px 5px; border-radius: 4px;
+  background: var(--metis-bg-hover); color: var(--metis-text-muted); font-weight: 500;
+}
+.effort-hint-tag.intensive { background: var(--metis-accent-subtle); color: var(--metis-accent); }
+.effort-option-desc { font-size: 11px; color: var(--metis-text-muted); line-height: 1.35; }
+.effort-option-check { color: var(--metis-accent); flex-shrink: 0; }
 
 /* Inline Error & No-Model Warning Bars above Composer */
 .composer-error-bar {

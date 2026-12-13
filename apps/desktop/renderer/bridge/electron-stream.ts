@@ -138,12 +138,34 @@ function upsertWireMessage(state: DesktopSnapshot, sessionId: string, msg: Messa
   state.messagesBySession[sessionId] = list
 }
 
+function stampReasoningTokens(state: DesktopSnapshot, sessionId: string, usage: Rec): boolean {
+  const rt = num(usage.reasoningTokens)
+  if (rt === undefined || rt <= 0) return false
+  const list = state.messagesBySession[sessionId] ?? []
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const m = list[i]
+    if (!m || m.role !== 'assistant' || m.receipt || m.systemContext) continue
+    const blocks = m.blocks
+    if (!blocks) return false
+    for (let j = blocks.length - 1; j >= 0; j -= 1) {
+      const blk = blocks[j]
+      if (blk?.kind === 'reasoning') {
+        blk.reasoningTokens = (blk.reasoningTokens ?? 0) + Math.round(rt)
+        return true
+      }
+    }
+    return false
+  }
+  return false
+}
+
 function applyStreamChunk(state: DesktopSnapshot, sessionId: string, payload: unknown, batchSeq: number): boolean {
   let hit = false
   if (isRec(payload)) {
     const u = isRec(payload.usage) ? payload.usage : isRec(payload.chunk) && isRec(payload.chunk.usage) ? payload.chunk.usage : null
     const session = u ? state.sessions.find((s) => s.id === sessionId) : undefined
     if (u && session && applyUsageToTelemetry(session.telemetry, u)) hit = true
+    if (u && stampReasoningTokens(state, sessionId, u)) hit = true
   }
   const tool = extractToolCallFromStream(payload); if (tool) { appendStreamingToolCall(state, sessionId, tool, batchSeq); hit = true }
   const reasoning = extractReasoningDelta(payload); if (reasoning) { appendStreamingBlock(state, sessionId, 'reasoning', reasoning, batchSeq); hit = true }
@@ -182,7 +204,8 @@ function applySessionEvent(state: DesktopSnapshot, sessionId: string, rawPayload
   const usageChanged = Boolean(usage && session && applyUsageToTelemetry(session.telemetry, usage))
   const msg = normalizeWireEventMessage(rawPayload, nextSeqFor(state.messagesBySession[sessionId] ?? []))
   if (msg) { upsertWireMessage(state, sessionId, { ...msg, timestamp: msg.timestamp || nowClock() }); return true }
-  return usageChanged
+  const stamped = Boolean(usage && stampReasoningTokens(state, sessionId, usage))
+  return usageChanged || stamped
 }
 
 export function applyElectronStreamBatch(batch: ElectronStreamBatch, state: DesktopSnapshot, hooks: StreamHooks): boolean {

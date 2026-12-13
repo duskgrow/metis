@@ -35,8 +35,10 @@ function DesktopWorkspace({
   const [diffOpen, setDiffOpen] = useState(false); const [inspectorTab, setInspectorTab] = useState<InspectorTab>('diff')
   const [inspectorFull, setInspectorFull] = useState(false); const [focusedDiffFile, setFocusedDiffFile] = useState<string | null>(null)
   const [comments, setComments] = useState<InlineDiffComment[]>([]); const [draftOverride, setDraftOverride] = useState<ComposerDraftOverride | null>(null)
-  const [terminalOpen, setTerminalOpen] = useState(false); const [remoteDirHost, setRemoteDirHost] = useState<HostNode | null>(null)
+  const [terminalOpen, setTerminalOpen] = useState(false); const [terminalMounted, setTerminalMounted] = useState(false); const [remoteDirHost, setRemoteDirHost] = useState<HostNode | null>(null)
   const commentSeqRef = useRef(0)
+
+  useEffect(() => { if (terminalOpen) setTerminalMounted(true) }, [terminalOpen])
 
   useEffect(() => { setFocusedDiffFile(null); setComments([]) }, [snapshot.activeSessionId])
 
@@ -150,7 +152,7 @@ function DesktopWorkspace({
             )}
             {diffOpen && (
               <InspectorPane
-                nodeId={activeNodeId} workspaceId={activeWorkspaceId} hostName={activeHostName}
+                nodeId={activeNodeId} workspaceId={activeWorkspaceId} sessionId={activeSession?.id} hostName={activeHostName}
                 activeTab={inspectorTab} onChangeTab={setInspectorTab} focusedFilePath={focusedDiffFile}
                 inlineComments={comments} onAddComment={addComment}
                 onRemoveComment={(id) => setComments((p) => p.filter((c) => c.id !== id))}
@@ -160,8 +162,8 @@ function DesktopWorkspace({
               />
             )}
           </div>
-          {terminalOpen && (
-            <TerminalDock key={activeNodeId || 'local'} nodeId={activeNodeId} hostName={activeHostName} sessionId={activeSession?.id} cwd={activeCwd} theme={theme} onClose={() => setTerminalOpen(false)} />
+          {(terminalMounted || terminalOpen) && (
+            <TerminalDock key={activeNodeId || 'local'} nodeId={activeNodeId} hostName={activeHostName} sessionId={activeSession?.id} cwd={activeCwd} theme={theme} visible={terminalOpen} onClose={() => setTerminalOpen(false)} />
           )}
         </div>
       </div>

@@ -9,6 +9,7 @@ export type InspectorTab = 'diff' | 'files'
 interface InspectorPaneProps {
   nodeId: string
   workspaceId: string
+  sessionId?: string
   hostName: string
   activeTab: InspectorTab
   onChangeTab: (tab: InspectorTab) => void
@@ -26,7 +27,7 @@ const MIN_WIDTH = 320
 const MAX_WIDTH = 680
 
 export function InspectorPane({
-  nodeId, workspaceId, hostName, activeTab, onChangeTab, focusedFilePath,
+  nodeId, workspaceId, sessionId, hostName, activeTab, onChangeTab, focusedFilePath,
   inlineComments, onAddComment, onRemoveComment, onSendComments,
   fullWidth, onToggleFullWidth, onClose,
 }: InspectorPaneProps) {
@@ -120,7 +121,7 @@ export function InspectorPane({
               onRemoveComment={onRemoveComment} onSendComments={onSendComments}
             />
           ) : (
-            <FilesView nodeId={nodeId} workspaceId={workspaceId} wide={fullWidth || width >= 540} />
+            <FilesView nodeId={nodeId} workspaceId={workspaceId} sessionId={sessionId} wide={fullWidth || width >= 540} />
           )}
         </div>
       </aside>

@@ -208,7 +208,26 @@ export async function dispatchNodeRpc(
       }
       case 'terminal:open': {
         const id = strTrim(p, 'terminalId') ?? strTrim(p, 'id') ?? nextId()
-        return await streams.openTerminal(handle, sessionId ?? '', id, finiteNum(p, 'cols') ?? 80, finiteNum(p, 'rows') ?? 24, strTrim(p, 'shellPath'))
+        return await streams.openTerminal(handle, sessionId ?? '', id, finiteNum(p, 'cols') ?? 80, finiteNum(p, 'rows') ?? 24, strTrim(p, 'shellPath'), strTrim(p, 'title'))
+      }
+      case 'terminal:list':
+        return ok(await handle.invoke('terminal', 'list', [sessionId ?? '']))
+      case 'terminal:attach': {
+        const terminalId = strTrim(p, 'terminalId')
+        return !terminalId ? invalid('missing_terminal_id') : streams.attachTerminal(handle, sessionId ?? '', terminalId, finiteNum(p, 'cols'), finiteNum(p, 'rows'))
+      }
+      case 'terminal:retain': {
+        const terminalId = strTrim(p, 'terminalId')
+        return !terminalId || typeof p.retained !== 'boolean'
+          ? invalid('missing_terminal_retain_fields')
+          : streams.retainTerminal(handle, sessionId ?? '', terminalId, p.retained)
+      }
+      case 'terminal:shells':
+        return ok(await handle.invoke('terminal', 'shells', [sessionId ?? '']))
+      case 'terminal:rename': {
+        const terminalId = strTrim(p, 'terminalId')
+        const title = strTrim(p, 'title')
+        return !terminalId || !title ? invalid('missing_terminal_rename_fields') : ok(await handle.invoke('terminal', 'rename', [sessionId ?? '', terminalId, title]))
       }
       case 'terminal:write': {
         const terminalId = strTrim(p, 'terminalId')

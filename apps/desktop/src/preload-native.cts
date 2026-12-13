@@ -69,6 +69,11 @@ const CHANNELS: MetisIpcChannels = {
   workspaceReadFile: 'metis:workspace:readFile',
 
   terminalOpen: 'metis:terminal:open',
+  terminalList: 'metis:terminal:list',
+  terminalAttach: 'metis:terminal:attach',
+  terminalRetain: 'metis:terminal:retain',
+  terminalShells: 'metis:terminal:shells',
+  terminalRename: 'metis:terminal:rename',
   terminalWrite: 'metis:terminal:write',
   terminalResize: 'metis:terminal:resize',
   terminalClose: 'metis:terminal:close',
@@ -153,6 +158,11 @@ const api: MetisDesktopBridge = {
   },
   terminal: {
     open: (req) => call(CHANNELS.terminalOpen, req),
+    list: (req) => call(CHANNELS.terminalList, req),
+    attach: (req) => call(CHANNELS.terminalAttach, req),
+    retain: (req) => call(CHANNELS.terminalRetain, req),
+    shells: (req) => call(CHANNELS.terminalShells, req),
+    rename: (req) => call(CHANNELS.terminalRename, req),
     write: (req) => call(CHANNELS.terminalWrite, req),
     resize: (req) => call(CHANNELS.terminalResize, req),
     close: (req) => call(CHANNELS.terminalClose, req),

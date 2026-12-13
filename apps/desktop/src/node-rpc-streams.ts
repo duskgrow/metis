@@ -66,6 +66,7 @@ export class NodeStreamManager {
   private readonly sessionFollows = new Map<string, MetisRemoteStream<unknown, unknown>>()
   private readonly projectionFollows = new Map<string, MetisRemoteStream<unknown, unknown>>()
   private readonly terminals = new Map<string, AttachedTerminal>()
+  private readonly retainedTerminals = new Map<string, MetisRemoteStream<unknown, unknown>>()
   private disposed = false
 
   constructor(nodeId: string, emit: (event: StreamEvent) => void, now: () => number) {
@@ -155,15 +156,55 @@ export class NodeStreamManager {
     }
   }
 
-  async openTerminal(handle: MetisNodeHandle, sessionId: string, id: string, cols: number, rows: number, shellPath?: string): Promise<IpcResult<unknown>> {
-    const created = await handle.invoke('terminal', 'create', [sessionId, { id, cols, rows, ...(shellPath ? { shellPath } : {}) }])
-    const terminalId = isRecord(created) && typeof created.id === 'string' ? created.id : id
+  private attachTerminalStream(handle: MetisNodeHandle, sessionId: string, terminalId: string, cols?: number, rows?: number): void {
     const existing = this.terminals.get(terminalId)
     if (existing) { this.terminals.delete(terminalId); try { existing.stream.dispose() } catch { /* ignore */ } }
     const stream = handle.openStream('terminal', 'attach', [sessionId, terminalId])
-    this.terminals.set(terminalId, { sessionId, stream, seq: 0 })
+    const entry: AttachedTerminal = { sessionId, stream, seq: 0 }
+    this.terminals.set(terminalId, entry)
+    if (cols !== undefined && rows !== undefined) {
+      entry.seq += 1
+      stream.send({ type: 'resize', sequence: entry.seq, cols, rows })
+    }
     void this.pumpTerminalAttach(sessionId, terminalId, stream)
-    return { ok: true, data: isRecord(created) ? { ...created, terminalId } : { id: terminalId, terminalId } }
+  }
+
+  async openTerminal(handle: MetisNodeHandle, sessionId: string, id: string, cols: number, rows: number, shellPath?: string, title?: string): Promise<IpcResult<unknown>> {
+    const created = await handle.invoke('terminal', 'create', [sessionId, { id, cols, rows, ...(shellPath ? { shellPath } : {}) }])
+    const terminalId = isRecord(created) && typeof created.id === 'string' ? created.id : id
+    if (title) {
+      try { await handle.invoke('terminal', 'rename', [sessionId, terminalId, title]) } catch { /* ignore */ }
+    }
+    this.attachTerminalStream(handle, sessionId, terminalId)
+    return { ok: true, data: isRecord(created) ? { ...created, terminalId, ...(title ? { title } : {}) } : { id: terminalId, terminalId, ...(title ? { title } : {}) } }
+  }
+
+  attachTerminal(handle: MetisNodeHandle, sessionId: string, terminalId: string, cols?: number, rows?: number): IpcResult<{ readonly id: string; readonly terminalId: string; readonly attached: true }> {
+    this.attachTerminalStream(handle, sessionId, terminalId, cols, rows)
+    return { ok: true, data: { id: terminalId, terminalId, attached: true } }
+  }
+
+  retainTerminal(handle: MetisNodeHandle, sessionId: string, terminalId: string, retained: boolean): IpcResult<{ readonly terminalId: string; readonly retained: boolean }> {
+    if (!retained) {
+      this.disposeMapEntry(this.retainedTerminals, terminalId)
+      return { ok: true, data: { terminalId, retained: false } }
+    }
+    if (!this.retainedTerminals.has(terminalId)) {
+      const stream = handle.openStream('terminal', 'retain', [sessionId, terminalId])
+      this.retainedTerminals.set(terminalId, stream)
+      void this.pumpTerminalRetain(terminalId, stream)
+    }
+    return { ok: true, data: { terminalId, retained: true } }
+  }
+
+  private async pumpTerminalRetain(terminalId: string, stream: MetisRemoteStream<unknown, unknown>): Promise<void> {
+    try {
+      for await (const _frame of stream) {
+        if (this.disposed || this.retainedTerminals.get(terminalId) !== stream) break
+      }
+    } catch { /* closed or disposed */ } finally {
+      if (this.retainedTerminals.get(terminalId) === stream) this.retainedTerminals.delete(terminalId)
+    }
   }
 
   writeTerminal(terminalId: string, data: string): IpcResult<{ readonly sequence: number }> {
@@ -189,6 +230,7 @@ export class NodeStreamManager {
       this.terminals.delete(terminalId)
       try { entry.stream.dispose() } catch { /* ignore */ }
     }
+    this.disposeMapEntry(this.retainedTerminals, terminalId)
     return { ok: true, data: await handle.invoke('terminal', 'close', [targetSessionId, terminalId]) }
   }
 
@@ -227,5 +269,6 @@ export class NodeStreamManager {
     this.unfollowSession()
     for (const [, entry] of this.terminals) { try { entry.stream.dispose() } catch { /* ignore */ } }
     this.terminals.clear()
+    this.disposeMapEntry(this.retainedTerminals)
   }
 }

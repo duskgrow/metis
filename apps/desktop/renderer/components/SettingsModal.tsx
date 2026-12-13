@@ -197,7 +197,7 @@ export function SettingsModal({
                   {snapshot.hosts.length > 1 && <div className="st-row st-row-top"><span className="st-row-label">目标节点</span><select className="st-select" aria-label="目标节点" value={effectiveNodeId} onChange={(e) => { setNodeId(e.target.value); setActiveNs('') }}>{snapshot.hosts.map((h) => <option key={h.id} value={h.id}>{h.name} ({h.status === 'online' ? '在线' : '离线'})</option>)}</select></div>}
                   {schemas.length > 0 && <div className="st-ns-tabs" role="tablist" aria-label="配置分组">{schemas.map((s) => <button key={s.namespace} type="button" role="tab" aria-selected={currentSchema?.namespace === s.namespace} className={`st-ns-tab ${currentSchema?.namespace === s.namespace ? 'active' : ''}`} onClick={() => setActiveNs(s.namespace)}><span>{s.title || s.namespace}</span>{s.namespace.startsWith('plugin.') && <span className="st-pill">插件</span>}</button>)}</div>}
                 </section>
-                {currentSchema ? <>{currentSchema.description && <div className="st-muted">{currentSchema.description}</div>}<SchemaForm key={`${effectiveNodeId}:${currentSchema.namespace}`} schema={currentSchema} onSave={(vals) => bridge.updateSettingsNamespace(effectiveNodeId, currentSchema.namespace, vals)} /></> : <div className="st-muted">当前宿主机暂无可调整的高级配置项。</div>}
+                {currentSchema ? <SchemaForm key={`${effectiveNodeId}:${currentSchema.namespace}`} schema={currentSchema} onSave={(vals, rev) => bridge.updateSettingsNamespace(effectiveNodeId, currentSchema.namespace, vals, rev)} /> : <div className="st-muted">当前宿主机暂无可调整的高级配置项。</div>}
               </>
             )}
           </div>

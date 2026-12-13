@@ -39,7 +39,7 @@ export function SessionTelemetryStrip({
   const t = session.telemetry
   const ctxPct = Math.round(Math.min(100, Math.max(0, t.contextPct)))
   const ctxLevel = ctxPct >= 90 ? 'danger' : ctxPct >= 70 ? 'warn' : 'normal'
-  const ctxColor = ctxLevel === 'danger' ? 'var(--metis-status-danger)' : ctxLevel === 'warn' ? 'var(--metis-status-working)' : 'var(--metis-text-secondary)'
+  const ctxColor = ctxLevel === 'danger' ? 'var(--metis-status-danger)' : ctxLevel === 'warn' ? 'var(--metis-status-working)' : 'var(--metis-text-muted)'
   const ringDash = Math.round((ctxPct / 100) * 31.4)
   const cacheHit = Math.round(Math.min(100, Math.max(0, t.cacheHitPct)))
   const queuedCount = session.queuedCount ?? 0
@@ -94,13 +94,13 @@ export function SessionTelemetryStrip({
 
         {showCache && (
           <div className="sb-anchor">
-            <button type="button" className={`sts-slot mono ${cacheHit >= 80 ? 'sts-cache-good' : ''} ${openSlot === 'cache' ? 'open' : ''}`} onClick={() => toggle('cache')} aria-expanded={openSlot === 'cache'} aria-label="提示词缓存详情">
+            <button type="button" className={`sts-slot mono ${openSlot === 'cache' ? 'open' : ''}`} onClick={() => toggle('cache')} aria-expanded={openSlot === 'cache'} aria-label="提示词缓存详情">
               缓存 {cacheHit}%
             </button>
             {openSlot === 'cache' && (
               <div className="sb-popover align-right" role="dialog" aria-label="提示词缓存详情">
                 <div className="sb-pop-title">提示词缓存</div>
-                <div className="sb-pop-row"><span>命中率</span><span className="sb-pop-meta mono">{cacheHit}%</span></div>
+                <div className="sb-pop-row"><span>命中率</span><span className={`sb-pop-meta mono ${cacheHit >= 80 ? 'sts-cache-good' : ''}`}>{cacheHit}%</span></div>
                 <div className="sb-pop-row"><span>缓存命中 (Read)</span><span className="sb-pop-meta mono">{fmtTok(t.cacheReadTokens)}</span></div>
                 <div className="sb-pop-row"><span>缓存写入 (Write)</span><span className="sb-pop-meta mono">{fmtTok(t.cacheWriteTokens)}</span></div>
                 <div className="sb-pop-row"><span>未命中输入</span><span className="sb-pop-meta mono">{fmtTok(t.uncachedInputTokens)}</span></div>
@@ -111,7 +111,7 @@ export function SessionTelemetryStrip({
         )}
 
         <div className="sb-anchor">
-          <button type="button" className={`sts-slot mono sb-ctx-${ctxLevel} ${openSlot === 'context' ? 'open' : ''}`} onClick={() => toggle('context')} aria-expanded={openSlot === 'context'} aria-label={`上下文占用 ${ctxPct}%`}>
+          <button type="button" className={`sts-slot mono ${ctxLevel !== 'normal' ? `sb-ctx-${ctxLevel}` : ''} ${openSlot === 'context' ? 'open' : ''}`} onClick={() => toggle('context')} aria-expanded={openSlot === 'context'} aria-label={`上下文占用 ${ctxPct}%`}>
             <svg width="12" height="12" viewBox="0 0 14 14" aria-hidden="true">
               <circle cx="7" cy="7" r="5" fill="none" stroke="var(--metis-border-strong)" strokeWidth="1.8" />
               <circle cx="7" cy="7" r="5" fill="none" stroke={ctxColor} strokeWidth="1.8" strokeDasharray={`${ringDash} 32`} transform="rotate(-90 7 7)" />

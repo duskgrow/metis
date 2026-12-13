@@ -52,6 +52,11 @@ export const METIS_IPC_CHANNELS = {
   workspaceReadFile: 'metis:workspace:readFile',
 
   terminalOpen: 'metis:terminal:open',
+  terminalList: 'metis:terminal:list',
+  terminalAttach: 'metis:terminal:attach',
+  terminalRetain: 'metis:terminal:retain',
+  terminalShells: 'metis:terminal:shells',
+  terminalRename: 'metis:terminal:rename',
   terminalWrite: 'metis:terminal:write',
   terminalResize: 'metis:terminal:resize',
   terminalClose: 'metis:terminal:close',
@@ -141,10 +146,15 @@ export interface CredentialsUnsetRequest extends NodeScopedRequest { readonly re
 export interface WorkspaceDiffRequest extends NodeScopedRequest { readonly sessionId?: string; readonly path?: string }
 export interface WorkspaceFilesRequest extends NodeScopedRequest { readonly sessionId?: string; readonly dir?: string }
 export interface WorkspaceReadFileRequest extends NodeScopedRequest { readonly sessionId?: string; readonly path: string }
-export interface TerminalOpenRequest extends NodeScopedRequest { readonly sessionId?: string; readonly cwd?: string; readonly cols?: number; readonly rows?: number }
+export interface TerminalOpenRequest extends NodeScopedRequest { readonly sessionId?: string; readonly cwd?: string; readonly cols?: number; readonly rows?: number; readonly shellPath?: string; readonly title?: string }
+export interface TerminalListRequest extends NodeScopedRequest { readonly sessionId?: string }
+export interface TerminalAttachRequest extends NodeScopedRequest { readonly sessionId?: string; readonly terminalId: string; readonly cols?: number; readonly rows?: number }
+export interface TerminalRetainRequest extends NodeScopedRequest { readonly sessionId?: string; readonly terminalId: string; readonly retained: boolean }
+export interface TerminalShellsRequest extends NodeScopedRequest { readonly sessionId?: string }
+export interface TerminalRenameRequest extends NodeScopedRequest { readonly sessionId?: string; readonly terminalId: string; readonly title: string }
 export interface TerminalWriteRequest extends NodeScopedRequest { readonly terminalId: string; readonly data: string }
 export interface TerminalResizeRequest extends NodeScopedRequest { readonly terminalId: string; readonly cols: number; readonly rows: number }
-export interface TerminalCloseRequest extends NodeScopedRequest { readonly terminalId: string }
+export interface TerminalCloseRequest extends NodeScopedRequest { readonly sessionId?: string; readonly terminalId: string }
 
 export interface MetisDesktopBridge {
   readonly workbench: { snapshot(): Promise<IpcResult<DesktopPublicSnapshot>> }
@@ -209,6 +219,11 @@ export interface MetisDesktopBridge {
   }
   readonly terminal: {
     open(req: TerminalOpenRequest): RpcRes
+    list(req: TerminalListRequest): RpcRes
+    attach(req: TerminalAttachRequest): RpcRes
+    retain(req: TerminalRetainRequest): RpcRes
+    shells(req: TerminalShellsRequest): RpcRes
+    rename(req: TerminalRenameRequest): RpcRes
     write(req: TerminalWriteRequest): RpcRes
     resize(req: TerminalResizeRequest): RpcRes
     close(req: TerminalCloseRequest): RpcRes

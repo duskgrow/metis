@@ -5,6 +5,7 @@ import type {
   SchemaSelectOption,
   SessionItem,
   SettingsNamespaceSchema,
+  WorkspaceFileNode,
 } from './types'
 
 export {
@@ -107,36 +108,151 @@ export function normalizeSessions(raw: unknown, host: HostNode, ws: NormalizedWo
   return out
 }
 
-function schemasteryToField(key: string, node: unknown, secretKeys: ReadonlySet<string>, prefix: string): SchemaFieldDescriptor | null {
-  if (!isRec(node)) return null
-  const meta = isRec(node.meta) ? node.meta : {}
+function extractLocalizedText(v: unknown): string | undefined {
+  const direct = str(v)
+  if (direct) return direct
+  if (!isRec(v)) return undefined
+  const preferred = str(v['zh-CN']) ?? str(v.zh) ?? str(v['']) ?? str(v.en)
+  if (preferred) return preferred
+  for (const val of Object.values(v)) {
+    const candidate = str(val)
+    if (candidate) return candidate
+  }
+  return undefined
+}
+
+interface SchemasteryEnv {
+  readonly refs: Rec | null
+}
+
+function resolveRef(node: unknown, env: SchemasteryEnv, visited: Set<string>): Rec | null {
+  if (typeof node === 'number' || typeof node === 'string') {
+    if (!env.refs) return null
+    const refId = String(node)
+    if (visited.has(refId)) return null
+    const target = env.refs[refId]
+    if (!isRec(target)) return null
+    visited.add(refId)
+    return target
+  }
+  return isRec(node) ? node : null
+}
+
+function mergeSchemaMeta(outer: Rec, inner: Rec): Rec {
+  const merged: Rec = { ...inner }
+  for (const key of ['title', 'description', 'default', 'role', 'secret', 'min', 'max', 'step', 'required']) {
+    if (outer[key] !== undefined && merged[key] === undefined) merged[key] = outer[key]
+  }
+  return merged
+}
+
+function collectObjectDict(node: Rec, env: SchemasteryEnv, visited: Set<string>): Rec {
+  const rawType = str(node.type)
+  if (rawType === 'intersect' && Array.isArray(node.list)) {
+    const merged: Rec = {}
+    for (const branchRef of node.list) {
+      const branch = resolveRef(branchRef, env, new Set(visited))
+      if (!branch) continue
+      Object.assign(merged, collectObjectDict(branch, env, new Set(visited)))
+    }
+    return merged
+  }
+  if ((rawType === 'transform' || rawType === 'lazy') && node.inner !== undefined) {
+    const inner = resolveRef(node.inner, env, new Set(visited))
+    return inner ? collectObjectDict(inner, env, new Set(visited)) : {}
+  }
+  if (isRec(node.dict)) return node.dict
+  if (isRec(node.properties)) return node.properties
+  return {}
+}
+
+function isNullishConst(node: Rec): boolean {
+  return node.type === 'const' && (node.value === null || node.value === undefined)
+}
+
+function schemasteryToField(
+  key: string,
+  rawNode: unknown,
+  env: SchemasteryEnv,
+  secretKeys: ReadonlySet<string>,
+  prefix: string,
+  visited: Set<string>,
+  inheritedMeta: Rec = {},
+): SchemaFieldDescriptor | null {
+  const node = resolveRef(rawNode, env, visited)
+  if (!node) return null
+  const meta = mergeSchemaMeta(inheritedMeta, isRec(node.meta) ? node.meta : {})
   const fullPath = prefix ? `${prefix}.${key}` : key
-  const rawType = str(node.type) ?? 'string'
-  const isSecret = secretKeys.has(fullPath) || meta.role === 'secret'
-  const label = str(meta.title) ?? key
-  const description = str(meta.description)
-  const base = { key, label, description, defaultValue: meta.default }
+  const rawType = str(node.type) ?? (isRec(node.dict) || isRec(node.properties) ? 'object' : 'string')
+  const isSecret = secretKeys.has(fullPath) || meta.role === 'secret' || meta.secret === true
+  const label = extractLocalizedText(meta.title) ?? key
+  const description = extractLocalizedText(meta.description)
+  const base = { key, label, description, defaultValue: meta.default, required: meta.required === true ? true : undefined }
+
   if (isSecret) return { ...base, type: 'secret' }
+
+  if ((rawType === 'transform' || rawType === 'lazy') && node.inner !== undefined) {
+    return schemasteryToField(key, node.inner, env, secretKeys, prefix, new Set(visited), meta)
+  }
+
   if (rawType === 'boolean') return { ...base, type: 'boolean' }
-  if (rawType === 'number' || rawType === 'natural' || rawType === 'integer') {
-    return { ...base, type: 'number', min: num(meta.min), max: num(meta.max), step: num(meta.step) }
+
+  if (rawType === 'number' || rawType === 'natural' || rawType === 'integer' || rawType === 'percent') {
+    const min = num(meta.min) ?? (rawType === 'natural' || rawType === 'percent' ? 0 : undefined)
+    const max = num(meta.max) ?? (rawType === 'percent' ? 1 : undefined)
+    const step = num(meta.step) ?? (rawType === 'natural' || rawType === 'integer' ? 1 : rawType === 'percent' ? 0.01 : undefined)
+    return { ...base, type: 'number', min, max, step }
   }
+
   if (rawType === 'union' && Array.isArray(node.list)) {
-    const options: SchemaSelectOption[] = node.list
-      .filter((x): x is Rec => isRec(x) && x.type === 'const' && (typeof x.value === 'string' || typeof x.value === 'number'))
-      .map((x) => ({ value: String(x.value), label: str(isRec(x.meta) ? x.meta.description : undefined) ?? String(x.value) }))
-    if (options.length > 0) return { ...base, type: 'select', options }
+    const branches = node.list
+      .map((item) => resolveRef(item, env, new Set(visited)))
+      .filter((item): item is Rec => item !== null)
+    const nonNull = branches.filter((b) => !isNullishConst(b))
+    const constOptions: SchemaSelectOption[] = nonNull
+      .filter((b) => b.type === 'const' && (typeof b.value === 'string' || typeof b.value === 'number'))
+      .map((b) => ({
+        value: String(b.value),
+        label: extractLocalizedText(isRec(b.meta) ? b.meta.description : undefined) ?? String(b.value),
+      }))
+    if (constOptions.length > 0 && constOptions.length === nonNull.length) {
+      return { ...base, type: 'select', options: constOptions }
+    }
+    if (nonNull.length === 1) {
+      return schemasteryToField(key, nonNull[0], env, secretKeys, prefix, new Set(visited), meta)
+    }
+    if (constOptions.length > 0) {
+      return { ...base, type: 'select', options: constOptions }
+    }
   }
-  if (rawType === 'array') {
-    const innerType = isRec(node.inner) ? str(node.inner.type) : undefined
-    return { ...base, type: 'array', itemType: innerType === 'number' ? 'number' : 'string' }
-  }
-  if (rawType === 'object' && isRec(node.dict)) {
-    const fields = Object.entries(node.dict)
-      .map(([k, v]) => schemasteryToField(k, v, secretKeys, fullPath))
+
+  if (rawType === 'intersect' && Array.isArray(node.list)) {
+    const mergedDict = collectObjectDict(node, env, new Set(visited))
+    const fields = Object.entries(mergedDict)
+      .map(([k, v]) => schemasteryToField(k, v, env, secretKeys, fullPath, new Set(visited)))
       .filter((f): f is SchemaFieldDescriptor => f !== null)
     return { ...base, type: 'object', fields }
   }
+
+  if (rawType === 'array') {
+    const inner = resolveRef(node.inner, env, new Set(visited))
+    const innerType = inner ? str(inner.type) : undefined
+    const isNumItem = innerType === 'number' || innerType === 'natural' || innerType === 'integer' || innerType === 'percent'
+    return { ...base, type: 'array', itemType: isNumItem ? 'number' : 'string' }
+  }
+
+  if (rawType === 'dict') {
+    return { ...base, type: 'object' }
+  }
+
+  if (rawType === 'object' && (isRec(node.dict) || isRec(node.properties))) {
+    const dict = isRec(node.dict) ? node.dict : (node.properties as Rec)
+    const fields = Object.entries(dict)
+      .map(([k, v]) => schemasteryToField(k, v, env, secretKeys, fullPath, new Set(visited)))
+      .filter((f): f is SchemaFieldDescriptor => f !== null)
+    return { ...base, type: 'object', fields }
+  }
+
   return { ...base, type: 'string' }
 }
 
@@ -169,32 +285,75 @@ function isExcludedNamespace(ns: string, view: Rec, schemaMeta: Rec): boolean {
 
 export function normalizeSettingsDescribe(raw: unknown): SettingsNamespaceSchema[] {
   const list = isRec(raw) && Array.isArray(raw.namespaces) ? raw.namespaces : Array.isArray(raw) ? raw : []
+  const writable = isRec(raw) && typeof raw.writable === 'boolean' ? raw.writable : undefined
   const out: SettingsNamespaceSchema[] = []
   for (const view of list) {
     if (!isRec(view)) continue
     const ns = str(view.ns) ?? str(view.namespace)
     if (!ns) continue
-    const schemaObj = isRec(view.schema) ? view.schema : {}
-    const meta = isRec(schemaObj.meta) ? schemaObj.meta : {}
+    const rawSchema = isRec(view.schema) ? view.schema : {}
+    const isEnvelope = (typeof rawSchema.uid === 'number' || typeof rawSchema.uid === 'string') && isRec(rawSchema.refs)
+    const env: SchemasteryEnv = { refs: isEnvelope ? (rawSchema.refs as Rec) : null }
+    const rootVisited = new Set<string>()
+    const rootNode = isEnvelope ? resolveRef(rawSchema.uid, env, rootVisited) ?? {} : rawSchema
+    const meta = isRec(rootNode.meta) ? rootNode.meta : {}
     if (isExcludedNamespace(ns, view, meta)) continue
     const secretKeys = new Set<string>()
+    const secretStates: Record<string, boolean> = {}
     if (Array.isArray(view.secrets)) {
-      for (const s of view.secrets) if (isRec(s) && Array.isArray(s.path)) secretKeys.add(s.path.join('.'))
+      for (const s of view.secrets) {
+        if (isRec(s) && Array.isArray(s.path)) {
+          const keyPath = s.path.map(String).join('.')
+          secretKeys.add(keyPath)
+          secretStates[keyPath] = s.set === true
+        }
+      }
     }
-    const dict = isRec(schemaObj.dict) ? schemaObj.dict : isRec(schemaObj.properties) ? schemaObj.properties : {}
+    const dict = collectObjectDict(rootNode, env, new Set(rootVisited))
     const fields = Object.entries(dict)
-      .map(([k, v]) => schemasteryToField(k, v, secretKeys, ''))
+      .map(([k, v]) => schemasteryToField(k, v, env, secretKeys, '', new Set(rootVisited)))
       .filter((f): f is SchemaFieldDescriptor => f !== null)
     const mapped = HOST_NAMESPACE_META[ns]
+    const revision = num(view.revision)
     out.push({
       namespace: ns,
-      title: mapped?.title ?? str(meta.title) ?? ns,
-      description: mapped?.description ?? str(meta.description) ?? '',
+      title: mapped?.title ?? extractLocalizedText(meta.title) ?? ns,
+      description: mapped?.description ?? extractLocalizedText(meta.description) ?? '',
       fields,
       values: isRec(view.value) ? { ...view.value } : {},
+      ...(revision !== undefined ? { revision } : {}),
+      ...(writable !== undefined ? { writable } : {}),
+      ...(Object.keys(secretStates).length > 0 ? { secretStates } : {}),
     })
   }
   return out
+}
+
+export function normalizeWorkspaceFiles(raw: unknown): WorkspaceFileNode[] {
+  if (Array.isArray(raw)) return raw as WorkspaceFileNode[]
+  if (!isRec(raw) || !Array.isArray(raw.entries)) return []
+  const basePath = typeof raw.path === 'string' ? raw.path.replace(/^\/+|\/+$/g, '') : ''
+  const out: WorkspaceFileNode[] = []
+  for (const entry of raw.entries) {
+    if (!isRec(entry)) continue
+    const name = str(entry.name)
+    if (!name) continue
+    const entryType = str(entry.type)
+    if (entryType !== 'directory' && entryType !== 'file') continue
+    const path = basePath ? `${basePath}/${name}` : name
+    out.push({ path, name, kind: entryType === 'directory' ? 'dir' : 'file' })
+  }
+  out.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1
+    return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+  })
+  return out
+}
+
+export function normalizeWorkspaceFileText(raw: unknown): string | null {
+  if (typeof raw === 'string') return raw
+  if (isRec(raw) && typeof raw.text === 'string') return raw.text
+  return null
 }
 
 export function normalizeMcpStatus(raw: unknown): McpServerSummary[] {

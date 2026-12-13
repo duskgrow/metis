@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEv
 import { AlertCircle, ArrowUp, CornerDownRight, FileDiff, FileText, Paperclip, Plus, Quote, Shield, Square, X } from 'lucide-react'
 import type { ComposerAttachment, ConfigurableProviderInfo, ModelCatalogEntry, PermissionMode, ReasoningEffort, SendMessageOptions, SessionItem } from '../bridge/types'
 import { isMacPlatform } from '../keyboard/registry'
-import { ModelEffortPicker } from './ModelEffortPicker'
+import { EffortPicker, ModelPicker } from './ModelEffortPicker'
 import { SessionTelemetryStrip } from './SessionTelemetryStrip'
 
 export interface ComposerDraftOverride { text: string; attachments?: ComposerAttachment[]; nonce: number }
@@ -38,7 +38,7 @@ export function FloatingComposer({
   onCompactContext, activeModels = [], configurableProviders = [], effortByModel = {}, activeProvider, onSelectModel,
 }: FloatingComposerProps) {
   const [draft, setDraft] = useState(session.draftPrefill ?? ''); const [attachments, setAttachments] = useState<ComposerAttachment[]>([])
-  const [openPop, setOpenPop] = useState<'attach' | 'perm' | 'model' | null>(null); const [confirmFull, setConfirmFull] = useState(false)
+  const [openPop, setOpenPop] = useState<'attach' | 'perm' | 'model' | 'effort' | null>(null); const [confirmFull, setConfirmFull] = useState(false)
   const [permMode, setPermMode] = useState<PermissionMode>(session.permissionPreset ?? 'default')
   const [provider, setProvider] = useState<string | undefined>(session.provider ?? activeProvider)
   const [modelName, setModelName] = useState<string | undefined>(session.model); const [effort, setEffort] = useState<ReasoningEffort | undefined>(session.effort)
@@ -192,11 +192,31 @@ export function FloatingComposer({
             </div>
           </div>
           <div className="composer-right">
-            <ModelEffortPicker
-              models={activeModels} providers={configurableProviders} activeProvider={provider ?? activeProvider} activeModel={modelName}
-              effortByModel={effortByModel} activeEffort={effort} disabled={disabled} open={openPop === 'model'}
+            <ModelPicker
+              models={activeModels}
+              providers={configurableProviders}
+              activeProvider={provider ?? activeProvider}
+              activeModel={modelName}
+              effortByModel={effortByModel}
+              activeEffort={effort}
+              disabled={disabled}
+              open={openPop === 'model'}
               onOpenChange={(next) => { setOpenPop(next ? 'model' : null); setConfirmFull(false) }}
-              onSelectModel={(p, m, eff) => { setProvider(p); setModelName(m); setEffort(eff); onSelectModel?.(p, m, eff) }} onOpenModelSettings={onOpenModelSettings}
+              onSelectModel={(p, m, eff) => { setProvider(p); setModelName(m); setEffort(eff); onSelectModel?.(p, m, eff) }}
+              onOpenModelSettings={onOpenModelSettings}
+              onReturnFocus={() => taRef.current?.focus()}
+            />
+            <EffortPicker
+              models={activeModels}
+              activeProvider={provider ?? activeProvider}
+              activeModel={modelName}
+              effortByModel={effortByModel}
+              activeEffort={effort}
+              disabled={disabled}
+              open={openPop === 'effort'}
+              onOpenChange={(next) => { setOpenPop(next ? 'effort' : null); setConfirmFull(false) }}
+              onSelectModel={(p, m, eff) => { setProvider(p); setModelName(m); setEffort(eff); onSelectModel?.(p, m, eff) }}
+              onReturnFocus={() => taRef.current?.focus()}
             />
             {isRunning && <button type="button" className="btn-danger composer-action-btn" onClick={onStop} aria-label="停止运行"><Square size={11} /><span>停止</span></button>}
             {(!isRunning || hasContent) && (

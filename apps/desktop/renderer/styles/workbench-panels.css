@@ -167,8 +167,10 @@
 .files-line-text { white-space: pre; }
 
 /* Bottom TerminalDock */
+.terminal-resizer.hidden,
+.terminal-dock.hidden { display: none; }
 .terminal-dock {
-  flex-shrink: 0; min-height: 180px; display: flex; flex-direction: column;
+  flex-shrink: 0; min-height: 180px; display: flex; flex-direction: column; position: relative;
   background: var(--metis-bg-canvas); border: 1px solid var(--metis-border-subtle);
   border-radius: var(--metis-radius-md); overflow: hidden;
 }
@@ -177,7 +179,8 @@
   background: var(--metis-bg-chrome); display: flex; align-items: center; justify-content: space-between;
   gap: 8px; flex-shrink: 0;
 }
-.terminal-meta { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.terminal-meta { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.terminal-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .terminal-host-badge {
   height: 20px; padding: 0 7px; border-radius: 999px; font-size: 11px;
   background: var(--metis-accent-subtle); color: var(--metis-accent);
@@ -194,10 +197,59 @@
 }
 .terminal-tab:hover { background: var(--metis-bg-hover); color: var(--metis-text-primary); }
 .terminal-tab.active { background: var(--metis-bg-active); color: var(--metis-text-primary); }
+.terminal-tab-btn {
+  display: inline-flex; align-items: center; gap: 5px; color: inherit; font: inherit;
+}
+.terminal-tab-rename {
+  width: 96px; height: 20px; padding: 0 5px; border-radius: 4px; font-size: 11.5px;
+  background: var(--metis-bg-canvas); color: var(--metis-text-primary);
+  border: 1px solid var(--metis-accent); outline: none;
+}
+.terminal-tab-exit-dot {
+  width: 6px; height: 6px; border-radius: 999px; flex-shrink: 0;
+  background: var(--metis-status-danger);
+}
+.terminal-tab-exit-dot.ok { background: var(--metis-status-online); }
 .terminal-tab-close {
   width: 15px; height: 15px; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center;
   color: var(--metis-text-muted);
 }
 .terminal-tab-close:hover { background: var(--metis-bg-hover); color: var(--metis-text-primary); }
-.terminal-xterm-host { flex: 1; min-height: 0; padding: 6px 8px; overflow: hidden; }
+.terminal-add-group { position: relative; display: inline-flex; align-items: center; flex-shrink: 0; }
+.terminal-shell-trigger {
+  width: 16px; height: 22px; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center;
+  color: var(--metis-text-muted);
+}
+.terminal-shell-trigger:hover { background: var(--metis-bg-hover); color: var(--metis-text-primary); }
+.terminal-shell-menu {
+  position: absolute; top: calc(100% + 4px); left: 0; min-width: 156px; max-width: 240px; padding: 4px;
+  border-radius: var(--metis-radius-sm); background: var(--metis-bg-elevated);
+  border: 1px solid var(--metis-border-strong); box-shadow: var(--metis-shadow-popover);
+  z-index: 40; display: flex; flex-direction: column; gap: 2px;
+}
+.terminal-shell-option {
+  width: 100%; padding: 5px 8px; border-radius: 4px; text-align: left; font-size: 11.5px;
+  color: var(--metis-text-secondary); display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.terminal-shell-option:hover { background: var(--metis-bg-hover); color: var(--metis-text-primary); }
+.terminal-shell-path { font-size: 10.5px; color: var(--metis-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-body { position: relative; flex: 1; min-height: 0; display: flex; background: var(--metis-bg-canvas); }
+.terminal-xterm-host {
+  flex: 1; min-height: 0; padding: 6px 8px; overflow: hidden; background: var(--metis-bg-canvas);
+  position: relative;
+}
+.terminal-tab-pane { width: 100%; height: 100%; display: none; }
+.terminal-tab-pane.active { display: block; }
 .terminal-xterm-host .xterm { height: 100%; }
+.terminal-xterm-host .xterm-viewport { background-color: transparent !important; }
+.terminal-search-bar {
+  position: absolute; top: 8px; right: 12px; z-index: 25; display: inline-flex; align-items: center; gap: 4px;
+  padding: 4px 6px; border-radius: var(--metis-radius-sm); background: var(--metis-bg-elevated);
+  border: 1px solid var(--metis-border-strong); box-shadow: var(--metis-shadow-popover);
+}
+.terminal-search-input {
+  width: 168px; height: 22px; padding: 0 6px; border-radius: 4px; font-size: 12px;
+  background: var(--metis-bg-canvas); color: var(--metis-text-primary);
+  border: 1px solid var(--metis-border-subtle); outline: none;
+}
+.terminal-search-input:focus { border-color: var(--metis-accent); }

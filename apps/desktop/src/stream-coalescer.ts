@@ -6,6 +6,15 @@ export interface StreamCoalescerOptions<TEvent> {
 }
 
 const DEFAULT_WINDOW_MS = 16
+const TERMINAL_LOW_LATENCY_MS = 4
+
+function isLowLatencyEvent(event: unknown): boolean {
+  return (
+    typeof event === 'object' &&
+    event !== null &&
+    (event as { readonly type?: unknown }).type === 'terminal.data'
+  )
+}
 
 /**
  * Coalesces high-frequency stream events into fixed-window batches so IPC and
@@ -18,6 +27,7 @@ export class StreamCoalescer<TEvent> {
   private readonly cancel: (handle: unknown) => void
   private buffer: TEvent[] = []
   private timer: unknown = undefined
+  private timerDelayMs: number | undefined = undefined
   private disposed = false
 
   constructor(options: StreamCoalescerOptions<TEvent>) {
@@ -41,23 +51,26 @@ export class StreamCoalescer<TEvent> {
       return
     }
     this.buffer.push(event)
-    this.ensureScheduled()
+    this.ensureScheduled(isLowLatencyEvent(event) ? Math.min(this.windowMs, TERMINAL_LOW_LATENCY_MS) : this.windowMs)
   }
 
   pushMany(events: readonly TEvent[]): void {
     if (this.disposed || events.length === 0) {
       return
     }
+    let lowLatency = false
     for (const event of events) {
       this.buffer.push(event)
+      if (!lowLatency && isLowLatencyEvent(event)) lowLatency = true
     }
-    this.ensureScheduled()
+    this.ensureScheduled(lowLatency ? Math.min(this.windowMs, TERMINAL_LOW_LATENCY_MS) : this.windowMs)
   }
 
   flush(): void {
     if (this.timer !== undefined) {
       const handle = this.timer
       this.timer = undefined
+      this.timerDelayMs = undefined
       this.cancel(handle)
     }
     if (this.buffer.length === 0) {
@@ -76,13 +89,22 @@ export class StreamCoalescer<TEvent> {
     this.disposed = true
   }
 
-  private ensureScheduled(): void {
+  private ensureScheduled(delayMs: number): void {
     if (this.timer !== undefined) {
-      return
+      if (this.timerDelayMs !== undefined && delayMs < this.timerDelayMs) {
+        const handle = this.timer
+        this.timer = undefined
+        this.timerDelayMs = undefined
+        this.cancel(handle)
+      } else {
+        return
+      }
     }
+    this.timerDelayMs = delayMs
     this.timer = this.schedule(() => {
       this.timer = undefined
+      this.timerDelayMs = undefined
       this.flush()
-    }, this.windowMs)
+    }, delayMs)
   }
 }

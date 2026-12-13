@@ -130,6 +130,15 @@ test('resolveEscapeLayer enforces deterministic layered unwind and 1.2s double-E
     resolveEscapeLayer(baseCtx({ chordPrefix: 'g', isTextInput: true }), null, 1000),
     'cancel-chord',
   )
+  // Terminal PTY pass-through: Esc passes through to shell/TUI unless an overlay or chord is active
+  assert.equal(
+    resolveEscapeLayer(baseCtx({ region: 'terminal', isTextInput: true, isStreaming: true }), 900, 1000),
+    'noop',
+  )
+  assert.equal(
+    resolveEscapeLayer(baseCtx({ region: 'terminal', hasOverlay: true }), null, 1000),
+    'close-overlay',
+  )
   // Typing while agent streams: single Esc blurs input, NEVER kills the active run
   assert.equal(
     resolveEscapeLayer(baseCtx({ isTextInput: true, isStreaming: true }), 900, 1000),

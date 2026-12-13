@@ -59,7 +59,7 @@ export interface ComposerAttachment {
 }
 
 export type AssistantBlock =
-  | { kind: 'reasoning'; text: string }
+  | { kind: 'reasoning'; text: string; reasoningTokens?: number }
   | { kind: 'tools'; tools: ToolCallItem[] }
   | { kind: 'text'; text: string }
 

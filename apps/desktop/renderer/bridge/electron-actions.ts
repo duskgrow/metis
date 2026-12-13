@@ -1,8 +1,10 @@
+import { normalizeWorkspaceFiles, normalizeWorkspaceFileText } from './dsh-normalizers'
 import { applyPublicConfig, hydrateNodeModelsAndSettings } from './electron-hydrate'
 import { safeInvoke, type CoordinatorSnapshot, type ElectronDesktopApi, type ElectronIpcResult } from './electron-ipc-types'
 import { createElectronProviderActions } from './electron-provider-actions'
+import { formatUserError } from './error-messages'
 import { writeClipboardText } from './snapshot-utils'
-import type { DesktopSnapshot, DiffFileEntry, RendererBridge, WorkspaceFileNode } from './types'
+import type { DesktopSnapshot, DiffFileEntry, RendererBridge } from './types'
 
 export interface ElectronActionDeps {
   readonly api: ElectronDesktopApi
@@ -76,8 +78,12 @@ export function createElectronExtraActions(deps: ElectronActionDeps): ElectronEx
       emit()
       return true
     },
-    async updateSettingsNamespace(nodeId, namespace, values) {
-      const res = await safeInvoke(() => api.settings?.update({ nodeId, namespace, patch: values }))
+    async updateSettingsNamespace(nodeId, namespace, values, expectedRevision) {
+      const req: { nodeId: string; namespace: string; patch: Readonly<Record<string, unknown>>; expectedRevision?: number } =
+        expectedRevision !== undefined
+          ? { nodeId, namespace, patch: values, expectedRevision }
+          : { nodeId, namespace, patch: values }
+      const res = await safeInvoke(() => api.settings?.update(req))
       if (!res?.ok) { recordError(res, '保存宿主设置失败'); return }
       await hydrateNodeModelsAndSettings(api, state, nodeId)
       emit()
@@ -138,13 +144,19 @@ export function createElectronExtraActions(deps: ElectronActionDeps): ElectronEx
       const res = await safeInvoke(() => api.workspace?.diff({ nodeId, path: workspaceId }))
       return res?.ok && Array.isArray(res.data) ? (res.data as DiffFileEntry[]) : []
     },
-    async getWorkspaceFiles(nodeId, workspaceId) {
-      const res = await safeInvoke(() => api.workspace?.files({ nodeId, dir: workspaceId }))
-      return res?.ok && Array.isArray(res.data) ? (res.data as WorkspaceFileNode[]) : []
+    async getWorkspaceFiles(nodeId, dir, sessionId) {
+      const sid = sessionId ?? state.activeSessionId ?? undefined
+      const trimmed = typeof dir === 'string' ? dir.trim().replace(/^\/+|\/+$/g, '') : ''
+      const relDir = !trimmed || trimmed === '.' ? '' : trimmed
+      const res = await safeInvoke(() => api.workspace?.files({ nodeId, sessionId: sid, dir: relDir }))
+      if (!res?.ok) throw new Error(formatUserError(res?.error))
+      return normalizeWorkspaceFiles(res.data)
     },
-    async readWorkspaceFile(nodeId, path) {
-      const res = await safeInvoke(() => api.workspace?.readFile({ nodeId, path }))
-      return res?.ok && typeof res.data === 'string' ? res.data : null
+    async readWorkspaceFile(nodeId, path, sessionId) {
+      const sid = sessionId ?? state.activeSessionId ?? undefined
+      const res = await safeInvoke(() => api.workspace?.readFile({ nodeId, sessionId: sid, path }))
+      if (!res?.ok) throw new Error(formatUserError(res?.error))
+      return normalizeWorkspaceFileText(res.data)
     },
     async reconnectHost(hostId) {
       const res = await safeInvoke(() => api.nodes?.refresh())

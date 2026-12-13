@@ -92,7 +92,16 @@ export function KeyboardProvider({
     })
     onFocusRegion?.(id)
     const box = document.querySelector<HTMLElement>(`[data-focus-region="${id}"]`)
-    if (box) (box.querySelector<HTMLElement>('[data-focus-primary="true"]') ?? box).focus({ preventScroll: true })
+    if (box) {
+      const primary =
+        id === 'terminal'
+          ? box.querySelector<HTMLElement>('.terminal-tab-pane.active .xterm-helper-textarea')
+            ?? box.querySelector<HTMLElement>('[data-focus-primary="true"] .xterm-helper-textarea')
+            ?? box.querySelector<HTMLElement>('.xterm-helper-textarea')
+            ?? box.querySelector<HTMLElement>('[data-focus-primary="true"]')
+          : box.querySelector<HTMLElement>('[data-focus-primary="true"]')
+      ;(primary ?? box).focus({ preventScroll: true })
+    }
   }, [onFocusRegion])
 
   const toggleFocus = useCallback((target: FocusRegionId, fallback: FocusRegionId = 'stream') => {
@@ -128,8 +137,22 @@ export function KeyboardProvider({
 
   useEffect(() => {
     const onPointer = () => { document.documentElement.dataset.kbNav = 'false' }
+    const onFocusIn = (e: FocusEvent) => {
+      const target = e.target instanceof Element ? e.target : null
+      const region = target?.closest?.('[data-focus-region]')?.getAttribute('data-focus-region') as FocusRegionId | null
+      if (region) {
+        setActiveRegion((prev) => {
+          if (prev !== region) prevRegionRef.current = prev
+          return region
+        })
+      }
+    }
     window.addEventListener('pointerdown', onPointer, { passive: true })
-    return () => window.removeEventListener('pointerdown', onPointer)
+    document.addEventListener('focusin', onFocusIn, true)
+    return () => {
+      window.removeEventListener('pointerdown', onPointer)
+      document.removeEventListener('focusin', onFocusIn, true)
+    }
   }, [])
 
   useEffect(() => {

@@ -22,7 +22,7 @@ import type {
   DiffFileEntry,
   DirectNodeConfig,
   HubConfigPatch,
-  SettingsNamespaceSchema,
+  SettingsNamespaceSchema as BaseSettingsNamespaceSchema,
   TerminalTab,
   WorkspaceFileNode,
 } from './types-workspace'
@@ -70,10 +70,15 @@ export type {
   SchemaFieldDescriptor,
   SchemaFieldType,
   SchemaSelectOption,
-  SettingsNamespaceSchema,
   TerminalTab,
   WorkspaceFileNode,
 } from './types-workspace'
+
+export interface SettingsNamespaceSchema extends BaseSettingsNamespaceSchema {
+  revision?: number
+  writable?: boolean
+  secretStates?: Record<string, boolean>
+}
 
 export type ThemeMode = 'light' | 'dark'
 export type FixtureName = 'normal' | 'empty' | 'running' | 'approval' | 'question' | 'offline'
@@ -213,7 +218,12 @@ export interface RendererBridge {
     nodeId: string,
     path?: string,
   ): Promise<{ ok: boolean; listing?: RemoteDirectoryListing; error?: string }>
-  updateSettingsNamespace(nodeId: string, namespace: string, values: Record<string, unknown>): Promise<void>
+  updateSettingsNamespace(
+    nodeId: string,
+    namespace: string,
+    values: Record<string, unknown>,
+    expectedRevision?: number,
+  ): Promise<void>
   updateHubConfig(patch: HubConfigPatch): Promise<void>
   setZoomFactor(zoom: number): Promise<void>
   setThemePreference(theme: ThemePreference): Promise<void>
@@ -223,8 +233,8 @@ export interface RendererBridge {
   removeHost(hostId: string): Promise<void>
   dismissError(): void
   getWorkspaceDiff(nodeId: string, workspaceId: string): Promise<DiffFileEntry[]>
-  getWorkspaceFiles(nodeId: string, workspaceId: string): Promise<WorkspaceFileNode[]>
-  readWorkspaceFile(nodeId: string, path: string): Promise<string | null>
+  getWorkspaceFiles(nodeId: string, dir?: string, sessionId?: string): Promise<WorkspaceFileNode[]>
+  readWorkspaceFile(nodeId: string, path: string, sessionId?: string): Promise<string | null>
   reconnectHost(hostId: string): Promise<void>
   copyPublicKey(): Promise<boolean>
   subscribe(listener: (snapshot: DesktopSnapshot) => void): () => void

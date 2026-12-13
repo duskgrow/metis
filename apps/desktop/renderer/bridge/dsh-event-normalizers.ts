@@ -65,7 +65,13 @@ export function extractContentText(content: unknown): { text: string; thinking?:
   const pushBlock = (b: AssistantBlock): void => {
     const prev = blocks[blocks.length - 1]
     if (b.kind === 'text' && prev?.kind === 'text') { prev.text += b.text; return }
-    if (b.kind === 'reasoning' && prev?.kind === 'reasoning') { prev.text += (prev.text ? '\n' : '') + b.text; return }
+    if (b.kind === 'reasoning' && prev?.kind === 'reasoning') {
+      prev.text += (prev.text ? '\n' : '') + b.text
+      if (prev.reasoningTokens !== undefined || b.reasoningTokens !== undefined) {
+        prev.reasoningTokens = (prev.reasoningTokens ?? 0) + (b.reasoningTokens ?? 0)
+      }
+      return
+    }
     if (b.kind === 'tools' && prev?.kind === 'tools') { prev.tools.push(...b.tools); return }
     blocks.push(b)
   }
@@ -169,13 +175,18 @@ export function mergeAssistantMessageIntoList(list: MessageItem[], msg: MessageI
           if (i >= 0) prev.tools[i] = { ...prev.tools[i]!, ...tc }; else prev.tools.push({ ...tc })
         }
       } else if (blk.kind === 'text' && prev?.kind === 'text') prev.text = prev.text && blk.text ? `${prev.text}\n\n${blk.text}` : prev.text || blk.text
-      else if (blk.kind === 'reasoning' && prev?.kind === 'reasoning') prev.text = prev.text && blk.text ? `${prev.text}\n${blk.text}` : prev.text || blk.text
+      else if (blk.kind === 'reasoning' && prev?.kind === 'reasoning') {
+        prev.text = prev.text && blk.text ? `${prev.text}\n${blk.text}` : prev.text || blk.text
+        if (prev.reasoningTokens !== undefined || blk.reasoningTokens !== undefined) {
+          prev.reasoningTokens = (prev.reasoningTokens ?? 0) + (blk.reasoningTokens ?? 0)
+        }
+      }
       else mergedBlocks.push(blk)
     }
     const allTools: ToolCallItem[] = []
     for (const b of mergedBlocks) if (b.kind === 'tools') allTools.push(...b.tools)
     const allText = mergedBlocks.filter((b): b is { kind: 'text'; text: string } => b.kind === 'text').map((b) => b.text).join('\n\n')
-    const allThinking = mergedBlocks.filter((b): b is { kind: 'reasoning'; text: string } => b.kind === 'reasoning').map((b) => b.text).join('\n') || undefined
+    const allThinking = mergedBlocks.filter((b): b is Extract<AssistantBlock, { kind: 'reasoning' }> => b.kind === 'reasoning').map((b) => b.text).join('\n') || undefined
     list[list.length - 1] = {
       ...last, id: msg.id || last.id, seq: Math.max(last.seq, msg.seq), content: allText,
       ...(allThinking ? { thinking: allThinking } : {}), blocks: mergedBlocks, committedBlocks: cloneBlocks(mergedBlocks),
@@ -197,6 +208,16 @@ export function normalizeWireEventMessage(entry: unknown, fallbackSeq: number): 
   if (!role) return null
   const { text, thinking, tools, blocks } = extractContentText(msgObj.content ?? data.content ?? ev.content ?? data.text ?? ev.text)
   if (!text && !thinking && tools.length === 0) return null
+  if (role === 'assistant') {
+    const usage = isRec(data.usage) ? data.usage : isRec(msgObj.usage) ? msgObj.usage : isRec(ev.usage) ? ev.usage : null
+    const reasoningTokens = usage ? num(usage.reasoningTokens) : undefined
+    if (reasoningTokens !== undefined && reasoningTokens > 0) {
+      for (let i = blocks.length - 1; i >= 0; i -= 1) {
+        const blk = blocks[i]
+        if (blk?.kind === 'reasoning') { blk.reasoningTokens = Math.round(reasoningTokens); break }
+      }
+    }
+  }
   const seq = num(ev.seq) ?? num(entry.seq) ?? fallbackSeq, id = str(msgObj.id) ?? str(ev.id) ?? str(entry.id) ?? `msg-${seq}`
   const rawTime = ev.time ?? entry.time ?? entry.timestamp ?? ev.timestamp ?? data.timestamp ?? msgObj.timestamp
   const createdAt = typeof rawTime === 'number' && Number.isFinite(rawTime) ? rawTime : undefined, timestamp = formatClockTime(rawTime) || ''

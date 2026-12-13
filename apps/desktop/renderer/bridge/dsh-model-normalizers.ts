@@ -29,22 +29,27 @@ export function validateApiKeyValue(raw: string): { ok: true; value: string } | 
 }
 
 function normalizeReasoning(raw: unknown): ReasoningCapability {
-  if (raw === true) return { kind: 'toggle', defaultEnabled: true, label: '思考模式' }
+  if (raw === true) return { kind: 'toggle', defaultEnabled: true, label: 'thinking' }
   if (!isRec(raw)) return { kind: 'none' }
   const rawEfforts = Array.isArray(raw.efforts) ? raw.efforts : []
   const defaultEffort = str(raw.defaultEffort)
   const opts: EffortOption[] = []
   for (const item of rawEfforts) {
     if (typeof item === 'string' && item.trim()) {
-      opts.push({ id: item.trim(), label: item.trim() })
+      const id = item.trim()
+      const lower = id.toLowerCase()
+      const intensive = lower === 'max' || lower === 'xhigh'
+      const hint = intensive ? 'intensive' : id === defaultEffort ? 'recommended' : undefined
+      opts.push({ id, label: id, ...(hint ? { hint } : {}) })
     } else if (isRec(item)) {
       const id = str(item.id)
       if (!id) continue
-      const label = str(item.name) ?? str(item.label) ?? id
+      const label = str(item.label) ?? str(item.name) ?? id
       const desc = str(item.description)
-      const intensive = id === 'max' || id === 'xhigh'
+      const lower = id.toLowerCase()
+      const intensive = lower === 'max' || lower === 'xhigh'
       const hint = intensive ? 'intensive' : id === defaultEffort ? 'recommended' : undefined
-      opts.push({ id, label, fullLabel: desc ? `${label} — ${desc}` : undefined, hint })
+      opts.push({ id, label, ...(desc && desc !== label ? { fullLabel: desc } : {}), ...(hint ? { hint } : {}) })
     }
   }
   if (opts.length === 0) return { kind: 'none' }
@@ -54,7 +59,7 @@ function normalizeReasoning(raw: unknown): ReasoningCapability {
     return {
       kind: 'toggle',
       defaultEnabled: !OFF_IDS.has((defaultEffort ?? '').toLowerCase()),
-      label: onOpt?.label,
+      label: onOpt?.label ?? 'thinking',
     }
   }
   const defaultLevel =

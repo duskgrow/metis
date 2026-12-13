@@ -1,10 +1,11 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Loader2, Wrench } from 'lucide-react'
 import type { ReadingDensity, ToolCallItem } from '../bridge/types'
 
 interface ToolTimelineProps {
   tools: ToolCallItem[]
   density: ReadingDensity
+  inlineExpanded?: boolean
 }
 
 function formatDuration(ms: number): string {
@@ -22,14 +23,20 @@ function ToolStatusIcon({ status }: { status: ToolCallItem['status'] }) {
   return <CheckCircle2 size={12} style={{ color: 'var(--metis-status-online)', flexShrink: 0 }} />
 }
 
-export function ToolTimeline({ tools, density }: ToolTimelineProps) {
+export function ToolTimeline({ tools, density, inlineExpanded = false }: ToolTimelineProps) {
   const [compactOpen, setCompactOpen] = useState(false)
   const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({})
+
+  useEffect(() => {
+    setCompactOpen(false)
+    setExpandedMap({})
+  }, [density])
 
   if (tools.length === 0) return null
 
   const totalMs = tools.reduce((sum, item) => sum + item.durationMs, 0)
   const hasRunning = tools.some((item) => item.status === 'running')
+  const activeTool = hasRunning ? [...tools].reverse().find((item) => item.status === 'running') : undefined
   const hasError = tools.some((item) => item.status === 'error')
   const aggregateStatus: ToolCallItem['status'] = hasRunning
     ? 'running'
@@ -44,7 +51,7 @@ export function ToolTimeline({ tools, density }: ToolTimelineProps) {
     })
   }
 
-  if (density === 'compact' && !compactOpen) {
+  if (density === 'compact' && !compactOpen && !inlineExpanded) {
     return (
       <div className="tool-timeline" data-testid="tool-timeline">
         <button
@@ -56,10 +63,12 @@ export function ToolTimeline({ tools, density }: ToolTimelineProps) {
         >
           <ToolStatusIcon status={aggregateStatus} />
           <Wrench size={11} />
-          <span>{tools.length} 次工具调用</span>
-          <span className="tnum" style={{ color: 'var(--metis-text-muted)' }}>
-            {formatDuration(totalMs)}
-          </span>
+          <span>{activeTool ? activeTool.name : `${tools.length} 次工具调用`}</span>
+          {!hasRunning && totalMs > 0 && (
+            <span className="tnum" style={{ color: 'var(--metis-text-muted)' }}>
+              {formatDuration(totalMs)}
+            </span>
+          )}
           <ChevronRight size={12} />
         </button>
       </div>
@@ -68,7 +77,7 @@ export function ToolTimeline({ tools, density }: ToolTimelineProps) {
 
   return (
     <div className="tool-timeline" data-testid="tool-timeline">
-      {density === 'compact' && (
+      {density === 'compact' && !inlineExpanded && (
         <button
           type="button"
           className="tool-compact-pill mono"

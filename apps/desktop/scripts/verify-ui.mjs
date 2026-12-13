@@ -129,18 +129,20 @@ async function verifyInteractiveSmoke(page, baseUrl) {
       await page.keyboard.press('Escape'); await pop.waitFor({ state: 'hidden', timeout: 5000 })
     }
 
-    // 3. Model & dynamic Effort picker on right side of composer
-    const pickerBtn = page.locator('.composer-right [data-testid="model-effort-trigger"]'), popover = page.locator('[data-testid="model-effort-popover"]')
-    await pickerBtn.click(); await popover.waitFor({ state: 'visible', timeout: 5000 })
-    await popover.locator('.mep-unconf-toggle').click()
-    const popText = await popover.textContent()
+    // 3. Decoupled Model & Effort pickers on right side of composer
+    const modelBtn = page.locator('.composer-right [data-testid="model-picker-trigger"]'), modelPop = page.locator('[data-testid="model-picker-popover"]')
+    await modelBtn.click(); await modelPop.waitFor({ state: 'visible', timeout: 5000 })
+    await modelPop.locator('.mep-unconf-toggle').click()
+    const popText = await modelPop.textContent()
     for (const p of ['Anthropic', 'OpenAI', 'Google', 'Kimi', 'DeepSeek']) { if (!popText?.includes(p)) assertions.push(`model picker missing provider: ${p}`) }
-    await popover.locator('.popover-item', { hasText: 'GPT-5.4 Codex' }).click(); await popover.waitFor({ state: 'hidden', timeout: 5000 })
-    const barsCount = await pickerBtn.locator('.mep-bars rect').count()
-    await pickerBtn.click(); await popover.waitFor({ state: 'visible', timeout: 5000 })
-    await popover.locator('.effort-btn', { hasText: '超高' }).click(); await popover.waitFor({ state: 'hidden', timeout: 5000 })
-    const titleAfter = await pickerBtn.getAttribute('title')
-    if (barsCount !== 5 || !titleAfter?.includes('XHigh')) assertions.push(`model/effort switch failed: bars=${barsCount}, title=${titleAfter}`)
+    await modelPop.locator('.popover-item', { hasText: 'GPT-5.4 Codex' }).click(); await modelPop.waitFor({ state: 'hidden', timeout: 5000 })
+    const effortBtn = page.locator('.composer-right [data-testid="effort-picker-trigger"]'), effortPop = page.locator('[data-testid="effort-picker-popover"]')
+    await effortBtn.click(); await effortPop.waitFor({ state: 'visible', timeout: 5000 })
+    const levelsCount = await effortPop.locator('.effort-option').count()
+    await effortPop.locator('.effort-option', { hasText: 'xhigh' }).click(); await effortPop.waitFor({ state: 'hidden', timeout: 5000 })
+    const effortTextAfter = (await effortBtn.textContent())?.trim()
+    const effortTitleAfter = await effortBtn.getAttribute('title')
+    if (levelsCount !== 5 || effortTextAfter !== 'xhigh' || !effortTitleAfter?.includes('xhigh')) assertions.push(`model/effort switch failed: levels=${levelsCount}, label=${effortTextAfter}, title=${effortTitleAfter}`)
 
     // 4. GlobalStatusBar (Host Health popover, Theme toggle, '?' Shortcut Sheet + Esc, NO session TPS/缓存 in bottom bar)
     const sb = page.locator('[data-testid="global-statusbar"]'), sbText = (await sb.textContent()) ?? ''

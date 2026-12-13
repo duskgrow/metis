@@ -213,6 +213,7 @@ export function resolveEscapeLayer(
   if (ctx.isComposing) return 'noop'
   if (ctx.hasOverlay) return 'close-overlay'
   if (ctx.chordPrefix) return 'cancel-chord'
+  if (ctx.region === 'terminal') return 'noop'
   if (ctx.isTextInput) return 'blur-input'
   if (ctx.isStreaming) {
     if (lastEscAt !== null && nowMs - lastEscAt >= 0 && nowMs - lastEscAt <= confirmWindowMs) {

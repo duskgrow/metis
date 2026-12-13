@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { AlertCircle, ArrowDown, Check, CheckCircle2, Copy, FileText, FolderPlus, GitFork, HelpCircle, Pencil, Plus, RefreshCw, ShieldAlert, WifiOff } from 'lucide-react'
+import { AlertCircle, ArrowDown, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, FileText, FolderPlus, GitFork, HelpCircle, Pencil, Plus, RefreshCw, ShieldAlert, WifiOff } from 'lucide-react'
 import { useMetisBridge } from '../bridge/context'
 import type { AuditReceipt, ComposerAttachment, DesktopSnapshot, MessageItem, ReadingDensity, SendMessageOptions, SessionItem, WorkspaceFileNode } from '../bridge/types'
 import { AssistantBlocks, SystemContextRow } from './AssistantBlocks'
@@ -67,16 +67,29 @@ function AssistantFooter({ msg, isActiveTurn, isLatestCompleted, onFork }: { msg
   )
 }
 
-function ReceiptCard({ receipt, timestamp }: { receipt: AuditReceipt; timestamp: string }) {
+function ReceiptCard({ receipt, timestamp, density = 'standard' }: { receipt: AuditReceipt; timestamp: string; density?: ReadingDensity }) {
   const denied = receipt.decision.includes('deny') || receipt.decision.includes('拒绝'), isQ = receipt.kind === 'question'
+  const isCompact = density === 'compact'
+  const [expanded, setExpanded] = useState(!isCompact || denied)
+  useEffect(() => { setExpanded(density !== 'compact' || denied) }, [density, denied])
   const label = isQ ? `已回答：${receipt.decision}` : denied ? '已拒绝' : receipt.decision.includes('allow_session') || receipt.decision.includes('本会话') ? '本会话允许' : '已允许一次'
+  const badge = <span className="receipt-badge">{isQ ? <HelpCircle size={13} style={{ color: 'var(--metis-accent)' }} /> : denied ? <ShieldAlert size={13} style={{ color: 'var(--metis-status-danger)' }} /> : <CheckCircle2 size={13} style={{ color: 'var(--metis-status-online)' }} />}<span>{label}</span></span>
+  const stamp = <span className="dock-stamp mono">{receipt.hostLabel}{receipt.cwd ? ` · ${receipt.cwd}` : ''} · {timestamp}</span>
+  const canToggle = isCompact && Boolean(receipt.detail) && !denied
   return (
-    <div className={`receipt-card ${isQ ? 'question' : denied ? 'deny' : 'allow'}`} data-testid="audit-receipt">
-      <div className="receipt-top">
-        <span className="receipt-badge">{isQ ? <HelpCircle size={13} style={{ color: 'var(--metis-accent)' }} /> : denied ? <ShieldAlert size={13} style={{ color: 'var(--metis-status-danger)' }} /> : <CheckCircle2 size={13} style={{ color: 'var(--metis-status-online)' }} />}<span>{label}</span></span>
-        <span className="dock-stamp mono">{receipt.hostLabel}{receipt.cwd ? ` · ${receipt.cwd}` : ''} · {timestamp}</span>
-      </div>
-      {receipt.detail && <div className="receipt-detail mono">{receipt.detail}</div>}
+    <div className={`receipt-card ${isQ ? 'question' : denied ? 'deny' : 'allow'} ${isCompact ? 'compact' : ''}`} data-testid="audit-receipt">
+      {canToggle ? (
+        <button type="button" className="receipt-top receipt-top-btn" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+          {badge}
+          <span className="receipt-compact-right">
+            {stamp}
+            {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+          </span>
+        </button>
+      ) : (
+        <div className="receipt-top">{badge}{stamp}</div>
+      )}
+      {receipt.detail && (!canToggle || expanded) && <div className="receipt-detail mono">{receipt.detail}</div>}
     </div>
   )
 }
@@ -87,16 +100,20 @@ export function ConversationPane({
   onClearDiffComments, draftOverride, onDraftConsumed, composerTextareaRef, onFocusComposer, onOpenModelSettings, isRegionActive,
 }: ConversationPaneProps) {
   const { bridge } = useMetisBridge()
-  const [density, setDensity] = useState<ReadingDensity>(snapshot.defaultDensity ?? 'standard'), [showJumpBottom, setShowJumpBottom] = useState(false)
+  const [densityOverride, setDensityOverride] = useState<ReadingDensity | null>(null)
+  const density: ReadingDensity = densityOverride ?? snapshot.defaultDensity ?? 'standard'
+  const [showJumpBottom, setShowJumpBottom] = useState(false)
   const [localDraft, setLocalDraft] = useState<ComposerDraftOverride | null>(null), [workspaceFiles, setWorkspaceFiles] = useState<string[]>([])
   const scrollRef = useRef<HTMLDivElement | null>(null), msgRefs = useRef<Record<string, HTMLElement | null>>({})
+
+  useEffect(() => { setDensityOverride(null) }, [snapshot.defaultDensity, session?.id])
 
   useEffect(() => {
     if (!session) return
     let alive = true
-    void bridge.getWorkspaceFiles(session.hostId, session.project).then((nodes) => { if (alive) setWorkspaceFiles(flattenFiles(nodes)) })
+    void bridge.getWorkspaceFiles(session.hostId, '', session.id).then((nodes) => { if (alive) setWorkspaceFiles(flattenFiles(nodes)) })
     return () => { alive = false }
-  }, [bridge, session?.hostId, session?.project])
+  }, [bridge, session?.hostId, session?.id])
 
   if (!session) {
     const defaultHost = snapshot.hosts.find((h) => h.status === 'online') ?? snapshot.hosts[0], defaultProj = defaultHost?.projects[0] ?? '', needsProject = Boolean(defaultHost && defaultHost.projects.length === 0)
@@ -115,7 +132,8 @@ export function ConversationPane({
 
   const hostOffline = snapshot.hosts.find((h) => h.id === session.hostId)?.status === 'offline', messages = snapshot.messagesBySession[session.id] ?? []
   const approval = snapshot.pendingApproval?.sessionId === session.id ? snapshot.pendingApproval : null, question = snapshot.pendingQuestion?.sessionId === session.id ? snapshot.pendingQuestion : null
-  const streamGap = density === 'compact' ? 12 : density === 'detailed' ? 26 : 20, nodeModels = snapshot.modelCatalogByNode[session.hostId] ?? [], nodeProviders = snapshot.providersByNode[session.hostId] ?? []
+  const streamGap = density === 'compact' ? 8 : density === 'detailed' ? 26 : 20, nodeModels = snapshot.modelCatalogByNode[session.hostId] ?? [], nodeProviders = snapshot.providersByNode[session.hostId] ?? []
+  const userTurns = messages.filter((msg) => msg.role === 'user' && !msg.systemContext && !msg.receipt)
   const lastCompletedId = (() => { for (let i = messages.length - 1; i >= 0; i--) { const m = messages[i]; if (!m || m.role !== 'assistant' || m.receipt || m.systemContext || m.streaming || (session.status === 'running' && i === messages.length - 1)) continue; return m.id } return null })()
   const handleExportMarkdown = (id: string) => {
     const md = bridge.exportMarkdown(id); if (!md) return
@@ -132,14 +150,14 @@ export function ConversationPane({
 
   return (
     <section className="main-pane" data-testid="main-pane" data-region-active={isRegionActive ? 'true' : undefined}>
-      <ThreadHeader session={session} sidebarOpen={sidebarOpen} density={density} onChangeDensity={setDensity} onRenameSession={onRenameSession} onArchiveToggle={onArchiveToggle} onExportMarkdown={handleExportMarkdown} />
+      <ThreadHeader session={session} sidebarOpen={sidebarOpen} density={density} onChangeDensity={setDensityOverride} onRenameSession={onRenameSession} onArchiveToggle={onArchiveToggle} onExportMarkdown={handleExportMarkdown} />
       {hostOffline && (
         <div className="offline-banner" data-testid="offline-banner">
           <span className="composer-inline"><WifiOff size={14} style={{ color: 'var(--metis-status-degraded)' }} /><span><strong className="mono">{session.hostName}</strong> 已离线 · 只读浏览</span></span>
           <button type="button" className="btn-secondary" style={{ height: 26, fontSize: 12 }} onClick={() => onReconnectHost(session.hostId)}><RefreshCw size={12} /><span>重试连接</span></button>
         </div>
       )}
-      <div className="thread-stage">
+      <div className="thread-stage" data-density={density}>
         <div className="thread-scroll" ref={scrollRef} onScroll={() => { const el = scrollRef.current; if (el) setShowJumpBottom(el.scrollHeight - el.scrollTop - el.clientHeight > 120) }}>
           {messages.length === 0 ? (
             <div className="session-empty-canvas" data-testid="session-empty-canvas">
@@ -148,11 +166,14 @@ export function ConversationPane({
               {!hostOffline && <div className="session-empty-prompts">{STARTER_PROMPTS.map((p) => <button key={p} type="button" className="session-prompt-chip" onClick={() => setLocalDraft({ text: p, nonce: Date.now() })}>{p}</button>)}</div>}
             </div>
           ) : (
-            <div className="thread-column" style={{ gap: streamGap }}>
+            <div className="thread-column" style={density === 'compact' ? undefined : { gap: streamGap }}>
               {messages.map((msg, idx) => {
                 const prevSeq = idx > 0 ? (messages[idx - 1]?.seq ?? 0) : 0
-                if (msg.receipt) return <div key={msg.id} ref={(el) => { msgRefs.current[msg.id] = el }}><ReceiptCard receipt={msg.receipt} timestamp={msg.timestamp} /></div>
-                if (msg.systemContext) return <div key={msg.id} ref={(el) => { msgRefs.current[msg.id] = el }}><SystemContextRow note={msg.systemContext} density={density} /></div>
+                if (msg.receipt) return <div key={msg.id} ref={(el) => { msgRefs.current[msg.id] = el }}><ReceiptCard receipt={msg.receipt} timestamp={msg.timestamp} density={density} /></div>
+                if (msg.systemContext) {
+                  if (density === 'compact') return null
+                  return <div key={msg.id} ref={(el) => { msgRefs.current[msg.id] = el }}><SystemContextRow note={msg.systemContext} density={density} /></div>
+                }
                 if (msg.role === 'user') return (
                   <div key={msg.id} className="msg-user-wrap" ref={(el) => { msgRefs.current[msg.id] = el }}>
                     <div className="msg-user-box">
@@ -169,7 +190,7 @@ export function ConversationPane({
                   <article key={msg.id} className="msg-assistant" ref={(el) => { msgRefs.current[msg.id] = el }}>
                     <AssistantBlocks msg={msg} density={density} />
                     {msg.codeSnippet && !msg.content.includes('```') && <pre className="msg-code mono">{msg.codeSnippet}</pre>}
-                    {msg.deliverables && <DeliverablesCard deliverables={msg.deliverables} onOpenDiffFile={onOpenDiffFile} />}
+                    {msg.deliverables && <DeliverablesCard deliverables={msg.deliverables} density={density} onOpenDiffFile={onOpenDiffFile} />}
                     <AssistantFooter msg={msg} isActiveTurn={isActiveTurn} isLatestCompleted={msg.id === lastCompletedId} onFork={() => void bridge.forkSession(session.id, { atSeq: msg.seq })} />
                   </article>
                 )
@@ -177,7 +198,24 @@ export function ConversationPane({
             </div>
           )}
         </div>
-        {messages.length > 1 && <nav className="turn-rail" aria-label="轮次定位轨">{messages.map((msg) => <button key={msg.id} type="button" className={`turn-tick ${msg.role === 'user' ? 'user' : ''}`} onClick={() => msgRefs.current[msg.id]?.scrollIntoView({ behavior: 'smooth', block: 'start' })} aria-label={`跳转到 #${msg.seq}`}><span className="turn-tick-tip">#{msg.seq} {msg.content.slice(0, 28)}</span></button>)}</nav>}
+        {userTurns.length > 1 && (
+          <nav className="turn-rail" aria-label="轮次定位轨">
+            {userTurns.map((msg, idx) => {
+              const preview = msg.content.trim().slice(0, 28) || (msg.attachments?.length ? '附件消息' : '消息')
+              return (
+                <button
+                  key={msg.id}
+                  type="button"
+                  className="turn-tick user"
+                  onClick={() => msgRefs.current[msg.id]?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                  aria-label={`跳转到 #${idx + 1}`}
+                >
+                  <span className="turn-tick-tip">#{idx + 1} {preview}</span>
+                </button>
+              )
+            })}
+          </nav>
+        )}
         {showJumpBottom && <button type="button" className="jump-bottom-btn" onClick={() => scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })} aria-label="回到底部"><ArrowDown size={13} /><span>回到底部</span></button>}
       </div>
       <div className="composer-dock-wrap">

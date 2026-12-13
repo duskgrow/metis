@@ -140,10 +140,13 @@ export function createMockExtraActions(state: DesktopSnapshot, emit: () => void)
       emit()
       return { ok: true }
     },
-    async updateSettingsNamespace(nodeId, namespace, values) {
+    async updateSettingsNamespace(nodeId, namespace, values, _expectedRevision) {
       const list = state.settingsByNode[nodeId] ?? buildNodeSettingsSchemas(nodeId)
       const target = list.find((s) => s.namespace === namespace)
-      if (target) target.values = { ...target.values, ...structuredClone(values) }
+      if (target) {
+        target.values = { ...target.values, ...structuredClone(values) }
+        target.revision = (target.revision ?? 0) + 1
+      }
       state.settingsByNode[nodeId] = list
       emit()
     },
@@ -190,8 +193,13 @@ export function createMockExtraActions(state: DesktopSnapshot, emit: () => void)
     },
     dismissError() { state.lastError = null; emit() },
     async getWorkspaceDiff(nodeId, workspaceId) { return getMockWorkspaceDiff(nodeId, workspaceId) },
-    async getWorkspaceFiles(nodeId, workspaceId) { return getMockWorkspaceFiles(nodeId, workspaceId) },
-    async readWorkspaceFile(nodeId, path) { return readMockWorkspaceFile(nodeId, path) },
+    async getWorkspaceFiles(nodeId, dir, sessionId) {
+      const sid = sessionId ?? state.activeSessionId
+      const project = state.sessions.find((s) => s.id === sid)?.project ?? 'metis'
+      const trimmed = typeof dir === 'string' ? dir.trim().replace(/^\/+|\/+$/g, '') : ''
+      return getMockWorkspaceFiles(nodeId, !trimmed || trimmed === '.' ? project : trimmed)
+    },
+    async readWorkspaceFile(nodeId, path, _sessionId) { return readMockWorkspaceFile(nodeId, path) },
     async reconnectHost(hostId) {
       const host = state.hosts.find((h) => h.id === hostId)
       if (host) host.status = 'online'
