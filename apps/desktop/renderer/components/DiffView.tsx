@@ -11,6 +11,10 @@ import {
   ChevronRight,
   Copy,
   MessageSquarePlus,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelTopClose,
+  PanelTopOpen,
   Plus,
   Quote,
   RefreshCw,
@@ -510,6 +514,7 @@ export function DiffView({
 
   const [listHeight, setListHeight] = useState(persistedListHeight)
   const [listWidth, setListWidth] = useState(persistedListWidth)
+  const [listCollapsed, setListCollapsed] = useState(false)
   const [dragging, setDragging] = useState(false)
 
   const [composer, setComposer] = useState<CommentComposerState | null>(null)
@@ -556,6 +561,7 @@ export function DiffView({
     setFileFilter('')
     setDragging(false)
     dragStartRef.current = null
+    setListCollapsed(false)
     setSummaryError(null)
     setFileDetailError(null)
     setSelectedPath(focusedFilePath ?? null)
@@ -1028,6 +1034,18 @@ export function DiffView({
     }
   }
 
+  useEffect(() => {
+    if (selectedPath === null) {
+      setListCollapsed(false)
+    }
+  }, [selectedPath])
+
+  const handleToggleList = useCallback(() => {
+    setDragging(false)
+    dragStartRef.current = null
+    setListCollapsed((prev) => !prev)
+  }, [])
+
   const closePreview = useCallback(() => {
     const prevPath = selectedPathRef.current
     setPopover(null)
@@ -1038,6 +1056,7 @@ export function DiffView({
     setFlashRowKey(null)
     setDragging(false)
     dragStartRef.current = null
+    setListCollapsed(false)
     window.getSelection()?.removeAllRanges()
     setSelectedPath(null)
 
@@ -1345,6 +1364,7 @@ export function DiffView({
 
   const switchToWorkingTreeMode = () => {
     if (mode !== 'working-tree') {
+      setListCollapsed(false)
       setSelectedPath(null)
       setFileFilter('')
       setMode('working-tree')
@@ -1359,6 +1379,7 @@ export function DiffView({
           ? latestTurnSeq
           : selectedTurnSeq
     if (mode !== 'turn' || targetSeq !== selectedTurnSeq) {
+      setListCollapsed(false)
       setSelectedPath(null)
       setFileFilter('')
     }
@@ -1687,10 +1708,15 @@ export function DiffView({
     }
 
     const isSolo = selectedPath === null
+    const isListHidden = !isSolo && listCollapsed
     const splitClass = ['diff-split', wide ? 'wide' : '', isSolo ? 'solo' : '']
       .filter(Boolean)
       .join(' ')
-    const listStyle = isSolo ? undefined : (wide ? { width: listWidth } : { height: listHeight })
+    const listStyle = isListHidden
+      ? { display: 'none' as const }
+      : isSolo
+        ? undefined
+        : (wide ? { width: listWidth } : { height: listHeight })
     const headerFile = activeFileDetail ?? selectedSummaryFile
     const selectedFileCommentCount = selectedPath
       ? activeComments.filter((c) => c.filePath === selectedPath).length
@@ -1789,20 +1815,22 @@ export function DiffView({
 
         {selectedPath !== null && (
           <>
-            <div
-              className={`diff-resizer ${dragging ? 'dragging' : ''}`}
-              role="separator"
-              tabIndex={0}
-              aria-orientation={wide ? 'vertical' : 'horizontal'}
-              aria-label={wide ? '调整变更文件列表宽度' : '调整变更文件列表高度'}
-              aria-valuemin={wide ? MIN_LIST_W : MIN_LIST_H}
-              aria-valuenow={Math.round(wide ? listWidth : listHeight)}
-              title={wide ? '拖拽调整宽度，双击恢复默认' : '拖拽调整高度，双击恢复默认'}
-              data-testid="diff-resizer"
-              onMouseDown={startResize}
-              onDoubleClick={handleResizerDoubleClick}
-              onKeyDown={handleResizerKeyDown}
-            />
+            {!isListHidden && (
+              <div
+                className={`diff-resizer ${dragging ? 'dragging' : ''}`}
+                role="separator"
+                tabIndex={0}
+                aria-orientation={wide ? 'vertical' : 'horizontal'}
+                aria-label={wide ? '调整变更文件列表宽度' : '调整变更文件列表高度'}
+                aria-valuemin={wide ? MIN_LIST_W : MIN_LIST_H}
+                aria-valuenow={Math.round(wide ? listWidth : listHeight)}
+                title={wide ? '拖拽调整宽度，双击恢复默认' : '拖拽调整高度，双击恢复默认'}
+                data-testid="diff-resizer"
+                onMouseDown={startResize}
+                onDoubleClick={handleResizerDoubleClick}
+                onKeyDown={handleResizerKeyDown}
+              />
+            )}
             <div
               ref={viewerRef}
               className="diff-viewer"
@@ -1811,6 +1839,19 @@ export function DiffView({
             >
               <div className="diff-viewer-head mono">
                 <div className="diff-viewer-title">
+                  <button
+                    type="button"
+                    className={`icon-btn icon-btn-sm diff-list-toggle${listCollapsed ? ' active' : ''}`}
+                    onClick={handleToggleList}
+                    aria-label={listCollapsed ? '展开文件列表' : '收起文件列表'}
+                    title={listCollapsed ? '展开文件列表' : '收起文件列表'}
+                    aria-pressed={listCollapsed}
+                    data-testid="diff-list-toggle"
+                  >
+                    {wide
+                      ? (listCollapsed ? <PanelLeftOpen size={13} /> : <PanelLeftClose size={13} />)
+                      : (listCollapsed ? <PanelTopOpen size={13} /> : <PanelTopClose size={13} />)}
+                  </button>
                   {headerFile && (
                     <span
                       className={`deliverables-badge ${headerFile.status === 'renamed' ? 'modified' : headerFile.status}`}

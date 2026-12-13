@@ -7,7 +7,21 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react'
-import { ChevronDown, ChevronRight, Copy, FileText, Folder, Loader2, Quote, RefreshCw, X } from 'lucide-react'
+import {
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  FileText,
+  Folder,
+  Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelTopClose,
+  PanelTopOpen,
+  Quote,
+  RefreshCw,
+  X,
+} from 'lucide-react'
 import { useMetisBridge } from '../bridge/context'
 import type { ComposerAttachment, WorkspaceFileNode } from '../bridge/types'
 import { formatBinding } from '../keyboard/registry'
@@ -248,6 +262,7 @@ export function FilesView({ nodeId, sessionId, wide = false, active = true, focu
   const [fileReloadTick, setFileReloadTick] = useState(0)
   const [treeHeight, setTreeHeight] = useState(DEFAULT_TREE_H)
   const [treeWidth, setTreeWidth] = useState(DEFAULT_TREE_W)
+  const [treeCollapsed, setTreeCollapsed] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [lineRange, setLineRange] = useState<{ anchor: number; focus: number } | null>(null)
   const [flashLineRange, setFlashLineRange] = useState<{ start: number; end: number } | null>(null)
@@ -322,11 +337,18 @@ export function FilesView({ nodeId, sessionId, wide = false, active = true, focu
     setFileReloadTick((n) => n + 1)
   }, [scopeKey, selectedPath])
 
+  const handleToggleTree = useCallback(() => {
+    setDragging(false)
+    dragStartRef.current = null
+    setTreeCollapsed((prev) => !prev)
+  }, [])
+
   const closePreview = useCallback(() => {
     const prevPath = selectedPath
     clearSelectionState()
     setDragging(false)
     dragStartRef.current = null
+    setTreeCollapsed(false)
     setSelectedState(null)
     if (restoreFocusRafRef.current !== null) {
       window.cancelAnimationFrame(restoreFocusRafRef.current)
@@ -358,6 +380,9 @@ export function FilesView({ nodeId, sessionId, wide = false, active = true, focu
 
   useEffect(() => {
     clearSelectionState()
+    if (selectedPath === null) {
+      setTreeCollapsed(false)
+    }
   }, [selectedPath, scopeKey, clearSelectionState])
 
   useEffect(() => () => {
@@ -377,6 +402,7 @@ export function FilesView({ nodeId, sessionId, wide = false, active = true, focu
     prevScopeKeyRef.current = scopeKey
     handledJumpNonceRef.current = null
     setSelectedState(null)
+    setTreeCollapsed(false)
     setLoadedFilePath(null)
     setDragging(false)
     dragStartRef.current = null
@@ -965,8 +991,13 @@ export function FilesView({ nodeId, sessionId, wide = false, active = true, focu
   }
 
   const isSolo = selectedPath === null
+  const isTreeHidden = !isSolo && treeCollapsed
   const shellClass = ['files-shell', wide ? 'wide' : '', isSolo ? 'solo' : ''].filter(Boolean).join(' ')
-  const treeStyle = isSolo ? undefined : (wide ? { width: treeWidth } : { height: treeHeight })
+  const treeStyle = isTreeHidden
+    ? { display: 'none' as const }
+    : isSolo
+      ? undefined
+      : (wide ? { width: treeWidth } : { height: treeHeight })
   const normalizedLineRange = lineRange
     ? { start: Math.min(lineRange.anchor, lineRange.focus), end: Math.max(lineRange.anchor, lineRange.focus) }
     : null
@@ -1083,23 +1114,40 @@ export function FilesView({ nodeId, sessionId, wide = false, active = true, focu
       </div>
       {selectedPath !== null && (
         <>
-          <div
-            className={`files-resizer ${dragging ? 'dragging' : ''}`}
-            role="separator"
-            tabIndex={0}
-            aria-orientation={wide ? 'vertical' : 'horizontal'}
-            aria-label={wide ? '调整文件树宽度' : '调整文件树高度'}
-            aria-valuemin={wide ? MIN_TREE_W : MIN_TREE_H}
-            aria-valuenow={Math.round(wide ? treeWidth : treeHeight)}
-            title={wide ? '拖拽调整宽度，双击恢复默认' : '拖拽调整高度，双击恢复默认'}
-            data-testid="files-resizer"
-            onMouseDown={startResize}
-            onDoubleClick={handleResizerDoubleClick}
-            onKeyDown={handleResizerKeyDown}
-          />
+          {!isTreeHidden && (
+            <div
+              className={`files-resizer ${dragging ? 'dragging' : ''}`}
+              role="separator"
+              tabIndex={0}
+              aria-orientation={wide ? 'vertical' : 'horizontal'}
+              aria-label={wide ? '调整文件树宽度' : '调整文件树高度'}
+              aria-valuemin={wide ? MIN_TREE_W : MIN_TREE_H}
+              aria-valuenow={Math.round(wide ? treeWidth : treeHeight)}
+              title={wide ? '拖拽调整宽度，双击恢复默认' : '拖拽调整高度，双击恢复默认'}
+              data-testid="files-resizer"
+              onMouseDown={startResize}
+              onDoubleClick={handleResizerDoubleClick}
+              onKeyDown={handleResizerKeyDown}
+            />
+          )}
           <div ref={viewerRef} className="files-viewer" tabIndex={-1} onKeyUp={syncTextSelection}>
             <div className="files-viewer-head mono">
-              <span className="diff-file-path" title={selectedPath}>{selectedPath}</span>
+              <div className="files-viewer-title">
+                <button
+                  type="button"
+                  className={`icon-btn icon-btn-sm files-tree-toggle${treeCollapsed ? ' active' : ''}`}
+                  onClick={handleToggleTree}
+                  aria-label={treeCollapsed ? '展开文件树' : '收起文件树'}
+                  title={treeCollapsed ? '展开文件树' : '收起文件树'}
+                  aria-pressed={treeCollapsed}
+                  data-testid="files-tree-toggle"
+                >
+                  {wide
+                    ? (treeCollapsed ? <PanelLeftOpen size={13} /> : <PanelLeftClose size={13} />)
+                    : (treeCollapsed ? <PanelTopOpen size={13} /> : <PanelTopClose size={13} />)}
+                </button>
+                <span className="diff-file-path" title={selectedPath}>{selectedPath}</span>
+              </div>
               <div className="files-viewer-head-actions">
                 {!loadingFile && content !== null && (
                   <span className="tnum" style={{ color: 'var(--metis-text-muted)', flexShrink: 0 }}>{lines.length} 行</span>
