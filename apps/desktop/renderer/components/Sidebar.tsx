@@ -185,7 +185,7 @@ export function Sidebar({
               <span className="session-group-title">{g.label}</span>
               <span className="session-group-right">
                 <span className="tnum">{g.items.length}</span>
-                {groupBy === 'project' && g.hostId && g.project && <button type="button" className="icon-btn group-add-btn" disabled={g.hostOffline} onClick={() => { if (g.hostId && g.project) onCreateSession(g.hostId, g.project) }} aria-label={`在 ${g.label} 新建会话`} title={g.hostOffline ? '主机离线' : '新建会话'}><Plus size={12} /></button>}
+                {groupBy === 'project' && g.hostId && g.project && <button type="button" className="icon-btn group-add-btn" disabled={g.hostOffline} onClick={() => { if (g.hostId && g.project) onCreateSession(g.hostId, g.project) }} aria-label={`在 ${g.label} 新建会话`} title={g.hostOffline ? '节点离线' : '新建会话'}><Plus size={12} /></button>}
               </span>
             </div>
             {g.items.map((s) => renderRow(s, groupBy === 'project'))}

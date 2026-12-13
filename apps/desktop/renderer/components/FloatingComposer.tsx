@@ -20,7 +20,7 @@ interface FloatingComposerProps {
 }
 
 const PERM_OPTIONS: ReadonlyArray<{ mode: PermissionMode; label: string; desc: string }> = [
-  { mode: 'plan', label: 'Plan 只读', desc: '仅读取分析并输出方案，禁止写入与命令执行' },
+  { mode: 'plan', label: 'Plan', desc: '只读规划，不修改文件' },
   { mode: 'default', label: '默认审批', desc: '写文件与执行命令前均需人工确认' },
   { mode: 'auto-edit', label: '自动编辑', desc: '自动允许工作区内文件写入，命令仍需审批' },
   { mode: 'full-access', label: '完全访问', desc: '跳过全部审批直接执行，仅限受控环境' },
@@ -129,7 +129,7 @@ export function FloatingComposer({
   }
   const togglePop = (pop: 'attach' | 'perm') => { setOpenPop(openPop === pop ? null : pop); setConfirmFull(false) }
   const appendTrigger = (sym: string) => { setDraft((d) => `${d}${d && !d.endsWith(' ') ? ' ' : ''}${sym}`); setOpenPop(null); taRef.current?.focus() }
-  const placeholder = disabled ? '主机已离线，重连后可继续' : noModelConfigured ? '请先配置模型后再发送消息…' : isRunning ? `继续输入… Enter 排队 · ${mod}Enter 纠偏` : '输入消息，/ 命令，@ 文件…'
+  const placeholder = disabled ? '节点已离线，重连后可继续' : noModelConfigured ? '请先配置模型后再发送消息…' : isRunning ? `继续输入… Enter 排队 · ${mod}Enter Steer` : '输入消息，/ 命令，@ 文件…'
 
   return (
     <div className="composer-inner">
@@ -149,7 +149,7 @@ export function FloatingComposer({
         <div className="composer-editor-anchor">
           {suggestions.length > 0 && (
             <div className="popover-menu composer-suggest-menu" data-testid="composer-suggest-menu">
-              <div className="popover-label">{activeToken?.startsWith('/') ? '斜杠命令' : '引用工作区文件'}</div>
+              <div className="popover-label">{activeToken?.startsWith('/') ? '快捷命令' : '引用工作区文件'}</div>
               {suggestions.map((item, idx) => <button key={item.id} type="button" className={`popover-item ${idx === Math.min(suggestIdx, suggestions.length - 1) ? 'active' : ''}`} onMouseDown={(e) => { e.preventDefault(); applySuggestion(item) }}><span className="mono">{item.label}</span><span className="perm-item-desc">{item.detail}</span></button>)}
             </div>
           )}
@@ -162,8 +162,8 @@ export function FloatingComposer({
               {openPop === 'attach' && (
                 <div className="popover-menu">
                   <button type="button" className="popover-item" onClick={() => appendTrigger('@')}><span className="composer-inline"><Paperclip size={13} /> 引用工作区文件</span><span className="kbd mono">@</span></button>
-                  <button type="button" className="popover-item" onClick={() => { setAttachments((p) => [...p, { id: `q-${Date.now()}`, kind: 'quote', label: `上下文引用 · ${session.branch}` }]); setOpenPop(null) }}><span className="composer-inline"><Quote size={13} /> 附加当前分支引用</span></button>
-                  <button type="button" className="popover-item" onClick={() => appendTrigger('/')}><span>插入斜杠命令</span><span className="kbd mono">/</span></button>
+                  <button type="button" className="popover-item" onClick={() => { setAttachments((p) => [...p, { id: `q-${Date.now()}`, kind: 'quote', label: `上下文引用 · ${session.branch}` }]); setOpenPop(null) }}><span className="composer-inline"><Quote size={13} /> 引用当前分支</span></button>
+                  <button type="button" className="popover-item" onClick={() => appendTrigger('/')}><span>插入命令</span><span className="kbd mono">/</span></button>
                 </div>
               )}
             </div>
@@ -220,7 +220,7 @@ export function FloatingComposer({
             />
             {isRunning && <button type="button" className="btn-danger composer-action-btn" onClick={onStop} aria-label="停止运行"><Square size={11} /><span>停止</span></button>}
             {(!isRunning || hasContent) && (
-              <button type="button" className={`${activeMode === 'steer' ? 'btn-secondary' : 'btn-primary'} composer-action-btn`} disabled={disabled || !hasContent || noModelConfigured} onClick={() => submit(activeMode)} title={noModelConfigured ? '请先配置模型' : isRunning ? `Enter 排队 · ${mod}Enter 纠偏` : '发送 (Enter)'}>
+              <button type="button" className={`${activeMode === 'steer' ? 'btn-secondary' : 'btn-primary'} composer-action-btn`} disabled={disabled || !hasContent || noModelConfigured} onClick={() => submit(activeMode)} title={noModelConfigured ? '请先配置模型' : isRunning ? `Enter 排队 · ${mod}Enter Steer` : '发送 (Enter)'}>
                 {activeMode === 'steer' ? <CornerDownRight size={13} /> : <ArrowUp size={13} />}<span>{activeMode === 'steer' ? 'Steer' : activeMode === 'queue' ? '排队' : '发送'}</span>
               </button>
             )}

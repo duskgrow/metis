@@ -70,12 +70,12 @@ export function HostScopeHeader({
     <div className="host-scope-row" ref={rootRef}>
       <div className="pop-anchor" style={{ flex: 1, minWidth: 0 }}>
         <button
-          type="button" className="host-dropdown-btn" aria-expanded={hostMenuOpen} aria-label="选择主机范围"
+          type="button" className="host-dropdown-btn" aria-expanded={hostMenuOpen} aria-label="选择节点范围"
           onClick={() => { setHostMenuOpen((v) => !v); setNewMenuOpen(false); setHostQuery(''); setHiddenExpanded(false) }}
         >
           <span className="host-dropdown-label">
             <Server size={13} style={{ flexShrink: 0, color: 'var(--metis-text-muted)' }} />
-            <span className="host-dropdown-name">{selectedHost ? selectedHost.name : `全部主机 (${activeHosts.length})`}</span>
+            <span className="host-dropdown-name">{selectedHost ? selectedHost.name : `全部节点 (${activeHosts.length})`}</span>
           </span>
           <ChevronDown size={13} style={{ flexShrink: 0, color: 'var(--metis-text-muted)' }} />
         </button>
@@ -85,11 +85,11 @@ export function HostScopeHeader({
             {activeHosts.length > 2 && (
               <div className="host-search-box">
                 <Search size={12} style={{ color: 'var(--metis-text-muted)', flexShrink: 0 }} />
-                <input type="text" value={hostQuery} onChange={(e) => setHostQuery(e.target.value)} placeholder="搜索主机…" className="host-search-input" autoFocus />
+                <input type="text" value={hostQuery} onChange={(e) => setHostQuery(e.target.value)} placeholder="搜索节点…" className="host-search-input" autoFocus />
               </div>
             )}
             <button type="button" className={`popover-item ${hostScope === 'all' || !selectedHost ? 'active' : ''}`} onClick={() => { onChangeHostScope('all'); setHostMenuOpen(false) }}>
-              <span>全部主机</span>
+              <span>全部节点</span>
               <span className="tnum" style={{ color: 'var(--metis-text-muted)' }}>{onlineHosts}/{activeHosts.length}</span>
             </button>
             <div className="popover-sep" />

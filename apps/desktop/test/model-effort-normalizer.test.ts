@@ -22,9 +22,9 @@ registerHooks({
 
 const { normalizeModelCatalog } = await import('../renderer/bridge/dsh-model-normalizers.ts')
 
-test('normalizeModelCatalog preserves raw upstream effort labels without Chinese translation', () => {
+test('normalizeModelCatalog preserves upstream effort metadata without intensive guesses or fabricated defaults', () => {
   const { entries } = normalizeModelCatalog({
-    routableProviders: ['openai', 'anthropic', 'google', 'custom'],
+    routableProviders: ['openai', 'anthropic', 'google', 'pi-ai', 'custom'],
     groups: [
       {
         id: 'openai',
@@ -54,6 +54,32 @@ test('normalizeModelCatalog preserves raw upstream effort labels without Chinese
                 { id: 'high', label: 'high', description: 'high' },
                 { id: 'max', name: 'Max', description: 'Deep reasoning' },
               ],
+            },
+          },
+        ],
+      },
+      {
+        id: 'pi-ai',
+        name: 'Pi AI',
+        models: [
+          {
+            id: 'pi-no-default',
+            name: 'Pi No Default',
+            reasoning: {
+              efforts: [
+                { id: 'off', name: 'off' },
+                { id: 'low', name: 'low' },
+                { id: 'medium', name: 'medium' },
+                { id: 'high', name: 'high' },
+              ],
+            },
+          },
+          {
+            id: 'pi-unknown-default',
+            name: 'Pi Unknown Default',
+            reasoning: {
+              defaultEffort: 'nonexistent',
+              efforts: ['off', 'low', 'high'],
             },
           },
         ],
@@ -96,27 +122,50 @@ test('normalizeModelCatalog preserves raw upstream effort labels without Chinese
 
   const codex = entries.find((m) => m.id === 'gpt-5.4-codex')
   assert.ok(codex)
-  assert.equal(codex.reasoning.kind, 'levels')
-  assert.equal(codex.reasoning.defaultLevel, 'high')
-  assert.deepEqual(
-    codex.reasoning.levels.map((l) => ({ id: l.id, label: l.label, hint: l.hint })),
-    [
-      { id: 'minimal', label: 'minimal', hint: undefined },
-      { id: 'low', label: 'low', hint: undefined },
-      { id: 'medium', label: 'medium', hint: undefined },
-      { id: 'high', label: 'high', hint: 'recommended' },
-      { id: 'xhigh', label: 'xhigh', hint: 'intensive' },
+  assert.deepEqual(codex.reasoning, {
+    kind: 'levels',
+    defaultLevel: 'high',
+    levels: [
+      { id: 'minimal', label: 'minimal' },
+      { id: 'low', label: 'low' },
+      { id: 'medium', label: 'medium' },
+      { id: 'high', label: 'high' },
+      { id: 'xhigh', label: 'xhigh' },
     ],
-  )
+  })
+  assert.equal('hint' in codex.reasoning.levels[4], false)
 
   const claude = entries.find((m) => m.id === 'claude-sonnet-4-6')
   assert.ok(claude)
-  assert.equal(claude.reasoning.kind, 'levels')
-  assert.deepEqual(claude.reasoning.levels, [
-    { id: 'low', label: 'low', fullLabel: 'Faster responses' },
-    { id: 'high', label: 'high', hint: 'recommended' },
-    { id: 'max', label: 'Max', fullLabel: 'Deep reasoning', hint: 'intensive' },
-  ])
+  assert.deepEqual(claude.reasoning, {
+    kind: 'levels',
+    defaultLevel: 'high',
+    levels: [
+      { id: 'low', label: 'low', fullLabel: 'Faster responses' },
+      { id: 'high', label: 'high' },
+      { id: 'max', label: 'Max', fullLabel: 'Deep reasoning' },
+    ],
+  })
+  assert.equal('hint' in claude.reasoning.levels[2], false)
+
+  const piNoDefault = entries.find((m) => m.id === 'pi-no-default')
+  assert.ok(piNoDefault)
+  assert.equal(piNoDefault.reasoning.kind, 'levels')
+  assert.equal(piNoDefault.reasoning.defaultLevel, undefined)
+  assert.deepEqual(piNoDefault.reasoning, {
+    kind: 'levels',
+    levels: [
+      { id: 'off', label: 'off' },
+      { id: 'low', label: 'low' },
+      { id: 'medium', label: 'medium' },
+      { id: 'high', label: 'high' },
+    ],
+  })
+
+  const piUnknownDefault = entries.find((m) => m.id === 'pi-unknown-default')
+  assert.ok(piUnknownDefault)
+  assert.equal(piUnknownDefault.reasoning.kind, 'levels')
+  assert.equal(piUnknownDefault.reasoning.defaultLevel, undefined)
 
   const gemini = entries.find((m) => m.id === 'gemini-2.5-pro')
   assert.ok(gemini)

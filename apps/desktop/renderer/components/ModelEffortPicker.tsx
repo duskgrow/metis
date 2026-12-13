@@ -395,8 +395,10 @@ export function EffortPicker({
 
   useEffect(() => {
     if (!isOpen || !activeEntry || activeEntry.reasoning.kind !== 'levels') return
-    const curIdx = activeEntry.reasoning.levels.findIndex((l) => l.id === activeEff)
-    setHiIdx(curIdx >= 0 ? curIdx : 0)
+    const curIdx = activeEff !== undefined
+      ? activeEntry.reasoning.levels.findIndex((l) => l.id === activeEff)
+      : -1
+    setHiIdx(curIdx >= 0 ? curIdx : -1)
     const timer = window.setTimeout(() => popoverRef.current?.focus(), 0)
     const onDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false)
@@ -433,10 +435,9 @@ export function EffortPicker({
 
   if (levels.length === 0) return null
 
-  const currentOpt = levels.find((l) => l.id === activeEff) ?? levels[0]
-  if (!currentOpt) return null
-  const isIntensive = currentOpt.hint === 'intensive'
-  const clampedIdx = Math.max(0, Math.min(hiIdx, levels.length - 1))
+  const defaultLevel = activeEntry.reasoning.defaultLevel
+  const currentOpt = activeEff !== undefined ? levels.find((l) => l.id === activeEff) : undefined
+  const clampedIdx = hiIdx < 0 ? -1 : Math.min(hiIdx, levels.length - 1)
 
   const closeAndFocus = () => {
     setOpen(false)
@@ -458,32 +459,33 @@ export function EffortPicker({
     }
     if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
       e.preventDefault()
-      setHiIdx((i) => (i + 1) % levels.length)
+      setHiIdx((i) => (i < 0 ? 0 : (i + 1) % levels.length))
       return
     }
     if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
       e.preventDefault()
-      setHiIdx((i) => (i - 1 + levels.length) % levels.length)
+      setHiIdx((i) => (i < 0 ? levels.length - 1 : (i - 1 + levels.length) % levels.length))
       return
     }
     if (e.key === 'Enter' || e.key === ' ') {
-      const target = levels[clampedIdx]
+      const target = clampedIdx >= 0 ? levels[clampedIdx] : undefined
       if (!target) return
       e.preventDefault()
       commitLevel(target.id)
     }
   }
 
-  const descTitle = secondaryEffortDescription(currentOpt.label, currentOpt.fullLabel)
+  const chipLabel = currentOpt?.label ?? 'default'
+  const descTitle = currentOpt ? secondaryEffortDescription(currentOpt.label, currentOpt.fullLabel) : null
   const triggerTooltip = descTitle
-    ? `${currentOpt.label} · ${descTitle} · ${shortcut}`
-    : `${currentOpt.label} · ${shortcut}`
+    ? `${chipLabel} · ${descTitle} · ${shortcut}`
+    : `${chipLabel} · ${shortcut}`
 
   return (
     <div className="pop-anchor" ref={rootRef}>
       <button
         type="button"
-        className={`composer-chip effort-chip ${isIntensive ? 'intensive' : ''}`}
+        className={`composer-chip effort-chip ${!currentOpt ? 'muted' : ''}`}
         disabled={disabled}
         data-testid="effort-picker-trigger"
         onClick={() => setOpen(!isOpen)}
@@ -492,7 +494,7 @@ export function EffortPicker({
         aria-haspopup="listbox"
       >
         <Sparkles size={12} className="effort-chip-icon" aria-hidden="true" />
-        <span className="effort-chip-label">{currentOpt.label}</span>
+        <span className="effort-chip-label">{chipLabel}</span>
         <ChevronDown size={11} className="mep-chevron" aria-hidden="true" />
       </button>
       {isOpen && (
@@ -510,7 +512,8 @@ export function EffortPicker({
             <span className="kbd mono">{shortcut}</span>
           </div>
           {levels.map((lvl, idx) => {
-            const selected = lvl.id === currentOpt.id
+            const selected = currentOpt !== undefined && lvl.id === currentOpt.id
+            const isDefault = defaultLevel !== undefined && lvl.id === defaultLevel
             const desc = secondaryEffortDescription(lvl.label, lvl.fullLabel)
             return (
               <button
@@ -518,15 +521,14 @@ export function EffortPicker({
                 type="button"
                 role="option"
                 aria-selected={selected}
-                className={`popover-item effort-option ${idx === clampedIdx ? 'active' : ''} ${lvl.hint === 'intensive' ? 'intensive' : ''}`}
+                className={`popover-item effort-option ${idx === clampedIdx ? 'active' : ''}`}
                 onMouseEnter={() => setHiIdx(idx)}
                 onClick={() => commitLevel(lvl.id)}
               >
                 <span className="effort-option-main">
                   <span className="effort-option-head">
                     <span className="effort-option-label">{lvl.label}</span>
-                    {lvl.hint === 'recommended' && <span className="effort-hint-tag">default</span>}
-                    {lvl.hint === 'intensive' && <span className="effort-hint-tag intensive">intensive</span>}
+                    {isDefault && <span className="effort-hint-tag">default</span>}
                   </span>
                   {desc && <span className="effort-option-desc">{desc}</span>}
                 </span>

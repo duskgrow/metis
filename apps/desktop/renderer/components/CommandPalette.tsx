@@ -21,7 +21,7 @@ export interface CommandPaletteProps {
 
 interface PaletteEntry {
   id: string
-  group: '会话' | '主机' | '操作'
+  group: '会话' | '节点' | '操作'
   title: string
   subtitle: string
   keywords: string
@@ -73,10 +73,10 @@ export function CommandPalette({
 
     const hosts: PaletteEntry[] = visibleHosts.map((h) => ({
       id: `host:${h.id}`,
-      group: '主机',
+      group: '节点',
       title: `在 ${h.name} 新建会话`,
-      subtitle: `${h.status === 'online' ? '在线' : h.status === 'degraded' ? '连接中' : '离线'} · ${h.endpoint}`,
-      keywords: `${h.name} ${h.endpoint} ${h.projects.join(' ')} host`,
+      subtitle: `${h.status === 'online' ? '在线' : h.status === 'degraded' ? '连接异常' : '离线'} · ${h.endpoint}`,
+      keywords: `${h.name} ${h.endpoint} ${h.projects.join(' ')} host node 节点`,
       icon: 'host',
       run: () => onCreateSession(h.id, h.projects[0] ?? ''),
     }))
@@ -125,7 +125,7 @@ export function CommandPalette({
       {
         id: 'action:shortcuts',
         group: '操作',
-        title: '快捷键速查',
+        title: '快捷键',
         subtitle: '查看键盘导航与快捷键',
         keywords: 'shortcuts keyboard help 快捷键 速查 帮助',
         icon: 'shortcuts',

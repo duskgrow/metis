@@ -65,7 +65,7 @@ export function InspectorPane({
       {!fullWidth && (
         <div
           className={`inspector-resizer ${dragging ? 'dragging' : ''}`}
-          role="separator" aria-orientation="vertical" aria-label="调整右侧审查面板宽度"
+          role="separator" aria-orientation="vertical" aria-label="调整右侧审阅面板宽度"
           onMouseDown={startResize}
         />
       )}
@@ -73,10 +73,10 @@ export function InspectorPane({
       <aside
         className={`inspector-pane ${fullWidth ? 'full-width' : ''}`}
         style={fullWidth ? undefined : { width }}
-        data-testid="inspector-pane" aria-label="右侧 Diff 与文件审查面板"
+        data-testid="inspector-pane" aria-label="右侧 Diff 与文件审阅面板"
       >
         <header className="inspector-header">
-          <div className="inspector-tabs" role="tablist" aria-label="审查面板视图">
+          <div className="inspector-tabs" role="tablist" aria-label="审阅面板视图">
             <button
               type="button" role="tab" aria-selected={activeTab === 'diff'}
               className={`inspector-tab ${activeTab === 'diff' ? 'active' : ''}`}
@@ -107,7 +107,7 @@ export function InspectorPane({
               {fullWidth ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
               <span>{fullWidth ? '退出全宽' : '全宽审阅'}</span>
             </button>
-            <button type="button" className="icon-btn icon-btn-sm" onClick={onClose} aria-label="关闭审查面板" title="关闭审查面板">
+            <button type="button" className="icon-btn icon-btn-sm" onClick={onClose} aria-label="关闭审阅面板" title="关闭审阅面板">
               <X size={14} />
             </button>
           </div>

@@ -109,28 +109,21 @@
 .mep-cfg-btn:hover { background: var(--metis-accent-subtle); }
 
 .effort-chip { max-width: 128px; color: var(--metis-text-secondary); }
+.effort-chip.muted { color: var(--metis-text-muted); }
 .effort-chip-icon { color: var(--metis-text-muted); flex-shrink: 0; }
 .effort-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .effort-chip.on { color: var(--metis-text-primary); border-color: color-mix(in oklch, var(--metis-accent) 32%, var(--metis-border-subtle)); }
 .effort-chip.on .effort-chip-icon { color: var(--metis-accent); }
-.effort-chip.intensive {
-  color: var(--metis-text-primary);
-  border-color: color-mix(in oklch, var(--metis-accent) 42%, var(--metis-border-subtle));
-  background: color-mix(in oklch, var(--metis-accent-subtle) 65%, transparent);
-}
-.effort-chip.intensive .effort-chip-icon { color: var(--metis-accent); }
 .effort-popover { min-width: 176px; max-width: 260px; padding: 5px; gap: 2px; outline: none; }
 .effort-popover-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .effort-option { align-items: center; padding: 6px 8px; gap: 10px; }
 .effort-option-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .effort-option-head { display: inline-flex; align-items: center; gap: 6px; }
 .effort-option-label { font-size: 12px; font-weight: 500; color: var(--metis-text-primary); }
-.effort-option.intensive .effort-option-label { color: var(--metis-accent); }
 .effort-hint-tag {
   font-size: 10px; line-height: 1.2; padding: 1px 5px; border-radius: 4px;
   background: var(--metis-bg-hover); color: var(--metis-text-muted); font-weight: 500;
 }
-.effort-hint-tag.intensive { background: var(--metis-accent-subtle); color: var(--metis-accent); }
 .effort-option-desc { font-size: 11px; color: var(--metis-text-muted); line-height: 1.35; }
 .effort-option-check { color: var(--metis-accent); flex-shrink: 0; }
 

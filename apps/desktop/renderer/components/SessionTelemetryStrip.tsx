@@ -62,7 +62,7 @@ export function SessionTelemetryStrip({
   const segMsg = hasBreakdown ? (msgTok / denom) * 100 : 0
 
   return (
-    <div ref={stripRef} className="session-telemetry-strip" data-testid="session-telemetry-strip" aria-label="会话遥测状态">
+    <div ref={stripRef} className="session-telemetry-strip" data-testid="session-telemetry-strip" aria-label="会话用量与性能">
       <div className="sts-left">
         {queuedCount > 0 ? (
           <span className="sts-queued-pill tnum">排队中 {queuedCount} 条</span>
@@ -83,7 +83,7 @@ export function SessionTelemetryStrip({
               <div className="sb-popover align-right" role="dialog" aria-label="生成速度详情">
                 <div className="sb-pop-title">生成性能</div>
                 <div className="sb-pop-row"><span>平均速度</span><span className="sb-pop-meta mono">{t.tokPerSec > 0 ? `${t.tokPerSec} tok/s` : '—'}</span></div>
-                <div className="sb-pop-row"><span>首字延迟 (TTFT)</span><span className="sb-pop-meta mono">{t.ttftMs != null && t.ttftMs > 0 ? `${(t.ttftMs / 1000).toFixed(2)}s` : '—'}</span></div>
+                <div className="sb-pop-row"><span>首字延迟</span><span className="sb-pop-meta mono">{t.ttftMs != null && t.ttftMs > 0 ? `${(t.ttftMs / 1000).toFixed(2)}s` : '—'}</span></div>
                 <div className="sb-pop-row"><span>累计输出</span><span className="sb-pop-meta mono">{t.outputTokens != null && t.outputTokens > 0 ? fmtTok(t.outputTokens) : '—'}</span></div>
                 {hasPhaseTiming && <div className="sb-pop-row"><span>模型 / 工具耗时</span><span className="sb-pop-meta mono">{fmtDurSec(t.llmMs ?? 0)} / {fmtDurSec(t.toolMs ?? 0)}</span></div>}
                 <div className="sb-pop-row"><span>当前模型</span><span className="sb-pop-meta mono">{activeModelName}</span></div>
@@ -101,10 +101,10 @@ export function SessionTelemetryStrip({
               <div className="sb-popover align-right" role="dialog" aria-label="提示词缓存详情">
                 <div className="sb-pop-title">提示词缓存</div>
                 <div className="sb-pop-row"><span>命中率</span><span className={`sb-pop-meta mono ${cacheHit >= 80 ? 'sts-cache-good' : ''}`}>{cacheHit}%</span></div>
-                <div className="sb-pop-row"><span>缓存命中 (Read)</span><span className="sb-pop-meta mono">{fmtTok(t.cacheReadTokens)}</span></div>
-                <div className="sb-pop-row"><span>缓存写入 (Write)</span><span className="sb-pop-meta mono">{fmtTok(t.cacheWriteTokens)}</span></div>
+                <div className="sb-pop-row"><span>缓存读取</span><span className="sb-pop-meta mono">{fmtTok(t.cacheReadTokens)}</span></div>
+                <div className="sb-pop-row"><span>缓存写入</span><span className="sb-pop-meta mono">{fmtTok(t.cacheWriteTokens)}</span></div>
                 <div className="sb-pop-row"><span>未命中输入</span><span className="sb-pop-meta mono">{fmtTok(t.uncachedInputTokens)}</span></div>
-                <div className="sts-pop-note">命中缓存的输入令牌可大幅降低延迟与成本</div>
+                <div className="sts-pop-note">命中缓存的输入 Token 可降低延迟与成本</div>
               </div>
             )}
           </div>

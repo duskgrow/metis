@@ -59,10 +59,13 @@ function DesktopWorkspace({
   const toggleCommandPalette = useCallback(() => { setSettingsOpen(false); kb.setShortcutSheetOpen(false); setCmdOpen((v) => !v) }, [kb, setCmdOpen, setSettingsOpen])
   const openShortcuts = useCallback(() => { setCmdOpen(false); setSettingsOpen(false); kb.setShortcutSheetOpen(true) }, [kb, setCmdOpen, setSettingsOpen])
   const toggleShortcutSheet = useCallback(() => { setCmdOpen(false); setSettingsOpen(false); kb.setShortcutSheetOpen(!kb.shortcutSheetOpen) }, [kb, setCmdOpen, setSettingsOpen])
+  const selectAttentionSession = useCallback((id: string) => {
+    setPrimaryTab('sessions'); void bridge.selectSession(id); kb.focusRegion('stream')
+  }, [bridge, kb])
   const focusNextAttention = useCallback(() => {
     const id = pickNextAttentionSessionId(snapshot)
-    if (id) { setPrimaryTab('sessions'); void bridge.selectSession(id); kb.focusRegion('stream') }
-  }, [bridge, kb, snapshot])
+    if (id) selectAttentionSession(id)
+  }, [selectAttentionSession, snapshot])
 
   useSyncFocusRegions(kb.activeRegion, [sidebarOpen, diffOpen, terminalOpen, primaryTab, snapshot.activeSessionId], composerRef)
   useDesktopCommands({
@@ -118,7 +121,7 @@ function DesktopWorkspace({
         onToggleSidebar={() => setSidebarOpen((v) => !v)} onToggleDiffPanel={toggleDiff}
         onToggleTerminal={() => setTerminalOpen((v) => !v)}
         onOpenCommandPalette={() => { setSettingsOpen(false); kb.setShortcutSheetOpen(false); setCmdOpen(true) }}
-        onFocusAttention={focusNextAttention}
+        onSelectAttentionSession={selectAttentionSession}
       />
       <div className={`workspace-body ${sidebarOpen ? '' : 'sidebar-collapsed'}`}>
         {sidebarOpen && (

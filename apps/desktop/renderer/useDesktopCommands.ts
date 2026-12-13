@@ -58,8 +58,8 @@ function cycleActiveEffort(snapshot: DesktopSnapshot, session: SessionItem | nul
   const { levels, defaultLevel } = entry.reasoning
   if (levels.length === 0) return
   const curId = raw && levels.some((l) => l.id === raw) ? raw : defaultLevel
-  const idx = Math.max(0, levels.findIndex((l) => l.id === curId))
-  const next = levels[(idx + 1) % levels.length]
+  const idx = curId !== undefined ? levels.findIndex((l) => l.id === curId) : -1
+  const next = idx >= 0 ? levels[(idx + 1) % levels.length] : levels[0]
   if (next) void bridge.selectModel(session.hostId, entry.provider, entry.id, next.id, session.id)
 }
 
@@ -133,7 +133,7 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
 
     const cmds: CommandDefinition[] = [
       { id: 'app.command-palette', title: '打开命令面板', category: '导航', defaultBindings: ['mod+k', 'mod+shift+p'], inputSafe: true, run: () => ref.current.toggleCommandPalette() },
-      { id: 'view.shortcuts-toggle', title: '切换快捷键速查表', category: '视图', defaultBindings: ['mod+/'], inputSafe: true, run: () => ref.current.toggleShortcutSheet() },
+      { id: 'view.shortcuts-toggle', title: '切换快捷键', category: '视图', defaultBindings: ['mod+/'], inputSafe: true, run: () => ref.current.toggleShortcutSheet() },
       { id: 'app.settings', title: '打开设置', category: '视图', defaultBindings: ['mod+,'], inputSafe: true, run: () => ref.current.toggleSettings() },
       {
         id: 'nav.focus-sidebar', title: '聚焦侧边栏', category: '导航', defaultBindings: ['mod+1'], inputSafe: true, regions: ['sidebar'],

@@ -97,7 +97,13 @@ export function extractContentText(content: unknown): { text: string; thinking?:
 
 export function cloneBlocks(blocks?: readonly AssistantBlock[]): AssistantBlock[] {
   if (!blocks || blocks.length === 0) return []
-  return blocks.map((b) => (b.kind === 'tools' ? { kind: 'tools', tools: b.tools.map((t) => ({ ...t })) } : { ...b }))
+  return blocks.map((b) =>
+    b.kind === 'tools'
+      ? { kind: 'tools', tools: b.tools.map((t) => ({ ...t })) }
+      : b.kind === 'system_context'
+        ? { kind: 'system_context', note: { ...b.note } }
+        : { ...b },
+  )
 }
 
 export function ensureBlocks(msg: MessageItem): AssistantBlock[] {
@@ -150,22 +156,102 @@ function buildSystemContextNote(data: Rec, msgObj: Rec, text: string): SystemCon
   if (!isReminder && !(srcKind && srcKind !== 'user') && !form) return null
   const cleanDetail = trimmed.replace(/^<system-reminder>\s*/i, '').replace(/\s*<\/system-reminder>$/i, '').trim()
   const fromMatch = /Instructions from:\s*([^\n]+)/i.exec(cleanDetail)
-  let label = '已注入运行时上下文'
-  if (form === 'notice' && src && str(src.summary)) label = `上下文通知 · ${str(src.summary)}`
-  else if (fromMatch?.[1]) label = `已加载工作区指令 · ${fromMatch[1].trim()}`
-  else if (form === 'instructions') label = '已加载工作区指令'
-  else if (form === 'catalog') label = '已加载可用工具与技能目录'
+  let label = '运行环境'
+  if (form === 'notice' && src && str(src.summary)) label = `系统提示 · ${str(src.summary)}`
+  else if (fromMatch?.[1]) label = `工作区指令 · ${fromMatch[1].trim()}`
+  else if (form === 'instructions') label = '工作区指令'
+  else if (form === 'catalog') label = '工具与技能'
   else if (form === 'snapshot' && src && Array.isArray(src.sections) && src.sections.length > 0) {
     const names = src.sections.map((s) => (isRec(s) ? str(s.name) : undefined)).filter((x): x is string => Boolean(x))
     label = names.length > 0 ? `运行时上下文 · ${names.slice(0, 3).join(' / ')}${names.length > 3 ? ` 等 ${names.length} 项` : ''}` : `运行时上下文 · ${src.sections.length} 项`
-  } else if (srcKind && srcKind !== 'runtime-context') label = `上下文同步 · ${srcKind}`
+  } else if (srcKind && srcKind !== 'runtime-context') label = `上下文 · ${srcKind}`
   return { label, detail: cleanDetail || trimmed, ...(form ? { form } : {}) }
+}
+
+function collectMergedIds(...sources: Array<MessageItem | undefined>): string[] {
+  const seen = new Set<string>()
+  for (const s of sources) {
+    if (!s) continue
+    if (s.mergedIds) {
+      for (const id of s.mergedIds) {
+        if (id && !id.startsWith('stream-')) seen.add(id)
+      }
+    }
+    if (s.id && !s.id.startsWith('stream-')) seen.add(s.id)
+  }
+  return [...seen]
+}
+
+function hasMergedWireId(target: MessageItem, wireId: string | undefined): boolean {
+  if (!wireId || wireId.startsWith('stream-')) return false
+  return target.id === wireId || Boolean(target.mergedIds?.includes(wireId))
+}
+
+export function absorbLeadingSystemContext(list: MessageItem[], assistant: MessageItem): void {
+  let start = list.length
+  while (start > 0) {
+    const item = list[start - 1]
+    if (item && item.role === 'assistant' && !item.receipt && item.systemContext != null) {
+      start -= 1
+    } else {
+      break
+    }
+  }
+  if (start === list.length) return
+  const leading = list.splice(start)
+  const leadingBlocks: AssistantBlock[] = leading.map((item) => ({
+    kind: 'system_context',
+    note: { ...item.systemContext! },
+  }))
+  const existingBlocks = assistant.blocks ? cloneBlocks(assistant.blocks) : ensureBlocks(assistant)
+  assistant.blocks = [...leadingBlocks, ...existingBlocks]
+  if (assistant.committedBlocks) {
+    assistant.committedBlocks = [...cloneBlocks(leadingBlocks), ...cloneBlocks(assistant.committedBlocks)]
+  }
+  const first = leading[0]
+  if (first && (!assistant.renderKey || assistant.renderKey === assistant.id)) {
+    assistant.renderKey = first.renderKey ?? first.id
+  }
+  for (const item of leading) {
+    if (item.seq > assistant.seq) assistant.seq = item.seq
+  }
+  assistant.mergedIds = collectMergedIds(...leading, assistant)
 }
 
 export function mergeAssistantMessageIntoList(list: MessageItem[], msg: MessageItem): void {
   const last = list[list.length - 1]
-  if (msg.role === 'assistant' && !msg.receipt && !msg.systemContext && last && last.role === 'assistant' && !last.receipt && !last.systemContext) {
+  const lastIsAssistantTurn = Boolean(last && last.role === 'assistant' && !last.receipt && !last.systemContext)
+  if (msg.systemContext && lastIsAssistantTurn && last) {
+    if (hasMergedWireId(last, msg.id)) return
+    const baseCommitted = last.committedBlocks ? cloneBlocks(last.committedBlocks) : (last.streaming ? [] : ensureBlocks(last))
+    const hasPendingStreaming = Boolean(
+      last.blocks &&
+      last.blocks.length > baseCommitted.length &&
+      last.blocks.slice(baseCommitted.length).some((b) => b.kind !== 'system_context'),
+    )
+    const ctxBlock: AssistantBlock = { kind: 'system_context', note: { ...msg.systemContext } }
+    const nextCommitted: AssistantBlock[] = hasPendingStreaming ? baseCommitted : [...baseCommitted, ctxBlock]
+    const nextBlocks: AssistantBlock[] = hasPendingStreaming
+      ? [...cloneBlocks(last.blocks!), { kind: 'system_context', note: { ...msg.systemContext } }]
+      : cloneBlocks(nextCommitted)
+    list[list.length - 1] = {
+      ...last,
+      renderKey: last.renderKey ?? last.id,
+      mergedIds: collectMergedIds(last, msg),
+      seq: Math.max(last.seq, msg.seq),
+      blocks: nextBlocks,
+      committedBlocks: nextCommitted,
+      timestamp: last.timestamp || msg.timestamp,
+      createdAt: last.createdAt ?? msg.createdAt,
+    }
+    return
+  }
+  if (msg.role === 'assistant' && !msg.receipt && !msg.systemContext && lastIsAssistantTurn && last) {
+    if (hasMergedWireId(last, msg.id)) return
     const baseBlocks = last.committedBlocks ? cloneBlocks(last.committedBlocks) : (last.streaming ? [] : ensureBlocks(last))
+    const pendingContextBlocks: AssistantBlock[] = last.blocks && last.blocks.length > baseBlocks.length
+      ? cloneBlocks(last.blocks.slice(baseBlocks.length).filter((b) => b.kind === 'system_context'))
+      : []
     const mergedBlocks = [...baseBlocks]
     for (const blk of ensureBlocks(msg)) {
       const prev = mergedBlocks[mergedBlocks.length - 1]
@@ -183,20 +269,42 @@ export function mergeAssistantMessageIntoList(list: MessageItem[], msg: MessageI
       }
       else mergedBlocks.push(blk)
     }
+    for (const ctxBlk of pendingContextBlocks) mergedBlocks.push(ctxBlk)
     const allTools: ToolCallItem[] = []
     for (const b of mergedBlocks) if (b.kind === 'tools') allTools.push(...b.tools)
     const allText = mergedBlocks.filter((b): b is { kind: 'text'; text: string } => b.kind === 'text').map((b) => b.text).join('\n\n')
     const allThinking = mergedBlocks.filter((b): b is Extract<AssistantBlock, { kind: 'reasoning' }> => b.kind === 'reasoning').map((b) => b.text).join('\n') || undefined
     list[list.length - 1] = {
-      ...last, id: msg.id || last.id, seq: Math.max(last.seq, msg.seq), content: allText,
-      ...(allThinking ? { thinking: allThinking } : {}), blocks: mergedBlocks, committedBlocks: cloneBlocks(mergedBlocks),
-      timestamp: msg.timestamp || last.timestamp, createdAt: msg.createdAt ?? last.createdAt,
-      startedAt: last.startedAt ?? msg.startedAt, elapsedMs: msg.elapsedMs ?? last.elapsedMs, streaming: msg.streaming ?? false,
+      ...last,
+      id: msg.id || last.id,
+      renderKey: last.renderKey ?? last.id,
+      mergedIds: collectMergedIds(last, msg),
+      seq: Math.max(last.seq, msg.seq),
+      content: allText,
+      ...(allThinking ? { thinking: allThinking } : {}),
+      blocks: mergedBlocks,
+      committedBlocks: cloneBlocks(mergedBlocks),
+      timestamp: msg.timestamp || last.timestamp,
+      createdAt: msg.createdAt ?? last.createdAt,
+      startedAt: last.startedAt ?? msg.startedAt,
+      elapsedMs: msg.elapsedMs ?? last.elapsedMs,
+      streaming: msg.streaming ?? false,
       ...(allTools.length > 0 ? { tools: allTools.map((t) => ({ ...t })), toolCalls: allTools.map((t) => ({ ...t })) } : {}),
     }
     return
   }
-  list.push(msg.role === 'assistant' && !msg.receipt && !msg.systemContext && !msg.streaming ? { ...msg, committedBlocks: cloneBlocks(ensureBlocks(msg)) } : msg)
+  if (msg.role === 'assistant' && !msg.receipt && !msg.systemContext) {
+    const next: MessageItem = {
+      ...msg,
+      renderKey: msg.renderKey ?? msg.id,
+      mergedIds: collectMergedIds(msg),
+      ...(!msg.streaming ? { committedBlocks: cloneBlocks(ensureBlocks(msg)) } : {}),
+    }
+    absorbLeadingSystemContext(list, next)
+    list.push(next)
+    return
+  }
+  list.push(msg)
 }
 
 export function normalizeWireEventMessage(entry: unknown, fallbackSeq: number): MessageItem | null {
@@ -253,7 +361,7 @@ export function normalizeChatHistory(raw: unknown, telemetry?: SessionTelemetry)
     }
     if (kind === 'assistant/message' && telemetry && ev) { const d = isRec(ev.data) ? ev.data : ev; if (isRec(d.usage)) applyUsageToTelemetry(telemetry, d.usage) }
     const msg = normalizeWireEventMessage(item, seq)
-    if (msg) { if (msg.role === 'assistant' && !msg.systemContext) mergeAssistantMessageIntoList(out, msg); else out.push(msg); seq = Math.max(seq + 1, msg.seq + 1) }
+    if (msg) { if (msg.role === 'assistant') mergeAssistantMessageIntoList(out, msg); else out.push(msg); seq = Math.max(seq + 1, msg.seq + 1) }
   }
   return out
 }

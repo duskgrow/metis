@@ -21,7 +21,7 @@ export function WorkView({ snapshot }: WorkViewProps) {
           <Briefcase size={22} style={{ color: 'var(--metis-text-muted)' }} />
           <div style={{ fontWeight: 500 }}>暂无后台任务</div>
           <div style={{ fontSize: 12, color: 'var(--metis-text-muted)' }}>
-            宿主上的长周期任务与队列将显示在这里
+            节点上的长周期任务与队列将显示在这里
           </div>
         </div>
       ) : (

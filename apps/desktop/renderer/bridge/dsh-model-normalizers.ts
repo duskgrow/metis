@@ -37,19 +37,13 @@ function normalizeReasoning(raw: unknown): ReasoningCapability {
   for (const item of rawEfforts) {
     if (typeof item === 'string' && item.trim()) {
       const id = item.trim()
-      const lower = id.toLowerCase()
-      const intensive = lower === 'max' || lower === 'xhigh'
-      const hint = intensive ? 'intensive' : id === defaultEffort ? 'recommended' : undefined
-      opts.push({ id, label: id, ...(hint ? { hint } : {}) })
+      opts.push({ id, label: id })
     } else if (isRec(item)) {
       const id = str(item.id)
       if (!id) continue
       const label = str(item.label) ?? str(item.name) ?? id
       const desc = str(item.description)
-      const lower = id.toLowerCase()
-      const intensive = lower === 'max' || lower === 'xhigh'
-      const hint = intensive ? 'intensive' : id === defaultEffort ? 'recommended' : undefined
-      opts.push({ id, label, ...(desc && desc !== label ? { fullLabel: desc } : {}), ...(hint ? { hint } : {}) })
+      opts.push({ id, label, ...(desc && desc !== label ? { fullLabel: desc } : {}) })
     }
   }
   if (opts.length === 0) return { kind: 'none' }
@@ -65,8 +59,8 @@ function normalizeReasoning(raw: unknown): ReasoningCapability {
   const defaultLevel =
     defaultEffort && opts.some((o) => o.id === defaultEffort)
       ? defaultEffort
-      : (opts[0]?.id ?? 'medium')
-  return { kind: 'levels', levels: opts, defaultLevel }
+      : undefined
+  return { kind: 'levels', levels: opts, ...(defaultLevel ? { defaultLevel } : {}) }
 }
 
 export function normalizeModelCatalog(raw: unknown): {

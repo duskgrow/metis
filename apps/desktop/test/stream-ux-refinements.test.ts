@@ -180,3 +180,662 @@ test('applyElectronStreamBatch stamps and accumulates usage.reasoningTokens onto
   assert.equal(blk?.kind, 'reasoning')
   if (blk?.kind === 'reasoning') assert.equal(blk.reasoningTokens, 800)
 })
+
+test('normalizeChatHistory keeps mid-turn systemContext inside unified assistant turn and attaches turn elapsedMs', () => {
+  const history = normalizeChatHistory({
+    events: [
+      {
+        seq: 1,
+        time: 1000,
+        type: 'user/message',
+        data: {
+          source: { kind: 'runtime-context', form: 'instructions' },
+          content: [{ type: 'text', text: '<system-reminder>\nInstructions from: AGENTS.md\n</system-reminder>' }],
+        },
+      },
+      { seq: 2, time: 1100, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '检查构建' }] } },
+      { seq: 3, time: 1200, type: 'turn/start' },
+      {
+        seq: 4,
+        time: 1500,
+        type: 'assistant/message',
+        data: {
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'reasoning', text: '先运行测试' },
+              { type: 'tool-call', id: 'tc-1', name: 'bash', input: { command: 'pnpm test' } },
+            ],
+          },
+        },
+      },
+      { seq: 5, time: 2000, type: 'tool/result', data: { toolCallId: 'tc-1', content: 'ok', durationMs: 320 } },
+      {
+        seq: 6,
+        time: 2100,
+        type: 'user/message',
+        data: {
+          source: { kind: 'runtime-context', form: 'notice', summary: '工作区状态更新' },
+          content: [{ type: 'text', text: '<system-reminder>\ngit status changed\n</system-reminder>' }],
+        },
+      },
+      {
+        seq: 7,
+        time: 3200,
+        type: 'assistant/message',
+        data: {
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'reasoning', text: '汇总结果' },
+              { type: 'text', text: '构建与测试全部通过' },
+            ],
+          },
+        },
+      },
+      { seq: 8, time: 4700, type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    ],
+  })
+
+  // Standalone session-start context + user prompt + ONE unified assistant turn
+  assert.equal(history.length, 3)
+  assert.equal(history[0]?.systemContext?.label, '工作区指令 · AGENTS.md')
+  assert.equal(history[1]?.role, 'user')
+  const turn = history[2]
+  assert.ok(turn)
+  assert.equal(turn.role, 'assistant')
+  assert.equal(turn.systemContext, undefined)
+  assert.equal(turn.content, '构建与测试全部通过')
+  assert.equal(turn.elapsedMs, 3500)
+  assert.deepEqual(
+    turn.blocks?.map((b) => b.kind),
+    ['reasoning', 'tools', 'system_context', 'reasoning', 'text'],
+  )
+  const ctxBlk = turn.blocks?.[2]
+  assert.equal(ctxBlk?.kind, 'system_context')
+  if (ctxBlk?.kind === 'system_context') {
+    assert.equal(ctxBlk.note.label, '系统提示 · 工作区状态更新')
+    assert.equal(ctxBlk.note.detail, 'git status changed')
+  }
+})
+
+test('live multi-step streaming merges mid-turn systemContext into active assistant turn, preserves renderKey across snapshots, and deduplicates re-delivered wire events', () => {
+  const state = {
+    sessions: [makeSession()],
+    messagesBySession: {},
+    hosts: [],
+    mcpServersByNode: {},
+    terminals: [],
+  } as unknown as DesktopSnapshot
+
+  const emit = (seq: number, events: Parameters<typeof applyElectronStreamBatch>[0]['events']) =>
+    applyElectronStreamBatch({ seq, flushedAt: 10_000 + seq * 100, events }, state, noopHooks)
+
+  // User prompt + turn start + step 1 streaming
+  emit(1, [
+    { type: 'session.event', sessionId: 's1', timestamp: 10_000, payload: { type: 'event', event: { seq: 1, time: 10_000, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '修复问题' }] } } } },
+    { type: 'session.event', sessionId: 's1', timestamp: 10_100, payload: { type: 'event', event: { seq: 2, time: 10_100, type: 'turn/start' } } },
+    { type: 'conversation.delta', sessionId: 's1', timestamp: 10_200, payload: { deltaKind: 'reasoning', reasoningDelta: '第一步思考' } },
+    { type: 'conversation.delta', sessionId: 's1', timestamp: 10_300, payload: { deltaKind: 'tool-call', tool: { type: 'tool-call', id: 'tc-1', name: 'read_file', arguments: { path: 'a.ts' } } } },
+  ])
+
+  const initialTurn = state.messagesBySession['s1']?.[1]
+  assert.ok(initialTurn)
+  const stableRenderKey = initialTurn.renderKey
+  assert.ok(stableRenderKey?.startsWith('stream-'))
+
+  // Mid-turn snapshot BEFORE step 1 wire commit must still preserve stream renderKey
+  emit(2, [
+    {
+      type: 'session.snapshot',
+      sessionId: 's1',
+      timestamp: 10_600,
+      payload: {
+        running: true,
+        records: [
+          { type: 'event', event: { seq: 1, time: 10_000, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '修复问题' }] } } },
+          {
+            type: 'event',
+            event: {
+              seq: 3,
+              time: 10_500,
+              type: 'assistant/message',
+              data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: '第一步思考' }, { type: 'tool-call', id: 'tc-1', name: 'read_file', arguments: { path: 'a.ts' } }] } },
+            },
+          },
+        ],
+      },
+    },
+  ])
+  assert.equal(state.messagesBySession['s1']?.length, 2)
+  assert.equal(state.messagesBySession['s1']?.[1]?.renderKey, stableRenderKey)
+
+  // Tool result + mid-turn systemContext + step 2 + re-delivered step 1 & systemContext + turn end
+  emit(3, [
+    { type: 'session.event', sessionId: 's1', timestamp: 10_800, payload: { type: 'event', event: { seq: 4, time: 10_800, type: 'tool/result', data: { toolCallId: 'tc-1', content: 'code', durationMs: 50 } } } },
+    {
+      type: 'session.event',
+      sessionId: 's1',
+      timestamp: 10_900,
+      payload: {
+        type: 'event',
+        event: {
+          seq: 5,
+          time: 10_900,
+          type: 'user/message',
+          data: {
+            source: { kind: 'runtime-context', form: 'instructions' },
+            content: [{ type: 'text', text: '<system-reminder>\nInstructions from: subdir/AGENTS.md\n</system-reminder>' }],
+          },
+        },
+      },
+    },
+    { type: 'conversation.delta', sessionId: 's1', timestamp: 11_100, payload: { deltaKind: 'reasoning', reasoningDelta: '第二步分析' } },
+    {
+      type: 'session.event',
+      sessionId: 's1',
+      timestamp: 11_500,
+      payload: {
+        type: 'event',
+        event: {
+          seq: 6,
+          time: 11_500,
+          type: 'assistant/message',
+          data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: '第二步分析' }, { type: 'text', text: '已修复完成' }] } },
+        },
+      },
+    },
+    // Re-deliver step 1 and mid-turn systemContext: must be deduplicated without overwriting or duplicating blocks
+    {
+      type: 'session.event',
+      sessionId: 's1',
+      timestamp: 11_600,
+      payload: {
+        type: 'event',
+        event: {
+          seq: 3,
+          time: 10_500,
+          type: 'assistant/message',
+          data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: '第一步思考' }, { type: 'tool-call', id: 'tc-1', name: 'read_file', arguments: { path: 'a.ts' } }] } },
+        },
+      },
+    },
+    {
+      type: 'session.event',
+      sessionId: 's1',
+      timestamp: 11_700,
+      payload: {
+        type: 'event',
+        event: {
+          seq: 5,
+          time: 10_900,
+          type: 'user/message',
+          data: {
+            source: { kind: 'runtime-context', form: 'instructions' },
+            content: [{ type: 'text', text: '<system-reminder>\nInstructions from: subdir/AGENTS.md\n</system-reminder>' }],
+          },
+        },
+      },
+    },
+    { type: 'session.event', sessionId: 's1', timestamp: 12_600, payload: { type: 'event', event: { seq: 7, time: 12_600, type: 'turn/end', data: { reason: { kind: 'completed' } } } } },
+  ])
+
+  const msgs = state.messagesBySession['s1'] ?? []
+  assert.equal(msgs.length, 2)
+  const turn = msgs[1]
+  assert.ok(turn)
+  assert.equal(turn.renderKey, stableRenderKey)
+  assert.deepEqual(turn.mergedIds, ['msg-3', 'msg-5', 'msg-6'])
+  assert.deepEqual(
+    turn.blocks?.map((b) => b.kind),
+    ['reasoning', 'tools', 'system_context', 'reasoning', 'text'],
+  )
+  assert.equal(turn.toolCalls?.[0]?.outputPreview, 'code')
+  assert.equal(turn.content, '已修复完成')
+  assert.equal(turn.elapsedMs, 2500)
+
+  // Post-turn snapshot must keep the same renderKey via mergedIds match
+  emit(4, [
+    {
+      type: 'session.snapshot',
+      sessionId: 's1',
+      timestamp: 12_800,
+      payload: {
+        running: false,
+        records: [
+          { type: 'event', event: { seq: 1, time: 10_000, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '修复问题' }] } } },
+          {
+            type: 'event',
+            event: {
+              seq: 3,
+              time: 10_500,
+              type: 'assistant/message',
+              data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: '第一步思考' }, { type: 'tool-call', id: 'tc-1', name: 'read_file', arguments: { path: 'a.ts' } }] } },
+            },
+          },
+          { type: 'event', event: { seq: 4, time: 10_800, type: 'tool/result', data: { toolCallId: 'tc-1', content: 'code', durationMs: 50 } } },
+          {
+            type: 'event',
+            event: {
+              seq: 5,
+              time: 10_900,
+              type: 'user/message',
+              data: {
+                source: { kind: 'runtime-context', form: 'instructions' },
+                content: [{ type: 'text', text: '<system-reminder>\nInstructions from: subdir/AGENTS.md\n</system-reminder>' }],
+              },
+            },
+          },
+          {
+            type: 'event',
+            event: {
+              seq: 6,
+              time: 11_500,
+              type: 'assistant/message',
+              data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: '第二步分析' }, { type: 'text', text: '已修复完成' }] } },
+            },
+          },
+        ],
+      },
+    },
+  ])
+  assert.equal(state.messagesBySession['s1']?.length, 2)
+  assert.equal(state.messagesBySession['s1']?.[1]?.renderKey, stableRenderKey)
+  assert.deepEqual(
+    state.messagesBySession['s1']?.[1]?.blocks?.map((b) => b.kind),
+    ['reasoning', 'tools', 'system_context', 'reasoning', 'text'],
+  )
+})
+
+test('mergeAssistantMessageIntoList preserves renderKey and deduplicates re-delivered wire messages directly', () => {
+  const list: MessageItem[] = [
+    {
+      id: 'stream-1-0',
+      renderKey: 'stream-1-0',
+      mergedIds: [],
+      seq: 1,
+      role: 'assistant',
+      content: '',
+      blocks: [{ kind: 'reasoning', text: 'draft' }],
+      committedBlocks: [],
+      timestamp: '12:00',
+      streaming: true,
+    },
+  ]
+  const step1 = normalizeWireEventMessage(
+    { seq: 10, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: 'step 1' }] } } },
+    10,
+  )
+  const step2 = normalizeWireEventMessage(
+    { seq: 11, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] } } },
+    11,
+  )
+  assert.ok(step1 && step2)
+
+  mergeAssistantMessageIntoList(list, step1)
+  mergeAssistantMessageIntoList(list, step2)
+  mergeAssistantMessageIntoList(list, step1)
+  mergeAssistantMessageIntoList(list, step2)
+
+  assert.equal(list.length, 1)
+  assert.equal(list[0]?.renderKey, 'stream-1-0')
+  assert.deepEqual(list[0]?.mergedIds, ['msg-10', 'msg-11'])
+  assert.deepEqual(list[0]?.blocks?.map((b) => b.kind), ['reasoning', 'text'])
+  assert.equal(list[0]?.content, 'done')
+})
+
+test('normalizeChatHistory absorbs leading post-user systemContext items in chronological order into the following assistant turn', () => {
+  const history = normalizeChatHistory({
+    events: [
+      { seq: 1, time: 1000, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '优化流式体验' }] } },
+      { seq: 2, time: 1050, type: 'turn/start' },
+      {
+        seq: 3,
+        time: 1100,
+        type: 'user/message',
+        data: {
+          source: { kind: 'runtime-context', form: 'instructions' },
+          content: [{ type: 'text', text: '<system-reminder>\nInstructions from: AGENTS.md\n</system-reminder>' }],
+        },
+      },
+      {
+        seq: 4,
+        time: 1120,
+        type: 'user/message',
+        data: {
+          source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'working-directory' }, { name: 'sandbox' }] },
+          content: [{ type: 'text', text: '<system-reminder>\ncwd=/repo\n</system-reminder>' }],
+        },
+      },
+      {
+        seq: 5,
+        time: 1140,
+        type: 'user/message',
+        data: {
+          source: { kind: 'runtime-context', form: 'catalog' },
+          content: [{ type: 'text', text: '<system-reminder>\ntools catalog\n</system-reminder>' }],
+        },
+      },
+      {
+        seq: 6,
+        time: 1160,
+        type: 'user/message',
+        data: {
+          source: { kind: 'time-context' },
+          content: [{ type: 'text', text: '<system-reminder>\nnow=2026-12-13\n</system-reminder>' }],
+        },
+      },
+      {
+        seq: 7,
+        time: 1500,
+        type: 'assistant/message',
+        data: {
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'reasoning', text: '先检查代码' },
+              { type: 'tool-call', id: 'tc-1', name: 'read_file', input: { path: 'a.ts' } },
+            ],
+          },
+        },
+      },
+      { seq: 8, time: 1800, type: 'tool/result', data: { toolCallId: 'tc-1', content: 'ok', durationMs: 120 } },
+      {
+        seq: 9,
+        time: 2100,
+        type: 'assistant/message',
+        data: {
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: '已完成优化' }],
+          },
+        },
+      },
+      { seq: 10, time: 2500, type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    ],
+  })
+
+  // User prompt + ONE unified assistant turn (zero stray standalone systemContext items above it)
+  assert.equal(history.length, 2)
+  assert.equal(history[0]?.role, 'user')
+  const turn = history[1]
+  assert.ok(turn)
+  assert.equal(turn.role, 'assistant')
+  assert.equal(turn.systemContext, undefined)
+  assert.equal(turn.renderKey, 'msg-3')
+  assert.deepEqual(turn.mergedIds, ['msg-3', 'msg-4', 'msg-5', 'msg-6', 'msg-7', 'msg-9'])
+  assert.deepEqual(
+    turn.blocks?.map((b) => b.kind),
+    ['system_context', 'system_context', 'system_context', 'system_context', 'reasoning', 'tools', 'text'],
+  )
+  const ctxLabels = (turn.blocks ?? [])
+    .filter((b): b is Extract<NonNullable<MessageItem['blocks']>[number], { kind: 'system_context' }> => b.kind === 'system_context')
+    .map((b) => b.note.label)
+  assert.deepEqual(ctxLabels, [
+    '工作区指令 · AGENTS.md',
+    '运行时上下文 · working-directory / sandbox',
+    '工具与技能',
+    '上下文 · time-context',
+  ])
+  assert.equal(turn.content, '已完成优化')
+  assert.equal(turn.elapsedMs, 1450)
+})
+
+test('standalone systemContext remains visible when no assistant reply exists yet, then folds cleanly on streaming and deduplicates re-delivery', () => {
+  const state = {
+    sessions: [makeSession()],
+    messagesBySession: {},
+    hosts: [],
+    mcpServersByNode: {},
+    terminals: [],
+  } as unknown as DesktopSnapshot
+
+  const emit = (seq: number, events: Parameters<typeof applyElectronStreamBatch>[0]['events']) =>
+    applyElectronStreamBatch({ seq, flushedAt: 20_000 + seq * 100, events }, state, noopHooks)
+
+  const ctx1Event = {
+    seq: 2,
+    time: 20_100,
+    type: 'user/message',
+    data: {
+      source: { kind: 'runtime-context', form: 'instructions' },
+      content: [{ type: 'text', text: '<system-reminder>\nInstructions from: AGENTS.md\n</system-reminder>' }],
+    },
+  }
+  const ctx2Event = {
+    seq: 3,
+    time: 20_120,
+    type: 'user/message',
+    data: {
+      source: { kind: 'runtime-context', form: 'catalog' },
+      content: [{ type: 'text', text: '<system-reminder>\ncatalog\n</system-reminder>' }],
+    },
+  }
+
+  // User prompt + 2 leading systemContext items before any assistant reply
+  emit(1, [
+    { type: 'session.event', sessionId: 's1', timestamp: 20_000, payload: { type: 'event', event: { seq: 1, time: 20_000, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] } } } },
+    { type: 'session.event', sessionId: 's1', timestamp: 20_050, payload: { type: 'event', event: { seq: 1, time: 20_050, type: 'turn/start' } } },
+    { type: 'session.event', sessionId: 's1', timestamp: 20_100, payload: { type: 'event', event: ctx1Event } },
+    { type: 'session.event', sessionId: 's1', timestamp: 20_120, payload: { type: 'event', event: ctx2Event } },
+  ])
+
+  // Before the assistant starts, standalone systemContext items remain visible
+  const beforeStream = state.messagesBySession['s1'] ?? []
+  assert.equal(beforeStream.length, 3)
+  assert.equal(beforeStream[1]?.systemContext?.label, '工作区指令 · AGENTS.md')
+  assert.equal(beforeStream[2]?.systemContext?.label, '工具与技能')
+
+  // Same holds for normalizeChatHistory when no assistant message exists yet
+  const pendingHistory = normalizeChatHistory({
+    events: [
+      { seq: 1, time: 20_000, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] } },
+      ctx1Event,
+      ctx2Event,
+    ],
+  })
+  assert.equal(pendingHistory.length, 3)
+  assert.ok(pendingHistory[1]?.systemContext)
+  assert.ok(pendingHistory[2]?.systemContext)
+
+  // First streaming delta absorbs both leading contexts into the streaming assistant placeholder
+  emit(2, [
+    { type: 'conversation.delta', sessionId: 's1', timestamp: 20_200, payload: { deltaKind: 'reasoning', reasoningDelta: '开始思考' } },
+  ])
+
+  const duringStream = state.messagesBySession['s1'] ?? []
+  assert.equal(duringStream.length, 2)
+  const streamingTurn = duringStream[1]
+  assert.ok(streamingTurn)
+  assert.equal(streamingTurn.renderKey, 'msg-2')
+  assert.deepEqual(streamingTurn.mergedIds, ['msg-2', 'msg-3'])
+  assert.deepEqual(
+    streamingTurn.blocks?.map((b) => b.kind),
+    ['system_context', 'system_context', 'reasoning'],
+  )
+  assert.deepEqual(
+    streamingTurn.committedBlocks?.map((b) => b.kind),
+    ['system_context', 'system_context'],
+  )
+
+  // Assistant wire commit + re-delivered leading systemContext events + snapshot
+  emit(3, [
+    {
+      type: 'session.event',
+      sessionId: 's1',
+      timestamp: 20_500,
+      payload: {
+        type: 'event',
+        event: {
+          seq: 4,
+          time: 20_500,
+          type: 'assistant/message',
+          data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: '开始思考' }, { type: 'text', text: '你好' }] } },
+        },
+      },
+    },
+    { type: 'session.event', sessionId: 's1', timestamp: 20_600, payload: { type: 'event', event: ctx1Event } },
+    { type: 'session.event', sessionId: 's1', timestamp: 20_610, payload: { type: 'event', event: ctx2Event } },
+    { type: 'session.event', sessionId: 's1', timestamp: 20_700, payload: { type: 'event', event: { seq: 5, time: 20_700, type: 'turn/end', data: { reason: { kind: 'completed' } } } } },
+  ])
+
+  const afterCommit = state.messagesBySession['s1'] ?? []
+  assert.equal(afterCommit.length, 2)
+  const finalTurn = afterCommit[1]
+  assert.ok(finalTurn)
+  assert.equal(finalTurn.renderKey, 'msg-2')
+  assert.deepEqual(finalTurn.mergedIds, ['msg-2', 'msg-3', 'msg-4'])
+  assert.deepEqual(
+    finalTurn.blocks?.map((b) => b.kind),
+    ['system_context', 'system_context', 'reasoning', 'text'],
+  )
+  assert.equal(finalTurn.content, '你好')
+
+  // Snapshot after completion preserves renderKey and unified blocks cleanly
+  emit(4, [
+    {
+      type: 'session.snapshot',
+      sessionId: 's1',
+      timestamp: 20_800,
+      payload: {
+        running: false,
+        records: [
+          { type: 'event', event: { seq: 1, time: 20_000, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] } } },
+          { type: 'event', event: ctx1Event },
+          { type: 'event', event: ctx2Event },
+          {
+            type: 'event',
+            event: {
+              seq: 4,
+              time: 20_500,
+              type: 'assistant/message',
+              data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: '开始思考' }, { type: 'text', text: '你好' }] } },
+            },
+          },
+        ],
+      },
+    },
+  ])
+
+  const afterSnapshot = state.messagesBySession['s1'] ?? []
+  assert.equal(afterSnapshot.length, 2)
+  assert.equal(afterSnapshot[1]?.renderKey, 'msg-2')
+  assert.deepEqual(
+    afterSnapshot[1]?.blocks?.map((b) => b.kind),
+    ['system_context', 'system_context', 'reasoning', 'text'],
+  )
+})
+
+test('mid-turn system_context arriving during active streaming preserves chronological order when step commits', () => {
+  const state = {
+    sessions: [makeSession()],
+    messagesBySession: {},
+    hosts: [],
+    mcpServersByNode: {},
+    terminals: [],
+  } as unknown as DesktopSnapshot
+
+  const emit = (seq: number, events: Parameters<typeof applyElectronStreamBatch>[0]['events']) =>
+    applyElectronStreamBatch({ seq, flushedAt: 30_000 + seq * 100, events }, state, noopHooks)
+
+  // User prompt + turn start + step 1 streaming deltas (NOT yet committed by assistant/message)
+  emit(1, [
+    { type: 'session.event', sessionId: 's1', timestamp: 30_000, payload: { type: 'event', event: { seq: 1, time: 30_000, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '检查测试' }] } } } },
+    { type: 'session.event', sessionId: 's1', timestamp: 30_050, payload: { type: 'event', event: { seq: 2, time: 30_050, type: 'turn/start' } } },
+    { type: 'conversation.delta', sessionId: 's1', timestamp: 30_100, payload: { deltaKind: 'reasoning', reasoningDelta: '先执行检查' } },
+    { type: 'conversation.delta', sessionId: 's1', timestamp: 30_150, payload: { deltaKind: 'tool-call', tool: { type: 'tool-call', id: 'tc-1', name: 'bash', arguments: { command: 'pnpm test' } } } },
+  ])
+
+  // Mid-turn system_context arrives while step 1 is still streaming (before step 1 assistant/message)
+  emit(2, [
+    {
+      type: 'session.event',
+      sessionId: 's1',
+      timestamp: 30_200,
+      payload: {
+        type: 'event',
+        event: {
+          seq: 4,
+          time: 30_200,
+          type: 'user/message',
+          data: {
+            source: { kind: 'runtime-context', form: 'notice', summary: '工作区已变更' },
+            content: [{ type: 'text', text: '<system-reminder>\nfile modified\n</system-reminder>' }],
+          },
+        },
+      },
+    },
+  ])
+
+  const midStream = state.messagesBySession['s1']?.[1]
+  assert.ok(midStream)
+  assert.equal(midStream.streaming, true)
+  // Live view shows streaming step blocks followed by mid-turn system_context,
+  // and committedBlocks must NOT jump system_context ahead of the uncommitted step.
+  assert.deepEqual(
+    midStream.blocks?.map((b) => b.kind),
+    ['reasoning', 'tools', 'system_context'],
+  )
+  assert.deepEqual(midStream.committedBlocks ?? [], [])
+
+  // Step 1 wire assistant/message commits now -> chronological order preserved without duplication
+  emit(3, [
+    {
+      type: 'session.event',
+      sessionId: 's1',
+      timestamp: 30_300,
+      payload: {
+        type: 'event',
+        event: {
+          seq: 3,
+          time: 30_300,
+          type: 'assistant/message',
+          data: {
+            message: {
+              role: 'assistant',
+              content: [
+                { type: 'reasoning', text: '先执行检查' },
+                { type: 'tool-call', id: 'tc-1', name: 'bash', arguments: { command: 'pnpm test' } },
+              ],
+            },
+          },
+        },
+      },
+    },
+    {
+      type: 'session.event',
+      sessionId: 's1',
+      timestamp: 30_400,
+      payload: {
+        type: 'event',
+        event: {
+          seq: 5,
+          time: 30_400,
+          type: 'assistant/message',
+          data: {
+            message: {
+              role: 'assistant',
+              content: [{ type: 'text', text: '检查完成' }],
+            },
+          },
+        },
+      },
+    },
+  ])
+
+  const finalTurn = state.messagesBySession['s1']?.[1]
+  assert.ok(finalTurn)
+  assert.deepEqual(
+    finalTurn.blocks?.map((b) => b.kind),
+    ['reasoning', 'tools', 'system_context', 'text'],
+  )
+  assert.deepEqual(
+    finalTurn.committedBlocks?.map((b) => b.kind),
+    ['reasoning', 'tools', 'system_context', 'text'],
+  )
+  const ctxBlk = finalTurn.blocks?.[2]
+  assert.equal(ctxBlk?.kind, 'system_context')
+  if (ctxBlk?.kind === 'system_context') {
+    assert.equal(ctxBlk.note.label, '系统提示 · 工作区已变更')
+  }
+})

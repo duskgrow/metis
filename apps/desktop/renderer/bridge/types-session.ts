@@ -61,6 +61,7 @@ export interface ComposerAttachment {
 export type AssistantBlock =
   | { kind: 'reasoning'; text: string; reasoningTokens?: number }
   | { kind: 'tools'; tools: ToolCallItem[] }
+  | { kind: 'system_context'; note: SystemContextNote }
   | { kind: 'text'; text: string }
 
 export interface SystemContextNote {
@@ -71,6 +72,8 @@ export interface SystemContextNote {
 
 export interface MessageItem {
   id: string
+  renderKey?: string
+  mergedIds?: string[]
   seq: number
   role: 'user' | 'assistant'
   content: string

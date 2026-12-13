@@ -96,13 +96,13 @@ export function SessionContextMenu({
         <kbd className="kbd mono">P</kbd>
       </button>
 
-      <span className="menu-item-tooltip-wrap" title={hasCompletedTurn ? undefined : '完成首轮对话后可分叉'}>
+      <span className="menu-item-tooltip-wrap" title={hasCompletedTurn ? undefined : '完成首轮对话后可 Fork'}>
         <button
           type="button" role="menuitem" className="popover-item"
           disabled={!hasCompletedTurn} aria-disabled={!hasCompletedTurn}
           onClick={() => { if (hasCompletedTurn) run(() => onFork(session)) }}
         >
-          <span className="menu-item-label"><GitFork size={13} /><span>分叉当前进度</span></span>
+          <span className="menu-item-label"><GitFork size={13} /><span>Fork 会话</span></span>
           <kbd className="kbd mono">F</kbd>
         </button>
       </span>

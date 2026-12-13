@@ -44,9 +44,11 @@ export function ToolTimeline({ tools, density, inlineExpanded = false }: ToolTim
       ? 'error'
       : 'done'
 
+  const defaultRowExpanded = inlineExpanded ? false : density === 'detailed'
+
   const toggleRow = (id: string) => {
     setExpandedMap((prev) => {
-      const current = prev[id] ?? (density === 'detailed')
+      const current = prev[id] ?? defaultRowExpanded
       return { ...prev, [id]: !current }
     })
   }
@@ -59,11 +61,11 @@ export function ToolTimeline({ tools, density, inlineExpanded = false }: ToolTim
           className="tool-compact-pill mono"
           onClick={() => setCompactOpen(true)}
           aria-expanded={false}
-          title="展开工具调用记录"
+          title="展开调用记录"
         >
           <ToolStatusIcon status={aggregateStatus} />
           <Wrench size={11} />
-          <span>{activeTool ? activeTool.name : `${tools.length} 次工具调用`}</span>
+          <span>{activeTool ? activeTool.name : `${tools.length} 次调用`}</span>
           {!hasRunning && totalMs > 0 && (
             <span className="tnum" style={{ color: 'var(--metis-text-muted)' }}>
               {formatDuration(totalMs)}
@@ -76,24 +78,24 @@ export function ToolTimeline({ tools, density, inlineExpanded = false }: ToolTim
   }
 
   return (
-    <div className="tool-timeline" data-testid="tool-timeline">
+    <div className={`tool-timeline ${inlineExpanded ? 'inline' : ''}`} data-testid="tool-timeline">
       {density === 'compact' && !inlineExpanded && (
         <button
           type="button"
           className="tool-compact-pill mono"
           onClick={() => setCompactOpen(false)}
           aria-expanded={true}
-          title="收起工具调用记录"
+          title="收起调用记录"
         >
           <ToolStatusIcon status={aggregateStatus} />
-          <span>收起 {tools.length} 次工具调用</span>
+          <span>收起</span>
           <ChevronDown size={12} />
         </button>
       )}
 
       {tools.map((tool) => {
         const hasDetail = Boolean(tool.inputPreview || tool.outputPreview)
-        const isExpanded = expandedMap[tool.id] ?? (density === 'detailed')
+        const isExpanded = expandedMap[tool.id] ?? defaultRowExpanded
         return (
           <div key={tool.id} className="tool-row-card">
             <button

@@ -17,18 +17,18 @@ export interface SettingsModalProps {
 
 const NAV_ITEMS: Array<{ id: SettingsTab; label: string }> = [
   { id: 'models', label: '模型' }, { id: 'appearance', label: '外观' },
-  { id: 'hosts', label: '节点' }, { id: 'identity', label: '身份' }, { id: 'runtime', label: '主机高级' },
+  { id: 'hosts', label: '节点' }, { id: 'identity', label: '身份' }, { id: 'runtime', label: '节点高级' },
 ]
 const THEME_OPTIONS: Array<{ id: ThemePreference; label: string }> = [
   { id: 'system', label: '跟随系统' }, { id: 'light', label: '浅色' }, { id: 'dark', label: '深色' },
 ]
 const ZOOM_PRESETS: readonly number[] = [0.9, 1, 1.1, 1.25, 1.5]
 const DENSITY_OPTIONS: Array<{ id: ReadingDensity; label: string }> = [
-  { id: 'compact', label: '精简' }, { id: 'standard', label: '标准' }, { id: 'detailed', label: '详细' },
+  { id: 'compact', label: '紧凑' }, { id: 'standard', label: '标准' }, { id: 'detailed', label: '完整' },
 ]
 const formatHostStatus = (host: HostNode): string => {
   if (host.status === 'offline') return '离线'
-  if (host.status === 'degraded') return '连接中'
+  if (host.status === 'degraded') return '连接异常'
   const latency = (host as HostNode & { latencyMs?: number }).latencyMs
   return typeof latency === 'number' && Number.isFinite(latency) ? `在线 · ${Math.round(latency)}ms` : '在线'
 }
@@ -128,7 +128,7 @@ export function SettingsModal({
             )}
             {tab === 'hosts' && (
               <>
-                <div className="st-hint-banner">本机已自动就绪；如需远程操作其他电脑，可接入中转网关（Hub）或添加直连地址（支持 http:// 与 https://）。</div>
+                <div className="st-hint-banner">本机已自动就绪；如需连接远程节点，可接入中转网关（Hub）或添加直连地址（支持 http:// 与 https://）。</div>
                 <section className="st-section">
                   <div className="st-section-head"><span className="st-section-title">中转网关（Hub）</span><span className={`st-pill ${snapshot.hubConnected ? 'online' : 'offline'}`}>{snapshot.hubConnected ? '已连接' : '未连接'}</span></div>
                   <div className="st-inline-form">
@@ -153,7 +153,7 @@ export function SettingsModal({
                   </div>
                 </section>
                 <section className="st-section">
-                  <div className="st-section-title">已发现与在线主机</div>
+                  <div className="st-section-title">已发现与在线节点</div>
                   <div className="st-list">
                     {visibleHosts.map((host) => (
                       <div key={host.id} className="st-row">
@@ -173,7 +173,7 @@ export function SettingsModal({
                   </div>
                   {hiddenHosts.length > 0 && (
                     <div className="st-hidden-block">
-                      <button type="button" className="st-hidden-toggle" aria-expanded={hiddenOpen} onClick={() => setHiddenOpen((v) => !v)}>{hiddenOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<span>已隐藏主机 ({hiddenHosts.length})</span></button>
+                      <button type="button" className="st-hidden-toggle" aria-expanded={hiddenOpen} onClick={() => setHiddenOpen((v) => !v)}>{hiddenOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<span>已隐藏节点 ({hiddenHosts.length})</span></button>
                       {hiddenOpen && <div className="st-list">{hiddenHosts.map((host) => <div key={host.id} className="st-row"><div className="st-row-meta"><span className="st-row-label">{host.name}</span><span className="st-row-desc mono">{host.endpoint}</span></div><button type="button" className="st-ghost-btn" onClick={() => void bridge.unhideHost(host.id)}><Eye size={12} /><span>恢复显示</span></button></div>)}</div>}
                     </div>
                   )}
@@ -182,22 +182,22 @@ export function SettingsModal({
             )}
             {tab === 'identity' && (
               <>
-                <div className="st-hint-banner">这是本台电脑的设备通行证（Ed25519 公钥）。仅在需要连接远程主机时，将下方配对命令复制到目标主机终端执行一次即可；单机使用无需操作。</div>
+                <div className="st-hint-banner">这是本机的设备密钥（Ed25519 公钥）。仅在需要连接远程节点时，将下方配对命令复制到目标节点终端执行一次即可；单机使用无需操作。</div>
                 <section className="st-section"><div className="st-list">
                   <div className="st-row"><span className="st-row-label">设备 ID</span><span className="mono">{deviceId}</span></div>
                   <div className="st-row"><div className="st-row-meta"><span className="st-row-label">公钥指纹</span><span className="st-row-desc mono">{snapshot.identityFingerprint}</span></div><button type="button" className="btn-secondary st-btn-sm" onClick={() => void handleCopyKey()}>{copied.key ? <Check size={12} /> : <Copy size={12} />}<span>{copied.key ? '已复制' : '复制公钥'}</span></button></div>
                 </div></section>
-                <section className="st-section"><div className="st-section-title">远程主机配对命令</div><div className="st-code-box"><code>{pairCommand}</code><button type="button" className="icon-btn icon-btn-sm" aria-label="复制配对命令" title="复制" onClick={() => void handleCopyPair()}>{copied.pair ? <Check size={13} /> : <Copy size={13} />}</button></div></section>
+                <section className="st-section"><div className="st-section-title">远程节点配对命令</div><div className="st-code-box"><code>{pairCommand}</code><button type="button" className="icon-btn icon-btn-sm" aria-label="复制配对命令" title="复制" onClick={() => void handleCopyPair()}>{copied.pair ? <Check size={13} /> : <Copy size={13} />}</button></div></section>
               </>
             )}
             {tab === 'runtime' && (
               <>
-                <div className="st-hint-banner">调整当前宿主机上 Agent 的工具沙箱、MCP 服务与运行限制。</div>
+                <div className="st-hint-banner">调整当前节点上 Agent 的工具沙箱、MCP 服务与运行限制。</div>
                 <section className="st-section">
                   {snapshot.hosts.length > 1 && <div className="st-row st-row-top"><span className="st-row-label">目标节点</span><select className="st-select" aria-label="目标节点" value={effectiveNodeId} onChange={(e) => { setNodeId(e.target.value); setActiveNs('') }}>{snapshot.hosts.map((h) => <option key={h.id} value={h.id}>{h.name} ({h.status === 'online' ? '在线' : '离线'})</option>)}</select></div>}
                   {schemas.length > 0 && <div className="st-ns-tabs" role="tablist" aria-label="配置分组">{schemas.map((s) => <button key={s.namespace} type="button" role="tab" aria-selected={currentSchema?.namespace === s.namespace} className={`st-ns-tab ${currentSchema?.namespace === s.namespace ? 'active' : ''}`} onClick={() => setActiveNs(s.namespace)}><span>{s.title || s.namespace}</span>{s.namespace.startsWith('plugin.') && <span className="st-pill">插件</span>}</button>)}</div>}
                 </section>
-                {currentSchema ? <SchemaForm key={`${effectiveNodeId}:${currentSchema.namespace}`} schema={currentSchema} onSave={(vals, rev) => bridge.updateSettingsNamespace(effectiveNodeId, currentSchema.namespace, vals, rev)} /> : <div className="st-muted">当前宿主机暂无可调整的高级配置项。</div>}
+                {currentSchema ? <SchemaForm key={`${effectiveNodeId}:${currentSchema.namespace}`} schema={currentSchema} onSave={(vals, rev) => bridge.updateSettingsNamespace(effectiveNodeId, currentSchema.namespace, vals, rev)} /> : <div className="st-muted">当前节点暂无可调整的高级配置项。</div>}
               </>
             )}
           </div>

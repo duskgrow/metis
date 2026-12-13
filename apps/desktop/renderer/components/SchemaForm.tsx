@@ -202,7 +202,7 @@ export function SchemaForm({ schema, onSave }: SchemaFormProps) {
         <div className="st-section-title">{schema.title}</div>
         {schema.description && <div className="st-row-desc">{schema.description}</div>}
       </div>
-      {readOnly && <div className="st-hint-banner">当前宿主机配置为只读模式，仅可查看，无法修改保存。</div>}
+      {readOnly && <div className="st-hint-banner">当前节点配置为只读模式，仅可查看，无法修改保存。</div>}
       {schema.fields.length === 0 ? (
         <div className="st-muted">该配置分组暂无可调整字段。</div>
       ) : (

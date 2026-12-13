@@ -154,11 +154,11 @@ export function ModelSettingsTab({ snapshot, nodeId, onChangeNodeId, initialProv
       <section className="st-section">
         <div className="st-section-head">
           <span className="st-section-title">当前默认模型与可用模型</span>
-          <button type="button" className="btn-primary st-btn-sm" onClick={() => { setEditingCustom(null); setCustomOpen((v) => !v) }}><Plus size={12} /><span>自定义供应商</span></button>
+          <button type="button" className="btn-primary st-btn-sm" onClick={() => { setEditingCustom(null); setCustomOpen((v) => !v) }}><Plus size={12} /><span>自定义 Provider</span></button>
         </div>
         {(customOpen || editingCustom) && <CustomProviderForm nodeId={nodeId} initial={editingCustom} onSaved={() => { setCustomOpen(false); setEditingCustom(null) }} onCancel={() => { setCustomOpen(false); setEditingCustom(null) }} />}
         {readyModels.length === 0 ? (
-          <div className="st-hint-banner">尚未配置可用模型，请在下方填入任意一家 API Key 或添加自定义供应商。</div>
+          <div className="st-hint-banner">尚未配置可用模型，请在下方填入任意一家 API Key 或添加自定义 Provider。</div>
         ) : (
           <div className="st-list">
             {readyModels.map((entry) => {
@@ -178,7 +178,7 @@ export function ModelSettingsTab({ snapshot, nodeId, onChangeNodeId, initialProv
       </section>
       {configuredProviders.length > 0 && (
         <section className="st-section">
-          <div className="st-section-title">已配置供应商 ({configuredProviders.length})</div>
+          <div className="st-section-title">已配置 Provider ({configuredProviders.length})</div>
           <div className="st-provider-list">
             {configuredProviders.map((p) => (
               <ProviderCard key={`cfg:${nodeId}:${p.provider}`} nodeId={nodeId} provider={p} label={friendlyLabel(p)} expanded={expandedKey === `cfg:${p.provider}`} onToggle={() => setExpandedKey((cur) => (cur === `cfg:${p.provider}` ? null : `cfg:${p.provider}`))} onEditCustom={isCustom(p) ? () => { setEditingCustom(p); setCustomOpen(true) } : undefined} />
@@ -187,8 +187,8 @@ export function ModelSettingsTab({ snapshot, nodeId, onChangeNodeId, initialProv
         </section>
       )}
       <section className="st-section">
-        <div className="st-section-title">快速接入官方供应商</div>
-        {officialList.length === 0 ? <div className="st-muted">当前节点暂未上报内置供应商。</div> : (
+        <div className="st-section-title">快速接入官方 Provider</div>
+        {officialList.length === 0 ? <div className="st-muted">当前节点暂未上报内置 Provider。</div> : (
           <div className="st-provider-list">
             {officialList.map(({ provider, label }) => (
               <ProviderCard key={`${nodeId}:${provider.provider}`} nodeId={nodeId} provider={provider} label={label} expanded={expandedKey === provider.provider} onToggle={() => setExpandedKey((cur) => (cur === provider.provider ? null : provider.provider))} />
@@ -198,13 +198,13 @@ export function ModelSettingsTab({ snapshot, nodeId, onChangeNodeId, initialProv
         {moreList.length > 0 && (
           <div className="st-hidden-block">
             <button type="button" className="st-hidden-toggle" aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
-              {moreOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<span>更多内置供应商 ({moreList.length})</span>
+              {moreOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<span>更多内置 Provider ({moreList.length})</span>
             </button>
             {moreOpen && (
               <div className="st-provider-list">
                 <div className="model-search-box">
                   <Search size={12} style={{ color: 'var(--metis-text-muted)', flexShrink: 0 }} />
-                  <input type="text" className="model-search-input" value={moreQuery} onChange={(e) => setMoreQuery(e.target.value)} placeholder="筛选更多供应商…" />
+                  <input type="text" className="model-search-input" value={moreQuery} onChange={(e) => setMoreQuery(e.target.value)} placeholder="筛选更多 Provider…" />
                 </div>
                 {filteredMore.map((p) => <ProviderCard key={`more:${nodeId}:${p.provider}`} nodeId={nodeId} provider={p} label={p.displayName} expanded={expandedKey === p.provider} onToggle={() => setExpandedKey((cur) => (cur === p.provider ? null : p.provider))} />)}
               </div>

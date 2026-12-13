@@ -6,13 +6,12 @@ export interface EffortOption {
   readonly id: string
   readonly label: string
   readonly fullLabel?: string
-  readonly hint?: 'recommended' | 'intensive'
 }
 
 export type ReasoningCapability =
   | { readonly kind: 'none' }
   | { readonly kind: 'toggle'; readonly defaultEnabled: boolean; readonly label?: string }
-  | { readonly kind: 'levels'; readonly levels: readonly EffortOption[]; readonly defaultLevel: string }
+  | { readonly kind: 'levels'; readonly levels: readonly EffortOption[]; readonly defaultLevel?: string }
 
 export interface ModelCatalogEntry {
   readonly id: string

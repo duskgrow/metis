@@ -143,11 +143,41 @@
 .files-shell { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .files-shell.wide { flex-direction: row; }
 .files-tree {
-  max-height: 185px; overflow-y: auto; padding: 6px; flex-shrink: 0;
-  border-bottom: 1px solid var(--metis-border-subtle); background: var(--metis-bg-chrome);
+  min-height: 96px; max-height: calc(100% - 128px); overflow-y: auto; padding: 6px; flex-shrink: 0;
+  background: var(--metis-bg-chrome);
 }
+.files-tree:focus, .files-viewer:focus { outline: none; }
 .files-shell.wide .files-tree {
-  width: 230px; max-height: none; border-bottom: none; border-right: 1px solid var(--metis-border-subtle);
+  min-height: 0; max-height: none; min-width: 150px; max-width: min(480px, calc(100% - 208px));
+}
+.files-shell.solo .files-tree {
+  flex: 1; width: auto; height: auto; min-width: 0; min-height: 0; max-width: none; max-height: none; border: none;
+}
+.files-resizer {
+  height: 7px; flex-shrink: 0; cursor: row-resize; position: relative;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--metis-bg-chrome); border-bottom: 1px solid var(--metis-border-subtle);
+  outline: none;
+}
+.files-resizer::after {
+  content: ''; height: 2px; width: 36px; border-radius: 999px;
+  background: var(--metis-border-strong); opacity: 0.6;
+  transition: background 120ms ease, width 120ms ease, height 120ms ease, opacity 120ms ease;
+}
+.files-resizer:hover::after,
+.files-resizer.dragging::after,
+.files-resizer:focus-visible::after {
+  background: var(--metis-accent); width: 56px; opacity: 1;
+}
+.files-shell.wide .files-resizer {
+  width: 7px; height: auto; cursor: col-resize;
+  border-bottom: none; border-right: 1px solid var(--metis-border-subtle);
+}
+.files-shell.wide .files-resizer::after { width: 2px; height: 36px; }
+.files-shell.wide .files-resizer:hover::after,
+.files-shell.wide .files-resizer.dragging::after,
+.files-shell.wide .files-resizer:focus-visible::after {
+  width: 2px; height: 56px;
 }
 .files-node-btn {
   width: 100%; height: 26px; padding-right: 8px; border-radius: 5px; font-size: 12px;
@@ -158,9 +188,12 @@
 .files-node-btn.active { background: var(--metis-row-bg-active); color: var(--metis-text-primary); }
 .files-viewer { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .files-viewer-head {
-  padding: 6px 10px; border-bottom: 1px solid var(--metis-border-subtle); font-size: 11.5px;
+  padding: 4px 6px 4px 10px; min-height: 30px; border-bottom: 1px solid var(--metis-border-subtle); font-size: 11.5px;
   color: var(--metis-text-secondary); display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex-shrink: 0;
 }
+.files-viewer-head-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.files-viewer-close { width: 22px; height: 22px; }
 .files-code-scroll { flex: 1; min-height: 0; overflow: auto; padding: 8px 0; }
 .files-code-row { display: grid; grid-template-columns: 44px minmax(0, 1fr); font-size: 12px; line-height: 1.55; padding-right: 12px; }
 .files-line-no { padding: 0 10px 0 6px; text-align: right; color: var(--metis-text-muted); user-select: none; font-size: 11px; }

@@ -70,19 +70,19 @@ export function CustomProviderForm({ nodeId, initial, onSaved, onCancel }: Custo
 
   const handleSave = async () => {
     const displayName = name.trim(), cleanUrl = baseURL.trim(), models = parseModelIds(modelsText)
-    if (!displayName || !cleanUrl) { setError('请填写供应商名称与 Base URL'); return }
+    if (!displayName || !cleanUrl) { setError('请填写 Provider 名称与 Base URL'); return }
     if (models.length === 0) { setError('请至少填写或勾选一个模型 ID'); return }
-    if (!bridge.saveCustomProvider) { setError('当前节点暂不支持保存自定义供应商'); return }
+    if (!bridge.saveCustomProvider) { setError('当前节点暂不支持保存自定义 Provider'); return }
     setBusy(true); setError(null)
     try {
       const routeId = initial?.provider ?? slugifyProvider(displayName)
       const res = await bridge.saveCustomProvider(nodeId, {
         routeId, displayName, api, baseURL: cleanUrl, apiKey: apiKey.trim() || undefined, models,
       })
-      if (!res.ok) { setError(res.error ?? '保存自定义供应商失败'); return }
+      if (!res.ok) { setError(res.error ?? '保存自定义 Provider 失败'); return }
       onSaved()
     } catch (e) {
-      setError(e instanceof Error ? e.message : '保存自定义供应商失败')
+      setError(e instanceof Error ? e.message : '保存自定义 Provider 失败')
     } finally { setBusy(false) }
   }
 
@@ -91,7 +91,7 @@ export function CustomProviderForm({ nodeId, initial, onSaved, onCancel }: Custo
     setBusy(true); setError(null)
     try {
       const res = await bridge.deleteCustomProvider(nodeId, initial.provider, initial.apiKeyRef)
-      if (!res.ok) { setError(res.error ?? '删除自定义供应商失败'); return }
+      if (!res.ok) { setError(res.error ?? '删除自定义 Provider 失败'); return }
       onSaved()
     } finally { setBusy(false) }
   }
@@ -99,11 +99,11 @@ export function CustomProviderForm({ nodeId, initial, onSaved, onCancel }: Custo
   return (
     <div className="st-custom-card" data-testid="custom-provider-form">
       <div className="st-section-head">
-        <span className="st-row-label">{initial ? `编辑自定义供应商 · ${initial.displayName}` : '添加自定义供应商'}</span>
+        <span className="st-row-label">{initial ? `编辑自定义 Provider · ${initial.displayName}` : '添加自定义 Provider'}</span>
         <span className="st-muted">支持 Ollama、OneAPI、OpenRouter、vLLM 等</span>
       </div>
       <div className="st-field-grid">
-        <label className="st-field-label" htmlFor="cp-name">名称</label>
+        <label className="st-field-label" htmlFor="cp-name">Provider 名称</label>
         <input id="cp-name" type="text" className="st-input st-field-grow" value={name} onChange={(e) => setName(e.target.value)} placeholder="如 Ollama / 公司网关" />
         <label className="st-field-label" htmlFor="cp-api">接口协议</label>
         <select id="cp-api" className="st-select st-field-grow" value={api} onChange={(e) => setApi(e.target.value as CustomProviderWireApi)}>
@@ -148,14 +148,14 @@ export function CustomProviderForm({ nodeId, initial, onSaved, onCancel }: Custo
         <div>
           {initial && (
             <button type="button" className="st-ghost-btn danger" disabled={busy} onClick={() => void handleDelete()}>
-              <Trash2 size={12} /><span>删除供应商</span>
+              <Trash2 size={12} /><span>删除 Provider</span>
             </button>
           )}
         </div>
         <div className="st-row-ctrl">
           <button type="button" className="btn-secondary st-btn-sm" disabled={busy} onClick={onCancel}>取消</button>
           <button type="button" className="btn-primary st-btn-sm" disabled={busy} onClick={() => void handleSave()}>
-            <span>{busy ? '保存中…' : '保存供应商'}</span>
+            <span>{busy ? '保存中…' : '保存 Provider'}</span>
           </button>
         </div>
       </div>

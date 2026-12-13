@@ -154,7 +154,7 @@ test('normalizeChatHistory reads DSH records[], renders internal system-reminder
     ],
   })
   assert.equal(history.length, 3)
-  assert.equal(history[0]?.systemContext?.label, '已加载工作区指令 · AGENTS.md')
+  assert.equal(history[0]?.systemContext?.label, '工作区指令 · AGENTS.md')
   assert.equal(history[1]?.role, 'user')
   assert.equal(history[1]?.content, '测试连接')
   assert.equal(history[1]?.seq, 5)

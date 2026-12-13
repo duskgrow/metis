@@ -264,7 +264,7 @@ const EXCLUDED_NAMESPACES = new Set([
 ])
 
 const HOST_NAMESPACE_META: Readonly<Record<string, { readonly title: string; readonly description: string }>> = {
-  'mcp-manager': { title: 'MCP 工具服务', description: '配置本主机挂载的外部 MCP 工具服务器' },
+  'mcp-manager': { title: 'MCP 工具服务', description: '配置当前节点挂载的外部 MCP 工具服务器' },
   'bash-sandbox': { title: '命令执行沙箱', description: '限制 Agent 执行终端命令的超时与输出上限' },
   'pwsh-sandbox': { title: 'PowerShell 沙箱', description: '限制 Windows PowerShell 命令执行的超时与输出上限' },
   'agent-loop': { title: '运行轮次与限制', description: '控制单轮对话的最大步数与运行策略' },
@@ -273,7 +273,7 @@ const HOST_NAMESPACE_META: Readonly<Record<string, { readonly title: string; rea
   web: { title: '联网搜索与抓取', description: '配置默认网页搜索与正文抓取服务' },
   'web-deepseek-api': { title: '网页抓取服务 (DeepSeek)', description: '配置 DeepSeek 网页正文抓取接口参数' },
   'web-search-deepseek': { title: '联网搜索服务 (DeepSeek)', description: '配置 DeepSeek 网页搜索接口与结果上限' },
-  'session-log-deepseek': { title: '会话日志归档', description: '控制本主机历史会话日志的记录与保留策略' },
+  'session-log-deepseek': { title: '会话日志归档', description: '控制当前节点历史会话日志的记录与保留策略' },
 }
 
 function isExcludedNamespace(ns: string, view: Rec, schemaMeta: Rec): boolean {

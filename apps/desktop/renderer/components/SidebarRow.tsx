@@ -38,7 +38,7 @@ interface SidebarRowProps {
 
 function renderRightMetric(session: SessionItem) {
   if (session.status === 'approval') return <span className="session-metric mono metric-approval">待审批</span>
-  if (session.status === 'question') return <span className="session-metric mono metric-approval">待输入</span>
+  if (session.status === 'question') return <span className="session-metric mono metric-approval">待回复</span>
   if (session.status === 'running') {
     const label = session.elapsed ? session.elapsed : '运行中'
     return <span className="session-metric mono metric-working" title={session.elapsed ? `运行中 ${session.elapsed}` : '运行中'}>{label}</span>

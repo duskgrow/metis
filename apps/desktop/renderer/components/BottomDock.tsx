@@ -138,13 +138,13 @@ export function BottomDock({
         <div className="dock-head">
           <div className="dock-title question">
             <HelpCircle size={15} />
-            <span>等待你的确认</span>
+            <span>需要确认</span>
             <span className="dock-subhint">1–4 选择 · O 自定义</span>
           </div>
           <button
             type="button" className="dock-fold-btn" onClick={() => setFolded((v) => !v)}
-            aria-label={folded ? '展开问题卡' : '折叠问题卡以查看上下文'}
-            title={folded ? '展开问题卡 (Tab)' : '临时折叠对照上下文 (Tab)'}
+            aria-label={folded ? '展开 (Tab)' : '收起以查看对话 (Tab)'}
+            title={folded ? '展开 (Tab)' : '收起以查看对话 (Tab)'}
           >
             <span className="kbd mono">Tab</span>
             {folded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}

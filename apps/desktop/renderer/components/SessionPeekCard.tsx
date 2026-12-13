@@ -17,7 +17,7 @@ const STATUS_META: Record<SessionStatus, { label: string; dot: string }> = {
   idle: { label: '空闲', dot: 'dot-online' },
   running: { label: '运行中', dot: 'dot-working' },
   approval: { label: '待审批', dot: 'dot-approval' },
-  question: { label: '待输入', dot: 'dot-approval' },
+  question: { label: '待回复', dot: 'dot-approval' },
   archived: { label: '已归档', dot: 'dot-offline' },
 }
 

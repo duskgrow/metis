@@ -76,8 +76,8 @@ export function DiffView({
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitComment(filePath, line) }
   }
 
-  if (loading) return <div className="empty-state" style={{ color: 'var(--metis-text-muted)' }}>正在加载工作区 Diff…</div>
-  if (files.length === 0) return <div className="empty-state" style={{ color: 'var(--metis-text-muted)' }}>当前工作区暂无未提交变更</div>
+  if (loading) return <div className="empty-state" style={{ color: 'var(--metis-text-muted)' }}>加载 Diff…</div>
+  if (files.length === 0) return <div className="empty-state" style={{ color: 'var(--metis-text-muted)' }}>暂无未提交变更</div>
 
   return (
     <div className="diff-shell" data-testid="diff-view">
@@ -97,7 +97,7 @@ export function DiffView({
             type="button" className="btn-primary" style={{ height: 25, padding: '0 9px', fontSize: 11.5 }}
             onClick={onSendComments} data-testid="diff-batch-send"
           >
-            <Send size={12} /><span>汇总至输入框 ({inlineComments.length})</span>
+            <Send size={12} /><span>带入对话 ({inlineComments.length})</span>
           </button>
         )}
       </div>

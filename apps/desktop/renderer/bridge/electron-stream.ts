@@ -1,5 +1,5 @@
 import {
-  applyToolResultToMessages, cloneBlocks, ensureBlocks, extractContentText, mergeAssistantMessageIntoList,
+  absorbLeadingSystemContext, applyToolResultToMessages, cloneBlocks, ensureBlocks, extractContentText, mergeAssistantMessageIntoList,
   normalizeApprovalPayload, normalizeChatHistory, normalizeQuestionPayload, normalizeWireEventMessage,
 } from './dsh-event-normalizers'
 import { formatClockTime, normalizeMcpStatus } from './dsh-normalizers'
@@ -33,9 +33,12 @@ function ensureStreamingAssistant(state: DesktopSnapshot, sessionId: string, bat
   const list = state.messagesBySession[sessionId] ?? [], turnStart = getTurnStarts(state).get(sessionId)
   let target = list[list.length - 1]
   if (!target || target.role !== 'assistant' || target.receipt || target.systemContext) {
-    target = { id: `stream-${batchSeq}-${list.length}`, seq: nextSeqFor(list), role: 'assistant', content: '', blocks: [], committedBlocks: [], timestamp: nowClock(), createdAt: Date.now(), startedAt: turnStart ?? Date.now(), streaming: true }
+    const streamId = `stream-${batchSeq}-${list.length}`
+    target = { id: streamId, renderKey: streamId, mergedIds: [], seq: nextSeqFor(list), role: 'assistant', content: '', blocks: [], committedBlocks: [], timestamp: nowClock(), createdAt: Date.now(), startedAt: turnStart ?? Date.now(), streaming: true }
+    absorbLeadingSystemContext(list, target)
     list.push(target)
   } else {
+    if (!target.renderKey) target.renderKey = target.id
     if (!target.committedBlocks) target.committedBlocks = cloneBlocks(ensureBlocks(target))
     if (!target.blocks) target.blocks = cloneBlocks(target.committedBlocks)
     if (!target.startedAt) target.startedAt = turnStart ?? Date.now()
@@ -105,11 +108,83 @@ function extractToolCallFromStream(payload: unknown): ToolCallItem | null {
   return extractContentText([candidate]).tools[0] ?? null
 }
 
+function isAssistantTurn(msg: MessageItem): boolean {
+  return msg.role === 'assistant' && !msg.receipt && !msg.systemContext
+}
+
+function collectWireIds(msg: MessageItem): string[] {
+  const ids: string[] = []
+  if (msg.id && !msg.id.startsWith('stream-')) ids.push(msg.id)
+  if (msg.mergedIds) {
+    for (const id of msg.mergedIds) {
+      if (id && !id.startsWith('stream-')) ids.push(id)
+    }
+  }
+  return ids
+}
+
+function computeUserTurnOrdinals(list: readonly MessageItem[]): number[] {
+  const ordinals: number[] = []
+  let userCount = 0
+  for (const m of list) {
+    if (m.role === 'user' && !m.receipt && !m.systemContext) userCount += 1
+    ordinals.push(userCount)
+  }
+  return ordinals
+}
+
+function preserveSnapshotRenderKeys(prevMsgs: readonly MessageItem[] | undefined, nextMsgs: MessageItem[]): void {
+  if (!prevMsgs || prevMsgs.length === 0 || nextMsgs.length === 0) return
+  const usedPrev = new Set<number>()
+  const matchedNext = new Set<number>()
+
+  for (let ni = 0; ni < nextMsgs.length; ni += 1) {
+    const next = nextMsgs[ni]!
+    const nextIds = new Set(collectWireIds(next))
+    if (nextIds.size === 0) continue
+    const pi = prevMsgs.findIndex((prev, idx) => {
+      if (usedPrev.has(idx)) return false
+      if (prev.role !== next.role || Boolean(prev.receipt) !== Boolean(next.receipt) || Boolean(prev.systemContext) !== Boolean(next.systemContext)) return false
+      return collectWireIds(prev).some((id) => nextIds.has(id))
+    })
+    if (pi >= 0) {
+      const prev = prevMsgs[pi]!
+      next.renderKey = prev.renderKey ?? prev.id
+      if (prev.startedAt !== undefined && next.startedAt === undefined) next.startedAt = prev.startedAt
+      usedPrev.add(pi)
+      matchedNext.add(ni)
+    }
+  }
+
+  const prevOrdinals = computeUserTurnOrdinals(prevMsgs)
+  const nextOrdinals = computeUserTurnOrdinals(nextMsgs)
+  for (let ni = 0; ni < nextMsgs.length; ni += 1) {
+    if (matchedNext.has(ni)) continue
+    const next = nextMsgs[ni]!
+    if (!isAssistantTurn(next)) continue
+    const ord = nextOrdinals[ni]
+    let pi = prevMsgs.findIndex((prev, idx) => !usedPrev.has(idx) && isAssistantTurn(prev) && prevOrdinals[idx] === ord)
+    if (pi < 0 && next.seq > 0) {
+      pi = prevMsgs.findIndex((prev, idx) => !usedPrev.has(idx) && isAssistantTurn(prev) && prev.seq === next.seq)
+    }
+    if (pi >= 0) {
+      const prev = prevMsgs[pi]!
+      next.renderKey = prev.renderKey ?? prev.id
+      if (prev.startedAt !== undefined && next.startedAt === undefined) next.startedAt = prev.startedAt
+      usedPrev.add(pi)
+      matchedNext.add(ni)
+    }
+  }
+}
+
 function applySessionSnapshot(state: DesktopSnapshot, sessionId: string, rawPayload: Rec): void {
   const payload = isRec(rawPayload.snapshot) ? rawPayload.snapshot : rawPayload
   const session = state.sessions.find((s) => s.id === sessionId)
   const msgs = normalizeChatHistory(payload.records ?? payload.messages ?? payload.events ?? payload, session?.telemetry)
-  if (msgs.length > 0 || !state.messagesBySession[sessionId]) state.messagesBySession[sessionId] = msgs
+  if (msgs.length > 0 || !state.messagesBySession[sessionId]) {
+    preserveSnapshotRenderKeys(state.messagesBySession[sessionId], msgs)
+    state.messagesBySession[sessionId] = msgs
+  }
   if (session) {
     const title = str(payload.title); if (title) session.title = title
     if (typeof payload.running === 'boolean' && !session.archived) session.status = payload.running ? 'running' : 'idle'
@@ -127,13 +202,21 @@ function applySessionSnapshot(state: DesktopSnapshot, sessionId: string, rawPayl
 }
 
 function upsertWireMessage(state: DesktopSnapshot, sessionId: string, msg: MessageItem): void {
-  const list = state.messagesBySession[sessionId] ?? [], existingIdx = list.findIndex((m) => m.id === msg.id)
-  if (existingIdx >= 0) list[existingIdx] = msg
-  else {
+  const list = state.messagesBySession[sessionId] ?? []
+  const existingIdx = list.findIndex((m) => m.id === msg.id || Boolean(m.mergedIds?.includes(msg.id)))
+  if (existingIdx >= 0) {
+    const existing = list[existingIdx]!
+    if (isAssistantTurn(existing)) return
+    list[existingIdx] = { ...msg, renderKey: existing.renderKey ?? existing.id }
+  } else {
     const last = list[list.length - 1]
-    if (msg.role === 'user' && last?.role === 'user' && last.id.startsWith('u-') && last.content.trim() === msg.content.trim()) list[list.length - 1] = msg
-    else if (msg.role === 'assistant') mergeAssistantMessageIntoList(list, msg)
-    else list.push(msg)
+    if (msg.role === 'user' && last?.role === 'user' && last.id.startsWith('u-') && last.content.trim() === msg.content.trim()) {
+      list[list.length - 1] = { ...msg, renderKey: last.renderKey ?? last.id }
+    } else if (msg.role === 'assistant') {
+      mergeAssistantMessageIntoList(list, msg)
+    } else {
+      list.push(msg)
+    }
   }
   state.messagesBySession[sessionId] = list
 }

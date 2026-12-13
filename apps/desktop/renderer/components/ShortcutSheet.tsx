@@ -100,7 +100,7 @@ export function ShortcutSheet({ open: openProp, onClose }: ShortcutSheetProps) {
         className="shortcut-sheet"
         role="dialog"
         aria-modal="true"
-        aria-label="快捷键速查表"
+        aria-label="快捷键"
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="shortcut-sheet-head">

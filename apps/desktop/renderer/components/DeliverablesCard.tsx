@@ -35,7 +35,7 @@ export function DeliverablesCard({ deliverables, density = 'standard', onOpenDif
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 500 }}>
             <FileDiff size={12} />
-            <span>本轮变更 {deliverables.length} 个文件</span>
+            <span>变更 {deliverables.length} 个文件</span>
           </span>
           <span className="mono tnum" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
             <span className="stat-add">+{totalAdded}</span>
@@ -47,7 +47,7 @@ export function DeliverablesCard({ deliverables, density = 'standard', onOpenDif
         <div className="deliverables-header">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 500 }}>
             <FileDiff size={13} />
-            <span>本轮变更文件 ({deliverables.length})</span>
+            <span>变更 {deliverables.length} 个文件</span>
           </span>
           <span className="mono tnum" style={{ display: 'inline-flex', gap: 6, fontSize: 11.5 }}>
             <span className="stat-add">+{totalAdded}</span>

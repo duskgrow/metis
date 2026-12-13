@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import type { ElectronStreamBatch } from '../bridge/electron-ipc-types'
 import type { ThemeMode } from '../bridge/types'
+import { formatBinding } from '../keyboard/registry'
 
 interface TerminalDockProps {
   nodeId: string
@@ -943,7 +944,7 @@ export function TerminalDock({ nodeId, hostName, sessionId, cwd, theme, visible,
               className={`icon-btn icon-btn-sm ${searchOpen ? 'active' : ''}`}
               onClick={() => (searchOpen ? closeSearchBar() : openSearchBar())}
               aria-label="在终端中查找"
-              title="查找 (Cmd/Ctrl+F)"
+              title={`查找 (${formatBinding('mod+f')})`}
             >
               <Search size={12} />
             </button>
@@ -952,7 +953,7 @@ export function TerminalDock({ nodeId, hostName, sessionId, cwd, theme, visible,
               className="icon-btn icon-btn-sm"
               onClick={onClose}
               aria-label="收起底部终端"
-              title="收起底部终端 (Cmd/Ctrl+`)"
+              title={`收起底部终端 (${formatBinding('ctrl+`')})`}
             >
               <X size={14} />
             </button>

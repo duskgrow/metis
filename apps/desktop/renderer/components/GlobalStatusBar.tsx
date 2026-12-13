@@ -59,15 +59,15 @@ export function GlobalStatusBar({
     <footer ref={barRef} className="global-statusbar" aria-label="全局状态栏">
       <div className="sb-left">
         <div className="sb-anchor">
-          <button type="button" className={`sb-slot ${hostClass} ${openSlot === 'host' ? 'open' : ''}`} onClick={() => toggle('host')} aria-expanded={openSlot === 'host'} aria-label="主机健康状态">
+          <button type="button" className={`sb-slot ${hostClass} ${openSlot === 'host' ? 'open' : ''}`} onClick={() => toggle('host')} aria-expanded={openSlot === 'host'} aria-label="节点健康状态">
             {alertHost ? <AlertTriangle size={12} /> : <span className="sb-dot online" />}
             <span className="sb-truncate">
-              {alertHost ? `${alertHost.name} · ${alertHost.status === 'offline' ? '离线' : '降级'}` : (activeHost?.name ?? '本机')}
+              {alertHost ? `${alertHost.name} · ${alertHost.status === 'offline' ? '离线' : '连接异常'}` : (activeHost?.name ?? '本机')}
             </span>
           </button>
           {openSlot === 'host' && (
-            <div className="sb-popover" role="dialog" aria-label="主机列表">
-              <div className="sb-pop-title">主机连接</div>
+            <div className="sb-popover" role="dialog" aria-label="节点列表">
+              <div className="sb-pop-title">节点连接</div>
               {visibleHosts.map((h) => (
                 <div key={h.id} className={`sb-pop-row ${activeHost?.id === h.id ? 'active' : ''}`}>
                   <button type="button" className="sb-pop-inline" style={{ flex: 1 }} onClick={() => { onSelectHost(h.id); setOpenSlot(null) }}>
@@ -80,7 +80,7 @@ export function GlobalStatusBar({
               ))}
               <div className="sb-pop-sep" />
               <button type="button" className="sb-pop-row" onClick={() => { onOpenSettings(); setOpenSlot(null) }}>
-                <span className="sb-pop-inline"><Settings size={12} />主机设置</span>
+                <span className="sb-pop-inline"><Settings size={12} />节点设置</span>
               </button>
             </div>
           )}
@@ -105,7 +105,7 @@ export function GlobalStatusBar({
         {(mcpCount > 0 || jobsCount > 0) && (
           <div className="sb-anchor">
             <button type="button" className={`sb-slot ${openSlot === 'mcp' ? 'open' : ''}`} onClick={() => toggle('mcp')} aria-expanded={openSlot === 'mcp'}>
-              <Layers size={11} /><span>MCP {mcpCount}{jobsCount > 0 ? ` · Jobs ${jobsCount}` : ''}</span>
+              <Layers size={11} /><span>MCP {mcpCount}{jobsCount > 0 ? ` · 任务 ${jobsCount}` : ''}</span>
             </button>
             {openSlot === 'mcp' && (
               <div className="sb-popover" role="dialog" aria-label="MCP 与后台任务">
@@ -113,7 +113,7 @@ export function GlobalStatusBar({
                 {mcpServers?.length ? mcpServers.map((s) => (
                   <div key={s.name} className="sb-pop-row">
                     <span className="sb-pop-inline"><span className={`sb-dot ${mcpDotClass(s.status)}`} />{s.name}</span>
-                    {s.toolsCount !== undefined && <span className="sb-pop-meta">{s.toolsCount} tools</span>}
+                    {s.toolsCount !== undefined && <span className="sb-pop-meta">{s.toolsCount} 个工具</span>}
                   </div>
                 )) : <div className="sb-pop-row"><span>已连接服务</span><span className="sb-pop-meta">{mcpCount}</span></div>}
                 {jobsCount > 0 && (<><div className="sb-pop-sep" /><div className="sb-pop-row"><span>后台任务</span><span className="sb-pop-meta">{jobsCount} 运行中</span></div></>)}
@@ -149,7 +149,7 @@ export function GlobalStatusBar({
           )}
         </div>
 
-        <button type="button" className="sb-slot sb-slot-icon" onClick={onOpenShortcuts} aria-label="快捷键速查表" title="快捷键速查表 (?)">
+        <button type="button" className="sb-slot sb-slot-icon" onClick={onOpenShortcuts} aria-label="快捷键" title="快捷键 (?)">
           <HelpCircle size={12} />
         </button>
       </div>

@@ -88,15 +88,15 @@ export function ThreadHeader({
             type="button"
             className="thread-title-btn"
             onClick={startRename}
-            title="点击原地重命名会话"
+            title="点击重命名"
           >
             {session.title}
           </button>
         )}
         {session.parentSessionId && (
-          <span className="thread-fork-pill mono" title={`分叉自 ${session.parentSessionId}`}>
+          <span className="thread-fork-pill mono" title={`Fork 自 ${session.parentSessionId}`}>
             <GitFork size={11} />
-            <span>分支{session.forkedAtSeq !== undefined ? ` #${session.forkedAtSeq}` : ''}</span>
+            <span>Fork{session.forkedAtSeq !== undefined ? ` #${session.forkedAtSeq}` : ''}</span>
           </span>
         )}
       </div>
@@ -117,9 +117,9 @@ export function ThreadHeader({
             <div className="popover-label">显示密度</div>
             {(
               [
-                ['compact', '精简'],
+                ['compact', '紧凑'],
                 ['standard', '标准'],
-                ['detailed', '详细'],
+                ['detailed', '完整'],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -153,7 +153,7 @@ export function ThreadHeader({
                   }}
                 >
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    <Archive size={13} /> {session.archived ? '恢复此会话' : '归档此会话'}
+                    <Archive size={13} /> {session.archived ? '恢复会话' : '归档会话'}
                   </span>
                 </button>
               </>
