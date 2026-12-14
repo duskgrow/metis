@@ -11,168 +11,286 @@ import type {
   WorkspaceDiffResult,
   WorkspaceDiffScope,
   WorkspaceFileNode,
-} from './types'
+} from "./types";
 
 export {
   extractCredentialRefs,
   normalizeConfigurableProviders,
   normalizeModelCatalog,
   validateApiKeyValue,
-} from './dsh-model-normalizers'
+} from "./dsh-model-normalizers";
 
-type Rec = Record<string, unknown>
-const isRec = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v)
-const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
-const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
-const pathBase = (p: string): string => p.replace(/[/\\]+$/, '').split(/[/\\]/).filter(Boolean).pop() ?? p
+type Rec = Record<string, unknown>;
+const isRec = (v: unknown): v is Rec =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const str = (v: unknown): string | undefined =>
+  typeof v === "string" && v.trim() ? v.trim() : undefined;
+const num = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) ? v : undefined;
+const pathBase = (p: string): string =>
+  p
+    .replace(/[/\\]+$/, "")
+    .split(/[/\\]/)
+    .filter(Boolean)
+    .pop() ?? p;
+
+export const DEFAULT_SESSION_TITLE = "新会话";
 
 export interface NormalizedWorkspaceData {
-  readonly projects: string[]
-  readonly entries: ReadonlyArray<{ readonly id: string; readonly title: string; readonly path: string }>
-  readonly bySessionId: Map<string, { id: string; title: string; path: string }>
-  readonly byPath: Map<string, { id: string; title: string; path: string }>
-  readonly archivedIds: Set<string>
-  readonly pinnedIds: Set<string>
+  readonly projects: string[];
+  readonly entries: ReadonlyArray<{
+    readonly id: string;
+    readonly title: string;
+    readonly path: string;
+  }>;
+  readonly bySessionId: Map<
+    string,
+    { id: string; title: string; path: string }
+  >;
+  readonly byPath: Map<string, { id: string; title: string; path: string }>;
+  readonly archivedIds: Set<string>;
+  readonly pinnedIds: Set<string>;
 }
 
 export function formatClockTime(value: unknown): string {
-  const ts = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) : NaN
-  if (!Number.isFinite(ts) || ts <= 0) return ''
-  const d = new Date(ts)
-  const hh = String(d.getHours()).padStart(2, '0')
-  const mm = String(d.getMinutes()).padStart(2, '0')
-  return `${hh}:${mm}`
+  const ts =
+    typeof value === "number"
+      ? value
+      : typeof value === "string"
+        ? Date.parse(value)
+        : NaN;
+  if (!Number.isFinite(ts) || ts <= 0) return "";
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
 }
 
 export function formatRelativeTime(value: unknown, nowMs = Date.now()): string {
-  const ts = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) : NaN
-  if (!Number.isFinite(ts) || ts <= 0) return ''
-  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000))
-  if (diffSec < 60) return '刚刚'
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`
-  return `${Math.floor(diffSec / 86400)}d`
+  const ts =
+    typeof value === "number"
+      ? value
+      : typeof value === "string"
+        ? Date.parse(value)
+        : NaN;
+  if (!Number.isFinite(ts) || ts <= 0) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return "刚刚";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+  return `${Math.floor(diffSec / 86400)}d`;
 }
 
 export function normalizeWorkspaces(raw: unknown): NormalizedWorkspaceData {
-  const rec = isRec(raw) ? raw : {}
-  const items = Array.isArray(raw) ? raw : Array.isArray(rec.items) ? rec.items : Array.isArray(rec.workspaces) ? rec.workspaces : []
-  const archivedIds = new Set<string>((Array.isArray(rec.archivedSessionIds) ? rec.archivedSessionIds : []).filter((x): x is string => typeof x === 'string'))
-  const pinnedIds = new Set<string>((Array.isArray(rec.pinnedSessionIds) ? rec.pinnedSessionIds : []).filter((x): x is string => typeof x === 'string'))
-  const projects: string[] = []
-  const entries: Array<{ id: string; title: string; path: string }> = []
-  const bySessionId = new Map<string, { id: string; title: string; path: string }>()
-  const byPath = new Map<string, { id: string; title: string; path: string }>()
+  const rec = isRec(raw) ? raw : {};
+  const items = Array.isArray(raw)
+    ? raw
+    : Array.isArray(rec.items)
+      ? rec.items
+      : Array.isArray(rec.workspaces)
+        ? rec.workspaces
+        : [];
+  const archivedIds = new Set<string>(
+    (Array.isArray(rec.archivedSessionIds)
+      ? rec.archivedSessionIds
+      : []
+    ).filter((x): x is string => typeof x === "string"),
+  );
+  const pinnedIds = new Set<string>(
+    (Array.isArray(rec.pinnedSessionIds) ? rec.pinnedSessionIds : []).filter(
+      (x): x is string => typeof x === "string",
+    ),
+  );
+  const projects: string[] = [];
+  const entries: Array<{ id: string; title: string; path: string }> = [];
+  const bySessionId = new Map<
+    string,
+    { id: string; title: string; path: string }
+  >();
+  const byPath = new Map<string, { id: string; title: string; path: string }>();
   for (const item of items) {
-    if (!isRec(item)) continue
-    const id = str(item.workspaceId) ?? str(item.id)
-    const wsPath = str(item.path) ?? str(item.cwd) ?? ''
-    const title = str(item.title) ?? str(item.name) ?? (wsPath ? pathBase(wsPath) : id ?? '')
-    if (!id && !title) continue
-    const entry = { id: id ?? title, title, path: wsPath }
-    entries.push(entry)
-    if (!projects.includes(title)) projects.push(title)
-    if (wsPath) byPath.set(wsPath, entry)
+    if (!isRec(item)) continue;
+    const id = str(item.workspaceId) ?? str(item.id);
+    const wsPath = str(item.path) ?? str(item.cwd) ?? "";
+    const title =
+      str(item.title) ??
+      str(item.name) ??
+      (wsPath ? pathBase(wsPath) : (id ?? ""));
+    if (!id && !title) continue;
+    const entry = { id: id ?? title, title, path: wsPath };
+    entries.push(entry);
+    if (!projects.includes(title)) projects.push(title);
+    if (wsPath) byPath.set(wsPath, entry);
     if (Array.isArray(item.sessionIds)) {
-      for (const sid of item.sessionIds) if (typeof sid === 'string') bySessionId.set(sid, entry)
+      for (const sid of item.sessionIds)
+        if (typeof sid === "string") bySessionId.set(sid, entry);
     }
   }
-  return { projects, entries, bySessionId, byPath, archivedIds, pinnedIds }
+  return { projects, entries, bySessionId, byPath, archivedIds, pinnedIds };
 }
 
-export function normalizeSessions(raw: unknown, host: HostNode, ws: NormalizedWorkspaceData): SessionItem[] {
-  const rec = isRec(raw) ? raw : {}
-  const rows = Array.isArray(raw) ? raw : Array.isArray(rec.sessions) ? rec.sessions : Array.isArray(rec.items) ? rec.items : []
-  const out: SessionItem[] = []
+export function normalizeSessions(
+  raw: unknown,
+  host: HostNode,
+  ws: NormalizedWorkspaceData,
+): SessionItem[] {
+  const rec = isRec(raw) ? raw : {};
+  const rows = Array.isArray(raw)
+    ? raw
+    : Array.isArray(rec.sessions)
+      ? rec.sessions
+      : Array.isArray(rec.items)
+        ? rec.items
+        : [];
+  const out: SessionItem[] = [];
   for (const row of rows) {
-    if (!isRec(row)) continue
-    const id = str(row.sessionId) ?? str(row.id)
-    if (!id) continue
-    const proj = isRec(row.projections) && isRec(row.projections.values) ? row.projections.values : {}
-    const cwd = str(row.cwd) ?? str(proj.cwd) ?? ''
-    const matchedWs = ws.bySessionId.get(id) ?? (cwd ? ws.byPath.get(cwd) : undefined)
-    const project = matchedWs?.title ?? (cwd ? pathBase(cwd) : host.name)
-    const title = str(row.title) ?? str(proj.title) ?? str(proj.sessionTitle) ?? (cwd ? pathBase(cwd) : `会话 ${id.slice(0, 8)}`)
-    const archived = ws.archivedIds.has(id) || row.archived === true
-    const pinned = ws.pinnedIds.has(id) || row.pinned === true
-    const running = row.running === true || row.status === 'running'
-    const branch = str(row.branch) ?? str(proj.gitBranch) ?? str(proj.branch) ?? ''
-    const modelObj = isRec(proj.model) ? proj.model : isRec(row.model) ? row.model : null
-    const provider = str(row.provider) ?? str(modelObj?.provider)
-    const model = str(row.model) ?? str(modelObj?.model)
-    const effort = str(row.reasoningEffort) ?? str(modelObj?.reasoningEffort)
+    if (!isRec(row)) continue;
+    const id = str(row.sessionId) ?? str(row.id);
+    if (!id) continue;
+    const proj =
+      isRec(row.projections) && isRec(row.projections.values)
+        ? row.projections.values
+        : {};
+    const cwd = str(row.cwd) ?? str(proj.cwd) ?? "";
+    const matchedWs =
+      ws.bySessionId.get(id) ?? (cwd ? ws.byPath.get(cwd) : undefined);
+    const project = matchedWs?.title ?? (cwd ? pathBase(cwd) : host.name);
+    const title =
+      str(row.title) ??
+      str(proj.title) ??
+      str(proj.sessionTitle) ??
+      DEFAULT_SESSION_TITLE;
+    const archived = ws.archivedIds.has(id) || row.archived === true;
+    const pinned = ws.pinnedIds.has(id) || row.pinned === true;
+    const running = row.running === true || row.status === "running";
+    const branch =
+      str(row.branch) ?? str(proj.gitBranch) ?? str(proj.branch) ?? "";
+    const modelObj = isRec(proj.model)
+      ? proj.model
+      : isRec(row.model)
+        ? row.model
+        : null;
+    const provider = str(row.provider) ?? str(modelObj?.provider);
+    const model = str(row.model) ?? str(modelObj?.model);
+    const effort = str(row.reasoningEffort) ?? str(modelObj?.reasoningEffort);
     out.push({
-      id, title, hostId: host.id, hostName: host.name, isRemote: !host.isLocal,
-      project, workspaceId: matchedWs?.id, cwd: cwd || matchedWs?.path || '',
-      branch, status: archived ? 'archived' : running ? 'running' : 'idle',
-      unread: false, pinned, archived, updatedLabel: formatRelativeTime(row.updatedAt),
-      parentSessionId: str(row.parentSessionId), provider, model, effort,
-      telemetry: { hostName: host.name, branch, mcpConnected: 0, backgroundJobs: running ? 1 : 0, tokPerSec: 0, cacheHitPct: 0, contextPct: 0, contextTokens: '' },
-    })
+      id,
+      title,
+      hostId: host.id,
+      hostName: host.name,
+      isRemote: !host.isLocal,
+      project,
+      workspaceId: matchedWs?.id,
+      cwd: cwd || matchedWs?.path || "",
+      branch,
+      status: archived ? "archived" : running ? "running" : "idle",
+      unread: false,
+      pinned,
+      archived,
+      updatedLabel: formatRelativeTime(row.updatedAt),
+      parentSessionId: str(row.parentSessionId),
+      provider,
+      model,
+      effort,
+      telemetry: {
+        hostName: host.name,
+        branch,
+        mcpConnected: 0,
+        backgroundJobs: running ? 1 : 0,
+        tokPerSec: 0,
+        cacheHitPct: 0,
+        contextPct: 0,
+        contextTokens: "",
+      },
+    });
   }
-  return out
+  return out;
 }
 
 function extractLocalizedText(v: unknown): string | undefined {
-  const direct = str(v)
-  if (direct) return direct
-  if (!isRec(v)) return undefined
-  const preferred = str(v['zh-CN']) ?? str(v.zh) ?? str(v['']) ?? str(v.en)
-  if (preferred) return preferred
+  const direct = str(v);
+  if (direct) return direct;
+  if (!isRec(v)) return undefined;
+  const preferred = str(v["zh-CN"]) ?? str(v.zh) ?? str(v[""]) ?? str(v.en);
+  if (preferred) return preferred;
   for (const val of Object.values(v)) {
-    const candidate = str(val)
-    if (candidate) return candidate
+    const candidate = str(val);
+    if (candidate) return candidate;
   }
-  return undefined
+  return undefined;
 }
 
 interface SchemasteryEnv {
-  readonly refs: Rec | null
+  readonly refs: Rec | null;
 }
 
-function resolveRef(node: unknown, env: SchemasteryEnv, visited: Set<string>): Rec | null {
-  if (typeof node === 'number' || typeof node === 'string') {
-    if (!env.refs) return null
-    const refId = String(node)
-    if (visited.has(refId)) return null
-    const target = env.refs[refId]
-    if (!isRec(target)) return null
-    visited.add(refId)
-    return target
+function resolveRef(
+  node: unknown,
+  env: SchemasteryEnv,
+  visited: Set<string>,
+): Rec | null {
+  if (typeof node === "number" || typeof node === "string") {
+    if (!env.refs) return null;
+    const refId = String(node);
+    if (visited.has(refId)) return null;
+    const target = env.refs[refId];
+    if (!isRec(target)) return null;
+    visited.add(refId);
+    return target;
   }
-  return isRec(node) ? node : null
+  return isRec(node) ? node : null;
 }
 
 function mergeSchemaMeta(outer: Rec, inner: Rec): Rec {
-  const merged: Rec = { ...inner }
-  for (const key of ['title', 'description', 'default', 'role', 'secret', 'min', 'max', 'step', 'required']) {
-    if (outer[key] !== undefined && merged[key] === undefined) merged[key] = outer[key]
+  const merged: Rec = { ...inner };
+  for (const key of [
+    "title",
+    "description",
+    "default",
+    "role",
+    "secret",
+    "min",
+    "max",
+    "step",
+    "required",
+  ]) {
+    if (outer[key] !== undefined && merged[key] === undefined)
+      merged[key] = outer[key];
   }
-  return merged
+  return merged;
 }
 
-function collectObjectDict(node: Rec, env: SchemasteryEnv, visited: Set<string>): Rec {
-  const rawType = str(node.type)
-  if (rawType === 'intersect' && Array.isArray(node.list)) {
-    const merged: Rec = {}
+function collectObjectDict(
+  node: Rec,
+  env: SchemasteryEnv,
+  visited: Set<string>,
+): Rec {
+  const rawType = str(node.type);
+  if (rawType === "intersect" && Array.isArray(node.list)) {
+    const merged: Rec = {};
     for (const branchRef of node.list) {
-      const branch = resolveRef(branchRef, env, new Set(visited))
-      if (!branch) continue
-      Object.assign(merged, collectObjectDict(branch, env, new Set(visited)))
+      const branch = resolveRef(branchRef, env, new Set(visited));
+      if (!branch) continue;
+      Object.assign(merged, collectObjectDict(branch, env, new Set(visited)));
     }
-    return merged
+    return merged;
   }
-  if ((rawType === 'transform' || rawType === 'lazy') && node.inner !== undefined) {
-    const inner = resolveRef(node.inner, env, new Set(visited))
-    return inner ? collectObjectDict(inner, env, new Set(visited)) : {}
+  if (
+    (rawType === "transform" || rawType === "lazy") &&
+    node.inner !== undefined
+  ) {
+    const inner = resolveRef(node.inner, env, new Set(visited));
+    return inner ? collectObjectDict(inner, env, new Set(visited)) : {};
   }
-  if (isRec(node.dict)) return node.dict
-  if (isRec(node.properties)) return node.properties
-  return {}
+  if (isRec(node.dict)) return node.dict;
+  if (isRec(node.properties)) return node.properties;
+  return {};
 }
 
 function isNullishConst(node: Rec): boolean {
-  return node.type === 'const' && (node.value === null || node.value === undefined)
+  return (
+    node.type === "const" && (node.value === null || node.value === undefined)
+  );
 }
 
 function schemasteryToField(
@@ -184,297 +302,447 @@ function schemasteryToField(
   visited: Set<string>,
   inheritedMeta: Rec = {},
 ): SchemaFieldDescriptor | null {
-  const node = resolveRef(rawNode, env, visited)
-  if (!node) return null
-  const meta = mergeSchemaMeta(inheritedMeta, isRec(node.meta) ? node.meta : {})
-  const fullPath = prefix ? `${prefix}.${key}` : key
-  const rawType = str(node.type) ?? (isRec(node.dict) || isRec(node.properties) ? 'object' : 'string')
-  const isSecret = secretKeys.has(fullPath) || meta.role === 'secret' || meta.secret === true
-  const label = extractLocalizedText(meta.title) ?? key
-  const description = extractLocalizedText(meta.description)
-  const base = { key, label, description, defaultValue: meta.default, required: meta.required === true ? true : undefined }
+  const node = resolveRef(rawNode, env, visited);
+  if (!node) return null;
+  const meta = mergeSchemaMeta(
+    inheritedMeta,
+    isRec(node.meta) ? node.meta : {},
+  );
+  const fullPath = prefix ? `${prefix}.${key}` : key;
+  const rawType =
+    str(node.type) ??
+    (isRec(node.dict) || isRec(node.properties) ? "object" : "string");
+  const isSecret =
+    secretKeys.has(fullPath) || meta.role === "secret" || meta.secret === true;
+  const label = extractLocalizedText(meta.title) ?? key;
+  const description = extractLocalizedText(meta.description);
+  const base = {
+    key,
+    label,
+    description,
+    defaultValue: meta.default,
+    required: meta.required === true ? true : undefined,
+  };
 
-  if (isSecret) return { ...base, type: 'secret' }
+  if (isSecret) return { ...base, type: "secret" };
 
-  if ((rawType === 'transform' || rawType === 'lazy') && node.inner !== undefined) {
-    return schemasteryToField(key, node.inner, env, secretKeys, prefix, new Set(visited), meta)
+  if (
+    (rawType === "transform" || rawType === "lazy") &&
+    node.inner !== undefined
+  ) {
+    return schemasteryToField(
+      key,
+      node.inner,
+      env,
+      secretKeys,
+      prefix,
+      new Set(visited),
+      meta,
+    );
   }
 
-  if (rawType === 'boolean') return { ...base, type: 'boolean' }
+  if (rawType === "boolean") return { ...base, type: "boolean" };
 
-  if (rawType === 'number' || rawType === 'natural' || rawType === 'integer' || rawType === 'percent') {
-    const min = num(meta.min) ?? (rawType === 'natural' || rawType === 'percent' ? 0 : undefined)
-    const max = num(meta.max) ?? (rawType === 'percent' ? 1 : undefined)
-    const step = num(meta.step) ?? (rawType === 'natural' || rawType === 'integer' ? 1 : rawType === 'percent' ? 0.01 : undefined)
-    return { ...base, type: 'number', min, max, step }
+  if (
+    rawType === "number" ||
+    rawType === "natural" ||
+    rawType === "integer" ||
+    rawType === "percent"
+  ) {
+    const min =
+      num(meta.min) ??
+      (rawType === "natural" || rawType === "percent" ? 0 : undefined);
+    const max = num(meta.max) ?? (rawType === "percent" ? 1 : undefined);
+    const step =
+      num(meta.step) ??
+      (rawType === "natural" || rawType === "integer"
+        ? 1
+        : rawType === "percent"
+          ? 0.01
+          : undefined);
+    return { ...base, type: "number", min, max, step };
   }
 
-  if (rawType === 'union' && Array.isArray(node.list)) {
+  if (rawType === "union" && Array.isArray(node.list)) {
     const branches = node.list
       .map((item) => resolveRef(item, env, new Set(visited)))
-      .filter((item): item is Rec => item !== null)
-    const nonNull = branches.filter((b) => !isNullishConst(b))
+      .filter((item): item is Rec => item !== null);
+    const nonNull = branches.filter((b) => !isNullishConst(b));
     const constOptions: SchemaSelectOption[] = nonNull
-      .filter((b) => b.type === 'const' && (typeof b.value === 'string' || typeof b.value === 'number'))
+      .filter(
+        (b) =>
+          b.type === "const" &&
+          (typeof b.value === "string" || typeof b.value === "number"),
+      )
       .map((b) => ({
         value: String(b.value),
-        label: extractLocalizedText(isRec(b.meta) ? b.meta.description : undefined) ?? String(b.value),
-      }))
+        label:
+          extractLocalizedText(
+            isRec(b.meta) ? b.meta.description : undefined,
+          ) ?? String(b.value),
+      }));
     if (constOptions.length > 0 && constOptions.length === nonNull.length) {
-      return { ...base, type: 'select', options: constOptions }
+      return { ...base, type: "select", options: constOptions };
     }
     if (nonNull.length === 1) {
-      return schemasteryToField(key, nonNull[0], env, secretKeys, prefix, new Set(visited), meta)
+      return schemasteryToField(
+        key,
+        nonNull[0],
+        env,
+        secretKeys,
+        prefix,
+        new Set(visited),
+        meta,
+      );
     }
     if (constOptions.length > 0) {
-      return { ...base, type: 'select', options: constOptions }
+      return { ...base, type: "select", options: constOptions };
     }
   }
 
-  if (rawType === 'intersect' && Array.isArray(node.list)) {
-    const mergedDict = collectObjectDict(node, env, new Set(visited))
+  if (rawType === "intersect" && Array.isArray(node.list)) {
+    const mergedDict = collectObjectDict(node, env, new Set(visited));
     const fields = Object.entries(mergedDict)
-      .map(([k, v]) => schemasteryToField(k, v, env, secretKeys, fullPath, new Set(visited)))
-      .filter((f): f is SchemaFieldDescriptor => f !== null)
-    return { ...base, type: 'object', fields }
+      .map(([k, v]) =>
+        schemasteryToField(k, v, env, secretKeys, fullPath, new Set(visited)),
+      )
+      .filter((f): f is SchemaFieldDescriptor => f !== null);
+    return { ...base, type: "object", fields };
   }
 
-  if (rawType === 'array') {
-    const inner = resolveRef(node.inner, env, new Set(visited))
-    const innerType = inner ? str(inner.type) : undefined
-    const isNumItem = innerType === 'number' || innerType === 'natural' || innerType === 'integer' || innerType === 'percent'
-    return { ...base, type: 'array', itemType: isNumItem ? 'number' : 'string' }
+  if (rawType === "array") {
+    const inner = resolveRef(node.inner, env, new Set(visited));
+    const innerType = inner ? str(inner.type) : undefined;
+    const isNumItem =
+      innerType === "number" ||
+      innerType === "natural" ||
+      innerType === "integer" ||
+      innerType === "percent";
+    return {
+      ...base,
+      type: "array",
+      itemType: isNumItem ? "number" : "string",
+    };
   }
 
-  if (rawType === 'dict') {
-    return { ...base, type: 'object' }
+  if (rawType === "dict") {
+    return { ...base, type: "object" };
   }
 
-  if (rawType === 'object' && (isRec(node.dict) || isRec(node.properties))) {
-    const dict = isRec(node.dict) ? node.dict : (node.properties as Rec)
+  if (rawType === "object" && (isRec(node.dict) || isRec(node.properties))) {
+    const dict = isRec(node.dict) ? node.dict : (node.properties as Rec);
     const fields = Object.entries(dict)
-      .map(([k, v]) => schemasteryToField(k, v, env, secretKeys, fullPath, new Set(visited)))
-      .filter((f): f is SchemaFieldDescriptor => f !== null)
-    return { ...base, type: 'object', fields }
+      .map(([k, v]) =>
+        schemasteryToField(k, v, env, secretKeys, fullPath, new Set(visited)),
+      )
+      .filter((f): f is SchemaFieldDescriptor => f !== null);
+    return { ...base, type: "object", fields };
   }
 
-  return { ...base, type: 'string' }
+  return { ...base, type: "string" };
 }
 
 const EXCLUDED_NAMESPACES = new Set([
-  'locale',
-  'agent-default-model',
-  'permission',
-  'agent-preset-registry',
-])
+  "locale",
+  "agent-default-model",
+  "permission",
+  "agent-preset-registry",
+]);
 
-const HOST_NAMESPACE_META: Readonly<Record<string, { readonly title: string; readonly description: string }>> = {
-  'mcp-manager': { title: 'MCP 工具服务', description: '配置当前节点挂载的外部 MCP 工具服务器' },
-  'bash-sandbox': { title: '命令执行沙箱', description: '限制 Agent 执行终端命令的超时与输出上限' },
-  'pwsh-sandbox': { title: 'PowerShell 沙箱', description: '限制 Windows PowerShell 命令执行的超时与输出上限' },
-  'agent-loop': { title: '运行轮次与限制', description: '控制单轮对话的最大步数与运行策略' },
-  subagent: { title: '子智能体', description: '限制并发子任务数量与嵌套层级' },
-  'subagent-model-selection-settings': { title: '子智能体模型选择', description: '配置子任务默认使用的模型与切换策略' },
-  web: { title: '联网搜索与抓取', description: '配置默认网页搜索与正文抓取服务' },
-  'web-deepseek-api': { title: '网页抓取服务 (DeepSeek)', description: '配置 DeepSeek 网页正文抓取接口参数' },
-  'web-search-deepseek': { title: '联网搜索服务 (DeepSeek)', description: '配置 DeepSeek 网页搜索接口与结果上限' },
-  'session-log-deepseek': { title: '会话日志归档', description: '控制当前节点历史会话日志的记录与保留策略' },
-}
+const HOST_NAMESPACE_META: Readonly<
+  Record<string, { readonly title: string; readonly description: string }>
+> = {
+  "mcp-manager": {
+    title: "MCP 工具服务",
+    description: "配置当前节点挂载的外部 MCP 工具服务器",
+  },
+  "bash-sandbox": {
+    title: "命令执行沙箱",
+    description: "限制 Agent 执行终端命令的超时与输出上限",
+  },
+  "pwsh-sandbox": {
+    title: "PowerShell 沙箱",
+    description: "限制 Windows PowerShell 命令执行的超时与输出上限",
+  },
+  "agent-loop": {
+    title: "运行轮次与限制",
+    description: "控制单轮对话的最大步数与运行策略",
+  },
+  subagent: { title: "子智能体", description: "限制并发子任务数量与嵌套层级" },
+  "subagent-model-selection-settings": {
+    title: "子智能体模型选择",
+    description: "配置子任务默认使用的模型与切换策略",
+  },
+  web: {
+    title: "联网搜索与抓取",
+    description: "配置默认网页搜索与正文抓取服务",
+  },
+  "web-deepseek-api": {
+    title: "网页抓取服务 (DeepSeek)",
+    description: "配置 DeepSeek 网页正文抓取接口参数",
+  },
+  "web-search-deepseek": {
+    title: "联网搜索服务 (DeepSeek)",
+    description: "配置 DeepSeek 网页搜索接口与结果上限",
+  },
+  "session-log-deepseek": {
+    title: "会话日志归档",
+    description: "控制当前节点历史会话日志的记录与保留策略",
+  },
+};
 
 function isExcludedNamespace(ns: string, view: Rec, schemaMeta: Rec): boolean {
-  if (view.autoGenerate === false || schemaMeta.autoGenerate === false) return true
-  if (isRec(view.meta) && view.meta.autoGenerate === false) return true
-  if (EXCLUDED_NAMESPACES.has(ns)) return true
-  return ns.startsWith('ui-') || ns.startsWith('llm-')
+  if (view.autoGenerate === false || schemaMeta.autoGenerate === false)
+    return true;
+  if (isRec(view.meta) && view.meta.autoGenerate === false) return true;
+  if (EXCLUDED_NAMESPACES.has(ns)) return true;
+  return ns.startsWith("ui-") || ns.startsWith("llm-");
 }
 
-export function normalizeSettingsDescribe(raw: unknown): SettingsNamespaceSchema[] {
-  const list = isRec(raw) && Array.isArray(raw.namespaces) ? raw.namespaces : Array.isArray(raw) ? raw : []
-  const writable = isRec(raw) && typeof raw.writable === 'boolean' ? raw.writable : undefined
-  const out: SettingsNamespaceSchema[] = []
+export function normalizeSettingsDescribe(
+  raw: unknown,
+): SettingsNamespaceSchema[] {
+  const list =
+    isRec(raw) && Array.isArray(raw.namespaces)
+      ? raw.namespaces
+      : Array.isArray(raw)
+        ? raw
+        : [];
+  const writable =
+    isRec(raw) && typeof raw.writable === "boolean" ? raw.writable : undefined;
+  const out: SettingsNamespaceSchema[] = [];
   for (const view of list) {
-    if (!isRec(view)) continue
-    const ns = str(view.ns) ?? str(view.namespace)
-    if (!ns) continue
-    const rawSchema = isRec(view.schema) ? view.schema : {}
-    const isEnvelope = (typeof rawSchema.uid === 'number' || typeof rawSchema.uid === 'string') && isRec(rawSchema.refs)
-    const env: SchemasteryEnv = { refs: isEnvelope ? (rawSchema.refs as Rec) : null }
-    const rootVisited = new Set<string>()
-    const rootNode = isEnvelope ? resolveRef(rawSchema.uid, env, rootVisited) ?? {} : rawSchema
-    const meta = isRec(rootNode.meta) ? rootNode.meta : {}
-    if (isExcludedNamespace(ns, view, meta)) continue
-    const secretKeys = new Set<string>()
-    const secretStates: Record<string, boolean> = {}
+    if (!isRec(view)) continue;
+    const ns = str(view.ns) ?? str(view.namespace);
+    if (!ns) continue;
+    const rawSchema = isRec(view.schema) ? view.schema : {};
+    const isEnvelope =
+      (typeof rawSchema.uid === "number" ||
+        typeof rawSchema.uid === "string") &&
+      isRec(rawSchema.refs);
+    const env: SchemasteryEnv = {
+      refs: isEnvelope ? (rawSchema.refs as Rec) : null,
+    };
+    const rootVisited = new Set<string>();
+    const rootNode = isEnvelope
+      ? (resolveRef(rawSchema.uid, env, rootVisited) ?? {})
+      : rawSchema;
+    const meta = isRec(rootNode.meta) ? rootNode.meta : {};
+    if (isExcludedNamespace(ns, view, meta)) continue;
+    const secretKeys = new Set<string>();
+    const secretStates: Record<string, boolean> = {};
     if (Array.isArray(view.secrets)) {
       for (const s of view.secrets) {
         if (isRec(s) && Array.isArray(s.path)) {
-          const keyPath = s.path.map(String).join('.')
-          secretKeys.add(keyPath)
-          secretStates[keyPath] = s.set === true
+          const keyPath = s.path.map(String).join(".");
+          secretKeys.add(keyPath);
+          secretStates[keyPath] = s.set === true;
         }
       }
     }
-    const dict = collectObjectDict(rootNode, env, new Set(rootVisited))
+    const dict = collectObjectDict(rootNode, env, new Set(rootVisited));
     const fields = Object.entries(dict)
-      .map(([k, v]) => schemasteryToField(k, v, env, secretKeys, '', new Set(rootVisited)))
-      .filter((f): f is SchemaFieldDescriptor => f !== null)
-    const mapped = HOST_NAMESPACE_META[ns]
-    const revision = num(view.revision)
+      .map(([k, v]) =>
+        schemasteryToField(k, v, env, secretKeys, "", new Set(rootVisited)),
+      )
+      .filter((f): f is SchemaFieldDescriptor => f !== null);
+    const mapped = HOST_NAMESPACE_META[ns];
+    const revision = num(view.revision);
     out.push({
       namespace: ns,
       title: mapped?.title ?? extractLocalizedText(meta.title) ?? ns,
-      description: mapped?.description ?? extractLocalizedText(meta.description) ?? '',
+      description:
+        mapped?.description ?? extractLocalizedText(meta.description) ?? "",
       fields,
       values: isRec(view.value) ? { ...view.value } : {},
       ...(revision !== undefined ? { revision } : {}),
       ...(writable !== undefined ? { writable } : {}),
       ...(Object.keys(secretStates).length > 0 ? { secretStates } : {}),
-    })
+    });
   }
-  return out
+  return out;
 }
 
 export function normalizeWorkspaceFiles(raw: unknown): WorkspaceFileNode[] {
-  if (Array.isArray(raw)) return raw as WorkspaceFileNode[]
-  if (!isRec(raw) || !Array.isArray(raw.entries)) return []
-  const basePath = typeof raw.path === 'string' ? raw.path.replace(/^\/+|\/+$/g, '') : ''
-  const out: WorkspaceFileNode[] = []
+  if (Array.isArray(raw)) return raw as WorkspaceFileNode[];
+  if (!isRec(raw) || !Array.isArray(raw.entries)) return [];
+  const basePath =
+    typeof raw.path === "string" ? raw.path.replace(/^\/+|\/+$/g, "") : "";
+  const out: WorkspaceFileNode[] = [];
   for (const entry of raw.entries) {
-    if (!isRec(entry)) continue
-    const name = str(entry.name)
-    if (!name) continue
-    const entryType = str(entry.type)
-    if (entryType !== 'directory' && entryType !== 'file') continue
-    const path = basePath ? `${basePath}/${name}` : name
-    out.push({ path, name, kind: entryType === 'directory' ? 'dir' : 'file' })
+    if (!isRec(entry)) continue;
+    const name = str(entry.name);
+    if (!name) continue;
+    const entryType = str(entry.type);
+    if (entryType !== "directory" && entryType !== "file") continue;
+    const path = basePath ? `${basePath}/${name}` : name;
+    out.push({ path, name, kind: entryType === "directory" ? "dir" : "file" });
   }
   out.sort((a, b) => {
-    if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1
-    return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
-  })
-  return out
+    if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1;
+    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  });
+  return out;
 }
 
 export function normalizeWorkspaceFileText(raw: unknown): string | null {
-  if (typeof raw === 'string') return raw
-  if (isRec(raw) && typeof raw.text === 'string') return raw.text
-  return null
+  if (typeof raw === "string") return raw;
+  if (isRec(raw) && typeof raw.text === "string") return raw.text;
+  return null;
 }
 
-function normalizeDiffLines(rawLines: unknown, oldStart: number, newStart: number): DiffLine[] {
-  if (!Array.isArray(rawLines)) return []
-  const lines: DiffLine[] = []
-  let oldCursor = oldStart
-  let newCursor = newStart
+function normalizeDiffLines(
+  rawLines: unknown,
+  oldStart: number,
+  newStart: number,
+): DiffLine[] {
+  if (!Array.isArray(rawLines)) return [];
+  const lines: DiffLine[] = [];
+  let oldCursor = oldStart;
+  let newCursor = newStart;
   for (const item of rawLines) {
-    if (typeof item === 'string') {
-      if (item.startsWith('+')) {
-        lines.push({ type: 'add', newLine: newCursor, content: item.slice(1) })
-        newCursor += 1
-      } else if (item.startsWith('-')) {
-        lines.push({ type: 'del', oldLine: oldCursor, content: item.slice(1) })
-        oldCursor += 1
-      } else if (item.startsWith(' ')) {
-        lines.push({ type: 'context', oldLine: oldCursor, newLine: newCursor, content: item.slice(1) })
-        oldCursor += 1
-        newCursor += 1
-      } else if (item === '') {
-        lines.push({ type: 'context', oldLine: oldCursor, newLine: newCursor, content: '' })
-        oldCursor += 1
-        newCursor += 1
-      } else if (item.startsWith('\\')) {
-        continue
+    if (typeof item === "string") {
+      if (item.startsWith("+")) {
+        lines.push({ type: "add", newLine: newCursor, content: item.slice(1) });
+        newCursor += 1;
+      } else if (item.startsWith("-")) {
+        lines.push({ type: "del", oldLine: oldCursor, content: item.slice(1) });
+        oldCursor += 1;
+      } else if (item.startsWith(" ")) {
+        lines.push({
+          type: "context",
+          oldLine: oldCursor,
+          newLine: newCursor,
+          content: item.slice(1),
+        });
+        oldCursor += 1;
+        newCursor += 1;
+      } else if (item === "") {
+        lines.push({
+          type: "context",
+          oldLine: oldCursor,
+          newLine: newCursor,
+          content: "",
+        });
+        oldCursor += 1;
+        newCursor += 1;
+      } else if (item.startsWith("\\")) {
+        continue;
       } else {
-        lines.push({ type: 'context', oldLine: oldCursor, newLine: newCursor, content: item })
-        oldCursor += 1
-        newCursor += 1
+        lines.push({
+          type: "context",
+          oldLine: oldCursor,
+          newLine: newCursor,
+          content: item,
+        });
+        oldCursor += 1;
+        newCursor += 1;
       }
-      continue
+      continue;
     }
-    if (!isRec(item)) continue
-    const rawType = item.type
-    if (rawType !== 'add' && rawType !== 'del' && rawType !== 'context') continue
-    const content = typeof item.content === 'string' ? item.content : ''
-    if (rawType === 'add') {
-      const newLine = num(item.newLine) ?? newCursor
-      newCursor = newLine + 1
-      lines.push({ type: 'add', newLine, content })
-    } else if (rawType === 'del') {
-      const oldLine = num(item.oldLine) ?? oldCursor
-      oldCursor = oldLine + 1
-      lines.push({ type: 'del', oldLine, content })
+    if (!isRec(item)) continue;
+    const rawType = item.type;
+    if (rawType !== "add" && rawType !== "del" && rawType !== "context")
+      continue;
+    const content = typeof item.content === "string" ? item.content : "";
+    if (rawType === "add") {
+      const newLine = num(item.newLine) ?? newCursor;
+      newCursor = newLine + 1;
+      lines.push({ type: "add", newLine, content });
+    } else if (rawType === "del") {
+      const oldLine = num(item.oldLine) ?? oldCursor;
+      oldCursor = oldLine + 1;
+      lines.push({ type: "del", oldLine, content });
     } else {
-      const oldLine = num(item.oldLine) ?? oldCursor
-      const newLine = num(item.newLine) ?? newCursor
-      oldCursor = oldLine + 1
-      newCursor = newLine + 1
-      lines.push({ type: 'context', oldLine, newLine, content })
+      const oldLine = num(item.oldLine) ?? oldCursor;
+      const newLine = num(item.newLine) ?? newCursor;
+      oldCursor = oldLine + 1;
+      newCursor = newLine + 1;
+      lines.push({ type: "context", oldLine, newLine, content });
     }
   }
-  return lines
+  return lines;
 }
 
 function normalizeDiffHunks(rawHunks: unknown): DiffHunk[] {
-  if (!Array.isArray(rawHunks)) return []
-  const hunks: DiffHunk[] = []
+  if (!Array.isArray(rawHunks)) return [];
+  const hunks: DiffHunk[] = [];
   for (const rawHunk of rawHunks) {
-    if (!isRec(rawHunk)) continue
-    const oldStart = num(rawHunk.oldStart) ?? 0
-    const oldLines = num(rawHunk.oldLines) ?? 0
-    const newStart = num(rawHunk.newStart) ?? 0
-    const newLines = num(rawHunk.newLines) ?? 0
-    const header = str(rawHunk.header) ?? `@@ -${oldStart},${oldLines} +${newStart},${newLines} @@`
-    const lines = normalizeDiffLines(rawHunk.lines, oldStart, newStart)
-    hunks.push({ header, oldStart, oldLines, newStart, newLines, lines })
+    if (!isRec(rawHunk)) continue;
+    const oldStart = num(rawHunk.oldStart) ?? 0;
+    const oldLines = num(rawHunk.oldLines) ?? 0;
+    const newStart = num(rawHunk.newStart) ?? 0;
+    const newLines = num(rawHunk.newLines) ?? 0;
+    const header =
+      str(rawHunk.header) ??
+      `@@ -${oldStart},${oldLines} +${newStart},${newLines} @@`;
+    const lines = normalizeDiffLines(rawHunk.lines, oldStart, newStart);
+    hunks.push({ header, oldStart, oldLines, newStart, newLines, lines });
   }
-  return hunks
+  return hunks;
 }
 
 function normalizeDiffFileEntry(raw: unknown): DiffFileEntry | null {
-  if (!isRec(raw)) return null
-  const path = str(raw.path) ?? str(raw.display)
-  if (!path) return null
-  const oldPath = str(raw.oldPath)
-  const diffObj = isRec(raw.diff) ? raw.diff : null
-  const rawKind = str(raw.kind) ?? (diffObj ? str(diffObj.kind) : undefined)
-  const kind: DiffFileEntry['kind'] =
-    rawKind === 'text' || rawKind === 'binary' || rawKind === 'oversized' ? rawKind : undefined
+  if (!isRec(raw)) return null;
+  const path = str(raw.path) ?? str(raw.display);
+  if (!path) return null;
+  const oldPath = str(raw.oldPath);
+  const diffObj = isRec(raw.diff) ? raw.diff : null;
+  const rawKind = str(raw.kind) ?? (diffObj ? str(diffObj.kind) : undefined);
+  const kind: DiffFileEntry["kind"] =
+    rawKind === "text" || rawKind === "binary" || rawKind === "oversized"
+      ? rawKind
+      : undefined;
   const coarse =
-    typeof raw.coarse === 'boolean'
+    typeof raw.coarse === "boolean"
       ? raw.coarse
-      : diffObj && typeof diffObj.coarse === 'boolean'
+      : diffObj && typeof diffObj.coarse === "boolean"
         ? diffObj.coarse
-        : undefined
-  const fileIndex = num(raw.fileIndex)
-  const hunks = normalizeDiffHunks(Array.isArray(raw.hunks) ? raw.hunks : diffObj?.hunks)
+        : undefined;
+  const fileIndex = num(raw.fileIndex);
+  const hunks = normalizeDiffHunks(
+    Array.isArray(raw.hunks) ? raw.hunks : diffObj?.hunks,
+  );
   const hunksLoaded =
-    typeof raw.hunksLoaded === 'boolean'
+    typeof raw.hunksLoaded === "boolean"
       ? raw.hunksLoaded
-      : (diffObj !== null || hunks.length > 0 || kind === 'binary' || kind === 'oversized')
-  let hunkAdded = 0
-  let hunkRemoved = 0
+      : diffObj !== null ||
+        hunks.length > 0 ||
+        kind === "binary" ||
+        kind === "oversized";
+  let hunkAdded = 0;
+  let hunkRemoved = 0;
   for (const h of hunks) {
     for (const l of h.lines) {
-      if (l.type === 'add') hunkAdded += 1
-      else if (l.type === 'del') hunkRemoved += 1
+      if (l.type === "add") hunkAdded += 1;
+      else if (l.type === "del") hunkRemoved += 1;
     }
   }
-  const added = num(raw.added) ?? hunkAdded
-  const removed = num(raw.removed) ?? num(raw.deleted) ?? hunkRemoved
-  const rawStatus = str(raw.status)
-  let status: DiffFileEntry['status']
-  if (rawStatus === 'modified' || rawStatus === 'added' || rawStatus === 'deleted' || rawStatus === 'renamed') {
-    status = rawStatus
-  } else if (diffObj && ('before' in diffObj || 'after' in diffObj)) {
-    status = !diffObj.before ? 'added' : !diffObj.after ? 'deleted' : 'modified'
-  } else if ('before' in raw || 'after' in raw) {
-    status = !raw.before ? 'added' : !raw.after ? 'deleted' : 'modified'
+  const added = num(raw.added) ?? hunkAdded;
+  const removed = num(raw.removed) ?? num(raw.deleted) ?? hunkRemoved;
+  const rawStatus = str(raw.status);
+  let status: DiffFileEntry["status"];
+  if (
+    rawStatus === "modified" ||
+    rawStatus === "added" ||
+    rawStatus === "deleted" ||
+    rawStatus === "renamed"
+  ) {
+    status = rawStatus;
+  } else if (diffObj && ("before" in diffObj || "after" in diffObj)) {
+    status = !diffObj.before
+      ? "added"
+      : !diffObj.after
+        ? "deleted"
+        : "modified";
+  } else if ("before" in raw || "after" in raw) {
+    status = !raw.before ? "added" : !raw.after ? "deleted" : "modified";
   } else if (oldPath && oldPath !== path) {
-    status = 'renamed'
+    status = "renamed";
   } else if (added > 0 && removed === 0 && raw.isNew === true) {
-    status = 'added'
+    status = "added";
   } else {
-    status = 'modified'
+    status = "modified";
   }
   return {
     path,
@@ -487,40 +755,45 @@ function normalizeDiffFileEntry(raw: unknown): DiffFileEntry | null {
     ...(fileIndex !== undefined ? { fileIndex } : {}),
     hunksLoaded,
     hunks,
-  }
+  };
 }
 
 export function normalizeWorkspaceDiff(raw: unknown): WorkspaceDiffResult {
   if (Array.isArray(raw)) {
-    const files: DiffFileEntry[] = []
+    const files: DiffFileEntry[] = [];
     for (const item of raw) {
-      const normalized = normalizeDiffFileEntry(item)
-      if (normalized) files.push(normalized)
+      const normalized = normalizeDiffFileEntry(item);
+      if (normalized) files.push(normalized);
     }
-    return { scope: 'working-tree', isGitRepo: true, files }
+    return { scope: "working-tree", isGitRepo: true, files };
   }
   if (!isRec(raw)) {
-    return { scope: 'working-tree', files: [] }
+    return { scope: "working-tree", files: [] };
   }
   const scope: WorkspaceDiffScope =
-    raw.scope === 'turn'
-      ? 'turn'
-      : raw.scope === 'working-tree'
-        ? 'working-tree'
-        : num(raw.turn) !== undefined || num(raw.turnSeq) !== undefined || typeof raw.expired === 'boolean'
-          ? 'turn'
-          : 'working-tree'
-  const baseSha = str(raw.baseSha)
-  const turn = num(raw.turn)
-  const turnSeq = num(raw.turnSeq) ?? (scope === 'turn' ? num(raw.seq) : undefined)
-  const isGitRepo = typeof raw.isGitRepo === 'boolean' ? raw.isGitRepo : undefined
-  const expired = typeof raw.expired === 'boolean' ? raw.expired : undefined
-  const truncated = typeof raw.truncated === 'boolean' ? raw.truncated : undefined
-  const files: DiffFileEntry[] = []
+    raw.scope === "turn"
+      ? "turn"
+      : raw.scope === "working-tree"
+        ? "working-tree"
+        : num(raw.turn) !== undefined ||
+            num(raw.turnSeq) !== undefined ||
+            typeof raw.expired === "boolean"
+          ? "turn"
+          : "working-tree";
+  const baseSha = str(raw.baseSha);
+  const turn = num(raw.turn);
+  const turnSeq =
+    num(raw.turnSeq) ?? (scope === "turn" ? num(raw.seq) : undefined);
+  const isGitRepo =
+    typeof raw.isGitRepo === "boolean" ? raw.isGitRepo : undefined;
+  const expired = typeof raw.expired === "boolean" ? raw.expired : undefined;
+  const truncated =
+    typeof raw.truncated === "boolean" ? raw.truncated : undefined;
+  const files: DiffFileEntry[] = [];
   if (Array.isArray(raw.files)) {
     for (const item of raw.files) {
-      const normalized = normalizeDiffFileEntry(item)
-      if (normalized) files.push(normalized)
+      const normalized = normalizeDiffFileEntry(item);
+      if (normalized) files.push(normalized);
     }
   }
   return {
@@ -532,25 +805,38 @@ export function normalizeWorkspaceDiff(raw: unknown): WorkspaceDiffResult {
     ...(expired !== undefined ? { expired } : {}),
     ...(truncated !== undefined ? { truncated } : {}),
     files,
-  }
+  };
 }
 
 export function normalizeMcpStatus(raw: unknown): McpServerSummary[] {
-  const rows = Array.isArray(raw) ? raw : isRec(raw) && Array.isArray(raw.servers) ? raw.servers : []
-  const out: McpServerSummary[] = []
+  const rows = Array.isArray(raw)
+    ? raw
+    : isRec(raw) && Array.isArray(raw.servers)
+      ? raw.servers
+      : [];
+  const out: McpServerSummary[] = [];
   for (const row of rows) {
-    if (!isRec(row)) continue
-    const name = str(row.name)
-    if (!name) continue
-    const stObj = isRec(row.status) ? row.status : {}
-    const rawState = str(row.status) ?? str(stObj.state) ?? 'stopped'
-    const status: McpServerSummary['status'] =
-      rawState === 'connected' || rawState === 'ready' ? 'connected'
-        : rawState === 'connecting' || rawState === 'reconnecting' || rawState === 'starting' ? 'connecting'
-          : rawState === 'failed' || rawState === 'error' ? 'error' : 'stopped'
-    const toolsCount = num(row.toolsCount) ?? num(stObj.toolsCount) ?? (Array.isArray(stObj.tools) ? stObj.tools.length : undefined)
-    const error = str(stObj.lastError) ?? str(stObj.error) ?? str(row.error)
-    out.push({ name, status, toolsCount, error })
+    if (!isRec(row)) continue;
+    const name = str(row.name);
+    if (!name) continue;
+    const stObj = isRec(row.status) ? row.status : {};
+    const rawState = str(row.status) ?? str(stObj.state) ?? "stopped";
+    const status: McpServerSummary["status"] =
+      rawState === "connected" || rawState === "ready"
+        ? "connected"
+        : rawState === "connecting" ||
+            rawState === "reconnecting" ||
+            rawState === "starting"
+          ? "connecting"
+          : rawState === "failed" || rawState === "error"
+            ? "error"
+            : "stopped";
+    const toolsCount =
+      num(row.toolsCount) ??
+      num(stObj.toolsCount) ??
+      (Array.isArray(stObj.tools) ? stObj.tools.length : undefined);
+    const error = str(stObj.lastError) ?? str(stObj.error) ?? str(row.error);
+    out.push({ name, status, toolsCount, error });
   }
-  return out
+  return out;
 }

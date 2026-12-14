@@ -2,18 +2,16 @@ import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
-  Copy,
   Folder,
-  FolderOpen,
   GitBranch,
   HelpCircle,
+  Laptop,
   Layers,
   Moon,
   RefreshCw,
   Settings,
   Sun,
 } from "lucide-react";
-import { writeClipboardText } from "../bridge/snapshot-utils";
 import { useRegisterOverlay } from "../keyboard/context";
 import type {
   HostNode,
@@ -27,6 +25,7 @@ export interface GlobalStatusBarProps {
   hosts: readonly HostNode[];
   activeHost: HostNode | null;
   activeSession: SessionItem | null;
+  inspectorFull?: boolean;
   mcpServers?: readonly McpServerSummary[];
   zoomFactor: number;
   theme: ThemeMode;
@@ -42,7 +41,7 @@ export interface GlobalStatusBarProps {
   onOpenShortcuts: () => void;
 }
 
-type PopoverSlot = "host" | "workspace" | "mcp" | "theme";
+type PopoverSlot = "host" | "mcp" | "theme";
 
 const THEME_OPTIONS: readonly [ThemePreference, string][] = [
   ["light", "浅色"],
@@ -57,6 +56,7 @@ export function GlobalStatusBar({
   hosts,
   activeHost,
   activeSession,
+  inspectorFull = false,
   mcpServers,
   zoomFactor,
   theme,
@@ -73,9 +73,7 @@ export function GlobalStatusBar({
 }: GlobalStatusBarProps) {
   const [openSlot, setOpenSlot] = useState<PopoverSlot | null>(null);
   useRegisterOverlay(openSlot !== null);
-  const [copiedPath, setCopiedPath] = useState(false);
   const barRef = useRef<HTMLElement | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!openSlot) return;
@@ -99,24 +97,6 @@ export function GlobalStatusBar({
     };
   }, [openSlot]);
 
-  useEffect(
-    () => () => {
-      if (copyTimerRef.current !== null)
-        window.clearTimeout(copyTimerRef.current);
-    },
-    [],
-  );
-
-  useEffect(() => {
-    if (openSlot !== "workspace") {
-      setCopiedPath(false);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
-    }
-  }, [openSlot, activeSession?.cwd]);
-
   const toggle = (slot: PopoverSlot) =>
     setOpenSlot((cur) => (cur === slot ? null : slot));
   const visibleHosts = hosts.filter((h) => h.lifecycle !== "hidden");
@@ -130,49 +110,18 @@ export function GlobalStatusBar({
       ? "sb-host-offline"
       : "sb-host-degraded"
     : "";
+  const isRemoteHealthy = Boolean(
+    !alertHost && visibleHosts.length > 1 && activeHost && !activeHost.isLocal,
+  );
+  const isQuietLocal = !alertHost && !isRemoteHealthy;
+  const hostTooltip = alertHost
+    ? `${alertHost.name} · ${alertHost.status === "offline" ? "离线" : "连接异常"}`
+    : visibleHosts.length > 1 && isQuietLocal
+      ? `${activeHost?.name ?? "本机"} · 在线（共 ${visibleHosts.length} 个节点）`
+      : `${activeHost?.name ?? "本机"} · 在线`;
 
   const branchName = activeSession?.branch?.trim() ?? "";
   const hasBranch = branchName.length > 0;
-  const cwdPath = activeSession?.cwd?.trim() ?? "";
-  const hasPath = cwdPath.length > 0;
-  const canOpenDir = Boolean(
-    activeSession && !activeSession.isRemote && hasPath,
-  );
-  const workspaceHostBadge = activeSession
-    ? activeSession.isRemote
-      ? activeSession.hostName || "远程"
-      : "本机"
-    : "";
-
-  const handleCopyPath = async () => {
-    if (!hasPath) return;
-    await writeClipboardText(cwdPath);
-    setCopiedPath(true);
-    if (copyTimerRef.current !== null)
-      window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => {
-      setCopiedPath(false);
-      copyTimerRef.current = null;
-    }, 1500);
-  };
-
-  const handleOpenDir = () => {
-    if (!canOpenDir) return;
-    try {
-      const result = (
-        window as unknown as {
-          metisDesktop?: {
-            workspaces?: { openPath?: (p: string) => Promise<unknown> };
-          };
-        }
-      ).metisDesktop?.workspaces?.openPath?.(cwdPath);
-      if (result && typeof result.catch === "function") {
-        void result.catch(() => undefined);
-      }
-    } catch {
-      // Graceful no-op outside Electron or when openPath is unavailable
-    }
-  };
 
   const mcpCount = mcpServers
     ? mcpServers.length
@@ -186,21 +135,33 @@ export function GlobalStatusBar({
         <div className="sb-anchor">
           <button
             type="button"
-            className={`sb-slot ${hostClass} ${openSlot === "host" ? "open" : ""}`}
+            className={`sb-slot ${hostClass} ${isQuietLocal ? "sb-slot-host-quiet" : ""} ${openSlot === "host" ? "open" : ""}`}
             onClick={() => toggle("host")}
             aria-expanded={openSlot === "host"}
             aria-label="节点健康状态"
+            title={hostTooltip}
           >
             {alertHost ? (
-              <AlertTriangle size={12} />
+              <>
+                <AlertTriangle size={12} />
+                <span className="sb-truncate">
+                  {alertHost.name} ·{" "}
+                  {alertHost.status === "offline" ? "离线" : "异常"}
+                </span>
+              </>
+            ) : isRemoteHealthy && activeHost ? (
+              <>
+                <span className="sb-dot online" />
+                <span className="sb-truncate sb-host-remote-name">
+                  {activeHost.name}
+                </span>
+              </>
             ) : (
-              <span className="sb-dot online" />
+              <>
+                <span className="sb-dot online" />
+                <Laptop size={12} className="sb-host-icon" />
+              </>
             )}
-            <span className="sb-truncate">
-              {alertHost
-                ? `${alertHost.name} · ${alertHost.status === "offline" ? "离线" : "连接异常"}`
-                : (activeHost?.name ?? "本机")}
-            </span>
           </button>
           {openSlot === "host" && (
             <div className="sb-popover" role="dialog" aria-label="节点列表">
@@ -255,124 +216,23 @@ export function GlobalStatusBar({
           )}
         </div>
 
-        {activeSession && (
-          <div className="sb-anchor">
-            <button
-              type="button"
-              className={`sb-slot sb-workspace-trigger ${openSlot === "workspace" ? "open" : ""}`}
-              onClick={() => toggle("workspace")}
-              aria-expanded={openSlot === "workspace"}
-              aria-label="工作区详情"
-              title={
-                hasBranch
-                  ? `${activeSession.project} · ${branchName}`
-                  : activeSession.project
-              }
-            >
-              {hasBranch ? (
-                <GitBranch size={11} className="sb-slot-lead-icon" />
-              ) : (
-                <Folder size={11} className="sb-slot-lead-icon" />
-              )}
-              <span className="sb-workspace-label">
-                <span className="sb-workspace-project">
-                  {activeSession.project}
-                </span>
-                {hasBranch && (
-                  <>
-                    <span
-                      className="sb-workspace-sep sb-shed-2"
-                      aria-hidden="true"
-                    >
-                      ·
-                    </span>
-                    <span className="sb-workspace-branch mono sb-shed-2">
-                      {branchName}
-                    </span>
-                  </>
-                )}
-              </span>
-            </button>
-            {openSlot === "workspace" && (
-              <div
-                className="sb-popover sb-popover-workspace"
-                role="dialog"
-                aria-label="工作区详情"
-              >
-                <div className="sb-pop-head">
-                  <span className="sb-pop-title">工作区</span>
-                  <span
-                    className="sb-ws-host-badge"
-                    title={activeSession.hostName || workspaceHostBadge}
-                  >
-                    {workspaceHostBadge}
-                  </span>
-                </div>
-                <div className="sb-ws-meta-list">
-                  <div className="sb-ws-field">
-                    <span className="sb-ws-label">项目</span>
-                    <span className="sb-ws-value" title={activeSession.project}>
-                      {activeSession.project}
-                    </span>
-                  </div>
-                  <div className="sb-ws-field">
-                    <span className="sb-ws-label">分支</span>
-                    {hasBranch ? (
-                      <span
-                        className="sb-ws-branch-pill mono"
-                        title={branchName}
-                      >
-                        <GitBranch size={10} className="sb-ws-branch-icon" />
-                        <span className="sb-ws-branch-text">{branchName}</span>
-                      </span>
-                    ) : (
-                      <span className="sb-ws-empty">非 Git 仓库</span>
-                    )}
-                  </div>
-                </div>
-                <div className="sb-pop-sep" />
-                <div className="sb-ws-path-section">
-                  <div className="sb-ws-path-head">
-                    <span className="sb-ws-label">路径</span>
-                    <div className="sb-ws-actions">
-                      {hasPath && (
-                        <button
-                          type="button"
-                          className={`sb-ws-action-btn ${copiedPath ? "copied" : ""}`}
-                          onClick={() => void handleCopyPath()}
-                          aria-label={copiedPath ? "已复制路径" : "复制路径"}
-                        >
-                          {copiedPath ? (
-                            <Check size={11} />
-                          ) : (
-                            <Copy size={11} />
-                          )}
-                          <span>{copiedPath ? "已复制" : "复制路径"}</span>
-                        </button>
-                      )}
-                      {canOpenDir && (
-                        <button
-                          type="button"
-                          className="sb-ws-action-btn"
-                          onClick={handleOpenDir}
-                          aria-label="打开目录"
-                        >
-                          <FolderOpen size={11} />
-                          <span>打开目录</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div
-                    className={`sb-ws-path-box mono ${hasPath ? "" : "empty"}`}
-                    data-selectable={hasPath ? "true" : undefined}
-                  >
-                    {hasPath ? cwdPath : "未设置工作路径"}
-                  </div>
-                </div>
-              </div>
+        {inspectorFull && activeSession && (
+          <span
+            className="sb-slot-readonly"
+            title={
+              hasBranch
+                ? `${activeSession.project} · ${branchName}`
+                : activeSession.project
+            }
+            data-testid="sb-readonly-workspace"
+          >
+            {hasBranch ? (
+              <GitBranch size={11} className="sb-slot-lead-icon" />
+            ) : (
+              <Folder size={11} className="sb-slot-lead-icon" />
             )}
-          </div>
+            <span className="sb-readonly-project">{activeSession.project}</span>
+          </span>
         )}
 
         {(mcpCount > 0 || jobsCount > 0) && (

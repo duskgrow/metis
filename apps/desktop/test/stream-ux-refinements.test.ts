@@ -1531,3 +1531,249 @@ test("applyToolResultToMessages falls back to regex exit code extraction only fo
   assert.equal(msgsOk[0]?.toolCalls?.[0]?.status, "done");
   assert.equal(msgsOk[0]?.toolCalls?.[0]?.exitCode, undefined);
 });
+
+test("live stream keeps tool running on assistant/message, unpacks nested tool/result, and computes durationMs", () => {
+  const state = {
+    sessions: [makeSession("s1")],
+    messagesBySession: {},
+    hosts: [],
+    mcpServersByNode: {},
+    terminals: [],
+  } as unknown as DesktopSnapshot;
+
+  // Step 1: assistant/message emits two parallel tool calls with server time=50_000
+  applyElectronStreamBatch(
+    {
+      seq: 1,
+      flushedAt: 50_010,
+      events: [
+        {
+          type: "session.event",
+          sessionId: "s1",
+          timestamp: 50_000,
+          payload: {
+            type: "event",
+            event: {
+              seq: 1,
+              time: 50_000,
+              type: "assistant/message",
+              data: {
+                message: {
+                  role: "assistant",
+                  content: [
+                    {
+                      type: "tool-call",
+                      id: "tc-1",
+                      name: "read_file",
+                      input: { path: "a.ts" },
+                    },
+                    {
+                      type: "tool-call",
+                      id: "tc-2",
+                      name: "bash",
+                      input: { command: "pnpm lint" },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+
+  const afterCall = state.messagesBySession["s1"]?.[0];
+  assert.equal(afterCall?.toolCalls?.[0]?.status, "running");
+  assert.equal(afterCall?.toolCalls?.[1]?.status, "running");
+
+  // Step 2: nested tool/result arrives for tc-2 first (error) and tc-1 second (done)
+  applyElectronStreamBatch(
+    {
+      seq: 2,
+      flushedAt: 50_900,
+      events: [
+        {
+          type: "session.event",
+          sessionId: "s1",
+          timestamp: 50_400,
+          payload: {
+            type: "event",
+            event: {
+              seq: 2,
+              time: 50_420,
+              type: "tool/result",
+              data: {
+                message: {
+                  role: "tool",
+                  source: { kind: "tool", callId: "tc-2" },
+                  content: [{ type: "text", text: "lint error on line 4" }],
+                  isError: true,
+                },
+                meta: { exit_code: 1 },
+              },
+            },
+          },
+        },
+        {
+          type: "session.event",
+          sessionId: "s1",
+          timestamp: 50_850,
+          payload: {
+            type: "event",
+            event: {
+              seq: 3,
+              time: 50_880,
+              type: "tool/result",
+              data: {
+                message: {
+                  role: "tool",
+                  toolCallId: "tc-1",
+                  content: [{ type: "text", text: "export const a = 1;" }],
+                  isError: false,
+                },
+              },
+            },
+          },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+
+  const finalMsg = state.messagesBySession["s1"]?.[0];
+  assert.equal(finalMsg?.toolCalls?.[0]?.id, "tc-1");
+  assert.equal(finalMsg?.toolCalls?.[0]?.status, "done");
+  assert.equal(finalMsg?.toolCalls?.[0]?.outputPreview, "export const a = 1;");
+  assert.equal(finalMsg?.toolCalls?.[0]?.durationMs, 880);
+
+  assert.equal(finalMsg?.toolCalls?.[1]?.id, "tc-2");
+  assert.equal(finalMsg?.toolCalls?.[1]?.status, "error");
+  assert.equal(finalMsg?.toolCalls?.[1]?.outputPreview, "lint error on line 4");
+  assert.equal(finalMsg?.toolCalls?.[1]?.exitCode, 1);
+  assert.equal(finalMsg?.toolCalls?.[1]?.durationMs, 420);
+});
+
+test("session auto-title syncs from snapshot projections/records, session/title event, and session.projections changes", () => {
+  const state = {
+    sessions: [{ ...makeSession("s1"), title: "新会话" }],
+    messagesBySession: {},
+    hosts: [],
+    mcpServersByNode: {},
+    terminals: [],
+  } as unknown as DesktopSnapshot;
+
+  // 1. Snapshot with projections.values.title
+  applyElectronStreamBatch(
+    {
+      seq: 1,
+      flushedAt: 1000,
+      events: [
+        {
+          type: "session.snapshot",
+          sessionId: "s1",
+          timestamp: 1000,
+          payload: {
+            running: false,
+            records: [],
+            projections: { values: { title: "快照投影标题" } },
+          },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.sessions[0]?.title, "快照投影标题");
+
+  // 2. Snapshot fallback to trailing session/title event in records
+  applyElectronStreamBatch(
+    {
+      seq: 2,
+      flushedAt: 2000,
+      events: [
+        {
+          type: "session.snapshot",
+          sessionId: "s1",
+          timestamp: 2000,
+          payload: {
+            running: false,
+            records: [
+              {
+                type: "event",
+                event: {
+                  seq: 1,
+                  type: "session/title",
+                  data: { title: "旧标题" },
+                },
+              },
+              {
+                type: "event",
+                event: {
+                  seq: 2,
+                  type: "session/title",
+                  data: { title: "记录末尾标题" },
+                },
+              },
+            ],
+          },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(state.sessions[0]?.title, "记录末尾标题");
+
+  // 3. Real-time session/title event
+  const c1 = applyElectronStreamBatch(
+    {
+      seq: 3,
+      flushedAt: 3000,
+      events: [
+        {
+          type: "session.event",
+          sessionId: "s1",
+          timestamp: 3000,
+          payload: {
+            type: "event",
+            event: {
+              seq: 3,
+              type: "session/title",
+              data: { title: "实时事件标题" },
+            },
+          },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(c1, true);
+  assert.equal(state.sessions[0]?.title, "实时事件标题");
+
+  // 4. Real-time session.projections changes (key === 'title')
+  const c2 = applyElectronStreamBatch(
+    {
+      seq: 4,
+      flushedAt: 4000,
+      events: [
+        {
+          type: "session.projections",
+          sessionId: "s1",
+          timestamp: 4000,
+          payload: {
+            changes: [{ key: "title", val: "投影增量标题" }],
+          },
+        },
+      ],
+    },
+    state,
+    noopHooks,
+  );
+  assert.equal(c2, true);
+  assert.equal(state.sessions[0]?.title, "投影增量标题");
+});

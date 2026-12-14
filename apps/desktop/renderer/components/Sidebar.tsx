@@ -45,6 +45,8 @@ export interface SidebarProps {
   onArchiveToggle: (id: string) => void;
   onPinToggle: (id: string) => void;
   onCreateSession: (hostId: string, project: string) => void;
+  onPickProjectFolder?: (hostId: string) => void;
+  onFocusComposer?: () => void;
   onOpenSettings: () => void;
   cursorSessionId?: string | null;
   onCursorChange?: (id: string | null) => void;
@@ -128,6 +130,8 @@ export function Sidebar({
   onSelectSession,
   onPinToggle,
   onCreateSession,
+  onPickProjectFolder,
+  onFocusComposer,
   onOpenSettings,
   cursorSessionId,
   onCursorChange,
@@ -305,19 +309,44 @@ export function Sidebar({
     ? Math.max(0, visibleNonArchivedCount - activeSessions.length)
     : 0;
   const showArchived = archivedOpen || filterText.trim().length > 0;
+  const visibleDraftSession = useMemo(() => {
+    const draft = snapshot.draftSession;
+    if (!draft) return null;
+    if (filterText.trim() !== "") return null;
+    if (effectiveScope === "all") {
+      if (hiddenHostSet.has(draft.hostId)) return null;
+    } else if (effectiveScope !== draft.hostId) {
+      return null;
+    }
+    return draft;
+  }, [snapshot.draftSession, filterText, effectiveScope, hiddenHostSet]);
+
   const grouped = useMemo(
     () => groupSessions(activeSessions, groupBy, offlineHosts),
     [activeSessions, groupBy, offlineHosts],
   );
   const orderedIds = useMemo(
     () => [
+      ...(visibleDraftSession ? [visibleDraftSession.id] : []),
       ...grouped.flatMap((g) => g.items.map((s) => s.id)),
       ...(showArchived ? archivedSessions.map((s) => s.id) : []),
     ],
-    [grouped, showArchived, archivedSessions],
+    [visibleDraftSession, grouped, showArchived, archivedSessions],
   );
   const primaryFocusId =
-    effectiveCursorId ?? snapshot.activeSessionId ?? orderedIds[0] ?? null;
+    (effectiveCursorId && orderedIds.includes(effectiveCursorId)
+      ? effectiveCursorId
+      : null) ??
+    snapshot.activeSessionId ??
+    visibleDraftSession?.id ??
+    orderedIds[0] ??
+    null;
+
+  useEffect(() => {
+    if (snapshot.activeSessionId === null && visibleDraftSession) {
+      setCursor(visibleDraftSession.id);
+    }
+  }, [snapshot.activeSessionId, visibleDraftSession?.id, setCursor]);
 
   const moveCursor = useCallback(
     (currentId: string, delta: 1 | -1) => {
@@ -378,12 +407,15 @@ export function Sidebar({
 
   const sidebarCmdRef = useRef({
     snapshot,
+    visibleDraftSession,
     orderedIds,
     effectiveCursorId,
     renamingId,
     moveCursor,
     setCursor,
     onSelectSession,
+    onFocusComposer,
+    onSelectTab,
     runArchive,
     restoreSession,
     onPinToggle,
@@ -391,12 +423,15 @@ export function Sidebar({
   });
   sidebarCmdRef.current = {
     snapshot,
+    visibleDraftSession,
     orderedIds,
     effectiveCursorId,
     renamingId,
     moveCursor,
     setCursor,
     onSelectSession,
+    onFocusComposer,
+    onSelectTab,
     runArchive,
     restoreSession,
     onPinToggle,
@@ -426,6 +461,11 @@ export function Sidebar({
         s.orderedIds[0] ??
         null;
       if (!id) return null;
+      if (
+        s.visibleDraftSession?.id === id ||
+        s.snapshot.draftSession?.id === id
+      )
+        return null;
       return s.snapshot.sessions.find((item) => item.id === id) ?? null;
     };
 
@@ -469,6 +509,7 @@ export function Sidebar({
             getFocusedSessionId() ??
             s.effectiveCursorId ??
             s.snapshot.activeSessionId ??
+            s.visibleDraftSession?.id ??
             s.orderedIds[0];
           if (!curId) return;
           dismissPeek();
@@ -491,6 +532,7 @@ export function Sidebar({
             getFocusedSessionId() ??
             s.effectiveCursorId ??
             s.snapshot.activeSessionId ??
+            s.visibleDraftSession?.id ??
             s.orderedIds[0];
           if (!curId) return;
           dismissPeek();
@@ -507,11 +549,24 @@ export function Sidebar({
         allowRepeat: false,
         when: (ctx) => canRunRowAction(ctx) && isSessionRowFocused(),
         run: () => {
+          const s = sidebarCmdRef.current;
+          const focusedId = getFocusedSessionId();
+          if (
+            focusedId &&
+            (s.visibleDraftSession?.id === focusedId ||
+              s.snapshot.draftSession?.id === focusedId)
+          ) {
+            dismissPeek();
+            s.setCursor(focusedId);
+            s.onSelectTab("sessions");
+            s.onFocusComposer?.();
+            return;
+          }
           const target = resolveTargetSession();
           if (!target) return;
           dismissPeek();
-          sidebarCmdRef.current.setCursor(target.id);
-          sidebarCmdRef.current.onSelectSession(target.id);
+          s.setCursor(target.id);
+          s.onSelectSession(target.id);
         },
       },
       {
@@ -522,7 +577,10 @@ export function Sidebar({
         regions: ["sidebar"],
         paletteHidden: true,
         allowRepeat: false,
-        when: (ctx) => canRunRowAction(ctx) && isSessionRowFocused(),
+        when: (ctx) =>
+          canRunRowAction(ctx) &&
+          isSessionRowFocused() &&
+          Boolean(resolveTargetSession()),
         run: () => {
           const target = resolveTargetSession();
           if (!target) return;
@@ -665,6 +723,7 @@ export function Sidebar({
       visibleHosts[0];
     if (!target) return;
     if (target.projects[0]) onCreateSession(target.id, target.projects[0]);
+    else if (onPickProjectFolder) onPickProjectFolder(target.id);
     else void bridge.createWorkspace(target.id);
   };
 
@@ -810,7 +869,6 @@ export function Sidebar({
         onCreateSession={onCreateSession}
         hiddenHostIds={snapshot.hiddenHostIds}
         onUnhideHost={(id) => void bridge.unhideHost(id)}
-        onAddWorkspace={(id) => void bridge.createWorkspace(id)}
       />
       <div className="sidebar-controls">
         <div className="segmented-mini" role="group" aria-label="会话分组方式">
@@ -883,6 +941,42 @@ export function Sidebar({
           setContextMenu(null);
         }}
       >
+        {visibleDraftSession && (
+          <div
+            className="draft-session-section"
+            data-testid="draft-session-section"
+          >
+            <SidebarRow
+              key={visibleDraftSession.id}
+              session={visibleDraftSession}
+              active={snapshot.activeSessionId === null}
+              isCursor={effectiveCursorId === visibleDraftSession.id}
+              isPrimaryFocus={primaryFocusId === visibleDraftSession.id}
+              isPeeking={false}
+              groupBy={groupBy}
+              isRenaming={false}
+              draggable={false}
+              isDragOver={false}
+              onSelect={() => {
+                setCursor(visibleDraftSession.id);
+                onSelectTab("sessions");
+                onFocusComposer?.();
+              }}
+              onFocusRow={setCursor}
+              onMoveCursor={(d) => moveCursor(visibleDraftSession.id, d)}
+              onRequestArchive={() => {}}
+              onRestore={() => {}}
+              onPinToggle={() => {}}
+              onStartRename={() => {}}
+              onCommitRename={() => {}}
+              onCancelRename={() => {}}
+              onOpenContextMenu={() => {}}
+              onShowPeek={() => {}}
+              onHidePeek={() => {}}
+              drag={noopDrag}
+            />
+          </div>
+        )}
         {activeSessions.length === 0 ? (
           hiddenByFilterCount > 0 ? (
             <div className="sidebar-empty" data-empty-kind="filtered">

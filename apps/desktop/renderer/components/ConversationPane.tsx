@@ -92,6 +92,9 @@ interface ConversationPaneProps {
   ) => void | Promise<void | boolean>;
   onReconnectHost: (hostId: string) => void;
   onOpenDiffFile?: (path: string, turnSeq?: number) => void;
+  onOpenDiff?: () => void;
+  diffPanelOpen?: boolean;
+  workspaceHighlightNonce?: number;
   diffComments?: readonly InlineDiffComment[];
   diffCommentsCount?: number;
   onClearDiffComments?: () => void;
@@ -558,6 +561,9 @@ export function ConversationPane({
   onAnswerQuestion,
   onReconnectHost,
   onOpenDiffFile,
+  onOpenDiff,
+  diffPanelOpen = false,
+  workspaceHighlightNonce = 0,
   diffComments,
   diffCommentsCount,
   onClearDiffComments,
@@ -1012,9 +1018,6 @@ export function ConversationPane({
       density === "compact" ? 8 : density === "detailed" ? 16 : 12,
     nodeModels = snapshot.modelCatalogByNode[session.hostId] ?? [],
     nodeProviders = snapshot.providersByNode[session.hostId] ?? [];
-  const emptyMeta = [session.hostName, session.project, session.branch]
-    .filter(Boolean)
-    .join(" · ");
   const userTurns = messages.filter(
     (msg) => msg.role === "user" && !msg.systemContext && !msg.receipt,
   );
@@ -1117,12 +1120,18 @@ export function ConversationPane({
     >
       <ThreadHeader
         session={session}
+        hosts={snapshot.hosts}
         sidebarOpen={sidebarOpen}
+        diffPanelOpen={diffPanelOpen}
+        workspaceHighlightNonce={workspaceHighlightNonce}
         density={density}
         onChangeDensity={setDensityOverride}
         onRenameSession={onRenameSession}
         onArchiveToggle={onArchiveToggle}
         onExportMarkdown={handleExportMarkdown}
+        onOpenDiff={onOpenDiff}
+        onSwitchWorkspace={onCreateSession}
+        onPickProjectFolder={onPickProjectFolder}
       />
       {hostOffline && (
         <div className="offline-banner" data-testid="offline-banner">
@@ -1176,12 +1185,6 @@ export function ConversationPane({
               className="session-empty-canvas"
               data-testid="session-empty-canvas"
             >
-              {emptyMeta && (
-                <div className="session-empty-meta mono">
-                  <span className="session-empty-meta-dot" aria-hidden="true" />
-                  <span>{emptyMeta}</span>
-                </div>
-              )}
               <div className="session-empty-title">开始对话</div>
               <div className="session-empty-sub">
                 描述目标、粘贴日志或引用文件，让 Metis 协作推进

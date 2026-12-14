@@ -1302,3 +1302,219 @@ test("projections.values.inbox syncs queuedMessagesBySession and busy sendMessag
     },
   ]);
 });
+
+test("createWorkspace returns exact created workspace project/cwd instead of oldest workspace, and handles cancel", async () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts.push({
+    id: "local",
+    name: "本机",
+    isLocal: true,
+    status: "online",
+    lifecycle: "active",
+    endpoint: "local",
+    projects: ["oldest-proj"],
+    pendingCount: 0,
+    runningCount: 0,
+  });
+
+  let workspacesListPayload: Array<{
+    workspaceId: string;
+    title: string;
+    path: string;
+  }> = [
+    { workspaceId: "ws-old", title: "oldest-proj", path: "/work/oldest-proj" },
+  ];
+
+  const api = {
+    workspaces: {
+      list: async () => ({ ok: true, data: { items: workspacesListPayload } }),
+      create: async (req: { nodeId: string; path?: string }) => {
+        const ws = {
+          workspaceId: "ws-new",
+          title: "fresh-app",
+          path: req.path ?? "/work/fresh-app",
+        };
+        // Upstream sorts newest workspace first, oldest last
+        workspacesListPayload = [ws, ...workspacesListPayload];
+        return { ok: true, data: { workspace: ws, created: true } };
+      },
+      pickDir: async () => ({ ok: true, data: null }),
+    },
+    sessions: {
+      list: async () => ({ ok: true, data: { items: [] } }),
+      create: async () => ({ ok: true, data: {} }),
+      rename: async () => ({ ok: true, data: {} }),
+      archive: async () => ({ ok: true, data: {} }),
+      restore: async () => ({ ok: true, data: {} }),
+      pin: async () => ({ ok: true, data: {} }),
+      fork: async () => ({ ok: true, data: {} }),
+      stop: async () => ({ ok: true, data: {} }),
+      follow: async () => ({ ok: true, data: {} }),
+      unfollow: async () => ({ ok: true, data: {} }),
+      reorder: async () => ({ ok: true, data: {} }),
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const extra = createElectronExtraActions({
+    api,
+    state,
+    emit: () => {},
+    recordError: () => {},
+    applyCoordinator: () => {},
+    hydrateAndSync: async (nodeId) => {
+      await hydrateNodeData(api, state, nodeId);
+    },
+    refreshLiveState: async () => {},
+  });
+
+  // 1. User cancels directory picker -> { ok: false }
+  const cancelled = await extra.createWorkspace("local");
+  assert.deepEqual(cancelled, { ok: false });
+
+  // 2. Creating a new workspace returns the exact new project, NOT oldest-proj at array tail
+  const res = await extra.createWorkspace("local", "/work/fresh-app");
+  assert.deepEqual(res, {
+    ok: true,
+    project: "fresh-app",
+    workspaceId: "ws-new",
+    cwd: "/work/fresh-app",
+    created: true,
+  });
+  assert.deepEqual(state.hosts[0]?.projects, ["fresh-app", "oldest-proj"]);
+
+  // 3. Mock bridge createWorkspace also returns CreateWorkspaceResult
+  const mockBridge = createMockBridge("normal");
+  const mockRes = await mockBridge.createWorkspace("local", "/tmp/demo-ws");
+  assert.equal(mockRes.ok, true);
+  assert.equal(mockRes.project, "demo-ws");
+  assert.equal(mockRes.cwd, "/tmp/demo-ws");
+  assert.equal(mockRes.created, true);
+});
+
+test("draft materialization sets optimistic title and hydrateNodeData does not regress it back to 新会话", async () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts.push({
+    id: "local",
+    name: "本机",
+    isLocal: true,
+    status: "online",
+    lifecycle: "active",
+    endpoint: "local",
+    projects: ["metis"],
+    pendingCount: 0,
+    runningCount: 0,
+  });
+  state.modelCatalogByNode["local"] = [
+    {
+      id: "claude-sonnet-4-6",
+      provider: "anthropic",
+      providerName: "Anthropic",
+      displayName: "Claude Sonnet 4.6",
+      supportsTools: true,
+      supportsVision: true,
+      reasoning: { kind: "none" },
+      configured: true,
+    },
+  ];
+
+  let serverTitle: string | null = null;
+  const api = {
+    workspaces: {
+      list: async () => ({
+        ok: true,
+        data: {
+          items: [{ workspaceId: "ws-1", title: "metis", path: "/work/metis" }],
+        },
+      }),
+      create: async () => ({ ok: true, data: {} }),
+      pickDir: async () => ({ ok: true, data: {} }),
+    },
+    sessions: {
+      list: async () => ({
+        ok: true,
+        data: {
+          items: [
+            {
+              sessionId: "real-s9",
+              cwd: "/work/metis",
+              running: true,
+              title: serverTitle,
+            },
+          ],
+        },
+      }),
+      create: async () => ({ ok: true, data: { sessionId: "real-s9" } }),
+      rename: async () => ({ ok: true, data: {} }),
+      archive: async () => ({ ok: true, data: {} }),
+      restore: async () => ({ ok: true, data: {} }),
+      pin: async () => ({ ok: true, data: {} }),
+      fork: async () => ({ ok: true, data: {} }),
+      stop: async () => ({ ok: true, data: {} }),
+      follow: async () => ({ ok: true, data: {} }),
+      unfollow: async () => ({ ok: true, data: {} }),
+      reorder: async () => ({ ok: true, data: {} }),
+    },
+    models: {
+      list: async () => ({ ok: true, data: undefined }),
+      listConfigurable: async () => ({ ok: true, data: undefined }),
+      discover: async () => ({ ok: true, data: { models: [] } }),
+      select: async () => ({ ok: true, data: {} }),
+    },
+    chat: {
+      history: async () => ({ ok: true, data: [] }),
+      send: async () => ({ ok: true, data: {} }),
+      steer: async () => ({ ok: true, data: {} }),
+      queue: async () => ({ ok: true, data: {} }),
+      abort: async () => ({ ok: true, data: {} }),
+      exportMarkdown: async () => ({ ok: true, data: "" }),
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const sessionActions = createElectronSessionActions({
+    api,
+    state,
+    emit: () => {},
+    recordError: () => {},
+    nodeIdFor: () => "local",
+    resolveWorkspaceId: () => "ws-1",
+    resolveWorkspaceInfo: () => ({
+      id: "ws-1",
+      title: "metis",
+      path: "/work/metis",
+    }),
+    followActive: async () => {},
+    hydrateAndSync: async (nodeId) => {
+      await hydrateNodeData(api, state, nodeId);
+    },
+  });
+
+  const draft = await sessionActions.createSession("local", "metis");
+  assert.ok(draft);
+  await sessionActions.sendMessage(
+    draft!.id,
+    "  帮我排查   Tool Call 只有输入没有输出的根因，以及为什么自动标题没有同步到侧边栏  ",
+  );
+
+  // Optimistic title is trimmed, collapsed to single line, and truncated to 28 chars + ellipsis
+  const createdSession = state.sessions.find((s) => s.id === "real-s9");
+  assert.ok(createdSession);
+  assert.notEqual(createdSession?.title, "新会话");
+  assert.notEqual(createdSession?.title, "metis");
+  assert.ok(createdSession!.title.endsWith("…"));
+  assert.equal(Array.from(createdSession!.title).length, 29);
+
+  // Hydrating when backend title is still null (normalizes to 新会话) must NOT regress optimistic title
+  await hydrateNodeData(api, state, "local");
+  assert.equal(
+    state.sessions.find((s) => s.id === "real-s9")?.title,
+    createdSession?.title,
+  );
+
+  // Once backend generates a real title, hydrate updates it cleanly
+  serverTitle = "排查 Tool Call 与标题同步";
+  await hydrateNodeData(api, state, "local");
+  assert.equal(
+    state.sessions.find((s) => s.id === "real-s9")?.title,
+    "排查 Tool Call 与标题同步",
+  );
+});

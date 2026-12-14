@@ -19,7 +19,14 @@ interface HostScopeHeaderProps {
   onCreateSession: (hostId: string, project: string) => void;
   hiddenHostIds?: readonly string[];
   onUnhideHost?: (hostId: string) => void;
-  onAddWorkspace?: (nodeId: string) => void;
+}
+
+function extractDirBasename(dirPath?: string): string | undefined {
+  if (!dirPath) return undefined;
+  const trimmed = dirPath.trim().replace(/[/\\]+$/, "");
+  if (!trimmed) return undefined;
+  const parts = trimmed.split(/[/\\]/);
+  return parts[parts.length - 1] || undefined;
 }
 
 export function HostScopeHeader({
@@ -86,18 +93,12 @@ export function HostScopeHeader({
   }, [hostMenuOpen, newMenuOpen, remoteHost]);
 
   const finishAddWorkspace = async (hostId: string, path?: string) => {
-    const ok = await bridge.createWorkspace(hostId, path);
-    if (!ok) return;
-    const snap = await bridge.getSnapshot();
-    const host = snap.hosts.find((h) => h.id === hostId);
-    const proj = host?.projects[host.projects.length - 1];
-    if (
-      proj &&
-      !snap.sessions.some(
-        (s) => s.hostId === hostId && s.project === proj && !s.archived,
-      )
-    ) {
-      onCreateSession(hostId, proj);
+    const res = await bridge.createWorkspace(hostId, path);
+    if (!res.ok) return;
+    const targetProject =
+      res.project?.trim() || extractDirBasename(res.cwd ?? path);
+    if (targetProject) {
+      onCreateSession(hostId, targetProject);
     }
   };
 

@@ -195,6 +195,14 @@ export interface DesktopSnapshot {
 
 export type WorkbenchSnapshot = DesktopSnapshot;
 
+export interface CreateWorkspaceResult {
+  readonly ok: boolean;
+  readonly project?: string;
+  readonly workspaceId?: string;
+  readonly cwd?: string;
+  readonly created?: boolean;
+}
+
 export interface RendererBridge {
   getSnapshot(): Promise<DesktopSnapshot>;
   refreshLiveState(): Promise<void>;
@@ -203,7 +211,10 @@ export interface RendererBridge {
     nodeId: string,
     workspaceId: string,
   ): Promise<SessionItem | null>;
-  createWorkspace(nodeId: string, path?: string): Promise<boolean>;
+  createWorkspace(
+    hostId: string,
+    dirPath?: string,
+  ): Promise<CreateWorkspaceResult>;
   renameSession(sessionId: string, title: string): Promise<void>;
   toggleArchiveSession(sessionId: string): Promise<void>;
   archiveSession(
@@ -366,3 +377,5 @@ export interface RendererBridge {
   copyPublicKey(): Promise<boolean>;
   subscribe(listener: (snapshot: DesktopSnapshot) => void): () => void;
 }
+
+export type MetisBridge = RendererBridge;

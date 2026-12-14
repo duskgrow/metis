@@ -98,6 +98,9 @@ export function normalizeHostNodes(
   });
 }
 
+const TOOL_INPUT_PREVIEW_LIMIT = 4000;
+const TOOL_OUTPUT_PREVIEW_LIMIT = 12000;
+
 function previewJson(value: unknown, limit = 240): string | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value === "string") return value.slice(0, limit);
@@ -206,16 +209,20 @@ export function extractContentText(content: unknown): {
       type === "tool_use" ||
       type === "toolCall"
     ) {
-      const id = str(block.id) ?? str(block.callId) ?? `tc-${tools.length + 1}`,
+      const id =
+          str(block.id) ??
+          str(block.callId) ??
+          str(block.toolCallId) ??
+          `tc-${tools.length + 1}`,
         name = str(block.name) ?? str(block.toolName) ?? "tool";
       const rawIn = block.input !== undefined ? block.input : block.arguments;
       const tc: ToolCallItem = {
         id,
         name,
         summary: formatToolSummary(name, rawIn),
-        status: "done",
+        status: "running",
         durationMs: 0,
-        inputPreview: previewJson(rawIn, 400),
+        inputPreview: previewJson(rawIn, TOOL_INPUT_PREVIEW_LIMIT),
       };
       tools.push(tc);
       pushBlock({ kind: "tools", tools: [{ ...tc }] });
@@ -264,13 +271,98 @@ function parseValidInt(v: unknown): number | undefined {
   return undefined;
 }
 
+function extractToolOutputText(
+  rawOut: unknown,
+  limit = TOOL_OUTPUT_PREVIEW_LIMIT,
+): string | undefined {
+  if (rawOut === undefined || rawOut === null) return undefined;
+  if (typeof rawOut === "string") return rawOut;
+  if (Array.isArray(rawOut)) {
+    const pieces: Array<{
+      readonly text: string;
+      readonly isTextBlock: boolean;
+    }> = [];
+    for (const block of rawOut) {
+      if (typeof block === "string") {
+        if (block.length > 0) pieces.push({ text: block, isTextBlock: true });
+        continue;
+      }
+      if (!isRec(block)) {
+        const j = previewJson(block, limit);
+        if (j) pieces.push({ text: j, isTextBlock: false });
+        continue;
+      }
+      const type = str(block.type);
+      if (type === "text" && typeof block.text === "string") {
+        if (block.text.length > 0) {
+          pieces.push({ text: block.text, isTextBlock: true });
+        }
+      } else if (type === "image" || type === "image_url") {
+        const mime =
+          str(block.mimeType) ?? str(block.mediaType) ?? str(block.media_type);
+        pieces.push({
+          text: mime ? `[image: ${mime}]` : "[image]",
+          isTextBlock: false,
+        });
+      } else if (typeof block.text === "string" && block.text.length > 0) {
+        pieces.push({ text: block.text, isTextBlock: true });
+      } else {
+        const j = previewJson(block, limit);
+        if (j) pieces.push({ text: j, isTextBlock: false });
+      }
+    }
+    if (pieces.length === 0) return undefined;
+    let out = "";
+    for (let i = 0; i < pieces.length; i += 1) {
+      const cur = pieces[i]!;
+      const prev = i > 0 ? pieces[i - 1] : undefined;
+      if (prev) {
+        const sep =
+          prev.isTextBlock && cur.isTextBlock
+            ? ""
+            : prev.text.endsWith("\n")
+              ? ""
+              : "\n";
+        out += sep;
+      }
+      out += cur.text;
+    }
+    return out;
+  }
+  return previewJson(rawOut, limit);
+}
+
+function extractToolErrorText(err: unknown): string | undefined {
+  if (typeof err === "string") return str(err);
+  if (!isRec(err)) return undefined;
+  return (
+    str(err.reason) ??
+    str(err.message) ??
+    str(err.name) ??
+    previewJson(err, TOOL_OUTPUT_PREVIEW_LIMIT)
+  );
+}
+
 function extractExitCode(
   data: Rec,
+  msg: Rec | null,
   status: ToolCallItem["status"],
   outputText: string | undefined,
 ): number | undefined {
+  const dataMeta = isRec(data.meta) ? data.meta : null;
+  const msgMeta = msg && isRec(msg.meta) ? msg.meta : null;
   const explicit =
-    parseValidInt(data.exitCode) ?? parseValidInt(data.exit_code);
+    parseValidInt(data.exitCode) ??
+    parseValidInt(data.exit_code) ??
+    (dataMeta
+      ? (parseValidInt(dataMeta.exitCode) ?? parseValidInt(dataMeta.exit_code))
+      : undefined) ??
+    (msg
+      ? (parseValidInt(msg.exitCode) ?? parseValidInt(msg.exit_code))
+      : undefined) ??
+    (msgMeta
+      ? (parseValidInt(msgMeta.exitCode) ?? parseValidInt(msgMeta.exit_code))
+      : undefined);
   if (explicit !== undefined) return explicit;
   if (status !== "error" || !outputText) return undefined;
   const m = /exit(?:ed with)? code[:\s]+(-?\d+)/i.exec(outputText);
@@ -289,8 +381,8 @@ function withToolResultPatch(
   return {
     ...item,
     status,
-    ...(outputPreview ? { outputPreview } : {}),
-    ...(dur !== undefined ? { durationMs: Math.round(dur) } : {}),
+    ...(outputPreview !== undefined ? { outputPreview } : {}),
+    ...(dur !== undefined ? { durationMs: Math.max(0, Math.round(dur)) } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
   };
 }
@@ -304,8 +396,9 @@ function patchToolBlocks(
   exitCode: number | undefined,
 ): void {
   if (!blocks) return;
-  for (const blk of blocks) {
-    if (blk.kind !== "tools") continue;
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const blk = blocks[i];
+    if (!blk || blk.kind !== "tools") continue;
     const hitIdx = callId
       ? blk.tools.findIndex((t) => t.id === callId)
       : blk.tools.length - 1;
@@ -318,37 +411,109 @@ function patchToolBlocks(
         dur,
         exitCode,
       );
+      if (!callId) break;
     }
+  }
+}
+
+export interface ToolResultApplyOptions {
+  readonly callStartTimes?: ReadonlyMap<string, number>;
+  readonly fallbackStartTime?: number;
+  readonly resultTime?: number;
+}
+
+export function settleRunningTools(messages: MessageItem[]): void {
+  const settleBlocks = (blocks?: AssistantBlock[]): void => {
+    if (!blocks) return;
+    for (const blk of blocks) {
+      if (blk.kind !== "tools") continue;
+      for (const tc of blk.tools) {
+        if (tc.status === "running") tc.status = "done";
+      }
+    }
+  };
+  for (const msg of messages) {
+    if (msg.role !== "assistant") continue;
+    const list = msg.toolCalls ?? msg.tools;
+    if (list) {
+      for (const tc of list) {
+        if (tc.status === "running") tc.status = "done";
+      }
+      if (msg.tools && msg.toolCalls) {
+        msg.tools = msg.toolCalls.map((t) => ({ ...t }));
+      }
+    }
+    settleBlocks(msg.blocks);
+    settleBlocks(msg.committedBlocks);
   }
 }
 
 export function applyToolResultToMessages(
   messages: MessageItem[],
   entry: unknown,
+  opts?: ToolResultApplyOptions,
 ): boolean {
   const ev = unwrapEvent(entry);
   if (!ev) return false;
   const kind = str(ev.type) ?? str(ev.kind) ?? "";
   if (kind !== "tool/result" && kind !== "tool_result") return false;
-  const data = isRec(ev.data) ? ev.data : ev,
-    callId = str(data.toolCallId) ?? str(data.callId) ?? str(data.id);
+  const data = isRec(ev.data) ? ev.data : ev;
+  const toolMsg = isRec(data.message) ? data.message : null;
+  const callId =
+    str(toolMsg?.toolCallId) ??
+    str(isRec(toolMsg?.source) ? toolMsg.source.callId : undefined) ??
+    str(data.toolCallId) ??
+    str(data.callId) ??
+    str(data.id);
   const rawOut =
-    data.content !== undefined
-      ? data.content
-      : data.result !== undefined
-        ? data.result
-        : data.output;
+    toolMsg?.content !== undefined
+      ? toolMsg.content
+      : data.content !== undefined
+        ? data.content
+        : data.result !== undefined
+          ? data.result
+          : data.output;
+  const extractedRaw = extractToolOutputText(rawOut, TOOL_OUTPUT_PREVIEW_LIMIT);
+  const errorText =
+    extractToolErrorText(data.error) ?? extractToolErrorText(toolMsg?.error);
   const extracted =
-    typeof rawOut === "string"
-      ? rawOut
-      : Array.isArray(rawOut)
-        ? extractContentText(rawOut).text
-        : previewJson(rawOut);
-  const outputPreview = extracted ? extracted.slice(0, 320) : undefined;
-  const status: ToolCallItem["status"] =
-    data.isError === true || Boolean(data.error) ? "error" : "done";
-  const dur = num(data.durationMs) ?? num(data.duration);
-  const exitCode = extractExitCode(data, status, extracted ?? str(data.error));
+    extractedRaw && extractedRaw.length > 0 ? extractedRaw : errorText;
+  const outputPreview = extracted
+    ? extracted.slice(0, TOOL_OUTPUT_PREVIEW_LIMIT)
+    : undefined;
+  const isErr =
+    toolMsg?.isError === true ||
+    data.isError === true ||
+    Boolean(data.error) ||
+    Boolean(toolMsg?.error);
+  const status: ToolCallItem["status"] = isErr ? "error" : "done";
+  const dataMeta = isRec(data.meta) ? data.meta : null;
+  let dur =
+    num(data.durationMs) ??
+    num(data.duration) ??
+    (dataMeta
+      ? (num(dataMeta.durationMs) ?? num(dataMeta.duration))
+      : undefined);
+  if (dur === undefined) {
+    const resultTime =
+      opts?.resultTime ??
+      num(ev.time) ??
+      (isRec(entry) ? num(entry.time) : undefined) ??
+      num(data.time) ??
+      num(toolMsg?.time);
+    const startTime =
+      (callId ? opts?.callStartTimes?.get(callId) : undefined) ??
+      opts?.fallbackStartTime;
+    if (resultTime !== undefined && startTime !== undefined) {
+      dur = Math.max(0, resultTime - startTime);
+    }
+  }
+  const exitCode = extractExitCode(
+    data,
+    toolMsg,
+    status,
+    extracted ?? errorText,
+  );
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
     if (!msg || msg.role !== "assistant") continue;
@@ -570,8 +735,24 @@ export function mergeAssistantMessageIntoList(
       if (blk.kind === "tools" && prev?.kind === "tools") {
         for (const tc of blk.tools) {
           const i = prev.tools.findIndex((t) => t.id === tc.id);
-          if (i >= 0) prev.tools[i] = { ...prev.tools[i]!, ...tc };
-          else prev.tools.push({ ...tc });
+          if (i >= 0) {
+            const existingTool = prev.tools[i]!;
+            const preserveSettled =
+              existingTool.status !== "running" && tc.status === "running";
+            prev.tools[i] = preserveSettled
+              ? {
+                  ...tc,
+                  status: existingTool.status,
+                  durationMs: existingTool.durationMs,
+                  ...(existingTool.outputPreview !== undefined
+                    ? { outputPreview: existingTool.outputPreview }
+                    : {}),
+                  ...(existingTool.exitCode !== undefined
+                    ? { exitCode: existingTool.exitCode }
+                    : {}),
+                }
+              : { ...existingTool, ...tc };
+          } else prev.tools.push({ ...tc });
         }
       } else if (blk.kind === "text" && prev?.kind === "text")
         prev.text =
@@ -794,6 +975,7 @@ export function extractTurnChanges(
 export function normalizeChatHistory(
   raw: unknown,
   telemetry?: SessionTelemetry,
+  opts?: { readonly isRunning?: boolean },
 ): MessageItem[] {
   const rec = isRec(raw) ? raw : {};
   const list = Array.isArray(raw)
@@ -806,8 +988,10 @@ export function normalizeChatHistory(
           ? rec.messages
           : [];
   const out: MessageItem[] = [];
+  const toolCallTimes = new Map<string, number>();
   let seq = 1,
-    turnStart: number | undefined;
+    turnStart: number | undefined,
+    lastAssistantTime: number | undefined;
   for (const item of list) {
     const ev = unwrapEvent(item),
       kind = ev ? (str(ev.type) ?? str(ev.kind) ?? "") : "";
@@ -832,8 +1016,15 @@ export function normalizeChatHistory(
       }
       continue;
     }
-    if (applyToolResultToMessages(out, item)) continue;
+    if (
+      applyToolResultToMessages(out, item, {
+        callStartTimes: toolCallTimes,
+        fallbackStartTime: lastAssistantTime,
+      })
+    )
+      continue;
     if (kind === "turn/end") {
+      settleRunningTools(out);
       const endTime = num(ev?.time);
       if (turnStart !== undefined && endTime !== undefined) {
         for (let i = out.length - 1; i >= 0; i -= 1) {
@@ -868,10 +1059,22 @@ export function normalizeChatHistory(
     }
     const msg = normalizeWireEventMessage(item, seq);
     if (msg) {
-      if (msg.role === "assistant") mergeAssistantMessageIntoList(out, msg);
-      else out.push(msg);
+      if (msg.role === "assistant") {
+        const msgTime =
+          num(ev?.time) ??
+          (isRec(item) ? num(item.time) : undefined) ??
+          msg.createdAt;
+        if (msgTime !== undefined) {
+          lastAssistantTime = msgTime;
+          for (const tc of msg.toolCalls ?? msg.tools ?? []) {
+            if (tc.id) toolCallTimes.set(tc.id, msgTime);
+          }
+        }
+        mergeAssistantMessageIntoList(out, msg);
+      } else out.push(msg);
       seq = Math.max(seq + 1, msg.seq + 1);
     }
   }
+  if (!opts?.isRunning) settleRunningTools(out);
   return out;
 }

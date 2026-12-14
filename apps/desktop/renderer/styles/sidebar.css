@@ -410,6 +410,55 @@ html[data-kb-nav="true"] .session-row.active:focus-visible {
 .session-row.drag-over {
   box-shadow: inset 0 2px 0 0 var(--metis-accent);
 }
+.draft-session-section {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--metis-border-hairline);
+}
+.session-row.session-row-draft {
+  --row-bg: color-mix(
+    in oklch,
+    var(--metis-accent-subtle) 55%,
+    var(--metis-row-bg-active)
+  );
+  background: var(--row-bg);
+  border: 1px dashed
+    color-mix(in oklch, var(--metis-accent) 42%, var(--metis-border-strong));
+  padding: 6px 7px;
+}
+.session-row.session-row-draft:hover,
+.session-row.session-row-draft:focus-within {
+  background: color-mix(
+    in oklch,
+    var(--metis-accent-subtle) 72%,
+    var(--metis-row-bg-active)
+  );
+}
+.session-row.session-row-draft.active {
+  box-shadow: none;
+}
+html[data-kb-nav="true"] .session-row.session-row-draft.cursor,
+html[data-kb-nav="true"] .session-row.session-row-draft:focus-visible {
+  box-shadow: inset 0 0 0 1.5px var(--metis-focus-ring);
+}
+.draft-slot-icon {
+  color: var(--metis-accent);
+}
+.draft-row-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 550;
+  line-height: 1;
+  color: var(--metis-accent);
+  background: color-mix(in oklch, var(--metis-accent) 14%, transparent);
+  border: 1px solid color-mix(in oklch, var(--metis-accent) 28%, transparent);
+  flex-shrink: 0;
+}
 .session-slot {
   width: 14px;
   height: 18px;

@@ -225,16 +225,6 @@ html[data-platform="darwin"] .topbar {
   min-width: 0;
   overflow: hidden;
 }
-.breadcrumb-host {
-  color: var(--metis-text-muted);
-  font-size: 12px;
-  min-width: 0;
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  flex-shrink: 2;
-}
 .breadcrumb-sep {
   color: var(--metis-text-muted);
   opacity: 0.45;
@@ -603,9 +593,18 @@ html[data-platform="darwin"] .topbar {
 .thread-header.thread-header-surface .thread-title-btn:hover {
   background: var(--metis-bg-surface);
 }
+.thread-header.thread-header-surface
+  .thread-title-btn.thread-title-draft:hover {
+  background: transparent;
+}
 .thread-header.thread-header-surface .thread-fork-pill {
   border-color: var(--metis-border-hairline);
   background: var(--metis-bg-surface);
+}
+.thread-header.thread-header-surface .thread-draft-pill {
+  border-color: color-mix(in oklch, var(--metis-accent) 28%, transparent);
+  background: color-mix(in oklch, var(--metis-accent) 12%, transparent);
+  color: var(--metis-accent);
 }
 .thread-header.thread-header-surface .icon-btn:hover,
 .thread-header.thread-header-surface .icon-btn[aria-expanded="true"] {

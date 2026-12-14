@@ -20,6 +20,7 @@ interface TopBarProps {
   activeSession: SessionItem | null;
   primaryTab: PrimaryTab;
   sidebarOpen: boolean;
+  inspectorFull?: boolean;
   diffPanelOpen: boolean;
   terminalOpen: boolean;
   onToggleSidebar: () => void;
@@ -34,6 +35,7 @@ export function TopBar({
   activeSession,
   primaryTab,
   sidebarOpen,
+  inspectorFull = false,
   diffPanelOpen,
   terminalOpen,
   onToggleSidebar,
@@ -116,6 +118,9 @@ export function TopBar({
         ? `待处理 ${pendingCount}`
         : `运行中 ${runningCount}`;
 
+  const showCompactBreadcrumb =
+    primaryTab === "work" || !sidebarOpen || inspectorFull;
+
   return (
     <header className="topbar" data-testid="topbar">
       <div className="topbar-left">
@@ -129,34 +134,37 @@ export function TopBar({
           <PanelLeft size={15} />
         </button>
 
-        <nav className="breadcrumb" aria-label="当前位置">
-          {primaryTab === "work" ? (
-            <span className="breadcrumb-current">Work</span>
-          ) : activeSession ? (
-            <>
-              <span className="breadcrumb-host" title={activeSession.hostName}>
-                {activeSession.hostName}
-              </span>
-              <span className="breadcrumb-sep" aria-hidden="true">
-                /
-              </span>
-              <span
-                className="breadcrumb-project"
-                title={activeSession.project}
-              >
-                {activeSession.project}
-              </span>
-              <span className="breadcrumb-sep" aria-hidden="true">
-                /
-              </span>
-              <span className="breadcrumb-current" title={activeSession.title}>
-                {activeSession.title}
-              </span>
-            </>
-          ) : (
-            <span className="breadcrumb-current">Metis</span>
-          )}
-        </nav>
+        {showCompactBreadcrumb && (
+          <nav className="breadcrumb" aria-label="当前位置">
+            {primaryTab === "work" ? (
+              <span className="breadcrumb-current">Work</span>
+            ) : activeSession ? (
+              <>
+                {activeSession.project && (
+                  <>
+                    <span
+                      className="breadcrumb-project"
+                      title={activeSession.project}
+                    >
+                      {activeSession.project}
+                    </span>
+                    <span className="breadcrumb-sep" aria-hidden="true">
+                      /
+                    </span>
+                  </>
+                )}
+                <span
+                  className="breadcrumb-current"
+                  title={activeSession.isDraft ? "新会话" : activeSession.title}
+                >
+                  {activeSession.isDraft ? "新会话" : activeSession.title}
+                </span>
+              </>
+            ) : (
+              <span className="breadcrumb-current">Metis</span>
+            )}
+          </nav>
+        )}
       </div>
 
       <div className="topbar-center">

@@ -121,13 +121,23 @@ export function createMockExtraActions(
     ...createMockProviderActions(state, emit),
     async createWorkspace(nodeId, path) {
       const host = state.hosts.find((h) => h.id === nodeId) ?? state.hosts[0];
-      if (!host) return false;
+      if (!host) return { ok: false };
+      const trimmedPath = path?.trim();
       const name =
-        path?.trim().split(/[/\\]/).filter(Boolean).pop() ||
+        trimmedPath?.split(/[/\\]/).filter(Boolean).pop() ||
         `workspace-${host.projects.length + 1}`;
-      if (!host.projects.includes(name)) host.projects.push(name);
+      const existed = host.projects.includes(name);
+      if (!existed) host.projects.push(name);
+      const cwd =
+        trimmedPath || (host.isLocal ? `~/project/${name}` : `/srv/${name}`);
       emit();
-      return true;
+      return {
+        ok: true,
+        project: name,
+        workspaceId: name,
+        cwd,
+        created: !existed,
+      };
     },
     async selectModel(_nodeId, provider, model, reasoningEffort, sessionId) {
       state.activeProvider = provider;

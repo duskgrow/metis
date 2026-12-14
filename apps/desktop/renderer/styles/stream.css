@@ -914,27 +914,6 @@
     transparent 72%
   );
 }
-.session-empty-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: 11px;
-  color: var(--metis-text-secondary);
-  background: var(--metis-bg-surface, var(--metis-bg-elevated));
-  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
-  box-shadow: var(--metis-surface-highlight, inset 0 1px 0 oklch(1 0 0 / 0.06));
-}
-.session-empty-meta-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  flex-shrink: 0;
-  background: var(--metis-status-online);
-  opacity: 0.85;
-}
 .session-empty-title {
   font-size: 17px;
   font-weight: 600;

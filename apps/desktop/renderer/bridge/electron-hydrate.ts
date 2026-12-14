@@ -1,4 +1,5 @@
 import {
+  DEFAULT_SESSION_TITLE,
   extractCredentialRefs,
   normalizeConfigurableProviders,
   normalizeMcpStatus,
@@ -159,8 +160,15 @@ function mergeNodeSessions(
     }
     const queuedCount =
       state.queuedMessagesBySession?.[s.id]?.length ?? prev.queuedCount;
+    const nextTitle =
+      s.title === DEFAULT_SESSION_TITLE &&
+      prev.title &&
+      prev.title !== DEFAULT_SESSION_TITLE
+        ? prev.title
+        : s.title;
     return {
       ...s,
+      title: nextTitle,
       unread: prev.unread,
       status: nextStatus,
       ...(queuedCount !== undefined ? { queuedCount } : {}),

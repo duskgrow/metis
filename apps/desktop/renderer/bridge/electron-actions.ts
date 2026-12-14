@@ -19,6 +19,18 @@ import { formatUserError } from "./error-messages";
 import { isDraftSessionId, writeClipboardText } from "./snapshot-utils";
 import type { DesktopSnapshot, RendererBridge } from "./types";
 
+type Rec = Record<string, unknown>;
+const isRec = (v: unknown): v is Rec =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const str = (v: unknown): string | undefined =>
+  typeof v === "string" && v.trim() ? v.trim() : undefined;
+const pathBase = (p: string): string =>
+  p
+    .replace(/[/\\]+$/, "")
+    .split(/[/\\]/)
+    .filter(Boolean)
+    .pop() ?? p;
+
 export interface ElectronActionDeps {
   readonly api: ElectronDesktopApi;
   readonly state: DesktopSnapshot;
@@ -95,29 +107,71 @@ export function createElectronExtraActions(
         );
         if (!picked?.ok) {
           recordError(picked, "选择工作区目录失败");
-          return false;
+          return { ok: false };
         }
-        const rec =
-          typeof picked.data === "object" && picked.data !== null
-            ? (picked.data as Record<string, unknown>)
-            : null;
+        const rec = isRec(picked.data) ? picked.data : null;
         targetPath =
           typeof picked.data === "string"
             ? picked.data.trim()
             : typeof rec?.path === "string"
               ? rec.path.trim()
               : undefined;
-        if (!targetPath) return false;
+        if (!targetPath) return { ok: false };
       }
+      const prevProjects = new Set(
+        state.hosts.find((h) => h.id === nodeId)?.projects ?? [],
+      );
       const res = await safeInvoke(() =>
         api.workspaces?.create({ nodeId, path: targetPath }),
       );
       if (!res?.ok) {
         recordError(res, "创建工作区失败");
-        return false;
+        return { ok: false };
       }
+      const resData = isRec(res.data) ? res.data : null;
+      const wsObj =
+        resData && isRec(resData.workspace) ? resData.workspace : resData;
+      const workspaceId = str(wsObj?.workspaceId) ?? str(wsObj?.id);
+      const cwd = str(wsObj?.path) ?? str(wsObj?.cwd) ?? targetPath;
+      const rawTitle = str(wsObj?.title) ?? str(wsObj?.name);
+      const created =
+        typeof resData?.created === "boolean"
+          ? resData.created
+          : typeof wsObj?.created === "boolean"
+            ? wsObj.created
+            : undefined;
+
       await hydrateAndSync(nodeId);
-      return true;
+
+      const host = state.hosts.find((h) => h.id === nodeId);
+      const hostProjects = host?.projects ?? [];
+      const baseName = cwd ? pathBase(cwd) : undefined;
+      const matchedSession = state.sessions.find(
+        (s) =>
+          s.hostId === nodeId &&
+          ((workspaceId !== undefined && s.workspaceId === workspaceId) ||
+            (cwd !== undefined && s.cwd === cwd)),
+      );
+      const addedProject = hostProjects.find((p) => !prevProjects.has(p));
+      const project =
+        (rawTitle &&
+        (hostProjects.length === 0 || hostProjects.includes(rawTitle))
+          ? rawTitle
+          : undefined) ??
+        (baseName && hostProjects.includes(baseName) ? baseName : undefined) ??
+        matchedSession?.project ??
+        addedProject ??
+        rawTitle ??
+        baseName ??
+        workspaceId;
+
+      return {
+        ok: true,
+        ...(project ? { project } : {}),
+        ...(workspaceId ? { workspaceId } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(created !== undefined ? { created } : {}),
+      };
     },
     async selectModel(nodeId, provider, model, reasoningEffort, sessionId) {
       const sid =

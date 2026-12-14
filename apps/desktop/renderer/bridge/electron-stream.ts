@@ -10,7 +10,9 @@ import {
   normalizeChatHistory,
   normalizeQuestionPayload,
   normalizeWireEventMessage,
+  settleRunningTools,
   stampTurnChangesOnAssistant,
+  type ToolResultApplyOptions,
 } from "./dsh-event-normalizers";
 import { formatClockTime, normalizeMcpStatus } from "./dsh-normalizers";
 import {
@@ -53,6 +55,116 @@ const getTurnStarts = (state: DesktopSnapshot): Map<string, number> => {
   }
   return m;
 };
+
+interface ToolCallStartRecord {
+  serverTime?: number;
+  localTime: number;
+}
+const MAX_TOOL_START_ENTRIES = 500;
+const toolCallStartsByState = new WeakMap<
+  DesktopSnapshot,
+  Map<string, ToolCallStartRecord>
+>();
+const getToolCallStarts = (
+  state: DesktopSnapshot,
+): Map<string, ToolCallStartRecord> => {
+  let m = toolCallStartsByState.get(state);
+  if (!m) {
+    m = new Map();
+    toolCallStartsByState.set(state, m);
+  }
+  return m;
+};
+function recordToolCallStart(
+  state: DesktopSnapshot,
+  sessionId: string,
+  callId: string,
+  serverTime?: number,
+  localTime = Date.now(),
+): void {
+  if (!callId) return;
+  const map = getToolCallStarts(state);
+  const key = `${sessionId}\0${callId}`;
+  const prev = map.get(key);
+  if (prev) {
+    if (serverTime !== undefined) prev.serverTime = serverTime;
+    return;
+  }
+  if (map.size >= MAX_TOOL_START_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, {
+    ...(serverTime !== undefined ? { serverTime } : {}),
+    localTime,
+  });
+}
+function consumeToolCallTiming(
+  state: DesktopSnapshot,
+  sessionId: string,
+  callId: string | undefined,
+  serverResultTime: number | undefined,
+  localResultTime?: number,
+): ToolResultApplyOptions | undefined {
+  if (!callId) return undefined;
+  const map = getToolCallStarts(state);
+  const key = `${sessionId}\0${callId}`;
+  const rec = map.get(key);
+  if (!rec) return undefined;
+  map.delete(key);
+  if (serverResultTime !== undefined && rec.serverTime !== undefined) {
+    return {
+      callStartTimes: new Map([[callId, rec.serverTime]]),
+      resultTime: serverResultTime,
+    };
+  }
+  return {
+    callStartTimes: new Map([[callId, rec.localTime]]),
+    resultTime: localResultTime ?? Date.now(),
+  };
+}
+function extractLatestSessionTitle(
+  rawList: readonly unknown[],
+): string | undefined {
+  for (let i = rawList.length - 1; i >= 0; i -= 1) {
+    const item = rawList[i];
+    if (!isRec(item)) continue;
+    const ev = isRec(item.event)
+      ? item.event
+      : isRec(item.payload)
+        ? item.payload
+        : item;
+    const kind = str(ev.type) ?? str(ev.kind) ?? "";
+    if (kind !== "session/title") continue;
+    const data = isRec(ev.data) ? ev.data : ev;
+    const title = str(data.title) ?? str(ev.title);
+    if (title) return title;
+  }
+  return undefined;
+}
+function extractTitleFromProjections(payload: Rec): string | undefined {
+  if (Array.isArray(payload.changes)) {
+    for (let i = payload.changes.length - 1; i >= 0; i -= 1) {
+      const change = payload.changes[i];
+      if (!isRec(change)) continue;
+      if (change.key === "title" || change.key === "sessionTitle") {
+        const val = str(change.val) ?? str(change.value);
+        if (val) return val;
+      }
+    }
+  }
+  if (isRec(payload.values)) {
+    const val = str(payload.values.title) ?? str(payload.values.sessionTitle);
+    if (val) return val;
+  }
+  if (isRec(payload.projections) && isRec(payload.projections.values)) {
+    const val =
+      str(payload.projections.values.title) ??
+      str(payload.projections.values.sessionTitle);
+    if (val) return val;
+  }
+  return undefined;
+}
 
 export interface StreamGuardHooks {
   readonly abortingSessions?: Map<string, number>;
@@ -276,7 +388,9 @@ function appendStreamingToolCall(
   sessionId: string,
   tool: ToolCallItem,
   batchSeq: number,
+  eventTime?: number,
 ): void {
+  recordToolCallStart(state, sessionId, tool.id, undefined, eventTime);
   const target = ensureStreamingAssistant(state, sessionId, batchSeq);
   const calls = [...(target.toolCalls ?? target.tools ?? [])],
     idx = calls.findIndex((t) => t.id === tool.id);
@@ -326,6 +440,7 @@ export const markStepEnded = (
 
 function finishStreaming(state: DesktopSnapshot, sessionId: string): void {
   markStepEnded(state, sessionId);
+  settleRunningTools(state.messagesBySession[sessionId] ?? []);
   const session = state.sessions.find((s) => s.id === sessionId);
   if (session && session.status === "running") session.status = "idle";
 }
@@ -476,7 +591,23 @@ function applySessionSnapshot(
   const aborting = isSessionAborting(hooks, sessionId);
   const rawHistory =
     payload.records ?? payload.messages ?? payload.events ?? payload;
-  const msgs = normalizeChatHistory(rawHistory, session?.telemetry);
+  const snapshotRunning =
+    typeof payload.running === "boolean"
+      ? payload.running && !aborting
+      : Boolean(session?.status === "running" && !aborting);
+  const msgs = normalizeChatHistory(rawHistory, session?.telemetry, {
+    isRunning: snapshotRunning,
+  });
+  if (snapshotRunning) {
+    for (const m of msgs) {
+      if (m.role !== "assistant") continue;
+      for (const tc of m.toolCalls ?? m.tools ?? []) {
+        if (tc.status === "running") {
+          recordToolCallStart(state, sessionId, tc.id, m.createdAt);
+        }
+      }
+    }
+  }
   if (msgs.length > 0 || !state.messagesBySession[sessionId]) {
     preserveSnapshotRenderKeys(state.messagesBySession[sessionId], msgs);
     state.messagesBySession[sessionId] = msgs;
@@ -495,7 +626,15 @@ function applySessionSnapshot(
         : [];
     const changes = extractTurnChanges(rawList);
     if (changes.length > 0) session.turnChanges = changes;
-    const title = str(payload.title);
+    const projValues =
+      isRec(payload.projections) && isRec(payload.projections.values)
+        ? payload.projections.values
+        : null;
+    const title =
+      str(projValues?.title) ??
+      str(projValues?.sessionTitle) ??
+      str(payload.title) ??
+      extractLatestSessionTitle(rawList);
     if (title) session.title = title;
     if (typeof payload.running === "boolean" && !session.archived) {
       if (payload.running) {
@@ -619,6 +758,7 @@ function applyStreamChunk(
   sessionId: string,
   payload: unknown,
   batchSeq: number,
+  eventTime?: number,
 ): boolean {
   let hit = false;
   if (isRec(payload)) {
@@ -635,7 +775,7 @@ function applyStreamChunk(
   }
   const tool = extractToolCallFromStream(payload);
   if (tool) {
-    appendStreamingToolCall(state, sessionId, tool, batchSeq);
+    appendStreamingToolCall(state, sessionId, tool, batchSeq, eventTime);
     hit = true;
   }
   const reasoning = extractReasoningDelta(payload);
@@ -657,11 +797,21 @@ export function applySessionEvent(
   rawPayload: Rec,
   batchSeq: number,
   hooks?: StreamGuardHooks,
+  eventTimestamp?: number,
 ): boolean {
   const payload = isRec(rawPayload.event) ? rawPayload.event : rawPayload,
     kind = str(payload.type) ?? str(payload.kind) ?? "";
   const session = state.sessions.find((x) => x.id === sessionId);
   const aborting = isSessionAborting(hooks, sessionId);
+  if (kind === "session/title") {
+    const data = isRec(payload.data) ? payload.data : payload;
+    const nextTitle = str(data.title) ?? str(payload.title);
+    if (session && nextTitle && session.title !== nextTitle) {
+      session.title = nextTitle;
+      return true;
+    }
+    return false;
+  }
   if (kind === "workspace/changes") {
     const data = isRec(payload.data) ? payload.data : payload;
     const evSeq = num(payload.seq) ?? num(rawPayload.seq) ?? num(data.seq);
@@ -705,7 +855,7 @@ export function applySessionEvent(
       return true;
     }
     if (aborting) return false;
-    return applyStreamChunk(state, sessionId, sub, batchSeq);
+    return applyStreamChunk(state, sessionId, sub, batchSeq, eventTimestamp);
   }
   if (
     kind === "text-delta" ||
@@ -714,7 +864,13 @@ export function applySessionEvent(
     kind === "chunk"
   ) {
     if (aborting) return false;
-    return applyStreamChunk(state, sessionId, payload, batchSeq);
+    return applyStreamChunk(
+      state,
+      sessionId,
+      payload,
+      batchSeq,
+      eventTimestamp,
+    );
   }
   if (kind === "request/context")
     return session
@@ -753,11 +909,33 @@ export function applySessionEvent(
     }
     return true;
   }
-  if (kind === "tool/result" || kind === "tool_result")
+  if (kind === "tool/result" || kind === "tool_result") {
+    const data = isRec(payload.data) ? payload.data : payload;
+    const toolMsg = isRec(data.message) ? data.message : null;
+    const callId =
+      str(toolMsg?.toolCallId) ??
+      str(isRec(toolMsg?.source) ? toolMsg.source.callId : undefined) ??
+      str(data.toolCallId) ??
+      str(data.callId) ??
+      str(data.id);
+    const serverResultTime =
+      num(payload.time) ??
+      num(rawPayload.time) ??
+      num(data.time) ??
+      num(toolMsg?.time);
+    const timingOpts = consumeToolCallTiming(
+      state,
+      sessionId,
+      callId,
+      serverResultTime,
+      eventTimestamp,
+    );
     return applyToolResultToMessages(
       state.messagesBySession[sessionId] ?? [],
       payload,
+      timingOpts,
     );
+  }
   const usage =
     isRec(payload.data) && isRec(payload.data.usage)
       ? payload.data.usage
@@ -772,6 +950,19 @@ export function applySessionEvent(
     nextSeqFor(state.messagesBySession[sessionId] ?? []),
   );
   if (msg) {
+    if (msg.role === "assistant") {
+      const serverTime =
+        num(payload.time) ?? num(rawPayload.time) ?? msg.createdAt;
+      for (const tc of msg.toolCalls ?? msg.tools ?? []) {
+        recordToolCallStart(
+          state,
+          sessionId,
+          tc.id,
+          serverTime,
+          eventTimestamp ?? Date.now(),
+        );
+      }
+    }
     upsertWireMessage(state, sessionId, {
       ...msg,
       timestamp: msg.timestamp || nowClock(),
@@ -918,6 +1109,11 @@ export function applyElectronStreamBatch(
       ) {
         changed = true;
       }
+      const nextTitle = extractTitleFromProjections(p);
+      if (session && nextTitle && session.title !== nextTitle) {
+        session.title = nextTitle;
+        changed = true;
+      }
       const queued = extractQueuedMessagesFromProjections(p);
       if (queued !== null && (!aborting || queued.length === 0)) {
         syncQueuedMessages(state, sid, queued);
@@ -958,7 +1154,8 @@ export function applyElectronStreamBatch(
       }
       changed = true;
     } else if (ev.type === "session.event" && p) {
-      if (applySessionEvent(state, sid, p, batch.seq, hooks)) changed = true;
+      if (applySessionEvent(state, sid, p, batch.seq, hooks, ev.timestamp))
+        changed = true;
     } else if (ev.type === "workspace/changes" && p) {
       if (
         applySessionEvent(
@@ -967,6 +1164,7 @@ export function applyElectronStreamBatch(
           { ...p, type: "workspace/changes" },
           batch.seq,
           hooks,
+          ev.timestamp,
         )
       )
         changed = true;
@@ -975,7 +1173,10 @@ export function applyElectronStreamBatch(
       ev.type === "chat.delta" ||
       ev.type === "session.delta"
     ) {
-      if (!aborting && applyStreamChunk(state, sid, ev.payload, batch.seq))
+      if (
+        !aborting &&
+        applyStreamChunk(state, sid, ev.payload, batch.seq, ev.timestamp)
+      )
         changed = true;
     } else if (ev.type === "conversation.message" && p) {
       if (
@@ -985,6 +1186,7 @@ export function applyElectronStreamBatch(
           { ...p, type: "message" },
           batch.seq,
           hooks,
+          ev.timestamp,
         )
       )
         changed = true;

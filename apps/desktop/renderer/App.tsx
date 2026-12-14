@@ -6,7 +6,7 @@ import {
   useState,
   type MutableRefObject,
 } from "react";
-import { X } from "lucide-react";
+import { Folder, X } from "lucide-react";
 import { useMetisBridge } from "./bridge/context";
 import { findBorrowableSessionId } from "./bridge/snapshot-utils";
 import type {
@@ -63,6 +63,14 @@ interface ShellProps {
   composerRef: MutableRefObject<HTMLTextAreaElement | null>;
 }
 
+function extractDirBasename(dirPath?: string): string | undefined {
+  if (!dirPath) return undefined;
+  const trimmed = dirPath.trim().replace(/[/\\]+$/, "");
+  if (!trimmed) return undefined;
+  const parts = trimmed.split(/[/\\]/);
+  return parts[parts.length - 1] || undefined;
+}
+
 function DesktopWorkspace({
   snapshot,
   cmdOpen,
@@ -99,10 +107,17 @@ function DesktopWorkspace({
     nonce: number;
     leaving: boolean;
   } | null>(null);
+  const [workspaceToast, setWorkspaceToast] = useState<{
+    project: string;
+    nonce: number;
+    leaving: boolean;
+  } | null>(null);
+  const [workspaceHighlightNonce, setWorkspaceHighlightNonce] = useState(0);
   const commentSeqRef = useRef(0);
   const attachmentSeqRef = useRef(0);
   const jumpSeqRef = useRef(0);
   const attentionBannerSeqRef = useRef(0);
+  const workspaceToastSeqRef = useRef(0);
   const recentResolutionRef = useRef<{ sessionId: string; at: number } | null>(
     null,
   );
@@ -286,6 +301,23 @@ function DesktopWorkspace({
       window.clearTimeout(hideTimer);
     };
   }, [attentionBanner?.nonce]);
+
+  useEffect(() => {
+    if (!workspaceToast) return;
+    const nonce = workspaceToast.nonce;
+    const fadeTimer = window.setTimeout(() => {
+      setWorkspaceToast((cur) =>
+        cur && cur.nonce === nonce ? { ...cur, leaving: true } : cur,
+      );
+    }, 2250);
+    const hideTimer = window.setTimeout(() => {
+      setWorkspaceToast((cur) => (cur && cur.nonce === nonce ? null : cur));
+    }, 2500);
+    return () => {
+      window.clearTimeout(fadeTimer);
+      window.clearTimeout(hideTimer);
+    };
+  }, [workspaceToast?.nonce]);
   const availableTurns = useMemo<AvailableTurn[]>(() => {
     if (!activeSession) return [];
     const byTurn = new Map<number, AvailableTurn>();
@@ -438,6 +470,11 @@ function DesktopWorkspace({
     setInspectorTab("diff");
     setDiffOpen(true);
   }, []);
+  const openSessionDiff = useCallback(() => {
+    setInspectorTab("diff");
+    setDiffOpen(true);
+    kb.focusRegion("inspector");
+  }, [kb]);
   const addComment = useCallback((c: Omit<InlineDiffComment, "id">) => {
     commentSeqRef.current += 1;
     setComments((p) => [...p, { ...c, id: `cmt-${commentSeqRef.current}` }]);
@@ -503,10 +540,7 @@ function DesktopWorkspace({
   const handleIncomingAttachmentConsumed = useCallback(() => {
     setIncomingAttachment(null);
   }, []);
-  const sendComments = () => {
-    if (comments.length === 0) return;
-    setInspectorFull(false);
-    setPrimaryTab("sessions");
+  const focusComposer = useCallback(() => {
     requestAnimationFrame(() => {
       kb.focusRegion("composer");
       const ta = composerRef.current;
@@ -523,28 +557,42 @@ function DesktopWorkspace({
         });
       }
     });
+  }, [composerRef, kb]);
+  const notifyWorkspaceSwitch = useCallback((project: string) => {
+    const trimmed = project.trim();
+    if (!trimmed) return;
+    workspaceToastSeqRef.current += 1;
+    const nonce = workspaceToastSeqRef.current;
+    setWorkspaceHighlightNonce(nonce);
+    setWorkspaceToast({ project: trimmed, nonce, leaving: false });
+  }, []);
+  const sendComments = () => {
+    if (comments.length === 0) return;
+    setInspectorFull(false);
+    setPrimaryTab("sessions");
+    focusComposer();
   };
   const selectSession = (id: string) => {
     setPrimaryTab("sessions");
     void bridge.selectSession(id);
   };
-  const createSession = (hostId: string, project: string) => {
-    setPrimaryTab("sessions");
-    void bridge.createSession(hostId, project);
-  };
+  const createSession = useCallback(
+    (hostId: string, project: string) => {
+      setPrimaryTab("sessions");
+      void bridge.createSession(hostId, project);
+      focusComposer();
+      notifyWorkspaceSwitch(project);
+    },
+    [bridge, focusComposer, notifyWorkspaceSwitch],
+  );
   const finishWorkspacePick = async (hostId: string, path?: string) => {
-    const ok = await bridge.createWorkspace(hostId, path);
-    if (!ok) return;
-    const next = await bridge.getSnapshot();
-    const host = next.hosts.find((h) => h.id === hostId);
-    const proj = host?.projects[host.projects.length - 1];
-    if (
-      proj &&
-      !next.sessions.some(
-        (s) => s.hostId === hostId && s.project === proj && !s.archived,
-      )
-    )
-      createSession(hostId, proj);
+    const res = await bridge.createWorkspace(hostId, path);
+    if (!res.ok) return;
+    const targetProject =
+      res.project?.trim() || extractDirBasename(res.cwd ?? path);
+    if (targetProject) {
+      createSession(hostId, targetProject);
+    }
   };
   const pickProjectFolder = (hostId: string) => {
     const host = snapshot.hosts.find((h) => h.id === hostId);
@@ -578,6 +626,7 @@ function DesktopWorkspace({
         activeSession={activeSession}
         primaryTab={primaryTab}
         sidebarOpen={sidebarOpen}
+        inspectorFull={inspectorFull}
         diffPanelOpen={diffOpen}
         terminalOpen={terminalOpen}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
@@ -602,6 +651,8 @@ function DesktopWorkspace({
             onArchiveToggle={(id) => void bridge.toggleArchiveSession(id)}
             onPinToggle={(id) => void bridge.togglePinSession(id)}
             onCreateSession={createSession}
+            onPickProjectFolder={pickProjectFolder}
+            onFocusComposer={focusComposer}
             onOpenSettings={() => openSettings("models")}
             cursorSessionId={kb.sidebarCursorId}
             onCursorChange={kb.setSidebarCursorId}
@@ -636,6 +687,9 @@ function DesktopWorkspace({
                 onAnswerQuestion={(id, a) => bridge.answerQuestion(id, a)}
                 onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
                 onOpenDiffFile={openDiffFile}
+                onOpenDiff={openSessionDiff}
+                diffPanelOpen={diffOpen && inspectorTab === "diff"}
+                workspaceHighlightNonce={workspaceHighlightNonce}
                 diffComments={comments}
                 diffCommentsCount={comments.length}
                 onClearDiffComments={() => setComments([])}
@@ -738,6 +792,22 @@ function DesktopWorkspace({
                   </button>
                 </div>
               )}
+            {workspaceToast &&
+              !attentionBanner &&
+              primaryTab === "sessions" && (
+                <div
+                  className={`workspace-switch-toast${workspaceToast.leaving ? " leaving" : ""}`}
+                  role="status"
+                  aria-live="polite"
+                  data-testid="workspace-switch-toast"
+                >
+                  <Folder size={12} className="workspace-switch-toast-icon" />
+                  <span className="workspace-switch-toast-text">
+                    已切换到工作区{" "}
+                    <strong className="mono">{workspaceToast.project}</strong>
+                  </span>
+                </div>
+              )}
           </div>
           {(terminalMounted || terminalOpen) && (
             <TerminalDock
@@ -763,6 +833,7 @@ function DesktopWorkspace({
           hosts={visibleHosts}
           activeHost={activeHost}
           activeSession={activeSession}
+          inspectorFull={inspectorFull}
           mcpServers={
             activeNodeId ? snapshot.mcpServersByNode[activeNodeId] : undefined
           }

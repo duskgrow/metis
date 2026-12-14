@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Archive, MoreHorizontal, Pin, RotateCcw } from "lucide-react";
+import { Archive, MoreHorizontal, PenLine, Pin, RotateCcw } from "lucide-react";
 import type { SessionGroupBy, SessionItem } from "../bridge/types";
 
 export interface RowDragHandlers {
@@ -103,10 +103,20 @@ export function SidebarRow({
   const committedRef = useRef(false);
   const [draft, setDraft] = useState(session.title);
 
+  const isDraft = Boolean(session.isDraft);
   const isBusy =
-    session.status === "running" ||
-    session.status === "approval" ||
-    session.status === "question";
+    !isDraft &&
+    (session.status === "running" ||
+      session.status === "approval" ||
+      session.status === "question");
+  const draftBranch = session.branch?.trim() ?? "";
+  const line2Text = isDraft
+    ? draftBranch
+      ? `${session.project} · ${draftBranch}`
+      : session.project
+    : groupBy === "status"
+      ? session.project
+      : session.branch;
   const clearPeekTimer = () => {
     if (peekTimerRef.current !== null) {
       window.clearTimeout(peekTimerRef.current);
@@ -147,11 +157,12 @@ export function SidebarRow({
   return (
     <div
       ref={rowRef}
-      className={`session-row ${active ? "active" : ""} ${isCursor ? "cursor" : ""} ${isDragOver ? "drag-over" : ""}`}
+      className={`session-row ${isDraft ? "session-row-draft" : ""} ${active ? "active" : ""} ${isCursor ? "cursor" : ""} ${isDragOver ? "drag-over" : ""}`}
       role="button"
       tabIndex={isRenaming ? -1 : 0}
-      draggable={draggable && !isRenaming}
+      draggable={!isDraft && draggable && !isRenaming}
       data-session-id={session.id}
+      data-draft={isDraft ? "true" : undefined}
       data-focus-primary={isPrimaryFocus ? "true" : undefined}
       onFocus={() => {
         if (!isRenaming) onFocusRow?.(session.id);
@@ -164,12 +175,13 @@ export function SidebarRow({
       }}
       onContextMenu={(e) => {
         e.preventDefault();
+        if (isDraft) return;
         clearPeekTimer();
         onHidePeek(session.id);
         onOpenContextMenu(session, e.clientX, e.clientY);
       }}
       onMouseEnter={() => {
-        if (active || isRenaming) return;
+        if (isDraft || active || isRenaming) return;
         clearPeekTimer();
         peekTimerRef.current = window.setTimeout(() => {
           const rect = rowRef.current?.getBoundingClientRect();
@@ -183,14 +195,26 @@ export function SidebarRow({
       onMouseDown={() => clearPeekTimer()}
       onBlur={() => onHidePeek(session.id)}
       onDragStart={(e) => {
+        if (isDraft) {
+          e.preventDefault();
+          return;
+        }
         clearPeekTimer();
         onHidePeek(session.id);
         drag.onStart(session, e);
       }}
-      onDragOver={(e) => drag.onOver(session, e)}
-      onDragLeave={() => drag.onLeave(session.id)}
-      onDrop={(e) => drag.onDrop(session, e)}
-      onDragEnd={drag.onEnd}
+      onDragOver={(e) => {
+        if (!isDraft) drag.onOver(session, e);
+      }}
+      onDragLeave={() => {
+        if (!isDraft) drag.onLeave(session.id);
+      }}
+      onDrop={(e) => {
+        if (!isDraft) drag.onDrop(session, e);
+      }}
+      onDragEnd={() => {
+        if (!isDraft) drag.onEnd();
+      }}
       onKeyDown={(e) => {
         if (isRenaming || e.nativeEvent.isComposing || e.keyCode === 229)
           return;
@@ -202,7 +226,9 @@ export function SidebarRow({
       }}
     >
       <span className="session-slot" aria-hidden="true">
-        {session.status === "approval" || session.status === "question" ? (
+        {isDraft ? (
+          <PenLine size={11} className="draft-slot-icon" />
+        ) : session.status === "approval" || session.status === "question" ? (
           <span className="status-dot dot-approval" />
         ) : session.status === "running" ? (
           <span className="status-dot dot-working" />
@@ -251,15 +277,25 @@ export function SidebarRow({
           ) : (
             <>
               <span
-                className={`session-title ${session.unread ? "unread" : ""}`}
+                className={`session-title ${!isDraft && session.unread ? "unread" : ""}`}
                 onDoubleClick={(e) => {
+                  if (isDraft) return;
                   e.stopPropagation();
                   onStartRename(session.id);
                 }}
               >
-                {session.title}
+                {isDraft ? "新会话" : session.title}
               </span>
-              {renderRightMetric(session)}
+              {isDraft ? (
+                <span
+                  className="draft-row-badge mono"
+                  title="发送首条消息后创建持久会话"
+                >
+                  草稿
+                </span>
+              ) : (
+                renderRightMetric(session)
+              )}
             </>
           )}
         </div>
@@ -268,13 +304,13 @@ export function SidebarRow({
           {session.isRemote && (
             <span className="host-chip">{session.hostName}</span>
           )}
-          <span className="session-meta-text mono">
-            {groupBy === "status" ? session.project : session.branch}
+          <span className="session-meta-text mono" title={line2Text}>
+            {line2Text}
           </span>
         </div>
       </div>
 
-      {!isRenaming && (
+      {!isRenaming && !isDraft && (
         <div
           className="session-hover-actions"
           onClick={(e) => e.stopPropagation()}

@@ -1,5 +1,5 @@
 import { serializePromptWithAttachments } from "./context-serialization";
-import { formatClockTime } from "./dsh-normalizers";
+import { DEFAULT_SESSION_TITLE, formatClockTime } from "./dsh-normalizers";
 import {
   acpDriverIdFromProvider,
   isAcpProvider,
@@ -94,6 +94,14 @@ function pathBasename(value: string): string {
       .filter(Boolean)
       .pop() ?? value
   );
+}
+
+function buildOptimisticSessionTitle(content: string): string | undefined {
+  const singleLine = content.replace(/\s+/g, " ").trim();
+  if (!singleLine) return undefined;
+  const chars = Array.from(singleLine);
+  if (chars.length <= 28) return singleLine;
+  return `${chars.slice(0, 28).join("")}…`;
 }
 
 function resolveDefaultModelSelection(
@@ -634,9 +642,16 @@ export function createElectronSessionActions(
               draftPrefill: _dropPrefill,
               ...rest
             } = draft;
+            const optimisticTitle = buildOptimisticSessionTitle(content);
+            const initialTitle =
+              (!rest.title || rest.title === DEFAULT_SESSION_TITLE) &&
+              optimisticTitle
+                ? optimisticTitle
+                : rest.title;
             const realSession: SessionItem = {
               ...rest,
               id: newAcpId,
+              title: initialTitle,
               provider: targetProvider,
               updatedLabel: "刚刚",
               status: "running",
@@ -743,9 +758,18 @@ export function createElectronSessionActions(
             draftPrefill: _dropPrefill,
             ...rest
           } = draft;
+          const optimisticTitle = sendRes?.ok
+            ? buildOptimisticSessionTitle(content)
+            : undefined;
+          const initialTitle =
+            (!rest.title || rest.title === DEFAULT_SESSION_TITLE) &&
+            optimisticTitle
+              ? optimisticTitle
+              : rest.title;
           const realSession: SessionItem = {
             ...rest,
             id: realSessionId,
+            title: initialTitle,
             updatedLabel: "刚刚",
             status: sendRes?.ok ? "running" : "idle",
             ...(!sendRes?.ok ? { draftPrefill: content } : {}),
@@ -983,6 +1007,10 @@ export function createElectronSessionActions(
       });
       state.messagesBySession[sessionId] = list;
       if (session && !session.archived) {
+        if (!session.title || session.title === DEFAULT_SESSION_TITLE) {
+          const optimisticTitle = buildOptimisticSessionTitle(content);
+          if (optimisticTitle) session.title = optimisticTitle;
+        }
         session.status = "running";
         optimisticRunningUntil?.set(sessionId, Date.now() + 8_000);
       }
