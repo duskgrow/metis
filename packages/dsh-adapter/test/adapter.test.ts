@@ -1,80 +1,206 @@
-import assert from 'node:assert/strict'
-import { join, resolve } from 'node:path'
-import test from 'node:test'
+import assert from "node:assert/strict";
+import { join, resolve } from "node:path";
+import test from "node:test";
 import {
   applyIsolatedRuntimeEnv,
   buildIsolatedRuntimeEnv,
   extractProcessLaunchToken,
+  initializeMetisDefaultWorkspace,
   METIS_PROFILE_BUNDLES,
   resolveMetisAgentsHome,
+  resolveMetisDefaultWorkspaceDir,
   resolveMetisHostHome,
-} from '../dist/index.js'
+} from "../dist/index.js";
 
-test('extractProcessLaunchToken reads token from authenticatedUrl', () => {
+test("extractProcessLaunchToken reads token from authenticatedUrl", () => {
   const token = extractProcessLaunchToken({
     authenticatedUrl: (base) => `${base}?token=test-launch-token-123`,
     authorizeIndex: () => true,
     authorizeConnect: () => {},
-  })
-  assert.equal(token, 'test-launch-token-123')
-})
+  });
+  assert.equal(token, "test-launch-token-123");
+});
 
-test('server profile stacks @metis bundles over @deepseek-ai/dsh-base', () => {
-  assert.equal(METIS_PROFILE_BUNDLES.server[0], '@deepseek-ai/dsh-base')
-  assert.ok(METIS_PROFILE_BUNDLES.server.includes('@metis/agent-base'))
-  assert.ok(METIS_PROFILE_BUNDLES.server.includes('@metis/agent-server'))
-})
+test("server profile stacks @metis bundles over @deepseek-ai/dsh-base", () => {
+  assert.equal(METIS_PROFILE_BUNDLES.server[0], "@deepseek-ai/dsh-base");
+  assert.ok(METIS_PROFILE_BUNDLES.server.includes("@metis/agent-base"));
+  assert.ok(METIS_PROFILE_BUNDLES.server.includes("@metis/agent-server"));
+});
 
-test('buildIsolatedRuntimeEnv isolates DSH_HOME and strips leaked host DSH env vars', () => {
-  const metisHome = resolve('/tmp/metis-isolated-test')
+test("buildIsolatedRuntimeEnv isolates DSH_HOME and strips leaked host DSH env vars", () => {
+  const metisHome = resolve("/tmp/metis-isolated-test");
   const dirtyParentEnv: NodeJS.ProcessEnv = {
-    PATH: '/usr/bin',
-    DEEPSEEK_API_KEY: 'keep-user-provider-key',
-    DSH_HOME: '/home/user/.dsh',
-    DSH_AGENTS_HOME: '/home/user/.agents',
-    DSH_SESSION_ID: 'parent-session-leak',
-    DSH_WEB_URL: 'http://127.0.0.1:9999',
-    DSH_PROFILE: 'web',
-    DSH_NODE_EXECUTABLE: '/app/dsh/DeepSeek Harness',
-    DSH_INSTALL_DIR: '/app/dsh/resources/app.asar/dsh',
-  }
+    PATH: "/usr/bin",
+    DEEPSEEK_API_KEY: "keep-user-provider-key",
+    DSH_HOME: "/home/user/.dsh",
+    DSH_AGENTS_HOME: "/home/user/.agents",
+    DSH_SESSION_ID: "parent-session-leak",
+    DSH_WEB_URL: "http://127.0.0.1:9999",
+    DSH_PROFILE: "web",
+    DSH_NODE_EXECUTABLE: "/app/dsh/DeepSeek Harness",
+    DSH_INSTALL_DIR: "/app/dsh/resources/app.asar/dsh",
+  };
 
   const clean = buildIsolatedRuntimeEnv({
     metisHome,
     baseEnv: dirtyParentEnv,
-    dshInstallDir: '/opt/metis/runtime',
-  })
+    dshInstallDir: "/opt/metis/runtime",
+  });
 
-  assert.equal(clean.METIS_HOME, metisHome)
-  assert.equal(clean.DSH_HOME, resolveMetisHostHome(metisHome))
-  assert.equal(clean.DSH_HOME, join(metisHome, 'host'))
-  assert.equal(clean.DSH_AGENTS_HOME, resolveMetisAgentsHome(metisHome))
-  assert.equal(clean.DSH_AGENTS_HOME, join(metisHome, 'agents'))
-  assert.equal(clean.DSH_INSTALL_DIR, '/opt/metis/runtime')
-  assert.equal(clean.DEEPSEEK_API_KEY, 'keep-user-provider-key')
-  assert.equal(clean.DSH_SESSION_ID, undefined)
-  assert.equal(clean.DSH_WEB_URL, undefined)
-  assert.equal(clean.DSH_PROFILE, undefined)
-  assert.equal(clean.DSH_NODE_EXECUTABLE, undefined)
+  assert.equal(clean.METIS_HOME, metisHome);
+  assert.equal(clean.DSH_HOME, resolveMetisHostHome(metisHome));
+  assert.equal(clean.DSH_HOME, join(metisHome, "host"));
+  assert.equal(clean.DSH_AGENTS_HOME, resolveMetisAgentsHome(metisHome));
+  assert.equal(clean.DSH_AGENTS_HOME, join(metisHome, "agents"));
+  assert.equal(clean.DSH_INSTALL_DIR, "/opt/metis/runtime");
+  assert.equal(clean.DEEPSEEK_API_KEY, "keep-user-provider-key");
+  assert.equal(clean.DSH_SESSION_ID, undefined);
+  assert.equal(clean.DSH_WEB_URL, undefined);
+  assert.equal(clean.DSH_PROFILE, undefined);
+  assert.equal(clean.DSH_NODE_EXECUTABLE, undefined);
 
   const withoutExplicitInstall = buildIsolatedRuntimeEnv({
     metisHome,
     baseEnv: dirtyParentEnv,
-  })
-  assert.equal(withoutExplicitInstall.DSH_INSTALL_DIR, undefined)
-})
+  });
+  assert.equal(withoutExplicitInstall.DSH_INSTALL_DIR, undefined);
+});
 
-test('applyIsolatedRuntimeEnv mutates target env in-place and removes leaked vars', () => {
-  const metisHome = resolve('/tmp/metis-inplace-test')
+test("applyIsolatedRuntimeEnv mutates target env in-place and removes leaked vars", () => {
+  const metisHome = resolve("/tmp/metis-inplace-test");
   const env: NodeJS.ProcessEnv = {
-    DSH_HOME: '/should/not/survive',
-    DSH_SESSION_ID: 'leaked',
-  }
+    DSH_HOME: "/should/not/survive",
+    DSH_SESSION_ID: "leaked",
+  };
 
-  const paths = applyIsolatedRuntimeEnv({ metisHome }, env)
-  assert.equal(paths.metisHome, metisHome)
-  assert.equal(paths.hostHome, join(metisHome, 'host'))
-  assert.equal(env.DSH_HOME, join(metisHome, 'host'))
-  assert.equal(env.DSH_AGENTS_HOME, join(metisHome, 'agents'))
-  assert.equal(env.DSH_SESSION_ID, undefined)
-})
+  const paths = applyIsolatedRuntimeEnv({ metisHome }, env);
+  assert.equal(paths.metisHome, metisHome);
+  assert.equal(paths.hostHome, join(metisHome, "host"));
+  assert.equal(env.DSH_HOME, join(metisHome, "host"));
+  assert.equal(env.DSH_AGENTS_HOME, join(metisHome, "agents"));
+  assert.equal(env.DSH_SESSION_ID, undefined);
+});
+
+test("resolveMetisDefaultWorkspaceDir resolves <METIS_HOME>/workspace", () => {
+  const metisHome = resolve("/tmp/metis-workspace-test");
+  assert.equal(
+    resolveMetisDefaultWorkspaceDir(metisHome),
+    join(metisHome, "workspace"),
+  );
+  assert.equal(
+    resolveMetisDefaultWorkspaceDir(join(metisHome, ".", "nested", "..")),
+    join(metisHome, "workspace"),
+  );
+});
+
+test("initializeMetisDefaultWorkspace initializes <METIS_HOME>/workspace when registry is empty", async () => {
+  const metisHome = resolve("/tmp/metis-fresh-home");
+  const expectedDir = resolveMetisDefaultWorkspaceDir(metisHome);
+  let capturedPath: string | undefined;
+
+  const fakeCtx = {
+    get(serviceName: string) {
+      if (serviceName !== "workspaceRegistry") return undefined;
+      return {
+        list: () => [],
+        initializeDefault: async (resolveDirectory: () => Promise<string>) => {
+          capturedPath = await resolveDirectory();
+          return { id: "ws-default-1", path: capturedPath, title: "workspace" };
+        },
+      };
+    },
+  };
+
+  const result = await initializeMetisDefaultWorkspace(fakeCtx, metisHome);
+  assert.equal(result.status, "initialized");
+  assert.equal(result.defaultDir, expectedDir);
+  assert.equal(capturedPath, expectedDir);
+  assert.deepEqual(result.workspace, {
+    id: "ws-default-1",
+    path: expectedDir,
+    title: "workspace",
+  });
+});
+
+test("initializeMetisDefaultWorkspace skips when registry already has workspaces", async () => {
+  const metisHome = resolve("/tmp/metis-existing-home");
+  let initializeCalls = 0;
+
+  const fakeCtx = {
+    get(serviceName: string) {
+      if (serviceName !== "workspaceRegistry") return undefined;
+      return {
+        list: () => [
+          {
+            id: "ws-legacy",
+            path: "/Users/alice/Documents/deepseek-harness/default-workspace",
+            title: "default-workspace",
+          },
+        ],
+        initializeDefault: async () => {
+          initializeCalls += 1;
+          return undefined;
+        },
+      };
+    },
+  };
+
+  const result = await initializeMetisDefaultWorkspace(fakeCtx, metisHome);
+  assert.equal(result.status, "skipped");
+  assert.equal(result.defaultDir, resolveMetisDefaultWorkspaceDir(metisHome));
+  assert.equal(result.workspace, undefined);
+  assert.equal(initializeCalls, 0);
+});
+
+test("initializeMetisDefaultWorkspace skips when runtime rejects eligibility (historical sessions or deleted default)", async () => {
+  const metisHome = resolve("/tmp/metis-history-home");
+  let resolverCalled = false;
+
+  const fakeCtx = {
+    get(serviceName: string) {
+      if (serviceName !== "workspaceRegistry") return undefined;
+      return {
+        list: () => [],
+        initializeDefault: async (resolveDirectory: () => Promise<string>) => {
+          void resolveDirectory;
+          return undefined;
+        },
+      };
+    },
+  };
+
+  const result = await initializeMetisDefaultWorkspace(fakeCtx, metisHome);
+  assert.equal(result.status, "skipped");
+  assert.equal(result.workspace, undefined);
+  assert.equal(resolverCalled, false);
+});
+
+test("initializeMetisDefaultWorkspace treats returned existing default without invoking resolver as skipped", async () => {
+  const metisHome = resolve("/tmp/metis-existing-default-home");
+  const existing = {
+    id: "ws-old-default",
+    path: "/Users/alice/Documents/deepseek-harness/default-workspace",
+    title: "default-workspace",
+  };
+
+  const fakeCtx = {
+    workspaceRegistry: {
+      initializeDefault: async () => existing,
+    },
+  };
+
+  const result = await initializeMetisDefaultWorkspace(fakeCtx, metisHome);
+  assert.equal(result.status, "skipped");
+  assert.deepEqual(result.workspace, existing);
+});
+
+test("initializeMetisDefaultWorkspace returns unavailable when workspaceRegistry is absent", async () => {
+  const metisHome = resolve("/tmp/metis-no-registry");
+  const result = await initializeMetisDefaultWorkspace(
+    { get: () => undefined },
+    metisHome,
+  );
+  assert.equal(result.status, "unavailable");
+  assert.equal(result.defaultDir, resolveMetisDefaultWorkspaceDir(metisHome));
+  assert.equal(result.workspace, undefined);
+});

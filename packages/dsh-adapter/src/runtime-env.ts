@@ -1,47 +1,52 @@
-import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 
 /**
  * Environment variables that could leak host DSH state/sessions or runtime binaries
  * into a Metis process when launched from another DSH terminal or host environment.
  */
 export const LEAKED_DSH_ENV_KEYS = [
-  'DSH_HOME',
-  'DSH_AGENTS_HOME',
-  'DSH_PROFILE',
-  'DSH_PROFILE_DIR',
-  'DSH_SESSION_ID',
-  'DSH_WEB_URL',
-  'DSH_DATA_DIR',
-  'DSH_CONFIG_DIR',
-  'DSH_CACHE_DIR',
-  'DSH_STATE_DIR',
-  'DSH_NODE_EXECUTABLE',
-  'DSH_INSTALL_DIR',
-  'DSH_SHELL',
-] as const
+  "DSH_HOME",
+  "DSH_AGENTS_HOME",
+  "DSH_PROFILE",
+  "DSH_PROFILE_DIR",
+  "DSH_SESSION_ID",
+  "DSH_WEB_URL",
+  "DSH_DATA_DIR",
+  "DSH_CONFIG_DIR",
+  "DSH_CACHE_DIR",
+  "DSH_STATE_DIR",
+  "DSH_NODE_EXECUTABLE",
+  "DSH_INSTALL_DIR",
+  "DSH_SHELL",
+] as const;
 
 /** Resolve Metis single state root (`METIS_HOME`, defaulting to `~/.metis`). */
 export function resolveMetisHome(env: NodeJS.ProcessEnv = process.env): string {
-  const configured = env.METIS_HOME?.trim()
-  return configured ? resolve(configured) : join(homedir(), '.metis')
+  const configured = env.METIS_HOME?.trim();
+  return configured ? resolve(configured) : join(homedir(), ".metis");
 }
 
 /** Resolve isolated underlying host runtime home under `METIS_HOME/host`. */
 export function resolveMetisHostHome(metisHome: string): string {
-  return join(resolve(metisHome), 'host')
+  return join(resolve(metisHome), "host");
 }
 
 /** Resolve isolated agent configuration root under `METIS_HOME/agents`. */
 export function resolveMetisAgentsHome(metisHome: string): string {
-  return join(resolve(metisHome), 'agents')
+  return join(resolve(metisHome), "agents");
+}
+
+/** Resolve Metis default workspace directory under `METIS_HOME/workspace`. */
+export function resolveMetisDefaultWorkspaceDir(metisHome: string): string {
+  return join(resolve(metisHome), "workspace");
 }
 
 export interface IsolatedRuntimeEnvOptions {
-  readonly metisHome: string
-  readonly baseEnv?: NodeJS.ProcessEnv
-  readonly dshInstallDir?: string
-  readonly agentsHome?: string
+  readonly metisHome: string;
+  readonly baseEnv?: NodeJS.ProcessEnv;
+  readonly dshInstallDir?: string;
+  readonly agentsHome?: string;
 }
 
 /**
@@ -49,42 +54,50 @@ export interface IsolatedRuntimeEnvOptions {
  * never reads or mutates the host machine's `~/.dsh` or `~/.agents` state
  * (even when launched from inside another DSH session).
  */
-export function buildIsolatedRuntimeEnv(options: IsolatedRuntimeEnvOptions): NodeJS.ProcessEnv {
-  const metisHome = resolve(options.metisHome)
-  const hostHome = resolveMetisHostHome(metisHome)
-  const agentsHome = options.agentsHome ? resolve(options.agentsHome) : resolveMetisAgentsHome(metisHome)
+export function buildIsolatedRuntimeEnv(
+  options: IsolatedRuntimeEnvOptions,
+): NodeJS.ProcessEnv {
+  const metisHome = resolve(options.metisHome);
+  const hostHome = resolveMetisHostHome(metisHome);
+  const agentsHome = options.agentsHome
+    ? resolve(options.agentsHome)
+    : resolveMetisAgentsHome(metisHome);
 
-  const env: NodeJS.ProcessEnv = { ...(options.baseEnv ?? process.env) }
+  const env: NodeJS.ProcessEnv = { ...(options.baseEnv ?? process.env) };
   for (const key of LEAKED_DSH_ENV_KEYS) {
-    delete env[key]
+    delete env[key];
   }
-  env.METIS_HOME = metisHome
-  env.DSH_HOME = hostHome
-  env.DSH_AGENTS_HOME = agentsHome
+  env.METIS_HOME = metisHome;
+  env.DSH_HOME = hostHome;
+  env.DSH_AGENTS_HOME = agentsHome;
   if (options.dshInstallDir) {
-    env.DSH_INSTALL_DIR = options.dshInstallDir
+    env.DSH_INSTALL_DIR = options.dshInstallDir;
   }
-  return env
+  return env;
 }
 
 /** Apply isolated runtime environment variables in-place to `targetEnv` (default: `process.env`). */
 export function applyIsolatedRuntimeEnv(
-  options: Omit<IsolatedRuntimeEnvOptions, 'baseEnv'>,
+  options: Omit<IsolatedRuntimeEnvOptions, "baseEnv">,
   targetEnv: NodeJS.ProcessEnv = process.env,
-): { readonly metisHome: string; readonly hostHome: string; readonly agentsHome: string } {
-  const next = buildIsolatedRuntimeEnv({ ...options, baseEnv: targetEnv })
+): {
+  readonly metisHome: string;
+  readonly hostHome: string;
+  readonly agentsHome: string;
+} {
+  const next = buildIsolatedRuntimeEnv({ ...options, baseEnv: targetEnv });
   for (const key of LEAKED_DSH_ENV_KEYS) {
-    delete targetEnv[key]
+    delete targetEnv[key];
   }
-  targetEnv.METIS_HOME = next.METIS_HOME
-  targetEnv.DSH_HOME = next.DSH_HOME
-  targetEnv.DSH_AGENTS_HOME = next.DSH_AGENTS_HOME
+  targetEnv.METIS_HOME = next.METIS_HOME;
+  targetEnv.DSH_HOME = next.DSH_HOME;
+  targetEnv.DSH_AGENTS_HOME = next.DSH_AGENTS_HOME;
   if (next.DSH_INSTALL_DIR) {
-    targetEnv.DSH_INSTALL_DIR = next.DSH_INSTALL_DIR
+    targetEnv.DSH_INSTALL_DIR = next.DSH_INSTALL_DIR;
   }
   return {
     metisHome: next.METIS_HOME!,
     hostHome: next.DSH_HOME!,
     agentsHome: next.DSH_AGENTS_HOME!,
-  }
+  };
 }
