@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -488,6 +488,538 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
       )
       assert.equal(closeRes.status, 200)
       assert.equal(service.listSessions().length, 0)
+
+      // Calling close again must be idempotent and never throw
+      const closeAgainRes = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionClose}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: sid }),
+        }),
+      )
+      assert.equal(closeAgainRes.status, 200)
+      assert.equal(service.listSessions().length, 0)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('never leaves session stuck in running on subprocess crash, restores state after permission, and supports idempotent close & idle reaping', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-recovery-'))
+    let clock = 50_000
+
+    const createCrashingOrPermChild = (mode: 'v1-crash' | 'v2-crash' | 'perm-running'): ManagedChildProcess => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      const send = (frame: Record<string, unknown>) => {
+        agentToClient.write(JSON.stringify(frame) + '\n')
+      }
+      const kill = () => {
+        agentToClient.end()
+        clientToAgent.end()
+        return true
+      }
+
+      let pendingPromptId: unknown
+      let buf = ''
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (line) {
+            const msg = JSON.parse(line) as Record<string, unknown>
+            if (msg.method === 'initialize') {
+              if (mode === 'v2-crash') {
+                send({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: { protocolVersion: 2, info: { name: 'v2-mock', version: '2.0.0' }, capabilities: { session: {} } },
+                })
+              } else {
+                send({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: {
+                    protocolVersion: 1,
+                    agentInfo: { name: 'Antigravity ACP Server', version: '1.5.30' },
+                    agentCapabilities: { sessionCapabilities: { close: {} } },
+                    authMethods: [{ id: 'terminal-login', name: 'Login', type: 'terminal' }],
+                  },
+                })
+              }
+            } else if (msg.method === 'session/new') {
+              send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `sess-${mode}`, configOptions: [] } })
+            } else if (msg.method === 'session/prompt') {
+              const p = msg.params as { sessionId: string }
+              if (mode === 'v1-crash') {
+                queueMicrotask(() => {
+                  kill()
+                })
+              } else if (mode === 'v2-crash') {
+                send({ jsonrpc: '2.0', id: msg.id, result: { messageId: 'm-v2' } })
+                queueMicrotask(() => {
+                  send({
+                    jsonrpc: '2.0',
+                    method: 'session/update',
+                    params: { sessionId: p.sessionId, update: { sessionUpdate: 'state_update', state: 'running' } },
+                  })
+                  kill()
+                })
+              } else {
+                pendingPromptId = msg.id
+                send({
+                  jsonrpc: '2.0',
+                  id: 'perm-restore-1',
+                  method: 'session/request_permission',
+                  params: {
+                    sessionId: p.sessionId,
+                    toolCall: { toolCallId: 'tc-r', title: 'Approve step' },
+                    options: [{ optionId: 'allow_once', name: 'Allow once' }],
+                  },
+                })
+              }
+            } else if (msg.id === 'perm-restore-1') {
+              // Finish turn after a brief delay so caller can observe 'running' right after respondPermission
+              setTimeout(() => {
+                if (pendingPromptId !== undefined) {
+                  send({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn' } })
+                }
+              }, 30)
+            } else if (msg.method === 'session/close') {
+              send({ jsonrpc: '2.0', id: msg.id, result: null })
+            }
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+
+      return { stdin: clientToAgent, stdout: agentToClient, kill }
+    }
+
+    let nextMode: 'v1-crash' | 'v2-crash' | 'perm-running' = 'v1-crash'
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      now: () => clock,
+      idleTimeoutMs: 5_000,
+      spawnImpl: () => createCrashingOrPermChild(nextMode),
+    })
+
+    try {
+      // 1) v1 subprocess crash mid-prompt transitions state to 'idle' with error event
+      nextMode = 'v1-crash'
+      const s1 = await service.createSession({ driverId: 'agy', cwd: dir })
+      service.startPromptAsync({ sessionId: s1.sessionId, text: 'crash v1' })
+      await new Promise((r) => setTimeout(r, 40))
+      const ev1 = service.getSessionEvents(s1.sessionId)
+      assert.equal(ev1.session.state, 'idle')
+      assert.equal(
+        ev1.events.some((e) => e.event.kind === 'state_update' && e.event.state === 'idle' && e.event.stopReason === 'error'),
+        true,
+      )
+      // Closing an already-dead session is idempotent and removes it from listSessions()
+      await service.closeSession(s1.sessionId)
+      await service.closeSession(s1.sessionId)
+      assert.equal(service.listSessions().some((s) => s.sessionId === s1.sessionId), false)
+
+      // 2) v2 subprocess crash mid-prompt transitions state to 'idle' while preserving persisted session until deleted
+      nextMode = 'v2-crash'
+      const s2 = await service.createSession({ driverId: 'agy', cwd: dir })
+      service.startPromptAsync({ sessionId: s2.sessionId, text: 'crash v2' })
+      await new Promise((r) => setTimeout(r, 40))
+      const ev2 = service.getSessionEvents(s2.sessionId)
+      assert.equal(ev2.session.state, 'idle')
+      assert.equal(
+        ev2.events.some((e) => e.event.kind === 'state_update' && e.event.state === 'idle' && e.event.stopReason === 'error'),
+        true,
+      )
+      await service.reapIdleSessions()
+      assert.equal(service.listSessions().some((s) => s.sessionId === s2.sessionId), true)
+      await service.deleteSession(s2.sessionId)
+      assert.equal(service.listSessions().some((s) => s.sessionId === s2.sessionId), false)
+
+      // 3) respondPermission restores requires_action -> running while prompt is active, then idle on completion
+      nextMode = 'perm-running'
+      const s3 = await service.createSession({ driverId: 'agy', cwd: dir })
+      service.startPromptAsync({ sessionId: s3.sessionId, text: 'ask permission' })
+      await new Promise((r) => setTimeout(r, 30))
+      const pendingState = service.getSessionEvents(s3.sessionId).session
+      assert.equal(pendingState.state, 'requires_action')
+      assert.equal(pendingState.pendingPermissions.length, 1)
+
+      service.respondPermission({
+        sessionId: s3.sessionId,
+        requestId: pendingState.pendingPermissions[0]!.requestId,
+        optionId: 'allow_once',
+      })
+      assert.equal(service.getSessionEvents(s3.sessionId).session.state, 'running')
+
+      await new Promise((r) => setTimeout(r, 70))
+      assert.equal(service.getSessionEvents(s3.sessionId).session.state, 'idle')
+
+      // Advance clock past idleTimeoutMs: reapIdleSessions stops idle subprocess while keeping persisted session listed
+      clock += 10_000
+      const reapedIdle = await service.reapIdleSessions()
+      assert.equal(reapedIdle.includes(s3.sessionId), true)
+      assert.equal(service.listSessions().some((s) => s.sessionId === s3.sessionId), true)
+      await service.closeSession(s3.sessionId)
+      assert.equal(service.listSessions().length, 0)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('persists ACP sessions & user/assistant transcript across service restarts and skips corrupt files', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-persist-'))
+    const workDir = join(dir, 'repo')
+    mkdirSync(workDir, { recursive: true })
+    const configFile = join(dir, 'acp-engines.json')
+    let clock = 100_000
+
+    const service1 = new MetisAcpService({
+      configFile,
+      now: () => clock,
+      spawnImpl: () => createFakeAcpChild(),
+    })
+
+    let sid = ''
+    try {
+      const created = await service1.createSession({
+        driverId: 'agy',
+        cwd: workDir,
+        isWorktree: true,
+        mainRepoRoot: dir,
+        branch: 'feat/acp-persist',
+      })
+      sid = created.sessionId
+      assert.equal(created.archived, false)
+      assert.equal(created.cwdExists, true)
+
+      clock += 1_000
+      await service1.sendPrompt({ sessionId: sid, text: 'Explain Wave 1' })
+
+      clock += 1_000
+      const archived = await service1.archiveSession(sid)
+      assert.equal(archived.ok, true)
+      assert.equal(archived.session.archived, true)
+      assert.equal(archived.session.archivedAtMs, clock)
+    } finally {
+      await service1.dispose()
+    }
+
+    // Plant a corrupt JSON file alongside the persisted session to verify resilient startup
+    writeFileSync(join(dir, 'acp-sessions', 'corrupt-session.json'), '{not-valid-json', 'utf8')
+
+    const service2 = new MetisAcpService({
+      configFile,
+      now: () => clock + 5_000,
+      spawnImpl: () => createFakeAcpChild(),
+    })
+    try {
+      const sessions = service2.listSessions()
+      assert.equal(sessions.length, 1)
+      assert.equal(sessions[0]?.sessionId, sid)
+      assert.equal(sessions[0]?.archived, true)
+      assert.equal(sessions[0]?.state, 'idle')
+      assert.equal(sessions[0]?.title, 'Probe Turn')
+      assert.equal(sessions[0]?.isWorktree, true)
+      assert.equal(sessions[0]?.branch, 'feat/acp-persist')
+
+      const history = service2.getSessionEvents(sid, 0)
+      const userChunks = history.events.filter(
+        (e) => e.event.kind === 'message_chunk' && e.event.role === 'user',
+      )
+      const assistantChunks = history.events.filter(
+        (e) => e.event.kind === 'message_chunk' && e.event.role === 'assistant',
+      )
+      assert.equal(userChunks.length, 1)
+      assert.equal(
+        userChunks[0]?.event.kind === 'message_chunk' && userChunks[0].event.text,
+        'Explain Wave 1',
+      )
+      assert.equal(assistantChunks.length, 1)
+      assert.equal(
+        assistantChunks[0]?.event.kind === 'message_chunk' && assistantChunks[0].event.text,
+        'OK',
+      )
+    } finally {
+      await service2.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('enforces archive busy guard, kills subprocess immediately, blocks archived prompts, and deletes persisted file', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-archive-'))
+    let killCount = 0
+    const spawnTrackingChild = (): ManagedChildProcess => {
+      const base = createFakeAcpChild()
+      return {
+        stdin: base.stdin,
+        stdout: base.stdout,
+        kill: (sig) => {
+          killCount += 1
+          return base.kill(sig)
+        },
+      }
+    }
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      spawnImpl: spawnTrackingChild,
+    })
+    const handler = createAcpFetchHandler(service)
+
+    try {
+      const created = await service.createSession({ driverId: 'agy', cwd: dir })
+      const sid = created.sessionId
+      const persistedPath = join(dir, 'acp-sessions', `${sid}.json`)
+      assert.equal(existsSync(persistedPath), true)
+
+      // Start a prompt that pauses on permission so session is busy (requires_action + activePrompts > 0)
+      const permPrompt = service.sendPrompt({ sessionId: sid, text: 'NEED_PERM' }).catch(() => {})
+      await new Promise((r) => setTimeout(r, 40))
+
+      // Archive without force -> 409 SESSION_BUSY
+      const busyRes = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionArchive}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: sid }),
+        }),
+      )
+      assert.equal(busyRes.status, 409)
+      const busyBody = (await busyRes.json()) as { ok: boolean; code: string }
+      assert.equal(busyBody.ok, false)
+      assert.equal(busyBody.code, 'SESSION_BUSY')
+
+      // Delete without force -> 409 SESSION_BUSY
+      const busyDelRes = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionDelete}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: sid }),
+        }),
+      )
+      assert.equal(busyDelRes.status, 409)
+      const busyDelBody = (await busyDelRes.json()) as { ok: boolean; code: string }
+      assert.equal(busyDelBody.code, 'SESSION_BUSY')
+
+      // Archive with force: true kills subprocess immediately while keeping session & events readable
+      const killsBefore = killCount
+      const forceArchRes = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionArchive}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: sid, force: true }),
+        }),
+      )
+      assert.equal(forceArchRes.status, 200)
+      await permPrompt
+      assert.equal(killCount > killsBefore, true)
+
+      const ev = service.getSessionEvents(sid)
+      assert.equal(ev.session.archived, true)
+      assert.equal(ev.events.some((e) => e.event.kind === 'message_chunk' && e.event.role === 'user'), true)
+
+      // Sending prompt to archived session -> 409 SESSION_ARCHIVED
+      const archPromptRes = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionPrompt}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: sid, text: 'should reject' }),
+        }),
+      )
+      assert.equal(archPromptRes.status, 409)
+      const archPromptBody = (await archPromptRes.json()) as { ok: boolean; code: string }
+      assert.equal(archPromptBody.ok, false)
+      assert.equal(archPromptBody.code, 'SESSION_ARCHIVED')
+
+      // Delete removes from listSessions() and deletes persisted file on disk (and is idempotent)
+      const delRes = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionDelete}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: sid }),
+        }),
+      )
+      assert.equal(delRes.status, 200)
+      assert.equal(service.listSessions().length, 0)
+      assert.equal(existsSync(persistedPath), false)
+
+      const delAgain = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionDelete}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: sid }),
+        }),
+      )
+      assert.equal(delAgain.status, 200)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('restoreSession enforces CWD_MISSING, skips eager spawn, and lazily respawns with resume + openSession fallback', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-restore-'))
+    const repoA = join(dir, 'repo-a')
+    const repoMissing = join(dir, 'repo-missing')
+    mkdirSync(repoA, { recursive: true })
+    mkdirSync(repoMissing, { recursive: true })
+
+    let spawnCount = 0
+    let resumeAttempts = 0
+    let failNextResume = false
+    let sessionCounter = 0
+    const createResumeCapableChild = (): ManagedChildProcess => {
+      spawnCount += 1
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      const send = (frame: Record<string, unknown>) => {
+        agentToClient.write(JSON.stringify(frame) + '\n')
+      }
+      let buf = ''
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (line) {
+            const msg = JSON.parse(line) as Record<string, unknown>
+            if (msg.method === 'initialize') {
+              send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  protocolVersion: 1,
+                  agentInfo: { name: 'Resume Mock', version: '1.5.30' },
+                  agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } },
+                  authMethods: [{ id: 'terminal-login', name: 'Login', type: 'terminal' }],
+                },
+              })
+            } else if (msg.method === 'session/new') {
+              sessionCounter += 1
+              send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { sessionId: `native-sess-${sessionCounter}`, configOptions: [] },
+              })
+            } else if (msg.method === 'session/resume') {
+              resumeAttempts += 1
+              const p = msg.params as { sessionId: string }
+              if (failNextResume) {
+                send({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  error: { code: -32002, message: 'session expired' },
+                })
+              } else {
+                send({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: { sessionId: p.sessionId, configOptions: [] },
+                })
+              }
+            } else if (msg.method === 'session/prompt') {
+              const p = msg.params as { sessionId: string; prompt: Array<{ text?: string }> }
+              send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: p.sessionId,
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    messageId: `m-${Date.now()}`,
+                    content: { type: 'text', text: `echo:${p.sessionId}:${p.prompt?.[0]?.text ?? ''}` },
+                  },
+                },
+              })
+              send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+            } else if (msg.method === 'session/close') {
+              send({ jsonrpc: '2.0', id: msg.id, result: null })
+            }
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      return {
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        kill: () => {
+          agentToClient.end()
+          clientToAgent.end()
+          return true
+        },
+      }
+    }
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      spawnImpl: createResumeCapableChild,
+    })
+    const handler = createAcpFetchHandler(service)
+
+    try {
+      // 1. Deleted cwd blocks restore with 409 CWD_MISSING
+      const sMissing = await service.createSession({ driverId: 'agy', cwd: repoMissing })
+      await service.archiveSession(sMissing.sessionId)
+      safeRemoveTree(repoMissing)
+
+      const missingRestoreRes = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionRestore}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: sMissing.sessionId }),
+        }),
+      )
+      assert.equal(missingRestoreRes.status, 409)
+      const missingBody = (await missingRestoreRes.json()) as { ok: boolean; code: string }
+      assert.equal(missingBody.ok, false)
+      assert.equal(missingBody.code, 'CWD_MISSING')
+
+      // 2. Existing cwd restores without spawning, then lazily respawns via session/resume
+      const sA = await service.createSession({ driverId: 'agy', cwd: repoA })
+      const spawnsAfterCreate = spawnCount
+      await service.archiveSession(sA.sessionId)
+
+      const restoreRes = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionRestore}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: sA.sessionId }),
+        }),
+      )
+      assert.equal(restoreRes.status, 200)
+      const restoredBody = (await restoreRes.json()) as { ok: boolean; session: { archived: boolean } }
+      assert.equal(restoredBody.ok, true)
+      assert.equal(restoredBody.session.archived, false)
+      assert.equal(spawnCount, spawnsAfterCreate, 'restoreSession must not eagerly spawn a subprocess')
+
+      await service.sendPrompt({ sessionId: sA.sessionId, text: 'after resume' })
+      assert.equal(spawnCount, spawnsAfterCreate + 1)
+      assert.equal(resumeAttempts, 1)
+      const evAfterResume = service.getSessionEvents(sA.sessionId).events
+      assert.equal(
+        evAfterResume.some(
+          (e) =>
+            e.event.kind === 'message_chunk' &&
+            e.event.role === 'assistant' &&
+            e.event.text.includes('echo:native-sess-2:after resume'),
+        ),
+        true,
+      )
+
+      // 3. When session/resume fails on next lazy respawn, falls back cleanly to session/new
+      await service.archiveSession(sA.sessionId)
+      await service.restoreSession(sA.sessionId)
+      failNextResume = true
+      await service.sendPrompt({ sessionId: sA.sessionId, text: 'after fallback' })
+      assert.equal(resumeAttempts, 2)
+      const evAfterFallback = service.getSessionEvents(sA.sessionId).events
+      assert.equal(
+        evAfterFallback.some(
+          (e) =>
+            e.event.kind === 'message_chunk' &&
+            e.event.role === 'assistant' &&
+            e.event.text.includes('echo:native-sess-3:after fallback'),
+        ),
+        true,
+      )
     } finally {
       await service.dispose()
       safeRemoveTree(dir)

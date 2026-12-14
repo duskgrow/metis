@@ -383,6 +383,80 @@ describe('packages/acp-runtime v1 & v2 turn lifecycle, telemetry & callbacks', (
       client.close()
     }
   })
+
+  it('emits idle error state_update when subprocess exits mid-turn on ACP v1 and v2', async () => {
+    // 1) ACP v2: transport closes after prompt ack while waiting for idle state_update
+    const v2Events: NormalizedSessionEvent[] = []
+    let v2Peer!: MockAgentPeer
+    v2Peer = createMockAgentPeer((msg, p) => {
+      if (msg.method === 'initialize') {
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { protocolVersion: 2, info: { name: 'v2-crash', version: '2.0.0' }, capabilities: { session: {} } },
+        })
+      } else if (msg.method === 'session/new') {
+        p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'v2-crash-sess', configOptions: [] } })
+      } else if (msg.method === 'session/prompt') {
+        p.send({ jsonrpc: '2.0', id: msg.id, result: { messageId: 'u-crash' } })
+        queueMicrotask(() => {
+          p.send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: 'v2-crash-sess', update: { sessionUpdate: 'state_update', state: 'running' } },
+          })
+          // Simulate unexpected subprocess crash/EOF without sending state_update: idle
+          v2Peer.transport.dispose()
+        })
+      }
+    })
+
+    const v2Client = new AcpClient({
+      transport: v2Peer.transport,
+      onEvent: (ev) => v2Events.push(ev),
+    })
+    try {
+      await v2Client.initialize({ preferredVersion: 2 })
+      const created = await v2Client.createSession({ cwd: '/workspace/crash' })
+      const res = await v2Client.sendPrompt(created.sessionId, [{ type: 'text', text: 'boom' }])
+      assert.equal(res.stopReason, 'error')
+      const idleEvents = v2Events.filter((e) => e.kind === 'state_update' && e.state === 'idle')
+      assert.equal(idleEvents.length, 1)
+      assert.equal(idleEvents[0]?.kind === 'state_update' && idleEvents[0].stopReason, 'error')
+    } finally {
+      v2Client.close()
+    }
+
+    // 2) ACP v1: transport closes while blocking session/prompt is in flight
+    const v1Events: NormalizedSessionEvent[] = []
+    let v1Peer!: MockAgentPeer
+    v1Peer = createMockAgentPeer((msg, p) => {
+      if (msg.method === 'initialize') {
+        p.send({ jsonrpc: '2.0', id: msg.id, result: agyFixture.initializeV1Response })
+      } else if (msg.method === 'session/new') {
+        p.send({ jsonrpc: '2.0', id: msg.id, result: agyFixture.sessionNewResponse })
+      } else if (msg.method === 'session/prompt') {
+        queueMicrotask(() => {
+          v1Peer.transport.dispose()
+        })
+      }
+    })
+
+    const v1Client = new AcpClient({
+      transport: v1Peer.transport,
+      onEvent: (ev) => v1Events.push(ev),
+    })
+    try {
+      await v1Client.initialize({ preferredVersion: 1 })
+      const created = await v1Client.createSession({ cwd: '/workspace/crash-v1' })
+      await assert.rejects(() => v1Client.sendPrompt(created.sessionId, [{ type: 'text', text: 'boom' }]))
+      const idleEvents = v1Events.filter((e) => e.kind === 'state_update' && e.state === 'idle')
+      assert.equal(idleEvents.length, 1)
+      assert.equal(idleEvents[0]?.kind === 'state_update' && idleEvents[0].stopReason, 'error')
+    } finally {
+      v1Client.close()
+    }
+  })
 })
 
 describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
@@ -573,6 +647,72 @@ describe('packages/acp-runtime drivers, quota probe & supervisor', () => {
       const reaped2 = await supervisor.reapIdleSessions()
       assert.equal(reaped2.length > 0, true)
       assert.equal(supervisor.activeSessionCount, 0)
+    } finally {
+      await supervisor.dispose()
+    }
+  })
+
+  it('resumeSession uses session/resume when supported and falls back cleanly to session/new on error', async () => {
+    let mode: 'resume-ok' | 'resume-fail' = 'resume-ok'
+    const methodsCalled: string[] = []
+    const supervisor = new AcpSupervisor({
+      spawnImpl: () => {
+        const peer = createMockAgentPeer((msg, p) => {
+          if (typeof msg.method === 'string') methodsCalled.push(msg.method)
+          if (msg.method === 'initialize') {
+            p.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: 2,
+                info: { name: 'mock', version: '1.0.0' },
+                capabilities: { session: { resume: {} } },
+              },
+            })
+          } else if (msg.method === 'session/resume') {
+            if (mode === 'resume-ok') {
+              p.send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { sessionId: (msg.params as { sessionId: string }).sessionId, configOptions: [] },
+              })
+            } else {
+              p.send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                error: { code: -32002, message: 'session not found on driver' },
+              })
+            }
+          } else if (msg.method === 'session/new') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'fresh-sid-fallback', configOptions: [] } })
+          } else if (msg.method === 'session/close') {
+            p.send({ jsonrpc: '2.0', id: msg.id, result: null })
+          }
+        })
+        return peer.child
+      },
+    })
+
+    try {
+      mode = 'resume-ok'
+      const r1 = await supervisor.resumeSession('k1', AGY_DRIVER, {
+        cwd: '/repo',
+        driverSessionId: 'native-123',
+      })
+      assert.equal(r1.resumed, true)
+      assert.equal(r1.created.sessionId, 'native-123')
+      assert.equal(supervisor.getSession('k1')?.sessionId, 'native-123')
+
+      mode = 'resume-fail'
+      const r2 = await supervisor.resumeSession('k2', AGY_DRIVER, {
+        cwd: '/repo',
+        driverSessionId: 'stale-999',
+      })
+      assert.equal(r2.resumed, false)
+      assert.equal(r2.created.sessionId, 'fresh-sid-fallback')
+      assert.equal(supervisor.getSession('k2')?.sessionId, 'fresh-sid-fallback')
+      assert.equal(methodsCalled.includes('session/resume'), true)
+      assert.equal(methodsCalled.includes('session/new'), true)
     } finally {
       await supervisor.dispose()
     }

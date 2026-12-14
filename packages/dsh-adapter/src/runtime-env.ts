@@ -42,6 +42,19 @@ export function resolveMetisDefaultWorkspaceDir(metisHome: string): string {
   return join(resolve(metisHome), "workspace");
 }
 
+/** Resolve Metis managed Git worktrees root under `METIS_HOME/worktrees`. */
+export function resolveMetisWorktreesDir(metisHome: string): string {
+  return join(resolve(metisHome), "worktrees");
+}
+
+/** Resolve Metis persisted ACP sessions root under `METIS_HOME/acp-sessions`. */
+export function resolveMetisAcpSessionsDir(metisHome?: string): string {
+  const root = metisHome?.trim()
+    ? resolve(metisHome.trim())
+    : resolveMetisHome();
+  return join(root, "acp-sessions");
+}
+
 export interface IsolatedRuntimeEnvOptions {
   readonly metisHome: string;
   readonly baseEnv?: NodeJS.ProcessEnv;

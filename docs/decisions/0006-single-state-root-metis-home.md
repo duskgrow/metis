@@ -16,7 +16,10 @@ Metis 产品矩阵在单台个人主机上同时包含配置、设备密钥、�
 - `electron-data/`：桌面端隔离的浏览器分区与视图存储；
 - `host/`：隔离的底层主机运行时根目录（启动前强制覆盖 `DSH_HOME=$METIS_HOME/host` 并剥离父进程残留的 `DSH_*` 运行态变量，确保 Metis 绝不读写宿主的 `~/.dsh`），内部包含 `profile/`、`sessions/`、`storages/`、`cache/`；
 - `agents/`：隔离的 Metis 代理扩展目录（强制覆盖 `DSH_AGENTS_HOME=$METIS_HOME/agents`）；
-- `workspace/`：全新环境的默认工作区目录（仅在工作区注册表与历史会话均为空时自动初始化，不迁改已有用户的历史工作区）。
+- `workspace/`：全新环境的默认工作区目录（仅在工作区注册表与历史会话均为空时自动初始化，不迁改已有用户的历史工作区）；
+- `worktrees/`：Metis 托管创建的 Git Worktree 根目录（按仓库与分支目录隔离存放，独立维护各 Worktree 的工作目录与 `HEAD`）；
+- `acp-engines.json`：按需启用的外部 ACP 智能体引擎配置（[ADR 0008](./0008-multi-engine-acp-runtime.md)，未启用时不存在）；
+- `acp-sessions/`：持久化的外部 ACP 智能体引擎会话元数据与对话记录（支持跨 Server 重启保留，以及归档、只读回看、恢复与永久删除）。
 
 开发与测试场景只需设置独立的 `METIS_HOME` 即可实现完全隔离，不读取也不污染用户的默认 `~/.metis`。
 

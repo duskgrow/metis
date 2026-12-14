@@ -85,10 +85,12 @@ export {
   LEAKED_DSH_ENV_KEYS,
   applyIsolatedRuntimeEnv,
   buildIsolatedRuntimeEnv,
+  resolveMetisAcpSessionsDir,
   resolveMetisAgentsHome,
   resolveMetisDefaultWorkspaceDir,
   resolveMetisHome,
   resolveMetisHostHome,
+  resolveMetisWorktreesDir,
   type IsolatedRuntimeEnvOptions,
 } from "./runtime-env.ts";
 export {

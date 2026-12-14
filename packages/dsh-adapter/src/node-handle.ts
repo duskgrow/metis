@@ -213,7 +213,7 @@ export class ManagedNodeHandle implements MetisNodeHandle {
     if (cookie.length > 0) headers.set('cookie', cookie)
     const response = await this.fetchImpl(url, { ...init, headers })
     if (!response.ok) {
-      const bodySnippet = await response.text().then((t) => t.slice(0, 200), () => '')
+      const bodySnippet = await response.text().then((t) => t.slice(0, 2048), () => '')
       const suffix = bodySnippet.length > 0 ? `: ${bodySnippet}` : ''
       throw new Error(
         `dsh-adapter: ${methodName}(${url.pathname}) failed on node "${this.nodeId}" with HTTP ${String(response.status)}${suffix}`,

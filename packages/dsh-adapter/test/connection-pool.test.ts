@@ -225,3 +225,59 @@ test('MetisNodeHandle supports agent context waterfall, openStream bidirectional
     await pool.dispose()
   }
 })
+
+test('MetisNodeHandle preserves structured HTTP error payloads up to 2048 chars without premature truncation', async () => {
+  const pool = new MetisNodeConnectionPool()
+  const longPath = '/very/long/workspace/path/' + 'nested-dir/'.repeat(30) + 'worktree-leaf'
+  const structuredErrorPayload = JSON.stringify({
+    ok: false,
+    code: 'DIRTY_WORKTREE',
+    dirtyCount: 3,
+    error: `Worktree ${longPath} has 3 uncommitted changes. Pass force=true to remove.`,
+  })
+  assert.ok(structuredErrorPayload.length > 350 && structuredErrorPayload.length < 2048)
+
+  const oversizedBody = 'X'.repeat(3000)
+
+  const mockFetch: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    if (url.includes('/oversized')) {
+      return new Response(oversizedBody, { status: 500, headers: { 'content-type': 'text/plain' } })
+    }
+    return new Response(structuredErrorPayload, {
+      status: 409,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+
+  const handle = await pool.connectNode({
+    nodeId: 'node-err',
+    baseUrl: 'http://127.0.0.1:4310',
+    getCookieHeader: () => '',
+    fetchImpl: mockFetch,
+    webSocketImpl: MockWebSocket,
+  })
+  try {
+    await assert.rejects(
+      () => handle.fetchJson('/api/metis/workspace-git/worktree/remove', { method: 'POST' }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error)
+        assert.ok(err.message.includes('HTTP 409'))
+        assert.ok(err.message.includes(structuredErrorPayload), `expected full structured payload in: ${err.message}`)
+        return true
+      },
+    )
+
+    await assert.rejects(
+      () => handle.fetchJson('/api/oversized'),
+      (err: unknown) => {
+        assert.ok(err instanceof Error)
+        const suffix = err.message.split('HTTP 500: ')[1] ?? ''
+        assert.equal(suffix.length, 2048)
+        return true
+      },
+    )
+  } finally {
+    await pool.dispose()
+  }
+})

@@ -1,7 +1,18 @@
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { stat, unlink } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { resolveMetisAcpSessionsDir } from '@metis/dsh-adapter'
 import {
   AcpClient,
   AcpSupervisor,
@@ -19,6 +30,7 @@ import {
   type AcpPermissionRequest,
   type AcpPermissionResponse,
   type AcpPromptBlock,
+  type AcpProtocolVersion,
   type AcpSessionState,
   type AcpSlashCommand,
   type AcpSpawnFn,
@@ -45,7 +57,28 @@ export const ACP_ROUTES = {
   sessionCancel: `${ACP_ROUTE_PREFIX}/sessions/cancel`,
   sessionPermission: `${ACP_ROUTE_PREFIX}/sessions/permission`,
   sessionClose: `${ACP_ROUTE_PREFIX}/sessions/close`,
+  sessionArchive: `${ACP_ROUTE_PREFIX}/sessions/archive`,
+  sessionRestore: `${ACP_ROUTE_PREFIX}/sessions/restore`,
+  sessionDelete: `${ACP_ROUTE_PREFIX}/sessions/delete`,
 } as const
+
+export type AcpServiceErrorCode =
+  | 'SESSION_NOT_FOUND'
+  | 'SESSION_BUSY'
+  | 'SESSION_ARCHIVED'
+  | 'CWD_MISSING'
+
+export class AcpServiceError extends Error {
+  readonly status: number
+  readonly code: AcpServiceErrorCode
+
+  constructor(status: number, code: AcpServiceErrorCode, message: string) {
+    super(message)
+    this.name = 'AcpServiceError'
+    this.status = status
+    this.code = code
+  }
+}
 
 export interface StoredCustomDriver {
   readonly id: string
@@ -108,11 +141,21 @@ export interface AcpSessionEventEnvelope {
 export interface AcpSessionSummary {
   readonly sessionId: string
   readonly driverId: string
+  readonly driverName?: string
   readonly cwd: string
   readonly title?: string
   readonly state: AcpSessionState
   readonly createdAtMs: number
   readonly lastActivityMs: number
+  readonly archived: boolean
+  readonly archivedAtMs?: number
+  readonly cwdExists?: boolean
+  readonly model?: string
+  readonly mode?: string
+  readonly thoughtLevel?: string
+  readonly isWorktree?: boolean
+  readonly mainRepoRoot?: string
+  readonly branch?: string
   readonly configOptions: readonly AcpConfigOption[]
   readonly availableCommands: readonly AcpSlashCommand[]
   readonly tier?: AcpTierInfo
@@ -120,6 +163,35 @@ export interface AcpSessionSummary {
   readonly lastTelemetry?: AcpTurnTelemetry
   readonly pendingPermissions: readonly AcpPendingPermissionView[]
   readonly lastSeq: number
+}
+
+export interface PersistedAcpSessionFile {
+  readonly version: 1
+  readonly sessionId: string
+  readonly driverId: string
+  readonly driverName: string
+  readonly cwd: string
+  readonly title?: string
+  readonly createdAtMs: number
+  readonly lastActivityMs: number
+  readonly archived: boolean
+  readonly archivedAtMs?: number
+  readonly driverSessionId?: string
+  readonly model?: string
+  readonly mode?: string
+  readonly thoughtLevel?: string
+  readonly protocolVersion?: AcpProtocolVersion
+  readonly capabilities?: AcpAgentCapabilities
+  readonly configOptions: readonly AcpConfigOption[]
+  readonly availableCommands: readonly AcpSlashCommand[]
+  readonly tier?: AcpTierInfo
+  readonly usage?: AcpUsageSnapshot
+  readonly lastTelemetry?: AcpTurnTelemetry
+  readonly isWorktree?: boolean
+  readonly mainRepoRoot?: string
+  readonly branch?: string
+  readonly nextSeq: number
+  readonly events: readonly AcpSessionEventEnvelope[]
 }
 
 export interface ExecCommandResult {
@@ -137,6 +209,7 @@ export type ExecCommandFn = (
 
 export interface MetisAcpServiceOptions {
   readonly configFile: string
+  readonly sessionsDir?: string
   readonly now?: () => number
   readonly maxConcurrentTurns?: number
   readonly idleTimeoutMs?: number
@@ -174,11 +247,23 @@ interface PendingPermissionEntry {
 interface TrackedSession {
   readonly sessionId: string
   readonly driverId: string
+  driverName: string
   readonly cwd: string
   title?: string
   state: AcpSessionState
   readonly createdAtMs: number
   lastActivityMs: number
+  archived: boolean
+  archivedAtMs?: number
+  driverSessionId?: string
+  model?: string
+  mode?: string
+  thoughtLevel?: string
+  protocolVersion?: AcpProtocolVersion
+  capabilities?: AcpAgentCapabilities
+  isWorktree?: boolean
+  mainRepoRoot?: string
+  branch?: string
   configOptions: readonly AcpConfigOption[]
   availableCommands: readonly AcpSlashCommand[]
   tier?: AcpTierInfo
@@ -186,10 +271,12 @@ interface TrackedSession {
   lastTelemetry?: AcpTurnTelemetry
   readonly events: AcpSessionEventEnvelope[]
   nextSeq: number
+  activePrompts: number
   readonly pendingPermissions: Map<string, PendingPermissionEntry>
 }
 
 const MAX_BUFFERED_EVENTS_PER_SESSION = 2000
+const SESSION_FLUSH_DEBOUNCE_MS = 150
 const DEFAULT_PROBE_TIMEOUT_MS = 15_000
 const AUTO_QUOTA_COOLDOWN_MS = 5 * 60 * 1000
 const MANUAL_QUOTA_COOLDOWN_MS = 15 * 1000
@@ -288,8 +375,113 @@ function extractVersionString(stdout: string, stderr: string): string | undefine
   return match?.[1]
 }
 
+function toSafeSessionKey(sessionId: string): string {
+  const sanitized = sessionId.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+/, '_')
+  return sanitized || 'session'
+}
+
+function isExistingDirSync(dirPath: string): boolean {
+  try {
+    return statSync(dirPath).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+async function isExistingDir(dirPath: string): Promise<boolean> {
+  try {
+    return (await stat(dirPath)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+function extractUserPromptText(blocks: readonly AcpPromptBlock[]): string {
+  const parts: string[] = []
+  for (const block of blocks) {
+    if (block.type === 'text') {
+      parts.push(block.text)
+    } else if (block.type === 'resource') {
+      parts.push(block.resource.text || block.resource.uri)
+    } else if (block.type === 'resource_link') {
+      parts.push(block.name ? `${block.name} (${block.uri})` : block.uri)
+    } else if (block.type === 'image') {
+      parts.push(`[image:${block.mimeType}]`)
+    }
+  }
+  return parts.join('\n')
+}
+
+function deriveConfigMetadata(options: readonly AcpConfigOption[]): {
+  readonly model?: string
+  readonly mode?: string
+  readonly thoughtLevel?: string
+} {
+  let model: string | undefined
+  let mode: string | undefined
+  let thoughtLevel: string | undefined
+  for (const opt of options) {
+    const val = optStr(opt.currentValue)
+    if (!val) continue
+    const idLower = opt.id.toLowerCase()
+    const catLower = opt.category?.toLowerCase()
+    if (!model && (idLower === 'model' || catLower === 'model')) {
+      model = val
+    } else if (!mode && (idLower === 'mode' || catLower === 'mode')) {
+      mode = val
+    } else if (
+      !thoughtLevel &&
+      (idLower === 'thought_level' ||
+        idLower === 'thoughtlevel' ||
+        idLower === 'reasoning_effort' ||
+        catLower === 'thought_level' ||
+        catLower === 'reasoning')
+    ) {
+      thoughtLevel = val
+    }
+  }
+  return {
+    ...(model ? { model } : {}),
+    ...(mode ? { mode } : {}),
+    ...(thoughtLevel ? { thoughtLevel } : {}),
+  }
+}
+
+function writeJsonFileAtomicSync(filePath: string, payload: unknown): void {
+  const dir = dirname(filePath)
+  mkdirSync(dir, { recursive: true })
+  const serialized = JSON.stringify(payload, null, 2) + '\n'
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    writeFileSync(tmpPath, serialized, 'utf8')
+    try {
+      renameSync(tmpPath, filePath)
+    } catch (renameErr) {
+      const code = (renameErr as NodeJS.ErrnoException).code
+      if (code === 'EPERM' || code === 'EBUSY' || code === 'EEXIST') {
+        writeFileSync(filePath, serialized, 'utf8')
+        try {
+          unlinkSync(tmpPath)
+        } catch {
+          // Best-effort temp cleanup.
+        }
+      } else {
+        throw renameErr
+      }
+    }
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath)
+    } catch {
+      // Best-effort temp cleanup.
+    }
+    throw err
+  }
+}
+
 export class MetisAcpService {
   private readonly configFile: string
+  private readonly sessionsDir: string
   private readonly now: () => number
   private readonly execCommand: ExecCommandFn
   private readonly probeClient: NonNullable<MetisAcpServiceOptions['probeClient']>
@@ -298,15 +490,22 @@ export class MetisAcpService {
   private readonly quotaInFlight = new Map<string, Promise<QuotaSnapshot | null>>()
   private readonly lastQuotaProbeAt = new Map<string, number>()
   private readonly trackedSessions = new Map<string, TrackedSession>()
+  private readonly dirtySessions = new Set<string>()
+  private readonly flushTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly respawningSessions = new Map<string, Promise<void>>()
   private readonly idleTimer?: ReturnType<typeof setInterval>
   private config: AcpEnginesConfigFile
 
   constructor(options: MetisAcpServiceOptions) {
     this.configFile = options.configFile
+    this.sessionsDir = options.sessionsDir
+      ? resolve(options.sessionsDir)
+      : resolveMetisAcpSessionsDir(dirname(resolve(options.configFile)))
     this.now = options.now ?? (() => Date.now())
     this.execCommand = options.execCommand ?? defaultExecCommand
     this.probeClient = options.probeClient ?? defaultProbeClient
     this.config = this.loadConfig()
+    this.loadPersistedSessions()
 
     this.supervisor =
       options.supervisor ??
@@ -321,7 +520,7 @@ export class MetisAcpService {
 
     if (!options.supervisor) {
       this.idleTimer = setInterval(() => {
-        void this.supervisor.reapIdleSessions()
+        void this.reapIdleSessions().catch(() => {})
       }, 60_000)
       this.idleTimer.unref?.()
     }
@@ -598,11 +797,32 @@ export class MetisAcpService {
       .map((s) => this.toSessionSummary(s))
   }
 
+  async reapIdleSessions(): Promise<string[]> {
+    const reaped = await this.supervisor.reapIdleSessions()
+    for (const key of reaped) {
+      const tracked = this.trackedSessions.get(key)
+      if (!tracked) continue
+      for (const pending of tracked.pendingPermissions.values()) {
+        pending.resolve({ outcome: { outcome: 'cancelled' } })
+      }
+      tracked.pendingPermissions.clear()
+      if (tracked.activePrompts === 0) {
+        tracked.state = 'idle'
+      }
+      this.flushSessionNow(tracked)
+    }
+    return reaped
+  }
+
   async createSession(params: {
     readonly driverId: string
     readonly cwd: string
     readonly additionalDirectories?: readonly string[]
     readonly mcpServers?: readonly AcpMcpServerSpec[]
+    readonly title?: string
+    readonly isWorktree?: boolean
+    readonly mainRepoRoot?: string
+    readonly branch?: string
   }): Promise<AcpSessionSummary> {
     const driver = this.getDriver(params.driverId)
     if (!driver) {
@@ -626,21 +846,36 @@ export class MetisAcpService {
     if (created.tier) cache.tier = created.tier
     cache.status = 'ready'
 
+    const meta = deriveConfigMetadata(created.configOptions)
     const tracked: TrackedSession = {
       sessionId: sessionKey,
       driverId: driver.id,
+      driverName: driver.displayName,
       cwd: params.cwd,
+      ...(params.title ? { title: params.title } : {}),
       state: 'idle',
       createdAtMs: session.createdAtMs,
       lastActivityMs: session.lastActivityMs,
+      archived: false,
+      driverSessionId: created.sessionId,
+      ...(meta.model ? { model: meta.model } : {}),
+      ...(meta.mode ? { mode: meta.mode } : {}),
+      ...(meta.thoughtLevel ? { thoughtLevel: meta.thoughtLevel } : {}),
+      protocolVersion: session.capabilities.protocolVersion,
+      capabilities: session.capabilities,
+      ...(params.isWorktree !== undefined ? { isWorktree: params.isWorktree } : {}),
+      ...(params.mainRepoRoot ? { mainRepoRoot: params.mainRepoRoot } : {}),
+      ...(params.branch ? { branch: params.branch } : {}),
       configOptions: created.configOptions,
       availableCommands: created.availableCommands,
       ...(created.tier ? { tier: created.tier } : {}),
       events: [],
       nextSeq: 1,
+      activePrompts: 0,
       pendingPermissions: new Map(),
     }
     this.trackedSessions.set(sessionKey, tracked)
+    this.flushSessionNow(tracked)
     return this.toSessionSummary(tracked)
   }
 
@@ -666,6 +901,13 @@ export class MetisAcpService {
     if (!tracked) {
       throw new JsonRpcError(-32002, `Unknown ACP session: ${params.sessionId}`)
     }
+    if (tracked.archived) {
+      throw new AcpServiceError(
+        409,
+        'SESSION_ARCHIVED',
+        '该会话已归档，请先恢复后再发送消息',
+      )
+    }
     const blocks: readonly AcpPromptBlock[] =
       params.blocks && params.blocks.length > 0
         ? params.blocks
@@ -675,18 +917,46 @@ export class MetisAcpService {
     if (blocks.length === 0) {
       throw new JsonRpcError(-32602, 'Prompt requires non-empty text or blocks')
     }
+    if (!this.supervisor.getSession(params.sessionId) && !isExistingDirSync(tracked.cwd)) {
+      throw new AcpServiceError(
+        409,
+        'CWD_MISSING',
+        '该会话所在目录或 Worktree 已不存在，无法继续对话',
+      )
+    }
+    const startSeq = tracked.nextSeq
     tracked.state = 'running'
     tracked.lastActivityMs = this.now()
-    void this.sendPrompt(params).catch((err) => {
-      const message = err instanceof Error ? err.message : String(err)
-      this.handleSessionEvent(params.sessionId, {
-        kind: 'state_update',
-        sessionId: params.sessionId,
-        state: 'idle',
-        stopReason: 'error',
-        error: { code: err instanceof JsonRpcError ? err.code : -32603, message },
+    void this.sendPrompt(params)
+      .catch((err) => {
+        const current = this.trackedSessions.get(params.sessionId)
+        if (!current) return
+        const alreadyEmittedIdle = current.events.some(
+          (e) => e.seq >= startSeq && e.event.kind === 'state_update' && e.event.state === 'idle',
+        )
+        if (!alreadyEmittedIdle) {
+          const message = err instanceof Error ? err.message : String(err)
+          this.handleSessionEvent(params.sessionId, {
+            kind: 'state_update',
+            sessionId: params.sessionId,
+            state: 'idle',
+            stopReason: 'error',
+            error: { code: err instanceof JsonRpcError ? err.code : -32603, message },
+          })
+        }
       })
-    })
+      .finally(() => {
+        const current = this.trackedSessions.get(params.sessionId)
+        if (!current) return
+        if (
+          current.activePrompts === 0 &&
+          current.state === 'running' &&
+          current.pendingPermissions.size === 0
+        ) {
+          current.state = 'idle'
+        }
+        this.flushSessionNow(current)
+      })
     return { accepted: true }
   }
 
@@ -705,6 +975,13 @@ export class MetisAcpService {
     if (!tracked) {
       throw new JsonRpcError(-32002, `Unknown ACP session: ${params.sessionId}`)
     }
+    if (tracked.archived) {
+      throw new AcpServiceError(
+        409,
+        'SESSION_ARCHIVED',
+        '该会话已归档，请先恢复后再发送消息',
+      )
+    }
     const blocks: readonly AcpPromptBlock[] =
       params.blocks && params.blocks.length > 0
         ? params.blocks
@@ -715,28 +992,64 @@ export class MetisAcpService {
       throw new JsonRpcError(-32602, 'Prompt requires non-empty text or blocks')
     }
 
-    const res = await this.supervisor.sendPrompt(params.sessionId, blocks, {
-      idempotencyKey: params.idempotencyKey,
+    if (!this.supervisor.getSession(params.sessionId)) {
+      await this.ensureSessionLive(tracked)
+    }
+
+    const userText = extractUserPromptText(blocks)
+    this.appendTrackedEvent(tracked, {
+      kind: 'message_chunk',
+      sessionId: tracked.sessionId,
+      role: 'user',
+      messageId: params.idempotencyKey ?? `user-${randomUUID()}`,
+      text: userText,
     })
-    tracked.lastTelemetry = res.telemetry
-    if (res.telemetry.usage) {
-      tracked.usage = { ...tracked.usage, ...res.telemetry.usage }
-    }
-    tracked.lastActivityMs = this.now()
-    if (res.ineligible) {
-      const cache = this.ensureCache(tracked.driverId)
-      cache.status = 'ineligible'
-      cache.reason = res.ineligible.reason
-      cache.verificationUrl = res.ineligible.verificationUrl
-    } else {
-      // Rate-limited (5-minute cooldown) passive quota refresh after completed turns; zero idle polling.
-      void this.refreshQuota(tracked.driverId, { mode: 'auto' }).catch(() => {})
-    }
-    return {
-      turnId: res.turnId,
-      ...(res.stopReason ? { stopReason: res.stopReason } : {}),
-      telemetry: res.telemetry,
-      ...(res.ineligible ? { ineligible: res.ineligible } : {}),
+    this.flushSessionNow(tracked)
+
+    tracked.activePrompts += 1
+    try {
+      const res = await this.supervisor.sendPrompt(params.sessionId, blocks, {
+        idempotencyKey: params.idempotencyKey,
+      })
+      tracked.lastTelemetry = res.telemetry
+      if (res.telemetry.usage) {
+        tracked.usage = { ...tracked.usage, ...res.telemetry.usage }
+      }
+      tracked.lastActivityMs = this.now()
+      if (res.ineligible) {
+        const cache = this.ensureCache(tracked.driverId)
+        cache.status = 'ineligible'
+        cache.reason = res.ineligible.reason
+        cache.verificationUrl = res.ineligible.verificationUrl
+      } else {
+        // Rate-limited (5-minute cooldown) passive quota refresh after completed turns; zero idle polling.
+        void this.refreshQuota(tracked.driverId, { mode: 'auto' }).catch(() => {})
+      }
+      return {
+        turnId: res.turnId,
+        ...(res.stopReason ? { stopReason: res.stopReason } : {}),
+        telemetry: res.telemetry,
+        ...(res.ineligible ? { ineligible: res.ineligible } : {}),
+      }
+    } finally {
+      tracked.activePrompts = Math.max(0, tracked.activePrompts - 1)
+      const isAlive = this.supervisor.getSession(params.sessionId) !== undefined
+      if (tracked.activePrompts === 0 && !isAlive) {
+        for (const pending of tracked.pendingPermissions.values()) {
+          pending.resolve({ outcome: { outcome: 'cancelled' } })
+        }
+        tracked.pendingPermissions.clear()
+      }
+      if (
+        tracked.activePrompts === 0 &&
+        tracked.pendingPermissions.size === 0 &&
+        (tracked.state === 'running' || (tracked.state === 'requires_action' && !isAlive))
+      ) {
+        tracked.state = 'idle'
+      }
+      if (this.trackedSessions.has(params.sessionId)) {
+        this.flushSessionNow(tracked)
+      }
     }
   }
 
@@ -745,16 +1058,43 @@ export class MetisAcpService {
     readonly configId: string
     readonly value: string
   }): Promise<readonly AcpConfigOption[]> {
-    const managed = this.supervisor.getSession(params.sessionId)
     const tracked = this.trackedSessions.get(params.sessionId)
-    if (!managed || !tracked) {
+    if (!tracked) {
       throw new JsonRpcError(-32002, `Unknown ACP session: ${params.sessionId}`)
     }
-    const updated = await managed.client.setConfigOption(managed.sessionId, params.configId, params.value)
-    if (updated.length > 0) {
-      tracked.configOptions = updated
+    if (tracked.archived) {
+      throw new AcpServiceError(
+        409,
+        'SESSION_ARCHIVED',
+        '该会话已归档，请先恢复后再修改配置',
+      )
     }
+    const managed = this.supervisor.getSession(params.sessionId)
+    if (managed) {
+      const updated = await managed.client.setConfigOption(managed.sessionId, params.configId, params.value)
+      if (updated.length > 0) {
+        tracked.configOptions = updated
+      }
+    } else {
+      const hasExisting = tracked.configOptions.some((o) => o.id === params.configId)
+      tracked.configOptions = hasExisting
+        ? tracked.configOptions.map((o) =>
+            o.id === params.configId ? { ...o, currentValue: params.value } : o,
+          )
+        : [
+            ...tracked.configOptions,
+            {
+              id: params.configId,
+              name: params.configId,
+              type: 'select',
+              currentValue: params.value,
+              options: [{ value: params.value, name: params.value }],
+            },
+          ]
+    }
+    this.syncDerivedConfigMeta(tracked)
     tracked.lastActivityMs = this.now()
+    this.flushSessionNow(tracked)
     return tracked.configOptions
   }
 
@@ -781,6 +1121,12 @@ export class MetisAcpService {
       throw new JsonRpcError(-32602, `Unknown permission request: ${params.requestId}`)
     }
     tracked.pendingPermissions.delete(params.requestId)
+    if (tracked.pendingPermissions.size === 0 && tracked.state === 'requires_action') {
+      const managed = this.supervisor.getSession(params.sessionId)
+      const isPromptActive = tracked.activePrompts > 0 || managed?.running === true
+      tracked.state = isPromptActive ? 'running' : 'idle'
+    }
+    tracked.lastActivityMs = this.now()
     const response: AcpPermissionResponse =
       params.cancel || !params.optionId
         ? { outcome: { outcome: 'cancelled' } }
@@ -788,20 +1134,126 @@ export class MetisAcpService {
     pending.resolve(response)
   }
 
-  async closeSession(sessionId: string): Promise<void> {
+  async archiveSession(
+    sessionId: string,
+    opts?: { readonly force?: boolean },
+  ): Promise<{ readonly ok: true; readonly session: AcpSessionSummary }> {
     const tracked = this.trackedSessions.get(sessionId)
-    if (tracked) {
-      for (const pending of tracked.pendingPermissions.values()) {
-        pending.resolve({ outcome: { outcome: 'cancelled' } })
-      }
-      tracked.pendingPermissions.clear()
-      this.trackedSessions.delete(sessionId)
+    if (!tracked) {
+      throw new AcpServiceError(404, 'SESSION_NOT_FOUND', `Unknown ACP session: ${sessionId}`)
     }
-    await this.supervisor.closeSession(sessionId)
+    const isBusy =
+      tracked.state === 'running' ||
+      tracked.activePrompts > 0 ||
+      tracked.pendingPermissions.size > 0
+    if (isBusy && !opts?.force) {
+      throw new AcpServiceError(
+        409,
+        'SESSION_BUSY',
+        '会话正在运行，请先停止或勾选强制归档',
+      )
+    }
+    for (const pending of tracked.pendingPermissions.values()) {
+      pending.resolve({ outcome: { outcome: 'cancelled' } })
+    }
+    tracked.pendingPermissions.clear()
+    try {
+      await this.supervisor.closeSession(sessionId)
+    } catch {
+      // Best-effort: release OS cwd handles even if subprocess already exited.
+    }
+    tracked.archived = true
+    tracked.archivedAtMs = this.now()
+    tracked.state = 'idle'
+    tracked.activePrompts = 0
+    this.flushSessionNow(tracked)
+    return { ok: true, session: this.toSessionSummary(tracked) }
+  }
+
+  async restoreSession(
+    sessionId: string,
+  ): Promise<{ readonly ok: true; readonly session: AcpSessionSummary }> {
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) {
+      throw new AcpServiceError(404, 'SESSION_NOT_FOUND', `Unknown ACP session: ${sessionId}`)
+    }
+    if (!(await isExistingDir(tracked.cwd))) {
+      throw new AcpServiceError(
+        409,
+        'CWD_MISSING',
+        '该会话所在目录或 Worktree 已不存在，无法恢复，仅支持只读回看',
+      )
+    }
+    tracked.archived = false
+    tracked.archivedAtMs = undefined
+    tracked.state = 'idle'
+    this.flushSessionNow(tracked)
+    return { ok: true, session: this.toSessionSummary(tracked) }
+  }
+
+  async deleteSession(
+    sessionId: string,
+    opts?: { readonly force?: boolean },
+  ): Promise<{ readonly ok: true }> {
+    const tracked = this.trackedSessions.get(sessionId)
+    if (!tracked) {
+      try {
+        await this.supervisor.closeSession(sessionId)
+      } catch {
+        // Idempotent delete.
+      }
+      await this.removePersistedSessionFile(sessionId)
+      return { ok: true }
+    }
+    const isBusy =
+      tracked.state === 'running' ||
+      tracked.activePrompts > 0 ||
+      tracked.pendingPermissions.size > 0
+    if (isBusy && !opts?.force) {
+      throw new AcpServiceError(
+        409,
+        'SESSION_BUSY',
+        '会话正在运行，请先停止或勾选强制删除',
+      )
+    }
+    for (const pending of tracked.pendingPermissions.values()) {
+      pending.resolve({ outcome: { outcome: 'cancelled' } })
+    }
+    tracked.pendingPermissions.clear()
+    tracked.state = 'idle'
+    tracked.activePrompts = 0
+    this.clearPendingFlush(sessionId)
+    this.trackedSessions.delete(sessionId)
+    try {
+      await this.supervisor.closeSession(sessionId)
+    } catch {
+      // Idempotent delete: ignore already-dead subprocesses.
+    }
+    await this.removePersistedSessionFile(sessionId)
+    return { ok: true }
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    await this.deleteSession(sessionId, { force: true })
   }
 
   async dispose(): Promise<void> {
     if (this.idleTimer) clearInterval(this.idleTimer)
+    for (const timer of this.flushTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.flushTimers.clear()
+    for (const sessionId of [...this.dirtySessions]) {
+      const tracked = this.trackedSessions.get(sessionId)
+      if (tracked) {
+        try {
+          this.flushSessionNow(tracked)
+        } catch {
+          // Best-effort flush on shutdown.
+        }
+      }
+    }
+    this.dirtySessions.clear()
     for (const tracked of this.trackedSessions.values()) {
       for (const pending of tracked.pendingPermissions.values()) {
         pending.resolve({ outcome: { outcome: 'cancelled' } })
@@ -812,18 +1264,96 @@ export class MetisAcpService {
     await this.supervisor.dispose()
   }
 
+  private async ensureSessionLive(tracked: TrackedSession): Promise<void> {
+    if (this.supervisor.getSession(tracked.sessionId)) return
+    const existing = this.respawningSessions.get(tracked.sessionId)
+    if (existing) {
+      await existing
+      return
+    }
+    const task = (async () => {
+      if (this.supervisor.getSession(tracked.sessionId)) return
+      if (!(await isExistingDir(tracked.cwd))) {
+        throw new AcpServiceError(
+          409,
+          'CWD_MISSING',
+          '该会话所在目录或 Worktree 已不存在，无法继续对话',
+        )
+      }
+      const driver = this.getDriver(tracked.driverId)
+      if (!driver) {
+        throw new JsonRpcError(-32602, `Unknown ACP engine driver: ${tracked.driverId}`)
+      }
+      const commandOverride = this.config.engines[driver.id]?.commandOverride
+      const preferredProtocolVersion =
+        tracked.protocolVersion ?? this.engineCache.get(driver.id)?.capabilities?.protocolVersion
+
+      const { session, created } = await this.supervisor.resumeSession(tracked.sessionId, driver, {
+        cwd: tracked.cwd,
+        driverSessionId: tracked.driverSessionId,
+        commandOverride,
+        preferredProtocolVersion,
+      })
+
+      const cache = this.ensureCache(driver.id)
+      cache.capabilities = session.capabilities
+      cache.authMethods = session.authMethods
+      if (created.tier) cache.tier = created.tier
+      cache.status = 'ready'
+
+      tracked.driverName = driver.displayName
+      tracked.driverSessionId = created.sessionId
+      tracked.protocolVersion = session.capabilities.protocolVersion
+      tracked.capabilities = session.capabilities
+      if (created.configOptions.length > 0) {
+        tracked.configOptions = created.configOptions
+        this.syncDerivedConfigMeta(tracked)
+      }
+      if (created.availableCommands.length > 0) {
+        tracked.availableCommands = created.availableCommands
+      }
+      if (created.tier) {
+        tracked.tier = created.tier
+      }
+      this.flushSessionNow(tracked)
+    })()
+
+    this.respawningSessions.set(tracked.sessionId, task)
+    try {
+      await task
+    } finally {
+      this.respawningSessions.delete(tracked.sessionId)
+    }
+  }
+
+  private appendTrackedEvent(
+    tracked: TrackedSession,
+    event: NormalizedSessionEvent,
+    ts = this.now(),
+  ): void {
+    tracked.lastActivityMs = ts
+    tracked.events.push({ seq: tracked.nextSeq, timestamp: ts, event })
+    tracked.nextSeq += 1
+    if (tracked.events.length > MAX_BUFFERED_EVENTS_PER_SESSION) {
+      tracked.events.splice(0, tracked.events.length - MAX_BUFFERED_EVENTS_PER_SESSION)
+    }
+  }
+
   private handleSessionEvent(sessionKey: string, event: NormalizedSessionEvent): void {
     const tracked = this.trackedSessions.get(sessionKey)
     if (!tracked) return
     const ts = this.now()
-    tracked.lastActivityMs = ts
+    let flushImmediately = false
 
     switch (event.kind) {
       case 'state_update':
         tracked.state = event.state
+        if (event.state === 'idle') flushImmediately = true
         break
       case 'config_options':
         tracked.configOptions = event.options
+        this.syncDerivedConfigMeta(tracked)
+        flushImmediately = true
         break
       case 'available_commands':
         tracked.availableCommands = event.commands
@@ -832,7 +1362,10 @@ export class MetisAcpService {
         tracked.usage = { ...tracked.usage, ...event.usage }
         break
       case 'session_info':
-        if (event.title) tracked.title = event.title
+        if (event.title) {
+          tracked.title = event.title
+          flushImmediately = true
+        }
         break
       case 'quota_update': {
         const cache = this.ensureCache(tracked.driverId)
@@ -848,10 +1381,11 @@ export class MetisAcpService {
       }
     }
 
-    tracked.events.push({ seq: tracked.nextSeq, timestamp: ts, event })
-    tracked.nextSeq += 1
-    if (tracked.events.length > MAX_BUFFERED_EVENTS_PER_SESSION) {
-      tracked.events.splice(0, tracked.events.length - MAX_BUFFERED_EVENTS_PER_SESSION)
+    this.appendTrackedEvent(tracked, event, ts)
+    if (flushImmediately) {
+      this.flushSessionNow(tracked)
+    } else {
+      this.scheduleSessionFlush(sessionKey)
     }
   }
 
@@ -985,15 +1519,32 @@ export class MetisAcpService {
     }
   }
 
+  private syncDerivedConfigMeta(tracked: TrackedSession): void {
+    const meta = deriveConfigMetadata(tracked.configOptions)
+    if (meta.model) tracked.model = meta.model
+    if (meta.mode) tracked.mode = meta.mode
+    if (meta.thoughtLevel) tracked.thoughtLevel = meta.thoughtLevel
+  }
+
   private toSessionSummary(tracked: TrackedSession): AcpSessionSummary {
     return {
       sessionId: tracked.sessionId,
       driverId: tracked.driverId,
+      driverName: tracked.driverName,
       cwd: tracked.cwd,
       ...(tracked.title ? { title: tracked.title } : {}),
       state: tracked.state,
       createdAtMs: tracked.createdAtMs,
       lastActivityMs: tracked.lastActivityMs,
+      archived: tracked.archived,
+      ...(tracked.archivedAtMs !== undefined ? { archivedAtMs: tracked.archivedAtMs } : {}),
+      cwdExists: isExistingDirSync(tracked.cwd),
+      ...(tracked.model ? { model: tracked.model } : {}),
+      ...(tracked.mode ? { mode: tracked.mode } : {}),
+      ...(tracked.thoughtLevel ? { thoughtLevel: tracked.thoughtLevel } : {}),
+      ...(tracked.isWorktree !== undefined ? { isWorktree: tracked.isWorktree } : {}),
+      ...(tracked.mainRepoRoot ? { mainRepoRoot: tracked.mainRepoRoot } : {}),
+      ...(tracked.branch ? { branch: tracked.branch } : {}),
       configOptions: tracked.configOptions,
       availableCommands: tracked.availableCommands,
       ...(tracked.tier ? { tier: tracked.tier } : {}),
@@ -1001,6 +1552,208 @@ export class MetisAcpService {
       ...(tracked.lastTelemetry ? { lastTelemetry: tracked.lastTelemetry } : {}),
       pendingPermissions: [...tracked.pendingPermissions.values()].map((p) => p.view),
       lastSeq: tracked.nextSeq - 1,
+    }
+  }
+
+  private sessionFilePath(sessionId: string): string {
+    return join(this.sessionsDir, `${toSafeSessionKey(sessionId)}.json`)
+  }
+
+  private toPersistedSessionFile(tracked: TrackedSession): PersistedAcpSessionFile {
+    const boundedEvents =
+      tracked.events.length > MAX_BUFFERED_EVENTS_PER_SESSION
+        ? tracked.events.slice(tracked.events.length - MAX_BUFFERED_EVENTS_PER_SESSION)
+        : [...tracked.events]
+    return {
+      version: 1,
+      sessionId: tracked.sessionId,
+      driverId: tracked.driverId,
+      driverName: tracked.driverName,
+      cwd: tracked.cwd,
+      ...(tracked.title ? { title: tracked.title } : {}),
+      createdAtMs: tracked.createdAtMs,
+      lastActivityMs: tracked.lastActivityMs,
+      archived: tracked.archived,
+      ...(tracked.archivedAtMs !== undefined ? { archivedAtMs: tracked.archivedAtMs } : {}),
+      ...(tracked.driverSessionId ? { driverSessionId: tracked.driverSessionId } : {}),
+      ...(tracked.model ? { model: tracked.model } : {}),
+      ...(tracked.mode ? { mode: tracked.mode } : {}),
+      ...(tracked.thoughtLevel ? { thoughtLevel: tracked.thoughtLevel } : {}),
+      ...(tracked.protocolVersion ? { protocolVersion: tracked.protocolVersion } : {}),
+      ...(tracked.capabilities ? { capabilities: tracked.capabilities } : {}),
+      configOptions: tracked.configOptions,
+      availableCommands: tracked.availableCommands,
+      ...(tracked.tier ? { tier: tracked.tier } : {}),
+      ...(tracked.usage ? { usage: tracked.usage } : {}),
+      ...(tracked.lastTelemetry ? { lastTelemetry: tracked.lastTelemetry } : {}),
+      ...(tracked.isWorktree !== undefined ? { isWorktree: tracked.isWorktree } : {}),
+      ...(tracked.mainRepoRoot ? { mainRepoRoot: tracked.mainRepoRoot } : {}),
+      ...(tracked.branch ? { branch: tracked.branch } : {}),
+      nextSeq: tracked.nextSeq,
+      events: boundedEvents,
+    }
+  }
+
+  private clearPendingFlush(sessionId: string): void {
+    const existing = this.flushTimers.get(sessionId)
+    if (existing) {
+      clearTimeout(existing)
+      this.flushTimers.delete(sessionId)
+    }
+    this.dirtySessions.delete(sessionId)
+  }
+
+  private scheduleSessionFlush(sessionId: string): void {
+    this.dirtySessions.add(sessionId)
+    if (this.flushTimers.has(sessionId)) return
+    const timer = setTimeout(() => {
+      this.flushTimers.delete(sessionId)
+      const tracked = this.trackedSessions.get(sessionId)
+      if (!tracked || !this.dirtySessions.has(sessionId)) return
+      try {
+        this.flushSessionNow(tracked)
+      } catch (err) {
+        console.warn(`[metis-acp] failed to flush session ${sessionId}:`, err)
+      }
+    }, SESSION_FLUSH_DEBOUNCE_MS)
+    timer.unref?.()
+    this.flushTimers.set(sessionId, timer)
+  }
+
+  private flushSessionNow(tracked: TrackedSession): void {
+    this.clearPendingFlush(tracked.sessionId)
+    writeJsonFileAtomicSync(
+      this.sessionFilePath(tracked.sessionId),
+      this.toPersistedSessionFile(tracked),
+    )
+  }
+
+  private async removePersistedSessionFile(sessionId: string): Promise<void> {
+    this.clearPendingFlush(sessionId)
+    try {
+      await unlink(this.sessionFilePath(sessionId))
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.warn(`[metis-acp] failed to remove persisted session ${sessionId}:`, err)
+      }
+    }
+  }
+
+  private loadPersistedSessions(): void {
+    if (!existsSync(this.sessionsDir)) return
+    let entries: string[]
+    try {
+      entries = readdirSync(this.sessionsDir)
+    } catch (err) {
+      console.warn(`[metis-acp] failed to read sessions directory ${this.sessionsDir}:`, err)
+      return
+    }
+    for (const entry of entries) {
+      if (!entry.endsWith('.json')) continue
+      const fullPath = join(this.sessionsDir, entry)
+      try {
+        const raw = JSON.parse(readFileSync(fullPath, 'utf8')) as unknown
+        if (!isRec(raw)) {
+          console.warn(`[metis-acp] skipping invalid persisted session file: ${entry}`)
+          continue
+        }
+        const sessionId = optStr(raw.sessionId)
+        const driverId = optStr(raw.driverId)
+        const cwd = optStr(raw.cwd)
+        if (!sessionId || !driverId || !cwd) {
+          console.warn(`[metis-acp] skipping incomplete persisted session file: ${entry}`)
+          continue
+        }
+        const createdAtMs =
+          typeof raw.createdAtMs === 'number' && Number.isFinite(raw.createdAtMs)
+            ? raw.createdAtMs
+            : this.now()
+        const lastActivityMs =
+          typeof raw.lastActivityMs === 'number' && Number.isFinite(raw.lastActivityMs)
+            ? raw.lastActivityMs
+            : createdAtMs
+        const rawEvents = Array.isArray(raw.events) ? raw.events : []
+        const events: AcpSessionEventEnvelope[] = []
+        let maxSeq = 0
+        for (const item of rawEvents) {
+          if (
+            isRec(item) &&
+            typeof item.seq === 'number' &&
+            Number.isFinite(item.seq) &&
+            typeof item.timestamp === 'number' &&
+            Number.isFinite(item.timestamp) &&
+            isRec(item.event) &&
+            typeof item.event.kind === 'string'
+          ) {
+            events.push({
+              seq: item.seq,
+              timestamp: item.timestamp,
+              event: item.event as unknown as NormalizedSessionEvent,
+            })
+            if (item.seq > maxSeq) maxSeq = item.seq
+          }
+        }
+        if (events.length > MAX_BUFFERED_EVENTS_PER_SESSION) {
+          events.splice(0, events.length - MAX_BUFFERED_EVENTS_PER_SESSION)
+        }
+        const parsedNextSeq =
+          typeof raw.nextSeq === 'number' && Number.isFinite(raw.nextSeq) ? raw.nextSeq : 1
+        const nextSeq = Math.max(parsedNextSeq, maxSeq + 1, 1)
+        const configOptions = Array.isArray(raw.configOptions)
+          ? (raw.configOptions as AcpConfigOption[])
+          : []
+        const availableCommands = Array.isArray(raw.availableCommands)
+          ? (raw.availableCommands as AcpSlashCommand[])
+          : []
+        const derived = deriveConfigMetadata(configOptions)
+        const model = optStr(raw.model) ?? derived.model
+        const mode = optStr(raw.mode) ?? derived.mode
+        const thoughtLevel = optStr(raw.thoughtLevel) ?? derived.thoughtLevel
+        const protocolVersion: AcpProtocolVersion | undefined =
+          raw.protocolVersion === 1 || raw.protocolVersion === 2 ? raw.protocolVersion : undefined
+        const driverName =
+          optStr(raw.driverName) ?? this.getDriver(driverId)?.displayName ?? driverId
+
+        const tracked: TrackedSession = {
+          sessionId,
+          driverId,
+          driverName,
+          cwd,
+          ...(optStr(raw.title) ? { title: optStr(raw.title) } : {}),
+          state: 'idle',
+          createdAtMs,
+          lastActivityMs,
+          archived: raw.archived === true,
+          ...(typeof raw.archivedAtMs === 'number' && Number.isFinite(raw.archivedAtMs)
+            ? { archivedAtMs: raw.archivedAtMs }
+            : {}),
+          ...(optStr(raw.driverSessionId) ? { driverSessionId: optStr(raw.driverSessionId) } : {}),
+          ...(model ? { model } : {}),
+          ...(mode ? { mode } : {}),
+          ...(thoughtLevel ? { thoughtLevel } : {}),
+          ...(protocolVersion ? { protocolVersion } : {}),
+          ...(isRec(raw.capabilities)
+            ? { capabilities: raw.capabilities as unknown as AcpAgentCapabilities }
+            : {}),
+          ...(typeof raw.isWorktree === 'boolean' ? { isWorktree: raw.isWorktree } : {}),
+          ...(optStr(raw.mainRepoRoot) ? { mainRepoRoot: optStr(raw.mainRepoRoot) } : {}),
+          ...(optStr(raw.branch) ? { branch: optStr(raw.branch) } : {}),
+          configOptions,
+          availableCommands,
+          ...(isRec(raw.tier) ? { tier: raw.tier as unknown as AcpTierInfo } : {}),
+          ...(isRec(raw.usage) ? { usage: raw.usage as unknown as AcpUsageSnapshot } : {}),
+          ...(isRec(raw.lastTelemetry)
+            ? { lastTelemetry: raw.lastTelemetry as unknown as AcpTurnTelemetry }
+            : {}),
+          events,
+          nextSeq,
+          activePrompts: 0,
+          pendingPermissions: new Map(),
+        }
+        this.trackedSessions.set(sessionId, tracked)
+      } catch (err) {
+        console.warn(`[metis-acp] skipping corrupt persisted session file ${entry}:`, err)
+      }
     }
   }
 
@@ -1157,7 +1910,16 @@ export function createAcpFetchHandler(
           ? body.additionalDirectories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
           : undefined
         const mcpServers = Array.isArray(body.mcpServers) ? (body.mcpServers as AcpMcpServerSpec[]) : undefined
-        const session = await service.createSession({ driverId, cwd, additionalDirectories, mcpServers })
+        const session = await service.createSession({
+          driverId,
+          cwd,
+          additionalDirectories,
+          mcpServers,
+          title: optStr(body.title),
+          isWorktree: typeof body.isWorktree === 'boolean' ? body.isWorktree : undefined,
+          mainRepoRoot: optStr(body.mainRepoRoot),
+          branch: optStr(body.branch),
+        })
         return jsonResponse({ session })
       }
 
@@ -1227,8 +1989,39 @@ export function createAcpFetchHandler(
         return jsonResponse({ ok: true })
       }
 
+      if (pathname === ACP_ROUTES.sessionArchive && method === 'POST') {
+        const body = await readJsonBody(request)
+        const sessionId = optStr(body.sessionId)
+        if (!sessionId) return jsonResponse({ ok: false, code: 'INVALID_REQUEST', error: 'missing_session_id' }, 400)
+        const result = await service.archiveSession(sessionId, {
+          force: body.force === true,
+        })
+        return jsonResponse(result)
+      }
+
+      if (pathname === ACP_ROUTES.sessionRestore && method === 'POST') {
+        const body = await readJsonBody(request)
+        const sessionId = optStr(body.sessionId)
+        if (!sessionId) return jsonResponse({ ok: false, code: 'INVALID_REQUEST', error: 'missing_session_id' }, 400)
+        const result = await service.restoreSession(sessionId)
+        return jsonResponse(result)
+      }
+
+      if (pathname === ACP_ROUTES.sessionDelete && method === 'POST') {
+        const body = await readJsonBody(request)
+        const sessionId = optStr(body.sessionId)
+        if (!sessionId) return jsonResponse({ ok: false, code: 'INVALID_REQUEST', error: 'missing_session_id' }, 400)
+        const result = await service.deleteSession(sessionId, {
+          force: body.force === true,
+        })
+        return jsonResponse(result)
+      }
+
       return jsonResponse({ error: 'not_found' }, 404)
     } catch (err) {
+      if (err instanceof AcpServiceError) {
+        return jsonResponse({ ok: false, code: err.code, error: err.message }, err.status)
+      }
       if (err instanceof JsonRpcError) {
         const status = err.code === -32000 ? 401 : err.code === -32002 ? 404 : err.code === -32602 ? 400 : 500
         return jsonResponse({ error: err.message, code: err.code, ...(err.data !== undefined ? { data: err.data } : {}) }, status)

@@ -1,13 +1,13 @@
-import { hostname, homedir } from 'node:os'
-import { join } from 'node:path'
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import { hostname, homedir } from "node:os";
+import { join } from "node:path";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   AuthorizedDeviceStore,
   type NodeHealthSnapshot,
   type NodePlatform,
   type NodeRegisterPayload,
-} from '@metis/protocol'
-import { DSH_TARGET_VERSION } from '@metis/dsh-adapter'
+} from "@metis/protocol";
+import { DSH_TARGET_VERSION } from "@metis/dsh-adapter";
 import {
   ACP_ROUTES,
   MetisAcpService,
@@ -19,8 +19,8 @@ import {
   type AcpSessionSummary,
   type MetisAcpServiceOptions,
   type StoredCustomDriver,
-} from './acp-service.js'
-import { createAuthExchangeHandler } from './auth-exchange.js'
+} from "./acp-service.js";
+import { createAuthExchangeHandler } from "./auth-exchange.js";
 import {
   WORKSPACE_DIFF_PATH,
   computeWorkspaceGitDiff,
@@ -30,9 +30,43 @@ import {
   type WorkingTreeDiffFile,
   type WorkingTreeDiffHunk,
   type WorkingTreeDiffWireResponse,
-} from './workspace-git-diff.js'
+} from "./workspace-git-diff.js";
+import {
+  WORKSPACE_GIT_CHECKOUT_PATH,
+  WORKSPACE_GIT_PATH,
+  WORKSPACE_GIT_WORKTREE_PATH,
+  WORKSPACE_GIT_WORKTREE_REMOVE_PATH,
+  WORKSPACE_GIT_WORKTREES_PATH,
+  WORKSPACE_PATHS_CHECK_PATH,
+  WorkspaceGitError,
+  WorkspaceGitService,
+  createWorkspaceGitFetchHandler,
+  isValidGitBranchName,
+  isValidGitRef,
+  parseGitForEachRefBranches,
+  parseGitStatusPorcelainV2,
+  parseGitWorktreeListPorcelain,
+  probeWorkspaceGitHead,
+  type ExecGitResult,
+  type GitCommandRunner,
+  type ParsedGitWorktreePorcelainEntry,
+  type ProbeWorkspaceGitHeadOptions,
+  type WorkspaceGitBranchInfo,
+  type WorkspaceGitCheckoutRequest,
+  type WorkspaceGitMergeState,
+  type WorkspaceGitServiceOptions,
+  type WorkspaceGitWireResponse,
+  type WorkspaceGitWorktreeEntry,
+  type WorkspaceGitWorktreeRemoveRequest,
+  type WorkspaceGitWorktreeRemoveWireResponse,
+  type WorkspaceGitWorktreeRequest,
+  type WorkspaceGitWorktreeWireResponse,
+  type WorkspaceGitWorktreesWireResponse,
+  type WorkspacePathCheckEntry,
+  type WorkspacePathsCheckWireResponse,
+} from "./workspace-git.js";
 
-export { AuthorizedDeviceStore } from '@metis/protocol'
+export { AuthorizedDeviceStore } from "@metis/protocol";
 export {
   ACP_ROUTES,
   MetisAcpService,
@@ -44,8 +78,8 @@ export {
   type AcpSessionSummary,
   type MetisAcpServiceOptions,
   type StoredCustomDriver,
-}
-export { createAuthExchangeHandler } from './auth-exchange.js'
+};
+export { createAuthExchangeHandler } from "./auth-exchange.js";
 export {
   WORKSPACE_DIFF_PATH,
   computeWorkspaceGitDiff,
@@ -55,37 +89,78 @@ export {
   type WorkingTreeDiffFile,
   type WorkingTreeDiffHunk,
   type WorkingTreeDiffWireResponse,
-}
+};
+export {
+  WORKSPACE_GIT_CHECKOUT_PATH,
+  WORKSPACE_GIT_PATH,
+  WORKSPACE_GIT_WORKTREE_PATH,
+  WORKSPACE_GIT_WORKTREE_REMOVE_PATH,
+  WORKSPACE_GIT_WORKTREES_PATH,
+  WORKSPACE_PATHS_CHECK_PATH,
+  WorkspaceGitError,
+  WorkspaceGitService,
+  createWorkspaceGitFetchHandler,
+  isValidGitBranchName,
+  isValidGitRef,
+  parseGitForEachRefBranches,
+  parseGitStatusPorcelainV2,
+  parseGitWorktreeListPorcelain,
+  probeWorkspaceGitHead,
+  type ExecGitResult,
+  type GitCommandRunner,
+  type ParsedGitWorktreePorcelainEntry,
+  type ProbeWorkspaceGitHeadOptions,
+  type WorkspaceGitBranchInfo,
+  type WorkspaceGitCheckoutRequest,
+  type WorkspaceGitMergeState,
+  type WorkspaceGitServiceOptions,
+  type WorkspaceGitWireResponse,
+  type WorkspaceGitWorktreeEntry,
+  type WorkspaceGitWorktreeRemoveRequest,
+  type WorkspaceGitWorktreeRemoveWireResponse,
+  type WorkspaceGitWorktreeRequest,
+  type WorkspaceGitWorktreeWireResponse,
+  type WorkspaceGitWorktreesWireResponse,
+  type WorkspacePathCheckEntry,
+  type WorkspacePathsCheckWireResponse,
+};
 
-export const name = 'metis-server'
-export const inject = ['webServer', 'connection']
+export const name = "metis-server";
+export const inject = ["webServer", "connection"];
 
 export interface MetisServerConfig {
-  readonly nodeId?: string
-  readonly nodeName?: string
-  readonly authorizedDevicesFile?: string
-  readonly hubUrl?: string
-  readonly hubToken?: string
-  readonly advertisedUpstreamUrl?: string
-  readonly heartbeatIntervalMs?: number
-  readonly tags?: readonly string[]
+  readonly nodeId?: string;
+  readonly nodeName?: string;
+  readonly authorizedDevicesFile?: string;
+  readonly hubUrl?: string;
+  readonly hubToken?: string;
+  readonly advertisedUpstreamUrl?: string;
+  readonly heartbeatIntervalMs?: number;
+  readonly tags?: readonly string[];
 }
 
 function normalizePlatform(platform: NodeJS.Platform): NodePlatform {
-  if (platform === 'win32' || platform === 'darwin' || platform === 'linux') return platform
-  return 'other'
+  if (platform === "win32" || platform === "darwin" || platform === "linux")
+    return platform;
+  return "other";
 }
 
-export function apply(ctx: Record<string, any>, config: MetisServerConfig = {}): void {
-  const startedAt = Date.now()
-  const nodeId = config.nodeId || hostname().toLowerCase().replace(/[^a-z0-9-]/g, '-')
-  const nodeName = config.nodeName || hostname()
-  const metisHome = process.env.METIS_HOME?.trim() || join(homedir(), '.metis')
+export function apply(
+  ctx: Record<string, any>,
+  config: MetisServerConfig = {},
+): void {
+  const startedAt = Date.now();
+  const nodeId =
+    config.nodeId ||
+    hostname()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, "-");
+  const nodeName = config.nodeName || hostname();
+  const metisHome = process.env.METIS_HOME?.trim() || join(homedir(), ".metis");
   const devicesFile =
-    config.authorizedDevicesFile
-    || join(metisHome, 'authorized_devices.json')
+    config.authorizedDevicesFile || join(metisHome, "authorized_devices.json");
 
-  const store = new AuthorizedDeviceStore(devicesFile)
+  const store = new AuthorizedDeviceStore(devicesFile);
 
   const healthHandler = (_req: IncomingMessage, res: ServerResponse): void => {
     const payload: NodeHealthSnapshot = {
@@ -93,185 +168,307 @@ export function apply(ctx: Record<string, any>, config: MetisServerConfig = {}):
       nodeId,
       name: nodeName,
       platform: process.platform,
-      metisVersion: '0.1.0',
+      metisVersion: "0.1.0",
       dshVersion: DSH_TARGET_VERSION,
       uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
-    }
+    };
     res.writeHead(200, {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-    })
-    res.end(JSON.stringify(payload))
-  }
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+    });
+    res.end(JSON.stringify(payload));
+  };
 
   const exchangeHandler = createAuthExchangeHandler({
     store,
     connection: ctx.connection,
-  })
+  });
 
   ctx.effect?.(() =>
     ctx.webServer.register({
-      kind: 'exact',
-      path: '/metis/health',
+      kind: "exact",
+      path: "/metis/health",
       handler: healthHandler,
     }),
-  )
+  );
 
   ctx.effect?.(() =>
     ctx.webServer.register({
-      kind: 'exact',
-      path: '/metis/auth/exchange',
+      kind: "exact",
+      path: "/metis/auth/exchange",
       handler: exchangeHandler,
     }),
-  )
+  );
 
   const acpService = new MetisAcpService({
-    configFile: join(metisHome, 'acp-engines.json'),
-  })
-  const acpFetchHandler = createAcpFetchHandler(acpService)
+    configFile: join(metisHome, "acp-engines.json"),
+  });
+  const acpFetchHandler = createAcpFetchHandler(acpService);
 
-  const acpRouteDefs: ReadonlyArray<{ readonly path: string; readonly methods: readonly string[] }> = [
-    { path: ACP_ROUTES.engines, methods: ['GET'] },
-    { path: ACP_ROUTES.engineConnect, methods: ['POST'] },
-    { path: ACP_ROUTES.engineDisconnect, methods: ['POST'] },
-    { path: ACP_ROUTES.engineCustom, methods: ['POST'] },
-    { path: ACP_ROUTES.quota, methods: ['GET'] },
-    { path: ACP_ROUTES.sessions, methods: ['GET', 'POST'] },
-    { path: ACP_ROUTES.sessionEvents, methods: ['GET'] },
-    { path: ACP_ROUTES.sessionPrompt, methods: ['POST'] },
-    { path: ACP_ROUTES.sessionConfig, methods: ['POST'] },
-    { path: ACP_ROUTES.sessionCancel, methods: ['POST'] },
-    { path: ACP_ROUTES.sessionPermission, methods: ['POST'] },
-    { path: ACP_ROUTES.sessionClose, methods: ['POST'] },
-  ]
+  const acpRouteDefs: ReadonlyArray<{
+    readonly path: string;
+    readonly methods: readonly string[];
+  }> = [
+    { path: ACP_ROUTES.engines, methods: ["GET"] },
+    { path: ACP_ROUTES.engineConnect, methods: ["POST"] },
+    { path: ACP_ROUTES.engineDisconnect, methods: ["POST"] },
+    { path: ACP_ROUTES.engineCustom, methods: ["POST"] },
+    { path: ACP_ROUTES.quota, methods: ["GET"] },
+    { path: ACP_ROUTES.sessions, methods: ["GET", "POST"] },
+    { path: ACP_ROUTES.sessionEvents, methods: ["GET"] },
+    { path: ACP_ROUTES.sessionPrompt, methods: ["POST"] },
+    { path: ACP_ROUTES.sessionConfig, methods: ["POST"] },
+    { path: ACP_ROUTES.sessionCancel, methods: ["POST"] },
+    { path: ACP_ROUTES.sessionPermission, methods: ["POST"] },
+    { path: ACP_ROUTES.sessionClose, methods: ["POST"] },
+    { path: ACP_ROUTES.sessionArchive, methods: ["POST"] },
+    { path: ACP_ROUTES.sessionRestore, methods: ["POST"] },
+    { path: ACP_ROUTES.sessionDelete, methods: ["POST"] },
+  ];
 
-  if (typeof ctx.connection?.fetch?.register === 'function') {
+  if (typeof ctx.connection?.fetch?.register === "function") {
     for (const def of acpRouteDefs) {
       ctx.connection.fetch.register({
         path: def.path,
         methods: [...def.methods],
-        requestBody: 'buffered',
+        requestBody: "buffered",
         fetch: acpFetchHandler,
-      })
+      });
     }
-  } else if (typeof ctx.connection?.admit === 'function' && typeof ctx.webServer?.register === 'function') {
+  } else if (
+    typeof ctx.connection?.admit === "function" &&
+    typeof ctx.webServer?.register === "function"
+  ) {
     for (const def of acpRouteDefs) {
       ctx.effect?.(() =>
         ctx.webServer.register({
-          kind: 'exact',
+          kind: "exact",
           path: def.path,
-          handler: async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-            const admission = ctx.connection.admit(req)
-            if ('rejection' in admission) {
-              res.writeHead(admission.rejection, { 'cache-control': 'no-store' })
-              res.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden')
-              return
+          handler: async (
+            req: IncomingMessage,
+            res: ServerResponse,
+          ): Promise<void> => {
+            const admission = ctx.connection.admit(req);
+            if ("rejection" in admission) {
+              res.writeHead(admission.rejection, {
+                "cache-control": "no-store",
+              });
+              res.end(
+                admission.rejection === 401 ? "unauthorized" : "forbidden",
+              );
+              return;
             }
-            if (admission.peer?.principal?.kind !== 'owner') {
-              res.writeHead(403, { 'cache-control': 'no-store' })
-              res.end('forbidden')
-              return
+            if (admission.peer?.principal?.kind !== "owner") {
+              res.writeHead(403, { "cache-control": "no-store" });
+              res.end("forbidden");
+              return;
             }
-            const chunks: Buffer[] = []
+            const chunks: Buffer[] = [];
             for await (const chunk of req) {
-              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
             }
-            const method = (req.method ?? 'GET').toUpperCase()
-            const body = method === 'GET' || method === 'HEAD' ? undefined : Buffer.concat(chunks)
-            const request = new Request(new URL(req.url ?? def.path, 'http://127.0.0.1'), {
-              method,
-              ...(body && body.length > 0 ? { body, headers: { 'content-type': 'application/json' } } : {}),
-            })
-            const response = await acpFetchHandler(request)
-            const headers: Record<string, string> = {}
+            const method = (req.method ?? "GET").toUpperCase();
+            const body =
+              method === "GET" || method === "HEAD"
+                ? undefined
+                : Buffer.concat(chunks);
+            const request = new Request(
+              new URL(req.url ?? def.path, "http://127.0.0.1"),
+              {
+                method,
+                ...(body && body.length > 0
+                  ? { body, headers: { "content-type": "application/json" } }
+                  : {}),
+              },
+            );
+            const response = await acpFetchHandler(request);
+            const headers: Record<string, string> = {};
             response.headers.forEach((value, key) => {
-              headers[key] = value
-            })
-            res.writeHead(response.status, headers)
-            res.end(await response.text())
+              headers[key] = value;
+            });
+            res.writeHead(response.status, headers);
+            res.end(await response.text());
           },
         }),
-      )
+      );
     }
   }
 
   ctx.effect?.(() => () => {
-    void acpService.dispose()
-  })
+    void acpService.dispose();
+  });
 
-  const workspaceDiffFetchHandler = createWorkspaceDiffFetchHandler()
-  if (typeof ctx.connection?.fetch?.register === 'function') {
+  const workspaceDiffFetchHandler = createWorkspaceDiffFetchHandler();
+  if (typeof ctx.connection?.fetch?.register === "function") {
     ctx.connection.fetch.register({
       path: WORKSPACE_DIFF_PATH,
-      methods: ['GET'],
-      requestBody: 'buffered',
+      methods: ["GET"],
+      requestBody: "buffered",
       fetch: workspaceDiffFetchHandler,
-    })
-  } else if (typeof ctx.connection?.admit === 'function' && typeof ctx.webServer?.register === 'function') {
+    });
+  } else if (
+    typeof ctx.connection?.admit === "function" &&
+    typeof ctx.webServer?.register === "function"
+  ) {
     ctx.effect?.(() =>
       ctx.webServer.register({
-        kind: 'exact',
+        kind: "exact",
         path: WORKSPACE_DIFF_PATH,
-        handler: async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-          const admission = ctx.connection.admit(req)
-          if ('rejection' in admission) {
-            res.writeHead(admission.rejection, { 'cache-control': 'no-store' })
-            res.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden')
-            return
+        handler: async (
+          req: IncomingMessage,
+          res: ServerResponse,
+        ): Promise<void> => {
+          const admission = ctx.connection.admit(req);
+          if ("rejection" in admission) {
+            res.writeHead(admission.rejection, { "cache-control": "no-store" });
+            res.end(admission.rejection === 401 ? "unauthorized" : "forbidden");
+            return;
           }
-          if (admission.peer?.principal?.kind !== 'owner') {
-            res.writeHead(403, { 'cache-control': 'no-store' })
-            res.end('forbidden')
-            return
+          if (admission.peer?.principal?.kind !== "owner") {
+            res.writeHead(403, { "cache-control": "no-store" });
+            res.end("forbidden");
+            return;
           }
-          const request = new Request(new URL(req.url ?? WORKSPACE_DIFF_PATH, 'http://127.0.0.1'), {
-            method: req.method ?? 'GET',
-          })
-          const response = await workspaceDiffFetchHandler(request)
-          const headers: Record<string, string> = {}
+          const request = new Request(
+            new URL(req.url ?? WORKSPACE_DIFF_PATH, "http://127.0.0.1"),
+            {
+              method: req.method ?? "GET",
+            },
+          );
+          const response = await workspaceDiffFetchHandler(request);
+          const headers: Record<string, string> = {};
           response.headers.forEach((value, key) => {
-            headers[key] = value
-          })
-          res.writeHead(response.status, headers)
-          res.end(await response.text())
+            headers[key] = value;
+          });
+          res.writeHead(response.status, headers);
+          res.end(await response.text());
         },
       }),
-    )
+    );
+  }
+
+  const workspaceGitService = new WorkspaceGitService({ metisHome });
+  const workspaceGitFetchHandler =
+    createWorkspaceGitFetchHandler(workspaceGitService);
+  const workspaceGitRouteDefs: ReadonlyArray<{
+    readonly path: string;
+    readonly methods: readonly string[];
+  }> = [
+    { path: WORKSPACE_GIT_PATH, methods: ["GET"] },
+    { path: WORKSPACE_GIT_CHECKOUT_PATH, methods: ["POST"] },
+    { path: WORKSPACE_GIT_WORKTREE_PATH, methods: ["POST"] },
+    { path: WORKSPACE_GIT_WORKTREES_PATH, methods: ["GET"] },
+    { path: WORKSPACE_GIT_WORKTREE_REMOVE_PATH, methods: ["POST"] },
+    { path: WORKSPACE_PATHS_CHECK_PATH, methods: ["POST"] },
+  ];
+
+  if (typeof ctx.connection?.fetch?.register === "function") {
+    for (const def of workspaceGitRouteDefs) {
+      ctx.connection.fetch.register({
+        path: def.path,
+        methods: [...def.methods],
+        requestBody: "buffered",
+        fetch: workspaceGitFetchHandler,
+      });
+    }
+  } else if (
+    typeof ctx.connection?.admit === "function" &&
+    typeof ctx.webServer?.register === "function"
+  ) {
+    for (const def of workspaceGitRouteDefs) {
+      ctx.effect?.(() =>
+        ctx.webServer.register({
+          kind: "exact",
+          path: def.path,
+          handler: async (
+            req: IncomingMessage,
+            res: ServerResponse,
+          ): Promise<void> => {
+            const admission = ctx.connection.admit(req);
+            if ("rejection" in admission) {
+              res.writeHead(admission.rejection, {
+                "cache-control": "no-store",
+              });
+              res.end(
+                admission.rejection === 401 ? "unauthorized" : "forbidden",
+              );
+              return;
+            }
+            if (admission.peer?.principal?.kind !== "owner") {
+              res.writeHead(403, { "cache-control": "no-store" });
+              res.end("forbidden");
+              return;
+            }
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            }
+            const method = (req.method ?? "GET").toUpperCase();
+            const body =
+              method === "GET" || method === "HEAD"
+                ? undefined
+                : Buffer.concat(chunks);
+            const request = new Request(
+              new URL(req.url ?? def.path, "http://127.0.0.1"),
+              {
+                method,
+                ...(body && body.length > 0
+                  ? { body, headers: { "content-type": "application/json" } }
+                  : {}),
+              },
+            );
+            const response = await workspaceGitFetchHandler(request);
+            const headers: Record<string, string> = {};
+            response.headers.forEach((value, key) => {
+              headers[key] = value;
+            });
+            res.writeHead(response.status, headers);
+            res.end(await response.text());
+          },
+        }),
+      );
+    }
   }
 
   ctx.effect?.(() => {
-    let cancelled = false
+    let cancelled = false;
     const announceListening = (): void => {
-      if (cancelled || typeof ctx.webServer?.getOrigin !== 'function') return
+      if (cancelled || typeof ctx.webServer?.getOrigin !== "function") return;
       try {
-        const originUrl = ctx.webServer.getOrigin() as string
+        const originUrl = ctx.webServer.getOrigin() as string;
         if (originUrl) {
-          console.log(`[metis-server] listening: ${originUrl}`)
+          console.log(`[metis-server] listening: ${originUrl}`);
         }
       } catch {
         // Listener not bound yet (e.g. unit tests with stub webServer).
       }
-    }
-    const settled = ctx.get?.('loader')?.await?.() as Promise<unknown> | undefined
-    if (settled && typeof settled.then === 'function') {
-      void settled.then(() => announceListening(), () => {})
+    };
+    const settled = ctx.get?.("loader")?.await?.() as
+      Promise<unknown> | undefined;
+    if (settled && typeof settled.then === "function") {
+      void settled.then(
+        () => announceListening(),
+        () => {},
+      );
     } else {
-      announceListening()
+      announceListening();
     }
     return () => {
-      cancelled = true
-    }
-  })
+      cancelled = true;
+    };
+  });
 
   if (config.hubUrl) {
-    const hubUrl = config.hubUrl.replace(/\/+$/, '')
-    const intervalMs = config.heartbeatIntervalMs ?? 15_000
+    const hubUrl = config.hubUrl.replace(/\/+$/, "");
+    const intervalMs = config.heartbeatIntervalMs ?? 15_000;
 
     const pushHeartbeat = async (): Promise<void> => {
       const upstreamUrl =
-        config.advertisedUpstreamUrl
-        || (typeof ctx.webServer?.getOrigin === 'function' ? ctx.webServer.getOrigin() : undefined)
-      if (!upstreamUrl) return
+        config.advertisedUpstreamUrl ||
+        (typeof ctx.webServer?.getOrigin === "function"
+          ? ctx.webServer.getOrigin()
+          : undefined);
+      if (!upstreamUrl) return;
 
       const payload: NodeRegisterPayload = {
         nodeId,
@@ -279,32 +476,34 @@ export function apply(ctx: Record<string, any>, config: MetisServerConfig = {}):
         platform: normalizePlatform(process.platform),
         arch: process.arch,
         dshVersion: DSH_TARGET_VERSION,
-        metisVersion: '0.1.0',
+        metisVersion: "0.1.0",
         upstreamUrl,
         tags: config.tags ?? [],
-      }
+      };
 
       try {
         await fetch(`${hubUrl}/api/hub/nodes/heartbeat`, {
-          method: 'POST',
+          method: "POST",
           headers: {
-            'content-type': 'application/json',
-            ...(config.hubToken ? { authorization: `Bearer ${config.hubToken}` } : {}),
+            "content-type": "application/json",
+            ...(config.hubToken
+              ? { authorization: `Bearer ${config.hubToken}` }
+              : {}),
           },
           body: JSON.stringify(payload),
-        })
+        });
       } catch {
         // Retry on next heartbeat.
       }
-    }
+    };
 
     ctx.effect?.(() => {
-      void pushHeartbeat()
+      void pushHeartbeat();
       const timer = setInterval(() => {
-        void pushHeartbeat()
-      }, intervalMs)
-      timer.unref?.()
-      return () => clearInterval(timer)
-    })
+        void pushHeartbeat();
+      }, intervalMs);
+      timer.unref?.();
+      return () => clearInterval(timer);
+    });
   }
 }

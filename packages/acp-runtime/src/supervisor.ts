@@ -3,6 +3,7 @@ import type { Readable, Writable } from 'node:stream'
 import { AcpClient, type AcpCreateSessionParams, type AcpCreateSessionResult, type AcpSendPromptResult, type AcpTransport } from './client.ts'
 import { validateMcpBudget } from './drivers.ts'
 import { JsonRpcError } from './jsonrpc.ts'
+import { extractTierInfo, normalizeConfigOptions, normalizeSlashCommands } from './normalizer.ts'
 import type {
   AcpAgentCapabilities,
   AcpAuthMethod,
@@ -50,6 +51,28 @@ export interface ManagedAcpSession {
   running: boolean
   queuedTurns: number
   readonly client: AcpClient
+}
+
+export interface AcpOpenSessionParams extends AcpCreateSessionParams {
+  readonly commandOverride?: string
+  readonly env?: Readonly<Record<string, string | undefined>>
+  readonly sandbox?: AcpSandboxSpec
+  readonly preferredProtocolVersion?: 1 | 2
+}
+
+export interface AcpResumeSessionParams extends AcpOpenSessionParams {
+  readonly driverSessionId?: string
+  readonly replayFromStart?: boolean
+}
+
+export interface AcpResumeSessionResult {
+  readonly session: ManagedAcpSession
+  readonly created: AcpCreateSessionResult
+  readonly resumed: boolean
+}
+
+function isRec(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
 interface QueuedTurn {
@@ -161,17 +184,111 @@ export class AcpSupervisor {
   async openSession(
     sessionKey: string,
     driver: AcpEngineDriver,
-    params: AcpCreateSessionParams & {
-      readonly commandOverride?: string
-      readonly env?: Readonly<Record<string, string | undefined>>
-      readonly sandbox?: AcpSandboxSpec
-      readonly preferredProtocolVersion?: 1 | 2
-    },
+    params: AcpOpenSessionParams,
   ): Promise<{ readonly session: ManagedAcpSession; readonly created: AcpCreateSessionResult }> {
     if (this.sessions.has(sessionKey)) {
       throw new Error(`ACP session already open for key: ${sessionKey}`)
     }
 
+    const { client, capabilities, authMethods } = await this.connectForSession(sessionKey, driver, params)
+
+    try {
+      const created = await client.createSession({
+        cwd: params.cwd,
+        additionalDirectories: params.additionalDirectories,
+        mcpServers: params.mcpServers,
+      })
+      const managed = this.registerManagedSession(sessionKey, driver.id, params.cwd, created.sessionId, capabilities, authMethods, client)
+      return { session: managed, created }
+    } catch (err) {
+      client.close()
+      throw err
+    }
+  }
+
+  /**
+   * Spawn a subprocess for an existing logical session key and attempt `session/resume`
+   * when the driver advertises `supportsResume` and `driverSessionId` is provided.
+   * Falls back cleanly to `session/new` (`createSession` / `openSession`) if resume
+   * is unsupported or rejected by the engine.
+   */
+  async resumeSession(
+    sessionKey: string,
+    driver: AcpEngineDriver,
+    params: AcpResumeSessionParams,
+  ): Promise<AcpResumeSessionResult> {
+    if (this.sessions.has(sessionKey)) {
+      throw new Error(`ACP session already open for key: ${sessionKey}`)
+    }
+
+    const { client, capabilities, authMethods } = await this.connectForSession(sessionKey, driver, params)
+
+    try {
+      const targetDriverSessionId = params.driverSessionId?.trim()
+      if (targetDriverSessionId && capabilities.supportsResume) {
+        try {
+          const raw = await client.resumeSession(targetDriverSessionId, params.replayFromStart ?? false)
+          const rec = isRec(raw) ? raw : {}
+          const resumedSessionId =
+            typeof rec.sessionId === 'string' && rec.sessionId.trim().length > 0
+              ? rec.sessionId.trim()
+              : targetDriverSessionId
+          const tier = extractTierInfo(rec)
+          const created: AcpCreateSessionResult = {
+            sessionId: resumedSessionId,
+            configOptions: normalizeConfigOptions(rec.configOptions),
+            availableCommands: normalizeSlashCommands(rec.availableCommands),
+            ...(tier ? { tier } : {}),
+          }
+          const managed = this.registerManagedSession(
+            sessionKey,
+            driver.id,
+            params.cwd,
+            created.sessionId,
+            capabilities,
+            authMethods,
+            client,
+          )
+          return { session: managed, created, resumed: true }
+        } catch {
+          if (client.isClosed) {
+            client.close()
+            const opened = await this.openSession(sessionKey, driver, params)
+            return { ...opened, resumed: false }
+          }
+        }
+      }
+
+      const created = await client.createSession({
+        cwd: params.cwd,
+        additionalDirectories: params.additionalDirectories,
+        mcpServers: params.mcpServers,
+      })
+      const managed = this.registerManagedSession(
+        sessionKey,
+        driver.id,
+        params.cwd,
+        created.sessionId,
+        capabilities,
+        authMethods,
+        client,
+      )
+      return { session: managed, created, resumed: false }
+    } catch (err) {
+      client.close()
+      throw err
+    }
+  }
+
+  private async connectForSession(
+    sessionKey: string,
+    driver: AcpEngineDriver,
+    params: AcpOpenSessionParams,
+  ): Promise<{
+    readonly client: AcpClient
+    readonly capabilities: AcpAgentCapabilities
+    readonly authMethods: readonly AcpAuthMethod[]
+  }> {
     if (driver.maxMcpSchemaBytes !== undefined && params.mcpServers && params.mcpServers.length > 0) {
       const check = validateMcpBudget(params.mcpServers, driver.maxMcpSchemaBytes)
       if (!check.ok) {
@@ -206,7 +323,7 @@ export class AcpSupervisor {
       }
     }
 
-    const { client, capabilities, authMethods } = await AcpClient.connectWithNegotiation(createTransport, {
+    return AcpClient.connectWithNegotiation(createTransport, {
       preferredVersion: params.preferredProtocolVersion ?? driver.preferredProtocolVersion ?? 2,
       now: this.now,
       onEvent: (event) => this.onEvent?.(sessionKey, event),
@@ -220,33 +337,33 @@ export class AcpSupervisor {
         this.sessions.delete(sessionKey)
       },
     })
+  }
 
-    try {
-      const created = await client.createSession({
-        cwd: params.cwd,
-        additionalDirectories: params.additionalDirectories,
-        mcpServers: params.mcpServers,
-      })
-      const ts = this.now()
-      const managed: ManagedAcpSession = {
-        sessionKey,
-        driverId: driver.id,
-        sessionId: created.sessionId,
-        cwd: params.cwd,
-        capabilities,
-        authMethods,
-        createdAtMs: ts,
-        lastActivityMs: ts,
-        running: false,
-        queuedTurns: 0,
-        client,
-      }
-      this.sessions.set(sessionKey, managed)
-      return { session: managed, created }
-    } catch (err) {
-      client.close()
-      throw err
+  private registerManagedSession(
+    sessionKey: string,
+    driverId: string,
+    cwd: string,
+    driverSessionId: string,
+    capabilities: AcpAgentCapabilities,
+    authMethods: readonly AcpAuthMethod[],
+    client: AcpClient,
+  ): ManagedAcpSession {
+    const ts = this.now()
+    const managed: ManagedAcpSession = {
+      sessionKey,
+      driverId,
+      sessionId: driverSessionId,
+      cwd,
+      capabilities,
+      authMethods,
+      createdAtMs: ts,
+      lastActivityMs: ts,
+      running: false,
+      queuedTurns: 0,
+      client,
     }
+    this.sessions.set(sessionKey, managed)
+    return managed
   }
 
   async sendPrompt(

@@ -87,6 +87,7 @@ interface ActiveTurnTracker {
   toolCallCount: number
   lastUsage?: AcpUsageSnapshot
   ineligible?: { readonly reason: string; readonly verificationUrl?: string }
+  idleEmitted: boolean
   v2Resolve?: (info: { readonly stopReason?: AcpStopReason }) => void
 }
 
@@ -156,8 +157,23 @@ export class AcpClient {
       onRequest: (method, params) => this.handleAgentRequest(method, params),
       onNotification: (method, params) => this.handleAgentNotification(method, params),
       onClose: (err) => {
+        const errorPayload = {
+          code: err instanceof JsonRpcError ? err.code : -32099,
+          message: err?.message || 'ACP process closed unexpectedly',
+        }
         for (const tracker of this.activeTurns.values()) {
+          if (!tracker.idleEmitted) {
+            tracker.idleEmitted = true
+            this.emit({
+              kind: 'state_update',
+              sessionId: tracker.sessionId,
+              state: 'idle',
+              stopReason: 'error',
+              error: errorPayload,
+            })
+          }
           tracker.v2Resolve?.({ stopReason: 'error' })
+          tracker.v2Resolve = undefined
         }
         this.activeTurns.clear()
         options.onClose?.(err)
@@ -329,7 +345,7 @@ export class AcpClient {
   }
 
   async closeSession(sessionId: string): Promise<void> {
-    await this.rpc.request('session/close', { sessionId })
+    await this.rpc.request('session/close', { sessionId }, { timeoutMs: 3_000 })
   }
 
   cancelSession(sessionId: string): void {
@@ -359,6 +375,7 @@ export class AcpClient {
       toolStarts: new Map<string, number>(),
       toolDurationMs: 0,
       toolCallCount: 0,
+      idleEmitted: false,
     }
     this.activeTurns.set(sessionId, tracker)
 
@@ -389,6 +406,7 @@ export class AcpClient {
           tracker.lastUsage = { ...tracker.lastUsage, ...turnUsage }
           this.emit({ kind: 'usage', sessionId, usage: tracker.lastUsage })
         }
+        tracker.idleEmitted = true
         this.emit({
           kind: 'state_update',
           sessionId,
@@ -423,6 +441,23 @@ export class AcpClient {
         telemetry,
         ...(tracker.ineligible ? { ineligible: tracker.ineligible } : {}),
       }
+    } catch (err) {
+      if (!tracker.idleEmitted) {
+        tracker.idleEmitted = true
+        const stopReason: AcpStopReason =
+          err instanceof JsonRpcError && err.code === -32800 ? 'cancelled' : 'error'
+        this.emit({
+          kind: 'state_update',
+          sessionId,
+          state: 'idle',
+          stopReason,
+          error: {
+            code: err instanceof JsonRpcError ? err.code : -32603,
+            message: err instanceof Error ? err.message : String(err),
+          },
+        })
+      }
+      throw err
     } finally {
       options.signal?.removeEventListener('abort', onAbort)
       this.activeTurns.delete(sessionId)
@@ -504,6 +539,7 @@ export class AcpClient {
       }
       this.emit(event)
       if (tracker && event.kind === 'state_update' && event.state === 'idle') {
+        tracker.idleEmitted = true
         tracker.v2Resolve?.({ stopReason: event.stopReason })
         tracker.v2Resolve = undefined
       }
