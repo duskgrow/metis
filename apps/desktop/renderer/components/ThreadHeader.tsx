@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
+  AlertTriangle,
   Archive,
   Check,
   ChevronDown,
   Copy,
+  CornerUpRight,
   Download,
   FileDiff,
   Folder,
@@ -12,15 +15,46 @@ import {
   GitBranch,
   GitFork,
   MoreHorizontal,
+  RotateCcw,
   Server,
+  SlidersHorizontal,
+  Trash2,
+  X,
 } from "lucide-react";
+import { useMetisBridge } from "../bridge/context";
+import { isAcpSessionId } from "../bridge/electron-acp";
+import {
+  normalizeWorkspacePath,
+  openLocalDirectory,
+  pathBaseName,
+  sameWorkspacePath,
+  workspaceGitKey,
+} from "../bridge/path-utils";
 import { writeClipboardText } from "../bridge/snapshot-utils";
-import type { HostNode, ReadingDensity, SessionItem } from "../bridge/types";
+import type {
+  DraftGitConfig,
+  HostNode,
+  ReadingDensity,
+  SessionItem,
+  WorkspaceGitStatus,
+  WorkspaceGitWorktreeEntry,
+} from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
+import { isAcpSession, isSessionCwdMissing } from "./ArchiveView";
+import { BranchPickerPopover } from "./BranchPickerPopover";
+import type { SettingsTab } from "./SettingsModal";
+import {
+  WorktreePickerPopover,
+  findWorktreesForSession,
+  resolveSessionMainRepoRoot,
+  type SwitchableWorkspaceOption,
+} from "./WorktreePickerPopover";
+import { WorktreeRemoveConfirmModal } from "./WorktreeRemoveConfirmModal";
 
 interface ThreadHeaderProps {
   session: SessionItem;
   hosts?: readonly HostNode[];
+  gitStatus?: WorkspaceGitStatus;
   sidebarOpen: boolean;
   diffPanelOpen?: boolean;
   workspaceHighlightNonce?: number;
@@ -28,15 +62,41 @@ interface ThreadHeaderProps {
   onChangeDensity: (d: ReadingDensity) => void;
   onRenameSession: (id: string, title: string) => void;
   onArchiveToggle: (id: string) => void;
+  onRestoreSession?: (id: string) => void;
+  isArchivedCwdMissing?: boolean;
+  onContinueInMainRepo?: (session: SessionItem) => void;
+  onRequestDeleteSession?: (session: SessionItem) => void;
   onExportMarkdown?: (id: string) => void;
   onOpenDiff?: () => void;
+  onOpenSettings?: (tab?: SettingsTab) => void;
   onSwitchWorkspace?: (hostId: string, project: string) => void;
+  onCreateSessionInWorktree?: (
+    hostId: string,
+    project: string,
+    config: DraftGitConfig,
+  ) => void;
+  onChangeDraftGit?: (config: DraftGitConfig) => void;
   onPickProjectFolder?: (hostId: string) => void;
+  onRefreshGit?: (opts?: {
+    mode?: "head" | "full";
+    includeBranches?: boolean;
+    cwd?: string;
+  }) => Promise<WorkspaceGitStatus | null> | void;
+  onCheckoutBranch?: (req: {
+    branch: string;
+    create?: boolean;
+    baseRef?: string;
+    cwd?: string;
+  }) => Promise<{ ok: boolean; error?: string; code?: string }>;
+  onAcknowledgeBranchDrift?: () => void;
 }
+
+type HeaderPopover = "worktree" | "branch" | "plain-ws" | "menu" | null;
 
 export function ThreadHeader({
   session,
   hosts = [],
+  gitStatus,
   sidebarOpen,
   diffPanelOpen = false,
   workspaceHighlightNonce = 0,
@@ -44,24 +104,49 @@ export function ThreadHeader({
   onChangeDensity,
   onRenameSession,
   onArchiveToggle,
+  onRestoreSession,
+  isArchivedCwdMissing,
+  onContinueInMainRepo,
+  onRequestDeleteSession,
   onExportMarkdown,
   onOpenDiff,
+  onOpenSettings,
   onSwitchWorkspace,
+  onCreateSessionInWorktree,
+  onChangeDraftGit,
   onPickProjectFolder,
+  onRefreshGit,
+  onCheckoutBranch,
+  onAcknowledgeBranchDrift,
 }: ThreadHeaderProps) {
+  const { bridge, snapshot } = useMetisBridge();
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [wsOpen, setWsOpen] = useState(false);
+  const [openPicker, setOpenPicker] = useState<HeaderPopover>(null);
   const [copiedPath, setCopiedPath] = useState(false);
   const [wsPulsing, setWsPulsing] = useState(false);
-  useRegisterOverlay(menuOpen || wsOpen);
+  const [loadingWorktrees, setLoadingWorktrees] = useState(false);
+  const [removeTargetWt, setRemoveTargetWt] =
+    useState<WorkspaceGitWorktreeEntry | null>(null);
+  const [worktreeNotice, setWorktreeNotice] = useState<{
+    readonly id: number;
+    readonly message: string;
+    readonly tone?: "info" | "warn";
+  } | null>(null);
   const [exported, setExported] = useState(false);
+
+  useRegisterOverlay(openPicker !== null);
+
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const wsRef = useRef<HTMLDivElement | null>(null);
+  const plainWsRef = useRef<HTMLDivElement | null>(null);
+  const wtTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const branchTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const wtReqSeqRef = useRef(0);
+  const noticeSeqRef = useRef(0);
   const exportTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const pulseTimerRef = useRef<number | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
 
   useEffect(
     () => () => {
@@ -71,26 +156,36 @@ export function ThreadHeader({
         window.clearTimeout(copyTimerRef.current);
       if (pulseTimerRef.current !== null)
         window.clearTimeout(pulseTimerRef.current);
+      if (noticeTimerRef.current !== null)
+        window.clearTimeout(noticeTimerRef.current);
     },
     [],
   );
 
   useEffect(() => {
     setEditingTitle(false);
-    setMenuOpen(false);
-    setWsOpen(false);
+    setOpenPicker(null);
     setCopiedPath(false);
-  }, [session.id]);
+    setRemoveTargetWt(null);
+  }, [session.id, session.cwd]);
 
   useEffect(() => {
-    if (!wsOpen) {
-      setCopiedPath(false);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
+    if (!worktreeNotice) return;
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
     }
-  }, [wsOpen, session.cwd]);
+    const id = worktreeNotice.id;
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
+      setWorktreeNotice((cur) => (cur && cur.id === id ? null : cur));
+    }, 7000);
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = null;
+      }
+    };
+  }, [worktreeNotice]);
 
   useEffect(() => {
     if (workspaceHighlightNonce <= 0) return;
@@ -104,14 +199,21 @@ export function ThreadHeader({
   }, [workspaceHighlightNonce]);
 
   useEffect(() => {
-    if (!menuOpen && !wsOpen) return;
+    if (openPicker !== "menu" && openPicker !== "plain-ws") return;
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (menuOpen && menuRef.current && !menuRef.current.contains(target)) {
-        setMenuOpen(false);
-      }
-      if (wsOpen && wsRef.current && !wsRef.current.contains(target)) {
-        setWsOpen(false);
+      if (
+        openPicker === "menu" &&
+        menuRef.current &&
+        !menuRef.current.contains(target)
+      ) {
+        setOpenPicker(null);
+      } else if (
+        openPicker === "plain-ws" &&
+        plainWsRef.current &&
+        !plainWsRef.current.contains(target)
+      ) {
+        setOpenPicker(null);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -119,8 +221,7 @@ export function ThreadHeader({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        setMenuOpen(false);
-        setWsOpen(false);
+        setOpenPicker(null);
       }
     };
     window.addEventListener("mousedown", onPointerDown);
@@ -129,11 +230,151 @@ export function ThreadHeader({
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [menuOpen, wsOpen]);
+  }, [openPicker]);
 
   const isDraft = Boolean(session.isDraft);
-  const branchName = session.branch?.trim() ?? "";
-  const hasBranch = branchName.length > 0;
+  const isArchived = Boolean(!isDraft && session.archived);
+  const isGitRepo = gitStatus
+    ? gitStatus.isGitRepo
+    : Boolean(session.branch?.trim());
+  const isWorktree = Boolean(session.isWorktree || gitStatus?.isWorktree);
+  const draftMode = session.draftGit?.mode ?? "local";
+
+  useEffect(() => {
+    if (!isArchived) return;
+    setEditingTitle(false);
+  }, [isArchived]);
+
+  const toggleHeaderPicker = useCallback((next: "worktree" | "branch") => {
+    setOpenPicker((cur) => (cur === next ? null : next));
+  }, []);
+
+  // Listen to global keyboard command events (Mod+Shift+W / Mod+Shift+B)
+  useEffect(() => {
+    const onOpenGitPicker = (e: Event) => {
+      if (!isGitRepo) return;
+      const detail = (
+        e as CustomEvent<{
+          target?: "worktree" | "branch";
+        }>
+      ).detail;
+      if (detail?.target === "branch") {
+        toggleHeaderPicker("branch");
+      } else if (detail?.target === "worktree") {
+        toggleHeaderPicker("worktree");
+      }
+    };
+    window.addEventListener("metis:git-picker-open", onOpenGitPicker);
+    return () => {
+      window.removeEventListener("metis:git-picker-open", onOpenGitPicker);
+    };
+  }, [isGitRepo, toggleHeaderPicker]);
+
+  const worktreesResult = useMemo(
+    () =>
+      findWorktreesForSession(snapshot?.worktreesByRepo, session, gitStatus),
+    [snapshot?.worktreesByRepo, session, gitStatus],
+  );
+
+  const mainRepoRoot = useMemo(
+    () => resolveSessionMainRepoRoot(session, gitStatus, worktreesResult),
+    [session, gitStatus, worktreesResult],
+  );
+
+  // Target git status for BranchPicker (when Draft targets an existing worktree,
+  // never inherit main repo's branch, dirtyCount, or branch.current flags)
+  const effectiveGitStatus = useMemo<WorkspaceGitStatus | undefined>(() => {
+    if (
+      isDraft &&
+      draftMode === "existing-worktree" &&
+      session.draftGit?.worktreePath
+    ) {
+      const wtPath = session.draftGit.worktreePath;
+      const wtStatus =
+        snapshot?.gitStatusByCwd[workspaceGitKey(session.hostId, wtPath)];
+      const wtEntry = worktreesResult?.worktrees.find((w) =>
+        sameWorkspacePath(w.path, wtPath),
+      );
+      const wtDetached = wtStatus?.detached ?? wtEntry?.detached ?? false;
+      const wtBranch = wtDetached
+        ? wtStatus?.branch?.trim() || wtEntry?.branch?.trim() || ""
+        : wtStatus?.branch?.trim() ||
+          session.draftGit.worktreeBranch?.trim() ||
+          wtEntry?.branch?.trim() ||
+          "";
+      const rawBranches = wtStatus?.branches?.length
+        ? wtStatus.branches
+        : gitStatus?.branches;
+      const sanitizedBranches = rawBranches?.map((b) => ({
+        ...b,
+        current:
+          !wtDetached && Boolean(wtBranch) && b.name.trim() === wtBranch,
+      }));
+      const wtDirtyCount = wtStatus?.dirtyCount ?? wtEntry?.dirtyCount;
+      if (wtStatus) {
+        return {
+          ...wtStatus,
+          branch: wtBranch,
+          detached: wtDetached,
+          dirtyCount: wtDirtyCount,
+          ...(sanitizedBranches ? { branches: sanitizedBranches } : {}),
+        };
+      }
+      return {
+        cwd: wtPath,
+        pathExists: wtEntry?.pathExists ?? true,
+        isGitRepo: true,
+        repoRoot: wtPath,
+        mainRepoRoot:
+          mainRepoRoot || gitStatus?.mainRepoRoot || gitStatus?.repoRoot,
+        commonDir: gitStatus?.commonDir,
+        isWorktree: true,
+        branch: wtBranch,
+        detached: wtDetached,
+        headSha: wtEntry?.headSha,
+        dirtyCount: wtDirtyCount,
+        ...(sanitizedBranches ? { branches: sanitizedBranches } : {}),
+        refreshedAt: wtEntry ? (worktreesResult?.refreshedAt ?? 0) : 0,
+      };
+    }
+    return gitStatus;
+  }, [
+    isDraft,
+    draftMode,
+    session.draftGit?.worktreePath,
+    session.draftGit?.worktreeBranch,
+    session.hostId,
+    snapshot?.gitStatusByCwd,
+    worktreesResult,
+    mainRepoRoot,
+    gitStatus,
+  ]);
+
+  const branchName = useMemo(() => {
+    if (effectiveGitStatus) {
+      if (!effectiveGitStatus.isGitRepo) return "";
+      const raw = effectiveGitStatus.branch.trim();
+      if (effectiveGitStatus.detached) {
+        if (raw && raw.startsWith("detached")) return raw;
+        const sha = effectiveGitStatus.headSha?.trim();
+        return sha ? `detached@${sha.slice(0, 7)}` : raw || "detached";
+      }
+      return raw;
+    }
+    return session.branch?.trim() ?? "";
+  }, [effectiveGitStatus, session.branch]);
+
+  const mainProjectName = useMemo(() => {
+    const rawProject = session.project?.trim() ?? "";
+    if (isWorktree && mainRepoRoot) {
+      if (!rawProject || (branchName && rawProject === branchName)) {
+        const base = pathBaseName(mainRepoRoot);
+        if (base) return base;
+      }
+    }
+    return rawProject || pathBaseName(mainRepoRoot) || "工作区";
+  }, [session.project, isWorktree, mainRepoRoot, branchName]);
+
   const cwdPath = session.cwd?.trim() ?? "";
   const hasPath = cwdPath.length > 0;
   const canOpenDir = Boolean(!session.isRemote && hasPath);
@@ -145,24 +386,273 @@ export function ThreadHeader({
     () => hosts.find((h) => h.id === session.hostId) ?? null,
     [hosts, session.hostId],
   );
+  const isHostOffline = sessionHost?.status === "offline";
+  const isSessionBusy =
+    session.status === "running" ||
+    session.status === "approval" ||
+    session.status === "question";
+  const branchDrift =
+    !isDraft && !isArchived && !isWorktree
+      ? (session.branchDrift ?? null)
+      : null;
+
+  const isEffectiveWorktree = isDraft
+    ? draftMode === "worktree" || draftMode === "existing-worktree"
+    : isWorktree;
+
+  const branchPillLabel = useMemo(() => {
+    if (isDraft && draftMode === "worktree") {
+      const planned = session.draftGit?.branchName?.trim();
+      return planned ? `+ ${planned}` : "+ 新分支";
+    }
+    if (isDraft && draftMode === "existing-worktree") {
+      return (
+        branchName ||
+        session.draftGit?.worktreeBranch?.trim() ||
+        pathBaseName(session.draftGit?.worktreePath) ||
+        "HEAD"
+      );
+    }
+    return branchName || "HEAD";
+  }, [
+    isDraft,
+    draftMode,
+    session.draftGit?.branchName,
+    session.draftGit?.worktreeBranch,
+    session.draftGit?.worktreePath,
+    branchName,
+  ]);
+
+  const effectiveDirtyCount = useMemo(() => {
+    if (isDraft && draftMode === "worktree") return 0;
+    return effectiveGitStatus?.dirtyCount ?? 0;
+  }, [isDraft, draftMode, effectiveGitStatus?.dirtyCount]);
+
   const onlineHosts = useMemo(
     () =>
       hosts.filter((h) => h.status !== "offline" && h.lifecycle !== "hidden"),
     [hosts],
   );
-  const switchableWorkspaces = useMemo(() => {
-    const items: Array<{ host: HostNode; project: string }> = [];
-    for (const host of onlineHosts) {
-      for (const project of host.projects) {
-        items.push({ host, project });
+
+  const switchableWorkspaces = useMemo<readonly SwitchableWorkspaceOption[]>(
+    () => {
+      const items: SwitchableWorkspaceOption[] = [];
+      for (const host of onlineHosts) {
+        if (host.workspaceEntries) {
+          const primaryCwds = new Set<string>();
+          for (const entry of host.workspaceEntries) {
+            if (
+              entry.isManagedWorktree !== true &&
+              entry.isWorktree !== true &&
+              entry.cwd
+            ) {
+              const norm = normalizeWorkspacePath(entry.cwd);
+              if (norm) primaryCwds.add(norm);
+            }
+          }
+          const seen = new Set<string>();
+          for (const entry of host.workspaceEntries) {
+            if (entry.isManagedWorktree === true) continue;
+            const mainRoot = entry.mainRepoRoot?.trim();
+            if (
+              entry.isWorktree === true &&
+              mainRoot &&
+              primaryCwds.has(normalizeWorkspacePath(mainRoot))
+            ) {
+              continue;
+            }
+            if (!entry.project || seen.has(entry.project)) continue;
+            seen.add(entry.project);
+            items.push({
+              hostId: host.id,
+              hostName: host.name,
+              isLocalHost: host.isLocal,
+              project: entry.project,
+              cwd: entry.cwd,
+              isGitRepo: entry.isGitRepo,
+            });
+          }
+        } else {
+          for (const project of host.projects) {
+            items.push({
+              hostId: host.id,
+              hostName: host.name,
+              isLocalHost: host.isLocal,
+              project,
+              cwd: "",
+            });
+          }
+        }
       }
-    }
-    return items;
-  }, [onlineHosts]);
+      return items;
+    },
+    [onlineHosts],
+  );
+
   const folderPickHostId =
     sessionHost && sessionHost.status !== "offline"
       ? sessionHost.id
       : (onlineHosts[0]?.id ?? session.hostId);
+
+  const handleRefreshWorktrees = useCallback(() => {
+    if (isHostOffline) return;
+    const queryCwd = mainRepoRoot || cwdPath;
+    if (!queryCwd) return;
+    const seq = ++wtReqSeqRef.current;
+    setLoadingWorktrees(true);
+    void bridge
+      .listWorkspaceWorktrees(session.hostId, queryCwd)
+      .finally(() => {
+        if (wtReqSeqRef.current === seq) setLoadingWorktrees(false);
+      });
+  }, [bridge, isHostOffline, mainRepoRoot, cwdPath, session.hostId]);
+
+  const handleRefreshBranches = useCallback(() => {
+    if (!onRefreshGit || isHostOffline) return;
+    const targetCwd =
+      isDraft &&
+      draftMode === "existing-worktree" &&
+      session.draftGit?.worktreePath
+        ? session.draftGit.worktreePath
+        : cwdPath;
+    if (!targetCwd) return;
+    return onRefreshGit({
+      mode: "full",
+      includeBranches: true,
+      cwd: targetCwd,
+    });
+  }, [
+    onRefreshGit,
+    isHostOffline,
+    isDraft,
+    draftMode,
+    session.draftGit?.worktreePath,
+    cwdPath,
+  ]);
+
+  const handleBranchCheckout = useCallback(
+    async (req: { branch: string; create?: boolean; baseRef?: string }) => {
+      const targetCwd =
+        isDraft &&
+        draftMode === "existing-worktree" &&
+        session.draftGit?.worktreePath
+          ? session.draftGit.worktreePath
+          : cwdPath;
+      if (!targetCwd) {
+        return { ok: false, error: "当前会话无有效工作路径" };
+      }
+      const res = onCheckoutBranch
+        ? await onCheckoutBranch({ ...req, cwd: targetCwd })
+        : await bridge.checkoutWorkspaceBranch(session.hostId, targetCwd, {
+            ...req,
+            sessionId: session.id,
+          });
+      if (
+        res.ok &&
+        isDraft &&
+        draftMode === "existing-worktree" &&
+        session.draftGit?.worktreePath &&
+        onChangeDraftGit
+      ) {
+        onChangeDraftGit({
+          ...session.draftGit,
+          mode: "existing-worktree",
+          worktreeBranch: req.branch,
+        });
+      }
+      return res;
+    },
+    [
+      isDraft,
+      draftMode,
+      session.draftGit,
+      session.hostId,
+      session.id,
+      cwdPath,
+      onCheckoutBranch,
+      bridge,
+      onChangeDraftGit,
+    ],
+  );
+
+  const handleSelectDraftGit = useCallback(
+    (config: DraftGitConfig) => {
+      if (onChangeDraftGit) {
+        onChangeDraftGit(config);
+      } else {
+        bridge.setDraftGitConfig(config);
+      }
+    },
+    [onChangeDraftGit, bridge],
+  );
+
+  const handleCreateSessionInWorktree = useCallback(
+    (hostId: string, project: string, config: DraftGitConfig) => {
+      if (onCreateSessionInWorktree) {
+        onCreateSessionInWorktree(hostId, project, config);
+      } else {
+        void bridge.createSession(hostId, project, config);
+      }
+    },
+    [onCreateSessionInWorktree, bridge],
+  );
+
+  const handleReuseWorktreeForBranch = useCallback(
+    (wt: WorkspaceGitWorktreeEntry) => {
+      const cfg: DraftGitConfig = {
+        mode: "existing-worktree",
+        worktreePath: wt.path,
+        ...(wt.branch ? { worktreeBranch: wt.branch } : {}),
+        isManagedWorktree: wt.isManaged,
+      };
+      if (isDraft) {
+        handleSelectDraftGit(cfg);
+      } else {
+        handleCreateSessionInWorktree(session.hostId, mainProjectName, cfg);
+      }
+    },
+    [
+      isDraft,
+      handleSelectDraftGit,
+      handleCreateSessionInWorktree,
+      session.hostId,
+      mainProjectName,
+    ],
+  );
+
+  const handleSelectDraftBaseBranch = useCallback(
+    (branch: string) => {
+      handleSelectDraftGit({
+        mode: "worktree",
+        baseBranch: branch,
+        ...(session.draftGit?.branchName
+          ? { branchName: session.draftGit.branchName }
+          : {}),
+      });
+    },
+    [handleSelectDraftGit, session.draftGit?.branchName],
+  );
+
+  const handleSelectDraftNewBranch = useCallback(
+    (branch: string) => {
+      const base =
+        session.draftGit?.baseBranch?.trim() ||
+        (!gitStatus?.detached && gitStatus?.branch?.trim()
+          ? gitStatus.branch.trim()
+          : undefined);
+      handleSelectDraftGit({
+        mode: "worktree",
+        ...(base ? { baseBranch: base } : {}),
+        branchName: branch,
+      });
+    },
+    [
+      handleSelectDraftGit,
+      session.draftGit?.baseBranch,
+      gitStatus?.detached,
+      gitStatus?.branch,
+    ],
+  );
 
   const diffStatText = session.diffStat?.trim() ?? "";
   const diffMatch = diffStatText
@@ -176,7 +666,7 @@ export function ThreadHeader({
         : "";
 
   const startRename = () => {
-    if (isDraft) return;
+    if (isDraft || isArchived) return;
     setTitleDraft(session.title);
     setEditingTitle(true);
   };
@@ -196,12 +686,13 @@ export function ThreadHeader({
       exportTimerRef.current = null;
       setExported(false);
     }, 1500);
-    setMenuOpen(false);
+    setOpenPicker(null);
   };
 
-  const handleCopyPath = async () => {
-    if (!hasPath) return;
-    await writeClipboardText(cwdPath);
+  const handleCopyPath = useCallback(async (targetPath: string) => {
+    const trimmed = targetPath.trim();
+    if (!trimmed) return;
+    await writeClipboardText(trimmed);
     setCopiedPath(true);
     if (copyTimerRef.current !== null)
       window.clearTimeout(copyTimerRef.current);
@@ -209,25 +700,242 @@ export function ThreadHeader({
       setCopiedPath(false);
       copyTimerRef.current = null;
     }, 1500);
-  };
+  }, []);
 
-  const handleOpenDir = () => {
-    if (!canOpenDir) return;
-    try {
-      const result = (
-        window as unknown as {
-          metisDesktop?: {
-            workspaces?: { openPath?: (p: string) => Promise<unknown> };
-          };
-        }
-      ).metisDesktop?.workspaces?.openPath?.(cwdPath);
-      if (result && typeof result.catch === "function") {
-        void result.catch(() => undefined);
-      }
-    } catch {
-      // Graceful no-op outside Electron or when openPath is unavailable
+  const handleOpenDir = useCallback(
+    (targetPath: string) => {
+      if (session.isRemote || !targetPath.trim()) return;
+      void openLocalDirectory(targetPath);
+    },
+    [session.isRemote],
+  );
+
+  const resolvedRemoveTargetWt = useMemo(() => {
+    if (!removeTargetWt) return null;
+    const fresh = worktreesResult?.worktrees?.find(
+      (wt) => !wt.isMain && sameWorkspacePath(wt.path, removeTargetWt.path),
+    );
+    return fresh ?? removeTargetWt;
+  }, [removeTargetWt, worktreesResult?.worktrees]);
+
+  const resolvedRemoveTargetIsManaged = Boolean(
+    resolvedRemoveTargetWt
+      ? resolvedRemoveTargetWt.isManaged
+      : session.isManagedWorktree,
+  );
+
+  // Worktree removal modal stats
+  const wtSessionStats = useMemo(() => {
+    if (!resolvedRemoveTargetWt?.path) {
+      return {
+        idleCount: 0,
+        acpIdleCount: 0,
+        busyCount: 0,
+        jumpTarget: undefined as SessionItem | undefined,
+      };
     }
-  };
+    const sessionsList = snapshot?.sessions ?? [];
+    let idleCount = 0;
+    let acpIdleCount = 0;
+    let busyCount = 0;
+    let jumpTarget: SessionItem | undefined;
+    for (const s of sessionsList) {
+      if (s.archived || s.isDraft) continue;
+      if (s.hostId !== session.hostId || !s.cwd) continue;
+      if (!sameWorkspacePath(s.cwd, resolvedRemoveTargetWt.path)) continue;
+      if (
+        s.status === "running" ||
+        s.status === "approval" ||
+        s.status === "question"
+      ) {
+        busyCount += 1;
+        if (!jumpTarget && s.id !== session.id) {
+          jumpTarget = s;
+        }
+      } else {
+        idleCount += 1;
+        if (isAcpSessionId(s.id)) {
+          acpIdleCount += 1;
+        }
+      }
+    }
+    return { idleCount, acpIdleCount, busyCount, jumpTarget };
+  }, [
+    resolvedRemoveTargetWt?.path,
+    snapshot?.sessions,
+    session.hostId,
+    session.id,
+  ]);
+
+  const handleProbeRemoveWorktreeStatus = useCallback(() => {
+    if (!resolvedRemoveTargetWt || isHostOffline) return;
+    void bridge.listWorkspaceWorktrees(
+      session.hostId,
+      mainRepoRoot || resolvedRemoveTargetWt.path,
+      { includeStatus: true, refresh: true },
+    );
+  }, [
+    bridge,
+    session.hostId,
+    mainRepoRoot,
+    resolvedRemoveTargetWt,
+    isHostOffline,
+  ]);
+
+  const handleConfirmRemoveWorktree = useCallback(
+    async (opts: {
+      readonly force: boolean;
+      readonly deleteBranch: boolean;
+      readonly archiveSessions: boolean;
+      readonly allowExternal?: boolean;
+    }) => {
+      if (!resolvedRemoveTargetWt) {
+        return { ok: false, error: "未指定目标 Worktree" };
+      }
+      const res = await bridge.removeWorkspaceWorktree(
+        session.hostId,
+        resolvedRemoveTargetWt.path,
+        {
+          ...(mainRepoRoot ? { cwd: mainRepoRoot } : {}),
+          force: opts.force,
+          deleteBranch: opts.deleteBranch,
+          archiveSessions: opts.archiveSessions,
+          allowExternal: opts.allowExternal ?? !resolvedRemoveTargetIsManaged,
+        },
+      );
+      if (res.ok) {
+        void bridge.listWorkspaceWorktrees(
+          session.hostId,
+          mainRepoRoot || resolvedRemoveTargetWt.path,
+          { includeStatus: true, refresh: true },
+        );
+        setRemoveTargetWt(null);
+        setOpenPicker(null);
+        const keptBranch =
+          res.branch?.trim() ||
+          resolvedRemoveTargetWt.branch?.trim() ||
+          pathBaseName(resolvedRemoveTargetWt.path);
+        const verb = resolvedRemoveTargetIsManaged
+          ? "已清理 Worktree"
+          : "已移除外部 Worktree";
+        if (res.branchDeleteError) {
+          setWorktreeNotice({
+            id: ++noticeSeqRef.current,
+            tone: "warn",
+            message: keptBranch
+              ? `${verb} ${keptBranch}，但本地分支保留：${res.branchDeleteError}`
+              : `${verb}，但本地分支未删除：${res.branchDeleteError}`,
+          });
+        } else {
+          setWorktreeNotice({
+            id: ++noticeSeqRef.current,
+            tone: "info",
+            message: keptBranch ? `${verb} ${keptBranch}` : verb,
+          });
+        }
+      }
+      return {
+        ok: res.ok,
+        ...(res.error ? { error: res.error } : {}),
+        ...(res.code ? { code: res.code } : {}),
+        ...(res.dirtyCount !== undefined ? { dirtyCount: res.dirtyCount } : {}),
+      };
+    },
+    [
+      bridge,
+      session.hostId,
+      resolvedRemoveTargetWt,
+      resolvedRemoveTargetIsManaged,
+      mainRepoRoot,
+    ],
+  );
+
+  const concurrentLocalSession = useMemo(() => {
+    if (!isDraft || !isGitRepo || draftMode !== "local" || !snapshot?.sessions) {
+      return null;
+    }
+    const targetCwd = normalizeWorkspacePath(session.cwd);
+    if (!targetCwd) return null;
+    for (const item of snapshot.sessions) {
+      if (item.archived || item.isDraft || item.id === session.id) continue;
+      if (item.hostId !== session.hostId) continue;
+      if (item.isWorktree) continue;
+      if (
+        item.status !== "running" &&
+        item.status !== "approval" &&
+        item.status !== "question"
+      ) {
+        continue;
+      }
+      const trimmedItemCwd = item.cwd?.trim();
+      if (
+        trimmedItemCwd &&
+        snapshot.gitStatusByCwd?.[workspaceGitKey(item.hostId, trimmedItemCwd)]
+          ?.isWorktree
+      ) {
+        continue;
+      }
+      if (sameWorkspacePath(item.cwd, targetCwd)) {
+        return item;
+      }
+    }
+    return null;
+  }, [
+    isDraft,
+    isGitRepo,
+    draftMode,
+    snapshot?.sessions,
+    snapshot?.gitStatusByCwd,
+    session.cwd,
+    session.id,
+    session.hostId,
+  ]);
+
+  const worktreePillTitle = useMemo(() => {
+    if (isDraft && draftMode === "worktree") {
+      return `${mainProjectName} · 将新建隔离 Worktree`;
+    }
+    if (isDraft && draftMode === "existing-worktree") {
+      return `${mainProjectName} · 复用 Worktree (${session.draftGit?.worktreePath ?? ""})`;
+    }
+    if (concurrentLocalSession) {
+      return `${mainProjectName} · 主仓有运行中会话：${concurrentLocalSession.title}，建议改用 Worktree 隔离`;
+    }
+    return isWorktree
+      ? `${mainProjectName} · Worktree 隔离目录 (${cwdPath})`
+      : `${mainProjectName}${cwdPath ? ` (${cwdPath})` : ""}`;
+  }, [
+    isDraft,
+    draftMode,
+    mainProjectName,
+    session.draftGit?.worktreePath,
+    concurrentLocalSession,
+    isWorktree,
+    cwdPath,
+  ]);
+
+  const branchPillTitle = useMemo(() => {
+    if (isDraft && draftMode === "worktree") {
+      const base =
+        session.draftGit?.baseBranch?.trim() || branchName || "当前分支";
+      return `${branchPillLabel} · 基于 ${base}`;
+    }
+    if (branchDrift) {
+      return `分支已变更：${branchDrift.from} → ${branchDrift.to}`;
+    }
+    if (effectiveDirtyCount > 0) {
+      return `${branchPillLabel} · 未提交 ${effectiveDirtyCount}`;
+    }
+    return branchPillLabel;
+  }, [
+    isDraft,
+    draftMode,
+    session.draftGit?.baseBranch,
+    branchName,
+    branchPillLabel,
+    branchDrift,
+    effectiveDirtyCount,
+  ]);
 
   return (
     <div className="thread-header thread-header-surface">
@@ -240,6 +948,23 @@ export function ThreadHeader({
               title="发送首条消息后创建持久会话"
             >
               <span>草稿</span>
+            </span>
+          </>
+        ) : isArchived ? (
+          <>
+            <span
+              className="thread-title-btn thread-title-readonly"
+              title={session.title}
+            >
+              {session.title}
+            </span>
+            <span
+              className="thread-fork-pill thread-archived-pill"
+              title="此会话已归档，当前为只读模式"
+              data-testid="thread-archived-pill"
+            >
+              <Archive size={10} aria-hidden="true" />
+              <span>已归档</span>
             </span>
           </>
         ) : editingTitle ? (
@@ -272,6 +997,7 @@ export function ThreadHeader({
             {session.title}
           </button>
         )}
+
         {!isDraft && session.parentSessionId && (
           <span
             className="thread-fork-pill mono"
@@ -289,193 +1015,310 @@ export function ThreadHeader({
 
         <span className="thread-header-divider" aria-hidden="true" />
 
-        <div className="pop-anchor thread-ws-anchor" ref={wsRef}>
-          <button
-            type="button"
-            className={`thread-ws-pill ${wsOpen ? "open" : ""} ${isDraft ? "is-draft" : ""} ${wsPulsing ? "pulse" : ""}`}
-            onClick={() => {
-              setWsOpen((v) => !v);
-              setMenuOpen(false);
-            }}
-            aria-expanded={wsOpen}
-            aria-haspopup="dialog"
-            aria-label="工作区详情"
-            title={
-              hasBranch ? `${session.project} · ${branchName}` : session.project
-            }
-            data-testid="thread-workspace-pill"
-          >
-            {hasBranch ? (
-              <GitBranch size={11} className="thread-ws-icon" />
-            ) : (
-              <Folder size={11} className="thread-ws-icon" />
-            )}
-            <span className="thread-ws-project">
-              {session.project || "工作区"}
-            </span>
-            {hasBranch && (
-              <span className="thread-ws-branch-wrap">
-                <span className="thread-ws-sep" aria-hidden="true">
-                  ·
-                </span>
-                <span className="thread-ws-branch mono">{branchName}</span>
-              </span>
-            )}
-            {isDraft && <ChevronDown size={11} className="thread-ws-chevron" />}
-          </button>
+        {isGitRepo ? (
+          <div className="thread-git-cluster">
+            <div className="pop-anchor thread-ws-anchor">
+              <button
+                ref={wtTriggerRef}
+                type="button"
+                className={`thread-ws-pill ${openPicker === "worktree" ? "open" : ""} ${isDraft ? "is-draft" : ""} ${isEffectiveWorktree ? "is-worktree" : ""} ${wsPulsing ? "pulse" : ""}`}
+                onClick={() => toggleHeaderPicker("worktree")}
+                aria-expanded={openPicker === "worktree"}
+                aria-haspopup="dialog"
+                aria-label="选择工作区或 Worktree"
+                title={worktreePillTitle}
+                data-testid="thread-workspace-pill"
+                data-worktree={isEffectiveWorktree ? "true" : undefined}
+              >
+                {isEffectiveWorktree ? (
+                  <GitFork
+                    size={11}
+                    className="thread-ws-icon thread-ws-icon-wt"
+                  />
+                ) : (
+                  <Folder size={11} className="thread-ws-icon" />
+                )}
+                <span className="thread-ws-project">{mainProjectName}</span>
+                {concurrentLocalSession && (
+                  <span
+                    className="thread-ws-conflict-dot"
+                    title={`主仓有运行中会话：${concurrentLocalSession.title}，建议改用 Worktree 隔离`}
+                    aria-label="主仓有运行中会话"
+                    data-testid="thread-ws-conflict-dot"
+                  />
+                )}
+                <ChevronDown size={11} className="thread-ws-chevron" />
+              </button>
 
-          {wsOpen && (
-            <div
-              className="popover-menu drop-down thread-ws-popover"
-              role="dialog"
-              aria-label="工作区详情"
-              data-testid="thread-workspace-popover"
-            >
-              <div className="thread-ws-pop-head">
-                <span className="thread-ws-pop-title">工作区</span>
-                <span
-                  className="thread-ws-host-badge"
-                  title={session.hostName || workspaceHostBadge}
-                >
-                  {workspaceHostBadge}
-                </span>
-              </div>
-              <div className="thread-ws-meta-list">
-                <div className="thread-ws-field">
-                  <span className="thread-ws-label">项目</span>
-                  <span className="thread-ws-value" title={session.project}>
-                    {session.project}
-                  </span>
-                </div>
-                <div className="thread-ws-field">
-                  <span className="thread-ws-label">分支</span>
-                  {hasBranch ? (
-                    <span
-                      className="thread-ws-branch-pill mono"
-                      title={branchName}
-                    >
-                      <GitBranch size={10} className="thread-ws-branch-icon" />
-                      <span className="thread-ws-branch-text">
-                        {branchName}
-                      </span>
-                    </span>
-                  ) : (
-                    <span className="thread-ws-empty">非 Git 仓库</span>
-                  )}
-                </div>
-              </div>
-              <div className="popover-sep" />
-              <div className="thread-ws-path-section">
-                <div className="thread-ws-path-head">
-                  <span className="thread-ws-label">路径</span>
-                  <div className="thread-ws-actions">
-                    {hasPath && (
-                      <button
-                        type="button"
-                        className={`thread-ws-action-btn ${copiedPath ? "copied" : ""}`}
-                        onClick={() => void handleCopyPath()}
-                        aria-label={copiedPath ? "已复制路径" : "复制路径"}
-                      >
-                        {copiedPath ? <Check size={11} /> : <Copy size={11} />}
-                        <span>{copiedPath ? "已复制" : "复制路径"}</span>
-                      </button>
-                    )}
-                    {canOpenDir && (
-                      <button
-                        type="button"
-                        className="thread-ws-action-btn"
-                        onClick={handleOpenDir}
-                        aria-label="打开目录"
-                      >
-                        <FolderOpen size={11} />
-                        <span>打开目录</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-                <div
-                  className={`thread-ws-path-box mono ${hasPath ? "" : "empty"}`}
-                  data-selectable={hasPath ? "true" : undefined}
-                >
-                  {hasPath ? cwdPath : "未设置工作路径"}
-                </div>
-              </div>
-
-              {isDraft && (onSwitchWorkspace || onPickProjectFolder) && (
-                <>
-                  <div className="popover-sep" />
-                  <div className="popover-label thread-ws-switch-label">
-                    切换工作区
-                  </div>
-                  {switchableWorkspaces.length > 0 && (
-                    <div className="thread-ws-switch-list">
-                      {switchableWorkspaces.map(({ host, project }) => {
-                        const isCurrent =
-                          host.id === session.hostId &&
-                          project === session.project;
-                        return (
-                          <button
-                            key={`${host.id}:${project}`}
-                            type="button"
-                            className={`popover-item thread-ws-switch-item ${isCurrent ? "active" : ""}`}
-                            onClick={() => {
-                              setWsOpen(false);
-                              if (!isCurrent) {
-                                onSwitchWorkspace?.(host.id, project);
-                              }
-                            }}
-                          >
-                            <span className="thread-ws-switch-main">
-                              <Folder
-                                size={12}
-                                className="thread-ws-switch-icon"
-                              />
-                              <span
-                                className="thread-ws-switch-name"
-                                title={project}
-                              >
-                                {project}
-                              </span>
-                              {(onlineHosts.length > 1 || !host.isLocal) && (
-                                <span
-                                  className="thread-ws-switch-host"
-                                  title={host.name}
-                                >
-                                  {host.name}
-                                </span>
-                              )}
-                            </span>
-                            {isCurrent && (
-                              <Check
-                                size={12}
-                                className="thread-ws-switch-check"
-                              />
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                  {onPickProjectFolder && folderPickHostId && (
-                    <button
-                      type="button"
-                      className="popover-item thread-ws-add-folder"
-                      onClick={() => {
-                        setWsOpen(false);
-                        onPickProjectFolder(folderPickHostId);
-                      }}
-                    >
-                      <span className="menu-item-label">
-                        <FolderPlus size={12} />
-                        <span>添加项目文件夹…</span>
-                      </span>
-                    </button>
-                  )}
-                </>
+              {openPicker === "worktree" && (
+                <WorktreePickerPopover
+                  session={session}
+                  host={sessionHost}
+                  gitStatus={gitStatus}
+                  worktreesResult={worktreesResult}
+                  loadingWorktrees={loadingWorktrees}
+                  allSessions={snapshot?.sessions ?? []}
+                  placement="down"
+                  anchorRef={wtTriggerRef}
+                  isDraft={isDraft}
+                  hostOffline={isHostOffline}
+                  isBusy={isSessionBusy}
+                  isArchived={isArchived}
+                  switchableWorkspaces={switchableWorkspaces}
+                  onClose={() => setOpenPicker(null)}
+                  onSelectDraftGit={handleSelectDraftGit}
+                  onCreateSessionInWorktree={handleCreateSessionInWorktree}
+                  onSwitchDraftWorkspace={onSwitchWorkspace}
+                  onPickProjectFolder={onPickProjectFolder}
+                  onRequestRemoveWorktree={(wt) => setRemoveTargetWt(wt)}
+                  onCopyPath={(p) => void handleCopyPath(p)}
+                  onOpenDir={handleOpenDir}
+                  onOpenSettings={
+                    onOpenSettings
+                      ? () => onOpenSettings("workspaces")
+                      : undefined
+                  }
+                  onRefreshWorktrees={handleRefreshWorktrees}
+                  onRefreshBranches={handleRefreshBranches}
+                />
               )}
             </div>
-          )}
-        </div>
+
+            <span className="thread-git-sep" aria-hidden="true">
+              /
+            </span>
+
+            <div className="pop-anchor thread-ws-anchor">
+              <button
+                ref={branchTriggerRef}
+                type="button"
+                className={`thread-ws-pill thread-branch-pill ${openPicker === "branch" ? "open" : ""} ${branchDrift ? "has-drift" : ""} ${isDraft && draftMode === "worktree" ? "is-new-branch" : ""}`}
+                onClick={() => toggleHeaderPicker("branch")}
+                aria-expanded={openPicker === "branch"}
+                aria-haspopup="dialog"
+                aria-label="切换或创建 Git 分支"
+                title={branchPillTitle}
+                data-testid="thread-branch-pill"
+              >
+                <GitBranch size={11} className="thread-ws-icon" />
+                <span className="thread-ws-branch mono">{branchPillLabel}</span>
+                {!branchDrift && effectiveDirtyCount > 0 && (
+                  <span
+                    className="thread-ws-dirty-dot"
+                    title={`未提交改动 ${effectiveDirtyCount} 处`}
+                    aria-label={`未提交改动 ${effectiveDirtyCount} 处`}
+                  />
+                )}
+                {branchDrift && (
+                  <span
+                    className="thread-ws-drift-dot"
+                    title={`分支已变更：${branchDrift.from} → ${branchDrift.to}`}
+                    aria-label={`分支已变更：${branchDrift.from} → ${branchDrift.to}`}
+                    data-testid="thread-ws-drift-dot"
+                  />
+                )}
+                <ChevronDown size={11} className="thread-ws-chevron" />
+              </button>
+
+              {openPicker === "branch" && (
+                <BranchPickerPopover
+                  session={session}
+                  gitStatus={effectiveGitStatus}
+                  worktreesResult={worktreesResult}
+                  isDraft={isDraft}
+                  hostOffline={isHostOffline}
+                  isBusy={isSessionBusy}
+                  isArchived={isArchived}
+                  branchDrift={branchDrift}
+                  placement="down"
+                  anchorRef={branchTriggerRef}
+                  onClose={() => setOpenPicker(null)}
+                  onCheckoutBranch={handleBranchCheckout}
+                  onReuseWorktreeForBranch={handleReuseWorktreeForBranch}
+                  onSelectDraftBaseBranch={handleSelectDraftBaseBranch}
+                  onSelectDraftNewBranch={handleSelectDraftNewBranch}
+                  onAcceptBranchDrift={onAcknowledgeBranchDrift}
+                  onRefreshGit={handleRefreshBranches}
+                />
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="pop-anchor thread-ws-anchor" ref={plainWsRef}>
+            <button
+              type="button"
+              className={`thread-ws-pill ${openPicker === "plain-ws" ? "open" : ""} ${isDraft ? "is-draft" : ""} ${wsPulsing ? "pulse" : ""}`}
+              onClick={() =>
+                setOpenPicker((v) => (v === "plain-ws" ? null : "plain-ws"))
+              }
+              aria-expanded={openPicker === "plain-ws"}
+              aria-haspopup="dialog"
+              aria-label="工作区详情"
+              title={cwdPath ? `${mainProjectName} (${cwdPath})` : mainProjectName}
+              data-testid="thread-workspace-pill"
+            >
+              <Folder size={11} className="thread-ws-icon" />
+              <span className="thread-ws-project">{mainProjectName}</span>
+              <ChevronDown size={11} className="thread-ws-chevron" />
+            </button>
+
+            {openPicker === "plain-ws" && (
+              <div
+                className="popover-menu drop-down thread-ws-popover"
+                role="dialog"
+                aria-label="工作区详情"
+                data-testid="thread-workspace-popover"
+              >
+                <div className="thread-ws-pop-head">
+                  <span className="thread-ws-pop-title">{mainProjectName}</span>
+                  <span
+                    className="thread-ws-host-badge"
+                    title={session.hostName || workspaceHostBadge}
+                  >
+                    {workspaceHostBadge}
+                  </span>
+                </div>
+                <div className="thread-ws-path-section">
+                  <div className="thread-ws-path-head">
+                    <span className="thread-ws-label">路径</span>
+                    <div className="thread-ws-actions">
+                      {hasPath && (
+                        <button
+                          type="button"
+                          className={`thread-ws-action-btn ${copiedPath ? "copied" : ""}`}
+                          onClick={() => void handleCopyPath(cwdPath)}
+                          aria-label={copiedPath ? "已复制路径" : "复制路径"}
+                        >
+                          {copiedPath ? (
+                            <Check size={11} />
+                          ) : (
+                            <Copy size={11} />
+                          )}
+                          <span>{copiedPath ? "已复制" : "复制路径"}</span>
+                        </button>
+                      )}
+                      {canOpenDir && (
+                        <button
+                          type="button"
+                          className="thread-ws-action-btn"
+                          onClick={() => {
+                            handleOpenDir(cwdPath);
+                            setOpenPicker(null);
+                          }}
+                          aria-label="打开目录"
+                        >
+                          <FolderOpen size={11} />
+                          <span>打开目录</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div
+                    className={`thread-ws-path-box mono ${hasPath ? "" : "empty"}`}
+                    data-selectable={hasPath ? "true" : undefined}
+                  >
+                    {hasPath ? cwdPath : "未设置工作路径"}
+                  </div>
+                </div>
+
+                {isDraft && (onSwitchWorkspace || onPickProjectFolder) && (
+                  <>
+                    <div className="popover-sep" />
+                    <div className="popover-label thread-ws-switch-label">
+                      切换工作区
+                    </div>
+                    {switchableWorkspaces.length > 0 && (
+                      <div className="thread-ws-switch-list">
+                        {switchableWorkspaces.map((ws) => {
+                          const isCurrent =
+                            ws.hostId === session.hostId &&
+                            ws.project === session.project;
+                          return (
+                            <button
+                              key={`${ws.hostId}:${ws.project}`}
+                              type="button"
+                              className={`popover-item thread-ws-switch-item ${isCurrent ? "active" : ""}`}
+                              onClick={() => {
+                                setOpenPicker(null);
+                                if (!isCurrent) {
+                                  onSwitchWorkspace?.(ws.hostId, ws.project);
+                                }
+                              }}
+                            >
+                              <span className="thread-ws-switch-main">
+                                <Folder
+                                  size={12}
+                                  className="thread-ws-switch-icon"
+                                />
+                                <span
+                                  className="thread-ws-switch-name"
+                                  title={ws.project}
+                                >
+                                  {ws.project}
+                                </span>
+                                {(onlineHosts.length > 1 ||
+                                  ws.isLocalHost === false) &&
+                                  ws.hostName && (
+                                    <span
+                                      className="thread-ws-switch-host"
+                                      title={ws.hostName}
+                                    >
+                                      {ws.hostName}
+                                    </span>
+                                  )}
+                              </span>
+                              {isCurrent && (
+                                <Check
+                                  size={12}
+                                  className="thread-ws-switch-check"
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {onPickProjectFolder && folderPickHostId && (
+                      <button
+                        type="button"
+                        className="popover-item thread-ws-add-folder"
+                        onClick={() => {
+                          setOpenPicker(null);
+                          onPickProjectFolder(folderPickHostId);
+                        }}
+                      >
+                        <span className="menu-item-label">
+                          <FolderPlus size={12} />
+                          <span>添加项目文件夹…</span>
+                        </span>
+                      </button>
+                    )}
+                  </>
+                )}
+
+                {onOpenSettings && (
+                  <>
+                    <div className="popover-sep" />
+                    <button
+                      type="button"
+                      className="popover-item thread-ws-manage-btn"
+                      onClick={() => {
+                        setOpenPicker(null);
+                        onOpenSettings("workspaces");
+                      }}
+                      data-testid="thread-ws-manage-workspaces"
+                    >
+                      <span className="menu-item-label">
+                        <SlidersHorizontal size={12} />
+                        <span>管理工作区…</span>
+                      </span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="thread-header-right">
@@ -524,22 +1367,18 @@ export function ThreadHeader({
           </button>
         )}
 
-        {/* Reading density + Export Markdown + collapsed-sidebar Archive fallback */}
         <div className="pop-anchor" ref={menuRef}>
           <button
             type="button"
             className="icon-btn"
-            onClick={() => {
-              setMenuOpen((v) => !v);
-              setWsOpen(false);
-            }}
-            aria-expanded={menuOpen}
+            onClick={() => setOpenPicker((v) => (v === "menu" ? null : "menu"))}
+            aria-expanded={openPicker === "menu"}
             aria-label="当前会话视图与导出菜单"
             title={isDraft ? "显示密度" : "显示密度与导出"}
           >
             <MoreHorizontal size={15} />
           </button>
-          {menuOpen && (
+          {openPicker === "menu" && (
             <div className="popover-menu drop-down align-right">
               <div className="popover-label">显示密度</div>
               {(
@@ -555,7 +1394,7 @@ export function ThreadHeader({
                   className={`popover-item ${density === key ? "active" : ""}`}
                   onClick={() => {
                     onChangeDensity(key);
-                    setMenuOpen(false);
+                    setOpenPicker(null);
                   }}
                 >
                   <span>{label}</span>
@@ -581,28 +1420,117 @@ export function ThreadHeader({
                       {exported ? "已导出 Markdown" : "导出 Markdown"}
                     </span>
                   </button>
-                  {!sidebarOpen && (
+                  {(isArchived || !sidebarOpen) && (
                     <>
                       <div className="popover-sep" />
-                      <button
-                        type="button"
-                        className="popover-item"
-                        onClick={() => {
-                          onArchiveToggle(session.id);
-                          setMenuOpen(false);
-                        }}
-                      >
-                        <span
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 6,
+                      {isArchived ? (
+                        (isArchivedCwdMissing ??
+                        (snapshot
+                          ? isSessionCwdMissing(session, snapshot)
+                          : false)) ? (
+                          <button
+                            type="button"
+                            className="popover-item"
+                            disabled={isHostOffline || !onContinueInMainRepo}
+                            title={
+                              isHostOffline
+                                ? "节点离线，重连后可在主仓新建会话"
+                                : "在主仓库新建草稿会话继续"
+                            }
+                            onClick={() => {
+                              onContinueInMainRepo?.(session);
+                              setOpenPicker(null);
+                            }}
+                          >
+                            <span
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 6,
+                              }}
+                            >
+                              <CornerUpRight size={13} /> 在主仓新建会话
+                            </span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="popover-item"
+                            disabled={isHostOffline}
+                            title={
+                              isHostOffline
+                                ? "节点离线，重连后可恢复会话"
+                                : undefined
+                            }
+                            onClick={() => {
+                              if (onRestoreSession)
+                                onRestoreSession(session.id);
+                              else onArchiveToggle(session.id);
+                              setOpenPicker(null);
+                            }}
+                          >
+                            <span
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 6,
+                              }}
+                            >
+                              <RotateCcw size={13} /> 恢复会话
+                            </span>
+                          </button>
+                        )
+                      ) : (
+                        <button
+                          type="button"
+                          className="popover-item"
+                          onClick={() => {
+                            onArchiveToggle(session.id);
+                            setOpenPicker(null);
                           }}
                         >
-                          <Archive size={13} />{" "}
-                          {session.archived ? "恢复会话" : "归档会话"}
-                        </span>
-                      </button>
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                            }}
+                          >
+                            <Archive size={13} /> 归档会话
+                          </span>
+                        </button>
+                      )}
+                      {isArchived &&
+                        isAcpSession(session) &&
+                        onRequestDeleteSession && (
+                          <>
+                            <div className="popover-sep" />
+                            <button
+                              type="button"
+                              className="popover-item archive-menu-danger"
+                              disabled={isHostOffline}
+                              title={
+                                isHostOffline
+                                  ? "主机离线，暂无法删除"
+                                  : "永久删除此 ACP 会话记录"
+                              }
+                              onClick={() => {
+                                setOpenPicker(null);
+                                onRequestDeleteSession(session);
+                              }}
+                            >
+                              <span
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                }}
+                              >
+                                <Trash2 size={13} /> 永久删除会话…
+                              </span>
+                            </button>
+                          </>
+                        )}
                     </>
                   )}
                 </>
@@ -611,6 +1539,88 @@ export function ThreadHeader({
           )}
         </div>
       </div>
+
+      {resolvedRemoveTargetWt && (
+        <WorktreeRemoveConfirmModal
+          hostId={session.hostId}
+          hostName={session.hostName || workspaceHostBadge}
+          worktreePath={resolvedRemoveTargetWt.path}
+          repoRoot={mainRepoRoot || undefined}
+          branch={
+            resolvedRemoveTargetWt.detached
+              ? undefined
+              : resolvedRemoveTargetWt.branch?.trim() || undefined
+          }
+          isManaged={resolvedRemoveTargetIsManaged}
+          pathExists={resolvedRemoveTargetWt.pathExists}
+          dirtyCount={
+            resolvedRemoveTargetWt.dirtyCount !== undefined
+              ? resolvedRemoveTargetWt.dirtyCount
+              : sameWorkspacePath(resolvedRemoveTargetWt.path, cwdPath)
+                ? gitStatus?.dirtyCount
+                : undefined
+          }
+          activeIdleSessionCount={wtSessionStats.idleCount}
+          activeIdleAcpSessionCount={wtSessionStats.acpIdleCount}
+          activeBusySessionCount={wtSessionStats.busyCount}
+          onProbeStatus={
+            isHostOffline ? undefined : handleProbeRemoveWorktreeStatus
+          }
+          onConfirm={handleConfirmRemoveWorktree}
+          onClose={() => setRemoveTargetWt(null)}
+          onJumpToBusySession={
+            wtSessionStats.jumpTarget
+              ? () => {
+                  const target = wtSessionStats.jumpTarget;
+                  if (target) void bridge.selectSession(target.id);
+                }
+              : undefined
+          }
+        />
+      )}
+
+      {worktreeNotice &&
+        typeof document !== "undefined" &&
+        document.body &&
+        createPortal(
+          <div
+            className="wt-notice-toast"
+            role="status"
+            aria-live="polite"
+            data-testid="worktree-remove-notice"
+          >
+            {worktreeNotice.tone === "info" ? (
+              <Check
+                size={13}
+                className="wt-notice-toast-icon"
+                style={{ color: "var(--metis-status-online)" }}
+                aria-hidden="true"
+              />
+            ) : (
+              <AlertTriangle
+                size={13}
+                className="wt-notice-toast-icon"
+                aria-hidden="true"
+              />
+            )}
+            <span
+              className="wt-notice-toast-text"
+              title={worktreeNotice.message}
+            >
+              {worktreeNotice.message}
+            </span>
+            <button
+              type="button"
+              className="icon-btn icon-btn-sm wt-notice-toast-close"
+              onClick={() => setWorktreeNotice(null)}
+              aria-label="关闭提示"
+              title="关闭提示"
+            >
+              <X size={12} />
+            </button>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

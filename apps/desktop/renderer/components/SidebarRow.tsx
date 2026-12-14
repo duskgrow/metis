@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { Archive, MoreHorizontal, PenLine, Pin, RotateCcw } from "lucide-react";
+import {
+  Archive,
+  GitFork,
+  MoreHorizontal,
+  PenLine,
+  Pin,
+  RotateCcw,
+} from "lucide-react";
 import type { SessionGroupBy, SessionItem } from "../bridge/types";
 
 export interface RowDragHandlers {
@@ -17,12 +24,12 @@ interface SidebarRowProps {
   isPrimaryFocus?: boolean;
   isPeeking?: boolean;
   groupBy: SessionGroupBy;
+  inWorktreeSubnode?: boolean;
   isRenaming: boolean;
   draggable: boolean;
   isDragOver: boolean;
   onSelect: (id: string) => void;
   onFocusRow?: (id: string) => void;
-  onMoveCursor?: (delta: 1 | -1) => void;
   onRequestArchive: (session: SessionItem) => void;
   onRestore: (session: SessionItem) => void;
   onPinToggle: (id: string) => void;
@@ -79,6 +86,7 @@ export function SidebarRow({
   isPrimaryFocus = false,
   isPeeking = false,
   groupBy,
+  inWorktreeSubnode = false,
   isRenaming,
   draggable,
   isDragOver,
@@ -104,19 +112,38 @@ export function SidebarRow({
   const [draft, setDraft] = useState(session.title);
 
   const isDraft = Boolean(session.isDraft);
+  const isDraftWorktree =
+    isDraft &&
+    (session.draftGit?.mode === "worktree" ||
+      session.draftGit?.mode === "existing-worktree");
+  const isWorktree = Boolean(session.isWorktree) || isDraftWorktree;
   const isBusy =
     !isDraft &&
     (session.status === "running" ||
       session.status === "approval" ||
       session.status === "question");
-  const draftBranch = session.branch?.trim() ?? "";
-  const line2Text = isDraft
-    ? draftBranch
-      ? `${session.project} · ${draftBranch}`
-      : session.project
-    : groupBy === "status"
-      ? session.project
-      : session.branch;
+  const branchLabel =
+    session.branch?.trim() ||
+    (isDraft
+      ? session.draftGit?.mode === "existing-worktree"
+        ? session.draftGit.worktreeBranch?.trim()
+        : session.draftGit?.mode === "worktree"
+          ? session.draftGit.branchName?.trim()
+          : ""
+      : "") ||
+    "";
+  const showLine2 =
+    groupBy === "status"
+      ? true
+      : !inWorktreeSubnode && (isWorktree || Boolean(branchLabel));
+  const line2Text =
+    groupBy === "status"
+      ? isDraft
+        ? branchLabel
+          ? `${session.project} · ${branchLabel}`
+          : session.project
+        : session.project
+      : branchLabel;
   const clearPeekTimer = () => {
     if (peekTimerRef.current !== null) {
       window.clearTimeout(peekTimerRef.current);
@@ -157,7 +184,7 @@ export function SidebarRow({
   return (
     <div
       ref={rowRef}
-      className={`session-row ${isDraft ? "session-row-draft" : ""} ${active ? "active" : ""} ${isCursor ? "cursor" : ""} ${isDragOver ? "drag-over" : ""}`}
+      className={`session-row ${isDraft ? "session-row-draft" : ""} ${!showLine2 ? "session-row-compact" : ""} ${active ? "active" : ""} ${isCursor ? "cursor" : ""} ${isDragOver ? "drag-over" : ""}`}
       role="button"
       tabIndex={isRenaming ? -1 : 0}
       draggable={!isDraft && draggable && !isRenaming}
@@ -279,7 +306,7 @@ export function SidebarRow({
               <span
                 className={`session-title ${!isDraft && session.unread ? "unread" : ""}`}
                 onDoubleClick={(e) => {
-                  if (isDraft) return;
+                  if (isDraft || session.archived) return;
                   e.stopPropagation();
                   onStartRename(session.id);
                 }}
@@ -288,7 +315,7 @@ export function SidebarRow({
               </span>
               {isDraft ? (
                 <span
-                  className="draft-row-badge mono"
+                  className="session-metric draft-row-tag"
                   title="发送首条消息后创建持久会话"
                 >
                   草稿
@@ -300,14 +327,48 @@ export function SidebarRow({
           )}
         </div>
 
-        <div className="session-line2">
-          {session.isRemote && (
-            <span className="host-chip">{session.hostName}</span>
-          )}
-          <span className="session-meta-text mono" title={line2Text}>
-            {line2Text}
-          </span>
-        </div>
+        {showLine2 && (
+          <div className="session-line2">
+            {groupBy === "status" && session.isRemote && (
+              <span className="host-chip">{session.hostName}</span>
+            )}
+            {isWorktree ? (
+              <>
+                {groupBy === "status" && session.project && (
+                  <>
+                    <span
+                      className="session-meta-text mono"
+                      title={session.project}
+                    >
+                      {session.project}
+                    </span>
+                    <span className="session-meta-sep" aria-hidden="true">
+                      ·
+                    </span>
+                  </>
+                )}
+                <span
+                  className="session-wt-meta mono"
+                  title={branchLabel ? `Worktree · ${branchLabel}` : "Worktree"}
+                  data-testid="sidebar-row-worktree-meta"
+                >
+                  <GitFork
+                    size={11}
+                    className="session-wt-icon"
+                    aria-hidden="true"
+                  />
+                  <span className="session-meta-text">
+                    {branchLabel || "worktree"}
+                  </span>
+                </span>
+              </>
+            ) : (
+              <span className="session-meta-text mono" title={line2Text}>
+                {line2Text}
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       {!isRenaming && !isDraft && (

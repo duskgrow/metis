@@ -26,6 +26,7 @@ import {
   Square,
   X,
 } from "lucide-react";
+import { validateWorktreeBranchName } from "../bridge/electron-actions";
 import type {
   ComposerAttachment,
   ConfigurableProviderInfo,
@@ -35,7 +36,9 @@ import type {
   QueuedMessageItem,
   ReasoningEffort,
   SendMessageOptions,
+  SendMessageResult,
   SessionItem,
+  WorkspaceGitStatus,
 } from "../bridge/types";
 import type { DiffCommentPayload } from "../bridge/types-session";
 import { useKeyboard } from "../keyboard/context";
@@ -58,11 +61,12 @@ interface FloatingComposerProps {
   session: SessionItem;
   disabled: boolean;
   isLiveMode?: boolean;
+  hasGlobalError?: boolean;
   onSend: (
     text: string,
     mode: "send" | "queue" | "steer",
     opts?: SendMessageOptions,
-  ) => void;
+  ) => void | Promise<SendMessageResult | void>;
   onStop: () => void;
   draftOverride?: ComposerDraftOverride | null;
   onDraftConsumed?: () => void;
@@ -88,6 +92,7 @@ interface FloatingComposerProps {
   onSelectModel?: (provider: string, model: string, effort?: string) => void;
   queuedMessages?: readonly QueuedMessageItem[];
   onRemoveQueued?: (itemId: string) => void;
+  gitStatus?: WorkspaceGitStatus;
 }
 
 export function AttachmentKindIcon({
@@ -297,6 +302,7 @@ export function FloatingComposer({
   session,
   disabled,
   isLiveMode = false,
+  hasGlobalError = false,
   onSend,
   onStop,
   draftOverride,
@@ -320,6 +326,7 @@ export function FloatingComposer({
   onSelectModel,
   queuedMessages = [],
   onRemoveQueued,
+  gitStatus,
 }: FloatingComposerProps) {
   const kb = useKeyboard();
   const [draft, setDraft] = useState(session.draftPrefill ?? "");
@@ -344,6 +351,7 @@ export function FloatingComposer({
   const [modHeld, setModHeld] = useState(false);
   const [suggestIdx, setSuggestIdx] = useState(0);
   const [needModelWarn, setNeedModelWarn] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
   const [cursorPos, setCursorPos] = useState<number | null>(null);
   const [dismissedTokenKey, setDismissedTokenKey] = useState<string | null>(
     null,
@@ -404,6 +412,7 @@ export function FloatingComposer({
     setDraft(session.draftPrefill ?? "");
     setAttachments([]);
     setNeedModelWarn(false);
+    setSendError(null);
     setPreviewChipId(null);
     setPulsingChipId(null);
     setPermPulse(false);
@@ -559,11 +568,28 @@ export function FloatingComposer({
         regions: ["composer"],
         inputSafe: true,
         allowRepeat: false,
-        when: (ctx) =>
-          !ctx.hasOverlay &&
-          ctx.region === "composer" &&
-          !cycleGuardRef.current.disabled &&
-          !cycleGuardRef.current.hasSuggestions,
+        when: (ctx) => {
+          if (
+            ctx.hasOverlay ||
+            ctx.region !== "composer" ||
+            cycleGuardRef.current.disabled ||
+            cycleGuardRef.current.hasSuggestions
+          ) {
+            return false;
+          }
+          if (typeof document !== "undefined") {
+            const activeEl = document.activeElement;
+            if (
+              activeEl &&
+              activeEl !== document.body &&
+              cardRef.current &&
+              !cardRef.current.contains(activeEl)
+            ) {
+              return false;
+            }
+          }
+          return true;
+        },
         run: () => {
           cyclePermissionMode();
         },
@@ -571,6 +597,21 @@ export function FloatingComposer({
     ]);
   }, [kb.registerCommands, cyclePermissionMode]);
 
+  const draftBranchError = useMemo(
+    () =>
+      session.isDraft &&
+      gitStatus?.isGitRepo &&
+      session.draftGit?.mode === "worktree" &&
+      session.draftGit.branchName
+        ? validateWorktreeBranchName(session.draftGit.branchName)
+        : null,
+    [
+      session.isDraft,
+      gitStatus?.isGitRepo,
+      session.draftGit?.mode,
+      session.draftGit?.branchName,
+    ],
+  );
   const effectiveDiffCommentsCount = diffComments
     ? diffComments.length
     : diffCommentsCount;
@@ -629,11 +670,14 @@ export function FloatingComposer({
   };
   const submit = (mode: "send" | "queue" | "steer") => {
     const clean = draft.trim();
-    if ((!clean && !hasSubmittableAttachment) || disabled) return;
+    if ((!clean && !hasSubmittableAttachment) || disabled || session.archived)
+      return;
     if (noModelConfigured) {
       setNeedModelWarn(true);
       return;
     }
+    if (draftBranchError) return;
+    setSendError(null);
     const diffAttachment: ComposerAttachment[] =
       effectiveDiffCommentsCount > 0
         ? [
@@ -645,7 +689,9 @@ export function FloatingComposer({
           ]
         : [];
     const merged: ComposerAttachment[] = [...attachments, ...diffAttachment];
-    onSend(clean, mode, {
+    const prevDraft = draft;
+    const prevAttachments = attachments;
+    const result = onSend(clean, mode, {
       mode,
       attachments: merged.length ? merged : undefined,
       permissionPreset: permMode,
@@ -658,6 +704,21 @@ export function FloatingComposer({
     setAttachments([]);
     setPreviewChipId(null);
     if (effectiveDiffCommentsCount > 0) onClearDiffComments?.();
+    if (result && typeof (result as Promise<unknown>).then === "function") {
+      void (result as Promise<SendMessageResult | void>)
+        .then((res) => {
+          if (res && res.ok === false) {
+            setDraft((cur) => (cur ? cur : prevDraft));
+            setAttachments((cur) => (cur.length > 0 ? cur : prevAttachments));
+            if (res.error) setSendError(res.error);
+          }
+        })
+        .catch((err) => {
+          setDraft((cur) => (cur ? cur : prevDraft));
+          setAttachments((cur) => (cur.length > 0 ? cur : prevAttachments));
+          setSendError(err instanceof Error ? err.message : "发送消息失败");
+        });
+    }
   };
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -747,6 +808,28 @@ export function FloatingComposer({
 
   return (
     <div className="composer-inner">
+      {sendError && !hasGlobalError && (
+        <div
+          className="composer-error-bar"
+          role="alert"
+          data-testid="composer-send-error-bar"
+        >
+          <span className="composer-inline">
+            <AlertCircle
+              size={13}
+              style={{ color: "var(--metis-status-danger)", flexShrink: 0 }}
+            />
+            <span>{sendError}</span>
+          </span>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => setSendError(null)}
+          >
+            关闭
+          </button>
+        </div>
+      )}
       {noModelConfigured && (
         <div
           className={`composer-warn-bar ${needModelWarn ? "emphasized" : ""}`}
@@ -1148,7 +1231,8 @@ export function FloatingComposer({
             onChange={(e) => {
               setDraft(e.target.value);
               setCursorPos(e.target.selectionStart);
-              setSuggestIdx(0);
+              setDismissedTokenKey(null);
+              if (sendError) setSendError(null);
             }}
             onSelect={(e) => setCursorPos(e.currentTarget.selectionStart)}
             onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart)}
@@ -1357,14 +1441,21 @@ export function FloatingComposer({
               <button
                 type="button"
                 className={`${activeMode === "steer" ? "btn-secondary" : "btn-primary"} composer-action-btn`}
-                disabled={disabled || !hasContent || noModelConfigured}
+                disabled={
+                  disabled ||
+                  !hasContent ||
+                  noModelConfigured ||
+                  Boolean(draftBranchError)
+                }
                 onClick={() => submit(activeMode)}
                 title={
                   noModelConfigured
                     ? "请先配置模型"
-                    : isRunning
-                      ? `Enter 排队 · ${mod}Enter Steer`
-                      : "发送 (Enter)"
+                    : draftBranchError
+                      ? draftBranchError
+                      : isRunning
+                        ? `Enter 排队 · ${mod}Enter Steer`
+                        : "发送 (Enter)"
                 }
               >
                 {activeMode === "steer" ? (

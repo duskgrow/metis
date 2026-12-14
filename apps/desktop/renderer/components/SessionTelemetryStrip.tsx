@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { SlidersHorizontal } from "lucide-react";
 import type { SessionItem } from "../bridge/types";
+import { useRegisterOverlay } from "../keyboard/context";
 
 export interface SessionTelemetryStripProps {
   session: SessionItem;
@@ -29,7 +30,12 @@ export function SessionTelemetryStrip({
   onOpenModelSettings,
 }: SessionTelemetryStripProps) {
   const [openSlot, setOpenSlot] = useState<StripSlot | null>(null);
+  useRegisterOverlay(openSlot !== null);
   const stripRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setOpenSlot(null);
+  }, [session.id, session.cwd]);
 
   useEffect(() => {
     if (!openSlot) return;
@@ -53,8 +59,10 @@ export function SessionTelemetryStrip({
     };
   }, [openSlot]);
 
-  const toggle = (slot: StripSlot) =>
+  const toggle = useCallback((slot: StripSlot) => {
     setOpenSlot((cur) => (cur === slot ? null : slot));
+  }, []);
+
   const t = session.telemetry;
   const ctxPct = Math.round(Math.min(100, Math.max(0, t.contextPct)));
   const ctxLevel = ctxPct >= 90 ? "danger" : ctxPct >= 70 ? "warn" : "normal";
@@ -103,250 +111,278 @@ export function SessionTelemetryStrip({
   const segTools = hasBreakdown ? (toolTok / denom) * 100 : 0;
   const segMsg = hasBreakdown ? (msgTok / denom) * 100 : 0;
 
+  const hasContextTelemetry =
+    ctxPct > 0 ||
+    (t.contextUsedTokens ?? 0) > 0 ||
+    Boolean(t.contextTokens?.trim()) ||
+    hasBreakdown;
+  const showContext = !session.isDraft || hasContextTelemetry;
+  const showRight = showTps || showCache || showContext;
+  const showLeft =
+    queuedCount > 0 || (activeModelsCount === 0 && Boolean(onOpenModelSettings));
+
+  if (!showLeft && !showRight) {
+    return null;
+  }
+
   return (
-    <div
-      ref={stripRef}
-      className="session-telemetry-strip"
-      data-testid="session-telemetry-strip"
-      aria-label="会话用量与性能"
-    >
-      <div className="sts-left">
-        {queuedCount > 0 ? (
-          <span className="sts-queued-pill tnum">排队中 {queuedCount} 条</span>
-        ) : activeModelsCount === 0 && onOpenModelSettings ? (
-          <button
-            type="button"
-            className="sts-link-btn"
-            onClick={onOpenModelSettings}
-          >
-            <SlidersHorizontal size={11} />
-            <span>未配置模型 · 去设置 →</span>
-          </button>
-        ) : null}
-      </div>
-
-      <div className="sts-right">
-        {showTps && (
-          <div className="sb-anchor">
-            <button
-              type="button"
-              className={`sts-slot mono ${openSlot === "tok" ? "open" : ""}`}
-              onClick={() => toggle("tok")}
-              aria-expanded={openSlot === "tok"}
-              aria-label="生成速度详情"
-            >
-              {t.tokPerSec > 0 ? `${t.tokPerSec} TPS` : "— TPS"}
-            </button>
-            {openSlot === "tok" && (
-              <div
-                className="sb-popover align-right"
-                role="dialog"
-                aria-label="生成速度详情"
+    <div ref={stripRef} className="sts-wrap">
+      <div
+        className="session-telemetry-strip"
+        data-testid="session-telemetry-strip"
+        aria-label="会话用量与性能"
+      >
+        {showLeft && (
+          <div className="sts-left">
+            {queuedCount > 0 ? (
+              <span className="sts-queued-pill tnum">
+                排队中 {queuedCount} 条
+              </span>
+            ) : activeModelsCount === 0 && onOpenModelSettings ? (
+              <button
+                type="button"
+                className="sts-link-btn"
+                onClick={onOpenModelSettings}
               >
-                <div className="sb-pop-title">生成性能</div>
-                <div className="sb-pop-row">
-                  <span>平均速度</span>
-                  <span className="sb-pop-meta mono">
-                    {t.tokPerSec > 0 ? `${t.tokPerSec} tok/s` : "—"}
-                  </span>
-                </div>
-                <div className="sb-pop-row">
-                  <span>首字延迟</span>
-                  <span className="sb-pop-meta mono">
-                    {t.ttftMs != null && t.ttftMs > 0
-                      ? `${(t.ttftMs / 1000).toFixed(2)}s`
-                      : "—"}
-                  </span>
-                </div>
-                <div className="sb-pop-row">
-                  <span>累计输出</span>
-                  <span className="sb-pop-meta mono">
-                    {t.outputTokens != null && t.outputTokens > 0
-                      ? fmtTok(t.outputTokens)
-                      : "—"}
-                  </span>
-                </div>
-                {hasPhaseTiming && (
-                  <div className="sb-pop-row">
-                    <span>模型 / 工具耗时</span>
-                    <span className="sb-pop-meta mono">
-                      {fmtDurSec(t.llmMs ?? 0)} / {fmtDurSec(t.toolMs ?? 0)}
-                    </span>
+                <SlidersHorizontal size={11} />
+                <span>未配置模型 · 去设置 →</span>
+              </button>
+            ) : null}
+          </div>
+        )}
+
+        {showRight && (
+          <div className="sts-right" style={{ marginLeft: "auto" }}>
+            {showTps && (
+              <div className="sb-anchor">
+                <button
+                  type="button"
+                  className={`sts-slot mono ${openSlot === "tok" ? "open" : ""}`}
+                  onClick={() => toggle("tok")}
+                  aria-expanded={openSlot === "tok"}
+                  aria-label="生成速度详情"
+                >
+                  {t.tokPerSec > 0 ? `${t.tokPerSec} TPS` : "— TPS"}
+                </button>
+                {openSlot === "tok" && (
+                  <div
+                    className="sb-popover align-right"
+                    role="dialog"
+                    aria-label="生成速度详情"
+                  >
+                    <div className="sb-pop-title">生成性能</div>
+                    <div className="sb-pop-row">
+                      <span>平均速度</span>
+                      <span className="sb-pop-meta mono">
+                        {t.tokPerSec > 0 ? `${t.tokPerSec} tok/s` : "—"}
+                      </span>
+                    </div>
+                    <div className="sb-pop-row">
+                      <span>首字延迟</span>
+                      <span className="sb-pop-meta mono">
+                        {t.ttftMs != null && t.ttftMs > 0
+                          ? `${(t.ttftMs / 1000).toFixed(2)}s`
+                          : "—"}
+                      </span>
+                    </div>
+                    <div className="sb-pop-row">
+                      <span>累计输出</span>
+                      <span className="sb-pop-meta mono">
+                        {t.outputTokens != null && t.outputTokens > 0
+                          ? fmtTok(t.outputTokens)
+                          : "—"}
+                      </span>
+                    </div>
+                    {hasPhaseTiming && (
+                      <div className="sb-pop-row">
+                        <span>模型 / 工具耗时</span>
+                        <span className="sb-pop-meta mono">
+                          {fmtDurSec(t.llmMs ?? 0)} / {fmtDurSec(t.toolMs ?? 0)}
+                        </span>
+                      </div>
+                    )}
+                    <div className="sb-pop-row">
+                      <span>当前模型</span>
+                      <span className="sb-pop-meta mono">{activeModelName}</span>
+                    </div>
                   </div>
                 )}
-                <div className="sb-pop-row">
-                  <span>当前模型</span>
-                  <span className="sb-pop-meta mono">{activeModelName}</span>
-                </div>
               </div>
             )}
-          </div>
-        )}
 
-        {showCache && (
-          <div className="sb-anchor">
-            <button
-              type="button"
-              className={`sts-slot mono ${openSlot === "cache" ? "open" : ""}`}
-              onClick={() => toggle("cache")}
-              aria-expanded={openSlot === "cache"}
-              aria-label="提示词缓存详情"
-            >
-              缓存 {cacheHit}%
-            </button>
-            {openSlot === "cache" && (
-              <div
-                className="sb-popover align-right"
-                role="dialog"
-                aria-label="提示词缓存详情"
-              >
-                <div className="sb-pop-title">提示词缓存</div>
-                <div className="sb-pop-row">
-                  <span>命中率</span>
-                  <span
-                    className={`sb-pop-meta mono ${cacheHit >= 80 ? "sts-cache-good" : ""}`}
+            {showCache && (
+              <div className="sb-anchor">
+                <button
+                  type="button"
+                  className={`sts-slot mono ${openSlot === "cache" ? "open" : ""}`}
+                  onClick={() => toggle("cache")}
+                  aria-expanded={openSlot === "cache"}
+                  aria-label="提示词缓存详情"
+                >
+                  缓存 {cacheHit}%
+                </button>
+                {openSlot === "cache" && (
+                  <div
+                    className="sb-popover align-right"
+                    role="dialog"
+                    aria-label="提示词缓存详情"
                   >
-                    {cacheHit}%
-                  </span>
-                </div>
-                <div className="sb-pop-row">
-                  <span>缓存读取</span>
-                  <span className="sb-pop-meta mono">
-                    {fmtTok(t.cacheReadTokens)}
-                  </span>
-                </div>
-                <div className="sb-pop-row">
-                  <span>缓存写入</span>
-                  <span className="sb-pop-meta mono">
-                    {fmtTok(t.cacheWriteTokens)}
-                  </span>
-                </div>
-                <div className="sb-pop-row">
-                  <span>未命中输入</span>
-                  <span className="sb-pop-meta mono">
-                    {fmtTok(t.uncachedInputTokens)}
-                  </span>
-                </div>
-                <div className="sts-pop-note">
-                  命中缓存的输入 Token 可降低延迟与成本
-                </div>
+                    <div className="sb-pop-title">提示词缓存</div>
+                    <div className="sb-pop-row">
+                      <span>命中率</span>
+                      <span
+                        className={`sb-pop-meta mono ${cacheHit >= 80 ? "sts-cache-good" : ""}`}
+                      >
+                        {cacheHit}%
+                      </span>
+                    </div>
+                    <div className="sb-pop-row">
+                      <span>缓存读取</span>
+                      <span className="sb-pop-meta mono">
+                        {fmtTok(t.cacheReadTokens)}
+                      </span>
+                    </div>
+                    <div className="sb-pop-row">
+                      <span>缓存写入</span>
+                      <span className="sb-pop-meta mono">
+                        {fmtTok(t.cacheWriteTokens)}
+                      </span>
+                    </div>
+                    <div className="sb-pop-row">
+                      <span>未命中输入</span>
+                      <span className="sb-pop-meta mono">
+                        {fmtTok(t.uncachedInputTokens)}
+                      </span>
+                    </div>
+                    <div className="sts-pop-note">
+                      命中缓存的输入 Token 可降低延迟与成本
+                    </div>
+                  </div>
+                )}
               </div>
             )}
-          </div>
-        )}
 
-        <div className="sb-anchor">
-          <button
-            type="button"
-            className={`sts-slot mono ${ctxLevel !== "normal" ? `sb-ctx-${ctxLevel}` : ""} ${openSlot === "context" ? "open" : ""}`}
-            onClick={() => toggle("context")}
-            aria-expanded={openSlot === "context"}
-            aria-label={`上下文占用 ${ctxPct}%`}
-          >
-            <svg width="12" height="12" viewBox="0 0 14 14" aria-hidden="true">
-              <circle
-                cx="7"
-                cy="7"
-                r="5"
-                fill="none"
-                stroke="var(--metis-border-strong)"
-                strokeWidth="1.8"
-              />
-              <circle
-                cx="7"
-                cy="7"
-                r="5"
-                fill="none"
-                stroke={ctxColor}
-                strokeWidth="1.8"
-                strokeDasharray={`${ringDash} 32`}
-                transform="rotate(-90 7 7)"
-              />
-            </svg>
-            <span>{ctxPct}%</span>
-          </button>
-          {openSlot === "context" && (
-            <div
-              className="sb-popover align-right"
-              role="dialog"
-              aria-label="上下文占用"
-            >
-              <div className="sb-pop-title">上下文窗口</div>
-              <div className="sb-pop-row">
-                <span>Token 占用</span>
-                <span className="sb-pop-meta mono">
-                  {ctxSummary}
-                  {ctxPct > 0 ? ` (${ctxPct}%)` : ""}
-                </span>
-              </div>
-              <div className="sts-progress-wrap">
-                {hasBreakdown ? (
-                  <>
-                    <div className="sts-progress-track sts-progress-seg">
-                      {segSys > 0 && (
-                        <div
-                          className="sts-seg-sys"
-                          style={{ width: `${segSys}%` }}
-                          title={`系统指令 ${fmtTok(sysTok)}`}
-                        />
-                      )}
-                      {segTools > 0 && (
-                        <div
-                          className="sts-seg-tools"
-                          style={{ width: `${segTools}%` }}
-                          title={`工具定义 ${fmtTok(toolTok)}`}
-                        />
-                      )}
-                      {segMsg > 0 && (
-                        <div
-                          className="sts-seg-msg"
-                          style={{ width: `${segMsg}%` }}
-                          title={`对话记录 ${fmtTok(msgTok)}`}
-                        />
-                      )}
-                    </div>
-                    <div className="sts-legend">
-                      <span className="sts-legend-item">
-                        <i className="sts-dot sts-seg-sys" />
-                        系统指令
-                      </span>
-                      <span className="sts-legend-item">
-                        <i className="sts-dot sts-seg-tools" />
-                        工具定义
-                      </span>
-                      <span className="sts-legend-item">
-                        <i className="sts-dot sts-seg-msg" />
-                        对话记录
-                      </span>
-                    </div>
-                  </>
-                ) : (
-                  <div className="sts-progress-track">
-                    <div
-                      className="sts-progress-fill"
-                      style={{ width: `${ctxPct}%`, background: ctxColor }}
+            {showContext && (
+              <div className="sb-anchor">
+                <button
+                  type="button"
+                  className={`sts-slot mono ${ctxLevel !== "normal" ? `sb-ctx-${ctxLevel}` : ""} ${openSlot === "context" ? "open" : ""}`}
+                  onClick={() => toggle("context")}
+                  aria-expanded={openSlot === "context"}
+                  aria-label={`上下文占用 ${ctxPct}%`}
+                >
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 14 14"
+                    aria-hidden="true"
+                  >
+                    <circle
+                      cx="7"
+                      cy="7"
+                      r="5"
+                      fill="none"
+                      stroke="var(--metis-border-strong)"
+                      strokeWidth="1.8"
                     />
+                    <circle
+                      cx="7"
+                      cy="7"
+                      r="5"
+                      fill="none"
+                      stroke={ctxColor}
+                      strokeWidth="1.8"
+                      strokeDasharray={`${ringDash} 32`}
+                      transform="rotate(-90 7 7)"
+                    />
+                  </svg>
+                  <span>{ctxPct}%</span>
+                </button>
+                {openSlot === "context" && (
+                  <div
+                    className="sb-popover align-right"
+                    role="dialog"
+                    aria-label="上下文占用"
+                  >
+                    <div className="sb-pop-title">上下文窗口</div>
+                    <div className="sb-pop-row">
+                      <span>Token 占用</span>
+                      <span className="sb-pop-meta mono">
+                        {ctxSummary}
+                        {ctxPct > 0 ? ` (${ctxPct}%)` : ""}
+                      </span>
+                    </div>
+                    <div className="sts-progress-wrap">
+                      {hasBreakdown ? (
+                        <>
+                          <div className="sts-progress-track sts-progress-seg">
+                            {segSys > 0 && (
+                              <div
+                                className="sts-seg-sys"
+                                style={{ width: `${segSys}%` }}
+                                title={`系统指令 ${fmtTok(sysTok)}`}
+                              />
+                            )}
+                            {segTools > 0 && (
+                              <div
+                                className="sts-seg-tools"
+                                style={{ width: `${segTools}%` }}
+                                title={`工具定义 ${fmtTok(toolTok)}`}
+                              />
+                            )}
+                            {segMsg > 0 && (
+                              <div
+                                className="sts-seg-msg"
+                                style={{ width: `${segMsg}%` }}
+                                title={`对话记录 ${fmtTok(msgTok)}`}
+                              />
+                            )}
+                          </div>
+                          <div className="sts-legend">
+                            <span className="sts-legend-item">
+                              <i className="sts-dot sts-seg-sys" />
+                              系统指令
+                            </span>
+                            <span className="sts-legend-item">
+                              <i className="sts-dot sts-seg-tools" />
+                              工具定义
+                            </span>
+                            <span className="sts-legend-item">
+                              <i className="sts-dot sts-seg-msg" />
+                              对话记录
+                            </span>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="sts-progress-track">
+                          <div
+                            className="sts-progress-fill"
+                            style={{ width: `${ctxPct}%`, background: ctxColor }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                    {onCompactContext && (
+                      <>
+                        <div className="sb-pop-sep" />
+                        <button
+                          type="button"
+                          className="sb-pop-row"
+                          onClick={() => {
+                            onCompactContext();
+                            setOpenSlot(null);
+                          }}
+                        >
+                          <span>压缩上下文 (/compact)</span>
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
-              {onCompactContext && (
-                <>
-                  <div className="sb-pop-sep" />
-                  <button
-                    type="button"
-                    className="sb-pop-row"
-                    onClick={() => {
-                      onCompactContext();
-                      setOpenSlot(null);
-                    }}
-                  >
-                    <span>压缩上下文 (/compact)</span>
-                  </button>
-                </>
-              )}
-            </div>
-          )}
-        </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

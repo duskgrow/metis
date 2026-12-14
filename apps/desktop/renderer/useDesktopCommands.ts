@@ -1,4 +1,5 @@
 import { useEffect, useRef, type MutableRefObject } from "react";
+import { pathBaseName, workspaceGitKey } from "./bridge/path-utils";
 import type {
   DesktopSnapshot,
   ModelCatalogEntry,
@@ -22,12 +23,13 @@ export interface DesktopCommandBindings {
   activeSession: SessionItem | null;
   activeNodeId: string;
   activeWorkspaceId: string;
-  primaryTab: PrimaryTab;
+  primaryTab: PrimaryTab | "archive";
   sidebarOpen: boolean;
   diffPanelOpen: boolean;
   terminalOpen: boolean;
   composerTextareaRef: MutableRefObject<HTMLTextAreaElement | null>;
   setPrimaryTab: (tab: PrimaryTab) => void;
+  toggleArchiveView?: () => void;
   setSidebarOpen: (next: boolean | ((v: boolean) => boolean)) => void;
   setDiffPanelOpen: (next: boolean | ((v: boolean) => boolean)) => void;
   setInspectorFullWidth: (next: boolean) => void;
@@ -76,7 +78,7 @@ function cycleActiveEffort(
   session: SessionItem | null,
   bridge: RendererBridge,
 ): void {
-  if (!session) return;
+  if (!session || session.archived) return;
   const models = snapshot.modelCatalogByNode[session.hostId] ?? [];
   const entry: ModelCatalogEntry | undefined =
     models.find(
@@ -164,6 +166,25 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
 
   const hasActiveSession = Boolean(
     bindings.activeSession && !bindings.activeSession.isDraft,
+  );
+  const activeGitStatus = bindings.activeSession?.cwd
+    ? bindings.snapshot.gitStatusByCwd[
+        workspaceGitKey(
+          bindings.activeSession.hostId,
+          bindings.activeSession.cwd,
+        )
+      ]
+    : undefined;
+  const hasActiveGitSession = Boolean(
+    bindings.activeSession &&
+      (activeGitStatus
+        ? activeGitStatus.isGitRepo
+        : Boolean(bindings.activeSession.branch?.trim())),
+  );
+  const isActiveWorktreeSession = Boolean(
+    bindings.activeSession &&
+      !bindings.activeSession.isDraft &&
+      (bindings.activeSession.isWorktree || activeGitStatus?.isWorktree),
   );
   const hasThemeToggle = Boolean(bindings.onToggleTheme);
 
@@ -338,6 +359,25 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
         run: () => ref.current.setSidebarOpen((v) => !v),
       },
       {
+        id: "view.archive",
+        title: "打开已归档会话",
+        category: "导航",
+        description: "查看、恢复或清理已归档的历史会话",
+        keywords: [
+          "archive",
+          "archived",
+          "history",
+          "restore",
+          "已归档",
+          "归档",
+          "历史",
+          "恢复",
+        ],
+        defaultBindings: ["mod+shift+h"],
+        inputSafe: true,
+        run: () => ref.current.toggleArchiveView?.(),
+      },
+      {
         id: "session.new",
         title: "新建会话",
         category: "会话",
@@ -371,6 +411,113 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
             },
           ]
         : []),
+      ...(isActiveWorktreeSession
+        ? [
+            {
+              id: "session.new-in-worktree",
+              title: "在此 Worktree 新建会话",
+              category: "会话" as const,
+              description: "复用当前隔离 Worktree 目录新建草稿会话",
+              keywords: [
+                "worktree",
+                "new",
+                "session",
+                "reuse",
+                "新建",
+                "工作树",
+                "隔离",
+              ],
+              defaultBindings: [] as readonly string[],
+              run: () => {
+                const s = ref.current;
+                const cur = s.activeSession;
+                if (!cur || cur.isDraft || !cur.cwd) return;
+                const git =
+                  s.snapshot.gitStatusByCwd[
+                    workspaceGitKey(cur.hostId, cur.cwd)
+                  ];
+                const mainRoot =
+                  cur.mainRepoRoot?.trim() ||
+                  git?.mainRepoRoot?.trim() ||
+                  cur.repoRoot?.trim() ||
+                  git?.repoRoot?.trim();
+                const project =
+                  cur.project?.trim() || pathBaseName(mainRoot) || cur.project;
+                const branch =
+                  (!git?.detached && git?.branch?.trim()) ||
+                  cur.branch?.trim() ||
+                  undefined;
+                s.setPrimaryTab("sessions");
+                void s.bridge.createSession(cur.hostId, project, {
+                  mode: "existing-worktree",
+                  worktreePath: cur.cwd,
+                  ...(branch ? { worktreeBranch: branch } : {}),
+                  ...(cur.isManagedWorktree !== undefined
+                    ? { isManagedWorktree: cur.isManagedWorktree }
+                    : {}),
+                });
+              },
+            },
+          ]
+        : []),
+      ...(hasActiveGitSession
+        ? [
+            {
+              id: "input.toggle-worktree",
+              title: "选择 Worktree / 执行环境",
+              category: "输入" as const,
+              description: "在主仓、已有 Worktree 或新建隔离 Worktree 间选择",
+              keywords: [
+                "worktree",
+                "local",
+                "git",
+                "env",
+                "隔离",
+                "工作树",
+                "执行环境",
+              ],
+              defaultBindings: ["mod+shift+w"] as readonly string[],
+              inputSafe: true,
+              allowRepeat: false,
+              when: () =>
+                typeof document === "undefined" ||
+                !document.querySelector(".modal-backdrop"),
+              run: () => {
+                window.dispatchEvent(
+                  new CustomEvent("metis:git-picker-open", {
+                    detail: {
+                      source: "shortcut",
+                      target: "worktree",
+                    },
+                  }),
+                );
+              },
+            },
+            {
+              id: "git.branch-picker",
+              title: "切换 / 创建 Git 分支",
+              category: "会话" as const,
+              description: "打开分支选择器切换或创建本地分支",
+              keywords: ["git", "branch", "checkout", "分支", "切换", "创建"],
+              defaultBindings: ["mod+shift+b"] as readonly string[],
+              inputSafe: true,
+              allowRepeat: false,
+              when: () =>
+                typeof document === "undefined" ||
+                !document.querySelector(".modal-backdrop"),
+              run: () => {
+                window.dispatchEvent(
+                  new CustomEvent("metis:git-picker-open", {
+                    detail: {
+                      source: "shortcut",
+                      target: "branch",
+                    },
+                  }),
+                );
+              },
+            },
+          ]
+        : []),
       {
         id: "approval.next",
         title: "跳转到下一个待处理",
@@ -396,6 +543,7 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
         keywords: ["effort", "reasoning", "thinking", "推理", "强度"],
         defaultBindings: ["mod+shift+e"],
         inputSafe: true,
+        when: () => !ref.current.activeSession?.archived,
         run: () =>
           cycleActiveEffort(
             ref.current.snapshot,
@@ -585,5 +733,11 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
     ];
 
     return kb.registerCommands(cmds);
-  }, [hasActiveSession, hasThemeToggle, kb.registerCommands]);
+  }, [
+    hasActiveSession,
+    hasActiveGitSession,
+    isActiveWorktreeSession,
+    hasThemeToggle,
+    kb.registerCommands,
+  ]);
 }

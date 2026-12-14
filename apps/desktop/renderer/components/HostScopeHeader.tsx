@@ -2,12 +2,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  Folder,
   FolderPlus,
   Plus,
   Search,
   Server,
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
+import { normalizeWorkspacePath, pathBaseName } from "../bridge/path-utils";
 import type { HostNode } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
 import { RemoteDirModal } from "./RemoteDirModal";
@@ -19,14 +21,41 @@ interface HostScopeHeaderProps {
   onCreateSession: (hostId: string, project: string) => void;
   hiddenHostIds?: readonly string[];
   onUnhideHost?: (hostId: string) => void;
+  onManageWorkspaces?: () => void;
 }
 
-function extractDirBasename(dirPath?: string): string | undefined {
-  if (!dirPath) return undefined;
-  const trimmed = dirPath.trim().replace(/[/\\]+$/, "");
-  if (!trimmed) return undefined;
-  const parts = trimmed.split(/[/\\]/);
-  return parts[parts.length - 1] || undefined;
+function getSelectableProjects(host: HostNode): string[] {
+  if (host.workspaceEntries) {
+    const primaryCwds = new Set<string>();
+    for (const entry of host.workspaceEntries) {
+      if (
+        entry.isManagedWorktree !== true &&
+        entry.isWorktree !== true &&
+        entry.cwd
+      ) {
+        const norm = normalizeWorkspacePath(entry.cwd);
+        if (norm) primaryCwds.add(norm);
+      }
+    }
+    const seen = new Set<string>();
+    const projects: string[] = [];
+    for (const entry of host.workspaceEntries) {
+      if (entry.isManagedWorktree === true) continue;
+      const mainRoot = entry.mainRepoRoot?.trim();
+      if (
+        entry.isWorktree === true &&
+        mainRoot &&
+        primaryCwds.has(normalizeWorkspacePath(mainRoot))
+      ) {
+        continue;
+      }
+      if (!entry.project || seen.has(entry.project)) continue;
+      seen.add(entry.project);
+      projects.push(entry.project);
+    }
+    return projects;
+  }
+  return host.projects;
 }
 
 export function HostScopeHeader({
@@ -36,6 +65,7 @@ export function HostScopeHeader({
   onCreateSession,
   hiddenHostIds = [],
   onUnhideHost,
+  onManageWorkspaces,
 }: HostScopeHeaderProps) {
   const { bridge } = useMetisBridge();
   const [hostMenuOpen, setHostMenuOpen] = useState(false);
@@ -63,7 +93,7 @@ export function HostScopeHeader({
     ? activeHosts.filter(
         (h) =>
           h.name.toLowerCase().includes(query) ||
-          h.projects.some((p) => p.toLowerCase().includes(query)),
+          getSelectableProjects(h).some((p) => p.toLowerCase().includes(query)),
       )
     : activeHosts;
 
@@ -96,7 +126,7 @@ export function HostScopeHeader({
     const res = await bridge.createWorkspace(hostId, path);
     if (!res.ok) return;
     const targetProject =
-      res.project?.trim() || extractDirBasename(res.cwd ?? path);
+      res.project?.trim() || pathBaseName(res.cwd ?? path) || undefined;
     if (targetProject) {
       onCreateSession(hostId, targetProject);
     }
@@ -271,10 +301,11 @@ export function HostScopeHeader({
         {newMenuOpen && (
           <div className="popover-menu drop-down align-right">
             <div className="popover-label">新建会话</div>
-            {activeHosts.map((host) =>
-              host.projects.length > 0 ? (
+            {activeHosts.map((host) => {
+              const hostProjects = getSelectableProjects(host);
+              return hostProjects.length > 0 ? (
                 <div key={host.id}>
-                  {host.projects.map((proj) => (
+                  {hostProjects.map((proj) => (
                     <button
                       key={`${host.id}:${proj}`}
                       type="button"
@@ -349,7 +380,25 @@ export function HostScopeHeader({
                     </span>
                   ) : null}
                 </button>
-              ),
+              );
+            })}
+            {onManageWorkspaces && (
+              <>
+                <div className="popover-sep" role="separator" />
+                <button
+                  type="button"
+                  className="popover-item host-manage-workspaces-item"
+                  onClick={() => {
+                    setNewMenuOpen(false);
+                    onManageWorkspaces();
+                  }}
+                >
+                  <span className="menu-item-label">
+                    <Folder size={12} />
+                    <span>管理工作区…</span>
+                  </span>
+                </button>
+              </>
             )}
           </div>
         )}

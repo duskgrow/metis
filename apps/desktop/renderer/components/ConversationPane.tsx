@@ -8,7 +8,10 @@ import {
 } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
+  Archive,
   ArrowDown,
+  ArrowLeft,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -22,26 +25,36 @@ import {
   Plus,
   Quote,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
+  Trash2,
   WifiOff,
   X,
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
 import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
+import { workspaceGitKey } from "../bridge/path-utils";
 import { findBorrowableSessionId } from "../bridge/snapshot-utils";
 import type {
   AuditReceipt,
   ComposerAttachment,
   DesktopSnapshot,
+  DraftGitConfig,
   InlineDiffComment,
   MessageItem,
   ReadingDensity,
   SendMessageOptions,
+  SendMessageResult,
   SessionItem,
   WorkspaceFileNode,
 } from "../bridge/types";
 import type { DiffCommentPayload } from "../bridge/types-session";
 import { formatBinding } from "../keyboard/registry";
+import {
+  DeleteAcpSessionsModal,
+  isAcpSession as isAcpArchivedSession,
+  isSessionCwdMissing,
+} from "./ArchiveView";
 import { AssistantBlocks, SystemContextRow } from "./AssistantBlocks";
 import { BottomDock } from "./BottomDock";
 import { DeliverablesCard } from "./DeliverablesCard";
@@ -57,6 +70,7 @@ import {
   type SelectionPopoverAction,
 } from "./SelectionPopover";
 import { getSelectionRect } from "./selection-utils";
+import type { SettingsTab } from "./SettingsModal";
 import { ThreadHeader } from "./ThreadHeader";
 import "../styles/stream.css";
 
@@ -71,7 +85,20 @@ interface ConversationPaneProps {
   sidebarOpen: boolean;
   onRenameSession: (id: string, title: string) => void;
   onArchiveToggle: (id: string) => void;
-  onCreateSession: (hostId: string, project: string) => void;
+  onRestoreSession?: (
+    id: string,
+  ) => Promise<{ ok: boolean; code?: string; error?: string } | void> | void;
+  openedFromArchive?: boolean;
+  onReturnToArchive?: () => void;
+  onContinueInMainRepo?: (session: SessionItem) => void;
+  onDeleteSession?: (
+    id: string,
+  ) => Promise<{ ok: boolean; code?: string; error?: string } | void> | void;
+  onCreateSession: (
+    hostId: string,
+    project: string,
+    initialDraftGit?: DraftGitConfig,
+  ) => void;
   onPickProjectFolder?: (hostId: string) => void;
   onCompactContext?: () => void;
   onSendPrompt: (
@@ -93,6 +120,7 @@ interface ConversationPaneProps {
   onReconnectHost: (hostId: string) => void;
   onOpenDiffFile?: (path: string, turnSeq?: number) => void;
   onOpenDiff?: () => void;
+  onOpenSettings?: (tab?: SettingsTab) => void;
   diffPanelOpen?: boolean;
   workspaceHighlightNonce?: number;
   diffComments?: readonly InlineDiffComment[];
@@ -551,6 +579,11 @@ export function ConversationPane({
   sidebarOpen,
   onRenameSession,
   onArchiveToggle,
+  onRestoreSession,
+  openedFromArchive = false,
+  onReturnToArchive,
+  onContinueInMainRepo,
+  onDeleteSession,
   onCreateSession,
   onPickProjectFolder,
   onCompactContext,
@@ -562,6 +595,7 @@ export function ConversationPane({
   onReconnectHost,
   onOpenDiffFile,
   onOpenDiff,
+  onOpenSettings,
   diffPanelOpen = false,
   workspaceHighlightNonce = 0,
   diffComments,
@@ -597,6 +631,9 @@ export function ConversationPane({
   const [flashingMessageId, setFlashingMessageId] = useState<string | null>(
     null,
   );
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const columnRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
@@ -608,6 +645,82 @@ export function ConversationPane({
   const flashRafRef = useRef<number | null>(null);
 
   const sessionId = session?.id ?? null;
+  const sessionHostId = session?.hostId ?? "";
+  const sessionCwd = session?.cwd ?? "";
+  const sessionGitStatus = useMemo(() => {
+    const trimmed = sessionCwd.trim();
+    if (!sessionHostId || !trimmed) return undefined;
+    return (
+      snapshot.gitStatusByCwd[workspaceGitKey(sessionHostId, trimmed)] ??
+      snapshot.gitStatusByCwd[workspaceGitKey(sessionHostId, sessionCwd)]
+    );
+  }, [sessionHostId, sessionCwd, snapshot.gitStatusByCwd]);
+
+  const handleRefreshGit = useCallback(
+    (opts?: {
+      mode?: "head" | "full";
+      includeBranches?: boolean;
+      cwd?: string;
+    }) => {
+      const targetCwd = opts?.cwd?.trim() || sessionCwd.trim();
+      if (!sessionHostId || !targetCwd || !sessionId)
+        return Promise.resolve(null);
+      return bridge.refreshWorkspaceGit(sessionHostId, targetCwd, {
+        ...(opts?.mode ? { mode: opts.mode } : {}),
+        ...(opts?.includeBranches !== undefined
+          ? { includeBranches: opts.includeBranches }
+          : {}),
+        sessionId,
+      });
+    },
+    [bridge, sessionHostId, sessionCwd, sessionId],
+  );
+
+  const handleCheckoutBranch = useCallback(
+    (req: {
+      branch: string;
+      create?: boolean;
+      baseRef?: string;
+      cwd?: string;
+    }) => {
+      const targetCwd = req.cwd?.trim() || sessionCwd.trim();
+      if (!sessionHostId || !targetCwd || !sessionId) {
+        return Promise.resolve({ ok: false, error: "当前会话无有效工作路径" });
+      }
+      return bridge.checkoutWorkspaceBranch(sessionHostId, targetCwd, {
+        branch: req.branch,
+        ...(req.create ? { create: true } : {}),
+        ...(req.baseRef ? { baseRef: req.baseRef } : {}),
+        sessionId,
+      });
+    },
+    [bridge, sessionHostId, sessionCwd, sessionId],
+  );
+
+  const handleAcknowledgeBranchDrift = useCallback(() => {
+    if (!sessionId) return;
+    bridge.acknowledgeBranchDrift(sessionId);
+  }, [bridge, sessionId]);
+
+  const handleChangeDraftGit = useCallback(
+    (config: DraftGitConfig) => {
+      bridge.setDraftGitConfig(config);
+    },
+    [bridge],
+  );
+  const isArchived = Boolean(session && !session.isDraft && session.archived);
+  const isArchivedCwdMissing = Boolean(
+    isArchived && session && isSessionCwdMissing(session, snapshot),
+  );
+  const isArchivedAcp = Boolean(
+    isArchived && session && isAcpArchivedSession(session),
+  );
+
+  useEffect(() => {
+    setRestoreError(null);
+    setRestoring(false);
+    setDeleteModalOpen(false);
+  }, [sessionId, isArchived]);
   const hostOffline = session
     ? snapshot.hosts.find((h) => h.id === session.hostId)?.status === "offline"
     : false;
@@ -623,7 +736,7 @@ export function ConversationPane({
       : session.id
     : undefined;
   const canQuoteToComposer = Boolean(
-    session && !hostOffline && !approval && !question,
+    session && !hostOffline && !isArchived && !approval && !question,
   );
   const sessionMessages = sessionId
     ? (snapshot.messagesBySession[sessionId] ?? [])
@@ -955,8 +1068,14 @@ export function ConversationPane({
   if (!session) {
     const defaultHost =
         snapshot.hosts.find((h) => h.status === "online") ?? snapshot.hosts[0],
-      defaultProj = defaultHost?.projects[0] ?? "",
-      needsProject = Boolean(defaultHost && defaultHost.projects.length === 0);
+      defaultProj = defaultHost
+        ? defaultHost.workspaceEntries
+          ? (defaultHost.workspaceEntries.find(
+              (e) => e.isManagedWorktree !== true,
+            )?.project ?? "")
+          : (defaultHost.projects[0] ?? "")
+        : "",
+      needsProject = Boolean(defaultHost && !defaultProj);
     return (
       <section
         className="main-pane"
@@ -1037,7 +1156,11 @@ export function ConversationPane({
   const isAcpSession =
     isAcpSessionId(session.id) || isAcpProvider(session.provider);
   const canForkSession =
-    !hostOffline && !session.isDraft && !isAcpSession && !isSessionBusy;
+    !hostOffline &&
+    !isArchived &&
+    !session.isDraft &&
+    !isAcpSession &&
+    !isSessionBusy;
   let lastAssistantIdx = -1;
   let lastUserIdx = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -1078,11 +1201,51 @@ export function ConversationPane({
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
-  const handleSend = (
+  const handleRestore = async (id: string) => {
+    if (restoring) return;
+    setRestoreError(null);
+    setRestoring(true);
+    try {
+      const res = onRestoreSession
+        ? await onRestoreSession(id)
+        : await bridge.restoreSession(id);
+      if (res && typeof res === "object" && res.ok === false) {
+        setRestoreError(
+          res.error ||
+            (res.code === "CWD_MISSING"
+              ? "原目录或 Worktree 已清理，无法恢复原会话"
+              : "恢复会话失败"),
+        );
+      }
+    } catch (err) {
+      setRestoreError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRestoring(false);
+    }
+  };
+  const handleConfirmDeleteArchived = async (
+    targets: readonly SessionItem[],
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const target = targets[0];
+    if (!target) return { ok: false, error: "未找到待删除会话" };
+    const res = onDeleteSession
+      ? await onDeleteSession(target.id)
+      : bridge.deleteSession
+        ? await bridge.deleteSession(target.id, { force: true })
+        : { ok: false, error: "当前环境不支持永久删除会话" };
+    if (res && typeof res === "object" && res.ok === false) {
+      return { ok: false, error: res.error || "永久删除会话失败" };
+    }
+    return { ok: true };
+  };
+  const handleSend = async (
     text: string,
     mode: "send" | "queue" | "steer",
     opts?: SendMessageOptions,
-  ) => {
+  ): Promise<SendMessageResult | void> => {
+    if (isArchived) {
+      return { ok: false, error: "该会话已归档，请先恢复后再发送消息" };
+    }
     stickToBottomRef.current = true;
     setShowJumpBottom(false);
     snapToBottom();
@@ -1093,10 +1256,10 @@ export function ConversationPane({
         opts.permissionPreset ||
         opts.effort)
     ) {
-      void bridge.sendMessage(session.id, text, opts);
-      return;
+      return bridge.sendMessage(session.id, text, opts);
     }
     onSendPrompt(session.id, text, mode);
+    return undefined;
   };
   const handleEditAndFork = async (
     prevSeq: number,
@@ -1121,6 +1284,7 @@ export function ConversationPane({
       <ThreadHeader
         session={session}
         hosts={snapshot.hosts}
+        gitStatus={sessionGitStatus}
         sidebarOpen={sidebarOpen}
         diffPanelOpen={diffPanelOpen}
         workspaceHighlightNonce={workspaceHighlightNonce}
@@ -1128,10 +1292,26 @@ export function ConversationPane({
         onChangeDensity={setDensityOverride}
         onRenameSession={onRenameSession}
         onArchiveToggle={onArchiveToggle}
+        onRestoreSession={(id) => void handleRestore(id)}
+        isArchivedCwdMissing={isArchivedCwdMissing}
+        onContinueInMainRepo={onContinueInMainRepo}
+        onRequestDeleteSession={
+          isArchivedAcp && (onDeleteSession || bridge.deleteSession)
+            ? () => setDeleteModalOpen(true)
+            : undefined
+        }
         onExportMarkdown={handleExportMarkdown}
         onOpenDiff={onOpenDiff}
-        onSwitchWorkspace={onCreateSession}
+        onOpenSettings={onOpenSettings}
+        onSwitchWorkspace={(hostId, project) => onCreateSession(hostId, project)}
+        onCreateSessionInWorktree={(hostId, project, cfg) =>
+          onCreateSession(hostId, project, cfg)
+        }
+        onChangeDraftGit={handleChangeDraftGit}
         onPickProjectFolder={onPickProjectFolder}
+        onRefreshGit={handleRefreshGit}
+        onCheckoutBranch={handleCheckoutBranch}
+        onAcknowledgeBranchDrift={handleAcknowledgeBranchDrift}
       />
       {hostOffline && (
         <div className="offline-banner" data-testid="offline-banner">
@@ -1153,6 +1333,121 @@ export function ConversationPane({
           >
             <RefreshCw size={12} />
             <span>重试连接</span>
+          </button>
+        </div>
+      )}
+      {isArchived && (
+        <div
+          className={`archived-banner ${isArchivedCwdMissing ? "is-missing-cwd" : ""}`}
+          role="status"
+          data-testid="archived-banner"
+        >
+          <div className="archived-banner-left">
+            {openedFromArchive && onReturnToArchive && (
+              <>
+                <button
+                  type="button"
+                  className="archived-back-btn"
+                  onClick={onReturnToArchive}
+                  data-testid="archived-back-btn"
+                  title="返回已归档列表 (Esc)"
+                >
+                  <ArrowLeft size={13} aria-hidden="true" />
+                  <span>返回已归档</span>
+                </button>
+                <span className="archived-banner-sep" aria-hidden="true" />
+              </>
+            )}
+            <span className="composer-inline archived-banner-copy">
+              {isArchivedCwdMissing ? (
+                <>
+                  <AlertTriangle
+                    size={14}
+                    className="archived-banner-icon is-warn"
+                    aria-hidden="true"
+                  />
+                  <span>此会话原目录或 Worktree 已清理，仅支持只读回看</span>
+                </>
+              ) : (
+                <>
+                  <Archive
+                    size={14}
+                    className="archived-banner-icon"
+                    aria-hidden="true"
+                  />
+                  <span>此会话已归档，当前为只读模式</span>
+                </>
+              )}
+            </span>
+          </div>
+          <div className="archived-banner-actions">
+            {isArchivedCwdMissing ? (
+              <button
+                type="button"
+                className="btn-secondary archived-banner-restore"
+                disabled={hostOffline || !onContinueInMainRepo}
+                title={
+                  hostOffline
+                    ? "节点离线，重连后可在主仓新建会话"
+                    : "在主仓新建会话"
+                }
+                onClick={() => onContinueInMainRepo?.(session)}
+                data-testid="archived-banner-continue-btn"
+              >
+                <CornerUpRight size={12} aria-hidden="true" />
+                <span>在主仓新建会话</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn-secondary archived-banner-restore"
+                disabled={hostOffline || restoring}
+                title={hostOffline ? "节点离线，重连后可恢复会话" : "恢复会话"}
+                onClick={() => void handleRestore(session.id)}
+                data-testid="archived-banner-restore-btn"
+              >
+                <RotateCcw size={12} aria-hidden="true" />
+                <span>恢复会话</span>
+              </button>
+            )}
+            {isArchivedAcp && (onDeleteSession || bridge.deleteSession) && (
+              <button
+                type="button"
+                className="archived-banner-delete-btn"
+                disabled={Boolean(hostOffline)}
+                title={
+                  hostOffline
+                    ? "主机离线，暂无法删除"
+                    : "永久删除此 ACP 会话记录"
+                }
+                aria-label="永久删除会话"
+                onClick={() => setDeleteModalOpen(true)}
+                data-testid="archived-banner-delete-btn"
+              >
+                <Trash2 size={12} aria-hidden="true" />
+                <span>永久删除</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {isArchived && restoreError && (
+        <div
+          className="archived-restore-error"
+          role="alert"
+          data-testid="archived-restore-error"
+        >
+          <span className="composer-inline">
+            <AlertCircle size={13} aria-hidden="true" />
+            <span>{restoreError}</span>
+          </span>
+          <button
+            type="button"
+            className="icon-btn icon-btn-sm"
+            onClick={() => setRestoreError(null)}
+            aria-label="关闭提示"
+          >
+            <X size={12} />
           </button>
         </div>
       )}
@@ -1185,11 +1480,17 @@ export function ConversationPane({
               className="session-empty-canvas"
               data-testid="session-empty-canvas"
             >
-              <div className="session-empty-title">开始对话</div>
-              <div className="session-empty-sub">
-                描述目标、粘贴日志或引用文件，让 Metis 协作推进
+              <div className="session-empty-title">
+                {isArchived ? "此已归档会话暂无消息" : "开始对话"}
               </div>
-              {!hostOffline && (
+              <div className="session-empty-sub">
+                {isArchived
+                  ? isArchivedCwdMissing
+                    ? "原目录或 Worktree 已清理，可在主仓新建会话继续"
+                    : "恢复会话后即可继续发送消息与协作"
+                  : "描述目标、粘贴日志或引用文件，让 Metis 协作推进"}
+              </div>
+              {!hostOffline && !isArchived && (
                 <div className="session-empty-prompts">
                   {STARTER_PROMPTS.map((p) => (
                     <button
@@ -1205,19 +1506,21 @@ export function ConversationPane({
                   ))}
                 </div>
               )}
-              <div className="session-empty-hints" aria-hidden="true">
-                <span>
-                  <kbd className="kbd mono">/</kbd> 命令
-                </span>
-                <span className="session-empty-hint-sep">·</span>
-                <span>
-                  <kbd className="kbd mono">@</kbd> 文件
-                </span>
-                <span className="session-empty-hint-sep">·</span>
-                <span>
-                  <kbd className="kbd mono">?</kbd> 快捷键面板
-                </span>
-              </div>
+              {!isArchived && (
+                <div className="session-empty-hints" aria-hidden="true">
+                  <span>
+                    <kbd className="kbd mono">/</kbd> 命令
+                  </span>
+                  <span className="session-empty-hint-sep">·</span>
+                  <span>
+                    <kbd className="kbd mono">@</kbd> 文件
+                  </span>
+                  <span className="session-empty-hint-sep">·</span>
+                  <span>
+                    <kbd className="kbd mono">?</kbd> 快捷键面板
+                  </span>
+                </div>
+              )}
             </div>
           ) : (
             <div
@@ -1435,7 +1738,69 @@ export function ConversationPane({
             </div>
           </div>
         )}
-        {approval || question ? (
+        {isArchived ? (
+          <div className="composer-inner">
+            <div
+              className={`archived-composer-bar ${isArchivedCwdMissing ? "is-missing-cwd" : ""}`}
+              role="region"
+              aria-label="已归档会话只读提示"
+              data-testid="archived-composer-bar"
+            >
+              <span className="archived-composer-copy">
+                {isArchivedCwdMissing ? (
+                  <>
+                    <AlertTriangle
+                      size={14}
+                      className="archived-composer-icon is-warn"
+                      aria-hidden="true"
+                    />
+                    <span>原目录或 Worktree 已清理，无法继续原会话</span>
+                  </>
+                ) : (
+                  <>
+                    <Archive
+                      size={14}
+                      className="archived-composer-icon"
+                      aria-hidden="true"
+                    />
+                    <span>已归档会话无法发送消息</span>
+                  </>
+                )}
+              </span>
+              {isArchivedCwdMissing ? (
+                <button
+                  type="button"
+                  className="btn-primary archived-composer-restore"
+                  disabled={hostOffline || !onContinueInMainRepo}
+                  title={
+                    hostOffline
+                      ? "节点离线，重连后可在主仓新建会话"
+                      : "在主仓新建会话"
+                  }
+                  onClick={() => onContinueInMainRepo?.(session)}
+                  data-testid="archived-composer-continue-btn"
+                >
+                  <CornerUpRight size={12} aria-hidden="true" />
+                  <span>在主仓新建会话</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-primary archived-composer-restore"
+                  disabled={hostOffline || restoring}
+                  title={
+                    hostOffline ? "节点离线，重连后可恢复会话" : "恢复并继续对话"
+                  }
+                  onClick={() => void handleRestore(session.id)}
+                  data-testid="archived-composer-restore-btn"
+                >
+                  <RotateCcw size={12} aria-hidden="true" />
+                  <span>恢复并继续对话</span>
+                </button>
+              )}
+            </div>
+          </div>
+        ) : approval || question ? (
           <div className="composer-inner">
             <BottomDock
               approval={approval}
@@ -1451,6 +1816,7 @@ export function ConversationPane({
             session={session}
             disabled={Boolean(hostOffline)}
             isLiveMode={snapshot.isLiveMode}
+            hasGlobalError={Boolean(snapshot.lastError)}
             onSend={handleSend}
             onStop={() => onStopRun(session.id)}
             queuedMessages={queuedMessages}
@@ -1485,9 +1851,18 @@ export function ConversationPane({
             onSelectModel={(p, m, eff) =>
               void bridge.selectModel(session.hostId, p, m, eff, session.id)
             }
+            gitStatus={sessionGitStatus}
           />
         )}
       </div>
+      {deleteModalOpen && isArchivedAcp && (
+        <DeleteAcpSessionsModal
+          title="永久删除此 ACP 会话？"
+          sessions={[session]}
+          onCancel={() => setDeleteModalOpen(false)}
+          onConfirm={handleConfirmDeleteArchived}
+        />
+      )}
     </section>
   );
 }

@@ -7,6 +7,7 @@ import {
   Cpu,
   Eye,
   EyeOff,
+  Folder,
   KeyRound,
   Palette,
   Plus,
@@ -28,9 +29,10 @@ import { isMacPlatform } from "../keyboard/registry";
 import "../styles/settings.css";
 import { ModelSettingsTab } from "./ModelSettingsTab";
 import { SchemaForm } from "./SchemaForm";
+import { WorkspaceSettingsSection } from "./WorkspaceSettingsSection";
 
 export type SettingsTab =
-  "models" | "appearance" | "hosts" | "identity" | "runtime";
+  "models" | "appearance" | "hosts" | "workspaces" | "identity" | "runtime";
 
 export interface SettingsModalProps {
   snapshot: DesktopSnapshot;
@@ -48,6 +50,7 @@ const NAV_ITEMS: Array<{ id: SettingsTab; label: string }> = [
   { id: "models", label: "模型" },
   { id: "appearance", label: "外观" },
   { id: "hosts", label: "节点" },
+  { id: "workspaces", label: "工作区" },
   { id: "identity", label: "身份" },
   { id: "runtime", label: "节点高级" },
 ];
@@ -90,7 +93,9 @@ export function SettingsModal({
   initialNodeId,
 }: SettingsModalProps) {
   const { bridge } = useMetisBridge();
-  const [tab, setTab] = useState<SettingsTab>(initialTab ?? "models");
+  const [tab, setTab] = useState<SettingsTab>(() => initialTab ?? "models");
+  const [subModalOpen, setSubModalOpen] = useState(false);
+  const prevInitialTabRef = useRef<SettingsTab | undefined>(initialTab);
   const [copied, setCopied] = useState<{
     key?: boolean;
     pair?: boolean;
@@ -123,11 +128,15 @@ export function SettingsModal({
   );
 
   useEffect(() => {
-    if (initialTab) setTab(initialTab);
+    if (initialTab && initialTab !== prevInitialTabRef.current) {
+      setTab(initialTab);
+    }
+    prevInitialTabRef.current = initialTab;
   }, [initialTab]);
   useEffect(() => {
     setConfirmRemoveId(null);
     setConfirmRemoveDirectKey(null);
+    setSubModalOpen(false);
   }, [tab]);
   useEffect(() => {
     setConfirmRemoveDirectKey(null);
@@ -144,6 +153,7 @@ export function SettingsModal({
   }, [snapshot.hubUrl]);
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (subModalOpen) return;
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key !== "Escape") return;
       e.preventDefault();
@@ -152,7 +162,7 @@ export function SettingsModal({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onClose]);
+  }, [onClose, subModalOpen]);
 
   const hiddenSet = useMemo(
     () => new Set(snapshot.hiddenHostIds),
@@ -232,6 +242,8 @@ export function SettingsModal({
       <Palette size={14} />
     ) : id === "hosts" ? (
       <Server size={14} />
+    ) : id === "workspaces" ? (
+      <Folder size={14} />
     ) : id === "identity" ? (
       <KeyRound size={14} />
     ) : (
@@ -628,6 +640,13 @@ export function SettingsModal({
                   )}
                 </section>
               </>
+            )}
+            {tab === "workspaces" && (
+              <WorkspaceSettingsSection
+                snapshot={snapshot}
+                onSubModalOpenChange={setSubModalOpen}
+                onCloseSettings={onClose}
+              />
             )}
             {tab === "identity" && (
               <>

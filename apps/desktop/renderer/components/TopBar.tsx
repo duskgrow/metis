@@ -18,7 +18,7 @@ import { buildAttentionSummary } from "./attention-summary";
 interface TopBarProps {
   snapshot: DesktopSnapshot;
   activeSession: SessionItem | null;
-  primaryTab: PrimaryTab;
+  primaryTab: PrimaryTab | "archive";
   sidebarOpen: boolean;
   inspectorFull?: boolean;
   diffPanelOpen: boolean;
@@ -119,7 +119,10 @@ export function TopBar({
         : `运行中 ${runningCount}`;
 
   const showCompactBreadcrumb =
-    primaryTab === "work" || !sidebarOpen || inspectorFull;
+    primaryTab === "work" ||
+    primaryTab === "archive" ||
+    !sidebarOpen ||
+    inspectorFull;
 
   return (
     <header className="topbar" data-testid="topbar">
@@ -138,6 +141,8 @@ export function TopBar({
           <nav className="breadcrumb" aria-label="当前位置">
             {primaryTab === "work" ? (
               <span className="breadcrumb-current">Work</span>
+            ) : primaryTab === "archive" ? (
+              <span className="breadcrumb-current">已归档</span>
             ) : activeSession ? (
               <>
                 {activeSession.project && (

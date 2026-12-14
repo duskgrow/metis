@@ -53,7 +53,11 @@ export function SessionContextMenu({
   const isAcpSession =
     isAcpSessionId(session.id) || isAcpProvider(session.provider);
   const canFork =
-    hasCompletedTurn && !isBusy && !isAcpSession && !session.isDraft;
+    !session.archived &&
+    hasCompletedTurn &&
+    !isBusy &&
+    !isAcpSession &&
+    !session.isDraft;
   const forkDisabledReason = isAcpSession
     ? "外部引擎会话暂不支持 Fork"
     : isBusy
@@ -117,53 +121,59 @@ export function SessionContextMenu({
       onClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
     >
-      <button
-        type="button"
-        role="menuitem"
-        className="popover-item"
-        onClick={() => run(() => onRename(session))}
-      >
-        <span className="menu-item-label">
-          <Pencil size={13} />
-          <span>重命名</span>
-        </span>
-        <kbd className="kbd mono">F2</kbd>
-      </button>
-
-      <button
-        type="button"
-        role="menuitem"
-        className="popover-item"
-        onClick={() => run(() => onTogglePin(session))}
-      >
-        <span className="menu-item-label">
-          <Pin size={13} />
-          <span>{session.pinned ? "取消置顶" : "置顶"}</span>
-        </span>
-        <kbd className="kbd mono">P</kbd>
-      </button>
-
-      <span
-        className="menu-item-tooltip-wrap"
-        title={canFork ? undefined : forkDisabledReason}
-      >
+      {!session.archived && (
         <button
           type="button"
           role="menuitem"
           className="popover-item"
-          disabled={!canFork}
-          aria-disabled={!canFork}
-          onClick={() => {
-            if (canFork) run(() => onFork(session));
-          }}
+          onClick={() => run(() => onRename(session))}
         >
           <span className="menu-item-label">
-            <GitFork size={13} />
-            <span>Fork 会话</span>
+            <Pencil size={13} />
+            <span>重命名</span>
           </span>
-          <kbd className="kbd mono">F</kbd>
+          <kbd className="kbd mono">F2</kbd>
         </button>
-      </span>
+      )}
+
+      {!session.archived && (
+        <button
+          type="button"
+          role="menuitem"
+          className="popover-item"
+          onClick={() => run(() => onTogglePin(session))}
+        >
+          <span className="menu-item-label">
+            <Pin size={13} />
+            <span>{session.pinned ? "取消置顶" : "置顶"}</span>
+          </span>
+          <kbd className="kbd mono">P</kbd>
+        </button>
+      )}
+
+      {!session.archived && (
+        <span
+          className="menu-item-tooltip-wrap"
+          title={canFork ? undefined : forkDisabledReason}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="popover-item"
+            disabled={!canFork}
+            aria-disabled={!canFork}
+            onClick={() => {
+              if (canFork) run(() => onFork(session));
+            }}
+          >
+            <span className="menu-item-label">
+              <GitFork size={13} />
+              <span>Fork 会话</span>
+            </span>
+            <kbd className="kbd mono">F</kbd>
+          </button>
+        </span>
+      )}
 
       <button
         type="button"

@@ -1,23 +1,55 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  Archive,
   Briefcase,
   ChevronDown,
   ChevronRight,
+  Copy,
   Filter,
+  Folder,
+  FolderMinus,
+  FolderOpen,
+  GitBranch,
+  GitFork,
   MessageSquare,
+  MoreHorizontal,
   Plus,
+  RotateCcw,
   Settings,
+  Trash2,
   X,
 } from "lucide-react";
 import { useMetisBridge } from "../bridge/context";
+import {
+  isLikelyManagedWorktreePath,
+  normalizeWorkspacePath,
+  openLocalDirectory,
+  pathBaseName,
+  sameWorkspacePath,
+  workspaceGitKey,
+} from "../bridge/path-utils";
+import { writeClipboardText } from "../bridge/snapshot-utils";
 import type {
   DesktopSnapshot,
+  DraftGitConfig,
+  HostNode,
   MessageItem,
   PrimaryTab,
   SessionGroupBy,
   SessionItem,
+  WorkspaceEntry,
+  WorkspaceGitStatus,
+  WorkspaceGitWorktreeEntry,
+  WorkspaceGitWorktreesResult,
 } from "../bridge/types";
-import { useKeyboard } from "../keyboard/context";
+import { useKeyboard, useRegisterOverlay } from "../keyboard/context";
 import {
   getCommandPrimaryBinding,
   resolveSpacePeekDown,
@@ -34,31 +66,610 @@ import {
   type ContextMenuState,
 } from "./SessionContextMenu";
 import { SessionPeekCard, type PeekState } from "./SessionPeekCard";
+import { type SettingsTab } from "./SettingsModal";
 import { SidebarRow, type RowDragHandlers } from "./SidebarRow";
-import { UndoToast, type UndoToastItem } from "./UndoToast";
+import {
+  computeWorkspaceSessionStats,
+  isBusySessionStatus,
+  resolveHostWorkspaceEntry,
+  WorkspaceRemoveConfirmModal,
+  type WorkspaceRemoveModalState,
+} from "./WorkspaceRemoveConfirmModal";
+
+const COLLAPSED_NODES_STORAGE_KEY = "metis:sidebar:collapsed-nodes";
+
+export interface OpenCreateWorktreeTarget {
+  readonly hostId: string;
+  readonly hostName: string;
+  readonly isLocalHost: boolean;
+  readonly repoName: string;
+  readonly repoCwd: string;
+}
+
+export interface RequestRemoveWorktreeTarget {
+  readonly hostId: string;
+  readonly hostName: string;
+  readonly repoName: string;
+  readonly repoRoot: string;
+  readonly worktree: WorkspaceGitWorktreeEntry;
+}
 
 export interface SidebarProps {
   snapshot: DesktopSnapshot;
   primaryTab: PrimaryTab;
+  archiveViewOpen?: boolean;
   onSelectTab: (tab: PrimaryTab) => void;
+  onOpenArchiveView?: () => void;
   onSelectSession: (id: string) => void;
   onArchiveToggle: (id: string) => void;
+  onDismissUndoArchive?: () => void;
   onPinToggle: (id: string) => void;
   onCreateSession: (hostId: string, project: string) => void;
+  onCreateSessionInWorktree?: (
+    hostId: string,
+    project: string,
+    draftGit: DraftGitConfig,
+  ) => void;
+  onOpenCreateWorktree?: (target: OpenCreateWorktreeTarget) => void;
+  onRequestRemoveWorktree?: (target: RequestRemoveWorktreeTarget) => void;
   onPickProjectFolder?: (hostId: string) => void;
   onFocusComposer?: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (tab?: SettingsTab) => void;
   cursorSessionId?: string | null;
   onCursorChange?: (id: string | null) => void;
 }
 
-interface SessionGroup {
-  key: string;
-  label: string;
-  items: SessionItem[];
-  hostId?: string;
-  project?: string;
-  hostOffline?: boolean;
+interface StatusGroup {
+  readonly key: string;
+  readonly label: string;
+  readonly items: SessionItem[];
+}
+
+interface WorktreeTreeNode {
+  readonly nodeId: string;
+  readonly worktree: WorkspaceGitWorktreeEntry;
+  readonly label: string;
+  readonly branchLabel: string;
+  readonly sessions: SessionItem[];
+  readonly draft: SessionItem | null;
+  readonly urgentStatus: "approval" | "running" | null;
+  readonly busyCount: number;
+}
+
+interface WorkspaceTreeNode {
+  readonly nodeId: string;
+  readonly key: string;
+  readonly hostId: string;
+  readonly hostName: string;
+  readonly isLocalHost: boolean;
+  readonly hostOffline: boolean;
+  readonly project: string;
+  readonly workspaceId?: string;
+  readonly cwd?: string;
+  readonly pathMissing?: boolean;
+  readonly isGitRepo: boolean;
+  readonly isThreeLevel: boolean;
+  readonly totalSessionCount: number;
+  readonly urgentStatus: "approval" | "running" | null;
+  readonly flatSessions: SessionItem[];
+  readonly flatDraft: SessionItem | null;
+  readonly worktrees: WorktreeTreeNode[];
+  readonly pendingWorktreeDraft: SessionItem | null;
+}
+
+type VisibleTreeNode =
+  | {
+      readonly kind: "workspace";
+      readonly id: string;
+      readonly parentId: null;
+      readonly firstChildId: string | null;
+      readonly isCollapsed: boolean;
+      readonly hasChildren: boolean;
+      readonly hostId: string;
+      readonly hostName: string;
+      readonly isLocalHost: boolean;
+      readonly hostOffline: boolean;
+      readonly project: string;
+      readonly cwd?: string;
+      readonly isGitRepo: boolean;
+    }
+  | {
+      readonly kind: "worktree";
+      readonly id: string;
+      readonly parentId: string;
+      readonly firstChildId: string | null;
+      readonly isCollapsed: boolean;
+      readonly hasChildren: boolean;
+      readonly hostId: string;
+      readonly hostName: string;
+      readonly isLocalHost: boolean;
+      readonly hostOffline: boolean;
+      readonly project: string;
+      readonly repoCwd?: string;
+      readonly isGitRepo: boolean;
+      readonly worktree: WorkspaceGitWorktreeEntry;
+    }
+  | {
+      readonly kind: "session";
+      readonly id: string;
+      readonly parentId: string | null;
+      readonly isDraft: boolean;
+      readonly session: SessionItem;
+      readonly hostId: string;
+      readonly hostName: string;
+      readonly isLocalHost: boolean;
+      readonly hostOffline: boolean;
+      readonly project: string;
+      readonly repoCwd?: string;
+      readonly isGitRepo: boolean;
+      readonly worktree?: WorkspaceGitWorktreeEntry;
+    };
+
+interface WorkspaceGroupMenuState {
+  readonly groupKey: string;
+  readonly hostId: string;
+  readonly hostName: string;
+  readonly project: string;
+  readonly workspaceId?: string;
+  readonly cwd?: string;
+  readonly pathMissing?: boolean;
+  readonly isGitRepo: boolean;
+  readonly isLocal: boolean;
+  readonly hostOffline: boolean;
+  readonly x: number;
+  readonly y: number;
+}
+
+interface WorktreeRowMenuState {
+  readonly nodeId: string;
+  readonly hostId: string;
+  readonly hostName: string;
+  readonly isLocal: boolean;
+  readonly hostOffline: boolean;
+  readonly repoName: string;
+  readonly repoRoot: string;
+  readonly worktree: WorkspaceGitWorktreeEntry;
+  readonly busyCount: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+interface WorkspaceUndoToastState {
+  readonly id: string;
+  readonly hostId: string;
+  readonly project: string;
+  readonly cwd?: string;
+  readonly error?: string;
+}
+
+function loadCollapsedNodes(): Set<string> {
+  if (typeof window === "undefined") return new Set();
+  try {
+    const raw = window.localStorage.getItem(COLLAPSED_NODES_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((x): x is string => typeof x === "string"));
+    }
+  } catch {
+    // Ignore storage read failures in restricted environments
+  }
+  return new Set();
+}
+
+function saveCollapsedNodes(nodes: ReadonlySet<string>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      COLLAPSED_NODES_STORAGE_KEY,
+      JSON.stringify(Array.from(nodes)),
+    );
+  } catch {
+    // Ignore storage write failures in restricted environments
+  }
+}
+
+function WorkspaceGroupMenu({
+  menu,
+  onClose,
+  onCreateSession,
+  onOpenCreateWorktree,
+  onRemove,
+}: {
+  menu: WorkspaceGroupMenuState;
+  onClose: () => void;
+  onCreateSession: () => void;
+  onOpenCreateWorktree?: () => void;
+  onRemove: () => void;
+}) {
+  useRegisterOverlay(true);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState({ left: menu.x, top: menu.y });
+
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const pad = 8;
+    const maxLeft = Math.max(pad, window.innerWidth - rect.width - pad);
+    const maxTop = Math.max(pad, window.innerHeight - rect.height - pad);
+    setPos({
+      left: Math.min(Math.max(pad, menu.x), maxLeft),
+      top: Math.min(Math.max(pad, menu.y), maxTop),
+    });
+  }, [menu.x, menu.y]);
+
+  useEffect(() => {
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", onClose);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", onClose);
+    };
+  }, [onClose]);
+
+  const canRemove = Boolean(menu.workspaceId) && !menu.hostOffline;
+  const removeDisabledReason = menu.hostOffline
+    ? "节点离线，重连后可移除"
+    : !menu.workspaceId
+      ? "未找到对应的已注册工作区记录"
+      : undefined;
+  const showCreateWorktree = Boolean(
+    menu.isGitRepo && menu.cwd && !menu.hostOffline && onOpenCreateWorktree,
+  );
+
+  return (
+    <div
+      ref={menuRef}
+      className="session-context-menu workspace-group-menu"
+      role="menu"
+      aria-label={`项目「${menu.project}」操作菜单`}
+      data-testid="workspace-group-menu"
+      style={{ left: pos.left, top: pos.top }}
+      onClick={(e) => e.stopPropagation()}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        className="popover-item"
+        disabled={menu.hostOffline}
+        title={menu.hostOffline ? "节点离线" : undefined}
+        onClick={() => {
+          onClose();
+          onCreateSession();
+        }}
+      >
+        <span className="menu-item-label">
+          <Plus size={13} />
+          <span>新建会话</span>
+        </span>
+      </button>
+
+      {showCreateWorktree && (
+        <button
+          type="button"
+          role="menuitem"
+          className="popover-item"
+          onClick={() => {
+            onClose();
+            onOpenCreateWorktree?.();
+          }}
+        >
+          <span className="menu-item-label">
+            <GitFork size={13} />
+            <span>新建 Worktree…</span>
+          </span>
+        </button>
+      )}
+
+      <button
+        type="button"
+        role="menuitem"
+        className="popover-item"
+        disabled={!menu.cwd}
+        title={menu.cwd ? menu.cwd : "暂无路径信息"}
+        onClick={() => {
+          onClose();
+          if (menu.cwd) void writeClipboardText(menu.cwd);
+        }}
+      >
+        <span className="menu-item-label">
+          <Copy size={13} />
+          <span>复制路径</span>
+        </span>
+      </button>
+
+      {menu.isLocal && menu.cwd && (
+        <button
+          type="button"
+          role="menuitem"
+          className="popover-item"
+          onClick={() => {
+            onClose();
+            if (menu.cwd) void openLocalDirectory(menu.cwd);
+          }}
+        >
+          <span className="menu-item-label">
+            <FolderOpen size={13} />
+            <span>打开目录</span>
+          </span>
+        </button>
+      )}
+
+      <div className="popover-sep" role="separator" />
+
+      <span className="menu-item-tooltip-wrap" title={removeDisabledReason}>
+        <button
+          type="button"
+          role="menuitem"
+          className="popover-item workspace-menu-remove-item"
+          disabled={!canRemove}
+          aria-disabled={!canRemove}
+          onClick={() => {
+            if (!canRemove) return;
+            onClose();
+            onRemove();
+          }}
+        >
+          <span className="menu-item-label">
+            <FolderMinus size={13} />
+            <span>从列表移除</span>
+          </span>
+        </button>
+      </span>
+    </div>
+  );
+}
+
+function WorktreeRowMenu({
+  menu,
+  onClose,
+  onCreateSession,
+  onRequestRemove,
+}: {
+  menu: WorktreeRowMenuState;
+  onClose: () => void;
+  onCreateSession: () => void;
+  onRequestRemove?: () => void;
+}) {
+  useRegisterOverlay(true);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState({ left: menu.x, top: menu.y });
+
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const pad = 8;
+    const maxLeft = Math.max(pad, window.innerWidth - rect.width - pad);
+    const maxTop = Math.max(pad, window.innerHeight - rect.height - pad);
+    setPos({
+      left: Math.min(Math.max(pad, menu.x), maxLeft),
+      top: Math.min(Math.max(pad, menu.y), maxTop),
+    });
+  }, [menu.x, menu.y]);
+
+  useEffect(() => {
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", onClose);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", onClose);
+    };
+  }, [onClose]);
+
+  const wtPath = menu.worktree.path;
+  const label = menu.worktree.isMain
+    ? "主仓"
+    : menu.worktree.branch || pathBaseName(wtPath) || wtPath;
+  const canRemove =
+    !menu.worktree.isMain &&
+    !menu.hostOffline &&
+    menu.busyCount === 0 &&
+    Boolean(onRequestRemove);
+  const removeDisabledReason = menu.hostOffline
+    ? "节点离线，重连后可操作"
+    : menu.busyCount > 0
+      ? "该 Worktree 有运行中或待处理会话，请先停止"
+      : !onRequestRemove
+        ? "当前暂不支持移除此 Worktree"
+        : undefined;
+
+  return (
+    <div
+      ref={menuRef}
+      className="session-context-menu worktree-row-menu"
+      role="menu"
+      aria-label={`Worktree「${label}」操作菜单`}
+      data-testid="worktree-row-menu"
+      style={{ left: pos.left, top: pos.top }}
+      onClick={(e) => e.stopPropagation()}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        className="popover-item"
+        disabled={menu.hostOffline}
+        title={menu.hostOffline ? "节点离线" : undefined}
+        onClick={() => {
+          onClose();
+          onCreateSession();
+        }}
+      >
+        <span className="menu-item-label">
+          <Plus size={13} />
+          <span>
+            {menu.worktree.isMain ? "新建会话" : "在此 Worktree 新建会话"}
+          </span>
+        </span>
+      </button>
+
+      <button
+        type="button"
+        role="menuitem"
+        className="popover-item"
+        disabled={!wtPath}
+        title={wtPath || "暂无路径信息"}
+        onClick={() => {
+          onClose();
+          if (wtPath) void writeClipboardText(wtPath);
+        }}
+      >
+        <span className="menu-item-label">
+          <Copy size={13} />
+          <span>复制路径</span>
+        </span>
+      </button>
+
+      {menu.isLocal && wtPath && (
+        <button
+          type="button"
+          role="menuitem"
+          className="popover-item"
+          onClick={() => {
+            onClose();
+            void openLocalDirectory(wtPath);
+          }}
+        >
+          <span className="menu-item-label">
+            <FolderOpen size={13} />
+            <span>打开目录</span>
+          </span>
+        </button>
+      )}
+
+      {!menu.worktree.isMain && (
+        <>
+          <div className="popover-sep" role="separator" />
+          <span className="menu-item-tooltip-wrap" title={removeDisabledReason}>
+            <button
+              type="button"
+              role="menuitem"
+              className={`popover-item ${canRemove ? "danger" : "workspace-menu-remove-item"}`}
+              disabled={!canRemove}
+              aria-disabled={!canRemove}
+              onClick={() => {
+                if (!canRemove) return;
+                onClose();
+                onRequestRemove?.();
+              }}
+            >
+              <span className="menu-item-label">
+                <Trash2 size={13} />
+                <span>
+                  {menu.worktree.isManaged
+                    ? "清理 Worktree…"
+                    : "移除 Worktree…"}
+                </span>
+                {menu.busyCount > 0 && (
+                  <span
+                    className="menu-item-disabled-tag"
+                    style={{
+                      fontSize: "11px",
+                      color: "var(--metis-text-muted)",
+                    }}
+                  >
+                    (运行中)
+                  </span>
+                )}
+              </span>
+            </button>
+          </span>
+        </>
+      )}
+    </div>
+  );
+}
+
+function WorkspaceUndoToast({
+  toast,
+  onUndo,
+  onDismiss,
+}: {
+  toast: WorkspaceUndoToastState;
+  onUndo: (item: WorkspaceUndoToastState) => void;
+  onDismiss: () => void;
+}) {
+  useEffect(() => {
+    const timer = window.setTimeout(onDismiss, 5000);
+    return () => window.clearTimeout(timer);
+  }, [toast.id, onDismiss]);
+
+  return (
+    <div
+      className="undo-toast"
+      role="status"
+      aria-live="polite"
+      data-testid="workspace-undo-toast"
+    >
+      <span className="undo-toast-text">
+        {toast.error ? (
+          toast.error
+        ) : (
+          <>
+            已从列表移除「
+            <span className="undo-toast-title">{toast.project}</span>
+            」（文件未受影响）
+          </>
+        )}
+      </span>
+      {!toast.error && toast.cwd && (
+        <>
+          <span className="undo-toast-dot" aria-hidden="true">
+            ·
+          </span>
+          <button
+            type="button"
+            className="undo-toast-action"
+            onClick={() => onUndo(toast)}
+          >
+            <RotateCcw size={12} />
+            <span>撤销</span>
+          </button>
+        </>
+      )}
+      <button
+        type="button"
+        className="icon-btn icon-btn-sm undo-toast-close"
+        onClick={onDismiss}
+        aria-label="关闭提示"
+      >
+        <X size={12} />
+      </button>
+    </div>
+  );
 }
 
 function hasCompletedTurn(
@@ -72,64 +683,519 @@ function hasCompletedTurn(
     : (messages ?? []).some((m) => m.role === "assistant" && !m.streaming);
 }
 
-function groupSessions(
-  items: SessionItem[],
-  groupBy: SessionGroupBy,
-  offlineHosts: ReadonlySet<string>,
-): SessionGroup[] {
-  if (groupBy === "project") {
-    const map = new Map<string, SessionGroup>();
-    for (const s of items) {
-      const key = `${s.hostId}::${s.project}`,
-        g = map.get(key);
-      if (g) g.items.push(s);
-      else
-        map.set(key, {
-          key,
-          label: `${s.hostName} / ${s.project}`,
-          items: [s],
-          hostId: s.hostId,
-          project: s.project,
-          hostOffline: offlineHosts.has(s.hostId),
-        });
-    }
-    return Array.from(map.values());
+function computeUrgentStatus(
+  sessions: readonly SessionItem[],
+): "approval" | "running" | null {
+  let hasRunning = false;
+  for (const s of sessions) {
+    if (s.status === "approval" || s.status === "question") return "approval";
+    if (s.status === "running") hasRunning = true;
   }
+  return hasRunning ? "running" : null;
+}
+
+function findWorktreeBucketForWorkspace(
+  worktreesByRepo: Readonly<Record<string, WorkspaceGitWorktreesResult>>,
+  hostId: string,
+  cwd?: string,
+): WorkspaceGitWorktreesResult | undefined {
+  if (!cwd) return undefined;
+  const direct = worktreesByRepo[workspaceGitKey(hostId, cwd)];
+  if (direct) return direct;
+  const prefix = `${hostId}::`;
+  for (const [k, bucket] of Object.entries(worktreesByRepo)) {
+    if (!k.startsWith(prefix)) continue;
+    if (
+      sameWorkspacePath(bucket.repoRoot, cwd) ||
+      bucket.worktrees.some((w) => w.isMain && sameWorkspacePath(w.path, cwd))
+    ) {
+      return bucket;
+    }
+  }
+  return undefined;
+}
+
+function filterMainWorkspaceEntries(
+  host: HostNode,
+  worktreesByRepo: Readonly<Record<string, WorkspaceGitWorktreesResult>>,
+): WorkspaceEntry[] {
+  const raw = (host.workspaceEntries ?? []).filter(
+    (entry) => entry.isManagedWorktree !== true,
+  );
+  if (raw.length === 0) return [];
+  const primaryCwds = new Set<string>();
+  for (const entry of raw) {
+    if (entry.isWorktree !== true && entry.cwd) {
+      const norm = normalizeWorkspacePath(entry.cwd);
+      if (norm) primaryCwds.add(norm);
+    }
+  }
+  if (primaryCwds.size === 0) return raw;
+
+  return raw.filter((entry) => {
+    if (entry.isWorktree !== true) return true;
+    const mainRoot = entry.mainRepoRoot?.trim();
+    if (mainRoot && primaryCwds.has(normalizeWorkspacePath(mainRoot))) {
+      return false;
+    }
+    if (entry.cwd) {
+      for (const cwd of primaryCwds) {
+        const bucket = worktreesByRepo[workspaceGitKey(host.id, cwd)];
+        if (
+          bucket?.worktrees.some(
+            (wt) => !wt.isMain && sameWorkspacePath(wt.path, entry.cwd),
+          )
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  });
+}
+
+function buildStatusGroups(
+  items: SessionItem[],
+  draftSession: SessionItem | null,
+): StatusGroup[] {
+  const attention = items.filter(
+    (s) => s.status === "approval" || s.status === "question",
+  );
+  const running = items.filter((s) => s.status === "running");
+  const recentSessions = items
+    .filter(
+      (s) =>
+        s.status !== "approval" &&
+        s.status !== "question" &&
+        s.status !== "running",
+    )
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  const recent = draftSession
+    ? [draftSession, ...recentSessions]
+    : recentSessions;
+
   return [
-    {
-      key: "attention",
-      label: "待处理",
-      items: items.filter(
-        (s) => s.status === "approval" || s.status === "question",
-      ),
-    },
-    {
-      key: "running",
-      label: "运行中",
-      items: items.filter((s) => s.status === "running"),
-    },
-    {
-      key: "recent",
-      label: "近期活跃",
-      items: items
-        .filter(
-          (s) =>
-            s.status !== "approval" &&
-            s.status !== "question" &&
-            s.status !== "running",
-        )
-        .sort((a, b) => Number(b.pinned) - Number(a.pinned)),
-    },
+    { key: "attention", label: "待处理", items: attention },
+    { key: "running", label: "运行中", items: running },
+    { key: "recent", label: "近期活跃", items: recent },
   ].filter((g) => g.items.length > 0);
+}
+
+interface WorkspaceAccumulator {
+  readonly key: string;
+  readonly nodeId: string;
+  readonly hostId: string;
+  readonly hostName: string;
+  readonly isLocalHost: boolean;
+  readonly hostOffline: boolean;
+  readonly project: string;
+  readonly workspaceId?: string;
+  readonly cwd?: string;
+  readonly entry?: WorkspaceEntry;
+  readonly sessions: SessionItem[];
+  draft: SessionItem | null;
+}
+
+function buildProjectTree(
+  items: SessionItem[],
+  draftSession: SessionItem | null,
+  offlineHosts: ReadonlySet<string>,
+  scopedHosts: readonly HostNode[],
+  worktreesByRepo: Readonly<Record<string, WorkspaceGitWorktreesResult>>,
+  gitStatusByCwd: Readonly<Record<string, WorkspaceGitStatus>>,
+  searchQuery: string,
+): WorkspaceTreeNode[] {
+  const hostById = new Map<string, HostNode>();
+  const accumulators = new Map<string, WorkspaceAccumulator>();
+  const accsByHost = new Map<string, WorkspaceAccumulator[]>();
+
+  const registerAccumulator = (acc: WorkspaceAccumulator) => {
+    accumulators.set(acc.key, acc);
+    const list = accsByHost.get(acc.hostId) ?? [];
+    list.push(acc);
+    accsByHost.set(acc.hostId, list);
+  };
+
+  for (const host of scopedHosts) {
+    hostById.set(host.id, host);
+    const mainEntries = filterMainWorkspaceEntries(host, worktreesByRepo);
+    if (mainEntries.length > 0) {
+      for (const entry of mainEntries) {
+        const normCwd = normalizeWorkspacePath(entry.cwd);
+        const key = `${host.id}::ws::${entry.id}`;
+        const nodeId = `ws::${host.id}::${normCwd || entry.project}`;
+        registerAccumulator({
+          key,
+          nodeId,
+          hostId: host.id,
+          hostName: host.name,
+          isLocalHost: Boolean(host.isLocal),
+          hostOffline: offlineHosts.has(host.id),
+          project: entry.project,
+          workspaceId: entry.id,
+          cwd: entry.cwd,
+          entry,
+          sessions: [],
+          draft: null,
+        });
+      }
+    } else if (!host.workspaceEntries && host.projects.length > 0) {
+      for (const proj of host.projects) {
+        const key = `${host.id}::${proj}`;
+        const nodeId = `ws::${host.id}::${proj}`;
+        registerAccumulator({
+          key,
+          nodeId,
+          hostId: host.id,
+          hostName: host.name,
+          isLocalHost: Boolean(host.isLocal),
+          hostOffline: offlineHosts.has(host.id),
+          project: proj,
+          sessions: [],
+          draft: null,
+        });
+      }
+    }
+  }
+
+  const findOrCreateAccForSession = (
+    s: SessionItem,
+  ): WorkspaceAccumulator => {
+    const hostAccs = accsByHost.get(s.hostId) ?? [];
+    if (s.workspaceId) {
+      const byId = hostAccs.find((a) => a.workspaceId === s.workspaceId);
+      if (byId) return byId;
+    }
+    const mainRoot = s.isWorktree
+      ? s.mainRepoRoot || s.repoRoot
+      : undefined;
+    if (mainRoot) {
+      const byMain = hostAccs.find(
+        (a) => a.cwd && sameWorkspacePath(a.cwd, mainRoot),
+      );
+      if (byMain) return byMain;
+    }
+    if (s.cwd) {
+      const byCwd = hostAccs.find(
+        (a) => a.cwd && sameWorkspacePath(a.cwd, s.cwd),
+      );
+      if (byCwd) return byCwd;
+      const byWtBucket = hostAccs.find((a) => {
+        const bucket = findWorktreeBucketForWorkspace(
+          worktreesByRepo,
+          s.hostId,
+          a.cwd,
+        );
+        return Boolean(
+          bucket?.worktrees.some((wt) => sameWorkspacePath(wt.path, s.cwd)),
+        );
+      });
+      if (byWtBucket) return byWtBucket;
+    }
+    if (s.project) {
+      const byProj = hostAccs.find((a) => a.project === s.project);
+      if (byProj) return byProj;
+    }
+
+    const host = hostById.get(s.hostId);
+    const cwd = s.isWorktree
+      ? (s.mainRepoRoot ?? s.repoRoot ?? s.cwd)
+      : s.cwd;
+    const normCwd = normalizeWorkspacePath(cwd);
+    const key = `${s.hostId}::${s.project}`;
+    const existing = accumulators.get(key);
+    if (existing) return existing;
+    const created: WorkspaceAccumulator = {
+      key,
+      nodeId: `ws::${s.hostId}::${normCwd || s.project}`,
+      hostId: s.hostId,
+      hostName: host?.name ?? s.hostName,
+      isLocalHost: host ? Boolean(host.isLocal) : !s.isRemote,
+      hostOffline: offlineHosts.has(s.hostId),
+      project: s.project,
+      workspaceId: !s.isWorktree ? s.workspaceId : undefined,
+      cwd,
+      sessions: [],
+      draft: null,
+    };
+    registerAccumulator(created);
+    return created;
+  };
+
+  for (const s of items) {
+    const acc = findOrCreateAccForSession(s);
+    acc.sessions.push(s);
+  }
+
+  if (draftSession) {
+    const acc = findOrCreateAccForSession(draftSession);
+    acc.draft = draftSession;
+  }
+
+  const q = searchQuery.trim().toLowerCase();
+  const result: WorkspaceTreeNode[] = [];
+
+  for (const acc of accumulators.values()) {
+    const bucket = findWorktreeBucketForWorkspace(
+      worktreesByRepo,
+      acc.hostId,
+      acc.cwd,
+    );
+    const gitStatus = acc.cwd
+      ? gitStatusByCwd[workspaceGitKey(acc.hostId, acc.cwd)]
+      : undefined;
+
+    const wtByNormPath = new Map<string, WorkspaceGitWorktreeEntry>();
+    if (bucket) {
+      for (const wt of bucket.worktrees) {
+        const norm = normalizeWorkspacePath(wt.path);
+        if (norm) wtByNormPath.set(norm, wt);
+      }
+    }
+
+    // Merge session-inferred worktrees only when live discovery hasn't populated a bucket yet
+    if (!bucket) {
+      for (const s of acc.sessions) {
+        if (s.isWorktree && s.cwd) {
+          const norm = normalizeWorkspacePath(s.cwd);
+          if (norm && !wtByNormPath.has(norm)) {
+            wtByNormPath.set(norm, {
+              path: s.cwd,
+              branch: s.branch || "",
+              detached: false,
+              isMain: false,
+              isManaged: Boolean(
+                s.isManagedWorktree || isLikelyManagedWorktreePath(s.cwd),
+              ),
+              pathExists: true,
+            });
+          }
+        }
+      }
+    }
+
+    // Merge existing-worktree draft target if not yet discovered
+    const draft = acc.draft;
+    const draftMode = draft
+      ? (draft.draftGit?.mode ??
+        (draft.isWorktree ? "existing-worktree" : "local"))
+      : null;
+    if (draft && draftMode === "existing-worktree") {
+      const targetPath =
+        draft.draftGit?.worktreePath?.trim() || draft.cwd?.trim();
+      if (targetPath) {
+        const norm = normalizeWorkspacePath(targetPath);
+        if (norm && !wtByNormPath.has(norm)) {
+          wtByNormPath.set(norm, {
+            path: targetPath,
+            branch: draft.draftGit?.worktreeBranch?.trim() || draft.branch || "",
+            detached: false,
+            isMain: false,
+            isManaged: Boolean(
+              draft.draftGit?.isManagedWorktree ??
+                isLikelyManagedWorktreePath(targetPath, bucket?.managedRoot),
+            ),
+            pathExists: true,
+          });
+        }
+      }
+    }
+
+    const allWts = Array.from(wtByNormPath.values());
+    const discoveredMain = allWts.find((w) => w.isMain);
+    const linkedCandidates = allWts.filter((w) => !w.isMain);
+
+    const sessionsByWtNorm = new Map<string, SessionItem[]>();
+    const mainSessions: SessionItem[] = [];
+    for (const s of acc.sessions) {
+      let matchedNorm: string | null = null;
+      if (s.cwd) {
+        const norm = normalizeWorkspacePath(s.cwd);
+        if (
+          linkedCandidates.some(
+            (wt) => normalizeWorkspacePath(wt.path) === norm,
+          )
+        ) {
+          matchedNorm = norm;
+        }
+      }
+      if (matchedNorm) {
+        const list = sessionsByWtNorm.get(matchedNorm) ?? [];
+        list.push(s);
+        sessionsByWtNorm.set(matchedNorm, list);
+      } else {
+        mainSessions.push(s);
+      }
+    }
+
+    let draftLinkedNorm: string | null = null;
+    let mainDraft: SessionItem | null = null;
+    let pendingWorktreeDraft: SessionItem | null = null;
+    if (draft) {
+      if (draftMode === "worktree") {
+        pendingWorktreeDraft = draft;
+      } else if (draftMode === "existing-worktree") {
+        const targetPath =
+          draft.draftGit?.worktreePath?.trim() || draft.cwd?.trim();
+        const norm = targetPath ? normalizeWorkspacePath(targetPath) : "";
+        if (
+          norm &&
+          linkedCandidates.some(
+            (wt) => normalizeWorkspacePath(wt.path) === norm,
+          )
+        ) {
+          draftLinkedNorm = norm;
+        } else {
+          mainDraft = draft;
+        }
+      } else {
+        mainDraft = draft;
+      }
+    }
+
+    // Keep linked worktrees that exist on disk or have active sessions/draft
+    const activeLinkedWts = linkedCandidates.filter((wt) => {
+      const norm = normalizeWorkspacePath(wt.path);
+      const wtSessions = sessionsByWtNorm.get(norm) ?? [];
+      const hasDraft = draftLinkedNorm === norm;
+      return wt.pathExists !== false || wtSessions.length > 0 || hasDraft;
+    });
+
+    const isThreeLevel = activeLinkedWts.length > 0;
+    const isGitRepo = Boolean(
+      acc.entry?.isGitRepo ||
+        gitStatus?.isGitRepo ||
+        bucket ||
+        isThreeLevel ||
+        acc.sessions.some((s) => Boolean(s.branch || s.isWorktree)),
+    );
+
+    const wsMatchesQuery =
+      !q ||
+      acc.project.toLowerCase().includes(q) ||
+      (acc.cwd?.toLowerCase().includes(q) ?? false) ||
+      acc.hostName.toLowerCase().includes(q);
+    const anyWtMatchesQuery =
+      !q ||
+      activeLinkedWts.some(
+        (wt) =>
+          wt.branch.toLowerCase().includes(q) ||
+          wt.path.toLowerCase().includes(q),
+      );
+    const anySessionMatches = acc.sessions.length > 0;
+
+    if (q && !wsMatchesQuery && !anyWtMatchesQuery && !anySessionMatches) {
+      continue;
+    }
+
+    let worktreeNodes: WorktreeTreeNode[] = [];
+    if (isThreeLevel) {
+      const mainPath = discoveredMain?.path || acc.cwd || "";
+      const mainBranch =
+        discoveredMain?.branch ||
+        gitStatus?.branch ||
+        acc.entry?.branch ||
+        mainSessions[0]?.branch ||
+        "";
+      const mainEntry: WorkspaceGitWorktreeEntry = discoveredMain ?? {
+        path: mainPath,
+        branch: mainBranch,
+        headSha: gitStatus?.headSha,
+        detached: Boolean(gitStatus?.detached),
+        isMain: true,
+        isManaged: false,
+        pathExists: acc.entry?.pathExists !== false,
+      };
+      const mainBranchLabel =
+        mainEntry.branch ||
+        (mainEntry.detached && mainEntry.headSha
+          ? mainEntry.headSha.slice(0, 7)
+          : "");
+
+      const mainNode: WorktreeTreeNode = {
+        nodeId: `wt::${acc.hostId}::${normalizeWorkspacePath(mainEntry.path) || `${acc.project}::main`}`,
+        worktree: mainEntry,
+        label: "主仓",
+        branchLabel: mainBranchLabel,
+        sessions: mainSessions,
+        draft: mainDraft,
+        urgentStatus: computeUrgentStatus(mainSessions),
+        busyCount: mainSessions.filter((s) => isBusySessionStatus(s.status))
+          .length,
+      };
+
+      const managedNodes: WorktreeTreeNode[] = [];
+      const externalNodes: WorktreeTreeNode[] = [];
+      for (const wt of activeLinkedWts) {
+        const norm = normalizeWorkspacePath(wt.path);
+        const wtSessions = sessionsByWtNorm.get(norm) ?? [];
+        const wtDraft = draftLinkedNorm === norm ? draft : null;
+        const wtNode: WorktreeTreeNode = {
+          nodeId: `wt::${acc.hostId}::${norm}`,
+          worktree: wt,
+          label: wt.branch || pathBaseName(wt.path) || wt.path,
+          branchLabel: "",
+          sessions: wtSessions,
+          draft: wtDraft,
+          urgentStatus: computeUrgentStatus(wtSessions),
+          busyCount: wtSessions.filter((s) => isBusySessionStatus(s.status))
+            .length,
+        };
+        if (wt.isManaged) managedNodes.push(wtNode);
+        else externalNodes.push(wtNode);
+      }
+
+      const allNodes = [mainNode, ...managedNodes, ...externalNodes];
+      worktreeNodes =
+        q && !wsMatchesQuery
+          ? allNodes.filter(
+              (n) =>
+                n.sessions.length > 0 ||
+                n.worktree.branch.toLowerCase().includes(q) ||
+                n.worktree.path.toLowerCase().includes(q),
+            )
+          : allNodes;
+    }
+
+    result.push({
+      nodeId: acc.nodeId,
+      key: acc.key,
+      hostId: acc.hostId,
+      hostName: acc.hostName,
+      isLocalHost: acc.isLocalHost,
+      hostOffline: acc.hostOffline,
+      project: acc.project,
+      workspaceId: acc.workspaceId,
+      cwd: acc.cwd,
+      pathMissing:
+        !acc.hostOffline && acc.entry?.pathExists === false ? true : undefined,
+      isGitRepo,
+      isThreeLevel,
+      totalSessionCount: acc.sessions.length,
+      urgentStatus: computeUrgentStatus(acc.sessions),
+      flatSessions: isThreeLevel ? [] : acc.sessions,
+      flatDraft: isThreeLevel ? null : mainDraft,
+      worktrees: worktreeNodes,
+      pendingWorktreeDraft,
+    });
+  }
+
+  return result;
 }
 
 export function Sidebar({
   snapshot,
   primaryTab,
+  archiveViewOpen = false,
   onSelectTab,
+  onOpenArchiveView,
   onSelectSession,
+  onDismissUndoArchive,
   onPinToggle,
   onCreateSession,
+  onCreateSessionInWorktree,
+  onOpenCreateWorktree,
+  onRequestRemoveWorktree,
   onPickProjectFolder,
   onFocusComposer,
   onOpenSettings,
@@ -142,15 +1208,29 @@ export function Sidebar({
   const [groupBy, setGroupBy] = useState<SessionGroupBy>("status");
   const [filterOpen, setFilterOpen] = useState(false);
   const [filterText, setFilterText] = useState("");
-  const [archivedOpen, setArchivedOpen] = useState(false);
   const [localCursorId, setLocalCursorId] = useState<string | null>(null);
+  const [focusedTreeNodeId, setFocusedTreeNodeId] = useState<string | null>(
+    null,
+  );
+  const [collapsedNodes, setCollapsedNodes] = useState<Set<string>>(() =>
+    loadCollapsedNodes(),
+  );
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [groupMenu, setGroupMenu] = useState<WorkspaceGroupMenuState | null>(
+    null,
+  );
+  const [worktreeMenu, setWorktreeMenu] = useState<WorktreeRowMenuState | null>(
+    null,
+  );
   const [peek, setPeek] = useState<PeekState | null>(null);
   const [archiveConfirm, setArchiveConfirm] = useState<SessionItem | null>(
     null,
   );
-  const [undoToast, setUndoToast] = useState<UndoToastItem | null>(null);
+  const [workspaceRemoveModal, setWorkspaceRemoveModal] =
+    useState<WorkspaceRemoveModalState | null>(null);
+  const [workspaceToast, setWorkspaceToast] =
+    useState<WorkspaceUndoToastState | null>(null);
   const [dragSrc, setDragSrc] = useState<{
     id: string;
     hostId: string;
@@ -162,8 +1242,73 @@ export function Sidebar({
   const peekRef = useRef<PeekState | null>(null);
   const spacePressRef = useRef<SpacePeekPressState | null>(null);
   const spaceHoldTimerRef = useRef<number | null>(null);
+  const lastDiscoveredKeyRef = useRef<string | null>(null);
 
   peekRef.current = peek;
+
+  const updateCollapsedNodes = useCallback(
+    (updater: (prev: Set<string>) => Set<string>) => {
+      setCollapsedNodes((prev) => {
+        const next = updater(prev);
+        saveCollapsedNodes(next);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const expandNodeIds = useCallback(
+    (ids: readonly string[]) => {
+      if (ids.length === 0) return;
+      updateCollapsedNodes((prev) => {
+        let changed = false;
+        for (const id of ids) {
+          if (prev.has(id)) {
+            changed = true;
+            break;
+          }
+        }
+        if (!changed) return prev;
+        const next = new Set(prev);
+        for (const id of ids) next.delete(id);
+        return next;
+      });
+    },
+    [updateCollapsedNodes],
+  );
+
+  const toggleNodeCollapsed = useCallback(
+    (nodeId: string, siblingIds?: readonly string[]) => {
+      updateCollapsedNodes((prev) => {
+        const next = new Set(prev);
+        const shouldExpand = prev.has(nodeId);
+        if (siblingIds && siblingIds.length > 0) {
+          for (const id of siblingIds) {
+            if (shouldExpand) next.delete(id);
+            else next.add(id);
+          }
+        } else {
+          if (shouldExpand) next.delete(nodeId);
+          else next.add(nodeId);
+        }
+        return next;
+      });
+    },
+    [updateCollapsedNodes],
+  );
+
+  const setNodeCollapsed = useCallback(
+    (nodeId: string, collapsed: boolean) => {
+      updateCollapsedNodes((prev) => {
+        if (prev.has(nodeId) === collapsed) return prev;
+        const next = new Set(prev);
+        if (collapsed) next.add(nodeId);
+        else next.delete(nodeId);
+        return next;
+      });
+    },
+    [updateCollapsedNodes],
+  );
 
   const clearSpacePressState = useCallback(() => {
     if (spaceHoldTimerRef.current !== null) {
@@ -196,6 +1341,19 @@ export function Sidebar({
       onCursorChange?.(id);
     },
     [onCursorChange],
+  );
+
+  const createSessionInWorktree = useCallback(
+    (hostId: string, project: string, draftGit: DraftGitConfig) => {
+      if (onCreateSessionInWorktree) {
+        onCreateSessionInWorktree(hostId, project, draftGit);
+        return;
+      }
+      onSelectTab("sessions");
+      void bridge.createSession(hostId, project, draftGit);
+      onFocusComposer?.();
+    },
+    [bridge, onCreateSessionInWorktree, onFocusComposer, onSelectTab],
   );
 
   useEffect(() => {
@@ -268,6 +1426,49 @@ export function Sidebar({
     hostScope !== "all" && visibleHosts.some((h) => h.id === hostScope)
       ? hostScope
       : "all";
+  const scopedHosts = useMemo(
+    () =>
+      effectiveScope === "all"
+        ? visibleHosts
+        : visibleHosts.filter((h) => h.id === effectiveScope),
+    [visibleHosts, effectiveScope],
+  );
+
+  // Trigger gentle worktree discovery when `按项目` view is active and online hosts change
+  const visibleOnlineHostIdsKey = useMemo(
+    () =>
+      visibleHosts
+        .filter((h) => h.status === "online")
+        .map((h) => h.id)
+        .sort()
+        .join(","),
+    [visibleHosts],
+  );
+
+  useEffect(() => {
+    if (groupBy !== "project") {
+      lastDiscoveredKeyRef.current = null;
+      return;
+    }
+    if (!visibleOnlineHostIdsKey) return;
+    if (lastDiscoveredKeyRef.current === visibleOnlineHostIdsKey) return;
+    lastDiscoveredKeyRef.current = visibleOnlineHostIdsKey;
+    const ids = visibleOnlineHostIdsKey.split(",").filter(Boolean);
+    if (ids.length > 0) {
+      void bridge.discoverHostWorktrees?.(ids);
+    }
+  }, [groupBy, visibleOnlineHostIdsKey, bridge]);
+
+  const registeredWorkspaceCount = useMemo(
+    () =>
+      visibleHosts.reduce(
+        (sum, host) =>
+          sum +
+          filterMainWorkspaceEntries(host, snapshot.worktreesByRepo).length,
+        0,
+      ),
+    [visibleHosts, snapshot.worktreesByRepo],
+  );
   const offlineHosts = useMemo(
     () =>
       new Set(
@@ -290,8 +1491,21 @@ export function Sidebar({
     );
   }, [snapshot.sessions, effectiveScope, hiddenHostSet, filterText]);
 
-  const activeSessions = filtered.filter((s) => !s.archived);
-  const archivedSessions = filtered.filter((s) => s.archived);
+  const activeSessions = useMemo(
+    () => filtered.filter((s) => !s.archived),
+    [filtered],
+  );
+  const archivedSessions = useMemo(
+    () => filtered.filter((s) => s.archived),
+    [filtered],
+  );
+  const totalArchivedCount = useMemo(
+    () =>
+      snapshot.sessions.filter(
+        (s) => s.archived && !hiddenHostSet.has(s.hostId),
+      ).length,
+    [snapshot.sessions, hiddenHostSet],
+  );
   const visibleNonArchivedCount = useMemo(
     () =>
       snapshot.sessions.filter(
@@ -308,7 +1522,6 @@ export function Sidebar({
   const hiddenByFilterCount = hasFilterOrScope
     ? Math.max(0, visibleNonArchivedCount - activeSessions.length)
     : 0;
-  const showArchived = archivedOpen || filterText.trim().length > 0;
   const visibleDraftSession = useMemo(() => {
     const draft = snapshot.draftSession;
     if (!draft) return null;
@@ -321,35 +1534,352 @@ export function Sidebar({
     return draft;
   }, [snapshot.draftSession, filterText, effectiveScope, hiddenHostSet]);
 
-  const grouped = useMemo(
-    () => groupSessions(activeSessions, groupBy, offlineHosts),
-    [activeSessions, groupBy, offlineHosts],
+  const statusGroups = useMemo(
+    () =>
+      groupBy === "status"
+        ? buildStatusGroups(activeSessions, visibleDraftSession)
+        : [],
+    [groupBy, activeSessions, visibleDraftSession],
   );
-  const orderedIds = useMemo(
-    () => [
-      ...(visibleDraftSession ? [visibleDraftSession.id] : []),
-      ...grouped.flatMap((g) => g.items.map((s) => s.id)),
-      ...(showArchived ? archivedSessions.map((s) => s.id) : []),
+
+  const projectTree = useMemo(
+    () =>
+      groupBy === "project"
+        ? buildProjectTree(
+            activeSessions,
+            visibleDraftSession,
+            offlineHosts,
+            scopedHosts,
+            snapshot.worktreesByRepo,
+            snapshot.gitStatusByCwd,
+            filterText,
+          )
+        : [],
+    [
+      groupBy,
+      activeSessions,
+      visibleDraftSession,
+      offlineHosts,
+      scopedHosts,
+      snapshot.worktreesByRepo,
+      snapshot.gitStatusByCwd,
+      filterText,
     ],
-    [visibleDraftSession, grouped, showArchived, archivedSessions],
   );
-  const primaryFocusId =
-    (effectiveCursorId && orderedIds.includes(effectiveCursorId)
-      ? effectiveCursorId
-      : null) ??
-    snapshot.activeSessionId ??
-    visibleDraftSession?.id ??
-    orderedIds[0] ??
-    null;
+
+  const projectTreeRef = useRef(projectTree);
+  projectTreeRef.current = projectTree;
+
+  const getWorkspaceSessionExpandIds = useCallback(
+    (ws: WorkspaceTreeNode): string[] => {
+      if (!ws.isThreeLevel) return [ws.nodeId];
+      const mainWt = ws.worktrees.find((wt) => wt.worktree.isMain);
+      return mainWt ? [ws.nodeId, mainWt.nodeId] : [ws.nodeId];
+    },
+    [],
+  );
+
+  const draftId = visibleDraftSession?.id;
+  const draftHostId = visibleDraftSession?.hostId;
+  const draftProject = visibleDraftSession?.project;
+  const draftCwd = visibleDraftSession?.cwd;
+  const draftGitMode = visibleDraftSession?.draftGit?.mode;
+  const draftWorktreePath = visibleDraftSession?.draftGit?.worktreePath;
+
+  useEffect(() => {
+    if (groupBy !== "project" || !draftId) return;
+    const toExpand: string[] = [];
+    for (const ws of projectTreeRef.current) {
+      if (
+        ws.flatDraft?.id === draftId ||
+        ws.pendingWorktreeDraft?.id === draftId
+      ) {
+        toExpand.push(ws.nodeId);
+        break;
+      }
+      const ownerWt = ws.worktrees.find((wt) => wt.draft?.id === draftId);
+      if (ownerWt) {
+        toExpand.push(ws.nodeId, ownerWt.nodeId);
+        break;
+      }
+    }
+    if (toExpand.length > 0) {
+      expandNodeIds(toExpand);
+    }
+  }, [
+    groupBy,
+    draftId,
+    draftHostId,
+    draftProject,
+    draftCwd,
+    draftGitMode,
+    draftWorktreePath,
+    expandNodeIds,
+  ]);
+
+  const visibleTreeNodes = useMemo((): VisibleTreeNode[] => {
+    if (groupBy !== "project") return [];
+    const nodes: VisibleTreeNode[] = [];
+    for (const ws of projectTree) {
+      const wsCollapsed = collapsedNodes.has(ws.nodeId);
+      const wsChildrenIds: string[] = [];
+      if (ws.isThreeLevel) {
+        for (const wt of ws.worktrees) wsChildrenIds.push(wt.nodeId);
+        if (ws.pendingWorktreeDraft) wsChildrenIds.push(ws.pendingWorktreeDraft.id);
+      } else {
+        if (ws.pendingWorktreeDraft) wsChildrenIds.push(ws.pendingWorktreeDraft.id);
+        if (ws.flatDraft) wsChildrenIds.push(ws.flatDraft.id);
+        for (const s of ws.flatSessions) wsChildrenIds.push(s.id);
+      }
+      nodes.push({
+        kind: "workspace",
+        id: ws.nodeId,
+        parentId: null,
+        firstChildId: !wsCollapsed ? (wsChildrenIds[0] ?? null) : null,
+        isCollapsed: wsCollapsed,
+        hasChildren: wsChildrenIds.length > 0,
+        hostId: ws.hostId,
+        hostName: ws.hostName,
+        isLocalHost: ws.isLocalHost,
+        hostOffline: ws.hostOffline,
+        project: ws.project,
+        cwd: ws.cwd,
+        isGitRepo: ws.isGitRepo,
+      });
+
+      if (wsCollapsed) continue;
+
+      if (ws.isThreeLevel) {
+        for (const wt of ws.worktrees) {
+          const wtCollapsed = collapsedNodes.has(wt.nodeId);
+          const wtChildrenIds: string[] = [];
+          if (wt.draft) wtChildrenIds.push(wt.draft.id);
+          for (const s of wt.sessions) wtChildrenIds.push(s.id);
+          nodes.push({
+            kind: "worktree",
+            id: wt.nodeId,
+            parentId: ws.nodeId,
+            firstChildId: !wtCollapsed ? (wtChildrenIds[0] ?? null) : null,
+            isCollapsed: wtCollapsed,
+            hasChildren: wtChildrenIds.length > 0,
+            hostId: ws.hostId,
+            hostName: ws.hostName,
+            isLocalHost: ws.isLocalHost,
+            hostOffline: ws.hostOffline,
+            project: ws.project,
+            repoCwd: ws.cwd,
+            isGitRepo: ws.isGitRepo,
+            worktree: wt.worktree,
+          });
+          if (wtCollapsed) continue;
+          if (wt.draft) {
+            nodes.push({
+              kind: "session",
+              id: wt.draft.id,
+              parentId: wt.nodeId,
+              isDraft: true,
+              session: wt.draft,
+              hostId: ws.hostId,
+              hostName: ws.hostName,
+              isLocalHost: ws.isLocalHost,
+              hostOffline: ws.hostOffline,
+              project: ws.project,
+              repoCwd: ws.cwd,
+              isGitRepo: ws.isGitRepo,
+              worktree: wt.worktree,
+            });
+          }
+          for (const s of wt.sessions) {
+            nodes.push({
+              kind: "session",
+              id: s.id,
+              parentId: wt.nodeId,
+              isDraft: false,
+              session: s,
+              hostId: ws.hostId,
+              hostName: ws.hostName,
+              isLocalHost: ws.isLocalHost,
+              hostOffline: ws.hostOffline,
+              project: ws.project,
+              repoCwd: ws.cwd,
+              isGitRepo: ws.isGitRepo,
+              worktree: wt.worktree,
+            });
+          }
+        }
+        if (ws.pendingWorktreeDraft) {
+          nodes.push({
+            kind: "session",
+            id: ws.pendingWorktreeDraft.id,
+            parentId: ws.nodeId,
+            isDraft: true,
+            session: ws.pendingWorktreeDraft,
+            hostId: ws.hostId,
+            hostName: ws.hostName,
+            isLocalHost: ws.isLocalHost,
+            hostOffline: ws.hostOffline,
+            project: ws.project,
+            repoCwd: ws.cwd,
+            isGitRepo: ws.isGitRepo,
+          });
+        }
+      } else {
+        if (ws.pendingWorktreeDraft) {
+          nodes.push({
+            kind: "session",
+            id: ws.pendingWorktreeDraft.id,
+            parentId: ws.nodeId,
+            isDraft: true,
+            session: ws.pendingWorktreeDraft,
+            hostId: ws.hostId,
+            hostName: ws.hostName,
+            isLocalHost: ws.isLocalHost,
+            hostOffline: ws.hostOffline,
+            project: ws.project,
+            repoCwd: ws.cwd,
+            isGitRepo: ws.isGitRepo,
+          });
+        }
+        if (ws.flatDraft) {
+          nodes.push({
+            kind: "session",
+            id: ws.flatDraft.id,
+            parentId: ws.nodeId,
+            isDraft: true,
+            session: ws.flatDraft,
+            hostId: ws.hostId,
+            hostName: ws.hostName,
+            isLocalHost: ws.isLocalHost,
+            hostOffline: ws.hostOffline,
+            project: ws.project,
+            repoCwd: ws.cwd,
+            isGitRepo: ws.isGitRepo,
+          });
+        }
+        for (const s of ws.flatSessions) {
+          nodes.push({
+            kind: "session",
+            id: s.id,
+            parentId: ws.nodeId,
+            isDraft: false,
+            session: s,
+            hostId: ws.hostId,
+            hostName: ws.hostName,
+            isLocalHost: ws.isLocalHost,
+            hostOffline: ws.hostOffline,
+            project: ws.project,
+            repoCwd: ws.cwd,
+            isGitRepo: ws.isGitRepo,
+          });
+        }
+      }
+    }
+    return nodes;
+  }, [groupBy, projectTree, collapsedNodes]);
+
+  const orderedIds = useMemo(
+    () =>
+      groupBy === "status"
+        ? statusGroups.flatMap((g) => g.items.map((s) => s.id))
+        : visibleTreeNodes
+            .filter((n) => n.kind === "session")
+            .map((n) => n.id),
+    [groupBy, statusGroups, visibleTreeNodes],
+  );
+
+  const activeTreeFocusId = useMemo(() => {
+    if (groupBy !== "project") return null;
+    if (
+      focusedTreeNodeId &&
+      visibleTreeNodes.some((n) => n.id === focusedTreeNodeId)
+    ) {
+      return focusedTreeNodeId;
+    }
+    if (
+      effectiveCursorId &&
+      visibleTreeNodes.some((n) => n.id === effectiveCursorId)
+    ) {
+      return effectiveCursorId;
+    }
+    return null;
+  }, [groupBy, focusedTreeNodeId, effectiveCursorId, visibleTreeNodes]);
+
+  const primaryFocusId = useMemo(() => {
+    if (groupBy === "project") {
+      return (
+        activeTreeFocusId ??
+        (snapshot.activeSessionId &&
+        visibleTreeNodes.some((n) => n.id === snapshot.activeSessionId)
+          ? snapshot.activeSessionId
+          : null) ??
+        (visibleDraftSession &&
+        visibleTreeNodes.some((n) => n.id === visibleDraftSession.id)
+          ? visibleDraftSession.id
+          : null) ??
+        visibleTreeNodes[0]?.id ??
+        null
+      );
+    }
+    return (
+      (effectiveCursorId && orderedIds.includes(effectiveCursorId)
+        ? effectiveCursorId
+        : null) ??
+      snapshot.activeSessionId ??
+      visibleDraftSession?.id ??
+      orderedIds[0] ??
+      null
+    );
+  }, [
+    groupBy,
+    activeTreeFocusId,
+    effectiveCursorId,
+    orderedIds,
+    snapshot.activeSessionId,
+    visibleDraftSession,
+    visibleTreeNodes,
+  ]);
 
   useEffect(() => {
     if (snapshot.activeSessionId === null && visibleDraftSession) {
       setCursor(visibleDraftSession.id);
+      setFocusedTreeNodeId(visibleDraftSession.id);
     }
   }, [snapshot.activeSessionId, visibleDraftSession?.id, setCursor]);
 
+  const focusTreeNodeById = useCallback(
+    (nodeId: string) => {
+      const node = visibleTreeNodes.find((n) => n.id === nodeId);
+      setFocusedTreeNodeId(nodeId);
+      if (node?.kind === "session") {
+        setCursor(node.id);
+      }
+      const selector =
+        node?.kind === "session"
+          ? `[data-session-id="${CSS.escape(nodeId)}"]`
+          : `[data-tree-node-id="${CSS.escape(nodeId)}"]`;
+      const el = listRef.current?.querySelector<HTMLElement>(selector);
+      el?.focus();
+      el?.scrollIntoView({ block: "nearest" });
+    },
+    [visibleTreeNodes, setCursor],
+  );
+
   const moveCursor = useCallback(
     (currentId: string, delta: 1 | -1) => {
+      if (groupBy === "project") {
+        if (visibleTreeNodes.length === 0) return;
+        const idx = visibleTreeNodes.findIndex((n) => n.id === currentId);
+        const nextNode =
+          visibleTreeNodes[
+            idx === -1
+              ? 0
+              : (idx + delta + visibleTreeNodes.length) %
+                visibleTreeNodes.length
+          ];
+        if (!nextNode) return;
+        focusTreeNodeById(nextNode.id);
+        return;
+      }
       if (orderedIds.length === 0) return;
       const idx = orderedIds.indexOf(currentId);
       const nextId =
@@ -364,7 +1894,7 @@ export function Sidebar({
         )
         ?.focus();
     },
-    [orderedIds, setCursor],
+    [groupBy, visibleTreeNodes, orderedIds, setCursor, focusTreeNodeById],
   );
 
   const runArchive = useCallback(
@@ -387,55 +1917,230 @@ export function Sidebar({
         setArchiveConfirm(s);
         return;
       }
-      if (res.ok)
-        setUndoToast({
-          id: res.undoId ?? `${s.id}-${Date.now()}`,
-          sessionId: s.id,
-          title: s.title,
-        });
+      if (res.ok) setWorkspaceToast(null);
     },
     [bridge],
   );
 
   const restoreSession = useCallback(
     (sid: string) => {
-      setUndoToast((c) => (c?.sessionId === sid ? null : c));
       void bridge.restoreSession(sid);
     },
     [bridge],
   );
 
+  const openWorkspaceGroupMenu = useCallback(
+    (ws: WorkspaceTreeNode, x: number, y: number) => {
+      dismissPeek();
+      setContextMenu(null);
+      setWorktreeMenu(null);
+      const host = snapshot.hosts.find((h) => h.id === ws.hostId);
+      const entry = resolveHostWorkspaceEntry(host, {
+        workspaceId: ws.workspaceId,
+        cwd: ws.cwd,
+        project: ws.project,
+      });
+      setGroupMenu({
+        groupKey: ws.key,
+        hostId: ws.hostId,
+        hostName: host?.name ?? ws.hostName,
+        project: entry?.project ?? ws.project,
+        workspaceId: entry?.id ?? ws.workspaceId,
+        cwd: entry?.cwd ?? ws.cwd,
+        pathMissing: host?.status === "online" && entry?.pathExists === false,
+        isGitRepo: ws.isGitRepo,
+        isLocal: Boolean(host?.isLocal ?? ws.isLocalHost),
+        hostOffline: host?.status === "offline" || ws.hostOffline,
+        x,
+        y,
+      });
+    },
+    [dismissPeek, snapshot.hosts],
+  );
+
+  const openWorktreeRowMenu = useCallback(
+    (ws: WorkspaceTreeNode, wt: WorktreeTreeNode, x: number, y: number) => {
+      dismissPeek();
+      setContextMenu(null);
+      setGroupMenu(null);
+      const host = snapshot.hosts.find((h) => h.id === ws.hostId);
+      const bucket =
+        findWorktreeBucketForWorkspace(
+          snapshot.worktreesByRepo,
+          ws.hostId,
+          ws.cwd,
+        ) ??
+        Object.entries(snapshot.worktreesByRepo).find(
+          ([k, b]) =>
+            k.startsWith(`${ws.hostId}::`) &&
+            b.worktrees.some((w) => sameWorkspacePath(w.path, wt.worktree.path)),
+        )?.[1];
+      setWorktreeMenu({
+        nodeId: wt.nodeId,
+        hostId: ws.hostId,
+        hostName: host?.name ?? ws.hostName,
+        isLocal: Boolean(host?.isLocal ?? ws.isLocalHost),
+        hostOffline: host?.status === "offline" || ws.hostOffline,
+        repoName: ws.project,
+        repoRoot: ws.cwd || bucket?.repoRoot || wt.worktree.path,
+        worktree: wt.worktree,
+        busyCount: wt.busyCount,
+        x,
+        y,
+      });
+    },
+    [dismissPeek, snapshot.hosts, snapshot.worktreesByRepo],
+  );
+
+  const handleRequestRemoveWorkspace = useCallback(
+    async (menu: WorkspaceGroupMenuState) => {
+      if (!menu.workspaceId || menu.hostOffline) return;
+      const stats = computeWorkspaceSessionStats(
+        snapshot.sessions,
+        snapshot.draftSession,
+        menu.hostId,
+        {
+          workspaceId: menu.workspaceId,
+          cwd: menu.cwd,
+          project: menu.project,
+        },
+      );
+      if (stats.busySessions.length > 0) {
+        setWorkspaceRemoveModal({
+          kind: "blocked",
+          hostId: menu.hostId,
+          hostName: menu.hostName,
+          project: menu.project,
+          cwd: menu.cwd,
+          busyCount: stats.busySessions.length,
+          firstBusySession: stats.busySessions[0],
+        });
+        return;
+      }
+      if (stats.activeIdleSessions.length > 0) {
+        setWorkspaceRemoveModal({
+          kind: "confirm",
+          hostId: menu.hostId,
+          hostName: menu.hostName,
+          workspaceId: menu.workspaceId,
+          project: menu.project,
+          cwd: menu.cwd,
+          activeIdleCount: stats.activeIdleSessions.length,
+        });
+        return;
+      }
+      const res = await bridge.deleteWorkspace(menu.hostId, menu.workspaceId);
+      onDismissUndoArchive?.();
+      if (!res.ok) {
+        setWorkspaceToast({
+          id: `${menu.workspaceId}-${Date.now()}`,
+          hostId: menu.hostId,
+          project: menu.project,
+          error: res.error || `从列表移除「${menu.project}」失败`,
+        });
+        return;
+      }
+      setWorkspaceToast({
+        id: `${menu.workspaceId}-${Date.now()}`,
+        hostId: menu.hostId,
+        project: menu.project,
+        ...(menu.cwd && !menu.pathMissing ? { cwd: menu.cwd } : {}),
+      });
+    },
+    [bridge, onDismissUndoArchive, snapshot.sessions, snapshot.draftSession],
+  );
+
+  const handleConfirmRemoveWorkspace = useCallback(
+    async (target: Extract<WorkspaceRemoveModalState, { kind: "confirm" }>) => {
+      const res = await bridge.deleteWorkspace(
+        target.hostId,
+        target.workspaceId,
+        { archiveActiveSessions: true },
+      );
+      setWorkspaceRemoveModal(null);
+      if (!res.ok) {
+        onDismissUndoArchive?.();
+        setWorkspaceToast({
+          id: `${target.workspaceId}-${Date.now()}`,
+          hostId: target.hostId,
+          project: target.project,
+          error: res.error || `从列表移除「${target.project}」失败`,
+        });
+      }
+    },
+    [bridge, onDismissUndoArchive],
+  );
+
+  const handleUndoWorkspaceRemove = useCallback(
+    (item: WorkspaceUndoToastState) => {
+      setWorkspaceToast((cur) => (cur?.id === item.id ? null : cur));
+      if (!item.cwd) return;
+      void bridge.createWorkspace(item.hostId, item.cwd);
+    },
+    [bridge],
+  );
+
+  const handleManageWorkspaces = useCallback(() => {
+    onOpenSettings("workspaces");
+  }, [onOpenSettings]);
+
   const sidebarCmdRef = useRef({
     snapshot,
+    groupBy,
     visibleDraftSession,
+    projectTree,
     orderedIds,
+    visibleTreeNodes,
+    activeTreeFocusId,
     effectiveCursorId,
     renamingId,
     moveCursor,
     setCursor,
+    focusTreeNodeById,
+    toggleNodeCollapsed,
+    setNodeCollapsed,
+    expandNodeIds,
+    getWorkspaceSessionExpandIds,
     onSelectSession,
+    onCreateSession,
+    createSessionInWorktree,
+    onOpenCreateWorktree,
     onFocusComposer,
     onSelectTab,
     runArchive,
     restoreSession,
     onPinToggle,
     bridge,
+    offlineHosts,
   });
   sidebarCmdRef.current = {
     snapshot,
+    groupBy,
     visibleDraftSession,
+    projectTree,
     orderedIds,
+    visibleTreeNodes,
+    activeTreeFocusId,
     effectiveCursorId,
     renamingId,
     moveCursor,
     setCursor,
+    focusTreeNodeById,
+    toggleNodeCollapsed,
+    setNodeCollapsed,
+    expandNodeIds,
+    getWorkspaceSessionExpandIds,
     onSelectSession,
+    onCreateSession,
+    createSessionInWorktree,
+    onOpenCreateWorktree,
     onFocusComposer,
     onSelectTab,
     runArchive,
     restoreSession,
     onPinToggle,
     bridge,
+    offlineHosts,
   };
 
   useEffect(() => {
@@ -450,9 +2155,41 @@ export function Sidebar({
       return null;
     };
 
+    const getFocusedTreeHeaderId = (): string | null => {
+      const activeEl = document.activeElement;
+      if (
+        activeEl instanceof HTMLElement &&
+        activeEl.matches("[data-tree-node-id]")
+      ) {
+        return activeEl.dataset.treeNodeId ?? null;
+      }
+      return null;
+    };
+
     const isSessionRowFocused = (): boolean => getFocusedSessionId() !== null;
+    const isTreeHeaderFocused = (): boolean =>
+      sidebarCmdRef.current.groupBy === "project" &&
+      getFocusedTreeHeaderId() !== null;
+
+    const resolveFocusedTreeNode = (): VisibleTreeNode | null => {
+      const s = sidebarCmdRef.current;
+      if (s.groupBy !== "project") return null;
+      const focusedId =
+        getFocusedTreeHeaderId() ??
+        getFocusedSessionId() ??
+        s.activeTreeFocusId ??
+        s.effectiveCursorId ??
+        s.snapshot.activeSessionId ??
+        s.visibleDraftSession?.id ??
+        s.visibleTreeNodes[0]?.id ??
+        null;
+      if (!focusedId) return null;
+      return s.visibleTreeNodes.find((n) => n.id === focusedId) ?? null;
+    };
 
     const resolveTargetSession = (): SessionItem | null => {
+      // Never run session-level shortcuts when a Workspace/Worktree header is focused
+      if (isTreeHeaderFocused()) return null;
       const s = sidebarCmdRef.current;
       const id =
         getFocusedSessionId() ??
@@ -467,6 +2204,128 @@ export function Sidebar({
       )
         return null;
       return s.snapshot.sessions.find((item) => item.id === id) ?? null;
+    };
+
+    const resolveNewSessionContext = (): {
+      hostId: string;
+      project: string;
+      expandIds: string[];
+      draftGit?: DraftGitConfig;
+    } | null => {
+      const s = sidebarCmdRef.current;
+      if (s.groupBy === "project") {
+        const node = resolveFocusedTreeNode();
+        if (!node || node.hostOffline) return null;
+        if (node.kind === "worktree") {
+          return {
+            hostId: node.hostId,
+            project: node.project,
+            expandIds: [node.parentId, node.id],
+            draftGit: node.worktree.isMain
+              ? { mode: "local" }
+              : {
+                  mode: "existing-worktree",
+                  worktreePath: node.worktree.path,
+                  worktreeBranch: node.worktree.branch || undefined,
+                  isManagedWorktree: node.worktree.isManaged,
+                },
+          };
+        }
+        if (node.kind === "session" && node.worktree) {
+          const parentWtId = node.parentId;
+          const parentWtNode = parentWtId
+            ? s.visibleTreeNodes.find((n) => n.id === parentWtId)
+            : null;
+          const expandIds = [
+            ...(parentWtNode?.parentId ? [parentWtNode.parentId] : []),
+            ...(parentWtId ? [parentWtId] : []),
+          ];
+          return {
+            hostId: node.hostId,
+            project: node.project,
+            expandIds,
+            draftGit: node.worktree.isMain
+              ? { mode: "local" }
+              : {
+                  mode: "existing-worktree",
+                  worktreePath: node.worktree.path,
+                  worktreeBranch: node.worktree.branch || undefined,
+                  isManagedWorktree: node.worktree.isManaged,
+                },
+          };
+        }
+        if (node.kind === "workspace") {
+          const ws = s.projectTree.find((item) => item.nodeId === node.id);
+          return {
+            hostId: node.hostId,
+            project: node.project,
+            expandIds: ws ? s.getWorkspaceSessionExpandIds(ws) : [node.id],
+          };
+        }
+        return {
+          hostId: node.hostId,
+          project: node.project,
+          expandIds: node.parentId ? [node.parentId] : [],
+        };
+      }
+      const target = resolveTargetSession();
+      if (!target || s.offlineHosts.has(target.hostId)) return null;
+      if (target.isWorktree && target.cwd) {
+        return {
+          hostId: target.hostId,
+          project: target.project,
+          expandIds: [],
+          draftGit: {
+            mode: "existing-worktree",
+            worktreePath: target.cwd,
+            worktreeBranch: target.branch || undefined,
+            isManagedWorktree: target.isManagedWorktree,
+          },
+        };
+      }
+      return {
+        hostId: target.hostId,
+        project: target.project,
+        expandIds: [],
+      };
+    };
+
+    const resolveNewWorktreeTarget = (): OpenCreateWorktreeTarget | null => {
+      const s = sidebarCmdRef.current;
+      if (!s.onOpenCreateWorktree) return null;
+      if (s.groupBy === "project") {
+        const node = resolveFocusedTreeNode();
+        if (!node || node.hostOffline || !node.isGitRepo) return null;
+        const repoCwd = node.kind === "workspace" ? node.cwd : node.repoCwd;
+        if (!repoCwd) return null;
+        return {
+          hostId: node.hostId,
+          hostName: node.hostName,
+          isLocalHost: node.isLocalHost,
+          repoName: node.project,
+          repoCwd,
+        };
+      }
+      const target = resolveTargetSession();
+      if (!target || s.offlineHosts.has(target.hostId)) return null;
+      const repoCwd = target.isWorktree
+        ? (target.mainRepoRoot ?? target.repoRoot ?? target.cwd)
+        : target.cwd;
+      if (!repoCwd) return null;
+      const host = s.snapshot.hosts.find((h) => h.id === target.hostId);
+      const gitStatus =
+        s.snapshot.gitStatusByCwd[workspaceGitKey(target.hostId, repoCwd)];
+      const isGitRepo = Boolean(
+        gitStatus?.isGitRepo || target.branch || target.isWorktree,
+      );
+      if (!isGitRepo) return null;
+      return {
+        hostId: target.hostId,
+        hostName: host?.name ?? target.hostName,
+        isLocalHost: host ? Boolean(host.isLocal) : !target.isRemote,
+        repoName: target.project,
+        repoCwd,
+      };
     };
 
     const canRunRowAction = (ctx: {
@@ -495,22 +2354,33 @@ export function Sidebar({
       },
       {
         id: "sidebar.cursor-down",
-        title: "下一个会话",
+        title: "下一个项目或会话",
         category: "导航",
         defaultBindings: ["j", "arrowdown"],
         regions: ["sidebar"],
         paletteHidden: true,
         allowRepeat: true,
-        when: (ctx) =>
-          canRunRowAction(ctx) && sidebarCmdRef.current.orderedIds.length > 0,
+        when: (ctx) => {
+          if (!canRunRowAction(ctx)) return false;
+          const s = sidebarCmdRef.current;
+          return s.groupBy === "project"
+            ? s.visibleTreeNodes.length > 0
+            : s.orderedIds.length > 0;
+        },
         run: () => {
           const s = sidebarCmdRef.current;
           const curId =
-            getFocusedSessionId() ??
+            (s.groupBy === "project"
+              ? getFocusedTreeHeaderId() ??
+                getFocusedSessionId() ??
+                s.activeTreeFocusId
+              : getFocusedSessionId()) ??
             s.effectiveCursorId ??
             s.snapshot.activeSessionId ??
             s.visibleDraftSession?.id ??
-            s.orderedIds[0];
+            (s.groupBy === "project"
+              ? s.visibleTreeNodes[0]?.id
+              : s.orderedIds[0]);
           if (!curId) return;
           dismissPeek();
           s.moveCursor(curId, 1);
@@ -518,38 +2388,122 @@ export function Sidebar({
       },
       {
         id: "sidebar.cursor-up",
-        title: "上一个会话",
+        title: "上一个项目或会话",
         category: "导航",
         defaultBindings: ["k", "arrowup"],
         regions: ["sidebar"],
         paletteHidden: true,
         allowRepeat: true,
-        when: (ctx) =>
-          canRunRowAction(ctx) && sidebarCmdRef.current.orderedIds.length > 0,
+        when: (ctx) => {
+          if (!canRunRowAction(ctx)) return false;
+          const s = sidebarCmdRef.current;
+          return s.groupBy === "project"
+            ? s.visibleTreeNodes.length > 0
+            : s.orderedIds.length > 0;
+        },
         run: () => {
           const s = sidebarCmdRef.current;
           const curId =
-            getFocusedSessionId() ??
+            (s.groupBy === "project"
+              ? getFocusedTreeHeaderId() ??
+                getFocusedSessionId() ??
+                s.activeTreeFocusId
+              : getFocusedSessionId()) ??
             s.effectiveCursorId ??
             s.snapshot.activeSessionId ??
             s.visibleDraftSession?.id ??
-            s.orderedIds[0];
+            (s.groupBy === "project"
+              ? s.visibleTreeNodes[0]?.id
+              : s.orderedIds[0]);
           if (!curId) return;
           dismissPeek();
           s.moveCursor(curId, -1);
         },
       },
       {
+        id: "sidebar.tree-right",
+        title: "展开节点或进入子项",
+        category: "导航",
+        defaultBindings: ["arrowright"],
+        regions: ["sidebar"],
+        paletteHidden: true,
+        allowRepeat: false,
+        when: (ctx) =>
+          canRunRowAction(ctx) &&
+          sidebarCmdRef.current.groupBy === "project" &&
+          Boolean(resolveFocusedTreeNode()),
+        run: () => {
+          const s = sidebarCmdRef.current;
+          const node = resolveFocusedTreeNode();
+          if (!node) return;
+          if (node.kind === "workspace" || node.kind === "worktree") {
+            if (node.isCollapsed) {
+              if (node.kind === "workspace" || node.hasChildren) {
+                s.setNodeCollapsed(node.id, false);
+              }
+            } else if (node.firstChildId) {
+              dismissPeek();
+              s.focusTreeNodeById(node.firstChildId);
+            }
+          }
+        },
+      },
+      {
+        id: "sidebar.tree-left",
+        title: "折叠节点或返回父级",
+        category: "导航",
+        defaultBindings: ["arrowleft"],
+        regions: ["sidebar"],
+        paletteHidden: true,
+        allowRepeat: false,
+        when: (ctx) =>
+          canRunRowAction(ctx) &&
+          sidebarCmdRef.current.groupBy === "project" &&
+          Boolean(resolveFocusedTreeNode()),
+        run: () => {
+          const s = sidebarCmdRef.current;
+          const node = resolveFocusedTreeNode();
+          if (!node) return;
+          if (
+            (node.kind === "workspace" ||
+              (node.kind === "worktree" && node.hasChildren)) &&
+            !node.isCollapsed
+          ) {
+            dismissPeek();
+            s.setNodeCollapsed(node.id, true);
+            return;
+          }
+          if (node.parentId) {
+            dismissPeek();
+            s.focusTreeNodeById(node.parentId);
+          }
+        },
+      },
+      {
         id: "sidebar.open-session",
-        title: "打开焦点会话",
+        title: "打开焦点会话或切换节点折叠",
         category: "会话",
         defaultBindings: ["enter"],
         regions: ["sidebar"],
         paletteHidden: true,
         allowRepeat: false,
-        when: (ctx) => canRunRowAction(ctx) && isSessionRowFocused(),
+        when: (ctx) =>
+          canRunRowAction(ctx) &&
+          (isSessionRowFocused() || isTreeHeaderFocused()),
         run: () => {
           const s = sidebarCmdRef.current;
+          if (isTreeHeaderFocused()) {
+            const node = resolveFocusedTreeNode();
+            if (
+              node &&
+              (node.kind === "workspace" ||
+                (node.kind === "worktree" && node.hasChildren))
+            ) {
+              dismissPeek();
+              s.toggleNodeCollapsed(node.id);
+            }
+            return;
+          }
           const focusedId = getFocusedSessionId();
           if (
             focusedId &&
@@ -571,7 +2525,7 @@ export function Sidebar({
       },
       {
         id: "sidebar.peek",
-        title: "预览焦点会话 (Peek)",
+        title: "预览焦点会话 (Peek) 或切换折叠",
         category: "会话",
         defaultBindings: ["space"],
         regions: ["sidebar"],
@@ -579,9 +2533,22 @@ export function Sidebar({
         allowRepeat: false,
         when: (ctx) =>
           canRunRowAction(ctx) &&
-          isSessionRowFocused() &&
-          Boolean(resolveTargetSession()),
+          ((isSessionRowFocused() && Boolean(resolveTargetSession())) ||
+            isTreeHeaderFocused()),
         run: () => {
+          const s = sidebarCmdRef.current;
+          if (isTreeHeaderFocused()) {
+            const node = resolveFocusedTreeNode();
+            if (
+              node &&
+              (node.kind === "workspace" ||
+                (node.kind === "worktree" && node.hasChildren))
+            ) {
+              dismissPeek();
+              s.toggleNodeCollapsed(node.id);
+            }
+            return;
+          }
           const target = resolveTargetSession();
           if (!target) return;
           const now = Date.now();
@@ -632,6 +2599,52 @@ export function Sidebar({
         },
       },
       {
+        id: "sidebar.new-session",
+        title: "在当前焦点环境新建会话",
+        category: "会话",
+        defaultBindings: ["n"],
+        regions: ["sidebar"],
+        paletteHidden: true,
+        allowRepeat: false,
+        when: (ctx) =>
+          canRunRowAction(ctx) && Boolean(resolveNewSessionContext()),
+        run: () => {
+          const target = resolveNewSessionContext();
+          if (!target) return;
+          const s = sidebarCmdRef.current;
+          dismissPeek();
+          if (target.expandIds.length > 0) {
+            s.expandNodeIds(target.expandIds);
+          }
+          if (target.draftGit) {
+            s.createSessionInWorktree(
+              target.hostId,
+              target.project,
+              target.draftGit,
+            );
+          } else {
+            s.onCreateSession(target.hostId, target.project);
+          }
+        },
+      },
+      {
+        id: "sidebar.new-worktree",
+        title: "在当前工作区新建 Worktree",
+        category: "会话",
+        defaultBindings: ["w"],
+        regions: ["sidebar"],
+        paletteHidden: true,
+        allowRepeat: false,
+        when: (ctx) =>
+          canRunRowAction(ctx) && Boolean(resolveNewWorktreeTarget()),
+        run: () => {
+          const target = resolveNewWorktreeTarget();
+          if (!target) return;
+          dismissPeek();
+          sidebarCmdRef.current.onOpenCreateWorktree?.(target);
+        },
+      },
+      {
         id: "sidebar.archive",
         title: "归档 / 恢复焦点会话",
         category: "会话",
@@ -656,10 +2669,14 @@ export function Sidebar({
         regions: ["sidebar"],
         paletteHidden: true,
         allowRepeat: false,
-        when: (ctx) => canRunRowAction(ctx) && Boolean(resolveTargetSession()),
+        when: (ctx) => {
+          if (!canRunRowAction(ctx)) return false;
+          const target = resolveTargetSession();
+          return Boolean(target && !target.archived);
+        },
         run: () => {
           const target = resolveTargetSession();
-          if (!target) return;
+          if (!target || target.archived) return;
           sidebarCmdRef.current.onPinToggle(target.id);
         },
       },
@@ -671,10 +2688,14 @@ export function Sidebar({
         regions: ["sidebar"],
         paletteHidden: true,
         allowRepeat: false,
-        when: (ctx) => canRunRowAction(ctx) && Boolean(resolveTargetSession()),
+        when: (ctx) => {
+          if (!canRunRowAction(ctx)) return false;
+          const target = resolveTargetSession();
+          return Boolean(target && !target.archived);
+        },
         run: () => {
           const target = resolveTargetSession();
-          if (!target) return;
+          if (!target || target.archived) return;
           const s = sidebarCmdRef.current;
           if (
             hasCompletedTurn(target, s.snapshot.messagesBySession[target.id])
@@ -691,10 +2712,14 @@ export function Sidebar({
         regions: ["sidebar"],
         paletteHidden: true,
         allowRepeat: false,
-        when: (ctx) => canRunRowAction(ctx) && Boolean(resolveTargetSession()),
+        when: (ctx) => {
+          if (!canRunRowAction(ctx)) return false;
+          const target = resolveTargetSession();
+          return Boolean(target && !target.archived);
+        },
         run: () => {
           const target = resolveTargetSession();
-          if (!target) return;
+          if (!target || target.archived) return;
           dismissPeek();
           setRenamingId(target.id);
         },
@@ -710,6 +2735,13 @@ export function Sidebar({
   const settingsKey =
     getCommandPrimaryBinding(kb.commands, "app.settings", kb.isMac, "mod+,") ??
     "";
+  const archiveKey =
+    getCommandPrimaryBinding(
+      kb.commands,
+      "view.archive",
+      kb.isMac,
+      "mod+shift+h",
+    ) ?? "";
   const handleClearFilterAndScope = () => {
     setFilterText("");
     setFilterOpen(false);
@@ -722,7 +2754,10 @@ export function Sidebar({
       visibleHosts.find((h) => h.status === "online") ??
       visibleHosts[0];
     if (!target) return;
-    if (target.projects[0]) onCreateSession(target.id, target.projects[0]);
+    const defaultProj = target.workspaceEntries
+      ? filterMainWorkspaceEntries(target, snapshot.worktreesByRepo)[0]?.project
+      : target.projects[0];
+    if (defaultProj) onCreateSession(target.id, defaultProj);
     else if (onPickProjectFolder) onPickProjectFolder(target.id);
     else void bridge.createWorkspace(target.id);
   };
@@ -767,71 +2802,134 @@ export function Sidebar({
     onEnd: () => {},
   };
 
-  const renderRow = (s: SessionItem, allowDrag: boolean) => (
-    <SidebarRow
-      key={s.id}
-      session={s}
-      active={s.id === snapshot.activeSessionId}
-      isCursor={effectiveCursorId === s.id}
-      isPrimaryFocus={primaryFocusId === s.id}
-      isPeeking={peek?.session.id === s.id}
-      groupBy={groupBy}
-      isRenaming={renamingId === s.id}
-      draggable={allowDrag}
-      isDragOver={allowDrag && dragOverId === s.id}
-      onSelect={(id) => {
-        setCursor(id);
-        onSelectSession(id);
-      }}
-      onFocusRow={setCursor}
-      onMoveCursor={(d) => moveCursor(s.id, d)}
-      onRequestArchive={(item) => void runArchive(item)}
-      onRestore={(item) => restoreSession(item.id)}
-      onPinToggle={onPinToggle}
-      onFork={(item) => {
-        if (hasCompletedTurn(item, snapshot.messagesBySession[item.id]))
-          void bridge.forkSession(item.id);
-      }}
-      onStartRename={(id) => {
-        dismissPeek();
-        setRenamingId(id);
-      }}
-      onCommitRename={(id, title) => {
-        setRenamingId(null);
-        void bridge.renameSession(id, title);
-      }}
-      onCancelRename={() => setRenamingId(null)}
-      onOpenContextMenu={(item, x, y) => {
-        dismissPeek();
-        setContextMenu({
-          session: item,
-          x,
-          y,
-          hasCompletedTurn: hasCompletedTurn(
-            item,
-            snapshot.messagesBySession[item.id],
-          ),
-        });
-      }}
-      onShowPeek={(item, rect, source) => {
-        if (source === "hover") {
-          setPeek((c) =>
-            c && c.source === "keyboard"
-              ? c
-              : { session: item, top: rect.top, left: rect.right + 10, source },
-          );
-          return;
-        }
-        setPeek({
-          session: item,
-          top: rect.top,
-          left: rect.right + 10,
-          source,
-        });
-      }}
-      onHidePeek={(sid, onlySource) => dismissPeek(sid, onlySource)}
-      drag={allowDrag ? projectDrag : noopDrag}
-    />
+  const renderRow = (
+    s: SessionItem,
+    allowDrag: boolean,
+    inWorktreeSubnode = false,
+  ) => {
+    const isDraft = Boolean(s.isDraft);
+    const isRowCursor =
+      groupBy === "project"
+        ? activeTreeFocusId === s.id
+        : effectiveCursorId === s.id;
+
+    if (isDraft) {
+      return (
+        <SidebarRow
+          key={s.id}
+          session={s}
+          active={snapshot.activeSessionId === null}
+          isCursor={isRowCursor}
+          isPrimaryFocus={primaryFocusId === s.id}
+          isPeeking={false}
+          groupBy={groupBy}
+          inWorktreeSubnode={inWorktreeSubnode}
+          isRenaming={false}
+          draggable={false}
+          isDragOver={false}
+          onSelect={() => {
+            setFocusedTreeNodeId(s.id);
+            setCursor(s.id);
+            onSelectTab("sessions");
+            onFocusComposer?.();
+          }}
+          onFocusRow={(id) => {
+            setFocusedTreeNodeId(id);
+            setCursor(id);
+          }}
+          onRequestArchive={() => {}}
+          onRestore={() => {}}
+          onPinToggle={() => {}}
+          onStartRename={() => {}}
+          onCommitRename={() => {}}
+          onCancelRename={() => {}}
+          onOpenContextMenu={() => {}}
+          onShowPeek={() => {}}
+          onHidePeek={() => {}}
+          drag={noopDrag}
+        />
+      );
+    }
+
+    return (
+      <SidebarRow
+        key={s.id}
+        session={s}
+        active={s.id === snapshot.activeSessionId}
+        isCursor={isRowCursor}
+        isPrimaryFocus={primaryFocusId === s.id}
+        isPeeking={peek?.session.id === s.id}
+        groupBy={groupBy}
+        inWorktreeSubnode={inWorktreeSubnode}
+        isRenaming={renamingId === s.id}
+        draggable={allowDrag}
+        isDragOver={allowDrag && dragOverId === s.id}
+        onSelect={(id) => {
+          setFocusedTreeNodeId(id);
+          setCursor(id);
+          onSelectSession(id);
+        }}
+        onFocusRow={(id) => {
+          setFocusedTreeNodeId(id);
+          setCursor(id);
+        }}
+        onRequestArchive={(item) => void runArchive(item)}
+        onRestore={(item) => restoreSession(item.id)}
+        onPinToggle={onPinToggle}
+        onFork={(item) => {
+          if (hasCompletedTurn(item, snapshot.messagesBySession[item.id]))
+            void bridge.forkSession(item.id);
+        }}
+        onStartRename={(id) => {
+          dismissPeek();
+          setRenamingId(id);
+        }}
+        onCommitRename={(id, title) => {
+          setRenamingId(null);
+          void bridge.renameSession(id, title);
+        }}
+        onCancelRename={() => setRenamingId(null)}
+        onOpenContextMenu={(item, x, y) => {
+          dismissPeek();
+          setGroupMenu(null);
+          setWorktreeMenu(null);
+          setContextMenu({
+            session: item,
+            x,
+            y,
+            hasCompletedTurn: hasCompletedTurn(
+              item,
+              snapshot.messagesBySession[item.id],
+            ),
+          });
+        }}
+        onShowPeek={(item, rect, source) => {
+          if (source === "hover") {
+            setPeek((c) =>
+              c && c.source === "keyboard"
+                ? c
+                : { session: item, top: rect.top, left: rect.right + 10, source },
+            );
+            return;
+          }
+          setPeek({
+            session: item,
+            top: rect.top,
+            left: rect.right + 10,
+            source,
+          });
+        }}
+        onHidePeek={(sid, onlySource) => dismissPeek(sid, onlySource)}
+        drag={allowDrag ? projectDrag : noopDrag}
+      />
+    );
+  };
+
+  const isMainListEmpty =
+    groupBy === "status" ? statusGroups.length === 0 : projectTree.length === 0;
+  const allWorkspaceNodeIds = useMemo(
+    () => projectTree.map((ws) => ws.nodeId),
+    [projectTree],
   );
 
   return (
@@ -844,8 +2942,8 @@ export function Sidebar({
         <button
           type="button"
           role="tab"
-          aria-selected={primaryTab === "sessions"}
-          className={`sidebar-tab ${primaryTab === "sessions" ? "active" : ""}`}
+          aria-selected={!archiveViewOpen && primaryTab === "sessions"}
+          className={`sidebar-tab ${!archiveViewOpen && primaryTab === "sessions" ? "active" : ""}`}
           onClick={() => onSelectTab("sessions")}
         >
           <MessageSquare size={13} />
@@ -854,8 +2952,8 @@ export function Sidebar({
         <button
           type="button"
           role="tab"
-          aria-selected={primaryTab === "work"}
-          className={`sidebar-tab ${primaryTab === "work" ? "active" : ""}`}
+          aria-selected={!archiveViewOpen && primaryTab === "work"}
+          className={`sidebar-tab ${!archiveViewOpen && primaryTab === "work" ? "active" : ""}`}
           onClick={() => onSelectTab("work")}
         >
           <Briefcase size={13} />
@@ -869,6 +2967,7 @@ export function Sidebar({
         onCreateSession={onCreateSession}
         hiddenHostIds={snapshot.hiddenHostIds}
         onUnhideHost={(id) => void bridge.unhideHost(id)}
+        onManageWorkspaces={handleManageWorkspaces}
       />
       <div className="sidebar-controls">
         <div className="segmented-mini" role="group" aria-label="会话分组方式">
@@ -939,45 +3038,11 @@ export function Sidebar({
         onScroll={() => {
           dismissPeek();
           setContextMenu(null);
+          setGroupMenu(null);
+          setWorktreeMenu(null);
         }}
       >
-        {visibleDraftSession && (
-          <div
-            className="draft-session-section"
-            data-testid="draft-session-section"
-          >
-            <SidebarRow
-              key={visibleDraftSession.id}
-              session={visibleDraftSession}
-              active={snapshot.activeSessionId === null}
-              isCursor={effectiveCursorId === visibleDraftSession.id}
-              isPrimaryFocus={primaryFocusId === visibleDraftSession.id}
-              isPeeking={false}
-              groupBy={groupBy}
-              isRenaming={false}
-              draggable={false}
-              isDragOver={false}
-              onSelect={() => {
-                setCursor(visibleDraftSession.id);
-                onSelectTab("sessions");
-                onFocusComposer?.();
-              }}
-              onFocusRow={setCursor}
-              onMoveCursor={(d) => moveCursor(visibleDraftSession.id, d)}
-              onRequestArchive={() => {}}
-              onRestore={() => {}}
-              onPinToggle={() => {}}
-              onStartRename={() => {}}
-              onCommitRename={() => {}}
-              onCancelRename={() => {}}
-              onOpenContextMenu={() => {}}
-              onShowPeek={() => {}}
-              onHidePeek={() => {}}
-              drag={noopDrag}
-            />
-          </div>
-        )}
-        {activeSessions.length === 0 ? (
+        {isMainListEmpty ? (
           hiddenByFilterCount > 0 ? (
             <div className="sidebar-empty" data-empty-kind="filtered">
               <span className="sidebar-empty-icon" aria-hidden="true">
@@ -1009,9 +3074,9 @@ export function Sidebar({
                 <button
                   type="button"
                   className="sidebar-empty-btn"
-                  onClick={() => setArchivedOpen((v) => !v)}
+                  onClick={() => onOpenArchiveView?.()}
                 >
-                  {showArchived ? "收起已归档" : "展开已归档"}
+                  查看已归档
                 </button>
                 <button
                   type="button"
@@ -1023,7 +3088,8 @@ export function Sidebar({
                 </button>
               </div>
             </div>
-          ) : hasFilterOrScope && visibleTotalCount > 0 ? (
+          ) : hasFilterOrScope &&
+            (visibleTotalCount > 0 || registeredWorkspaceCount > 0) ? (
             <div className="sidebar-empty" data-empty-kind="filtered">
               <span className="sidebar-empty-icon" aria-hidden="true">
                 <Filter size={15} />
@@ -1056,62 +3122,409 @@ export function Sidebar({
               </button>
             </div>
           )
-        ) : (
-          grouped.map((g) => (
+        ) : groupBy === "status" ? (
+          statusGroups.map((g) => (
             <div key={g.key} className="session-group">
               <div className="session-group-head">
                 <span className="session-group-title">{g.label}</span>
                 <span className="session-group-right">
                   <span className="tnum">{g.items.length}</span>
-                  {groupBy === "project" && g.hostId && g.project && (
+                </span>
+              </div>
+              {g.items.map((s) => renderRow(s, false, false))}
+            </div>
+          ))
+        ) : (
+          projectTree.map((ws) => {
+            const isCollapsed = collapsedNodes.has(ws.nodeId);
+            const isMenuOpen = groupMenu?.groupKey === ws.key;
+            const isWsCursor = activeTreeFocusId === ws.nodeId;
+            const isEmptyFlat =
+              !ws.isThreeLevel &&
+              ws.flatSessions.length === 0 &&
+              !ws.flatDraft &&
+              !ws.pendingWorktreeDraft;
+            const siblingWtIds = ws.worktrees
+              .filter((w) => w.sessions.length > 0 || Boolean(w.draft))
+              .map((w) => w.nodeId);
+            const pendingBranchLabel =
+              ws.pendingWorktreeDraft?.draftGit?.branchName?.trim() ||
+              "新 Worktree";
+
+            return (
+              <div
+                key={ws.key}
+                className={`session-group ws-tree-group${isEmptyFlat ? " is-empty" : ""}${ws.hostOffline ? " is-offline" : ""}`}
+                data-empty-workspace={
+                  ws.totalSessionCount === 0 ? "true" : undefined
+                }
+                data-workspace-id={ws.workspaceId}
+              >
+                <div
+                  className={`ws-tree-header${isMenuOpen ? " menu-open" : ""}${isWsCursor ? " cursor" : ""}`}
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={!isCollapsed}
+                  data-tree-node-id={ws.nodeId}
+                  data-tree-node-kind="workspace"
+                  data-focus-primary={
+                    primaryFocusId === ws.nodeId ? "true" : undefined
+                  }
+                  title={ws.cwd || ws.project}
+                  onFocus={() => setFocusedTreeNodeId(ws.nodeId)}
+                  onClick={(e) => {
+                    setFocusedTreeNodeId(ws.nodeId);
+                    toggleNodeCollapsed(
+                      ws.nodeId,
+                      e.altKey ? allWorkspaceNodeIds : undefined,
+                    );
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    openWorkspaceGroupMenu(ws, e.clientX, e.clientY);
+                  }}
+                >
+                  <span className="ws-tree-chevron" aria-hidden="true">
+                    {isCollapsed ? (
+                      <ChevronRight size={12} />
+                    ) : (
+                      <ChevronDown size={12} />
+                    )}
+                  </span>
+                  <span className="ws-tree-icon" aria-hidden="true">
+                    {ws.isGitRepo ? (
+                      <GitBranch size={13} />
+                    ) : (
+                      <Folder size={13} />
+                    )}
+                  </span>
+                  <span className="ws-tree-name">{ws.project}</span>
+                  {!ws.isLocalHost && (
+                    <span className="ws-host-pill" title={ws.hostName}>
+                      {ws.hostName}
+                    </span>
+                  )}
+                  <span className="ws-tree-meta">
+                    {isCollapsed && ws.urgentStatus && (
+                      <span
+                        className={`status-dot ${ws.urgentStatus === "approval" ? "dot-approval" : "dot-working"} tree-collapsed-dot`}
+                        aria-hidden="true"
+                      />
+                    )}
+                    {ws.totalSessionCount > 0 && (
+                      <span className="ws-tree-count tnum">
+                        {ws.totalSessionCount}
+                      </span>
+                    )}
+                  </span>
+                  <div
+                    className="ws-tree-actions"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      className="icon-btn group-more-btn"
+                      aria-expanded={isMenuOpen}
+                      aria-haspopup="menu"
+                      aria-label={`项目 ${ws.project} 更多操作`}
+                      title="项目操作"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (isMenuOpen) {
+                          setGroupMenu(null);
+                          return;
+                        }
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        openWorkspaceGroupMenu(
+                          ws,
+                          rect.left,
+                          rect.bottom + 4,
+                        );
+                      }}
+                    >
+                      <MoreHorizontal size={12} />
+                    </button>
                     <button
                       type="button"
                       className="icon-btn group-add-btn"
-                      disabled={g.hostOffline}
-                      onClick={() => {
-                        if (g.hostId && g.project)
-                          onCreateSession(g.hostId, g.project);
+                      disabled={ws.hostOffline}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        expandNodeIds(getWorkspaceSessionExpandIds(ws));
+                        onCreateSession(ws.hostId, ws.project);
                       }}
-                      aria-label={`在 ${g.label} 新建会话`}
-                      title={g.hostOffline ? "节点离线" : "新建会话"}
+                      aria-label={`在 ${ws.project} 新建会话`}
+                      title={ws.hostOffline ? "节点离线" : "新建会话"}
                     >
                       <Plus size={12} />
                     </button>
-                  )}
-                </span>
+                  </div>
+                </div>
+
+                {!isCollapsed &&
+                  (ws.isThreeLevel ? (
+                    <div className="tree-children" role="group">
+                      {ws.worktrees.map((wt) => {
+                        const wtHasChildren =
+                          wt.sessions.length > 0 || Boolean(wt.draft);
+                        const wtCollapsed =
+                          wtHasChildren && collapsedNodes.has(wt.nodeId);
+                        const isWtMenuOpen = worktreeMenu?.nodeId === wt.nodeId;
+                        const isWtCursor = activeTreeFocusId === wt.nodeId;
+                        const isExternal =
+                          !wt.worktree.isMain && !wt.worktree.isManaged;
+
+                        return (
+                          <div
+                            key={wt.nodeId}
+                            className="wt-tree-branch"
+                            data-worktree-main={
+                              wt.worktree.isMain ? "true" : undefined
+                            }
+                            data-worktree-managed={
+                              wt.worktree.isManaged ? "true" : undefined
+                            }
+                          >
+                            <div
+                              className={`wt-tree-row${isWtMenuOpen ? " menu-open" : ""}${isWtCursor ? " cursor" : ""}`}
+                              role="button"
+                              tabIndex={0}
+                              aria-expanded={
+                                wtHasChildren ? !wtCollapsed : undefined
+                              }
+                              data-tree-node-id={wt.nodeId}
+                              data-tree-node-kind="worktree"
+                              data-focus-primary={
+                                primaryFocusId === wt.nodeId
+                                  ? "true"
+                                  : undefined
+                              }
+                              title={wt.worktree.path || wt.label}
+                              onFocus={() => setFocusedTreeNodeId(wt.nodeId)}
+                              onClick={(e) => {
+                                setFocusedTreeNodeId(wt.nodeId);
+                                if (wtHasChildren) {
+                                  toggleNodeCollapsed(
+                                    wt.nodeId,
+                                    e.altKey ? siblingWtIds : undefined,
+                                  );
+                                }
+                              }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                openWorktreeRowMenu(
+                                  ws,
+                                  wt,
+                                  e.clientX,
+                                  e.clientY,
+                                );
+                              }}
+                            >
+                              <span
+                                className="wt-tree-chevron"
+                                aria-hidden="true"
+                              >
+                                {wtHasChildren ? (
+                                  wtCollapsed ? (
+                                    <ChevronRight size={11} />
+                                  ) : (
+                                    <ChevronDown size={11} />
+                                  )
+                                ) : null}
+                              </span>
+                              <span
+                                className={`wt-tree-icon${wt.worktree.isMain ? " is-main" : wt.worktree.isManaged ? " is-managed" : " is-external"}`}
+                                aria-hidden="true"
+                              >
+                                {wt.worktree.isMain ? (
+                                  <Folder size={12} />
+                                ) : (
+                                  <GitFork size={12} />
+                                )}
+                              </span>
+                              <span
+                                className={`wt-tree-label${!wt.worktree.isMain ? " mono" : ""}`}
+                              >
+                                {wt.label}
+                              </span>
+                              {wt.worktree.isMain && wt.branchLabel && (
+                                <span
+                                  className="wt-main-branch mono"
+                                  title={wt.branchLabel}
+                                >
+                                  {wt.branchLabel}
+                                </span>
+                              )}
+                              {isExternal && (
+                                <span
+                                  className="wt-external-tag"
+                                  title={`外部 Worktree · ${wt.worktree.path}`}
+                                >
+                                  外部
+                                </span>
+                              )}
+                              <span className="wt-tree-meta">
+                                {wtCollapsed && wt.urgentStatus && (
+                                  <span
+                                    className={`status-dot ${wt.urgentStatus === "approval" ? "dot-approval" : "dot-working"} tree-collapsed-dot`}
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                {wt.sessions.length > 0 && (
+                                  <span className="wt-tree-count tnum">
+                                    {wt.sessions.length}
+                                  </span>
+                                )}
+                              </span>
+                              <div
+                                className="wt-tree-actions"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  className="icon-btn group-more-btn"
+                                  aria-expanded={isWtMenuOpen}
+                                  aria-haspopup="menu"
+                                  aria-label={`Worktree ${wt.label} 更多操作`}
+                                  title="Worktree 操作"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (isWtMenuOpen) {
+                                      setWorktreeMenu(null);
+                                      return;
+                                    }
+                                    const rect =
+                                      e.currentTarget.getBoundingClientRect();
+                                    openWorktreeRowMenu(
+                                      ws,
+                                      wt,
+                                      rect.left,
+                                      rect.bottom + 4,
+                                    );
+                                  }}
+                                >
+                                  <MoreHorizontal size={12} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon-btn group-add-btn"
+                                  disabled={ws.hostOffline}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    expandNodeIds([ws.nodeId, wt.nodeId]);
+                                    createSessionInWorktree(
+                                      ws.hostId,
+                                      ws.project,
+                                      wt.worktree.isMain
+                                        ? { mode: "local" }
+                                        : {
+                                            mode: "existing-worktree",
+                                            worktreePath: wt.worktree.path,
+                                            worktreeBranch:
+                                              wt.worktree.branch || undefined,
+                                            isManagedWorktree:
+                                              wt.worktree.isManaged,
+                                          },
+                                    );
+                                  }}
+                                  aria-label={`在 ${wt.label} 新建会话`}
+                                  title={
+                                    ws.hostOffline
+                                      ? "节点离线"
+                                      : wt.worktree.isMain
+                                        ? "在主仓新建会话"
+                                        : "在此 Worktree 新建会话"
+                                  }
+                                >
+                                  <Plus size={12} />
+                                </button>
+                              </div>
+                            </div>
+
+                            {wtHasChildren && !wtCollapsed && (
+                              <div className="tree-wt-sessions">
+                                {wt.draft && renderRow(wt.draft, false, true)}
+                                {wt.sessions.map((s) =>
+                                  renderRow(s, true, true),
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                      {ws.pendingWorktreeDraft && (
+                        <div className="wt-pending-slot">
+                          <div className="wt-pending-header">
+                            <GitFork
+                              size={11}
+                              className="wt-pending-icon"
+                              aria-hidden="true"
+                            />
+                            <span className="wt-pending-label mono">
+                              + {pendingBranchLabel}
+                            </span>
+                          </div>
+                          <div className="tree-wt-sessions">
+                            {renderRow(ws.pendingWorktreeDraft, false, true)}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : isEmptyFlat ? (
+                    <div className="session-group-empty-hint">暂无会话</div>
+                  ) : (
+                    <div className="ws-flat-sessions">
+                      {ws.pendingWorktreeDraft && (
+                        <div className="wt-pending-slot">
+                          <div className="wt-pending-header">
+                            <GitFork
+                              size={11}
+                              className="wt-pending-icon"
+                              aria-hidden="true"
+                            />
+                            <span className="wt-pending-label mono">
+                              + {pendingBranchLabel}
+                            </span>
+                          </div>
+                          {renderRow(ws.pendingWorktreeDraft, false, true)}
+                        </div>
+                      )}
+                      {ws.flatDraft && renderRow(ws.flatDraft, false, false)}
+                      {ws.flatSessions.map((s) => renderRow(s, true, false))}
+                    </div>
+                  ))}
               </div>
-              {g.items.map((s) => renderRow(s, groupBy === "project"))}
-            </div>
-          ))
-        )}
-        {archivedSessions.length > 0 && (
-          <div className="archived-section" data-testid="archived-section">
-            <button
-              type="button"
-              className="archived-toggle"
-              aria-expanded={showArchived}
-              onClick={() => setArchivedOpen((v) => !v)}
-            >
-              {showArchived ? (
-                <ChevronDown size={13} />
-              ) : (
-                <ChevronRight size={13} />
-              )}
-              <span>已归档 ({archivedSessions.length})</span>
-            </button>
-            {showArchived && (
-              <div className="archived-list">
-                {archivedSessions.map((s) => renderRow(s, false))}
-              </div>
-            )}
-          </div>
+            );
+          })
         )}
       </div>
+      {(totalArchivedCount > 0 || archiveViewOpen) && (
+        <div className="sidebar-archive-entry-wrap">
+          <button
+            type="button"
+            className={`sidebar-archive-entry ${archiveViewOpen ? "active" : ""}`}
+            aria-pressed={archiveViewOpen}
+            onClick={() => onOpenArchiveView?.()}
+            data-testid="sidebar-archive-entry"
+            title={archiveKey ? `已归档会话 (${archiveKey})` : "已归档会话"}
+          >
+            <span className="sidebar-archive-entry-left">
+              <Archive size={13} aria-hidden="true" />
+              <span>已归档</span>
+            </span>
+            <span className="sidebar-archive-entry-count tnum">
+              {totalArchivedCount}
+            </span>
+          </button>
+        </div>
+      )}
       <div className="sidebar-footer">
         <button
           type="button"
           className="settings-trigger"
-          onClick={onOpenSettings}
+          onClick={() => onOpenSettings()}
           data-testid="unified-settings-trigger"
           aria-label="打开设置"
           title={settingsKey ? `设置 (${settingsKey})` : "设置"}
@@ -1132,7 +3545,72 @@ export function Sidebar({
           onRestore={(s) => restoreSession(s.id)}
         />
       )}
-      {peek && !contextMenu && (
+      {groupMenu && (
+        <WorkspaceGroupMenu
+          menu={groupMenu}
+          onClose={() => setGroupMenu(null)}
+          onCreateSession={() => {
+            const ws = projectTree.find((n) => n.key === groupMenu.groupKey);
+            if (ws) expandNodeIds(getWorkspaceSessionExpandIds(ws));
+            onCreateSession(groupMenu.hostId, groupMenu.project);
+          }}
+          onOpenCreateWorktree={
+            onOpenCreateWorktree && groupMenu.cwd
+              ? () =>
+                  onOpenCreateWorktree({
+                    hostId: groupMenu.hostId,
+                    hostName: groupMenu.hostName,
+                    isLocalHost: groupMenu.isLocal,
+                    repoName: groupMenu.project,
+                    repoCwd: groupMenu.cwd!,
+                  })
+              : undefined
+          }
+          onRemove={() => void handleRequestRemoveWorkspace(groupMenu)}
+        />
+      )}
+      {worktreeMenu && (
+        <WorktreeRowMenu
+          menu={worktreeMenu}
+          onClose={() => setWorktreeMenu(null)}
+          onCreateSession={() => {
+            const ws = projectTree.find(
+              (n) =>
+                n.hostId === worktreeMenu.hostId &&
+                n.project === worktreeMenu.repoName,
+            );
+            expandNodeIds([
+              ...(ws ? [ws.nodeId] : []),
+              worktreeMenu.nodeId,
+            ]);
+            createSessionInWorktree(
+              worktreeMenu.hostId,
+              worktreeMenu.repoName,
+              worktreeMenu.worktree.isMain
+                ? { mode: "local" }
+                : {
+                    mode: "existing-worktree",
+                    worktreePath: worktreeMenu.worktree.path,
+                    worktreeBranch: worktreeMenu.worktree.branch || undefined,
+                    isManagedWorktree: worktreeMenu.worktree.isManaged,
+                  },
+            );
+          }}
+          onRequestRemove={
+            onRequestRemoveWorktree
+              ? () =>
+                  onRequestRemoveWorktree({
+                    hostId: worktreeMenu.hostId,
+                    hostName: worktreeMenu.hostName,
+                    repoName: worktreeMenu.repoName,
+                    repoRoot: worktreeMenu.repoRoot,
+                    worktree: worktreeMenu.worktree,
+                  })
+              : undefined
+          }
+        />
+      )}
+      {peek && !contextMenu && !groupMenu && !worktreeMenu && (
         <SessionPeekCard
           peek={peek}
           messages={snapshot.messagesBySession[peek.session.id] ?? []}
@@ -1145,11 +3623,24 @@ export function Sidebar({
           onConfirm={(s) => void runArchive(s, true)}
         />
       )}
-      {undoToast && (
-        <UndoToast
-          toast={undoToast}
-          onUndo={restoreSession}
-          onDismiss={() => setUndoToast(null)}
+      {workspaceRemoveModal && (
+        <WorkspaceRemoveConfirmModal
+          modal={workspaceRemoveModal}
+          onCancel={() => setWorkspaceRemoveModal(null)}
+          onConfirm={handleConfirmRemoveWorkspace}
+          onJumpToSession={(session) => {
+            onSelectTab("sessions");
+            setCursor(session.id);
+            setFocusedTreeNodeId(session.id);
+            onSelectSession(session.id);
+          }}
+        />
+      )}
+      {workspaceToast && (
+        <WorkspaceUndoToast
+          toast={workspaceToast}
+          onUndo={handleUndoWorkspaceRemove}
+          onDismiss={() => setWorkspaceToast(null)}
         />
       )}
     </aside>
