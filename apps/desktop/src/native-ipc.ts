@@ -1,7 +1,7 @@
 import {
   DEFAULT_ZOOM_FACTOR, clampZoomFactor, sanitizeDensity, sanitizeDirectNodes,
   sanitizeEffortByModel, sanitizeHiddenNodeIds, sanitizeTheme,
-  type DesktopConfig, type DesktopConfigStore,
+  type DesktopConfig, type DesktopConfigStore, type DesktopTheme,
 } from './config-store.js'
 import type { DesktopSnapshot } from './coordinator.js'
 import {
@@ -28,9 +28,11 @@ export interface NativeIpcDeps {
   readonly onConfigUpdated?: (patch: DesktopConfigPatch) => Promise<DesktopConfig> | DesktopConfig
   readonly nodeRpc?: NativeNodeRpcAdapter
   readonly pickLocalDirectory?: (opts: { readonly defaultPath?: string; readonly title?: string }) => Promise<string | null>
+  readonly openLocalPath?: (localPath: string) => Promise<string | void>
   readonly sendStreamBatch?: (batch: StreamEventBatch) => void
   readonly getZoomFactor?: () => number
   readonly applyZoomFactor?: (zoomFactor: number) => void
+  readonly applyTheme?: (theme: DesktopTheme) => void
   readonly coalesceWindowMs?: number
   readonly schedule?: (callback: () => void, delayMs: number) => unknown
   readonly cancel?: (handle: unknown) => void
@@ -49,7 +51,7 @@ const NON_RPC_CHANNELS = new Set<string>([
   METIS_IPC_CHANNELS.configGet, METIS_IPC_CHANNELS.configUpdate,
   METIS_IPC_CHANNELS.viewGetZoom, METIS_IPC_CHANNELS.viewSetZoom,
   METIS_IPC_CHANNELS.hostsHide, METIS_IPC_CHANNELS.hostsUnhide, METIS_IPC_CHANNELS.hostsRemove,
-  METIS_IPC_CHANNELS.workspacesPickDir, METIS_IPC_CHANNELS.streamBatch,
+  METIS_IPC_CHANNELS.workspacesPickDir, METIS_IPC_CHANNELS.workspacesOpenPath, METIS_IPC_CHANNELS.streamBatch,
 ])
 
 const NODE_RPC_ROUTES: ReadonlyArray<readonly [channel: string, method: string]> = Object.values(METIS_IPC_CHANNELS)
@@ -150,6 +152,9 @@ export function registerNativeIpc(deps: NativeIpcDeps): NativeIpcHandle {
       deps.applyZoomFactor?.(zoomFactor)
       coalescer.push({ type: 'view.zoom', timestamp: now(), payload: { zoomFactor } })
     }
+    if (patch.theme !== undefined) {
+      deps.applyTheme?.(updated.theme ?? patch.theme)
+    }
     return { ok: true, data: toPublicDesktopConfig(updated) }
   })
 
@@ -212,6 +217,21 @@ export function registerNativeIpc(deps: NativeIpcDeps): NativeIpcHandle {
       return { ok: false, code: 'BROWSE_REQUIRED', error: 'REMOTE_BROWSE_REQUIRED' }
     }
     return res
+  })
+
+  bind(METIS_IPC_CHANNELS.workspacesOpenPath, async (payload) => {
+    const localPath = typeof payload === 'string' ? payload.trim() : ''
+    if (!localPath) return { ok: false, error: 'invalid_path', code: 'INVALID_REQUEST' }
+    if (!deps.openLocalPath) return { ok: false, error: 'open_path_unavailable', code: 'UNAVAILABLE' }
+    try {
+      const openError = await deps.openLocalPath(localPath)
+      if (typeof openError === 'string' && openError.trim()) {
+        return { ok: false, error: openError.trim(), code: 'OPEN_PATH_FAILED' }
+      }
+      return { ok: true, data: { path: localPath } }
+    } catch (error) {
+      return { ok: false, error: errorMessage(error), code: 'OPEN_PATH_FAILED' }
+    }
   })
 
   for (const [channel, method] of NODE_RPC_ROUTES) {

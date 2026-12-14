@@ -1,36 +1,111 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type MutableRefObject, type RefObject } from 'react'
-import { AlertCircle, ArrowUp, ClipboardList, Code2, CornerDownRight, CornerUpRight, FileDiff, FileText, Paperclip, Plus, Quote, Shield, Square, X } from 'lucide-react'
-import type { ComposerAttachment, ConfigurableProviderInfo, InlineDiffComment, ModelCatalogEntry, PermissionMode, ReasoningEffort, SendMessageOptions, SessionItem } from '../bridge/types'
-import type { DiffCommentPayload } from '../bridge/types-session'
-import { isMacPlatform } from '../keyboard/registry'
-import { EffortPicker, ModelPicker } from './ModelEffortPicker'
-import { SessionTelemetryStrip } from './SessionTelemetryStrip'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type KeyboardEvent,
+  type MutableRefObject,
+  type RefObject,
+} from "react";
+import {
+  AlertCircle,
+  ArrowUp,
+  ClipboardList,
+  Code2,
+  CornerDownRight,
+  CornerUpRight,
+  FileDiff,
+  FileText,
+  Paperclip,
+  Plus,
+  Quote,
+  Shield,
+  Square,
+  X,
+} from "lucide-react";
+import type {
+  ComposerAttachment,
+  ConfigurableProviderInfo,
+  InlineDiffComment,
+  ModelCatalogEntry,
+  PermissionMode,
+  QueuedMessageItem,
+  ReasoningEffort,
+  SendMessageOptions,
+  SessionItem,
+} from "../bridge/types";
+import type { DiffCommentPayload } from "../bridge/types-session";
+import { useKeyboard } from "../keyboard/context";
+import { isMacPlatform } from "../keyboard/registry";
+import { EffortPicker, ModelPicker } from "./ModelEffortPicker";
+import { SessionTelemetryStrip } from "./SessionTelemetryStrip";
 
-export interface ComposerDraftOverride { text: string; attachments?: ComposerAttachment[]; nonce: number }
-export interface IncomingComposerAttachment { item: ComposerAttachment; nonce: number }
-export type ComposerTextareaRef = MutableRefObject<HTMLTextAreaElement | null> | RefObject<HTMLTextAreaElement>
+export interface ComposerDraftOverride {
+  text: string;
+  attachments?: ComposerAttachment[];
+  nonce: number;
+}
+export interface IncomingComposerAttachment {
+  item: ComposerAttachment;
+  nonce: number;
+}
+export type ComposerTextareaRef =
+  MutableRefObject<HTMLTextAreaElement | null> | RefObject<HTMLTextAreaElement>;
 interface FloatingComposerProps {
-  session: SessionItem; disabled: boolean; isLiveMode?: boolean
-  onSend: (text: string, mode: 'send' | 'queue' | 'steer', opts?: SendMessageOptions) => void
-  onStop: () => void; draftOverride?: ComposerDraftOverride | null; onDraftConsumed?: () => void
-  incomingAttachment?: IncomingComposerAttachment | null; onIncomingAttachmentConsumed?: () => void
-  diffComments?: readonly InlineDiffComment[]
-  diffCommentsCount?: number; onClearDiffComments?: () => void; onRemoveDiffComment?: (id: string) => void
-  onJumpToAttachment?: (att: ComposerAttachment, specificComment?: DiffCommentPayload) => void
-  workspaceFiles?: string[]
-  textareaRef?: ComposerTextareaRef; onFocusComposer?: () => void; onOpenModelSettings?: (provider?: string) => void
-  onCompactContext?: () => void
-  activeModels?: readonly ModelCatalogEntry[]; configurableProviders?: readonly ConfigurableProviderInfo[]
-  effortByModel?: Readonly<Record<string, string>>; activeProvider?: string
-  onSelectModel?: (provider: string, model: string, effort?: string) => void
+  session: SessionItem;
+  disabled: boolean;
+  isLiveMode?: boolean;
+  onSend: (
+    text: string,
+    mode: "send" | "queue" | "steer",
+    opts?: SendMessageOptions,
+  ) => void;
+  onStop: () => void;
+  draftOverride?: ComposerDraftOverride | null;
+  onDraftConsumed?: () => void;
+  incomingAttachment?: IncomingComposerAttachment | null;
+  onIncomingAttachmentConsumed?: () => void;
+  diffComments?: readonly InlineDiffComment[];
+  diffCommentsCount?: number;
+  onClearDiffComments?: () => void;
+  onRemoveDiffComment?: (id: string) => void;
+  onJumpToAttachment?: (
+    att: ComposerAttachment,
+    specificComment?: DiffCommentPayload,
+  ) => void;
+  workspaceFiles?: string[];
+  textareaRef?: ComposerTextareaRef;
+  onFocusComposer?: () => void;
+  onOpenModelSettings?: (provider?: string) => void;
+  onCompactContext?: () => void;
+  activeModels?: readonly ModelCatalogEntry[];
+  configurableProviders?: readonly ConfigurableProviderInfo[];
+  effortByModel?: Readonly<Record<string, string>>;
+  activeProvider?: string;
+  onSelectModel?: (provider: string, model: string, effort?: string) => void;
+  queuedMessages?: readonly QueuedMessageItem[];
+  onRemoveQueued?: (itemId: string) => void;
 }
 
-export function AttachmentKindIcon({ kind, size = 11 }: { kind: ComposerAttachment['kind']; size?: number }) {
-  if (kind === 'quote') return <Quote size={size} className="composer-att-icon" />
-  if (kind === 'file_snippet') return <Code2 size={size} className="composer-att-icon" />
-  if (kind === 'diff_snippet' || kind === 'diff_comments') return <FileDiff size={size} className="composer-att-icon" />
-  if (kind === 'paste') return <ClipboardList size={size} className="composer-att-icon" />
-  return <FileText size={size} className="composer-att-icon" />
+export function AttachmentKindIcon({
+  kind,
+  size = 11,
+}: {
+  kind: ComposerAttachment["kind"];
+  size?: number;
+}) {
+  if (kind === "quote")
+    return <Quote size={size} className="composer-att-icon" />;
+  if (kind === "file_snippet")
+    return <Code2 size={size} className="composer-att-icon" />;
+  if (kind === "diff_snippet" || kind === "diff_comments")
+    return <FileDiff size={size} className="composer-att-icon" />;
+  if (kind === "paste")
+    return <ClipboardList size={size} className="composer-att-icon" />;
+  return <FileText size={size} className="composer-att-icon" />;
 }
 
 function findMatchingAttachment(
@@ -38,72 +113,92 @@ function findMatchingAttachment(
   incoming: ComposerAttachment,
 ): ComposerAttachment | undefined {
   return list.find((a) => {
-    if (a.kind !== incoming.kind) return false
-    if (incoming.kind === 'file_snippet') {
+    if (a.kind !== incoming.kind) return false;
+    if (incoming.kind === "file_snippet") {
       return (
         a.filePath === incoming.filePath &&
         a.startLine === incoming.startLine &&
         a.endLine === incoming.endLine
-      )
+      );
     }
-    if (incoming.kind === 'diff_snippet') {
+    if (incoming.kind === "diff_snippet") {
       return (
         a.filePath === incoming.filePath &&
         a.startLine === incoming.startLine &&
         a.endLine === incoming.endLine &&
         a.side === incoming.side &&
         a.focusText === incoming.focusText
-      )
+      );
     }
-    if (incoming.kind === 'quote') {
-      const aBody = a.content ?? a.detail ?? a.label
-      const bBody = incoming.content ?? incoming.detail ?? incoming.label
-      return a.sourceMessageId === incoming.sourceMessageId && aBody === bBody
+    if (incoming.kind === "quote") {
+      const aBody = a.content ?? a.detail ?? a.label;
+      const bBody = incoming.content ?? incoming.detail ?? incoming.label;
+      return a.sourceMessageId === incoming.sourceMessageId && aBody === bBody;
     }
-    if (incoming.kind === 'file') {
-      return (a.filePath ?? a.label) === (incoming.filePath ?? incoming.label)
+    if (incoming.kind === "file") {
+      return (a.filePath ?? a.label) === (incoming.filePath ?? incoming.label);
     }
-    if (incoming.kind === 'paste') {
-      return Boolean(incoming.content && a.content === incoming.content)
+    if (incoming.kind === "paste") {
+      return Boolean(incoming.content && a.content === incoming.content);
     }
-    return a.id === incoming.id
-  })
+    return a.id === incoming.id;
+  });
 }
 
 function formatAttachmentMeta(att: ComposerAttachment): string | null {
-  if (att.truncated) return '已截断'
-  if (att.filePath && typeof att.startLine === 'number') {
+  if (att.truncated) return "已截断";
+  if (att.filePath && typeof att.startLine === "number") {
     const range =
-      typeof att.endLine === 'number' && att.endLine !== att.startLine
+      typeof att.endLine === "number" && att.endLine !== att.startLine
         ? `L${att.startLine}-${att.endLine}`
-        : `L${att.startLine}`
-    return `${att.filePath}:${range}`
+        : `L${att.startLine}`;
+    return `${att.filePath}:${range}`;
   }
   if (att.sourceRole) {
-    const roleLabel = att.sourceRole === 'user' ? '用户消息' : att.sourceRole === 'tool' ? '工具输出' : '助手回复'
-    return typeof att.sourceTurnIndex === 'number' ? `${roleLabel} #${att.sourceTurnIndex}` : roleLabel
+    const roleLabel =
+      att.sourceRole === "user"
+        ? "用户消息"
+        : att.sourceRole === "tool"
+          ? "工具输出"
+          : "助手回复";
+    return typeof att.sourceTurnIndex === "number"
+      ? `${roleLabel} #${att.sourceTurnIndex}`
+      : roleLabel;
   }
-  return null
+  return null;
 }
 
 function canJumpAttachment(att: ComposerAttachment): boolean {
-  if (att.kind === 'quote') return Boolean(att.sourceMessageId)
-  if (att.kind === 'file_snippet' || att.kind === 'file' || att.kind === 'diff_snippet') {
-    return Boolean(att.filePath)
+  if (att.kind === "quote") return Boolean(att.sourceMessageId);
+  if (
+    att.kind === "file_snippet" ||
+    att.kind === "file" ||
+    att.kind === "diff_snippet"
+  ) {
+    return Boolean(att.filePath);
   }
-  return false
+  return false;
 }
 
-function formatCommentRange(c: { filePath: string; line: number; endLine?: number }): string {
-  const lineRange = typeof c.endLine === 'number' && c.endLine !== c.line ? `L${c.line}–L${c.endLine}` : `L${c.line}`
-  return `${c.filePath}:${lineRange}`
+function formatCommentRange(c: {
+  filePath: string;
+  line: number;
+  endLine?: number;
+}): string {
+  const lineRange =
+    typeof c.endLine === "number" && c.endLine !== c.line
+      ? `L${c.line}–L${c.endLine}`
+      : `L${c.line}`;
+  return `${c.filePath}:${lineRange}`;
 }
 
-function pickConsistentValue<T>(values: readonly (T | undefined)[]): T | undefined {
-  if (values.length === 0) return undefined
-  const first = values[0]
-  if (first === undefined) return undefined
-  return values.every((v) => v === first) ? first : undefined
+function pickConsistentValue<T>(
+  values: readonly (T | undefined)[],
+): T | undefined {
+  if (values.length === 0) return undefined;
+  const first = values[0];
+  if (first === undefined) return undefined;
+  return values.every((v) => v === first) ? first : undefined;
 }
 
 function toDiffCommentPayload(c: InlineDiffComment): DiffCommentPayload {
@@ -119,7 +214,7 @@ function toDiffCommentPayload(c: InlineDiffComment): DiffCommentPayload {
     ...(c.baseSha !== undefined ? { baseSha: c.baseSha } : {}),
     ...(c.turn !== undefined ? { turn: c.turn } : {}),
     body: c.body,
-  }
+  };
 }
 
 function buildDiffCommentsAttachment(
@@ -127,209 +222,619 @@ function buildDiffCommentsAttachment(
   count: number,
   id: string,
 ): ComposerAttachment {
-  const hasList = Boolean(diffComments && diffComments.length > 0)
-  const scope = hasList ? pickConsistentValue(diffComments!.map((c) => c.scope)) : undefined
-  const baseSha = hasList ? pickConsistentValue(diffComments!.map((c) => c.baseSha)) : undefined
-  const turn = hasList ? pickConsistentValue(diffComments!.map((c) => c.turn)) : undefined
+  const hasList = Boolean(diffComments && diffComments.length > 0);
+  const scope = hasList
+    ? pickConsistentValue(diffComments!.map((c) => c.scope))
+    : undefined;
+  const baseSha = hasList
+    ? pickConsistentValue(diffComments!.map((c) => c.baseSha))
+    : undefined;
+  const turn = hasList
+    ? pickConsistentValue(diffComments!.map((c) => c.turn))
+    : undefined;
   return {
     id,
-    kind: 'diff_comments',
+    kind: "diff_comments",
     label: `Diff 批注 (${count})`,
     count,
     ...(scope !== undefined ? { scope } : {}),
     ...(baseSha !== undefined ? { baseSha } : {}),
     ...(turn !== undefined ? { turn } : {}),
     detail: hasList
-      ? diffComments!.map((c) => `${formatCommentRange(c)} ${c.body}`).join('\n')
+      ? diffComments!
+          .map((c) => `${formatCommentRange(c)} ${c.body}`)
+          .join("\n")
       : undefined,
     comments: hasList ? diffComments!.map(toDiffCommentPayload) : undefined,
-  }
+  };
 }
 
-const VIRTUAL_DIFF_CHIP_ID = '__diff_comments__'
+const VIRTUAL_DIFF_CHIP_ID = "__diff_comments__";
 
-const PERM_OPTIONS: ReadonlyArray<{ mode: PermissionMode; label: string; desc: string }> = [
-  { mode: 'plan', label: 'Plan', desc: '只读规划，不修改文件' },
-  { mode: 'default', label: '默认审批', desc: '写文件与执行命令前均需人工确认' },
-  { mode: 'auto-edit', label: '自动编辑', desc: '自动允许工作区内文件写入，命令仍需审批' },
-  { mode: 'full-access', label: '完全访问', desc: '跳过全部审批直接执行，仅限受控环境' },
-]
+const SAFE_PERM_CYCLE: readonly PermissionMode[] = [
+  "plan",
+  "default",
+  "auto-edit",
+];
+
+function getNextSafePermissionMode(current: PermissionMode): PermissionMode {
+  if (current === "full-access") return "plan";
+  const idx = SAFE_PERM_CYCLE.indexOf(current);
+  if (idx < 0) return "plan";
+  return SAFE_PERM_CYCLE[(idx + 1) % SAFE_PERM_CYCLE.length]!;
+}
+
+const PERM_OPTIONS: ReadonlyArray<{
+  mode: PermissionMode;
+  label: string;
+  desc: string;
+}> = [
+  { mode: "plan", label: "Plan", desc: "只读规划，不修改文件" },
+  {
+    mode: "default",
+    label: "默认审批",
+    desc: "写文件与执行命令前均需人工确认",
+  },
+  {
+    mode: "auto-edit",
+    label: "自动编辑",
+    desc: "自动允许工作区内文件写入，命令仍需审批",
+  },
+  {
+    mode: "full-access",
+    label: "完全访问",
+    desc: "跳过全部审批直接执行，仅限受控环境",
+  },
+];
 const SLASH_CMDS = [
-  { id: '/plan', label: '/plan', detail: '切换至只读规划思路并列出改动步骤' },
-  { id: '/diff', label: '/diff', detail: '总结当前分支改动并检查潜在回归' },
-  { id: '/test', label: '/test', detail: '运行相关测试并定位失败原因' },
-  { id: '/compact', label: '/compact', detail: '压缩上下文历史并保留关键约束' },
-]
+  { id: "/plan", label: "/plan", detail: "切换至只读规划思路并列出改动步骤" },
+  { id: "/diff", label: "/diff", detail: "总结当前分支改动并检查潜在回归" },
+  { id: "/test", label: "/test", detail: "运行相关测试并定位失败原因" },
+  { id: "/compact", label: "/compact", detail: "压缩上下文历史并保留关键约束" },
+];
 
 export function FloatingComposer({
-  session, disabled, isLiveMode = false, onSend, onStop, draftOverride, onDraftConsumed,
-  incomingAttachment, onIncomingAttachmentConsumed, diffComments, diffCommentsCount = 0,
-  onClearDiffComments, onRemoveDiffComment, onJumpToAttachment, workspaceFiles = [], textareaRef: externalTaRef, onFocusComposer, onOpenModelSettings,
-  onCompactContext, activeModels = [], configurableProviders = [], effortByModel = {}, activeProvider, onSelectModel,
+  session,
+  disabled,
+  isLiveMode = false,
+  onSend,
+  onStop,
+  draftOverride,
+  onDraftConsumed,
+  incomingAttachment,
+  onIncomingAttachmentConsumed,
+  diffComments,
+  diffCommentsCount = 0,
+  onClearDiffComments,
+  onRemoveDiffComment,
+  onJumpToAttachment,
+  workspaceFiles = [],
+  textareaRef: externalTaRef,
+  onFocusComposer,
+  onOpenModelSettings,
+  onCompactContext,
+  activeModels = [],
+  configurableProviders = [],
+  effortByModel = {},
+  activeProvider,
+  onSelectModel,
+  queuedMessages = [],
+  onRemoveQueued,
 }: FloatingComposerProps) {
-  const [draft, setDraft] = useState(session.draftPrefill ?? ''); const [attachments, setAttachments] = useState<ComposerAttachment[]>([])
-  const [openPop, setOpenPop] = useState<'attach' | 'perm' | 'model' | 'effort' | null>(null); const [confirmFull, setConfirmFull] = useState(false)
-  const [previewChipId, setPreviewChipId] = useState<string | null>(null)
-  const [pulsingChipId, setPulsingChipId] = useState<string | null>(null)
-  const [permMode, setPermMode] = useState<PermissionMode>(session.permissionPreset ?? 'default')
-  const [provider, setProvider] = useState<string | undefined>(session.provider ?? activeProvider)
-  const [modelName, setModelName] = useState<string | undefined>(session.model); const [effort, setEffort] = useState<ReasoningEffort | undefined>(session.effort)
-  const [modHeld, setModHeld] = useState(false); const [suggestIdx, setSuggestIdx] = useState(0); const [needModelWarn, setNeedModelWarn] = useState(false)
-  const cardRef = useRef<HTMLDivElement | null>(null); const taRef = useRef<HTMLTextAreaElement | null>(null)
-  const attachmentsRef = useRef<ComposerAttachment[]>(attachments)
-  attachmentsRef.current = attachments
-  const pulseTimerRef = useRef<number | undefined>(undefined)
-  const bindTextarea = (el: HTMLTextAreaElement | null) => { taRef.current = el; if (externalTaRef) (externalTaRef as MutableRefObject<HTMLTextAreaElement | null>).current = el }
+  const kb = useKeyboard();
+  const [draft, setDraft] = useState(session.draftPrefill ?? "");
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [openPop, setOpenPop] = useState<
+    "attach" | "perm" | "model" | "effort" | null
+  >(null);
+  const [confirmFull, setConfirmFull] = useState(false);
+  const [permPulse, setPermPulse] = useState(false);
+  const [previewChipId, setPreviewChipId] = useState<string | null>(null);
+  const [pulsingChipId, setPulsingChipId] = useState<string | null>(null);
+  const [permMode, setPermMode] = useState<PermissionMode>(
+    session.permissionPreset ?? "default",
+  );
+  const [provider, setProvider] = useState<string | undefined>(
+    session.provider ?? activeProvider,
+  );
+  const [modelName, setModelName] = useState<string | undefined>(session.model);
+  const [effort, setEffort] = useState<ReasoningEffort | undefined>(
+    session.effort,
+  );
+  const [modHeld, setModHeld] = useState(false);
+  const [suggestIdx, setSuggestIdx] = useState(0);
+  const [needModelWarn, setNeedModelWarn] = useState(false);
+  const [cursorPos, setCursorPos] = useState<number | null>(null);
+  const [dismissedTokenKey, setDismissedTokenKey] = useState<string | null>(
+    null,
+  );
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const taRef = useRef<HTMLTextAreaElement | null>(null);
+  const attachmentsRef = useRef<ComposerAttachment[]>(attachments);
+  attachmentsRef.current = attachments;
+  const pulseTimerRef = useRef<number | undefined>(undefined);
+  const permPulseTimerRef = useRef<number | undefined>(undefined);
+  const cycleGuardRef = useRef({ disabled, hasSuggestions: false });
+  const bindTextarea = (el: HTMLTextAreaElement | null) => {
+    taRef.current = el;
+    if (externalTaRef)
+      (externalTaRef as MutableRefObject<HTMLTextAreaElement | null>).current =
+        el;
+  };
 
   const triggerChipPulse = useCallback((id: string) => {
-    setPulsingChipId(id)
-    if (pulseTimerRef.current !== undefined) window.clearTimeout(pulseTimerRef.current)
-    pulseTimerRef.current = window.setTimeout(() => setPulsingChipId(null), 900)
-  }, [])
+    setPulsingChipId(id);
+    if (pulseTimerRef.current !== undefined)
+      window.clearTimeout(pulseTimerRef.current);
+    pulseTimerRef.current = window.setTimeout(
+      () => setPulsingChipId(null),
+      900,
+    );
+  }, []);
 
-  useEffect(() => () => {
-    if (pulseTimerRef.current !== undefined) window.clearTimeout(pulseTimerRef.current)
-  }, [])
+  const cyclePermissionMode = useCallback(() => {
+    if (cycleGuardRef.current.disabled) return;
+    setPermMode((cur) => getNextSafePermissionMode(cur));
+    setConfirmFull(false);
+    setPermPulse(true);
+    if (permPulseTimerRef.current !== undefined) {
+      window.clearTimeout(permPulseTimerRef.current);
+    }
+    permPulseTimerRef.current = window.setTimeout(() => {
+      setPermPulse(false);
+      permPulseTimerRef.current = undefined;
+    }, 240);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (pulseTimerRef.current !== undefined)
+        window.clearTimeout(pulseTimerRef.current);
+      if (permPulseTimerRef.current !== undefined)
+        window.clearTimeout(permPulseTimerRef.current);
+    },
+    [],
+  );
 
   useEffect(() => {
-    setPermMode(session.permissionPreset ?? 'default'); setProvider(session.provider ?? activeProvider)
-    setModelName(session.model); setEffort(session.effort); setDraft(session.draftPrefill ?? ''); setAttachments([]); setNeedModelWarn(false)
-    setPreviewChipId(null); setPulsingChipId(null)
-    if (session.draftPrefill) window.setTimeout(() => taRef.current?.focus(), 0)
-  }, [session.id, session.draftPrefill])
+    setPermMode(session.permissionPreset ?? "default");
+    setProvider(session.provider ?? activeProvider);
+    setModelName(session.model);
+    setEffort(session.effort);
+    setDraft(session.draftPrefill ?? "");
+    setAttachments([]);
+    setNeedModelWarn(false);
+    setPreviewChipId(null);
+    setPulsingChipId(null);
+    setPermPulse(false);
+    setCursorPos(null);
+    setDismissedTokenKey(null);
+    if (session.draftPrefill)
+      window.setTimeout(() => taRef.current?.focus(), 0);
+  }, [session.id, session.draftPrefill]);
   useEffect(() => {
-    if (session.provider) setProvider(session.provider); else if (activeProvider && !provider) setProvider(activeProvider)
-    if (session.model) setModelName(session.model); if (session.effort) setEffort(session.effort)
-  }, [session.provider, session.model, session.effort, activeProvider])
+    if (session.provider) setProvider(session.provider);
+    else if (activeProvider && !provider) setProvider(activeProvider);
+    if (session.model) setModelName(session.model);
+    if (session.effort) setEffort(session.effort);
+  }, [session.provider, session.model, session.effort, activeProvider]);
   useEffect(() => {
-    if (!draftOverride) return
-    setDraft(draftOverride.text); if (draftOverride.attachments) setAttachments(draftOverride.attachments)
-    onDraftConsumed?.(); window.setTimeout(() => taRef.current?.focus(), 0)
-  }, [draftOverride?.nonce])
+    if (!draftOverride) return;
+    setDraft(draftOverride.text);
+    if (draftOverride.attachments) setAttachments(draftOverride.attachments);
+    onDraftConsumed?.();
+    window.setTimeout(() => taRef.current?.focus(), 0);
+  }, [draftOverride?.nonce]);
   useEffect(() => {
-    if (!incomingAttachment) return
-    const existing = findMatchingAttachment(attachmentsRef.current, incomingAttachment.item)
+    if (!incomingAttachment) return;
+    const existing = findMatchingAttachment(
+      attachmentsRef.current,
+      incomingAttachment.item,
+    );
     if (existing) {
-      triggerChipPulse(existing.id)
+      triggerChipPulse(existing.id);
     } else {
       setAttachments((prev) => {
-        if (findMatchingAttachment(prev, incomingAttachment.item)) return prev
-        return [...prev, incomingAttachment.item]
-      })
+        if (findMatchingAttachment(prev, incomingAttachment.item)) return prev;
+        return [...prev, incomingAttachment.item];
+      });
     }
-    onIncomingAttachmentConsumed?.()
-    window.setTimeout(() => taRef.current?.focus(), 0)
-  }, [incomingAttachment?.nonce, triggerChipPulse])
+    onIncomingAttachmentConsumed?.();
+    window.setTimeout(() => taRef.current?.focus(), 0);
+  }, [incomingAttachment?.nonce, triggerChipPulse]);
   useLayoutEffect(() => {
-    const el = taRef.current; if (!el) return
-    el.style.height = 'auto'; el.style.height = `${Math.min(160, Math.max(44, el.scrollHeight))}px`
-  }, [draft, session.id])
+    const el = taRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(160, Math.max(44, el.scrollHeight))}px`;
+  }, [draft, session.id]);
 
   useEffect(() => {
-    const kd = (e: globalThis.KeyboardEvent) => { if (e.key === 'Meta' || e.key === 'Control') setModHeld(true) }
-    const ku = (e: globalThis.KeyboardEvent) => { if (e.key === 'Meta' || e.key === 'Control') setModHeld(false) }
-    const bl = () => setModHeld(false)
-    const md = (e: MouseEvent) => { if (cardRef.current && !cardRef.current.contains(e.target as Node)) { setOpenPop(null); setConfirmFull(false); setPreviewChipId(null) } }
-    window.addEventListener('keydown', kd); window.addEventListener('keyup', ku); window.addEventListener('blur', bl); window.addEventListener('mousedown', md)
-    return () => { window.removeEventListener('keydown', kd); window.removeEventListener('keyup', ku); window.removeEventListener('blur', bl); window.removeEventListener('mousedown', md) }
-  }, [])
+    const kd = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Meta" || e.key === "Control") setModHeld(true);
+    };
+    const ku = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Meta" || e.key === "Control") setModHeld(false);
+    };
+    const bl = () => setModHeld(false);
+    const md = (e: MouseEvent) => {
+      if (cardRef.current && !cardRef.current.contains(e.target as Node)) {
+        setOpenPop(null);
+        setConfirmFull(false);
+        setPreviewChipId(null);
+      }
+    };
+    window.addEventListener("keydown", kd);
+    window.addEventListener("keyup", ku);
+    window.addEventListener("blur", bl);
+    window.addEventListener("mousedown", md);
+    return () => {
+      window.removeEventListener("keydown", kd);
+      window.removeEventListener("keyup", ku);
+      window.removeEventListener("blur", bl);
+      window.removeEventListener("mousedown", md);
+    };
+  }, []);
 
-  const configuredModelsCount = useMemo(() => activeModels.filter((m) => m.configured).length, [activeModels])
-  const noModelConfigured = (isLiveMode || activeModels.length === 0) && configuredModelsCount === 0
-  useEffect(() => { if (!noModelConfigured) setNeedModelWarn(false) }, [noModelConfigured])
+  useEffect(() => {
+    if (!openPop && !previewChipId) return;
+    const onEscapePopover = (e: globalThis.KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== "Escape") return;
+      if (
+        e.target instanceof Element &&
+        e.target.closest('[role="dialog"][aria-modal="true"]')
+      )
+        return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOpenPop(null);
+      setConfirmFull(false);
+      setPreviewChipId(null);
+      window.setTimeout(() => taRef.current?.focus(), 0);
+    };
+    window.addEventListener("keydown", onEscapePopover, true);
+    return () => window.removeEventListener("keydown", onEscapePopover, true);
+  }, [openPop, previewChipId]);
 
-  const activeToken = /(?:^|\s)([/@][\w./-]*)$/.exec(draft)?.[1] ?? null
+  const configuredModelsCount = useMemo(
+    () => activeModels.filter((m) => m.configured).length,
+    [activeModels],
+  );
+  const noModelConfigured =
+    (isLiveMode || activeModels.length === 0) && configuredModelsCount === 0;
+  useEffect(() => {
+    if (!noModelConfigured) setNeedModelWarn(false);
+  }, [noModelConfigured]);
+
+  const effectiveCursor =
+    cursorPos !== null && cursorPos <= draft.length ? cursorPos : draft.length;
+  const textBeforeCursor = draft.slice(0, effectiveCursor);
+  const activeToken =
+    /(?:^|\s)([/@][\w./-]*)$/.exec(textBeforeCursor)?.[1] ?? null;
+  const activeTokenStart = activeToken
+    ? textBeforeCursor.length - activeToken.length
+    : -1;
+  const activeTokenKey = activeToken
+    ? `${activeTokenStart}:${activeToken}`
+    : null;
+  useEffect(() => {
+    if (dismissedTokenKey && dismissedTokenKey !== activeTokenKey) {
+      setDismissedTokenKey(null);
+    }
+  }, [activeTokenKey, dismissedTokenKey]);
   const suggestions = useMemo(() => {
-    if (!activeToken) return []
-    const q = activeToken.slice(1).toLowerCase()
-    return activeToken.startsWith('/')
-      ? SLASH_CMDS.filter((c) => c.id.slice(1).includes(q)).map((c) => ({ ...c, kind: 'cmd' as const }))
-      : workspaceFiles.filter((f) => f.toLowerCase().includes(q)).slice(0, 6).map((f) => ({ id: f, label: `@${f}`, detail: '引用工作区文件', kind: 'file' as const }))
-  }, [activeToken, workspaceFiles])
+    if (
+      !activeToken ||
+      (dismissedTokenKey && dismissedTokenKey === activeTokenKey)
+    )
+      return [];
+    const q = activeToken.slice(1).toLowerCase();
+    return activeToken.startsWith("/")
+      ? SLASH_CMDS.filter((c) => c.id.slice(1).includes(q)).map((c) => ({
+          ...c,
+          kind: "cmd" as const,
+        }))
+      : workspaceFiles
+          .filter((f) => f.toLowerCase().includes(q))
+          .slice(0, 6)
+          .map((f) => ({
+            id: f,
+            label: `@${f}`,
+            detail: "引用工作区文件",
+            kind: "file" as const,
+          }));
+  }, [activeToken, activeTokenKey, dismissedTokenKey, workspaceFiles]);
+  cycleGuardRef.current = { disabled, hasSuggestions: suggestions.length > 0 };
 
-  const effectiveDiffCommentsCount = diffComments ? diffComments.length : diffCommentsCount
-  const isRunning = session.status === 'running'
+  useEffect(() => {
+    return kb.registerCommands([
+      {
+        id: "composer.cycle-permission",
+        title: "切换权限模式",
+        category: "输入",
+        description: "在 Plan / 默认审批 / 自动编辑 间安全轮转",
+        keywords: ["permission", "mode", "plan", "auto-edit", "权限", "模式"],
+        defaultBindings: ["shift+tab"],
+        regions: ["composer"],
+        inputSafe: true,
+        allowRepeat: false,
+        when: (ctx) =>
+          !ctx.hasOverlay &&
+          ctx.region === "composer" &&
+          !cycleGuardRef.current.disabled &&
+          !cycleGuardRef.current.hasSuggestions,
+        run: () => {
+          cyclePermissionMode();
+        },
+      },
+    ]);
+  }, [kb.registerCommands, cyclePermissionMode]);
+
+  const effectiveDiffCommentsCount = diffComments
+    ? diffComments.length
+    : diffCommentsCount;
+  const isRunning = session.status === "running";
   const hasSubmittableAttachment =
     effectiveDiffCommentsCount > 0 ||
-    attachments.some((a) => a.kind === 'paste' || a.kind === 'diff_comments')
-  const hasContent = draft.trim().length > 0 || hasSubmittableAttachment
-  const permLabel = PERM_OPTIONS.find((p) => p.mode === permMode)?.label ?? '默认审批'
-  const activeMode: 'send' | 'queue' | 'steer' = isRunning ? (modHeld ? 'steer' : 'queue') : 'send'
-  const mod = isMacPlatform() ? '⌘' : 'Ctrl+'
+    attachments.some((a) => a.kind === "paste" || a.kind === "diff_comments");
+  const hasContent = draft.trim().length > 0 || hasSubmittableAttachment;
+  const permLabel =
+    PERM_OPTIONS.find((p) => p.mode === permMode)?.label ?? "默认审批";
+  const activeMode: "send" | "queue" | "steer" = isRunning
+    ? modHeld
+      ? "steer"
+      : "queue"
+    : "send";
+  const mod = isMacPlatform() ? "⌘" : "Ctrl+";
 
   const removeAttachment = (id: string) => {
-    setAttachments((p) => p.filter((x) => x.id !== id))
-    setPreviewChipId((cur) => (cur === id ? null : cur))
-  }
-  const applySuggestion = (item: { id: string; label: string; kind: 'cmd' | 'file' }) => {
-    if (!activeToken) return
-    const start = draft.lastIndexOf(activeToken)
-    if (item.kind === 'file') {
-      setDraft(draft.slice(0, start).trimEnd())
-      setAttachments((p) => (p.some((a) => a.kind === 'file' && (a.filePath ?? a.label) === item.id) ? p : [...p, { id: `att-${Date.now()}`, kind: 'file', label: item.id, filePath: item.id }]))
-    } else setDraft(`${draft.slice(0, start)}${item.label} `)
-    setSuggestIdx(0); taRef.current?.focus()
-  }
-  const submit = (mode: 'send' | 'queue' | 'steer') => {
-    const clean = draft.trim()
-    if ((!clean && !hasSubmittableAttachment) || disabled) return
-    if (noModelConfigured) { setNeedModelWarn(true); return }
-    const diffAttachment: ComposerAttachment[] = effectiveDiffCommentsCount > 0
-      ? [buildDiffCommentsAttachment(diffComments, effectiveDiffCommentsCount, `diff-${Date.now()}`)]
-      : []
-    const merged: ComposerAttachment[] = [...attachments, ...diffAttachment]
-    onSend(clean, mode, { mode, attachments: merged.length ? merged : undefined, permissionPreset: permMode, model: modelName, effort })
-    setDraft(''); setAttachments([]); setPreviewChipId(null); if (effectiveDiffCommentsCount > 0) onClearDiffComments?.()
-  }
-  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return
-    if (suggestions.length > 0) {
-      if (e.key === 'ArrowDown') { e.preventDefault(); setSuggestIdx((i) => (i + 1) % suggestions.length); return }
-      if (e.key === 'ArrowUp') { e.preventDefault(); setSuggestIdx((i) => (i - 1 + suggestions.length) % suggestions.length); return }
-      if (e.key === 'Escape') { e.preventDefault(); setDraft((d) => `${d} `); return }
-      if (e.key === 'Enter' && !e.shiftKey) { const hit = suggestions[Math.min(suggestIdx, suggestions.length - 1)]; if (hit) { e.preventDefault(); applySuggestion(hit); return } }
+    setAttachments((p) => p.filter((x) => x.id !== id));
+    setPreviewChipId((cur) => (cur === id ? null : cur));
+  };
+  const applySuggestion = (item: {
+    id: string;
+    label: string;
+    kind: "cmd" | "file";
+  }) => {
+    if (!activeToken || activeTokenStart < 0) return;
+    const before = draft.slice(0, activeTokenStart);
+    const after = draft.slice(effectiveCursor);
+    if (item.kind === "file") {
+      const trimmedBefore = before.trimEnd();
+      const nextDraft = `${trimmedBefore}${after ? (trimmedBefore ? " " : "") + after.trimStart() : ""}`;
+      setDraft(nextDraft);
+      setCursorPos(trimmedBefore.length);
+      setAttachments((p) =>
+        p.some((a) => a.kind === "file" && (a.filePath ?? a.label) === item.id)
+          ? p
+          : [
+              ...p,
+              {
+                id: `att-${Date.now()}`,
+                kind: "file",
+                label: item.id,
+                filePath: item.id,
+              },
+            ],
+      );
+    } else {
+      const inserted = `${before}${item.label} `;
+      setDraft(`${inserted}${after}`);
+      setCursorPos(inserted.length);
     }
-    if (e.key === 'Escape' && (openPop || previewChipId)) { e.preventDefault(); setOpenPop(null); setConfirmFull(false); setPreviewChipId(null); return }
-    if (e.key !== 'Enter' || e.shiftKey) return
-    e.preventDefault(); submit(isRunning ? (e.metaKey || e.ctrlKey ? 'steer' : 'queue') : 'send')
-  }
+    setDismissedTokenKey(null);
+    setSuggestIdx(0);
+    taRef.current?.focus();
+  };
+  const submit = (mode: "send" | "queue" | "steer") => {
+    const clean = draft.trim();
+    if ((!clean && !hasSubmittableAttachment) || disabled) return;
+    if (noModelConfigured) {
+      setNeedModelWarn(true);
+      return;
+    }
+    const diffAttachment: ComposerAttachment[] =
+      effectiveDiffCommentsCount > 0
+        ? [
+            buildDiffCommentsAttachment(
+              diffComments,
+              effectiveDiffCommentsCount,
+              `diff-${Date.now()}`,
+            ),
+          ]
+        : [];
+    const merged: ComposerAttachment[] = [...attachments, ...diffAttachment];
+    onSend(clean, mode, {
+      mode,
+      attachments: merged.length ? merged : undefined,
+      permissionPreset: permMode,
+      model: modelName,
+      effort,
+    });
+    setDraft("");
+    setCursorPos(null);
+    setDismissedTokenKey(null);
+    setAttachments([]);
+    setPreviewChipId(null);
+    if (effectiveDiffCommentsCount > 0) onClearDiffComments?.();
+  };
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (suggestions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSuggestIdx((i) => (i + 1) % suggestions.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSuggestIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (activeTokenKey) setDismissedTokenKey(activeTokenKey);
+        return;
+      }
+      if (
+        (e.key === "Enter" && !e.shiftKey) ||
+        (e.key === "Tab" &&
+          !e.shiftKey &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey)
+      ) {
+        const hit = suggestions[Math.min(suggestIdx, suggestions.length - 1)];
+        if (hit) {
+          e.preventDefault();
+          applySuggestion(hit);
+          return;
+        }
+      }
+    }
+    if (e.key === "Escape" && (openPop || previewChipId)) {
+      e.preventDefault();
+      e.stopPropagation();
+      setOpenPop(null);
+      setConfirmFull(false);
+      setPreviewChipId(null);
+      return;
+    }
+    if (e.key !== "Enter" || e.shiftKey) return;
+    e.preventDefault();
+    submit(isRunning ? (e.metaKey || e.ctrlKey ? "steer" : "queue") : "send");
+  };
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const text = e.clipboardData.getData('text/plain')
-    if (text.length < 260 && text.split('\n').length < 6) return
-    e.preventDefault()
-    const lineCount = text.split('\n').length
-    setAttachments((p) => [...p, { id: `paste-${Date.now()}`, kind: 'paste', label: `粘贴片段 (${lineCount} 行)`, detail: text.slice(0, 120), content: text }])
-  }
-  const togglePop = (pop: 'attach' | 'perm') => { setOpenPop(openPop === pop ? null : pop); setConfirmFull(false); setPreviewChipId(null) }
-  const appendTrigger = (sym: string) => { setDraft((d) => `${d}${d && !d.endsWith(' ') ? ' ' : ''}${sym}`); setOpenPop(null); taRef.current?.focus() }
-  const placeholder = disabled ? '节点已离线，重连后可继续' : noModelConfigured ? '请先配置模型后再发送消息…' : isRunning ? `继续输入… Enter 排队 · ${mod}Enter Steer` : '输入消息，/ 命令，@ 文件…'
+    const text = e.clipboardData.getData("text/plain");
+    if (text.length < 260 && text.split("\n").length < 6) return;
+    e.preventDefault();
+    const lineCount = text.split("\n").length;
+    setAttachments((p) => [
+      ...p,
+      {
+        id: `paste-${Date.now()}`,
+        kind: "paste",
+        label: `粘贴片段 (${lineCount} 行)`,
+        detail: text.slice(0, 120),
+        content: text,
+      },
+    ]);
+  };
+  const togglePop = (pop: "attach" | "perm") => {
+    setOpenPop(openPop === pop ? null : pop);
+    setConfirmFull(false);
+    setPreviewChipId(null);
+  };
+  const appendTrigger = (sym: string) => {
+    setDraft((d) => {
+      const next = `${d}${d && !d.endsWith(" ") ? " " : ""}${sym}`;
+      setCursorPos(next.length);
+      return next;
+    });
+    setDismissedTokenKey(null);
+    setOpenPop(null);
+    taRef.current?.focus();
+  };
+  const placeholder = disabled
+    ? "节点已离线，重连后可继续"
+    : noModelConfigured
+      ? "请先配置模型后再发送消息…"
+      : isRunning
+        ? `继续输入… Enter 排队 · ${mod}Enter Steer`
+        : "输入消息，/ 命令，@ 文件…";
 
   return (
     <div className="composer-inner">
       {noModelConfigured && (
-        <div className={`composer-warn-bar ${needModelWarn ? 'emphasized' : ''}`} role="status" data-testid="composer-no-model-banner">
-          <span className="composer-inline"><AlertCircle size={13} style={{ color: 'var(--metis-status-working)', flexShrink: 0 }} /><span>请先配置至少一个模型或 API Key</span></span>
-          <button type="button" className="btn-primary composer-warn-btn" onClick={() => onOpenModelSettings?.()}>去配置模型 →</button>
+        <div
+          className={`composer-warn-bar ${needModelWarn ? "emphasized" : ""}`}
+          role="status"
+          data-testid="composer-no-model-banner"
+        >
+          <span className="composer-inline">
+            <AlertCircle
+              size={13}
+              style={{ color: "var(--metis-status-working)", flexShrink: 0 }}
+            />
+            <span>请先配置至少一个模型或 API Key</span>
+          </span>
+          <button
+            type="button"
+            className="btn-primary composer-warn-btn"
+            onClick={() => onOpenModelSettings?.()}
+          >
+            去配置模型 →
+          </button>
         </div>
       )}
-      <div className="composer-card" ref={cardRef}>
+      {queuedMessages.length > 0 && (
+        <div
+          className="composer-queue-bar"
+          role="region"
+          aria-label="已排队消息"
+          data-testid="composer-queue-bar"
+        >
+          <div className="composer-queue-head">
+            <span>已排队 {queuedMessages.length} 条（本轮结束后自动发送）</span>
+          </div>
+          <div className="composer-queue-list">
+            {queuedMessages.map((item) => (
+              <div
+                key={item.id}
+                className="composer-queue-item"
+                data-queue-kind={item.queue}
+              >
+                <span className="composer-queue-text" title={item.text}>
+                  {item.text}
+                </span>
+                {onRemoveQueued && (
+                  <button
+                    type="button"
+                    className="composer-queue-remove"
+                    aria-label="移除排队消息"
+                    title="移除该排队消息"
+                    onClick={() => onRemoveQueued(item.id)}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="composer-card" ref={cardRef} data-focus-region="composer">
         {(attachments.length > 0 || effectiveDiffCommentsCount > 0) && (
           <div className="composer-tray" data-testid="composer-tray">
             {attachments.map((att) => {
-              const isOpen = previewChipId === att.id
-              const isDiff = att.kind === 'diff_snippet' || att.kind === 'diff_comments'
-              const isCode = att.kind === 'file_snippet' || att.kind === 'diff_snippet' || att.kind === 'paste'
-              const meta = formatAttachmentMeta(att)
-              const bodyText = att.content ?? att.detail ?? att.filePath ?? att.label
+              const isOpen = previewChipId === att.id;
+              const isDiff =
+                att.kind === "diff_snippet" || att.kind === "diff_comments";
+              const isCode =
+                att.kind === "file_snippet" ||
+                att.kind === "diff_snippet" ||
+                att.kind === "paste";
+              const meta = formatAttachmentMeta(att);
+              const bodyText =
+                att.content ?? att.detail ?? att.filePath ?? att.label;
               return (
                 <div key={att.id} className="composer-att-anchor">
-                  <span className={`composer-att-chip mono ${isDiff ? 'diff' : ''} ${att.kind === 'quote' ? 'quote' : ''} ${isOpen ? 'open' : ''} ${pulsingChipId === att.id ? 'pulse' : ''}`}>
+                  <span
+                    className={`composer-att-chip mono ${isDiff ? "diff" : ""} ${att.kind === "quote" ? "quote" : ""} ${isOpen ? "open" : ""} ${pulsingChipId === att.id ? "pulse" : ""}`}
+                  >
                     <button
                       type="button"
                       className="composer-att-trigger"
                       aria-expanded={isOpen}
                       title={att.detail ?? att.label}
-                      onClick={() => { setOpenPop(null); setPreviewChipId((cur) => (cur === att.id ? null : att.id)) }}
+                      onClick={() => {
+                        setOpenPop(null);
+                        setPreviewChipId((cur) =>
+                          cur === att.id ? null : att.id,
+                        );
+                      }}
                     >
                       <AttachmentKindIcon kind={att.kind} size={11} />
                       <span className="composer-att-label">{att.label}</span>
@@ -338,18 +843,32 @@ export function FloatingComposer({
                       type="button"
                       className="composer-att-remove"
                       aria-label={`移除 ${att.label}`}
-                      onClick={(e) => { e.stopPropagation(); removeAttachment(att.id) }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeAttachment(att.id);
+                      }}
                     >
                       <X size={11} />
                     </button>
                   </span>
                   {isOpen && (
-                    <div className="composer-att-popover" role="dialog" aria-label={att.label} data-testid="composer-att-popover">
+                    <div
+                      className="composer-att-popover"
+                      role="dialog"
+                      aria-label={att.label}
+                      data-testid="composer-att-popover"
+                    >
                       <div className="composer-att-pop-head">
                         <span className="composer-att-pop-title">
                           <AttachmentKindIcon kind={att.kind} size={12} />
-                          <span className="composer-att-pop-title-text mono">{att.label}</span>
-                          {meta && <span className="composer-att-pop-meta mono">{meta}</span>}
+                          <span className="composer-att-pop-title-text mono">
+                            {att.label}
+                          </span>
+                          {meta && (
+                            <span className="composer-att-pop-meta mono">
+                              {meta}
+                            </span>
+                          )}
                         </span>
                         <span className="composer-att-pop-actions">
                           {onJumpToAttachment && canJumpAttachment(att) && (
@@ -358,107 +877,161 @@ export function FloatingComposer({
                               className="composer-att-pop-jump"
                               data-testid="composer-att-jump"
                               onClick={() => {
-                                onJumpToAttachment(att)
-                                setPreviewChipId(null)
+                                onJumpToAttachment(att);
+                                setPreviewChipId(null);
                               }}
                             >
                               <CornerUpRight size={11} />
                               <span>跳转</span>
                             </button>
                           )}
-                          <button type="button" className="composer-att-pop-remove" onClick={() => removeAttachment(att.id)}>移除</button>
+                          <button
+                            type="button"
+                            className="composer-att-pop-remove"
+                            onClick={() => removeAttachment(att.id)}
+                          >
+                            移除
+                          </button>
                         </span>
                       </div>
-                      {att.kind === 'diff_snippet' && (att.focusText || att.hunkHeader) && (
-                        <div className="composer-att-pop-sub mono">
-                          {att.focusText && (
-                            <span className="composer-att-pop-focus" title={att.focusText}>
-                              焦点: {att.focusText}
-                            </span>
-                          )}
-                          {att.hunkHeader && (
-                            <span className="composer-att-pop-hunk" title={att.hunkHeader}>
-                              {att.hunkHeader}
-                            </span>
-                          )}
-                        </div>
-                      )}
+                      {att.kind === "diff_snippet" &&
+                        (att.focusText || att.hunkHeader) && (
+                          <div className="composer-att-pop-sub mono">
+                            {att.focusText && (
+                              <span
+                                className="composer-att-pop-focus"
+                                title={att.focusText}
+                              >
+                                焦点: {att.focusText}
+                              </span>
+                            )}
+                            {att.hunkHeader && (
+                              <span
+                                className="composer-att-pop-hunk"
+                                title={att.hunkHeader}
+                              >
+                                {att.hunkHeader}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       <div className="composer-att-pop-body">
-                        {att.kind === 'diff_comments' && att.comments && att.comments.length > 0 ? (
+                        {att.kind === "diff_comments" &&
+                        att.comments &&
+                        att.comments.length > 0 ? (
                           <div className="composer-att-pop-comments">
                             {att.comments.map((c, idx) => (
                               <div
                                 key={c.id || `${c.filePath}:${c.line}:${idx}`}
-                                className={`composer-att-pop-comment ${onJumpToAttachment ? 'clickable' : ''}`}
+                                className={`composer-att-pop-comment ${onJumpToAttachment ? "clickable" : ""}`}
                               >
                                 {onJumpToAttachment ? (
                                   <button
                                     type="button"
                                     className="composer-att-pop-comment-main"
                                     onClick={() => {
-                                      onJumpToAttachment(att, c)
-                                      setPreviewChipId(null)
+                                      onJumpToAttachment(att, c);
+                                      setPreviewChipId(null);
                                     }}
                                     title={`跳转到 ${formatCommentRange(c)}`}
                                   >
-                                    <span className="composer-att-pop-comment-loc mono">{formatCommentRange(c)}</span>
-                                    <span className="composer-att-pop-comment-body">{c.body}</span>
+                                    <span className="composer-att-pop-comment-loc mono">
+                                      {formatCommentRange(c)}
+                                    </span>
+                                    <span className="composer-att-pop-comment-body">
+                                      {c.body}
+                                    </span>
                                   </button>
                                 ) : (
                                   <div className="composer-att-pop-comment-main">
-                                    <span className="composer-att-pop-comment-loc mono">{formatCommentRange(c)}</span>
-                                    <span className="composer-att-pop-comment-body">{c.body}</span>
+                                    <span className="composer-att-pop-comment-loc mono">
+                                      {formatCommentRange(c)}
+                                    </span>
+                                    <span className="composer-att-pop-comment-body">
+                                      {c.body}
+                                    </span>
                                   </div>
                                 )}
                               </div>
                             ))}
                           </div>
                         ) : isCode ? (
-                          <pre className="composer-att-pop-code">{bodyText}</pre>
+                          <pre className="composer-att-pop-code">
+                            {bodyText}
+                          </pre>
                         ) : (
-                          <div className="composer-att-pop-text">{bodyText}</div>
+                          <div className="composer-att-pop-text">
+                            {bodyText}
+                          </div>
                         )}
                       </div>
                     </div>
                   )}
                 </div>
-              )
+              );
             })}
             {effectiveDiffCommentsCount > 0 && (
               <div className="composer-att-anchor">
-                <span className={`composer-att-chip diff mono ${previewChipId === VIRTUAL_DIFF_CHIP_ID ? 'open' : ''}`}>
+                <span
+                  className={`composer-att-chip diff mono ${previewChipId === VIRTUAL_DIFF_CHIP_ID ? "open" : ""}`}
+                >
                   <button
                     type="button"
                     className="composer-att-trigger"
                     aria-expanded={previewChipId === VIRTUAL_DIFF_CHIP_ID}
-                    onClick={() => { setOpenPop(null); setPreviewChipId((cur) => (cur === VIRTUAL_DIFF_CHIP_ID ? null : VIRTUAL_DIFF_CHIP_ID)) }}
+                    onClick={() => {
+                      setOpenPop(null);
+                      setPreviewChipId((cur) =>
+                        cur === VIRTUAL_DIFF_CHIP_ID
+                          ? null
+                          : VIRTUAL_DIFF_CHIP_ID,
+                      );
+                    }}
                   >
                     <FileDiff size={11} className="composer-att-icon" />
-                    <span className="composer-att-label">Diff 批注 ({effectiveDiffCommentsCount})</span>
+                    <span className="composer-att-label">
+                      Diff 批注 ({effectiveDiffCommentsCount})
+                    </span>
                   </button>
                   {onClearDiffComments && (
                     <button
                       type="button"
                       className="composer-att-remove"
                       aria-label="清空 Diff 批注"
-                      onClick={(e) => { e.stopPropagation(); setPreviewChipId((cur) => (cur === VIRTUAL_DIFF_CHIP_ID ? null : cur)); onClearDiffComments() }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPreviewChipId((cur) =>
+                          cur === VIRTUAL_DIFF_CHIP_ID ? null : cur,
+                        );
+                        onClearDiffComments();
+                      }}
                     >
                       <X size={11} />
                     </button>
                   )}
                 </span>
                 {previewChipId === VIRTUAL_DIFF_CHIP_ID && (
-                  <div className="composer-att-popover" role="dialog" aria-label="Diff 批注预览" data-testid="composer-att-popover">
+                  <div
+                    className="composer-att-popover"
+                    role="dialog"
+                    aria-label="Diff 批注预览"
+                    data-testid="composer-att-popover"
+                  >
                     <div className="composer-att-pop-head">
                       <span className="composer-att-pop-title">
                         <FileDiff size={12} className="composer-att-icon" />
-                        <span className="composer-att-pop-title-text">Diff 批注 ({effectiveDiffCommentsCount})</span>
+                        <span className="composer-att-pop-title-text">
+                          Diff 批注 ({effectiveDiffCommentsCount})
+                        </span>
                       </span>
                       {onClearDiffComments && (
                         <button
                           type="button"
                           className="composer-att-pop-remove"
-                          onClick={() => { setPreviewChipId(null); onClearDiffComments() }}
+                          onClick={() => {
+                            setPreviewChipId(null);
+                            onClearDiffComments();
+                          }}
                         >
                           移除
                         </button>
@@ -468,46 +1041,69 @@ export function FloatingComposer({
                       {diffComments && diffComments.length > 0 ? (
                         <div className="composer-att-pop-comments">
                           {diffComments.map((c) => (
-                              <div key={c.id} className={`composer-att-pop-comment ${onJumpToAttachment ? 'clickable' : ''}`}>
-                                {onJumpToAttachment ? (
-                                  <button
-                                    type="button"
-                                    className="composer-att-pop-comment-main"
-                                    onClick={() => {
-                                      const virtualAtt = buildDiffCommentsAttachment(diffComments, effectiveDiffCommentsCount, VIRTUAL_DIFF_CHIP_ID)
-                                      onJumpToAttachment(virtualAtt, toDiffCommentPayload(c))
-                                      setPreviewChipId(null)
-                                    }}
-                                    title={`跳转到 ${formatCommentRange(c)}`}
-                                  >
-                                    <span className="composer-att-pop-comment-loc mono">{formatCommentRange(c)}</span>
-                                    <span className="composer-att-pop-comment-body">{c.body}</span>
-                                  </button>
-                                ) : (
-                                  <div className="composer-att-pop-comment-main">
-                                    <span className="composer-att-pop-comment-loc mono">{formatCommentRange(c)}</span>
-                                    <span className="composer-att-pop-comment-body">{c.body}</span>
-                                  </div>
-                                )}
-                                {onRemoveDiffComment && (
-                                  <button
-                                    type="button"
-                                    className="composer-att-remove composer-att-pop-comment-del"
-                                    aria-label={`移除 ${formatCommentRange(c)} 批注`}
-                                    onClick={(e) => {
-                                      e.stopPropagation()
-                                      if (diffComments.length <= 1) setPreviewChipId(null)
-                                      onRemoveDiffComment(c.id)
-                                    }}
-                                  >
-                                    <X size={11} />
-                                  </button>
-                                )}
-                              </div>
+                            <div
+                              key={c.id}
+                              className={`composer-att-pop-comment ${onJumpToAttachment ? "clickable" : ""}`}
+                            >
+                              {onJumpToAttachment ? (
+                                <button
+                                  type="button"
+                                  className="composer-att-pop-comment-main"
+                                  onClick={() => {
+                                    const virtualAtt =
+                                      buildDiffCommentsAttachment(
+                                        diffComments,
+                                        effectiveDiffCommentsCount,
+                                        VIRTUAL_DIFF_CHIP_ID,
+                                      );
+                                    onJumpToAttachment(
+                                      virtualAtt,
+                                      toDiffCommentPayload(c),
+                                    );
+                                    setPreviewChipId(null);
+                                  }}
+                                  title={`跳转到 ${formatCommentRange(c)}`}
+                                >
+                                  <span className="composer-att-pop-comment-loc mono">
+                                    {formatCommentRange(c)}
+                                  </span>
+                                  <span className="composer-att-pop-comment-body">
+                                    {c.body}
+                                  </span>
+                                </button>
+                              ) : (
+                                <div className="composer-att-pop-comment-main">
+                                  <span className="composer-att-pop-comment-loc mono">
+                                    {formatCommentRange(c)}
+                                  </span>
+                                  <span className="composer-att-pop-comment-body">
+                                    {c.body}
+                                  </span>
+                                </div>
+                              )}
+                              {onRemoveDiffComment && (
+                                <button
+                                  type="button"
+                                  className="composer-att-remove composer-att-pop-comment-del"
+                                  aria-label={`移除 ${formatCommentRange(c)} 批注`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (diffComments.length <= 1)
+                                      setPreviewChipId(null);
+                                    onRemoveDiffComment(c.id);
+                                  }}
+                                >
+                                  <X size={11} />
+                                </button>
+                              )}
+                            </div>
                           ))}
                         </div>
                       ) : (
-                        <div className="composer-att-pop-text">共 {effectiveDiffCommentsCount} 条 Diff 行内批注将在发送时附带。</div>
+                        <div className="composer-att-pop-text">
+                          共 {effectiveDiffCommentsCount} 条 Diff
+                          行内批注将在发送时附带。
+                        </div>
                       )}
                     </div>
                   </div>
@@ -518,56 +1114,184 @@ export function FloatingComposer({
         )}
         <div className="composer-editor-anchor">
           {suggestions.length > 0 && (
-            <div className="popover-menu composer-suggest-menu" data-testid="composer-suggest-menu">
-              <div className="popover-label">{activeToken?.startsWith('/') ? '快捷命令' : '引用工作区文件'}</div>
-              {suggestions.map((item, idx) => <button key={item.id} type="button" className={`popover-item ${idx === Math.min(suggestIdx, suggestions.length - 1) ? 'active' : ''}`} onMouseDown={(e) => { e.preventDefault(); applySuggestion(item) }}><span className="mono">{item.label}</span><span className="perm-item-desc">{item.detail}</span></button>)}
+            <div
+              className="popover-menu composer-suggest-menu"
+              data-testid="composer-suggest-menu"
+            >
+              <div className="popover-label">
+                {activeToken?.startsWith("/") ? "快捷命令" : "引用工作区文件"}
+              </div>
+              {suggestions.map((item, idx) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`popover-item ${idx === Math.min(suggestIdx, suggestions.length - 1) ? "active" : ""}`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySuggestion(item);
+                  }}
+                >
+                  <span className="mono">{item.label}</span>
+                  <span className="perm-item-desc">{item.detail}</span>
+                </button>
+              ))}
             </div>
           )}
-          <textarea ref={bindTextarea} className="composer-textarea" value={draft} disabled={disabled} rows={1} onFocus={onFocusComposer} onChange={(e) => { setDraft(e.target.value); setSuggestIdx(0) }} onKeyDown={onKeyDown} onPaste={onPaste} placeholder={placeholder} />
+          <textarea
+            ref={bindTextarea}
+            className="composer-textarea"
+            data-focus-primary="true"
+            value={draft}
+            disabled={disabled}
+            rows={1}
+            onFocus={onFocusComposer}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              setCursorPos(e.target.selectionStart);
+              setSuggestIdx(0);
+            }}
+            onSelect={(e) => setCursorPos(e.currentTarget.selectionStart)}
+            onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart)}
+            onClick={(e) => setCursorPos(e.currentTarget.selectionStart)}
+            onKeyDown={onKeyDown}
+            onPaste={onPaste}
+            placeholder={placeholder}
+          />
         </div>
         <div className="composer-toolbar">
           <div className="composer-left">
             <div className="pop-anchor">
-              <button type="button" className="icon-btn icon-btn-sm" disabled={disabled} onClick={() => togglePop('attach')} aria-label="添加上下文或附件" title="添加文件、引用或命令"><Plus size={14} /></button>
-              {openPop === 'attach' && (
+              <button
+                type="button"
+                className="icon-btn icon-btn-sm"
+                disabled={disabled}
+                onClick={() => togglePop("attach")}
+                aria-label="添加上下文或附件"
+                title="添加文件、引用或命令"
+              >
+                <Plus size={14} />
+              </button>
+              {openPop === "attach" && (
                 <div className="popover-menu">
-                  <button type="button" className="popover-item" onClick={() => appendTrigger('@')}><span className="composer-inline"><Paperclip size={13} /> 引用工作区文件</span><span className="kbd mono">@</span></button>
-                  <button type="button" className="popover-item" onClick={() => {
-                    const branchNote = `当前分支: ${session.branch}`
-                    const nextAtt: ComposerAttachment = {
-                      id: `q-${Date.now()}`,
-                      kind: 'quote',
-                      label: `上下文引用 · ${session.branch}`,
-                      detail: branchNote,
-                      content: branchNote,
-                    }
-                    const existing = findMatchingAttachment(attachmentsRef.current, nextAtt)
-                    if (existing) triggerChipPulse(existing.id)
-                    else setAttachments((p) => [...p, nextAtt])
-                    setOpenPop(null)
-                    taRef.current?.focus()
-                  }}><span className="composer-inline"><Quote size={13} /> 引用当前分支</span></button>
-                  <button type="button" className="popover-item" onClick={() => appendTrigger('/')}><span>插入命令</span><span className="kbd mono">/</span></button>
+                  <button
+                    type="button"
+                    className="popover-item"
+                    onClick={() => appendTrigger("@")}
+                  >
+                    <span className="composer-inline">
+                      <Paperclip size={13} /> 引用工作区文件
+                    </span>
+                    <span className="kbd mono">@</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="popover-item"
+                    onClick={() => {
+                      const branchNote = `当前分支: ${session.branch}`;
+                      const nextAtt: ComposerAttachment = {
+                        id: `q-${Date.now()}`,
+                        kind: "quote",
+                        label: `上下文引用 · ${session.branch}`,
+                        detail: branchNote,
+                        content: branchNote,
+                      };
+                      const existing = findMatchingAttachment(
+                        attachmentsRef.current,
+                        nextAtt,
+                      );
+                      if (existing) triggerChipPulse(existing.id);
+                      else setAttachments((p) => [...p, nextAtt]);
+                      setOpenPop(null);
+                      taRef.current?.focus();
+                    }}
+                  >
+                    <span className="composer-inline">
+                      <Quote size={13} /> 引用当前分支
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="popover-item"
+                    onClick={() => appendTrigger("/")}
+                  >
+                    <span>插入命令</span>
+                    <span className="kbd mono">/</span>
+                  </button>
                 </div>
               )}
             </div>
             <div className="pop-anchor">
-              <button type="button" className={`composer-chip ${permMode === 'full-access' ? 'danger' : ''}`} disabled={disabled} onClick={() => togglePop('perm')}><Shield size={12} /><span>{permLabel}</span></button>
-              {openPop === 'perm' && (
+              <button
+                type="button"
+                className={`composer-chip perm-chip perm-${permMode}${permMode === "full-access" ? " danger" : ""}${permPulse ? " perm-pulse" : ""}`}
+                disabled={disabled}
+                onClick={() => togglePop("perm")}
+                title={`权限模式：${permLabel}（⇧Tab 切换）`}
+                data-perm-mode={permMode}
+              >
+                <Shield size={12} />
+                <span>{permLabel}</span>
+              </button>
+              {openPop === "perm" && (
                 <div className="popover-menu perm-popover">
-                  <div className="popover-label">权限模式</div>
+                  <div className="popover-label perm-popover-head">
+                    <span>权限模式</span>
+                    <span className="perm-kbd-hint mono">⇧Tab 切换</span>
+                  </div>
                   {PERM_OPTIONS.map((opt) => (
-                    <button key={opt.mode} type="button" className={`popover-item perm-item ${permMode === opt.mode ? 'active' : ''}`} onClick={() => { if (opt.mode === 'full-access' && permMode !== 'full-access') { setConfirmFull(true); return } setPermMode(opt.mode); setConfirmFull(false); setOpenPop(null) }}>
-                      <span className="perm-item-head"><span>{opt.label}</span>{opt.mode === 'full-access' && <span className="perm-risk-tag">高风险</span>}</span>
+                    <button
+                      key={opt.mode}
+                      type="button"
+                      className={`popover-item perm-item ${permMode === opt.mode ? "active" : ""}`}
+                      onClick={() => {
+                        if (
+                          opt.mode === "full-access" &&
+                          permMode !== "full-access"
+                        ) {
+                          setConfirmFull(true);
+                          return;
+                        }
+                        setPermMode(opt.mode);
+                        setConfirmFull(false);
+                        setOpenPop(null);
+                      }}
+                    >
+                      <span className="perm-item-head">
+                        <span>{opt.label}</span>
+                        {opt.mode === "full-access" && (
+                          <span className="perm-risk-tag">高风险</span>
+                        )}
+                      </span>
                       <span className="perm-item-desc">{opt.desc}</span>
                     </button>
                   ))}
                   {confirmFull && (
-                    <div className="perm-confirm-box" data-testid="full-access-confirm">
-                      <span>切入完全访问将跳过全部命令与文件写入审批，确认继续？</span>
+                    <div
+                      className="perm-confirm-box"
+                      data-testid="full-access-confirm"
+                    >
+                      <span>
+                        切入完全访问将跳过全部命令与文件写入审批，确认继续？
+                      </span>
                       <div className="perm-confirm-actions">
-                        <button type="button" className="btn-secondary" onClick={() => setConfirmFull(false)}>取消</button>
-                        <button type="button" className="btn-danger" onClick={() => { setPermMode('full-access'); setConfirmFull(false); setOpenPop(null) }}>确认启用</button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => setConfirmFull(false)}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-danger"
+                          onClick={() => {
+                            setPermMode("full-access");
+                            setConfirmFull(false);
+                            setOpenPop(null);
+                          }}
+                        >
+                          确认启用
+                        </button>
                       </div>
                     </div>
                   )}
@@ -584,9 +1308,17 @@ export function FloatingComposer({
               effortByModel={effortByModel}
               activeEffort={effort}
               disabled={disabled}
-              open={openPop === 'model'}
-              onOpenChange={(next) => { setOpenPop(next ? 'model' : null); setConfirmFull(false) }}
-              onSelectModel={(p, m, eff) => { setProvider(p); setModelName(m); setEffort(eff); onSelectModel?.(p, m, eff) }}
+              open={openPop === "model"}
+              onOpenChange={(next) => {
+                setOpenPop(next ? "model" : null);
+                setConfirmFull(false);
+              }}
+              onSelectModel={(p, m, eff) => {
+                setProvider(p);
+                setModelName(m);
+                setEffort(eff);
+                onSelectModel?.(p, m, eff);
+              }}
               onOpenModelSettings={onOpenModelSettings}
               onReturnFocus={() => taRef.current?.focus()}
             />
@@ -597,21 +1329,67 @@ export function FloatingComposer({
               effortByModel={effortByModel}
               activeEffort={effort}
               disabled={disabled}
-              open={openPop === 'effort'}
-              onOpenChange={(next) => { setOpenPop(next ? 'effort' : null); setConfirmFull(false) }}
-              onSelectModel={(p, m, eff) => { setProvider(p); setModelName(m); setEffort(eff); onSelectModel?.(p, m, eff) }}
+              open={openPop === "effort"}
+              onOpenChange={(next) => {
+                setOpenPop(next ? "effort" : null);
+                setConfirmFull(false);
+              }}
+              onSelectModel={(p, m, eff) => {
+                setProvider(p);
+                setModelName(m);
+                setEffort(eff);
+                onSelectModel?.(p, m, eff);
+              }}
               onReturnFocus={() => taRef.current?.focus()}
             />
-            {isRunning && <button type="button" className="btn-danger composer-action-btn" onClick={onStop} aria-label="停止运行"><Square size={11} /><span>停止</span></button>}
+            {isRunning && (
+              <button
+                type="button"
+                className="btn-danger composer-action-btn"
+                onClick={onStop}
+                aria-label="停止运行"
+              >
+                <Square size={11} />
+                <span>停止</span>
+              </button>
+            )}
             {(!isRunning || hasContent) && (
-              <button type="button" className={`${activeMode === 'steer' ? 'btn-secondary' : 'btn-primary'} composer-action-btn`} disabled={disabled || !hasContent || noModelConfigured} onClick={() => submit(activeMode)} title={noModelConfigured ? '请先配置模型' : isRunning ? `Enter 排队 · ${mod}Enter Steer` : '发送 (Enter)'}>
-                {activeMode === 'steer' ? <CornerDownRight size={13} /> : <ArrowUp size={13} />}<span>{activeMode === 'steer' ? 'Steer' : activeMode === 'queue' ? '排队' : '发送'}</span>
+              <button
+                type="button"
+                className={`${activeMode === "steer" ? "btn-secondary" : "btn-primary"} composer-action-btn`}
+                disabled={disabled || !hasContent || noModelConfigured}
+                onClick={() => submit(activeMode)}
+                title={
+                  noModelConfigured
+                    ? "请先配置模型"
+                    : isRunning
+                      ? `Enter 排队 · ${mod}Enter Steer`
+                      : "发送 (Enter)"
+                }
+              >
+                {activeMode === "steer" ? (
+                  <CornerDownRight size={13} />
+                ) : (
+                  <ArrowUp size={13} />
+                )}
+                <span>
+                  {activeMode === "steer"
+                    ? "Steer"
+                    : activeMode === "queue"
+                      ? "排队"
+                      : "发送"}
+                </span>
               </button>
             )}
           </div>
         </div>
       </div>
-      <SessionTelemetryStrip session={session} activeModelsCount={configuredModelsCount} onCompactContext={onCompactContext} onOpenModelSettings={() => onOpenModelSettings?.()} />
+      <SessionTelemetryStrip
+        session={session}
+        activeModelsCount={configuredModelsCount}
+        onCompactContext={onCompactContext}
+        onOpenModelSettings={() => onOpenModelSettings?.()}
+      />
     </div>
-  )
+  );
 }

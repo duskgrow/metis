@@ -1,221 +1,272 @@
 import type {
-  IpcResult,
-  MetisDesktopBridge,
-  MetisIpcChannels,
-  StreamEventBatch,
-} from './ipc-contract.js'
+    IpcResult,
+    MetisDesktopBridge,
+    MetisIpcChannels,
+    StreamEventBatch,
+} from "./ipc-contract.js";
 
 interface ElectronPreloadModule {
-  readonly contextBridge: {
-    exposeInMainWorld(apiKey: string, api: unknown): void
-  }
-  readonly ipcRenderer: {
-    invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T>
-    on(channel: string, listener: (_event: unknown, ...args: unknown[]) => void): void
-    removeListener(channel: string, listener: (_event: unknown, ...args: unknown[]) => void): void
-  }
+    readonly contextBridge: {
+        exposeInMainWorld(apiKey: string, api: unknown): void;
+    };
+    readonly ipcRenderer: {
+        invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T>;
+        on(
+            channel: string,
+            listener: (_event: unknown, ...args: unknown[]) => void,
+        ): void;
+        removeListener(
+            channel: string,
+            listener: (_event: unknown, ...args: unknown[]) => void,
+        ): void;
+    };
 }
 
 // Keep channel literals inline (type-checked against `MetisIpcChannels`) so this
 // preload script emits zero relative `require()` calls and runs under `sandbox: true`.
 const CHANNELS: MetisIpcChannels = {
-  workbenchSnapshot: 'metis:workbench:snapshot',
-  nodesRefresh: 'metis:nodes:refresh',
-  configGet: 'metis:config:get',
-  configUpdate: 'metis:config:update',
+    workbenchSnapshot: "metis:workbench:snapshot",
+    nodesRefresh: "metis:nodes:refresh",
+    configGet: "metis:config:get",
+    configUpdate: "metis:config:update",
 
-  workspacesList: 'metis:workspaces:list',
-  workspacesCreate: 'metis:workspaces:create',
-  workspacesPickDir: 'metis:workspaces:pickDir',
-  workspacesBrowseDir: 'metis:workspaces:browseDir',
+    workspacesList: "metis:workspaces:list",
+    workspacesCreate: "metis:workspaces:create",
+    workspacesPickDir: "metis:workspaces:pickDir",
+    workspacesBrowseDir: "metis:workspaces:browseDir",
+    workspacesOpenPath: "metis:workspaces:openPath",
 
-  sessionsList: 'metis:sessions:list',
-  sessionsCreate: 'metis:sessions:create',
-  sessionsRename: 'metis:sessions:rename',
-  sessionsArchive: 'metis:sessions:archive',
-  sessionsRestore: 'metis:sessions:restore',
-  sessionsPin: 'metis:sessions:pin',
-  sessionsFork: 'metis:sessions:fork',
-  sessionsStop: 'metis:sessions:stop',
-  sessionsFollow: 'metis:sessions:follow',
-  sessionsUnfollow: 'metis:sessions:unfollow',
-  sessionsReorder: 'metis:sessions:reorder',
+    sessionsList: "metis:sessions:list",
+    sessionsCreate: "metis:sessions:create",
+    sessionsRename: "metis:sessions:rename",
+    sessionsArchive: "metis:sessions:archive",
+    sessionsRestore: "metis:sessions:restore",
+    sessionsPin: "metis:sessions:pin",
+    sessionsFork: "metis:sessions:fork",
+    sessionsStop: "metis:sessions:stop",
+    sessionsFollow: "metis:sessions:follow",
+    sessionsUnfollow: "metis:sessions:unfollow",
+    sessionsReorder: "metis:sessions:reorder",
+    sessionsUpdateQueue: "metis:sessions:updateQueue",
 
-  chatHistory: 'metis:chat:history',
-  chatSend: 'metis:chat:send',
-  chatSteer: 'metis:chat:steer',
-  chatQueue: 'metis:chat:queue',
-  chatAbort: 'metis:chat:abort',
-  chatExportMarkdown: 'metis:chat:exportMarkdown',
+    chatHistory: "metis:chat:history",
+    chatSend: "metis:chat:send",
+    chatSteer: "metis:chat:steer",
+    chatQueue: "metis:chat:queue",
+    chatAbort: "metis:chat:abort",
+    chatExportMarkdown: "metis:chat:exportMarkdown",
 
-  attentionRespondApproval: 'metis:attention:respondApproval',
-  attentionRespondQuestion: 'metis:attention:respondQuestion',
+    attentionRespondApproval: "metis:attention:respondApproval",
+    attentionRespondQuestion: "metis:attention:respondQuestion",
 
-  settingsDescribe: 'metis:settings:describe',
-  settingsUpdate: 'metis:settings:update',
-  settingsMutate: 'metis:settings:mutate',
-  modelsList: 'metis:models:list',
-  modelsListConfigurable: 'metis:models:listConfigurable',
-  modelsDiscover: 'metis:models:discover',
-  modelsSelect: 'metis:models:select',
-  credentialsDescribe: 'metis:credentials:describe',
-  credentialsSet: 'metis:credentials:set',
-  credentialsUnset: 'metis:credentials:unset',
-  permissionsCatalog: 'metis:permissions:catalog',
-  mcpStatus: 'metis:mcp:status',
+    settingsDescribe: "metis:settings:describe",
+    settingsUpdate: "metis:settings:update",
+    settingsMutate: "metis:settings:mutate",
+    modelsList: "metis:models:list",
+    modelsListConfigurable: "metis:models:listConfigurable",
+    modelsDiscover: "metis:models:discover",
+    modelsSelect: "metis:models:select",
+    credentialsDescribe: "metis:credentials:describe",
+    credentialsSet: "metis:credentials:set",
+    credentialsUnset: "metis:credentials:unset",
+    permissionsCatalog: "metis:permissions:catalog",
+    mcpStatus: "metis:mcp:status",
 
-  acpEnginesList: 'metis:acp:enginesList',
-  acpEngineConnect: 'metis:acp:engineConnect',
-  acpEngineDisconnect: 'metis:acp:engineDisconnect',
-  acpEngineCustom: 'metis:acp:engineCustom',
-  acpQuota: 'metis:acp:quota',
-  acpSessionsList: 'metis:acp:sessionsList',
-  acpSessionCreate: 'metis:acp:sessionCreate',
-  acpSessionEvents: 'metis:acp:sessionEvents',
-  acpSessionPrompt: 'metis:acp:sessionPrompt',
-  acpSessionConfig: 'metis:acp:sessionConfig',
-  acpSessionCancel: 'metis:acp:sessionCancel',
-  acpSessionPermission: 'metis:acp:sessionPermission',
-  acpSessionClose: 'metis:acp:sessionClose',
+    acpEnginesList: "metis:acp:enginesList",
+    acpEngineConnect: "metis:acp:engineConnect",
+    acpEngineDisconnect: "metis:acp:engineDisconnect",
+    acpEngineCustom: "metis:acp:engineCustom",
+    acpQuota: "metis:acp:quota",
+    acpSessionsList: "metis:acp:sessionsList",
+    acpSessionCreate: "metis:acp:sessionCreate",
+    acpSessionEvents: "metis:acp:sessionEvents",
+    acpSessionPrompt: "metis:acp:sessionPrompt",
+    acpSessionConfig: "metis:acp:sessionConfig",
+    acpSessionCancel: "metis:acp:sessionCancel",
+    acpSessionPermission: "metis:acp:sessionPermission",
+    acpSessionClose: "metis:acp:sessionClose",
 
-  workspaceDiff: 'metis:workspace:diff',
-  workspaceFiles: 'metis:workspace:files',
-  workspaceReadFile: 'metis:workspace:readFile',
+    workspaceDiff: "metis:workspace:diff",
+    workspaceFiles: "metis:workspace:files",
+    workspaceReadFile: "metis:workspace:readFile",
 
-  terminalOpen: 'metis:terminal:open',
-  terminalList: 'metis:terminal:list',
-  terminalAttach: 'metis:terminal:attach',
-  terminalRetain: 'metis:terminal:retain',
-  terminalShells: 'metis:terminal:shells',
-  terminalRename: 'metis:terminal:rename',
-  terminalWrite: 'metis:terminal:write',
-  terminalResize: 'metis:terminal:resize',
-  terminalClose: 'metis:terminal:close',
+    terminalOpen: "metis:terminal:open",
+    terminalList: "metis:terminal:list",
+    terminalAttach: "metis:terminal:attach",
+    terminalRetain: "metis:terminal:retain",
+    terminalShells: "metis:terminal:shells",
+    terminalRename: "metis:terminal:rename",
+    terminalWrite: "metis:terminal:write",
+    terminalResize: "metis:terminal:resize",
+    terminalClose: "metis:terminal:close",
 
-  viewGetZoom: 'metis:view:getZoom',
-  viewSetZoom: 'metis:view:setZoom',
-  hostsHide: 'metis:hosts:hide',
-  hostsUnhide: 'metis:hosts:unhide',
-  hostsRemove: 'metis:hosts:remove',
+    viewGetZoom: "metis:view:getZoom",
+    viewSetZoom: "metis:view:setZoom",
+    hostsHide: "metis:hosts:hide",
+    hostsUnhide: "metis:hosts:unhide",
+    hostsRemove: "metis:hosts:remove",
 
-  streamBatch: 'metis:stream:batch',
+    streamBatch: "metis:stream:batch",
+};
+
+const { contextBridge, ipcRenderer } =
+    require("electron") as ElectronPreloadModule;
+
+const desktopPlatform =
+    typeof process !== "undefined" && typeof process.platform === "string"
+        ? process.platform
+        : "";
+
+interface PreloadDocumentLike {
+    readonly documentElement?: {
+        readonly dataset: Record<string, string | undefined>;
+    } | null;
+    addEventListener?(
+        type: string,
+        listener: () => void,
+        options?: { readonly once?: boolean },
+    ): void;
 }
 
-const { contextBridge, ipcRenderer } = require('electron') as ElectronPreloadModule
+function applyPlatformDataset(): void {
+    if (!desktopPlatform) return;
+    const doc = (globalThis as { readonly document?: PreloadDocumentLike })
+        .document;
+    if (!doc) return;
+    const apply = (): void => {
+        if (doc.documentElement) {
+            doc.documentElement.dataset.platform = desktopPlatform;
+        }
+    };
+    if (doc.documentElement) {
+        apply();
+    } else {
+        doc.addEventListener?.("readystatechange", apply, { once: true });
+        doc.addEventListener?.("DOMContentLoaded", apply, { once: true });
+    }
+}
 
-function call<T = unknown>(channel: string, payload?: unknown): Promise<IpcResult<T>> {
-  return payload === undefined
-    ? ipcRenderer.invoke<IpcResult<T>>(channel)
-    : ipcRenderer.invoke<IpcResult<T>>(channel, payload)
+applyPlatformDataset();
+
+function call<T = unknown>(
+    channel: string,
+    payload?: unknown,
+): Promise<IpcResult<T>> {
+    return payload === undefined
+        ? ipcRenderer.invoke<IpcResult<T>>(channel)
+        : ipcRenderer.invoke<IpcResult<T>>(channel, payload);
 }
 
 const api: MetisDesktopBridge = {
-  workbench: { snapshot: () => call(CHANNELS.workbenchSnapshot) },
-  nodes: { refresh: () => call(CHANNELS.nodesRefresh) },
-  config: {
-    get: () => call(CHANNELS.configGet),
-    update: (patch) => call(CHANNELS.configUpdate, patch),
-  },
-  workspaces: {
-    list: (req) => call(CHANNELS.workspacesList, req),
-    create: (req) => call(CHANNELS.workspacesCreate, req),
-    pickDir: (req) => call(CHANNELS.workspacesPickDir, req),
-    browseDir: (req) => call(CHANNELS.workspacesBrowseDir, req),
-  },
-  sessions: {
-    list: (req) => call(CHANNELS.sessionsList, req),
-    create: (req) => call(CHANNELS.sessionsCreate, req),
-    rename: (req) => call(CHANNELS.sessionsRename, req),
-    archive: (req) => call(CHANNELS.sessionsArchive, req),
-    restore: (req) => call(CHANNELS.sessionsRestore, req),
-    pin: (req) => call(CHANNELS.sessionsPin, req),
-    fork: (req) => call(CHANNELS.sessionsFork, req),
-    stop: (req) => call(CHANNELS.sessionsStop, req),
-    follow: (req) => call(CHANNELS.sessionsFollow, req),
-    unfollow: (req) => call(CHANNELS.sessionsUnfollow, req),
-    reorder: (req) => call(CHANNELS.sessionsReorder, req),
-  },
-  chat: {
-    history: (req) => call(CHANNELS.chatHistory, req),
-    send: (req) => call(CHANNELS.chatSend, req),
-    steer: (req) => call(CHANNELS.chatSteer, req),
-    queue: (req) => call(CHANNELS.chatQueue, req),
-    abort: (req) => call(CHANNELS.chatAbort, req),
-    exportMarkdown: (req) => call(CHANNELS.chatExportMarkdown, req),
-  },
-  attention: {
-    respondApproval: (req) => call(CHANNELS.attentionRespondApproval, req),
-    respondQuestion: (req) => call(CHANNELS.attentionRespondQuestion, req),
-  },
-  settings: {
-    describe: (req) => call(CHANNELS.settingsDescribe, req),
-    update: (req) => call(CHANNELS.settingsUpdate, req),
-    mutate: (req) => call(CHANNELS.settingsMutate, req),
-  },
-  models: {
-    list: (req) => call(CHANNELS.modelsList, req),
-    listConfigurable: (req) => call(CHANNELS.modelsListConfigurable, req),
-    discover: (req) => call(CHANNELS.modelsDiscover, req),
-    select: (req) => call(CHANNELS.modelsSelect, req),
-  },
-  credentials: {
-    describe: (req) => call(CHANNELS.credentialsDescribe, req),
-    set: (req) => call(CHANNELS.credentialsSet, req),
-    unset: (req) => call(CHANNELS.credentialsUnset, req),
-  },
-  permissions: { catalog: (req) => call(CHANNELS.permissionsCatalog, req) },
-  mcp: { status: (req) => call(CHANNELS.mcpStatus, req) },
-  acp: {
-    enginesList: (req) => call(CHANNELS.acpEnginesList, req),
-    engineConnect: (req) => call(CHANNELS.acpEngineConnect, req),
-    engineDisconnect: (req) => call(CHANNELS.acpEngineDisconnect, req),
-    engineCustom: (req) => call(CHANNELS.acpEngineCustom, req),
-    quota: (req) => call(CHANNELS.acpQuota, req),
-    sessionsList: (req) => call(CHANNELS.acpSessionsList, req),
-    sessionCreate: (req) => call(CHANNELS.acpSessionCreate, req),
-    sessionEvents: (req) => call(CHANNELS.acpSessionEvents, req),
-    sessionPrompt: (req) => call(CHANNELS.acpSessionPrompt, req),
-    sessionConfig: (req) => call(CHANNELS.acpSessionConfig, req),
-    sessionCancel: (req) => call(CHANNELS.acpSessionCancel, req),
-    sessionPermission: (req) => call(CHANNELS.acpSessionPermission, req),
-    sessionClose: (req) => call(CHANNELS.acpSessionClose, req),
-  },
-  workspace: {
-    diff: (req) => call(CHANNELS.workspaceDiff, req),
-    files: (req) => call(CHANNELS.workspaceFiles, req),
-    readFile: (req) => call(CHANNELS.workspaceReadFile, req),
-  },
-  terminal: {
-    open: (req) => call(CHANNELS.terminalOpen, req),
-    list: (req) => call(CHANNELS.terminalList, req),
-    attach: (req) => call(CHANNELS.terminalAttach, req),
-    retain: (req) => call(CHANNELS.terminalRetain, req),
-    shells: (req) => call(CHANNELS.terminalShells, req),
-    rename: (req) => call(CHANNELS.terminalRename, req),
-    write: (req) => call(CHANNELS.terminalWrite, req),
-    resize: (req) => call(CHANNELS.terminalResize, req),
-    close: (req) => call(CHANNELS.terminalClose, req),
-  },
-  view: {
-    getZoom: () => call(CHANNELS.viewGetZoom),
-    setZoom: (req) => call(CHANNELS.viewSetZoom, req),
-  },
-  hosts: {
-    hide: (req) => call(CHANNELS.hostsHide, req),
-    unhide: (req) => call(CHANNELS.hostsUnhide, req),
-    remove: (req) => call(CHANNELS.hostsRemove, req),
-  },
-  stream: {
-    onBatch: (listener) => {
-      const wrapped = (_event: unknown, batch: unknown): void => {
-        listener(batch as StreamEventBatch)
-      }
-      ipcRenderer.on(CHANNELS.streamBatch, wrapped)
-      return () => {
-        ipcRenderer.removeListener(CHANNELS.streamBatch, wrapped)
-      }
+    platform: desktopPlatform,
+    workbench: { snapshot: () => call(CHANNELS.workbenchSnapshot) },
+    nodes: { refresh: () => call(CHANNELS.nodesRefresh) },
+    config: {
+        get: () => call(CHANNELS.configGet),
+        update: (patch) => call(CHANNELS.configUpdate, patch),
     },
-  },
-}
+    workspaces: {
+        list: (req) => call(CHANNELS.workspacesList, req),
+        create: (req) => call(CHANNELS.workspacesCreate, req),
+        pickDir: (req) => call(CHANNELS.workspacesPickDir, req),
+        browseDir: (req) => call(CHANNELS.workspacesBrowseDir, req),
+        openPath: (localPath) => call(CHANNELS.workspacesOpenPath, localPath),
+    },
+    sessions: {
+        list: (req) => call(CHANNELS.sessionsList, req),
+        create: (req) => call(CHANNELS.sessionsCreate, req),
+        rename: (req) => call(CHANNELS.sessionsRename, req),
+        archive: (req) => call(CHANNELS.sessionsArchive, req),
+        restore: (req) => call(CHANNELS.sessionsRestore, req),
+        pin: (req) => call(CHANNELS.sessionsPin, req),
+        fork: (req) => call(CHANNELS.sessionsFork, req),
+        stop: (req) => call(CHANNELS.sessionsStop, req),
+        follow: (req) => call(CHANNELS.sessionsFollow, req),
+        unfollow: (req) => call(CHANNELS.sessionsUnfollow, req),
+        reorder: (req) => call(CHANNELS.sessionsReorder, req),
+        updateQueue: (req) => call(CHANNELS.sessionsUpdateQueue, req),
+    },
+    chat: {
+        history: (req) => call(CHANNELS.chatHistory, req),
+        send: (req) => call(CHANNELS.chatSend, req),
+        steer: (req) => call(CHANNELS.chatSteer, req),
+        queue: (req) => call(CHANNELS.chatQueue, req),
+        abort: (req) => call(CHANNELS.chatAbort, req),
+        exportMarkdown: (req) => call(CHANNELS.chatExportMarkdown, req),
+    },
+    attention: {
+        respondApproval: (req) => call(CHANNELS.attentionRespondApproval, req),
+        respondQuestion: (req) => call(CHANNELS.attentionRespondQuestion, req),
+    },
+    settings: {
+        describe: (req) => call(CHANNELS.settingsDescribe, req),
+        update: (req) => call(CHANNELS.settingsUpdate, req),
+        mutate: (req) => call(CHANNELS.settingsMutate, req),
+    },
+    models: {
+        list: (req) => call(CHANNELS.modelsList, req),
+        listConfigurable: (req) => call(CHANNELS.modelsListConfigurable, req),
+        discover: (req) => call(CHANNELS.modelsDiscover, req),
+        select: (req) => call(CHANNELS.modelsSelect, req),
+    },
+    credentials: {
+        describe: (req) => call(CHANNELS.credentialsDescribe, req),
+        set: (req) => call(CHANNELS.credentialsSet, req),
+        unset: (req) => call(CHANNELS.credentialsUnset, req),
+    },
+    permissions: { catalog: (req) => call(CHANNELS.permissionsCatalog, req) },
+    mcp: { status: (req) => call(CHANNELS.mcpStatus, req) },
+    acp: {
+        enginesList: (req) => call(CHANNELS.acpEnginesList, req),
+        engineConnect: (req) => call(CHANNELS.acpEngineConnect, req),
+        engineDisconnect: (req) => call(CHANNELS.acpEngineDisconnect, req),
+        engineCustom: (req) => call(CHANNELS.acpEngineCustom, req),
+        quota: (req) => call(CHANNELS.acpQuota, req),
+        sessionsList: (req) => call(CHANNELS.acpSessionsList, req),
+        sessionCreate: (req) => call(CHANNELS.acpSessionCreate, req),
+        sessionEvents: (req) => call(CHANNELS.acpSessionEvents, req),
+        sessionPrompt: (req) => call(CHANNELS.acpSessionPrompt, req),
+        sessionConfig: (req) => call(CHANNELS.acpSessionConfig, req),
+        sessionCancel: (req) => call(CHANNELS.acpSessionCancel, req),
+        sessionPermission: (req) => call(CHANNELS.acpSessionPermission, req),
+        sessionClose: (req) => call(CHANNELS.acpSessionClose, req),
+    },
+    workspace: {
+        diff: (req) => call(CHANNELS.workspaceDiff, req),
+        files: (req) => call(CHANNELS.workspaceFiles, req),
+        readFile: (req) => call(CHANNELS.workspaceReadFile, req),
+    },
+    terminal: {
+        open: (req) => call(CHANNELS.terminalOpen, req),
+        list: (req) => call(CHANNELS.terminalList, req),
+        attach: (req) => call(CHANNELS.terminalAttach, req),
+        retain: (req) => call(CHANNELS.terminalRetain, req),
+        shells: (req) => call(CHANNELS.terminalShells, req),
+        rename: (req) => call(CHANNELS.terminalRename, req),
+        write: (req) => call(CHANNELS.terminalWrite, req),
+        resize: (req) => call(CHANNELS.terminalResize, req),
+        close: (req) => call(CHANNELS.terminalClose, req),
+    },
+    view: {
+        getZoom: () => call(CHANNELS.viewGetZoom),
+        setZoom: (req) => call(CHANNELS.viewSetZoom, req),
+    },
+    hosts: {
+        hide: (req) => call(CHANNELS.hostsHide, req),
+        unhide: (req) => call(CHANNELS.hostsUnhide, req),
+        remove: (req) => call(CHANNELS.hostsRemove, req),
+    },
+    stream: {
+        onBatch: (listener) => {
+            const wrapped = (_event: unknown, batch: unknown): void => {
+                listener(batch as StreamEventBatch);
+            };
+            ipcRenderer.on(CHANNELS.streamBatch, wrapped);
+            return () => {
+                ipcRenderer.removeListener(CHANNELS.streamBatch, wrapped);
+            };
+        },
+    },
+};
 
-contextBridge.exposeInMainWorld('metisDesktop', api)
+contextBridge.exposeInMainWorld("metisDesktop", api);

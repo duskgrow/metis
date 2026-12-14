@@ -1,230 +1,381 @@
-import type { ApprovalDecision, HostStatus, ReadingDensity, ThemePreference } from './types'
+import type {
+  ApprovalDecision,
+  HostStatus,
+  ReadingDensity,
+  ThemePreference,
+} from "./types";
 
 export interface ElectronIpcResult<T = unknown> {
-  readonly ok: boolean
-  readonly data?: T
-  readonly error?: string
-  readonly code?: string
+  readonly ok: boolean;
+  readonly data?: T;
+  readonly error?: string;
+  readonly code?: string;
 }
 
 export interface ElectronStreamEvent {
-  readonly type: string
-  readonly nodeId?: string
-  readonly sessionId?: string
-  readonly terminalId?: string
-  readonly timestamp: number
-  readonly payload: unknown
+  readonly type: string;
+  readonly nodeId?: string;
+  readonly sessionId?: string;
+  readonly terminalId?: string;
+  readonly timestamp: number;
+  readonly payload: unknown;
 }
 
 export interface ElectronStreamBatch {
-  readonly seq: number
-  readonly flushedAt: number
-  readonly events: readonly ElectronStreamEvent[]
+  readonly seq: number;
+  readonly flushedAt: number;
+  readonly events: readonly ElectronStreamEvent[];
 }
 
 export interface CoordinatorNode {
-  readonly id: string
-  readonly name: string
-  readonly kind: 'local-private' | 'hub' | 'direct'
-  readonly platform?: string
-  readonly status: string
-  readonly tags?: readonly string[]
-  readonly baseUrl?: string
-  readonly detail?: string
-  readonly pendingApprovals?: number
+  readonly id: string;
+  readonly name: string;
+  readonly kind: "local-private" | "hub" | "direct";
+  readonly platform?: string;
+  readonly status: string;
+  readonly tags?: readonly string[];
+  readonly baseUrl?: string;
+  readonly detail?: string;
+  readonly pendingApprovals?: number;
 }
 
 export interface CoordinatorSnapshot {
-  readonly deviceId: string
-  readonly deviceLabel?: string
-  readonly publicKeyPem: string
-  readonly hubUrl?: string
-  readonly hubConnected: boolean
-  readonly hubError?: string
-  readonly activeNodeId?: string
-  readonly nodes: readonly CoordinatorNode[]
+  readonly deviceId: string;
+  readonly deviceLabel?: string;
+  readonly publicKeyPem: string;
+  readonly hubUrl?: string;
+  readonly hubConnected: boolean;
+  readonly hubError?: string;
+  readonly activeNodeId?: string;
+  readonly nodes: readonly CoordinatorNode[];
 }
 
 export interface ElectronPublicConfig {
-  readonly version?: 1
-  readonly deviceId?: string
-  readonly deviceLabel?: string
-  readonly hubUrl?: string
-  readonly publicKeyPem?: string
-  readonly directNodes?: readonly { readonly id: string; readonly name: string; readonly url: string }[]
-  readonly enableLocalPrivate?: boolean
-  readonly lastActiveNodeId?: string
-  readonly zoomFactor?: number
-  readonly theme?: ThemePreference
-  readonly defaultDensity?: ReadingDensity
-  readonly hiddenNodeIds?: readonly string[]
-  readonly effortByModel?: Readonly<Record<string, string>>
+  readonly version?: 1;
+  readonly deviceId?: string;
+  readonly deviceLabel?: string;
+  readonly hubUrl?: string;
+  readonly publicKeyPem?: string;
+  readonly directNodes?: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly url: string;
+  }[];
+  readonly enableLocalPrivate?: boolean;
+  readonly lastActiveNodeId?: string;
+  readonly zoomFactor?: number;
+  readonly theme?: ThemePreference;
+  readonly defaultDensity?: ReadingDensity;
+  readonly hiddenNodeIds?: readonly string[];
+  readonly effortByModel?: Readonly<Record<string, string>>;
 }
 
 export interface ElectronHostMutationResult {
-  readonly config: ElectronPublicConfig
-  readonly snapshot: CoordinatorSnapshot
+  readonly config: ElectronPublicConfig;
+  readonly snapshot: CoordinatorSnapshot;
 }
 
 export interface WorkspaceDiffRequest {
-  readonly nodeId: string
-  readonly sessionId?: string
-  readonly path?: string
-  readonly oldPath?: string
-  readonly seq?: number
-  readonly mode?: 'working-tree' | 'turn'
-  readonly summaryOnly?: boolean
-  readonly fileIndex?: number
+  readonly nodeId: string;
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly path?: string;
+  readonly oldPath?: string;
+  readonly seq?: number;
+  readonly mode?: "working-tree" | "turn";
+  readonly summaryOnly?: boolean;
+  readonly fileIndex?: number;
 }
 
-type RpcRes<T = unknown> = Promise<ElectronIpcResult<T>>
+type RpcRes<T = unknown> = Promise<ElectronIpcResult<T>>;
 
 export interface ElectronDesktopApi {
-  readonly workbench?: { snapshot(): RpcRes<CoordinatorSnapshot> }
-  readonly nodes?: { refresh(): RpcRes<CoordinatorSnapshot> }
+  readonly workbench?: { snapshot(): RpcRes<CoordinatorSnapshot> };
+  readonly nodes?: { refresh(): RpcRes<CoordinatorSnapshot> };
   readonly config?: {
-    get(): RpcRes<ElectronPublicConfig>
-    update(patch: Record<string, unknown>): RpcRes<ElectronPublicConfig>
-  }
+    get(): RpcRes<ElectronPublicConfig>;
+    update(patch: Record<string, unknown>): RpcRes<ElectronPublicConfig>;
+  };
   readonly workspaces?: {
-    list(req: { nodeId: string }): RpcRes
-    create(req: { nodeId: string; path?: string; cwd?: string; name?: string; title?: string }): RpcRes
-    pickDir(req: { nodeId: string; defaultPath?: string; dir?: string; title?: string }): RpcRes
-    browseDir?(req: { nodeId: string; path?: string }): RpcRes
-  }
+    list(req: { nodeId: string }): RpcRes;
+    create(req: {
+      nodeId: string;
+      path?: string;
+      cwd?: string;
+      name?: string;
+      title?: string;
+    }): RpcRes;
+    pickDir(req: {
+      nodeId: string;
+      defaultPath?: string;
+      dir?: string;
+      title?: string;
+    }): RpcRes;
+    browseDir?(req: { nodeId: string; path?: string }): RpcRes;
+  };
   readonly sessions?: {
-    list(req: { nodeId: string }): RpcRes
-    create(req: { nodeId: string; title?: string; cwd?: string; workspaceId?: string; model?: string }): RpcRes
-    rename(req: { nodeId: string; sessionId: string; title: string }): RpcRes
-    archive(req: { nodeId: string; sessionId: string; stopActivity?: boolean }): RpcRes
-    restore(req: { nodeId: string; sessionId: string }): RpcRes
-    pin(req: { nodeId: string; sessionId: string; pinned: boolean }): RpcRes
-    fork(req: { nodeId: string; sessionId: string; atSeq?: number; messageId?: string; title?: string }): RpcRes
-    stop(req: { nodeId: string; sessionId: string }): RpcRes
-    follow(req: { nodeId: string; sessionId: string }): RpcRes
-    unfollow(req: { nodeId: string; sessionId: string }): RpcRes
-    reorder(req: { nodeId: string; sessionId: string; workspaceId: string; beforeSessionId?: string }): RpcRes
-  }
+    list(req: { nodeId: string }): RpcRes;
+    create(req: {
+      nodeId: string;
+      title?: string;
+      cwd?: string;
+      workspaceId?: string;
+      model?: string;
+    }): RpcRes;
+    rename(req: { nodeId: string; sessionId: string; title: string }): RpcRes;
+    archive(req: {
+      nodeId: string;
+      sessionId: string;
+      stopActivity?: boolean;
+    }): RpcRes;
+    restore(req: { nodeId: string; sessionId: string }): RpcRes;
+    pin(req: { nodeId: string; sessionId: string; pinned: boolean }): RpcRes;
+    fork(req: {
+      nodeId: string;
+      sessionId: string;
+      atSeq?: number;
+      messageId?: string;
+      title?: string;
+    }): RpcRes;
+    stop(req: { nodeId: string; sessionId: string }): RpcRes;
+    follow(req: { nodeId: string; sessionId: string }): RpcRes;
+    unfollow(req: { nodeId: string; sessionId: string }): RpcRes;
+    reorder(req: {
+      nodeId: string;
+      sessionId: string;
+      workspaceId: string;
+      beforeSessionId?: string;
+    }): RpcRes;
+    updateQueue?(req: {
+      nodeId: string;
+      sessionId: string;
+      itemId: string;
+      action:
+        | { readonly kind: "remove" }
+        | { readonly kind: "steer" }
+        | {
+            readonly kind: "edit";
+            readonly content: readonly {
+              readonly type: "text";
+              readonly text: string;
+            }[];
+          };
+    }): RpcRes;
+  };
   readonly chat?: {
-    history(req: { nodeId: string; sessionId: string; cursor?: string; limit?: number }): RpcRes
-    send(req: { nodeId: string; sessionId: string; text: string; attachments?: readonly unknown[] }): RpcRes
-    steer(req: { nodeId: string; sessionId: string; text: string; attachments?: readonly unknown[] }): RpcRes
-    queue(req: { nodeId: string; sessionId: string; text: string; attachments?: readonly unknown[] }): RpcRes
-    abort(req: { nodeId: string; sessionId: string }): RpcRes
-    exportMarkdown(req: { nodeId: string; sessionId: string }): RpcRes
-  }
+    history(req: {
+      nodeId: string;
+      sessionId: string;
+      cursor?: string;
+      limit?: number;
+    }): RpcRes;
+    send(req: {
+      nodeId: string;
+      sessionId: string;
+      text: string;
+      attachments?: readonly unknown[];
+    }): RpcRes;
+    steer(req: {
+      nodeId: string;
+      sessionId: string;
+      text: string;
+      attachments?: readonly unknown[];
+    }): RpcRes;
+    queue(req: {
+      nodeId: string;
+      sessionId: string;
+      text: string;
+      attachments?: readonly unknown[];
+    }): RpcRes;
+    abort(req: { nodeId: string; sessionId: string }): RpcRes;
+    exportMarkdown(req: { nodeId: string; sessionId: string }): RpcRes;
+  };
   readonly attention?: {
     respondApproval(req: {
-      nodeId: string
-      sessionId: string
-      approvalId: string
-      decision: 'approve' | 'deny' | 'always'
-      reason?: string
-    }): RpcRes
-    respondQuestion(req: { nodeId: string; sessionId: string; questionId: string; answer: unknown }): RpcRes
-  }
+      nodeId: string;
+      sessionId: string;
+      approvalId: string;
+      decision: "approve" | "deny" | "always";
+      reason?: string;
+    }): RpcRes;
+    respondQuestion(req: {
+      nodeId: string;
+      sessionId: string;
+      questionId: string;
+      answer: unknown;
+    }): RpcRes;
+  };
   readonly settings?: {
-    describe(req: { nodeId: string }): RpcRes
-    update(req: { nodeId: string; namespace?: string; patch: Readonly<Record<string, unknown>> }): RpcRes
-    mutate(req: { nodeId: string; namespace: string; ops: readonly unknown[]; expectedRevision?: number }): RpcRes
-  }
+    describe(req: { nodeId: string }): RpcRes;
+    update(req: {
+      nodeId: string;
+      namespace?: string;
+      patch: Readonly<Record<string, unknown>>;
+    }): RpcRes;
+    mutate(req: {
+      nodeId: string;
+      namespace: string;
+      ops: readonly unknown[];
+      expectedRevision?: number;
+    }): RpcRes;
+  };
   readonly models?: {
-    list(req: { nodeId: string }): RpcRes
-    listConfigurable(req: { nodeId: string }): RpcRes
+    list(req: { nodeId: string }): RpcRes;
+    listConfigurable(req: { nodeId: string }): RpcRes;
     discover(req: {
-      nodeId: string
-      settingsNs: string
-      provider?: string
-      baseURL?: string
-      api?: string
-      apiKey?: string
-    }): RpcRes
+      nodeId: string;
+      settingsNs: string;
+      provider?: string;
+      baseURL?: string;
+      api?: string;
+      apiKey?: string;
+    }): RpcRes;
     select(req: {
-      nodeId: string
-      sessionId?: string
-      provider: string
-      model: string
-      reasoningEffort?: string
-    }): RpcRes
-  }
+      nodeId: string;
+      sessionId?: string;
+      provider: string;
+      model: string;
+      reasoningEffort?: string;
+    }): RpcRes;
+  };
   readonly credentials?: {
-    describe(req: { nodeId: string; refs: readonly string[] }): RpcRes
-    set(req: { nodeId: string; ref: string; value: string }): RpcRes
-    unset(req: { nodeId: string; ref: string }): RpcRes
-  }
-  readonly permissions?: { catalog(req: { nodeId: string }): RpcRes }
-  readonly mcp?: { status(req: { nodeId: string }): RpcRes }
+    describe(req: { nodeId: string; refs: readonly string[] }): RpcRes;
+    set(req: { nodeId: string; ref: string; value: string }): RpcRes;
+    unset(req: { nodeId: string; ref: string }): RpcRes;
+  };
+  readonly permissions?: { catalog(req: { nodeId: string }): RpcRes };
+  readonly mcp?: { status(req: { nodeId: string }): RpcRes };
   readonly acp?: {
-    enginesList(req: { nodeId: string; probe?: boolean }): RpcRes
-    engineConnect(req: { nodeId: string; driverId: string; commandOverride?: string }): RpcRes
-    engineDisconnect(req: { nodeId: string; driverId: string }): RpcRes
+    enginesList(req: { nodeId: string; probe?: boolean }): RpcRes;
+    engineConnect(req: {
+      nodeId: string;
+      driverId: string;
+      commandOverride?: string;
+    }): RpcRes;
+    engineDisconnect(req: { nodeId: string; driverId: string }): RpcRes;
     engineCustom(req: {
-      nodeId: string
-      action?: 'save' | 'delete'
-      id?: string
-      driverId?: string
-      displayName?: string
-      command?: string
-      args?: readonly string[] | string
-    }): RpcRes
-    quota(req: { nodeId: string; driverId?: string }): RpcRes
-    sessionsList(req: { nodeId: string }): RpcRes
-    sessionCreate(req: { nodeId: string; driverId: string; cwd: string }): RpcRes
-    sessionEvents(req: { nodeId: string; sessionId: string; sinceSeq?: number }): RpcRes
-    sessionPrompt(req: { nodeId: string; sessionId: string; text?: string; async?: boolean }): RpcRes
-    sessionConfig(req: { nodeId: string; sessionId: string; configId: string; value: string }): RpcRes
-    sessionCancel(req: { nodeId: string; sessionId: string }): RpcRes
-    sessionPermission(req: { nodeId: string; sessionId: string; requestId: string; optionId?: string; cancel?: boolean }): RpcRes
-    sessionClose(req: { nodeId: string; sessionId: string }): RpcRes
-  }
+      nodeId: string;
+      action?: "save" | "delete";
+      id?: string;
+      driverId?: string;
+      displayName?: string;
+      command?: string;
+      args?: readonly string[] | string;
+    }): RpcRes;
+    quota(req: { nodeId: string; driverId?: string }): RpcRes;
+    sessionsList(req: { nodeId: string }): RpcRes;
+    sessionCreate(req: {
+      nodeId: string;
+      driverId: string;
+      cwd: string;
+    }): RpcRes;
+    sessionEvents(req: {
+      nodeId: string;
+      sessionId: string;
+      sinceSeq?: number;
+    }): RpcRes;
+    sessionPrompt(req: {
+      nodeId: string;
+      sessionId: string;
+      text?: string;
+      async?: boolean;
+    }): RpcRes;
+    sessionConfig(req: {
+      nodeId: string;
+      sessionId: string;
+      configId: string;
+      value: string;
+    }): RpcRes;
+    sessionCancel(req: { nodeId: string; sessionId: string }): RpcRes;
+    sessionPermission(req: {
+      nodeId: string;
+      sessionId: string;
+      requestId: string;
+      optionId?: string;
+      cancel?: boolean;
+    }): RpcRes;
+    sessionClose(req: { nodeId: string; sessionId: string }): RpcRes;
+  };
   readonly workspace?: {
-    diff(req: WorkspaceDiffRequest): RpcRes
-    files(req: { nodeId: string; sessionId?: string; dir?: string }): RpcRes
-    readFile(req: { nodeId: string; sessionId?: string; path: string }): RpcRes
-  }
+    diff(req: WorkspaceDiffRequest): RpcRes;
+    files(req: { nodeId: string; sessionId?: string; dir?: string }): RpcRes;
+    readFile(req: { nodeId: string; sessionId?: string; path: string }): RpcRes;
+  };
   readonly terminal?: {
-    open(req: { nodeId: string; sessionId?: string; cwd?: string; cols?: number; rows?: number }): RpcRes
-    write(req: { nodeId: string; terminalId: string; data: string }): RpcRes
-    resize(req: { nodeId: string; terminalId: string; cols: number; rows: number }): RpcRes
-    close(req: { nodeId: string; terminalId: string }): RpcRes
-  }
+    open(req: {
+      nodeId: string;
+      sessionId?: string;
+      cwd?: string;
+      cols?: number;
+      rows?: number;
+    }): RpcRes;
+    write(req: { nodeId: string; terminalId: string; data: string }): RpcRes;
+    resize(req: {
+      nodeId: string;
+      terminalId: string;
+      cols: number;
+      rows: number;
+    }): RpcRes;
+    close(req: { nodeId: string; terminalId: string }): RpcRes;
+  };
   readonly view?: {
-    getZoom(): RpcRes<{ readonly zoomFactor: number }>
-    setZoom(req: { zoomFactor: number }): RpcRes<{ readonly zoomFactor: number }>
-  }
+    getZoom(): RpcRes<{ readonly zoomFactor: number }>;
+    setZoom(req: {
+      zoomFactor: number;
+    }): RpcRes<{ readonly zoomFactor: number }>;
+  };
   readonly hosts?: {
-    hide(req: { nodeId: string }): RpcRes<ElectronHostMutationResult>
-    unhide(req: { nodeId: string }): RpcRes<ElectronHostMutationResult>
-    remove(req: { nodeId: string }): RpcRes<ElectronHostMutationResult>
-  }
-  readonly stream?: { onBatch(listener: (batch: ElectronStreamBatch) => void): () => void }
-  readonly onStreamBatch?: (listener: (batch: ElectronStreamBatch) => void) => () => void
-  readonly copyPublicKey?: () => Promise<unknown>
-  readonly reloadNode?: (nodeId: string) => Promise<unknown>
+    hide(req: { nodeId: string }): RpcRes<ElectronHostMutationResult>;
+    unhide(req: { nodeId: string }): RpcRes<ElectronHostMutationResult>;
+    remove(req: { nodeId: string }): RpcRes<ElectronHostMutationResult>;
+  };
+  readonly stream?: {
+    onBatch(listener: (batch: ElectronStreamBatch) => void): () => void;
+  };
+  readonly onStreamBatch?: (
+    listener: (batch: ElectronStreamBatch) => void,
+  ) => () => void;
+  readonly copyPublicKey?: () => Promise<unknown>;
+  readonly reloadNode?: (nodeId: string) => Promise<unknown>;
 }
 
 export function mapHostStatus(raw: string): HostStatus {
-  if (raw === 'online' || raw === 'connected') return 'online'
-  if (raw === 'degraded' || raw === 'starting' || raw === 'connecting' || raw === 'reconnecting') return 'degraded'
-  return 'offline'
+  if (raw === "online" || raw === "connected") return "online";
+  if (
+    raw === "degraded" ||
+    raw === "starting" ||
+    raw === "connecting" ||
+    raw === "reconnecting"
+  )
+    return "degraded";
+  return "offline";
 }
 
-export function mapApprovalDecision(decision: ApprovalDecision): 'approve' | 'always' | 'deny' {
-  if (decision === 'allow_session') return 'always'
-  if (decision === 'allow_once') return 'approve'
-  return 'deny'
+export function mapApprovalDecision(
+  decision: ApprovalDecision,
+): "approve" | "always" | "deny" {
+  if (decision === "allow_session") return "always";
+  if (decision === "allow_once") return "approve";
+  return "deny";
 }
 
 export function isNotConnected(res: ElectronIpcResult | undefined): boolean {
-  return !res || (!res.ok && (res.error === 'not_connected' || res.code === 'NOT_CONNECTED'))
+  return (
+    !res ||
+    (!res.ok && (res.error === "not_connected" || res.code === "NOT_CONNECTED"))
+  );
 }
 
 export async function safeInvoke<T>(
   call: () => Promise<ElectronIpcResult<T>> | undefined,
 ): Promise<ElectronIpcResult<T> | undefined> {
   try {
-    return await call()
+    return await call();
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err), code: 'IPC_THROW' }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      code: "IPC_THROW",
+    };
   }
 }

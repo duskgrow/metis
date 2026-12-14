@@ -1,27 +1,38 @@
-import type { MetisNodeHandle } from '@metis/dsh-adapter'
-import type { IpcResult } from './ipc-contract.js'
+import type { MetisNodeHandle } from "@metis/dsh-adapter";
+import type { IpcResult } from "./ipc-contract.js";
 import {
-  buildPromptContent, compactObj, fetchWorkspaceDiff, finiteNum,
-  invalid, isRecord, ok, parseIntOpt, strTrim, toNodeRpcError,
-} from './node-rpc-helpers.js'
-import { readFirstStreamFrame, type NodeStreamManager } from './node-rpc-streams.js'
-import type { NodeWaterfallRegistry } from './node-rpc-waterfall.js'
+  buildPromptContent,
+  compactObj,
+  fetchWorkspaceDiff,
+  finiteNum,
+  invalid,
+  isRecord,
+  ok,
+  parseIntOpt,
+  strTrim,
+  toNodeRpcError,
+} from "./node-rpc-helpers.js";
+import {
+  readFirstStreamFrame,
+  type NodeStreamManager,
+} from "./node-rpc-streams.js";
+import type { NodeWaterfallRegistry } from "./node-rpc-waterfall.js";
 
-export { toNodeRpcError } from './node-rpc-helpers.js'
+export { toNodeRpcError } from "./node-rpc-helpers.js";
 
 export interface DispatchNodeRpcContext {
-  readonly handle: MetisNodeHandle
-  readonly streams: NodeStreamManager
-  readonly waterfalls: NodeWaterfallRegistry
-  readonly nextId: () => string
+  readonly handle: MetisNodeHandle;
+  readonly streams: NodeStreamManager;
+  readonly waterfalls: NodeWaterfallRegistry;
+  readonly nextId: () => string;
 }
 
 function jsonPostInit(body: Record<string, unknown>): RequestInit {
   return {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    method: "POST",
+    headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
-  }
+  };
 }
 
 async function dispatchAcp(
@@ -31,93 +42,163 @@ async function dispatchAcp(
   sessionId: string | undefined,
 ): Promise<IpcResult<unknown> | undefined> {
   switch (method) {
-    case 'acp:enginesList': {
-      const qs = p.probe === true ? '?probe=1' : ''
-      return ok(await handle.fetchJson(`/api/metis/acp/engines${qs}`))
+    case "acp:enginesList": {
+      const qs = p.probe === true ? "?probe=1" : "";
+      return ok(await handle.fetchJson(`/api/metis/acp/engines${qs}`));
     }
-    case 'acp:engineConnect': {
-      const driverId = strTrim(p, 'driverId')
-      if (!driverId) return invalid('missing_driver_id')
-      return ok(await handle.fetchJson('/api/metis/acp/engines/connect', jsonPostInit(compactObj({
-        driverId,
-        commandOverride: typeof p.commandOverride === 'string' ? p.commandOverride : undefined,
-      }))))
+    case "acp:engineConnect": {
+      const driverId = strTrim(p, "driverId");
+      if (!driverId) return invalid("missing_driver_id");
+      return ok(
+        await handle.fetchJson(
+          "/api/metis/acp/engines/connect",
+          jsonPostInit(
+            compactObj({
+              driverId,
+              commandOverride:
+                typeof p.commandOverride === "string"
+                  ? p.commandOverride
+                  : undefined,
+            }),
+          ),
+        ),
+      );
     }
-    case 'acp:engineDisconnect': {
-      const driverId = strTrim(p, 'driverId')
-      if (!driverId) return invalid('missing_driver_id')
-      return ok(await handle.fetchJson('/api/metis/acp/engines/disconnect', jsonPostInit({ driverId })))
+    case "acp:engineDisconnect": {
+      const driverId = strTrim(p, "driverId");
+      if (!driverId) return invalid("missing_driver_id");
+      return ok(
+        await handle.fetchJson(
+          "/api/metis/acp/engines/disconnect",
+          jsonPostInit({ driverId }),
+        ),
+      );
     }
-    case 'acp:engineCustom':
-      return ok(await handle.fetchJson('/api/metis/acp/engines/custom', jsonPostInit(compactObj({
-        action: strTrim(p, 'action'),
-        id: strTrim(p, 'id'),
-        driverId: strTrim(p, 'driverId'),
-        displayName: strTrim(p, 'displayName'),
-        command: strTrim(p, 'command'),
-        args: Array.isArray(p.args) || typeof p.args === 'string' ? p.args : undefined,
-      }))))
-    case 'acp:quota': {
-      const driverId = strTrim(p, 'driverId')
-      const qs = driverId ? `?driverId=${encodeURIComponent(driverId)}` : ''
-      return ok(await handle.fetchJson(`/api/metis/acp/quota${qs}`))
+    case "acp:engineCustom":
+      return ok(
+        await handle.fetchJson(
+          "/api/metis/acp/engines/custom",
+          jsonPostInit(
+            compactObj({
+              action: strTrim(p, "action"),
+              id: strTrim(p, "id"),
+              driverId: strTrim(p, "driverId"),
+              displayName: strTrim(p, "displayName"),
+              command: strTrim(p, "command"),
+              args:
+                Array.isArray(p.args) || typeof p.args === "string"
+                  ? p.args
+                  : undefined,
+            }),
+          ),
+        ),
+      );
+    case "acp:quota": {
+      const driverId = strTrim(p, "driverId");
+      const qs = driverId ? `?driverId=${encodeURIComponent(driverId)}` : "";
+      return ok(await handle.fetchJson(`/api/metis/acp/quota${qs}`));
     }
-    case 'acp:sessionsList':
-      return ok(await handle.fetchJson('/api/metis/acp/sessions'))
-    case 'acp:sessionCreate': {
-      const driverId = strTrim(p, 'driverId')
-      const cwd = strTrim(p, 'cwd')
-      if (!driverId || !cwd) return invalid('missing_driver_or_cwd')
-      return ok(await handle.fetchJson('/api/metis/acp/sessions', jsonPostInit(compactObj({
-        driverId,
-        cwd,
-        additionalDirectories: Array.isArray(p.additionalDirectories) ? p.additionalDirectories : undefined,
-        mcpServers: Array.isArray(p.mcpServers) ? p.mcpServers : undefined,
-      }))))
+    case "acp:sessionsList":
+      return ok(await handle.fetchJson("/api/metis/acp/sessions"));
+    case "acp:sessionCreate": {
+      const driverId = strTrim(p, "driverId");
+      const cwd = strTrim(p, "cwd");
+      if (!driverId || !cwd) return invalid("missing_driver_or_cwd");
+      return ok(
+        await handle.fetchJson(
+          "/api/metis/acp/sessions",
+          jsonPostInit(
+            compactObj({
+              driverId,
+              cwd,
+              additionalDirectories: Array.isArray(p.additionalDirectories)
+                ? p.additionalDirectories
+                : undefined,
+              mcpServers: Array.isArray(p.mcpServers)
+                ? p.mcpServers
+                : undefined,
+            }),
+          ),
+        ),
+      );
     }
-    case 'acp:sessionEvents': {
-      if (!sessionId) return invalid('missing_session_id')
-      const sinceSeq = parseIntOpt(p.sinceSeq)
-      const q = new URLSearchParams({ sessionId })
-      if (sinceSeq !== undefined) q.set('sinceSeq', String(sinceSeq))
-      return ok(await handle.fetchJson(`/api/metis/acp/sessions/events?${q.toString()}`))
+    case "acp:sessionEvents": {
+      if (!sessionId) return invalid("missing_session_id");
+      const sinceSeq = parseIntOpt(p.sinceSeq);
+      const q = new URLSearchParams({ sessionId });
+      if (sinceSeq !== undefined) q.set("sinceSeq", String(sinceSeq));
+      return ok(
+        await handle.fetchJson(
+          `/api/metis/acp/sessions/events?${q.toString()}`,
+        ),
+      );
     }
-    case 'acp:sessionPrompt': {
-      if (!sessionId) return invalid('missing_session_id')
-      return ok(await handle.fetchJson('/api/metis/acp/sessions/prompt', jsonPostInit(compactObj({
-        sessionId,
-        text: typeof p.text === 'string' ? p.text : undefined,
-        blocks: Array.isArray(p.blocks) ? p.blocks : undefined,
-        idempotencyKey: strTrim(p, 'idempotencyKey'),
-        async: p.async === true ? true : undefined,
-      }))))
+    case "acp:sessionPrompt": {
+      if (!sessionId) return invalid("missing_session_id");
+      return ok(
+        await handle.fetchJson(
+          "/api/metis/acp/sessions/prompt",
+          jsonPostInit(
+            compactObj({
+              sessionId,
+              text: typeof p.text === "string" ? p.text : undefined,
+              blocks: Array.isArray(p.blocks) ? p.blocks : undefined,
+              idempotencyKey: strTrim(p, "idempotencyKey"),
+              async: p.async === true ? true : undefined,
+            }),
+          ),
+        ),
+      );
     }
-    case 'acp:sessionConfig': {
-      const configId = strTrim(p, 'configId')
-      const value = strTrim(p, 'value')
-      if (!sessionId || !configId || !value) return invalid('missing_config_fields')
-      return ok(await handle.fetchJson('/api/metis/acp/sessions/config', jsonPostInit({ sessionId, configId, value })))
+    case "acp:sessionConfig": {
+      const configId = strTrim(p, "configId");
+      const value = strTrim(p, "value");
+      if (!sessionId || !configId || !value)
+        return invalid("missing_config_fields");
+      return ok(
+        await handle.fetchJson(
+          "/api/metis/acp/sessions/config",
+          jsonPostInit({ sessionId, configId, value }),
+        ),
+      );
     }
-    case 'acp:sessionCancel':
+    case "acp:sessionCancel":
       return !sessionId
-        ? invalid('missing_session_id')
-        : ok(await handle.fetchJson('/api/metis/acp/sessions/cancel', jsonPostInit({ sessionId })))
-    case 'acp:sessionPermission': {
-      const requestId = strTrim(p, 'requestId')
-      if (!sessionId || !requestId) return invalid('missing_permission_fields')
-      return ok(await handle.fetchJson('/api/metis/acp/sessions/permission', jsonPostInit(compactObj({
-        sessionId,
-        requestId,
-        optionId: strTrim(p, 'optionId'),
-        cancel: p.cancel === true ? true : undefined,
-      }))))
+        ? invalid("missing_session_id")
+        : ok(
+            await handle.fetchJson(
+              "/api/metis/acp/sessions/cancel",
+              jsonPostInit({ sessionId }),
+            ),
+          );
+    case "acp:sessionPermission": {
+      const requestId = strTrim(p, "requestId");
+      if (!sessionId || !requestId) return invalid("missing_permission_fields");
+      return ok(
+        await handle.fetchJson(
+          "/api/metis/acp/sessions/permission",
+          jsonPostInit(
+            compactObj({
+              sessionId,
+              requestId,
+              optionId: strTrim(p, "optionId"),
+              cancel: p.cancel === true ? true : undefined,
+            }),
+          ),
+        ),
+      );
     }
-    case 'acp:sessionClose':
+    case "acp:sessionClose":
       return !sessionId
-        ? invalid('missing_session_id')
-        : ok(await handle.fetchJson('/api/metis/acp/sessions/close', jsonPostInit({ sessionId })))
+        ? invalid("missing_session_id")
+        : ok(
+            await handle.fetchJson(
+              "/api/metis/acp/sessions/close",
+              jsonPostInit({ sessionId }),
+            ),
+          );
     default:
-      return undefined
+      return undefined;
   }
 }
 
@@ -128,92 +209,129 @@ async function dispatchConfigAndWorkspace(
   sessionId: string | undefined,
 ): Promise<IpcResult<unknown> | undefined> {
   switch (method) {
-    case 'models:list':
-      return ok(await handle.invoke('session', 'modelCatalog', []))
-    case 'models:listConfigurable':
-      return ok(await handle.invoke('llm', 'listConfigurableProviders', []))
-    case 'models:discover': {
-      const settingsNs = strTrim(p, 'settingsNs')
-      if (!settingsNs) return invalid('missing_settings_ns')
+    case "models:list":
+      return ok(await handle.invoke("session", "modelCatalog", []));
+    case "models:listConfigurable":
+      return ok(await handle.invoke("llm", "listConfigurableProviders", []));
+    case "models:discover": {
+      const settingsNs = strTrim(p, "settingsNs");
+      if (!settingsNs) return invalid("missing_settings_ns");
       const req = compactObj({
-        provider: strTrim(p, 'provider'), baseURL: strTrim(p, 'baseURL'),
-        api: strTrim(p, 'api'), apiKey: typeof p.apiKey === 'string' ? p.apiKey : undefined,
-      })
-      return ok(await handle.invoke('llm', 'discoverModels', [settingsNs, req]))
+        provider: strTrim(p, "provider"),
+        baseURL: strTrim(p, "baseURL"),
+        api: strTrim(p, "api"),
+        apiKey: typeof p.apiKey === "string" ? p.apiKey : undefined,
+      });
+      return ok(
+        await handle.invoke("llm", "discoverModels", [settingsNs, req]),
+      );
     }
-    case 'models:select': {
-      const provider = strTrim(p, 'provider')
-      const model = strTrim(p, 'model')
-      if (!sessionId || !provider || !model) return invalid('missing_model_select_fields')
-      const req = compactObj({ sessionId, provider, model, reasoningEffort: strTrim(p, 'reasoningEffort') })
-      return ok(await handle.invoke('session', 'selectModel', [req]))
-    }
-    case 'credentials:describe': {
-      const refs = Array.isArray(p.refs) ? p.refs.filter((r): r is string => typeof r === 'string' && r.trim().length > 0) : []
-      return ok(await handle.invoke('credentials', 'describe', [refs]))
-    }
-    case 'credentials:set': {
-      const ref = strTrim(p, 'ref')
-      return !ref || typeof p.value !== 'string' || p.value.length === 0
-        ? invalid('missing_credential_fields')
-        : ok(await handle.invoke('credentials', 'set', [ref, p.value]))
-    }
-    case 'credentials:unset': {
-      const ref = strTrim(p, 'ref')
-      return !ref ? invalid('missing_credential_ref') : ok(await handle.invoke('credentials', 'unset', [ref]))
-    }
-    case 'settings:describe':
-      return ok(await handle.invoke('settings', 'describe', []))
-    case 'settings:update': {
-      const ns = strTrim(p, 'namespace') ?? 'default'
-      const patch = isRecord(p.patch) ? p.patch : {}
-      const rev = finiteNum(p, 'expectedRevision')
-      return ok(await handle.invoke('settings', 'update', [ns, patch, rev]))
-    }
-    case 'settings:mutate': {
-      const ns = strTrim(p, 'namespace')
-      const ops = Array.isArray(p.ops) ? p.ops : undefined
-      if (!ns || !ops) return invalid('missing_settings_mutate_fields')
-      const rev = finiteNum(p, 'expectedRevision')
-      return ok(await handle.invoke('settings', 'mutate', [ns, ops, rev]))
-    }
-    case 'permissions:catalog':
-      return ok(await handle.invoke('permissionPresets', 'catalog', []))
-    case 'mcp:status': {
-      const name = strTrim(p, 'name')
-      if (name) return ok(await handle.invoke('mcpManager', 'probe', [name]))
-      return ok((await readFirstStreamFrame(handle.openStream('mcpManager', 'watch', []))) ?? [])
-    }
-    case 'workspace:diff': {
-      const seq = parseIntOpt(p.seq)
-      const mode = p.mode === 'turn'
-        ? 'turn'
-        : p.mode === 'working-tree'
-          ? 'working-tree'
-          : seq !== undefined ? 'turn' : 'working-tree'
-      return ok(await fetchWorkspaceDiff(handle, {
+    case "models:select": {
+      const provider = strTrim(p, "provider");
+      const model = strTrim(p, "model");
+      if (!sessionId || !provider || !model)
+        return invalid("missing_model_select_fields");
+      const req = compactObj({
         sessionId,
-        seq,
-        pathFilter: strTrim(p, 'path'),
-        oldPathFilter: strTrim(p, 'oldPath'),
-        mode,
-        summaryOnly: Boolean(p.summaryOnly),
-        fileIndex: parseIntOpt(p.fileIndex),
-      }))
+        provider,
+        model,
+        reasoningEffort: strTrim(p, "reasoningEffort"),
+      });
+      return ok(await handle.invoke("session", "selectModel", [req]));
     }
-    case 'workspace:files': {
-      const dir = strTrim(p, 'dir') ?? '.'
-      return ok(await handle.invoke('workspaceFiles', 'list', [sessionId ?? '', dir]))
+    case "credentials:describe": {
+      const refs = Array.isArray(p.refs)
+        ? p.refs.filter(
+            (r): r is string => typeof r === "string" && r.trim().length > 0,
+          )
+        : [];
+      return ok(await handle.invoke("credentials", "describe", [refs]));
     }
-    case 'workspace:readFile': {
-      const filePath = strTrim(p, 'path')
-      if (!filePath) return invalid('missing_path')
-      const rawOffset = finiteNum(p, 'offset')
-      const range = { offset: rawOffset !== undefined && rawOffset >= 1 ? rawOffset : 1, limit: finiteNum(p, 'limit') ?? 2000 }
-      return ok(await handle.invoke('workspaceFiles', 'read', [sessionId ?? '', filePath, range]))
+    case "credentials:set": {
+      const ref = strTrim(p, "ref");
+      return !ref || typeof p.value !== "string" || p.value.length === 0
+        ? invalid("missing_credential_fields")
+        : ok(await handle.invoke("credentials", "set", [ref, p.value]));
+    }
+    case "credentials:unset": {
+      const ref = strTrim(p, "ref");
+      return !ref
+        ? invalid("missing_credential_ref")
+        : ok(await handle.invoke("credentials", "unset", [ref]));
+    }
+    case "settings:describe":
+      return ok(await handle.invoke("settings", "describe", []));
+    case "settings:update": {
+      const ns = strTrim(p, "namespace") ?? "default";
+      const patch = isRecord(p.patch) ? p.patch : {};
+      const rev = finiteNum(p, "expectedRevision");
+      return ok(await handle.invoke("settings", "update", [ns, patch, rev]));
+    }
+    case "settings:mutate": {
+      const ns = strTrim(p, "namespace");
+      const ops = Array.isArray(p.ops) ? p.ops : undefined;
+      if (!ns || !ops) return invalid("missing_settings_mutate_fields");
+      const rev = finiteNum(p, "expectedRevision");
+      return ok(await handle.invoke("settings", "mutate", [ns, ops, rev]));
+    }
+    case "permissions:catalog":
+      return ok(await handle.invoke("permissionPresets", "catalog", []));
+    case "mcp:status": {
+      const name = strTrim(p, "name");
+      if (name) return ok(await handle.invoke("mcpManager", "probe", [name]));
+      return ok(
+        (await readFirstStreamFrame(
+          handle.openStream("mcpManager", "watch", []),
+        )) ?? [],
+      );
+    }
+    case "workspace:diff": {
+      const seq = parseIntOpt(p.seq);
+      const mode =
+        p.mode === "turn"
+          ? "turn"
+          : p.mode === "working-tree"
+            ? "working-tree"
+            : seq !== undefined
+              ? "turn"
+              : "working-tree";
+      return ok(
+        await fetchWorkspaceDiff(handle, {
+          sessionId,
+          cwd: strTrim(p, "cwd"),
+          seq,
+          pathFilter: strTrim(p, "path"),
+          oldPathFilter: strTrim(p, "oldPath"),
+          mode,
+          summaryOnly: Boolean(p.summaryOnly),
+          fileIndex: parseIntOpt(p.fileIndex),
+        }),
+      );
+    }
+    case "workspace:files": {
+      const dir = strTrim(p, "dir") ?? ".";
+      return ok(
+        await handle.invoke("workspaceFiles", "list", [sessionId ?? "", dir]),
+      );
+    }
+    case "workspace:readFile": {
+      const filePath = strTrim(p, "path");
+      if (!filePath) return invalid("missing_path");
+      const rawOffset = finiteNum(p, "offset");
+      const range = {
+        offset: rawOffset !== undefined && rawOffset >= 1 ? rawOffset : 1,
+        limit: finiteNum(p, "limit") ?? 2000,
+      };
+      return ok(
+        await handle.invoke("workspaceFiles", "read", [
+          sessionId ?? "",
+          filePath,
+          range,
+        ]),
+      );
     }
     default:
-      return undefined
+      return undefined;
   }
 }
 
@@ -222,154 +340,306 @@ export async function dispatchNodeRpc(
   method: string,
   params: unknown,
 ): Promise<IpcResult<unknown>> {
-  const { handle, streams, waterfalls, nextId } = ctx
-  const p = isRecord(params) ? params : {}
-  const sessionId = strTrim(p, 'sessionId')
+  const { handle, streams, waterfalls, nextId } = ctx;
+  const p = isRecord(params) ? params : {};
+  const sessionId = strTrim(p, "sessionId");
 
   try {
-    const acpRes = await dispatchAcp(handle, method, p, sessionId)
-    if (acpRes !== undefined) return acpRes
+    const acpRes = await dispatchAcp(handle, method, p, sessionId);
+    if (acpRes !== undefined) return acpRes;
 
-    const secondary = await dispatchConfigAndWorkspace(handle, method, p, sessionId)
-    if (secondary !== undefined) return secondary
+    const secondary = await dispatchConfigAndWorkspace(
+      handle,
+      method,
+      p,
+      sessionId,
+    );
+    if (secondary !== undefined) return secondary;
 
     switch (method) {
-      case 'workspaces:list': {
-        const frame = await readFirstStreamFrame(handle.openStream('workspace', 'follow', []))
-        const base = isRecord(frame) && frame.type === 'baseline' && isRecord(frame.value)
-          ? frame.value
-          : isRecord(frame) ? frame : {}
+      case "workspaces:list": {
+        const frame = await readFirstStreamFrame(
+          handle.openStream("workspace", "follow", []),
+        );
+        const base =
+          isRecord(frame) && frame.type === "baseline" && isRecord(frame.value)
+            ? frame.value
+            : isRecord(frame)
+              ? frame
+              : {};
         return ok({
           items: Array.isArray(base.items) ? base.items : [],
-          archivedSessionIds: Array.isArray(base.archivedSessionIds) ? base.archivedSessionIds : [],
-          pinnedSessionIds: Array.isArray(base.pinnedSessionIds) ? base.pinnedSessionIds : [],
-        })
+          archivedSessionIds: Array.isArray(base.archivedSessionIds)
+            ? base.archivedSessionIds
+            : [],
+          pinnedSessionIds: Array.isArray(base.pinnedSessionIds)
+            ? base.pinnedSessionIds
+            : [],
+        });
       }
-      case 'workspaces:create': {
-        const path = strTrim(p, 'path') ?? strTrim(p, 'cwd')
-        return !path ? invalid('missing_path') : ok(await handle.invoke('workspace', 'create', [{ path }]))
+      case "workspaces:create": {
+        const path = strTrim(p, "path") ?? strTrim(p, "cwd");
+        return !path
+          ? invalid("missing_path")
+          : ok(await handle.invoke("workspace", "create", [{ path }]));
       }
-      case 'workspaces:pickDir':
-        return ok(await handle.invoke('directoryPicker', 'pick', []))
-      case 'workspaces:browseDir':
-        return ok(await handle.invoke('directoryPicker', 'list', [strTrim(p, 'path')]))
-      case 'sessions:list': {
-        const cursor = strTrim(p, 'cursor')
-        return ok(await handle.invoke('session', 'list', [cursor ? { cursor } : {}]))
+      case "workspaces:pickDir":
+        return ok(await handle.invoke("directoryPicker", "pick", []));
+      case "workspaces:browseDir":
+        return ok(
+          await handle.invoke("directoryPicker", "list", [strTrim(p, "path")]),
+        );
+      case "sessions:list": {
+        const cursor = strTrim(p, "cursor");
+        return ok(
+          await handle.invoke("session", "list", [cursor ? { cursor } : {}]),
+        );
       }
-      case 'sessions:create': {
-        const workspaceId = strTrim(p, 'workspaceId')
-        const cwd = workspaceId ? undefined : strTrim(p, 'cwd')
-        const req = compactObj({ workspaceId, cwd, sessionId, agentPreset: strTrim(p, 'agentPreset') })
-        return ok(await handle.invoke('session', 'create', [req]))
-      }
-      case 'sessions:rename': {
-        const title = strTrim(p, 'title')
-        return !sessionId || !title ? invalid('missing_session_or_title') : ok(await handle.invoke('session', 'rename', [{ sessionId, title }]))
-      }
-      case 'sessions:archive': {
-        if (!sessionId) return invalid('missing_session_id')
-        const stopActivity = typeof p.stopActivity === 'boolean' ? p.stopActivity : typeof p.force === 'boolean' ? p.force : undefined
-        return ok(await handle.invoke('workspace', 'archiveSession', [compactObj({ sessionId, stopActivity })]))
-      }
-      case 'sessions:restore':
-        return !sessionId ? invalid('missing_session_id') : ok(await handle.invoke('workspace', 'unarchiveSession', [{ sessionId }]))
-      case 'sessions:pin':
-        return !sessionId || typeof p.pinned !== 'boolean'
-          ? invalid('missing_session_or_pinned')
-          : ok(await handle.invoke('workspace', p.pinned ? 'pinSession' : 'unpinSession', [{ sessionId }]))
-      case 'sessions:reorder': {
-        const workspaceId = strTrim(p, 'workspaceId')
-        if (!workspaceId || !sessionId) return invalid('missing_reorder_fields')
-        return ok(await handle.invoke('workspace', 'insertSessionBefore', [compactObj({ workspaceId, sessionId, beforeSessionId: strTrim(p, 'beforeSessionId') })]))
-      }
-      case 'sessions:fork': {
-        if (!sessionId) return invalid('missing_session_id')
-        const atSeq = parseIntOpt(p.atSeq) ?? parseIntOpt(p.messageId)
-        return ok(await handle.invoke('session', 'fork', [compactObj({ sessionId, atSeq, allowMigration: typeof p.allowMigration === 'boolean' ? p.allowMigration : undefined })]))
-      }
-      case 'sessions:stop':
-      case 'chat:abort':
-        return !sessionId ? invalid('missing_session_id') : ok(await handle.invoke('session', 'cancel', [{ sessionId }]))
-      case 'sessions:follow':
-        return !sessionId ? invalid('missing_session_id') : streams.followSession(handle, sessionId)
-      case 'sessions:unfollow':
-        return streams.unfollowSession(sessionId)
-      case 'chat:history': {
-        if (!sessionId) return invalid('missing_session_id')
+      case "sessions:create": {
+        const workspaceId = strTrim(p, "workspaceId");
+        const cwd = workspaceId ? undefined : strTrim(p, "cwd");
         const req = compactObj({
-          address: { kind: 'session', sessionId },
+          workspaceId,
+          cwd,
+          sessionId,
+          agentPreset: strTrim(p, "agentPreset"),
+        });
+        return ok(await handle.invoke("session", "create", [req]));
+      }
+      case "sessions:rename": {
+        const title = strTrim(p, "title");
+        return !sessionId || !title
+          ? invalid("missing_session_or_title")
+          : ok(
+              await handle.invoke("session", "rename", [{ sessionId, title }]),
+            );
+      }
+      case "sessions:archive": {
+        if (!sessionId) return invalid("missing_session_id");
+        const stopActivity =
+          typeof p.stopActivity === "boolean"
+            ? p.stopActivity
+            : typeof p.force === "boolean"
+              ? p.force
+              : undefined;
+        return ok(
+          await handle.invoke("workspace", "archiveSession", [
+            compactObj({ sessionId, stopActivity }),
+          ]),
+        );
+      }
+      case "sessions:restore":
+        return !sessionId
+          ? invalid("missing_session_id")
+          : ok(
+              await handle.invoke("workspace", "unarchiveSession", [
+                { sessionId },
+              ]),
+            );
+      case "sessions:pin":
+        return !sessionId || typeof p.pinned !== "boolean"
+          ? invalid("missing_session_or_pinned")
+          : ok(
+              await handle.invoke(
+                "workspace",
+                p.pinned ? "pinSession" : "unpinSession",
+                [{ sessionId }],
+              ),
+            );
+      case "sessions:reorder": {
+        const workspaceId = strTrim(p, "workspaceId");
+        if (!workspaceId || !sessionId)
+          return invalid("missing_reorder_fields");
+        return ok(
+          await handle.invoke("workspace", "insertSessionBefore", [
+            compactObj({
+              workspaceId,
+              sessionId,
+              beforeSessionId: strTrim(p, "beforeSessionId"),
+            }),
+          ]),
+        );
+      }
+      case "sessions:updateQueue": {
+        const itemId = strTrim(p, "itemId");
+        const action = isRecord(p.action) ? p.action : null;
+        const kind = action ? strTrim(action, "kind") : undefined;
+        if (
+          !sessionId ||
+          !itemId ||
+          !action ||
+          (kind !== "remove" && kind !== "steer" && kind !== "edit")
+        ) {
+          return invalid("missing_update_queue_fields");
+        }
+        return ok(
+          await handle.invoke("session", "updateQueue", [
+            { sessionId, itemId, action },
+          ]),
+        );
+      }
+      case "sessions:fork": {
+        if (!sessionId) return invalid("missing_session_id");
+        const atSeq = parseIntOpt(p.atSeq) ?? parseIntOpt(p.messageId);
+        return ok(
+          await handle.invoke("session", "fork", [
+            compactObj({
+              sessionId,
+              atSeq,
+              allowMigration:
+                typeof p.allowMigration === "boolean"
+                  ? p.allowMigration
+                  : undefined,
+            }),
+          ]),
+        );
+      }
+      case "sessions:stop":
+      case "chat:abort":
+        return !sessionId
+          ? invalid("missing_session_id")
+          : ok(await handle.invoke("session", "cancel", [{ sessionId }]));
+      case "sessions:follow":
+        return !sessionId
+          ? invalid("missing_session_id")
+          : streams.followSession(handle, sessionId);
+      case "sessions:unfollow":
+        return streams.unfollowSession(sessionId);
+      case "chat:history": {
+        if (!sessionId) return invalid("missing_session_id");
+        const req = compactObj({
+          address: { kind: "session", sessionId },
           beforeSeq: parseIntOpt(p.beforeSeq) ?? parseIntOpt(p.cursor),
           throughSeq: parseIntOpt(p.throughSeq),
-          maxMessages: finiteNum(p, 'limit'),
-        })
-        return ok(await handle.invoke('session', 'events', [req]))
+          maxMessages: finiteNum(p, "limit"),
+        });
+        return ok(await handle.invoke("session", "events", [req]));
       }
-      case 'chat:send':
-      case 'chat:queue':
-      case 'chat:steer': {
-        const text = typeof p.text === 'string' ? p.text : typeof p.content === 'string' ? p.content : undefined
-        if (!sessionId || text === undefined) return invalid('missing_session_or_text')
+      case "chat:send":
+      case "chat:queue":
+      case "chat:steer": {
+        const text =
+          typeof p.text === "string"
+            ? p.text
+            : typeof p.content === "string"
+              ? p.content
+              : undefined;
+        if (!sessionId || text === undefined)
+          return invalid("missing_session_or_text");
         const req = {
-          requestId: strTrim(p, 'requestId') ?? nextId(),
+          requestId: strTrim(p, "requestId") ?? nextId(),
           sessionId,
-          mode: method === 'chat:steer' ? 'steer' : 'queue',
+          mode: method === "chat:steer" ? "steer" : "queue",
           content: buildPromptContent(text, p.attachments),
-        }
-        return ok(await handle.invoke('session', 'prompt', [req]))
+        };
+        return ok(await handle.invoke("session", "prompt", [req]));
       }
-      case 'chat:exportMarkdown':
-        return !sessionId ? invalid('missing_session_id') : ok(await handle.fetchText(`/api/session.markdown?sessionId=${encodeURIComponent(sessionId)}`))
-      case 'attention:respondApproval': {
-        const approvalId = strTrim(p, 'approvalId') ?? strTrim(p, 'callId')
-        const decision = strTrim(p, 'decision')
-        return !approvalId || !decision ? invalid('missing_approval_fields') : waterfalls.respondApproval(approvalId, decision)
+      case "chat:exportMarkdown":
+        return !sessionId
+          ? invalid("missing_session_id")
+          : ok(
+              await handle.fetchText(
+                `/api/session.markdown?sessionId=${encodeURIComponent(sessionId)}`,
+              ),
+            );
+      case "attention:respondApproval": {
+        const approvalId = strTrim(p, "approvalId") ?? strTrim(p, "callId");
+        const decision = strTrim(p, "decision");
+        return !approvalId || !decision
+          ? invalid("missing_approval_fields")
+          : waterfalls.respondApproval(approvalId, decision);
       }
-      case 'attention:respondQuestion': {
-        const questionId = strTrim(p, 'questionId') ?? strTrim(p, 'callId')
-        return !sessionId || !questionId ? invalid('missing_question_fields') : await waterfalls.respondQuestion(handle, sessionId, questionId, p.answer)
+      case "attention:respondQuestion": {
+        const questionId = strTrim(p, "questionId") ?? strTrim(p, "callId");
+        return !sessionId || !questionId
+          ? invalid("missing_question_fields")
+          : await waterfalls.respondQuestion(
+              handle,
+              sessionId,
+              questionId,
+              p.answer,
+            );
       }
-      case 'terminal:open': {
-        const id = strTrim(p, 'terminalId') ?? strTrim(p, 'id') ?? nextId()
-        return await streams.openTerminal(handle, sessionId ?? '', id, finiteNum(p, 'cols') ?? 80, finiteNum(p, 'rows') ?? 24, strTrim(p, 'shellPath'), strTrim(p, 'title'))
+      case "terminal:open": {
+        const id = strTrim(p, "terminalId") ?? strTrim(p, "id") ?? nextId();
+        return await streams.openTerminal(
+          handle,
+          sessionId ?? "",
+          id,
+          finiteNum(p, "cols") ?? 80,
+          finiteNum(p, "rows") ?? 24,
+          strTrim(p, "shellPath"),
+          strTrim(p, "title"),
+        );
       }
-      case 'terminal:list':
-        return ok(await handle.invoke('terminal', 'list', [sessionId ?? '']))
-      case 'terminal:attach': {
-        const terminalId = strTrim(p, 'terminalId')
-        return !terminalId ? invalid('missing_terminal_id') : streams.attachTerminal(handle, sessionId ?? '', terminalId, finiteNum(p, 'cols'), finiteNum(p, 'rows'))
+      case "terminal:list":
+        return ok(await handle.invoke("terminal", "list", [sessionId ?? ""]));
+      case "terminal:attach": {
+        const terminalId = strTrim(p, "terminalId");
+        return !terminalId
+          ? invalid("missing_terminal_id")
+          : streams.attachTerminal(
+              handle,
+              sessionId ?? "",
+              terminalId,
+              finiteNum(p, "cols"),
+              finiteNum(p, "rows"),
+            );
       }
-      case 'terminal:retain': {
-        const terminalId = strTrim(p, 'terminalId')
-        return !terminalId || typeof p.retained !== 'boolean'
-          ? invalid('missing_terminal_retain_fields')
-          : streams.retainTerminal(handle, sessionId ?? '', terminalId, p.retained)
+      case "terminal:retain": {
+        const terminalId = strTrim(p, "terminalId");
+        return !terminalId || typeof p.retained !== "boolean"
+          ? invalid("missing_terminal_retain_fields")
+          : streams.retainTerminal(
+              handle,
+              sessionId ?? "",
+              terminalId,
+              p.retained,
+            );
       }
-      case 'terminal:shells':
-        return ok(await handle.invoke('terminal', 'shells', [sessionId ?? '']))
-      case 'terminal:rename': {
-        const terminalId = strTrim(p, 'terminalId')
-        const title = strTrim(p, 'title')
-        return !terminalId || !title ? invalid('missing_terminal_rename_fields') : ok(await handle.invoke('terminal', 'rename', [sessionId ?? '', terminalId, title]))
+      case "terminal:shells":
+        return ok(await handle.invoke("terminal", "shells", [sessionId ?? ""]));
+      case "terminal:rename": {
+        const terminalId = strTrim(p, "terminalId");
+        const title = strTrim(p, "title");
+        return !terminalId || !title
+          ? invalid("missing_terminal_rename_fields")
+          : ok(
+              await handle.invoke("terminal", "rename", [
+                sessionId ?? "",
+                terminalId,
+                title,
+              ]),
+            );
       }
-      case 'terminal:write': {
-        const terminalId = strTrim(p, 'terminalId')
-        return !terminalId || typeof p.data !== 'string' ? invalid('missing_terminal_write_fields') : streams.writeTerminal(terminalId, p.data)
+      case "terminal:write": {
+        const terminalId = strTrim(p, "terminalId");
+        return !terminalId || typeof p.data !== "string"
+          ? invalid("missing_terminal_write_fields")
+          : streams.writeTerminal(terminalId, p.data);
       }
-      case 'terminal:resize': {
-        const terminalId = strTrim(p, 'terminalId')
-        const cols = finiteNum(p, 'cols')
-        const rows = finiteNum(p, 'rows')
-        return !terminalId || cols === undefined || rows === undefined ? invalid('missing_terminal_resize_fields') : streams.resizeTerminal(terminalId, cols, rows)
+      case "terminal:resize": {
+        const terminalId = strTrim(p, "terminalId");
+        const cols = finiteNum(p, "cols");
+        const rows = finiteNum(p, "rows");
+        return !terminalId || cols === undefined || rows === undefined
+          ? invalid("missing_terminal_resize_fields")
+          : streams.resizeTerminal(terminalId, cols, rows);
       }
-      case 'terminal:close': {
-        const terminalId = strTrim(p, 'terminalId')
-        return !terminalId ? invalid('missing_terminal_id') : await streams.closeTerminal(handle, sessionId, terminalId)
+      case "terminal:close": {
+        const terminalId = strTrim(p, "terminalId");
+        return !terminalId
+          ? invalid("missing_terminal_id")
+          : await streams.closeTerminal(handle, sessionId, terminalId);
       }
       default:
-        return { ok: false, error: `unsupported_method:${method}`, code: 'UNSUPPORTED_METHOD' }
+        return {
+          ok: false,
+          error: `unsupported_method:${method}`,
+          code: "UNSUPPORTED_METHOD",
+        };
     }
   } catch (error) {
-    return toNodeRpcError(error)
+    return toNodeRpcError(error);
   }
 }

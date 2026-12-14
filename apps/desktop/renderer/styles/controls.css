@@ -7,14 +7,27 @@
   align-items: center;
   justify-content: center;
   color: var(--metis-text-secondary);
-  transition: background 95ms ease, color 95ms ease;
+  transition:
+    background 95ms ease,
+    color 95ms ease;
   flex-shrink: 0;
 }
-.icon-btn:hover { background: var(--metis-bg-hover); color: var(--metis-text-primary); }
-.icon-btn.active { background: var(--metis-bg-active); color: var(--metis-text-primary); }
-.icon-btn-sm { width: 24px; height: 24px; }
+.icon-btn:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+.icon-btn.active {
+  background: var(--metis-bg-active);
+  color: var(--metis-text-primary);
+}
+.icon-btn-sm {
+  width: 24px;
+  height: 24px;
+}
 
-.btn-primary, .btn-secondary, .btn-danger {
+.btn-primary,
+.btn-secondary,
+.btn-danger {
   height: 30px;
   padding: 0 12px;
   border-radius: 7px;
@@ -23,18 +36,37 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  transition: background-color 95ms ease, border-color 95ms ease, color 95ms ease;
+  transition:
+    background-color 95ms ease,
+    border-color 95ms ease,
+    color 95ms ease;
 }
-.btn-primary { background: var(--metis-accent); color: var(--metis-accent-fg); }
-.btn-primary:hover { filter: brightness(1.08); }
-.btn-secondary { border: 1px solid var(--metis-border-strong); background: var(--metis-bg-elevated); color: var(--metis-text-primary); }
-.btn-secondary:hover { background: var(--metis-bg-hover); }
+.btn-primary {
+  background: var(--metis-accent);
+  color: var(--metis-accent-fg);
+}
+.btn-primary:hover {
+  filter: brightness(1.08);
+}
+.btn-secondary {
+  border: 1px solid var(--metis-border-subtle);
+  background: var(--metis-bg-surface);
+  box-shadow: var(--metis-surface-highlight);
+  color: var(--metis-text-primary);
+}
+.btn-secondary:hover {
+  border-color: var(--metis-border-strong);
+  background: var(--metis-bg-elevated);
+}
 .btn-danger {
-  border: 1px solid color-mix(in oklch, var(--metis-status-danger) 42%, transparent);
+  border: 1px solid
+    color-mix(in oklch, var(--metis-status-danger) 42%, transparent);
   background: color-mix(in oklch, var(--metis-status-danger) 12%, transparent);
   color: var(--metis-status-danger);
 }
-.btn-danger:hover { background: color-mix(in oklch, var(--metis-status-danger) 20%, transparent); }
+.btn-danger:hover {
+  background: color-mix(in oklch, var(--metis-status-danger) 20%, transparent);
+}
 
 .kbd {
   display: inline-flex;
@@ -42,22 +74,52 @@
   justify-content: center;
   min-width: 18px;
   height: 18px;
-  padding: 0 4px;
-  border-radius: 4px;
+  padding: 0 4.5px;
+  border-radius: 4.5px;
   border: 1px solid var(--metis-border-subtle);
-  background: var(--metis-bg-canvas);
+  background: var(--metis-bg-surface);
+  box-shadow:
+    0 1px 0 var(--metis-border-strong),
+    inset 0 1px 0 oklch(1 0 0 / 0.08);
+  font-family: var(--metis-font-mono);
   font-size: 10.5px;
+  line-height: 1;
+  text-align: center;
   color: var(--metis-text-muted);
 }
+[data-theme="light"] .kbd {
+  background: var(--metis-bg-elevated);
+  box-shadow:
+    0 1px 0 var(--metis-border-strong),
+    inset 0 1px 0 oklch(1 0 0 / 0.85);
+}
 
-.status-dot { width: 7px; height: 7px; border-radius: 999px; flex-shrink: 0; display: inline-block; }
-.dot-online { background: var(--metis-status-online); }
-.dot-working { background: var(--metis-status-working); }
-.dot-approval { background: var(--metis-status-approval); }
-.dot-offline { background: var(--metis-status-offline); }
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+.dot-online {
+  background: var(--metis-status-online);
+}
+.dot-working {
+  background: var(--metis-status-working);
+}
+.dot-approval {
+  background: var(--metis-status-approval);
+}
+.dot-offline {
+  background: var(--metis-status-offline);
+}
 
 /* Per-trigger anchored popovers */
-.pop-anchor { position: relative; display: inline-flex; align-items: center; }
+.pop-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
 .popover-menu {
   position: absolute;
   bottom: calc(100% + 8px);
@@ -72,8 +134,21 @@
   flex-direction: column;
   gap: 2px;
 }
-.popover-menu.align-right { left: auto; right: 0; }
-.popover-menu.drop-down { bottom: auto; top: calc(100% + 6px); }
+@supports (backdrop-filter: blur(12px)) {
+  .popover-menu {
+    background: color-mix(in oklch, var(--metis-bg-elevated) 92%, transparent);
+    backdrop-filter: blur(12px) saturate(1.15);
+    -webkit-backdrop-filter: blur(12px) saturate(1.15);
+  }
+}
+.popover-menu.align-right {
+  left: auto;
+  right: 0;
+}
+.popover-menu.drop-down {
+  bottom: auto;
+  top: calc(100% + 6px);
+}
 .popover-item {
   width: 100%;
   padding: 6px 8px;
@@ -85,12 +160,29 @@
   justify-content: space-between;
   gap: 8px;
   text-align: left;
-  transition: background-color 95ms ease, border-color 95ms ease, color 95ms ease;
+  transition:
+    background-color 95ms ease,
+    border-color 95ms ease,
+    color 95ms ease;
 }
-.popover-item:hover { background: var(--metis-bg-hover); }
-.popover-item.active { background: var(--metis-accent-subtle); color: var(--metis-text-primary); }
-.popover-sep { height: 1px; background: var(--metis-border-subtle); margin: 4px 2px; }
-.popover-label { padding: 4px 8px; font-size: 11px; color: var(--metis-text-muted); font-weight: 600; }
+.popover-item:hover {
+  background: var(--metis-bg-hover);
+}
+.popover-item.active {
+  background: var(--metis-accent-subtle);
+  color: var(--metis-text-primary);
+}
+.popover-sep {
+  height: 1px;
+  background: var(--metis-border-hairline);
+  margin: 4px 2px;
+}
+.popover-label {
+  padding: 4px 8px;
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  font-weight: 600;
+}
 
 .modal-backdrop {
   position: fixed;
@@ -108,7 +200,7 @@
   overflow-y: auto;
   border-radius: 14px;
   background: var(--metis-bg-elevated);
-  border: 1px solid var(--metis-border-strong);
+  border: 1px solid var(--metis-border-subtle);
   box-shadow: var(--metis-shadow-popover);
   padding: 18px 20px;
   display: flex;
@@ -126,7 +218,9 @@
   padding: 32px;
 }
 
-.spin-icon { flex-shrink: 0; }
+.spin-icon {
+  flex-shrink: 0;
+}
 
 /* Floating Selection Action Popover (Portal) */
 .selection-popover {
@@ -136,8 +230,7 @@
   padding: 2px 3px;
   border-radius: 8px;
   background: var(--metis-bg-elevated);
-  border: 1px solid var(--metis-border-strong);
-  box-shadow: 0 8px 24px oklch(0 0 0 / 0.36), 0 2px 6px oklch(0 0 0 / 0.22);
+  box-shadow: var(--metis-shadow-popover);
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -145,8 +238,12 @@
   user-select: none;
   -webkit-user-select: none;
 }
-[data-theme='light'] .selection-popover {
-  box-shadow: 0 8px 24px oklch(0.2 0.01 264 / 0.14), 0 2px 6px oklch(0.2 0.01 264 / 0.08);
+@supports (backdrop-filter: blur(12px)) {
+  .selection-popover {
+    background: color-mix(in oklch, var(--metis-bg-elevated) 92%, transparent);
+    backdrop-filter: blur(12px) saturate(1.15);
+    -webkit-backdrop-filter: blur(12px) saturate(1.15);
+  }
 }
 .selection-popover-btn {
   height: 24px;
@@ -159,7 +256,9 @@
   font-weight: 500;
   line-height: 1;
   color: var(--metis-text-secondary);
-  transition: background-color 90ms ease, color 90ms ease;
+  transition:
+    background-color 90ms ease,
+    color 90ms ease;
 }
 .selection-popover-btn:hover {
   background: var(--metis-bg-hover);
@@ -184,12 +283,23 @@
   height: 16px;
   padding: 0 4px;
   margin-left: 1px;
-  border-radius: 4px;
+  border-radius: 4.5px;
   border: 1px solid var(--metis-border-subtle);
-  background: var(--metis-bg-canvas);
+  background: var(--metis-bg-surface);
+  box-shadow:
+    0 1px 0 var(--metis-border-strong),
+    inset 0 1px 0 oklch(1 0 0 / 0.08);
+  font-family: var(--metis-font-mono);
   font-size: 10px;
   line-height: 1;
+  text-align: center;
   color: var(--metis-text-muted);
+}
+[data-theme="light"] .selection-popover-kbd {
+  background: var(--metis-bg-elevated);
+  box-shadow:
+    0 1px 0 var(--metis-border-strong),
+    inset 0 1px 0 oklch(1 0 0 / 0.85);
 }
 .selection-popover-btn.primary .selection-popover-kbd {
   border-color: color-mix(in oklch, var(--metis-accent) 32%, transparent);
@@ -199,18 +309,39 @@
 
 @media (prefers-reduced-motion: no-preference) {
   @keyframes metis-spin {
-    from { transform: rotate(0deg); }
-    to { transform: rotate(360deg); }
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
   }
   @keyframes metis-pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.4; }
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.4;
+    }
   }
   @keyframes metis-popover-in {
-    from { opacity: 0; transform: translateY(2px) scale(0.98); }
-    to { opacity: 1; transform: translateY(0) scale(1); }
+    from {
+      opacity: 0;
+      transform: translateY(2px) scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
   }
-  .spin-icon { animation: metis-spin 900ms linear infinite; }
-  .dot-working { animation: metis-pulse 1.5s ease-in-out infinite; }
-  .selection-popover { animation: metis-popover-in 90ms ease-out; }
+  .spin-icon {
+    animation: metis-spin 900ms linear infinite;
+  }
+  .dot-working {
+    animation: metis-pulse 1.5s ease-in-out infinite;
+  }
+  .selection-popover {
+    animation: metis-popover-in 90ms ease-out;
+  }
 }

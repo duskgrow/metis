@@ -16,6 +16,7 @@ import {
   launchNativeDesktopWindow,
   type NativeBrowserWindowLike,
   type NativeDialogLike,
+  type NativeThemeLike,
   type NativeWindowSession,
 } from './native-window.js'
 import { resolveDesktopUiMode } from './ui-mode.js'
@@ -34,8 +35,10 @@ interface ElectronModule {
   readonly ipcMain: NativeIpcMain
   readonly shell: {
     openExternal(url: string): Promise<void>
+    openPath(path: string): Promise<string>
   }
   readonly dialog?: NativeDialogLike
+  readonly nativeTheme?: NativeThemeLike
 }
 
 const currentDir = dirname(fileURLToPath(import.meta.url))
@@ -52,7 +55,7 @@ async function loadElectron(): Promise<ElectronModule> {
 }
 
 export async function runDesktopApp(): Promise<void> {
-  const { app, BrowserWindow, ipcMain, shell, dialog } = await loadElectron()
+  const { app, BrowserWindow, ipcMain, shell, dialog, nativeTheme } = await loadElectron()
 
   console.log('[metis-desktop] main process started (electron ' + String(process.versions.electron) + ')')
   app.setName('Metis')
@@ -153,6 +156,7 @@ export async function runDesktopApp(): Promise<void> {
     ipcMain,
     shell,
     dialog,
+    nativeTheme,
     currentDir,
     configStore,
     getSnapshot,
@@ -168,7 +172,16 @@ export async function runDesktopApp(): Promise<void> {
       } else if (!config.enableLocalPrivate && localServer.getState().phase !== 'stopped') {
         localServer.stop()
       }
-      await refreshHubNodes()
+      const needsNodeRefresh =
+        'hubUrl' in patch
+        || 'directNodes' in patch
+        || 'enableLocalPrivate' in patch
+        || 'hiddenNodeIds' in patch
+        || 'deviceLabel' in patch
+        || 'lastActiveNodeId' in patch
+      if (needsNodeRefresh) {
+        await refreshHubNodes()
+      }
       return config
     },
     env: process.env,

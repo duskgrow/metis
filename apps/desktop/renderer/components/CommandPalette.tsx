@@ -1,218 +1,641 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { FileDiff, Keyboard, MessageSquare, Moon, Plus, Search, Server, Settings, Sun, Terminal } from 'lucide-react'
-import type { DesktopSnapshot, ThemeMode } from '../bridge/types'
-import { formatBinding } from '../keyboard/registry'
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
+import {
+  Bell,
+  Command,
+  Download,
+  FileDiff,
+  Keyboard,
+  MessageSquare,
+  Moon,
+  PanelLeft,
+  Plus,
+  Search,
+  Server,
+  Settings,
+  Sun,
+  Terminal,
+  ZoomIn,
+} from "lucide-react";
+import type { DesktopSnapshot, ThemeMode } from "../bridge/types";
+import { useKeyboard, useRegisterOverlay } from "../keyboard/context";
+import { formatBinding, formatBindingKeycaps } from "../keyboard/registry";
+import type {
+  ApprovalRiskLevel,
+  CommandDefinition,
+  KeyContext,
+} from "../keyboard/types";
 
 export interface CommandPaletteProps {
-  open: boolean
-  snapshot: DesktopSnapshot
-  theme: ThemeMode
-  diffPanelOpen?: boolean
-  terminalOpen?: boolean
-  onClose: () => void
-  onSelectSession: (sessionId: string) => void
-  onCreateSession: (hostId: string, project: string) => void
-  onToggleDiffPanel?: () => void
-  onToggleTerminal?: () => void
-  onOpenSettings: () => void
-  onToggleTheme: () => void
-  onOpenShortcuts?: () => void
+  open: boolean;
+  snapshot: DesktopSnapshot;
+  theme: ThemeMode;
+  diffPanelOpen?: boolean;
+  terminalOpen?: boolean;
+  onClose: () => void;
+  onSelectSession: (sessionId: string) => void;
+  onCreateSession: (hostId: string, project: string) => void;
+  onToggleDiffPanel?: () => void;
+  onToggleTerminal?: () => void;
+  onOpenSettings: () => void;
+  onToggleTheme: () => void;
+  onOpenShortcuts?: () => void;
 }
+
+type EntryIconKind =
+  | "session"
+  | "host"
+  | "new"
+  | "diff"
+  | "terminal"
+  | "settings"
+  | "theme"
+  | "shortcuts"
+  | "approval"
+  | "sidebar"
+  | "export"
+  | "zoom"
+  | "command";
+
+type PaletteGroup = "会话" | "节点" | "操作";
+type PaletteScope = "all" | "command" | "session" | "host";
 
 interface PaletteEntry {
-  id: string
-  group: '会话' | '节点' | '操作'
-  title: string
-  subtitle: string
-  keywords: string
-  icon: 'session' | 'host' | 'new' | 'diff' | 'terminal' | 'settings' | 'theme' | 'shortcuts'
-  shortcut?: string
-  run: () => void
+  id: string;
+  group: PaletteGroup;
+  title: string;
+  subtitle: string;
+  keywords: string;
+  icon: EntryIconKind;
+  shortcutCaps?: readonly string[];
+  run: () => void;
 }
 
-function EntryIcon({ icon, theme }: { icon: PaletteEntry['icon']; theme: ThemeMode }) {
-  if (icon === 'session') return <MessageSquare size={14} />
-  if (icon === 'host') return <Server size={14} />
-  if (icon === 'new') return <Plus size={14} />
-  if (icon === 'diff') return <FileDiff size={14} />
-  if (icon === 'terminal') return <Terminal size={14} />
-  if (icon === 'settings') return <Settings size={14} />
-  if (icon === 'shortcuts') return <Keyboard size={14} />
-  return theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />
+interface PaletteGroupSection {
+  group: PaletteGroup;
+  items: { entry: PaletteEntry; flatIndex: number }[];
+}
+
+const SCOPE_PREFIX_OPTIONS: readonly {
+  readonly scope: Exclude<PaletteScope, "all">;
+  readonly prefix: string;
+  readonly label: string;
+}[] = [
+  { scope: "command", prefix: ">", label: "命令" },
+  { scope: "session", prefix: "#", label: "会话" },
+  { scope: "host", prefix: "@", label: "节点" },
+];
+
+const GROUP_ORDER: readonly PaletteGroup[] = ["会话", "节点", "操作"];
+
+function parsePaletteQuery(raw: string): {
+  scope: PaletteScope;
+  term: string;
+} {
+  const trimmed = raw.trimStart();
+  if (trimmed.startsWith(">")) {
+    return { scope: "command", term: trimmed.slice(1).trim() };
+  }
+  if (trimmed.startsWith("#")) {
+    return { scope: "session", term: trimmed.slice(1).trim() };
+  }
+  if (trimmed.startsWith("@")) {
+    return { scope: "host", term: trimmed.slice(1).trim() };
+  }
+  return { scope: "all", term: trimmed.trim() };
+}
+
+function matchesScope(group: PaletteGroup, scope: PaletteScope): boolean {
+  if (scope === "all") return true;
+  if (scope === "command") return group === "操作";
+  if (scope === "session") return group === "会话";
+  return group === "节点";
+}
+
+function scoreEntry(
+  entry: PaletteEntry,
+  tokens: readonly string[],
+  fullTerm: string,
+): number {
+  const title = entry.title.toLowerCase();
+  const subtitle = entry.subtitle.toLowerCase();
+  const keywords = entry.keywords.toLowerCase();
+
+  let score = 0;
+  for (const token of tokens) {
+    let tokenScore = 0;
+    const titleIdx = title.indexOf(token);
+    if (titleIdx === 0) {
+      tokenScore = title.length === token.length ? 120 : 80;
+    } else if (titleIdx > 0) {
+      const prevChar = title[titleIdx - 1] ?? "";
+      tokenScore = /[\s/._:-]/.test(prevChar) ? 55 : 40;
+    } else {
+      const subIdx = subtitle.indexOf(token);
+      if (subIdx === 0) tokenScore = 24;
+      else if (subIdx > 0) tokenScore = 16;
+      else if (keywords.includes(token)) tokenScore = 10;
+    }
+    if (tokenScore === 0) return -1;
+    score += tokenScore;
+  }
+
+  if (fullTerm) {
+    if (title === fullTerm) score += 60;
+    else if (title.startsWith(fullTerm)) score += 35;
+    else if (title.includes(fullTerm)) score += 15;
+  }
+  return score;
+}
+
+function resolveCommandIcon(cmd: CommandDefinition): EntryIconKind {
+  if (cmd.id === "session.new") return "new";
+  if (cmd.id.includes("export")) return "export";
+  if (cmd.id.includes("inspector") || cmd.id.includes("diff")) return "diff";
+  if (cmd.id.includes("terminal")) return "terminal";
+  if (cmd.id.includes("settings") || cmd.id.includes("models"))
+    return "settings";
+  if (cmd.id.includes("shortcuts")) return "shortcuts";
+  if (cmd.id.includes("theme")) return "theme";
+  if (cmd.id.includes("approval") || cmd.category === "审批") return "approval";
+  if (cmd.id.includes("sidebar")) return "sidebar";
+  if (cmd.id.includes("zoom")) return "zoom";
+  return "command";
+}
+
+function EntryIcon({ icon, theme }: { icon: EntryIconKind; theme: ThemeMode }) {
+  if (icon === "session") return <MessageSquare size={14} />;
+  if (icon === "host") return <Server size={14} />;
+  if (icon === "new") return <Plus size={14} />;
+  if (icon === "diff") return <FileDiff size={14} />;
+  if (icon === "terminal") return <Terminal size={14} />;
+  if (icon === "settings") return <Settings size={14} />;
+  if (icon === "shortcuts") return <Keyboard size={14} />;
+  if (icon === "approval") return <Bell size={14} />;
+  if (icon === "sidebar") return <PanelLeft size={14} />;
+  if (icon === "export") return <Download size={14} />;
+  if (icon === "zoom") return <ZoomIn size={14} />;
+  if (icon === "theme")
+    return theme === "dark" ? <Sun size={14} /> : <Moon size={14} />;
+  return <Command size={14} />;
 }
 
 export function CommandPalette({
-  open, snapshot, theme, onClose, onSelectSession, onCreateSession,
-  onToggleDiffPanel, onToggleTerminal, onOpenSettings, onToggleTheme, onOpenShortcuts,
+  open,
+  snapshot,
+  theme,
+  onClose,
+  onSelectSession,
+  onCreateSession,
+  onToggleTheme,
 }: CommandPaletteProps) {
-  const [query, setQuery] = useState('')
-  const [activeIndex, setActiveIndex] = useState(0)
-  const inputRef = useRef<HTMLInputElement | null>(null)
+  const kb = useKeyboard();
+  useRegisterOverlay(open);
+
+  const [query, setQuery] = useState("");
+  const [activeIndex, setActiveIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!open) return
-    setQuery(''); setActiveIndex(0)
-    window.setTimeout(() => inputRef.current?.focus(), 0)
-  }, [open])
+    if (!open) return;
+    setQuery("");
+    setActiveIndex(0);
+    window.setTimeout(() => inputRef.current?.focus(), 0);
+  }, [open]);
+
+  const visibleHosts = useMemo(() => {
+    const hiddenSet = new Set(snapshot.hiddenHostIds);
+    return snapshot.hosts.filter(
+      (h) => !hiddenSet.has(h.id) && h.lifecycle !== "hidden",
+    );
+  }, [snapshot.hosts, snapshot.hiddenHostIds]);
+
+  const activeSession = useMemo(
+    () =>
+      snapshot.sessions.find((s) => s.id === snapshot.activeSessionId) ??
+      snapshot.draftSession ??
+      null,
+    [snapshot.sessions, snapshot.activeSessionId, snapshot.draftSession],
+  );
+
+  const activeHost = useMemo(
+    () =>
+      activeSession
+        ? (snapshot.hosts.find((h) => h.id === activeSession.hostId) ?? null)
+        : (visibleHosts[0] ?? null),
+    [activeSession, snapshot.hosts, visibleHosts],
+  );
+
+  const contextLabel = useMemo(() => {
+    if (activeSession) {
+      const ws = [activeSession.hostName, activeSession.project]
+        .filter(Boolean)
+        .join(" / ");
+      return ws ? `${ws} · ${activeSession.title}` : activeSession.title;
+    }
+    if (activeHost) {
+      return activeHost.projects[0]
+        ? `${activeHost.name} / ${activeHost.projects[0]}`
+        : activeHost.name;
+    }
+    return null;
+  }, [activeSession, activeHost]);
 
   const entries = useMemo<PaletteEntry[]>(() => {
-    const hiddenSet = new Set(snapshot.hiddenHostIds)
-    const visibleHosts = snapshot.hosts.filter((h) => !hiddenSet.has(h.id) && h.lifecycle !== 'hidden')
-    const defaultHost = visibleHosts.find((h) => h.status === 'online') ?? visibleHosts[0] ?? snapshot.hosts[0]
-    const defaultProj = defaultHost?.projects[0] ?? ''
-
     const sessions: PaletteEntry[] = snapshot.sessions.map((s) => ({
       id: `session:${s.id}`,
-      group: '会话',
+      group: "会话",
       title: s.title,
-      subtitle: `${s.hostName} · ${s.project} · ${s.branch}${s.archived ? ' · 已归档' : ''}`,
-      keywords: `${s.title} ${s.hostName} ${s.project} ${s.branch} ${s.status}`,
-      icon: 'session',
+      subtitle: [s.hostName, s.project, s.branch, s.archived ? "已归档" : ""]
+        .filter(Boolean)
+        .join(" · "),
+      keywords: [
+        s.title,
+        s.hostName,
+        s.project,
+        s.branch,
+        s.status,
+        s.archived ? "archived 已归档" : "",
+      ]
+        .filter(Boolean)
+        .join(" "),
+      icon: "session",
       run: () => onSelectSession(s.id),
-    }))
+    }));
 
     const hosts: PaletteEntry[] = visibleHosts.map((h) => ({
       id: `host:${h.id}`,
-      group: '节点',
+      group: "节点",
       title: `在 ${h.name} 新建会话`,
-      subtitle: `${h.status === 'online' ? '在线' : h.status === 'degraded' ? '连接异常' : '离线'} · ${h.endpoint}`,
-      keywords: `${h.name} ${h.endpoint} ${h.projects.join(' ')} host node 节点`,
-      icon: 'host',
-      run: () => onCreateSession(h.id, h.projects[0] ?? ''),
-    }))
+      subtitle: `${h.status === "online" ? "在线" : h.status === "degraded" ? "连接异常" : "离线"} · ${h.endpoint}`,
+      keywords: `${h.name} ${h.endpoint} ${h.projects.join(" ")} host node 节点`,
+      icon: "host",
+      run: () => onCreateSession(h.id, h.projects[0] ?? ""),
+    }));
 
-    const actions: PaletteEntry[] = [
-      {
-        id: 'action:new',
-        group: '操作',
-        title: '新建会话',
-        subtitle: defaultProj ? `${defaultHost?.name ?? '本机'} / ${defaultProj}` : `${defaultHost?.name ?? '本机'}`,
-        keywords: 'new session create 新建 会话',
-        icon: 'new',
-        shortcut: formatBinding('mod+n'),
-        run: () => { if (defaultHost) onCreateSession(defaultHost.id, defaultProj) },
-      },
-      ...(onToggleDiffPanel ? [{
-        id: 'action:diff',
-        group: '操作' as const,
-        title: '切换 Diff / 文件面板',
-        subtitle: '工作区改动与文件树',
-        keywords: 'diff files inspector review 审查 面板',
-        icon: 'diff' as const,
-        shortcut: formatBinding('g d'),
-        run: onToggleDiffPanel,
-      }] : []),
-      ...(onToggleTerminal ? [{
-        id: 'action:terminal',
-        group: '操作' as const,
-        title: '切换底部终端',
-        subtitle: '集成终端',
-        keywords: 'terminal shell console 终端',
-        icon: 'terminal' as const,
-        shortcut: formatBinding('mod+`'),
-        run: onToggleTerminal,
-      }] : []),
-      {
-        id: 'action:settings',
-        group: '操作',
-        title: '打开设置',
-        subtitle: '模型、外观、节点与身份',
-        keywords: 'settings preferences config models 设置 模型 节点',
-        icon: 'settings',
-        shortcut: formatBinding('mod+,'),
-        run: onOpenSettings,
-      },
-      {
-        id: 'action:shortcuts',
-        group: '操作',
-        title: '快捷键',
-        subtitle: '查看键盘导航与快捷键',
-        keywords: 'shortcuts keyboard help 快捷键 速查 帮助',
-        icon: 'shortcuts',
-        shortcut: '?',
-        run: () => onOpenShortcuts?.(),
-      },
-      {
-        id: 'action:theme',
-        group: '操作',
-        title: theme === 'dark' ? '切换为浅色主题' : '切换为深色主题',
-        subtitle: `当前：${theme === 'dark' ? '深色' : '浅色'}`,
-        keywords: 'theme dark light appearance 主题 浅色 深色',
-        icon: 'theme',
+    const activeApproval = activeSession
+      ? (snapshot.pendingApprovalsBySession[activeSession.id] ?? null)
+      : null;
+    const activeQuestion = activeSession
+      ? (snapshot.pendingQuestionsBySession[activeSession.id] ?? null)
+      : null;
+    const approvalRisk: ApprovalRiskLevel =
+      activeApproval?.riskLevel === "destructive"
+        ? "destructive"
+        : activeApproval
+          ? "standard"
+          : "none";
+
+    const probeCtx: KeyContext = {
+      region: kb.activeRegion,
+      isTextInput: false,
+      isComposing: false,
+      hasOverlay: false,
+      hasPendingApproval: Boolean(activeApproval),
+      approvalRisk,
+      hasPendingQuestion: Boolean(activeQuestion),
+      isStreaming: activeSession?.status === "running",
+      chordPrefix: null,
+    };
+
+    const actions: PaletteEntry[] = [];
+    let hasThemeCommand = false;
+
+    for (const cmd of kb.commands) {
+      if (cmd.paletteHidden || cmd.id === "app.command-palette") continue;
+      if (cmd.when && !cmd.when(probeCtx)) continue;
+      if (cmd.id === "view.toggle-theme") hasThemeCommand = true;
+
+      const formattedBindings = cmd.defaultBindings.map((b) =>
+        formatBinding(b, kb.isMac),
+      );
+      const primaryRawBinding = cmd.defaultBindings[0];
+      const shortcutCaps = primaryRawBinding
+        ? formatBindingKeycaps(primaryRawBinding, kb.isMac)
+        : undefined;
+      const subtitle = cmd.description
+        ? `${cmd.category} · ${cmd.description}`
+        : cmd.category;
+
+      actions.push({
+        id: `cmd:${cmd.id}`,
+        group: "操作",
+        title:
+          cmd.id === "view.toggle-theme"
+            ? theme === "dark"
+              ? "切换为浅色主题"
+              : "切换为深色主题"
+            : cmd.title,
+        subtitle:
+          cmd.id === "view.toggle-theme"
+            ? `${cmd.category} · 当前：${theme === "dark" ? "深色" : "浅色"}`
+            : subtitle,
+        keywords: [
+          cmd.title,
+          cmd.category,
+          cmd.id,
+          cmd.description ?? "",
+          ...(cmd.keywords ?? []),
+          ...formattedBindings,
+        ]
+          .filter(Boolean)
+          .join(" "),
+        icon: resolveCommandIcon(cmd),
+        shortcutCaps:
+          shortcutCaps && shortcutCaps.length > 0 ? shortcutCaps : undefined,
+        run: cmd.run,
+      });
+    }
+
+    if (!hasThemeCommand) {
+      actions.push({
+        id: "cmd:view.toggle-theme",
+        group: "操作",
+        title: theme === "dark" ? "切换为浅色主题" : "切换为深色主题",
+        subtitle: `视图 · 当前：${theme === "dark" ? "深色" : "浅色"}`,
+        keywords:
+          "view.toggle-theme 视图 theme dark light appearance 主题 浅色 深色 切换主题",
+        icon: "theme",
         run: onToggleTheme,
-      },
-    ]
-    return [...sessions, ...hosts, ...actions]
+      });
+    }
+
+    return [...sessions, ...hosts, ...actions];
   }, [
-    snapshot.sessions, snapshot.hosts, snapshot.hiddenHostIds, theme,
-    onSelectSession, onCreateSession, onToggleDiffPanel, onToggleTerminal,
-    onOpenSettings, onToggleTheme, onOpenShortcuts,
-  ])
+    kb.activeRegion,
+    kb.commands,
+    kb.isMac,
+    snapshot.sessions,
+    visibleHosts,
+    activeSession,
+    snapshot.pendingApprovalsBySession,
+    snapshot.pendingQuestionsBySession,
+    theme,
+    onSelectSession,
+    onCreateSession,
+    onToggleTheme,
+  ]);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    return q ? entries.filter((item) => item.keywords.toLowerCase().includes(q)) : entries
-  }, [entries, query])
+  const parsedQuery = useMemo(() => parsePaletteQuery(query), [query]);
 
-  if (!open) return null
-  const clampedIdx = filtered.length > 0 ? Math.min(activeIndex, filtered.length - 1) : 0
-  const execute = (entry: PaletteEntry | undefined) => { if (!entry) return; onClose(); entry.run() }
+  const { filtered, sections } = useMemo(() => {
+    const scoped = entries.filter((item) =>
+      matchesScope(item.group, parsedQuery.scope),
+    );
+    const fullTerm = parsedQuery.term.toLowerCase();
+    const tokens = fullTerm ? fullTerm.split(/\s+/).filter(Boolean) : [];
+
+    type Scored = { entry: PaletteEntry; score: number; order: number };
+    const buckets = new Map<PaletteGroup, Scored[]>();
+    for (const g of GROUP_ORDER) buckets.set(g, []);
+
+    scoped.forEach((entry, order) => {
+      if (tokens.length === 0) {
+        buckets.get(entry.group)?.push({ entry, score: 0, order });
+        return;
+      }
+      const score = scoreEntry(entry, tokens, fullTerm);
+      if (score >= 0) {
+        buckets.get(entry.group)?.push({ entry, score, order });
+      }
+    });
+
+    const nonEmptyGroups: {
+      group: PaletteGroup;
+      items: Scored[];
+      topScore: number;
+      groupRank: number;
+    }[] = [];
+    GROUP_ORDER.forEach((group, groupRank) => {
+      const items = buckets.get(group) ?? [];
+      if (items.length === 0) return;
+      if (tokens.length > 0) {
+        items.sort((a, b) => b.score - a.score || a.order - b.order);
+      }
+      nonEmptyGroups.push({
+        group,
+        items,
+        topScore: items[0]?.score ?? 0,
+        groupRank,
+      });
+    });
+
+    if (tokens.length > 0) {
+      nonEmptyGroups.sort(
+        (a, b) => b.topScore - a.topScore || a.groupRank - b.groupRank,
+      );
+    }
+
+    const flat: PaletteEntry[] = [];
+    const builtSections: PaletteGroupSection[] = [];
+    for (const bucket of nonEmptyGroups) {
+      const sectionItems: { entry: PaletteEntry; flatIndex: number }[] = [];
+      for (const scored of bucket.items) {
+        const flatIndex = flat.length;
+        flat.push(scored.entry);
+        sectionItems.push({ entry: scored.entry, flatIndex });
+      }
+      builtSections.push({ group: bucket.group, items: sectionItems });
+    }
+
+    return { filtered: flat, sections: builtSections };
+  }, [entries, parsedQuery]);
+
+  const applyScopePrefix = (
+    prefix: string,
+    scope: Exclude<PaletteScope, "all">,
+  ) => {
+    const { scope: currentScope, term } = parsePaletteQuery(query);
+    if (currentScope === scope) {
+      setQuery(term);
+    } else {
+      setQuery(term ? `${prefix} ${term}` : `${prefix} `);
+    }
+    setActiveIndex(0);
+    inputRef.current?.focus();
+  };
+
+  const clampedIdx =
+    filtered.length > 0 ? Math.min(activeIndex, filtered.length - 1) : 0;
+
+  useEffect(() => {
+    if (!open || filtered.length === 0) return;
+    const activeEl = listRef.current?.querySelector<HTMLElement>(
+      `[data-cmdk-index="${clampedIdx}"]`,
+    );
+    if (activeEl && typeof activeEl.scrollIntoView === "function") {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [open, clampedIdx, filtered.length]);
+
+  if (!open) return null;
+  const execute = (entry: PaletteEntry | undefined) => {
+    if (!entry) return;
+    onClose();
+    entry.run();
+  };
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return
-    if (e.key === 'Escape') { e.preventDefault(); onClose() }
-    else if (e.key === 'ArrowDown') { e.preventDefault(); setActiveIndex((i) => (filtered.length ? (i + 1) % filtered.length : 0)) }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); setActiveIndex((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0)) }
-    else if (e.key === 'Enter') { e.preventDefault(); execute(filtered[clampedIdx]) }
-  }
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActiveIndex((i) => (filtered.length ? (i + 1) % filtered.length : 0));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActiveIndex((i) =>
+        filtered.length ? (i - 1 + filtered.length) % filtered.length : 0,
+      );
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+      execute(filtered[clampedIdx]);
+    }
+  };
 
   return (
-    <div className="modal-backdrop" data-testid="command-palette" onClick={onClose} role="dialog" aria-modal="true" aria-label="命令面板">
+    <div
+      className="modal-backdrop"
+      data-testid="command-palette"
+      onClick={onClose}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          onClose();
+        }
+      }}
+      role="dialog"
+      aria-modal="true"
+      aria-label="命令面板"
+    >
       <div className="cmdk-panel" onClick={(e) => e.stopPropagation()}>
-        <div className="cmdk-input-row">
-          <Search size={15} style={{ color: 'var(--metis-text-muted)', flexShrink: 0 }} />
-          <input
-            ref={inputRef} type="text" className="cmdk-input" value={query}
-            onChange={(e) => { setQuery(e.target.value); setActiveIndex(0) }}
-            onKeyDown={onKeyDown} placeholder="搜索或命令…"
-          />
-          <span className="kbd mono">Esc</span>
-        </div>
-        <div className="cmdk-list">
-          {filtered.length === 0 ? (
-            <div style={{ padding: '20px 12px', textAlign: 'center', color: 'var(--metis-text-muted)', fontSize: 12.5 }}>
-              无匹配结果
-            </div>
-          ) : (
-            filtered.map((item, idx) => (
-              <div key={item.id}>
-                {item.group !== (idx > 0 ? filtered[idx - 1]?.group : null) && (
-                  <div className="cmdk-group-label">{item.group}</div>
-                )}
+        {contextLabel && (
+          <div className="cmdk-context-bar" data-testid="cmdk-context-bar">
+            <span className="cmdk-ctx-pill" title={contextLabel}>
+              <span className="cmdk-ctx-text">{contextLabel}</span>
+            </span>
+            <div
+              className="cmdk-scope-hints"
+              role="group"
+              aria-label="范围过滤"
+            >
+              {SCOPE_PREFIX_OPTIONS.map((opt) => (
                 <button
-                  type="button" className={`cmdk-item ${idx === clampedIdx ? 'active' : ''}`}
-                  onMouseEnter={() => setActiveIndex(idx)} onClick={() => execute(item)}
+                  key={opt.scope}
+                  type="button"
+                  className={`cmdk-scope-pill ${parsedQuery.scope === opt.scope ? "active" : ""}`}
+                  onClick={() => applyScopePrefix(opt.prefix, opt.scope)}
+                  title={`仅搜索${opt.label} (${opt.prefix})`}
                 >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
-                    <span style={{ color: 'var(--metis-text-secondary)', display: 'inline-flex' }}>
-                      <EntryIcon icon={item.icon} theme={theme} />
-                    </span>
-                    <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-                      <span style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.title}</span>
-                      <span className="cmdk-item-sub mono">{item.subtitle}</span>
-                    </span>
-                  </span>
-                  {item.shortcut && <span className="kbd mono">{item.shortcut}</span>}
+                  <span className="cmdk-scope-prefix mono">{opt.prefix}</span>
+                  <span>{opt.label}</span>
                 </button>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="cmdk-input-row">
+          <Search
+            size={15}
+            style={{ color: "var(--metis-text-muted)", flexShrink: 0 }}
+          />
+          <input
+            ref={inputRef}
+            type="text"
+            className="cmdk-input"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setActiveIndex(0);
+            }}
+            onKeyDown={onKeyDown}
+            placeholder="搜索或命令…（> 命令 · # 会话 · @ 节点）"
+          />
+          <kbd className="kbd mono">Esc</kbd>
+        </div>
+        <div className="cmdk-list" ref={listRef}>
+          {sections.length === 0 ? (
+            <div className="cmdk-empty">无匹配结果</div>
+          ) : (
+            sections.map((section) => (
+              <div key={section.group} className="cmdk-group">
+                <div className="cmdk-group-label">
+                  <span>{section.group}</span>
+                  <span className="cmdk-group-count mono">
+                    {section.items.length}
+                  </span>
+                </div>
+                {section.items.map(({ entry: item, flatIndex: idx }) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    data-cmdk-index={idx}
+                    className={`cmdk-item ${idx === clampedIdx ? "active" : ""}`}
+                    onMouseEnter={() => setActiveIndex(idx)}
+                    onClick={() => execute(item)}
+                  >
+                    <span className="cmdk-item-main">
+                      <span className="cmdk-item-icon">
+                        <EntryIcon icon={item.icon} theme={theme} />
+                      </span>
+                      <span className="cmdk-item-text">
+                        <span className="cmdk-item-title">{item.title}</span>
+                        <span className="cmdk-item-sub mono">
+                          {item.subtitle}
+                        </span>
+                      </span>
+                    </span>
+                    {item.shortcutCaps && item.shortcutCaps.length > 0 && (
+                      <span className="cmdk-shortcut-group">
+                        {item.shortcutCaps.map((cap, capIdx) => (
+                          <kbd key={`${cap}-${capIdx}`} className="kbd mono">
+                            {cap}
+                          </kbd>
+                        ))}
+                      </span>
+                    )}
+                  </button>
+                ))}
               </div>
             ))
           )}
         </div>
-        <div className="cmdk-footer mono">
-          <span>↑↓ 选择 · Enter 执行 · Esc 关闭</span>
-          <span>{filtered.length} 项</span>
+        <div className="cmdk-footer">
+          <span className="cmdk-footer-hints">
+            <span className="cmdk-footer-hint">
+              <kbd className="kbd mono">↑</kbd>
+              <kbd className="kbd mono">↓</kbd>
+              <span>选择</span>
+            </span>
+            <span className="cmdk-footer-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="cmdk-footer-hint">
+              <kbd className="kbd mono">↵</kbd>
+              <span>执行</span>
+            </span>
+            <span className="cmdk-footer-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="cmdk-footer-hint">
+              <kbd className="kbd mono">Esc</kbd>
+              <span>关闭</span>
+            </span>
+          </span>
+          <span className="cmdk-footer-count mono">{filtered.length} 项</span>
         </div>
       </div>
     </div>
-  )
+  );
 }

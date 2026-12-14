@@ -1,17 +1,18 @@
-import { useEffect } from 'react'
-import { AlertTriangle } from 'lucide-react'
-import type { SessionItem } from '../bridge/types'
+import { useEffect } from "react";
+import { AlertTriangle } from "lucide-react";
+import type { SessionItem } from "../bridge/types";
+import { useRegisterOverlay } from "../keyboard/context";
 
 interface ArchiveConfirmModalProps {
-  session: SessionItem
-  onCancel: () => void
-  onConfirm: (session: SessionItem) => void
+  session: SessionItem;
+  onCancel: () => void;
+  onConfirm: (session: SessionItem) => void;
 }
 
-function statusSentence(status: SessionItem['status']): string {
-  if (status === 'approval') return '当前会话有待审批操作'
-  if (status === 'question') return '当前会话正在等待输入'
-  return '当前会话正在运行'
+function statusSentence(status: SessionItem["status"]): string {
+  if (status === "approval") return "当前会话有待审批操作";
+  if (status === "question") return "当前会话正在等待输入";
+  return "当前会话正在运行";
 }
 
 export function ArchiveConfirmModal({
@@ -19,16 +20,29 @@ export function ArchiveConfirmModal({
   onCancel,
   onConfirm,
 }: ArchiveConfirmModalProps) {
+  useRegisterOverlay(true);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        onCancel()
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onCancel();
       }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onCancel])
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [onCancel]);
+
+  const metaBase = [session.hostName, session.project]
+    .filter(Boolean)
+    .join(" · ");
+  const metaText = session.branch
+    ? metaBase
+      ? `${metaBase} (${session.branch})`
+      : session.branch
+    : metaBase;
 
   return (
     <div
@@ -49,15 +63,15 @@ export function ArchiveConfirmModal({
           </span>
           <div className="archive-confirm-titles">
             <h3 id="archive-confirm-title">停止并归档会话？</h3>
-            <p className="archive-confirm-sub">{statusSentence(session.status)}。</p>
+            <p className="archive-confirm-sub">
+              {statusSentence(session.status)}。
+            </p>
           </div>
         </div>
 
         <div className="archive-confirm-target">
           <div className="archive-confirm-name">{session.title}</div>
-          <div className="archive-confirm-meta mono">
-            {session.hostName} · {session.project} ({session.branch})
-          </div>
+          <div className="archive-confirm-meta mono">{metaText}</div>
         </div>
 
         <p className="archive-confirm-note">
@@ -65,14 +79,23 @@ export function ArchiveConfirmModal({
         </p>
 
         <div className="archive-confirm-actions">
-          <button type="button" className="btn-secondary" autoFocus onClick={onCancel}>
+          <button
+            type="button"
+            className="btn-secondary"
+            autoFocus
+            onClick={onCancel}
+          >
             取消
           </button>
-          <button type="button" className="btn-danger" onClick={() => onConfirm(session)}>
+          <button
+            type="button"
+            className="btn-danger"
+            onClick={() => onConfirm(session)}
+          >
             停止并归档
           </button>
         </div>
       </div>
     </div>
-  )
+  );
 }

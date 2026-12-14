@@ -1,125 +1,194 @@
 import {
-  useCallback, useEffect, useRef, useState,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
-} from 'react'
-import { FitAddon } from '@xterm/addon-fit'
-import { SearchAddon } from '@xterm/addon-search'
-import { Unicode11Addon } from '@xterm/addon-unicode11'
-import { WebLinksAddon } from '@xterm/addon-web-links'
-import { WebglAddon } from '@xterm/addon-webgl'
-import { Terminal as XTerm, type ITheme } from '@xterm/xterm'
-import '@xterm/xterm/css/xterm.css'
+} from "react";
+import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
+import { WebLinksAddon } from "@xterm/addon-web-links";
+import { WebglAddon } from "@xterm/addon-webgl";
+import { Terminal as XTerm, type ITheme } from "@xterm/xterm";
+import "@xterm/xterm/css/xterm.css";
 import {
-  ChevronDown, ChevronUp, Plus, RotateCw, Search, Server, Terminal as TerminalIcon, X,
-} from 'lucide-react'
-import type { ElectronStreamBatch } from '../bridge/electron-ipc-types'
-import type { ThemeMode } from '../bridge/types'
-import { formatBinding } from '../keyboard/registry'
+  ChevronDown,
+  ChevronUp,
+  Plus,
+  RotateCw,
+  Search,
+  Server,
+  Terminal as TerminalIcon,
+  X,
+} from "lucide-react";
+import type { ElectronStreamBatch } from "../bridge/electron-ipc-types";
+import type { ThemeMode } from "../bridge/types";
+import { formatBinding } from "../keyboard/registry";
 
 interface TerminalDockProps {
-  nodeId: string
-  hostName: string
-  sessionId?: string
-  cwd: string
-  theme: ThemeMode
-  visible: boolean
-  onClose: () => void
+  nodeId: string;
+  hostName: string;
+  sessionId?: string;
+  draftRequiresMessage?: boolean;
+  cwd: string;
+  theme: ThemeMode;
+  visible: boolean;
+  onClose: () => void;
 }
 
 interface ShellOption {
-  readonly path: string
-  readonly name: string
+  readonly path: string;
+  readonly name: string;
 }
 
 interface DockTab {
-  readonly id: string
-  readonly nodeId: string
-  remoteId: string | null
-  title: string
-  readonly cwd: string
-  readonly shellPath?: string
-  status: 'connecting' | 'open' | 'exited'
-  exitCode?: number | null
-  readonly attachExisting?: boolean
+  readonly id: string;
+  readonly nodeId: string;
+  remoteId: string | null;
+  title: string;
+  readonly cwd: string;
+  readonly shellPath?: string;
+  status: "connecting" | "open" | "exited";
+  exitCode?: number | null;
+  readonly attachExisting?: boolean;
 }
 
 interface TerminalInstance {
-  readonly term: XTerm
-  readonly fitAddon: FitAddon
-  readonly searchAddon: SearchAddon
-  webglAddon: WebglAddon | null
-  webglFailed: boolean
-  remoteId: string | null
-  lineBuf: string
-  fitRaf: number | null
-  resizeTimer: number | null
-  disposed: boolean
-  ro: ResizeObserver | null
-  readonly disposables: Array<{ dispose(): void }>
+  readonly term: XTerm;
+  readonly fitAddon: FitAddon;
+  readonly searchAddon: SearchAddon;
+  webglAddon: WebglAddon | null;
+  webglFailed: boolean;
+  remoteId: string | null;
+  lineBuf: string;
+  fitRaf: number | null;
+  resizeTimer: number | null;
+  disposed: boolean;
+  ro: ResizeObserver | null;
+  readonly disposables: Array<{ dispose(): void }>;
 }
 
 interface LiveTerminalWindowApi {
   readonly terminal?: {
-    open(req: { nodeId: string; sessionId?: string; cwd?: string; cols?: number; rows?: number; shellPath?: string; title?: string }): Promise<{ ok: boolean; data?: unknown; error?: string }>
-    list?(req: { nodeId: string; sessionId?: string }): Promise<{ ok: boolean; data?: unknown; error?: string }>
-    attach?(req: { nodeId: string; sessionId?: string; terminalId: string; cols?: number; rows?: number }): Promise<{ ok: boolean; data?: unknown; error?: string }>
-    retain?(req: { nodeId: string; sessionId?: string; terminalId: string; retained: boolean }): Promise<{ ok: boolean; data?: unknown; error?: string }>
-    shells?(req: { nodeId: string; sessionId?: string }): Promise<{ ok: boolean; data?: unknown; error?: string }>
-    rename?(req: { nodeId: string; sessionId?: string; terminalId: string; title: string }): Promise<{ ok: boolean; data?: unknown; error?: string }>
-    write(req: { nodeId: string; terminalId: string; data: string }): Promise<{ ok: boolean }>
-    resize(req: { nodeId: string; terminalId: string; cols: number; rows: number }): Promise<{ ok: boolean }>
-    close(req: { nodeId: string; sessionId?: string; terminalId: string }): Promise<{ ok: boolean }>
-  }
-  readonly stream?: { onBatch(listener: (batch: ElectronStreamBatch) => void): () => void }
-  readonly onStreamBatch?: (listener: (batch: ElectronStreamBatch) => void) => () => void
+    open(req: {
+      nodeId: string;
+      sessionId?: string;
+      cwd?: string;
+      cols?: number;
+      rows?: number;
+      shellPath?: string;
+      title?: string;
+    }): Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    list?(req: {
+      nodeId: string;
+      sessionId?: string;
+    }): Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    attach?(req: {
+      nodeId: string;
+      sessionId?: string;
+      terminalId: string;
+      cols?: number;
+      rows?: number;
+    }): Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    retain?(req: {
+      nodeId: string;
+      sessionId?: string;
+      terminalId: string;
+      retained: boolean;
+    }): Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    shells?(req: {
+      nodeId: string;
+      sessionId?: string;
+    }): Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    rename?(req: {
+      nodeId: string;
+      sessionId?: string;
+      terminalId: string;
+      title: string;
+    }): Promise<{ ok: boolean; data?: unknown; error?: string }>;
+    write(req: {
+      nodeId: string;
+      terminalId: string;
+      data: string;
+    }): Promise<{ ok: boolean }>;
+    resize(req: {
+      nodeId: string;
+      terminalId: string;
+      cols: number;
+      rows: number;
+    }): Promise<{ ok: boolean }>;
+    close(req: {
+      nodeId: string;
+      sessionId?: string;
+      terminalId: string;
+    }): Promise<{ ok: boolean }>;
+  };
+  readonly stream?: {
+    onBatch(listener: (batch: ElectronStreamBatch) => void): () => void;
+  };
+  readonly onStreamBatch?: (
+    listener: (batch: ElectronStreamBatch) => void,
+  ) => () => void;
 }
 
-const MIN_HEIGHT = 180
-const RESIZE_IPC_DEBOUNCE_MS = 50
+const MIN_HEIGHT = 180;
+const RESIZE_IPC_DEBOUNCE_MS = 50;
 const TERMINAL_FONT_FAMILY =
-  "'JetBrains Mono', 'Cascadia Mono', 'SF Mono', 'MesloLGS NF', 'Fira Code', 'PingFang SC', 'Microsoft YaHei', ui-monospace, Menlo, Consolas, monospace"
+  "'JetBrains Mono', 'Cascadia Mono', 'SF Mono', 'MesloLGS NF', 'Fira Code', 'PingFang SC', 'Microsoft YaHei', ui-monospace, Menlo, Consolas, monospace";
 
-let colorProbeCtx: CanvasRenderingContext2D | null | undefined
+let colorProbeCtx: CanvasRenderingContext2D | null | undefined;
 
 function cssColorToHex(raw: string, fallback: string): string {
-  const trimmed = raw.trim()
-  if (!trimmed) return fallback
-  if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed;
   try {
     if (colorProbeCtx === undefined) {
-      const canvas = document.createElement('canvas')
-      canvas.width = 1
-      canvas.height = 1
-      colorProbeCtx = canvas.getContext('2d', { willReadFrequently: true })
+      const canvas = document.createElement("canvas");
+      canvas.width = 1;
+      canvas.height = 1;
+      colorProbeCtx = canvas.getContext("2d", { willReadFrequently: true });
     }
-    const ctx = colorProbeCtx
-    if (!ctx) return fallback
-    ctx.clearRect(0, 0, 1, 1)
-    ctx.fillStyle = trimmed
-    ctx.fillRect(0, 0, 1, 1)
-    const data = ctx.getImageData(0, 0, 1, 1).data
-    const hex = (n: number) => n.toString(16).padStart(2, '0')
-    return `#${hex(data[0] ?? 0)}${hex(data[1] ?? 0)}${hex(data[2] ?? 0)}`
+    const ctx = colorProbeCtx;
+    if (!ctx) return fallback;
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.fillStyle = trimmed;
+    ctx.fillRect(0, 0, 1, 1);
+    const data = ctx.getImageData(0, 0, 1, 1).data;
+    const hex = (n: number) => n.toString(16).padStart(2, "0");
+    return `#${hex(data[0] ?? 0)}${hex(data[1] ?? 0)}${hex(data[2] ?? 0)}`;
   } catch {
-    return fallback
+    return fallback;
   }
 }
 
 function readTokenHex(varName: string, fallback: string): string {
   try {
-    const raw = getComputedStyle(document.documentElement).getPropertyValue(varName)
-    return cssColorToHex(raw, fallback)
+    const raw = getComputedStyle(document.documentElement).getPropertyValue(
+      varName,
+    );
+    return cssColorToHex(raw, fallback);
   } catch {
-    return fallback
+    return fallback;
   }
 }
 
 function buildXtermTheme(theme: ThemeMode): ITheme {
-  const isLight = theme === 'light'
-  const background = readTokenHex('--metis-bg-canvas', isLight ? '#ffffff' : '#191b22')
-  const foreground = readTokenHex('--metis-text-primary', isLight ? '#242733' : '#ebeef5')
-  const cursor = readTokenHex('--metis-accent', isLight ? '#5865f2' : '#8c9eff')
+  const isLight = theme === "light";
+  const background = readTokenHex(
+    "--metis-bg-canvas",
+    isLight ? "#ffffff" : "#191b22",
+  );
+  const foreground = readTokenHex(
+    "--metis-text-primary",
+    isLight ? "#242733" : "#ebeef5",
+  );
+  const cursor = readTokenHex(
+    "--metis-accent",
+    isLight ? "#5865f2" : "#8c9eff",
+  );
 
   if (isLight) {
     return {
@@ -127,122 +196,138 @@ function buildXtermTheme(theme: ThemeMode): ITheme {
       foreground,
       cursor,
       cursorAccent: background,
-      selectionBackground: 'rgba(88, 101, 242, 0.22)',
-      selectionInactiveBackground: 'rgba(88, 101, 242, 0.12)',
-      black: '#242733',
-      red: '#c93c37',
-      green: '#237a4b',
-      yellow: '#9a6404',
-      blue: '#345cc7',
-      magenta: '#7c3fa8',
-      cyan: '#167582',
-      white: '#e4e8f0',
-      brightBlack: '#687082',
-      brightRed: '#df4a45',
-      brightGreen: '#2d995f',
-      brightYellow: '#b87a0a',
-      brightBlue: '#4b74e0',
-      brightMagenta: '#9654c4',
-      brightCyan: '#1f8f9e',
-      brightWhite: '#f5f7fa',
-    }
+      selectionBackground: "rgba(88, 101, 242, 0.22)",
+      selectionInactiveBackground: "rgba(88, 101, 242, 0.12)",
+      black: "#242733",
+      red: "#c93c37",
+      green: "#237a4b",
+      yellow: "#9a6404",
+      blue: "#345cc7",
+      magenta: "#7c3fa8",
+      cyan: "#167582",
+      white: "#e4e8f0",
+      brightBlack: "#687082",
+      brightRed: "#df4a45",
+      brightGreen: "#2d995f",
+      brightYellow: "#b87a0a",
+      brightBlue: "#4b74e0",
+      brightMagenta: "#9654c4",
+      brightCyan: "#1f8f9e",
+      brightWhite: "#f5f7fa",
+    };
   }
   return {
     background,
     foreground,
     cursor,
     cursorAccent: background,
-    selectionBackground: 'rgba(140, 158, 255, 0.28)',
-    selectionInactiveBackground: 'rgba(140, 158, 255, 0.15)',
-    black: '#232733',
-    red: '#e06c75',
-    green: '#6bc48e',
-    yellow: '#e5c07b',
-    blue: '#7aa2f7',
-    magenta: '#bb9af7',
-    cyan: '#56b6c2',
-    white: '#d0d7e2',
-    brightBlack: '#6e768a',
-    brightRed: '#f28b94',
-    brightGreen: '#86d9a6',
-    brightYellow: '#f2d394',
-    brightBlue: '#9ab8ff',
-    brightMagenta: '#d0b5ff',
-    brightCyan: '#75cfd9',
-    brightWhite: '#f0f4fa',
-  }
+    selectionBackground: "rgba(140, 158, 255, 0.28)",
+    selectionInactiveBackground: "rgba(140, 158, 255, 0.15)",
+    black: "#232733",
+    red: "#e06c75",
+    green: "#6bc48e",
+    yellow: "#e5c07b",
+    blue: "#7aa2f7",
+    magenta: "#bb9af7",
+    cyan: "#56b6c2",
+    white: "#d0d7e2",
+    brightBlack: "#6e768a",
+    brightRed: "#f28b94",
+    brightGreen: "#86d9a6",
+    brightYellow: "#f2d394",
+    brightBlue: "#9ab8ff",
+    brightMagenta: "#d0b5ff",
+    brightCyan: "#75cfd9",
+    brightWhite: "#f0f4fa",
+  };
 }
 
 function isMacClient(): boolean {
-  const nav = typeof navigator !== 'undefined' ? navigator : undefined
-  return /mac|darwin|iphone|ipad/i.test(nav?.platform ?? nav?.userAgent ?? '')
+  const nav = typeof navigator !== "undefined" ? navigator : undefined;
+  return /mac|darwin|iphone|ipad/i.test(nav?.platform ?? nav?.userAgent ?? "");
 }
 
 function readLiveApi(): LiveTerminalWindowApi | undefined {
-  return (window as unknown as { metisDesktop?: LiveTerminalWindowApi }).metisDesktop
+  return (window as unknown as { metisDesktop?: LiveTerminalWindowApi })
+    .metisDesktop;
 }
 
 function extractTerminalId(data: unknown): string | null {
-  if (typeof data === 'string' && data.trim()) return data.trim()
-  if (data && typeof data === 'object') {
-    const rec = data as Record<string, unknown>
-    if (typeof rec.terminalId === 'string' && rec.terminalId) return rec.terminalId
-    if (typeof rec.id === 'string' && rec.id) return rec.id
+  if (typeof data === "string" && data.trim()) return data.trim();
+  if (data && typeof data === "object") {
+    const rec = data as Record<string, unknown>;
+    if (typeof rec.terminalId === "string" && rec.terminalId)
+      return rec.terminalId;
+    if (typeof rec.id === "string" && rec.id) return rec.id;
   }
-  return null
+  return null;
 }
 
 function extractStreamText(payload: unknown): string {
-  if (typeof payload === 'string') return payload
-  if (payload && typeof payload === 'object') {
-    const rec = payload as Record<string, unknown>
-    for (const key of ['data', 'chunk', 'text'] as const) {
-      if (typeof rec[key] === 'string') return rec[key]
+  if (typeof payload === "string") return payload;
+  if (payload && typeof payload === "object") {
+    const rec = payload as Record<string, unknown>;
+    for (const key of ["data", "chunk", "text"] as const) {
+      if (typeof rec[key] === "string") return rec[key];
     }
   }
-  return ''
+  return "";
 }
 
 function isSnapshotPayload(payload: unknown): boolean {
-  return Boolean(payload && typeof payload === 'object' && (payload as { snapshot?: unknown }).snapshot === true)
+  return Boolean(
+    payload &&
+    typeof payload === "object" &&
+    (payload as { snapshot?: unknown }).snapshot === true,
+  );
 }
 
 function extractExitCode(payload: unknown): number | null {
-  if (payload && typeof payload === 'object') {
-    const code = (payload as { exitCode?: unknown }).exitCode
-    if (typeof code === 'number' && Number.isFinite(code)) return code
+  if (payload && typeof payload === "object") {
+    const code = (payload as { exitCode?: unknown }).exitCode;
+    if (typeof code === "number" && Number.isFinite(code)) return code;
   }
-  return null
+  return null;
 }
 
 function parseShellList(data: unknown): ShellOption[] {
-  if (!Array.isArray(data)) return []
-  const out: ShellOption[] = []
+  if (!Array.isArray(data)) return [];
+  const out: ShellOption[] = [];
   for (const item of data) {
-    if (item && typeof item === 'object') {
-      const rec = item as Record<string, unknown>
-      if (typeof rec.path === 'string' && rec.path.trim()) {
-        const name = typeof rec.name === 'string' && rec.name.trim()
-          ? rec.name.trim()
-          : rec.path.split(/[\\/]/).pop() ?? rec.path
-        out.push({ path: rec.path.trim(), name })
+    if (item && typeof item === "object") {
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.path === "string" && rec.path.trim()) {
+        const name =
+          typeof rec.name === "string" && rec.name.trim()
+            ? rec.name.trim()
+            : (rec.path.split(/[\\/]/).pop() ?? rec.path);
+        out.push({ path: rec.path.trim(), name });
       }
     }
   }
-  return out
+  return out;
 }
 
-function parseRemoteTerminals(data: unknown, nodeId: string, fallbackCwd: string): DockTab[] {
-  if (!Array.isArray(data)) return []
-  const out: DockTab[] = []
+function parseRemoteTerminals(
+  data: unknown,
+  nodeId: string,
+  fallbackCwd: string,
+): DockTab[] {
+  if (!Array.isArray(data)) return [];
+  const out: DockTab[] = [];
   for (const item of data) {
-    if (!item || typeof item !== 'object') continue
-    const rec = item as Record<string, unknown>
-    if (typeof rec.id !== 'string' || !rec.id) continue
-    const state = rec.state === 'exited' || rec.state === 'failed' ? 'exited' : 'open'
-    const exitCode = typeof rec.exitCode === 'number' ? rec.exitCode : null
-    const title = typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : `shell ${out.length + 1}`
-    const cwd = typeof rec.cwd === 'string' && rec.cwd.trim() ? rec.cwd : fallbackCwd
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.id !== "string" || !rec.id) continue;
+    const state =
+      rec.state === "exited" || rec.state === "failed" ? "exited" : "open";
+    const exitCode = typeof rec.exitCode === "number" ? rec.exitCode : null;
+    const title =
+      typeof rec.title === "string" && rec.title.trim()
+        ? rec.title.trim()
+        : `shell ${out.length + 1}`;
+    const cwd =
+      typeof rec.cwd === "string" && rec.cwd.trim() ? rec.cwd : fallbackCwd;
     out.push({
       id: `remote-${rec.id}`,
       nodeId,
@@ -252,499 +337,764 @@ function parseRemoteTerminals(data: unknown, nodeId: string, fallbackCwd: string
       status: state,
       exitCode,
       attachExisting: true,
-    })
+    });
   }
-  return out
+  return out;
 }
 
 function getMaxDockHeight(): number {
-  if (typeof window === 'undefined') return 480
-  return Math.max(MIN_HEIGHT, Math.floor(window.innerHeight * 0.7))
+  if (typeof window === "undefined") return 480;
+  return Math.max(MIN_HEIGHT, Math.floor(window.innerHeight * 0.7));
 }
 
-export function TerminalDock({ nodeId, hostName, sessionId, cwd, theme, visible, onClose }: TerminalDockProps) {
-  const [height, setHeight] = useState(256)
-  const [dragging, setDragging] = useState(false)
-  const dragStartRef = useRef<{ y: number; height: number } | null>(null)
-  const seqRef = useRef(1)
+export function TerminalDock({
+  nodeId,
+  hostName,
+  sessionId,
+  draftRequiresMessage = false,
+  cwd,
+  theme,
+  visible,
+  onClose,
+}: TerminalDockProps) {
+  const [height, setHeight] = useState(256);
+  const [dragging, setDragging] = useState(false);
+  const dragStartRef = useRef<{ y: number; height: number } | null>(null);
+  const seqRef = useRef(1);
   const [tabs, setTabs] = useState<DockTab[]>(() => {
-    const api = readLiveApi()
-    if (api?.terminal?.list && sessionId) return []
-    return [{ id: 'term-1', nodeId, remoteId: null, title: 'shell 1', cwd, status: 'connecting' }]
-  })
+    if (draftRequiresMessage) return [];
+    const api = readLiveApi();
+    if (api?.terminal?.list && sessionId) return [];
+    return [
+      {
+        id: "term-1",
+        nodeId,
+        remoteId: null,
+        title: "shell 1",
+        cwd,
+        status: "connecting",
+      },
+    ];
+  });
   const [activeTabId, setActiveTabId] = useState(() => {
-    const api = readLiveApi()
-    return api?.terminal?.list && sessionId ? '' : 'term-1'
-  })
-  const [shells, setShells] = useState<ShellOption[]>([])
-  const [shellMenuOpen, setShellMenuOpen] = useState(false)
-  const [renamingTabId, setRenamingTabId] = useState<string | null>(null)
-  const [renameDraft, setRenameDraft] = useState('')
-  const [searchOpen, setSearchOpen] = useState(false)
-  const [searchQuery, setSearchQuery] = useState('')
+    if (draftRequiresMessage) return "";
+    const api = readLiveApi();
+    return api?.terminal?.list && sessionId ? "" : "term-1";
+  });
+  const [shells, setShells] = useState<ShellOption[]>([]);
+  const [shellMenuOpen, setShellMenuOpen] = useState(false);
+  const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
 
-  const searchInputRef = useRef<HTMLInputElement | null>(null)
-  const shellMenuRef = useRef<HTMLDivElement | null>(null)
-  const hostElsRef = useRef(new Map<string, HTMLDivElement>())
-  const instancesRef = useRef(new Map<string, TerminalInstance>())
-  const themeRef = useRef<ThemeMode>(theme)
-  const visibleRef = useRef<boolean>(visible)
-  const activeTabIdRef = useRef<string>(activeTabId)
-  const sessionIdRef = useRef<string | undefined>(sessionId)
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const shellMenuRef = useRef<HTMLDivElement | null>(null);
+  const hostElsRef = useRef(new Map<string, HTMLDivElement>());
+  const instancesRef = useRef(new Map<string, TerminalInstance>());
+  const themeRef = useRef<ThemeMode>(theme);
+  const visibleRef = useRef<boolean>(visible);
+  const activeTabIdRef = useRef<string>(activeTabId);
+  const sessionIdRef = useRef<string | undefined>(sessionId);
 
-  themeRef.current = theme
-  visibleRef.current = visible
-  activeTabIdRef.current = activeTabId
-  sessionIdRef.current = sessionId
+  themeRef.current = theme;
+  visibleRef.current = visible;
+  activeTabIdRef.current = activeTabId;
+  sessionIdRef.current = sessionId;
 
-  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null;
 
   const scheduleFit = useCallback((inst: TerminalInstance) => {
-    if (inst.disposed || inst.fitRaf !== null) return
+    if (inst.disposed || inst.fitRaf !== null) return;
     inst.fitRaf = requestAnimationFrame(() => {
-      inst.fitRaf = null
-      if (inst.disposed || !visibleRef.current) return
-      try { inst.fitAddon.fit() } catch { /* zero-size frame */ }
-    })
-  }, [])
+      inst.fitRaf = null;
+      if (inst.disposed || !visibleRef.current) return;
+      try {
+        inst.fitAddon.fit();
+      } catch {
+        /* zero-size frame */
+      }
+    });
+  }, []);
 
-  const syncWebglContext = useCallback((targetActiveId: string | null, isVisible: boolean) => {
-    for (const [id, inst] of instancesRef.current) {
-      if (inst.disposed) continue
-      const shouldUseWebgl = isVisible && id === targetActiveId
-      if (!shouldUseWebgl) {
-        if (inst.webglAddon) {
-          try { inst.webglAddon.dispose() } catch { /* ignore */ }
-          inst.webglAddon = null
+  const syncWebglContext = useCallback(
+    (targetActiveId: string | null, isVisible: boolean) => {
+      for (const [id, inst] of instancesRef.current) {
+        if (inst.disposed) continue;
+        const shouldUseWebgl = isVisible && id === targetActiveId;
+        if (!shouldUseWebgl) {
+          if (inst.webglAddon) {
+            try {
+              inst.webglAddon.dispose();
+            } catch {
+              /* ignore */
+            }
+            inst.webglAddon = null;
+          }
+          continue;
         }
-        continue
-      }
-      if (!inst.webglAddon && !inst.webglFailed) {
-        try {
-          const webgl = new WebglAddon()
-          webgl.onContextLoss(() => {
-            try { webgl.dispose() } catch { /* ignore */ }
-            if (inst.webglAddon === webgl) inst.webglAddon = null
-            inst.webglFailed = true
-          })
-          inst.term.loadAddon(webgl)
-          inst.webglAddon = webgl
-        } catch {
-          inst.webglFailed = true
+        if (!inst.webglAddon && !inst.webglFailed) {
+          try {
+            const webgl = new WebglAddon();
+            webgl.onContextLoss(() => {
+              try {
+                webgl.dispose();
+              } catch {
+                /* ignore */
+              }
+              if (inst.webglAddon === webgl) inst.webglAddon = null;
+              inst.webglFailed = true;
+            });
+            inst.term.loadAddon(webgl);
+            inst.webglAddon = webgl;
+          } catch {
+            inst.webglFailed = true;
+          }
         }
       }
-    }
-  }, [])
+    },
+    [],
+  );
 
   const focusActiveTerminal = useCallback(() => {
-    const inst = instancesRef.current.get(activeTabIdRef.current)
-    if (inst && !inst.disposed) inst.term.focus()
-  }, [])
+    const inst = instancesRef.current.get(activeTabIdRef.current);
+    if (inst && !inst.disposed) inst.term.focus();
+  }, []);
 
   const openSearchBar = useCallback(() => {
-    setSearchOpen(true)
+    setSearchOpen(true);
     requestAnimationFrame(() => {
-      searchInputRef.current?.focus()
-      searchInputRef.current?.select()
-    })
-  }, [])
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  }, []);
 
   const closeSearchBar = useCallback(() => {
-    setSearchOpen(false)
-    const inst = instancesRef.current.get(activeTabIdRef.current)
+    setSearchOpen(false);
+    const inst = instancesRef.current.get(activeTabIdRef.current);
     if (inst && !inst.disposed) {
-      try { inst.searchAddon.clearDecorations() } catch { /* ignore */ }
-      inst.term.focus()
-    }
-  }, [])
-
-  const disposeInstance = useCallback((tabId: string, closeRemote: boolean) => {
-    const inst = instancesRef.current.get(tabId)
-    if (!inst) return
-    instancesRef.current.delete(tabId)
-    inst.disposed = true
-    if (inst.fitRaf !== null) cancelAnimationFrame(inst.fitRaf)
-    if (inst.resizeTimer !== null) window.clearTimeout(inst.resizeTimer)
-    inst.ro?.disconnect()
-    for (const d of inst.disposables) { try { d.dispose() } catch { /* ignore */ } }
-    if (inst.webglAddon) { try { inst.webglAddon.dispose() } catch { /* ignore */ }; inst.webglAddon = null }
-    const remoteId = inst.remoteId
-    const api = readLiveApi()
-    if (closeRemote && remoteId && api?.terminal) {
-      void api.terminal.close({ nodeId, sessionId: sessionIdRef.current, terminalId: remoteId })
-    }
-    try { inst.term.dispose() } catch { /* ignore */ }
-  }, [nodeId])
-
-  const mountTabInstance = useCallback((tab: DockTab, el: HTMLDivElement) => {
-    if (instancesRef.current.has(tab.id)) return
-    const isMac = isMacClient()
-    const term = new XTerm({
-      allowProposedApi: true,
-      cursorBlink: true,
-      cursorStyle: 'bar',
-      cursorInactiveStyle: 'outline',
-      fontSize: 13,
-      lineHeight: 1.25,
-      scrollback: 5000,
-      macOptionIsMeta: true,
-      rightClickSelectsWord: true,
-      fontFamily: TERMINAL_FONT_FAMILY,
-      theme: buildXtermTheme(themeRef.current),
-    })
-    const fitAddon = new FitAddon()
-    const searchAddon = new SearchAddon()
-    const unicodeAddon = new Unicode11Addon()
-    const webLinksAddon = new WebLinksAddon((ev, uri) => {
-      if (ev.metaKey || ev.ctrlKey) window.open(uri, '_blank', 'noopener')
-    })
-    term.loadAddon(fitAddon)
-    term.loadAddon(searchAddon)
-    term.loadAddon(unicodeAddon)
-    term.unicode.activeVersion = '11'
-    term.loadAddon(webLinksAddon)
-    term.open(el)
-
-    const inst: TerminalInstance = {
-      term,
-      fitAddon,
-      searchAddon,
-      webglAddon: null,
-      webglFailed: false,
-      remoteId: tab.remoteId,
-      lineBuf: '',
-      fitRaf: null,
-      resizeTimer: null,
-      disposed: false,
-      ro: null,
-      disposables: [],
-    }
-    instancesRef.current.set(tab.id, inst)
-
-    const prompt = `\x1b[32mmetis@${hostName}\x1b[0m:\x1b[34m~\x1b[0m$ `
-    const api = readLiveApi()
-
-    const startMockShell = () => {
-      setTabs((prev) => prev.map((t) => (t.id === tab.id ? { ...t, status: 'open' } : t)))
-      term.writeln(`\x1b[90m# Metis 节点终端预览 (${hostName} · ${tab.cwd})\x1b[0m`)
-      term.write(prompt)
-    }
-    const runMockCommand = (cmd: string) => {
-      if (!cmd) return
-      if (cmd === 'clear') { term.clear(); return }
-      if (cmd === 'pwd') { term.writeln(tab.cwd); return }
-      if (cmd === 'whoami') { term.writeln(`metis (${hostName})`); return }
-      if (cmd === 'help') { term.writeln('可用预览命令: help, pwd, whoami, ls, clear'); return }
-      if (cmd === 'ls') { term.writeln('apps/  packages/  docs/  package.json  README.md'); return }
-      term.writeln(`[preview:${hostName}] $ ${cmd}`)
-    }
-
-    term.attachCustomKeyEventHandler((ev) => {
-      if (ev.type !== 'keydown') return true
-      const key = ev.key.toLowerCase()
-      const primaryMod = isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey
-
-      if (primaryMod && !ev.altKey && !ev.shiftKey && key === 'f') {
-        ev.preventDefault()
-        openSearchBar()
-        return false
+      try {
+        inst.searchAddon.clearDecorations();
+      } catch {
+        /* ignore */
       }
-      if ((isMac && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && key === 'k') ||
-          (ev.ctrlKey && ev.shiftKey && !ev.metaKey && !ev.altKey && key === 'k')) {
-        ev.preventDefault()
-        term.clear()
-        return false
-      }
-      if ((isMac && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && key === 'c' && term.hasSelection()) ||
-          (!isMac && ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && key === 'c' && term.hasSelection()) ||
-          (ev.ctrlKey && ev.shiftKey && !ev.metaKey && !ev.altKey && key === 'c')) {
-        if (term.hasSelection()) {
-          void navigator.clipboard?.writeText(term.getSelection()).catch(() => {})
-          term.clearSelection()
+      inst.term.focus();
+    }
+  }, []);
+
+  const disposeInstance = useCallback(
+    (tabId: string, closeRemote: boolean) => {
+      const inst = instancesRef.current.get(tabId);
+      if (!inst) return;
+      instancesRef.current.delete(tabId);
+      inst.disposed = true;
+      if (inst.fitRaf !== null) cancelAnimationFrame(inst.fitRaf);
+      if (inst.resizeTimer !== null) window.clearTimeout(inst.resizeTimer);
+      inst.ro?.disconnect();
+      for (const d of inst.disposables) {
+        try {
+          d.dispose();
+        } catch {
+          /* ignore */
         }
-        ev.preventDefault()
-        return false
       }
-      if ((isMac && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && key === 'v') ||
-          (!isMac && ev.ctrlKey && !ev.metaKey && !ev.altKey && key === 'v') ||
-          (ev.ctrlKey && ev.shiftKey && !ev.metaKey && !ev.altKey && key === 'v')) {
-        ev.preventDefault()
-        void navigator.clipboard?.readText().then((txt) => { if (txt && !inst.disposed) term.paste(txt) }).catch(() => {})
-        return false
-      }
-      return true
-    })
-
-    inst.disposables.push(term.onData((data) => {
-      if (inst.remoteId && api?.terminal) {
-        void api.terminal.write({ nodeId: tab.nodeId, terminalId: inst.remoteId, data })
-        return
-      }
-      if (data === '\r') { term.write('\r\n'); runMockCommand(inst.lineBuf.trim()); inst.lineBuf = ''; term.write(prompt) }
-      else if (data === '\u0003') { inst.lineBuf = ''; term.write('^C\r\n' + prompt) }
-      else if (data === '\u000c') { term.clear(); term.write(prompt + inst.lineBuf) }
-      else if (data === '\u007f') { if (inst.lineBuf.length > 0) { inst.lineBuf = inst.lineBuf.slice(0, -1); term.write('\b \b') } }
-      else if (data >= ' ') { inst.lineBuf += data; term.write(data) }
-    }))
-
-    inst.disposables.push(term.onResize(({ cols, rows }) => {
-      if (inst.resizeTimer !== null) window.clearTimeout(inst.resizeTimer)
-      inst.resizeTimer = window.setTimeout(() => {
-        inst.resizeTimer = null
-        if (!inst.disposed && inst.remoteId && api?.terminal) {
-          void api.terminal.resize({ nodeId: tab.nodeId, terminalId: inst.remoteId, cols, rows })
+      if (inst.webglAddon) {
+        try {
+          inst.webglAddon.dispose();
+        } catch {
+          /* ignore */
         }
-      }, RESIZE_IPC_DEBOUNCE_MS)
-    }))
-
-    const ro = new ResizeObserver(() => scheduleFit(inst))
-    ro.observe(el)
-    inst.ro = ro
-    scheduleFit(inst)
-    syncWebglContext(activeTabIdRef.current, visibleRef.current)
-
-    const retainRemote = (terminalId: string) => {
-      if (api?.terminal?.retain) {
-        void api.terminal.retain({ nodeId: tab.nodeId, sessionId: sessionIdRef.current, terminalId, retained: true }).catch(() => {})
+        inst.webglAddon = null;
       }
-    }
-
-    if (api?.terminal) {
-      const terminalApi = api.terminal
-      if (tab.attachExisting && tab.remoteId && terminalApi.attach) {
-        const existingId = tab.remoteId
-        inst.remoteId = existingId
-        retainRemote(existingId)
-        void terminalApi.attach({ nodeId: tab.nodeId, sessionId: sessionIdRef.current, terminalId: existingId, cols: term.cols, rows: term.rows })
-          .then((res) => {
-            if (inst.disposed) return
-            if (!res.ok) startMockShell()
-            else setTabs((prev) => prev.map((t) => (t.id === tab.id && t.status === 'connecting' ? { ...t, status: 'open' } : t)))
-          })
-          .catch(() => { if (!inst.disposed) startMockShell() })
-      } else {
-        void terminalApi.open({
-          nodeId: tab.nodeId,
+      const remoteId = inst.remoteId;
+      const api = readLiveApi();
+      if (closeRemote && remoteId && api?.terminal) {
+        void api.terminal.close({
+          nodeId,
           sessionId: sessionIdRef.current,
-          cwd: tab.cwd,
-          cols: term.cols,
-          rows: term.rows,
-          ...(tab.shellPath ? { shellPath: tab.shellPath } : {}),
-          title: tab.title,
-        })
-          .then((res) => {
-            const id = res.ok ? extractTerminalId(res.data) : null
-            if (inst.disposed) {
-              if (id) void terminalApi.close({ nodeId: tab.nodeId, sessionId: sessionIdRef.current, terminalId: id })
-              return
-            }
-            if (id) {
-              inst.remoteId = id
-              retainRemote(id)
-              setTabs((prev) => prev.map((t) => (t.id === tab.id ? { ...t, remoteId: id, status: 'open' } : t)))
-            } else {
-              startMockShell()
-            }
-          })
-          .catch(() => { if (!inst.disposed) startMockShell() })
+          terminalId: remoteId,
+        });
       }
-    } else {
-      startMockShell()
-    }
-  }, [hostName, openSearchBar, scheduleFit, syncWebglContext])
+      try {
+        inst.term.dispose();
+      } catch {
+        /* ignore */
+      }
+    },
+    [nodeId],
+  );
+
+  const mountTabInstance = useCallback(
+    (tab: DockTab, el: HTMLDivElement) => {
+      if (instancesRef.current.has(tab.id)) return;
+      const isMac = isMacClient();
+      const term = new XTerm({
+        allowProposedApi: true,
+        cursorBlink: true,
+        cursorStyle: "bar",
+        cursorInactiveStyle: "outline",
+        fontSize: 13,
+        lineHeight: 1.25,
+        scrollback: 5000,
+        macOptionIsMeta: true,
+        rightClickSelectsWord: true,
+        fontFamily: TERMINAL_FONT_FAMILY,
+        theme: buildXtermTheme(themeRef.current),
+      });
+      const fitAddon = new FitAddon();
+      const searchAddon = new SearchAddon();
+      const unicodeAddon = new Unicode11Addon();
+      const webLinksAddon = new WebLinksAddon((ev, uri) => {
+        if (ev.metaKey || ev.ctrlKey) window.open(uri, "_blank", "noopener");
+      });
+      term.loadAddon(fitAddon);
+      term.loadAddon(searchAddon);
+      term.loadAddon(unicodeAddon);
+      term.unicode.activeVersion = "11";
+      term.loadAddon(webLinksAddon);
+      term.open(el);
+
+      const inst: TerminalInstance = {
+        term,
+        fitAddon,
+        searchAddon,
+        webglAddon: null,
+        webglFailed: false,
+        remoteId: tab.remoteId,
+        lineBuf: "",
+        fitRaf: null,
+        resizeTimer: null,
+        disposed: false,
+        ro: null,
+        disposables: [],
+      };
+      instancesRef.current.set(tab.id, inst);
+
+      const prompt = `\x1b[32mmetis@${hostName}\x1b[0m:\x1b[34m~\x1b[0m$ `;
+      const api = readLiveApi();
+
+      const startMockShell = () => {
+        setTabs((prev) =>
+          prev.map((t) => (t.id === tab.id ? { ...t, status: "open" } : t)),
+        );
+        term.writeln(
+          `\x1b[90m# Metis 节点终端预览 (${hostName} · ${tab.cwd})\x1b[0m`,
+        );
+        term.write(prompt);
+      };
+      const runMockCommand = (cmd: string) => {
+        if (!cmd) return;
+        if (cmd === "clear") {
+          term.clear();
+          return;
+        }
+        if (cmd === "pwd") {
+          term.writeln(tab.cwd);
+          return;
+        }
+        if (cmd === "whoami") {
+          term.writeln(`metis (${hostName})`);
+          return;
+        }
+        if (cmd === "help") {
+          term.writeln("可用预览命令: help, pwd, whoami, ls, clear");
+          return;
+        }
+        if (cmd === "ls") {
+          term.writeln("apps/  packages/  docs/  package.json  README.md");
+          return;
+        }
+        term.writeln(`[preview:${hostName}] $ ${cmd}`);
+      };
+
+      term.attachCustomKeyEventHandler((ev) => {
+        if (ev.type !== "keydown") return true;
+        const key = ev.key.toLowerCase();
+        const primaryMod = isMac
+          ? ev.metaKey && !ev.ctrlKey
+          : ev.ctrlKey && !ev.metaKey;
+
+        if (primaryMod && !ev.altKey && !ev.shiftKey && key === "f") {
+          ev.preventDefault();
+          openSearchBar();
+          return false;
+        }
+        if (
+          (isMac &&
+            ev.metaKey &&
+            !ev.ctrlKey &&
+            !ev.altKey &&
+            !ev.shiftKey &&
+            key === "k") ||
+          (ev.ctrlKey &&
+            ev.shiftKey &&
+            !ev.metaKey &&
+            !ev.altKey &&
+            key === "k")
+        ) {
+          ev.preventDefault();
+          term.clear();
+          return false;
+        }
+        if (
+          (isMac &&
+            ev.metaKey &&
+            !ev.ctrlKey &&
+            !ev.altKey &&
+            !ev.shiftKey &&
+            key === "c" &&
+            term.hasSelection()) ||
+          (!isMac &&
+            ev.ctrlKey &&
+            !ev.metaKey &&
+            !ev.altKey &&
+            !ev.shiftKey &&
+            key === "c" &&
+            term.hasSelection()) ||
+          (ev.ctrlKey &&
+            ev.shiftKey &&
+            !ev.metaKey &&
+            !ev.altKey &&
+            key === "c")
+        ) {
+          if (term.hasSelection()) {
+            void navigator.clipboard
+              ?.writeText(term.getSelection())
+              .catch(() => {});
+            term.clearSelection();
+          }
+          ev.preventDefault();
+          return false;
+        }
+        if (
+          (isMac &&
+            ev.metaKey &&
+            !ev.ctrlKey &&
+            !ev.altKey &&
+            !ev.shiftKey &&
+            key === "v") ||
+          (!isMac && ev.ctrlKey && !ev.metaKey && !ev.altKey && key === "v") ||
+          (ev.ctrlKey &&
+            ev.shiftKey &&
+            !ev.metaKey &&
+            !ev.altKey &&
+            key === "v")
+        ) {
+          ev.preventDefault();
+          void navigator.clipboard
+            ?.readText()
+            .then((txt) => {
+              if (txt && !inst.disposed) term.paste(txt);
+            })
+            .catch(() => {});
+          return false;
+        }
+        return true;
+      });
+
+      inst.disposables.push(
+        term.onData((data) => {
+          if (inst.remoteId && api?.terminal) {
+            void api.terminal.write({
+              nodeId: tab.nodeId,
+              terminalId: inst.remoteId,
+              data,
+            });
+            return;
+          }
+          if (data === "\r") {
+            term.write("\r\n");
+            runMockCommand(inst.lineBuf.trim());
+            inst.lineBuf = "";
+            term.write(prompt);
+          } else if (data === "\u0003") {
+            inst.lineBuf = "";
+            term.write("^C\r\n" + prompt);
+          } else if (data === "\u000c") {
+            term.clear();
+            term.write(prompt + inst.lineBuf);
+          } else if (data === "\u007f") {
+            if (inst.lineBuf.length > 0) {
+              inst.lineBuf = inst.lineBuf.slice(0, -1);
+              term.write("\b \b");
+            }
+          } else if (data >= " ") {
+            inst.lineBuf += data;
+            term.write(data);
+          }
+        }),
+      );
+
+      inst.disposables.push(
+        term.onResize(({ cols, rows }) => {
+          if (inst.resizeTimer !== null) window.clearTimeout(inst.resizeTimer);
+          inst.resizeTimer = window.setTimeout(() => {
+            inst.resizeTimer = null;
+            if (!inst.disposed && inst.remoteId && api?.terminal) {
+              void api.terminal.resize({
+                nodeId: tab.nodeId,
+                terminalId: inst.remoteId,
+                cols,
+                rows,
+              });
+            }
+          }, RESIZE_IPC_DEBOUNCE_MS);
+        }),
+      );
+
+      const ro = new ResizeObserver(() => scheduleFit(inst));
+      ro.observe(el);
+      inst.ro = ro;
+      scheduleFit(inst);
+      syncWebglContext(activeTabIdRef.current, visibleRef.current);
+
+      const retainRemote = (terminalId: string) => {
+        if (api?.terminal?.retain) {
+          void api.terminal
+            .retain({
+              nodeId: tab.nodeId,
+              sessionId: sessionIdRef.current,
+              terminalId,
+              retained: true,
+            })
+            .catch(() => {});
+        }
+      };
+
+      if (api?.terminal) {
+        const terminalApi = api.terminal;
+        if (tab.attachExisting && tab.remoteId && terminalApi.attach) {
+          const existingId = tab.remoteId;
+          inst.remoteId = existingId;
+          retainRemote(existingId);
+          void terminalApi
+            .attach({
+              nodeId: tab.nodeId,
+              sessionId: sessionIdRef.current,
+              terminalId: existingId,
+              cols: term.cols,
+              rows: term.rows,
+            })
+            .then((res) => {
+              if (inst.disposed) return;
+              if (!res.ok) startMockShell();
+              else
+                setTabs((prev) =>
+                  prev.map((t) =>
+                    t.id === tab.id && t.status === "connecting"
+                      ? { ...t, status: "open" }
+                      : t,
+                  ),
+                );
+            })
+            .catch(() => {
+              if (!inst.disposed) startMockShell();
+            });
+        } else {
+          void terminalApi
+            .open({
+              nodeId: tab.nodeId,
+              sessionId: sessionIdRef.current,
+              cwd: tab.cwd,
+              cols: term.cols,
+              rows: term.rows,
+              ...(tab.shellPath ? { shellPath: tab.shellPath } : {}),
+              title: tab.title,
+            })
+            .then((res) => {
+              const id = res.ok ? extractTerminalId(res.data) : null;
+              if (inst.disposed) {
+                if (id)
+                  void terminalApi.close({
+                    nodeId: tab.nodeId,
+                    sessionId: sessionIdRef.current,
+                    terminalId: id,
+                  });
+                return;
+              }
+              if (id) {
+                inst.remoteId = id;
+                retainRemote(id);
+                setTabs((prev) =>
+                  prev.map((t) =>
+                    t.id === tab.id
+                      ? { ...t, remoteId: id, status: "open" }
+                      : t,
+                  ),
+                );
+              } else {
+                startMockShell();
+              }
+            })
+            .catch(() => {
+              if (!inst.disposed) startMockShell();
+            });
+        }
+      } else {
+        startMockShell();
+      }
+    },
+    [hostName, openSearchBar, scheduleFit, syncWebglContext],
+  );
 
   // Single shared stream listener routing frames by terminalId across all persistent tabs.
   useEffect(() => {
-    const api = readLiveApi()
-    const subscribe = api?.stream?.onBatch ?? api?.onStreamBatch
-    if (!subscribe) return
+    const api = readLiveApi();
+    const subscribe = api?.stream?.onBatch ?? api?.onStreamBatch;
+    if (!subscribe) return;
     return subscribe((batch) => {
       for (const ev of batch.events) {
-        if (!ev.terminalId) continue
-        let matchedTabId: string | null = null
-        let matchedInst: TerminalInstance | null = null
+        if (!ev.terminalId) continue;
+        let matchedTabId: string | null = null;
+        let matchedInst: TerminalInstance | null = null;
         for (const [tabId, inst] of instancesRef.current) {
           if (inst.remoteId === ev.terminalId) {
-            matchedTabId = tabId
-            matchedInst = inst
-            break
+            matchedTabId = tabId;
+            matchedInst = inst;
+            break;
           }
         }
-        if (!matchedInst || !matchedTabId || matchedInst.disposed) continue
-        if (ev.type.includes('data') || ev.type.includes('output')) {
-          if (isSnapshotPayload(ev.payload)) matchedInst.term.reset()
-          const text = extractStreamText(ev.payload)
-          if (text) matchedInst.term.write(text)
-        } else if (ev.type.includes('exit')) {
-          const code = extractExitCode(ev.payload)
-          matchedInst.term.writeln(`\r\n\x1b[90m[进程已退出${code !== null ? ` (code ${code})` : ''}]\x1b[0m`)
-          const targetId = matchedTabId
-          setTabs((prev) => prev.map((t) => (t.id === targetId ? { ...t, status: 'exited', exitCode: code } : t)))
+        if (!matchedInst || !matchedTabId || matchedInst.disposed) continue;
+        if (ev.type.includes("data") || ev.type.includes("output")) {
+          if (isSnapshotPayload(ev.payload)) matchedInst.term.reset();
+          const text = extractStreamText(ev.payload);
+          if (text) matchedInst.term.write(text);
+        } else if (ev.type.includes("exit")) {
+          const code = extractExitCode(ev.payload);
+          matchedInst.term.writeln(
+            `\r\n\x1b[90m[进程已退出${code !== null ? ` (code ${code})` : ""}]\x1b[0m`,
+          );
+          const targetId = matchedTabId;
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === targetId
+                ? { ...t, status: "exited", exitCode: code }
+                : t,
+            ),
+          );
         }
       }
-    })
-  }, [])
+    });
+  }, []);
 
   // Discover available shells and hydrate existing retained host terminals on session load.
   useEffect(() => {
-    const api = readLiveApi()
+    if (draftRequiresMessage) return;
+    const api = readLiveApi();
     const ensureDefaultTab = () => {
       setTabs((prev) => {
-        if (prev.length > 0) return prev
-        const id = `term-${seqRef.current}`
-        setActiveTabId(id)
-        return [{ id, nodeId, remoteId: null, title: `shell ${seqRef.current}`, cwd, status: 'connecting' }]
-      })
-    }
+        if (prev.length > 0) return prev;
+        const id = `term-${seqRef.current}`;
+        setActiveTabId(id);
+        return [
+          {
+            id,
+            nodeId,
+            remoteId: null,
+            title: `shell ${seqRef.current}`,
+            cwd,
+            status: "connecting",
+          },
+        ];
+      });
+    };
     if (!api?.terminal || !sessionId) {
-      ensureDefaultTab()
-      return
+      ensureDefaultTab();
+      return;
     }
-    let cancelled = false
+    let cancelled = false;
 
     if (api.terminal.shells) {
-      void api.terminal.shells({ nodeId, sessionId })
+      void api.terminal
+        .shells({ nodeId, sessionId })
         .then((res) => {
-          if (!cancelled && res.ok) setShells(parseShellList(res.data))
+          if (!cancelled && res.ok) setShells(parseShellList(res.data));
         })
-        .catch(() => {})
+        .catch(() => {});
     }
 
     if (api.terminal.list) {
-      void api.terminal.list({ nodeId, sessionId })
+      void api.terminal
+        .list({ nodeId, sessionId })
         .then((res) => {
-          if (cancelled) return
-          const remoteTabs = res.ok ? parseRemoteTerminals(res.data, nodeId, cwd) : []
+          if (cancelled) return;
+          const remoteTabs = res.ok
+            ? parseRemoteTerminals(res.data, nodeId, cwd)
+            : [];
           if (remoteTabs.length === 0) {
-            ensureDefaultTab()
-            return
+            ensureDefaultTab();
+            return;
           }
           setTabs((prev) => {
-            const knownRemoteIds = new Set(prev.map((t) => t.remoteId).filter(Boolean))
-            const toAdd = remoteTabs.filter((rt) => !knownRemoteIds.has(rt.remoteId))
-            if (toAdd.length === 0) return prev
+            const knownRemoteIds = new Set(
+              prev.map((t) => t.remoteId).filter(Boolean),
+            );
+            const toAdd = remoteTabs.filter(
+              (rt) => !knownRemoteIds.has(rt.remoteId),
+            );
+            if (toAdd.length === 0) return prev;
             if (prev.length === 0) {
-              setActiveTabId(toAdd[0]!.id)
-              return toAdd
+              setActiveTabId(toAdd[0]!.id);
+              return toAdd;
             }
-            return [...prev, ...toAdd]
-          })
+            return [...prev, ...toAdd];
+          });
         })
-        .catch(() => { if (!cancelled) ensureDefaultTab() })
+        .catch(() => {
+          if (!cancelled) ensureDefaultTab();
+        });
     } else {
-      ensureDefaultTab()
+      ensureDefaultTab();
     }
-    return () => { cancelled = true }
-  }, [cwd, nodeId, sessionId])
+    return () => {
+      cancelled = true;
+    };
+  }, [cwd, nodeId, sessionId, draftRequiresMessage]);
 
   // Mount xterm instances for any new tabs whose container element is ready.
   useEffect(() => {
+    if (draftRequiresMessage) return;
     for (const tab of tabs) {
-      const el = hostElsRef.current.get(tab.id)
-      if (el && !instancesRef.current.has(tab.id)) mountTabInstance(tab, el)
+      const el = hostElsRef.current.get(tab.id);
+      if (el && !instancesRef.current.has(tab.id)) mountTabInstance(tab, el);
     }
-  }, [tabs, mountTabInstance])
+  }, [tabs, mountTabInstance, draftRequiresMessage]);
 
   // Sync theme tokens across all mounted xterm instances.
   useEffect(() => {
     const applyTheme = () => {
-      const nextTheme = buildXtermTheme(theme)
+      const nextTheme = buildXtermTheme(theme);
       for (const inst of instancesRef.current.values()) {
-        if (!inst.disposed) inst.term.options.theme = nextTheme
+        if (!inst.disposed) inst.term.options.theme = nextTheme;
       }
-    }
-    const raf = requestAnimationFrame(applyTheme)
-    return () => cancelAnimationFrame(raf)
-  }, [theme])
+    };
+    const raf = requestAnimationFrame(applyTheme);
+    return () => cancelAnimationFrame(raf);
+  }, [theme]);
 
   // Enforce strict 1-active-WebGL-context guard + fit on visibility or active tab change.
   useEffect(() => {
-    syncWebglContext(activeTab?.id ?? null, visible)
+    syncWebglContext(activeTab?.id ?? null, visible);
     if (visible && activeTab) {
-      const inst = instancesRef.current.get(activeTab.id)
-      if (inst) scheduleFit(inst)
+      const inst = instancesRef.current.get(activeTab.id);
+      if (inst) scheduleFit(inst);
     }
-  }, [activeTab?.id, visible, scheduleFit, syncWebglContext])
+  }, [activeTab?.id, visible, scheduleFit, syncWebglContext]);
 
   // Re-fit once web fonts finish loading so cell metrics stay sharp.
   useEffect(() => {
-    let active = true
+    let active = true;
     void document.fonts?.ready.then(() => {
-      if (!active || !visibleRef.current) return
-      const inst = instancesRef.current.get(activeTabIdRef.current)
-      if (inst) scheduleFit(inst)
-    })
-    return () => { active = false }
-  }, [scheduleFit])
+      if (!active || !visibleRef.current) return;
+      const inst = instancesRef.current.get(activeTabIdRef.current);
+      if (inst) scheduleFit(inst);
+    });
+    return () => {
+      active = false;
+    };
+  }, [scheduleFit]);
 
   // Dispose all xterm instances on dock unmount (retaining remote PTYs if supported).
-  useEffect(() => () => {
-    for (const tabId of [...instancesRef.current.keys()]) {
-      disposeInstance(tabId, false)
-    }
-  }, [disposeInstance])
+  useEffect(
+    () => () => {
+      for (const tabId of [...instancesRef.current.keys()]) {
+        disposeInstance(tabId, false);
+      }
+    },
+    [disposeInstance],
+  );
 
   // Close shell selector dropdown on outside click.
   useEffect(() => {
-    if (!shellMenuOpen) return
+    if (!shellMenuOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (shellMenuRef.current && !shellMenuRef.current.contains(e.target as Node)) setShellMenuOpen(false)
-    }
-    window.addEventListener('mousedown', onDown)
-    return () => window.removeEventListener('mousedown', onDown)
-  }, [shellMenuOpen])
+      if (
+        shellMenuRef.current &&
+        !shellMenuRef.current.contains(e.target as Node)
+      )
+        setShellMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [shellMenuOpen]);
 
   // Vertical dock height drag.
   useEffect(() => {
-    if (!dragging) return
+    if (!dragging) return;
     const onMove = (e: MouseEvent) => {
-      const start = dragStartRef.current
-      if (start) setHeight(Math.min(getMaxDockHeight(), Math.max(MIN_HEIGHT, start.height + (start.y - e.clientY))))
-    }
-    const onUp = () => { setDragging(false); dragStartRef.current = null }
-    document.body.style.cursor = 'row-resize'
-    document.body.style.userSelect = 'none'
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
+      const start = dragStartRef.current;
+      if (start)
+        setHeight(
+          Math.min(
+            getMaxDockHeight(),
+            Math.max(MIN_HEIGHT, start.height + (start.y - e.clientY)),
+          ),
+        );
+    };
+    const onUp = () => {
+      setDragging(false);
+      dragStartRef.current = null;
+    };
+    document.body.style.cursor = "row-resize";
+    document.body.style.userSelect = "none";
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
     return () => {
-      document.body.style.cursor = ''
-      document.body.style.userSelect = ''
-      window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
-    }
-  }, [dragging])
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [dragging]);
 
   const addTab = (shell?: ShellOption) => {
-    seqRef.current += 1
-    const id = `term-${seqRef.current}`
-    const title = shell ? shell.name : `shell ${seqRef.current}`
+    seqRef.current += 1;
+    const id = `term-${seqRef.current}`;
+    const title = shell ? shell.name : `shell ${seqRef.current}`;
     setTabs((prev) => [
       ...prev,
-      { id, nodeId, remoteId: null, title, cwd, shellPath: shell?.path, status: 'connecting' },
-    ])
-    setActiveTabId(id)
-    setShellMenuOpen(false)
-  }
+      {
+        id,
+        nodeId,
+        remoteId: null,
+        title,
+        cwd,
+        shellPath: shell?.path,
+        status: "connecting",
+      },
+    ]);
+    setActiveTabId(id);
+    setShellMenuOpen(false);
+  };
 
   const closeTab = (id: string) => {
-    disposeInstance(id, true)
-    const next = tabs.filter((t) => t.id !== id)
+    disposeInstance(id, true);
+    const next = tabs.filter((t) => t.id !== id);
     if (next.length === 0) {
-      seqRef.current += 1
-      const freshId = `term-${seqRef.current}`
-      setTabs([{ id: freshId, nodeId, remoteId: null, title: `shell ${seqRef.current}`, cwd, status: 'connecting' }])
-      setActiveTabId(freshId)
-      onClose()
-      return
+      seqRef.current += 1;
+      const freshId = `term-${seqRef.current}`;
+      setTabs([
+        {
+          id: freshId,
+          nodeId,
+          remoteId: null,
+          title: `shell ${seqRef.current}`,
+          cwd,
+          status: "connecting",
+        },
+      ]);
+      setActiveTabId(freshId);
+      onClose();
+      return;
     }
-    setTabs(next)
-    if (activeTabId === id && next[0]) setActiveTabId(next[0].id)
-  }
+    setTabs(next);
+    if (activeTabId === id && next[0]) setActiveTabId(next[0].id);
+  };
 
   const restartTab = (tab: DockTab) => {
-    disposeInstance(tab.id, true)
-    seqRef.current += 1
-    const freshId = `term-${seqRef.current}`
+    disposeInstance(tab.id, true);
+    seqRef.current += 1;
+    const freshId = `term-${seqRef.current}`;
     const replacement: DockTab = {
       id: freshId,
       nodeId: tab.nodeId,
@@ -752,81 +1102,102 @@ export function TerminalDock({ nodeId, hostName, sessionId, cwd, theme, visible,
       title: tab.title,
       cwd: tab.cwd,
       shellPath: tab.shellPath,
-      status: 'connecting',
-    }
-    setTabs((prev) => prev.map((t) => (t.id === tab.id ? replacement : t)))
-    if (activeTabId === tab.id) setActiveTabId(freshId)
-  }
+      status: "connecting",
+    };
+    setTabs((prev) => prev.map((t) => (t.id === tab.id ? replacement : t)));
+    if (activeTabId === tab.id) setActiveTabId(freshId);
+  };
 
   const beginRename = (tab: DockTab) => {
-    setRenamingTabId(tab.id)
-    setRenameDraft(tab.title)
-  }
+    setRenamingTabId(tab.id);
+    setRenameDraft(tab.title);
+  };
 
   const commitRename = (tab: DockTab) => {
-    const nextTitle = renameDraft.trim()
-    setRenamingTabId(null)
-    if (!nextTitle || nextTitle === tab.title) return
-    setTabs((prev) => prev.map((t) => (t.id === tab.id ? { ...t, title: nextTitle } : t)))
-    const inst = instancesRef.current.get(tab.id)
-    const remoteId = inst?.remoteId ?? tab.remoteId
-    const api = readLiveApi()
+    const nextTitle = renameDraft.trim();
+    setRenamingTabId(null);
+    if (!nextTitle || nextTitle === tab.title) return;
+    setTabs((prev) =>
+      prev.map((t) => (t.id === tab.id ? { ...t, title: nextTitle } : t)),
+    );
+    const inst = instancesRef.current.get(tab.id);
+    const remoteId = inst?.remoteId ?? tab.remoteId;
+    const api = readLiveApi();
     if (remoteId && api?.terminal?.rename) {
-      void api.terminal.rename({ nodeId: tab.nodeId, sessionId: sessionIdRef.current, terminalId: remoteId, title: nextTitle }).catch(() => {})
+      void api.terminal
+        .rename({
+          nodeId: tab.nodeId,
+          sessionId: sessionIdRef.current,
+          terminalId: remoteId,
+          title: nextTitle,
+        })
+        .catch(() => {});
     }
-  }
+  };
 
-  const runSearch = (direction: 'next' | 'prev', queryOverride?: string) => {
-    const q = queryOverride ?? searchQuery
-    const inst = instancesRef.current.get(activeTabIdRef.current)
-    if (!inst || inst.disposed) return
-    if (!q) { try { inst.searchAddon.clearDecorations() } catch { /* ignore */ }; return }
-    if (direction === 'next') inst.searchAddon.findNext(q)
-    else inst.searchAddon.findPrevious(q)
-  }
+  const runSearch = (direction: "next" | "prev", queryOverride?: string) => {
+    const q = queryOverride ?? searchQuery;
+    const inst = instancesRef.current.get(activeTabIdRef.current);
+    if (!inst || inst.disposed) return;
+    if (!q) {
+      try {
+        inst.searchAddon.clearDecorations();
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    if (direction === "next") inst.searchAddon.findNext(q);
+    else inst.searchAddon.findPrevious(q);
+  };
 
   const onSearchKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      e.stopPropagation()
-      closeSearchBar()
-    } else if (e.key === 'Enter') {
-      e.preventDefault()
-      runSearch(e.shiftKey ? 'prev' : 'next')
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeSearchBar();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      runSearch(e.shiftKey ? "prev" : "next");
     }
-  }
+  };
 
   const onHostContextMenu = (e: ReactMouseEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    const inst = instancesRef.current.get(activeTabIdRef.current)
-    if (!inst || inst.disposed) return
+    e.preventDefault();
+    const inst = instancesRef.current.get(activeTabIdRef.current);
+    if (!inst || inst.disposed) return;
     if (inst.term.hasSelection()) {
-      void navigator.clipboard?.writeText(inst.term.getSelection()).catch(() => {})
-      inst.term.clearSelection()
+      void navigator.clipboard
+        ?.writeText(inst.term.getSelection())
+        .catch(() => {});
+      inst.term.clearSelection();
     } else {
-      void navigator.clipboard?.readText().then((txt) => {
-        if (txt && !inst.disposed) inst.term.paste(txt)
-      }).catch(() => {})
+      void navigator.clipboard
+        ?.readText()
+        .then((txt) => {
+          if (txt && !inst.disposed) inst.term.paste(txt);
+        })
+        .catch(() => {});
     }
-  }
+  };
 
   const startResize = (e: ReactMouseEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    dragStartRef.current = { y: e.clientY, height }
-    setDragging(true)
-  }
+    e.preventDefault();
+    dragStartRef.current = { y: e.clientY, height };
+    setDragging(true);
+  };
 
   return (
     <>
       <div
-        className={`terminal-resizer ${dragging ? 'dragging' : ''} ${visible ? '' : 'hidden'}`}
+        className={`terminal-resizer ${dragging ? "dragging" : ""} ${visible ? "" : "hidden"}`}
         role="separator"
         aria-orientation="horizontal"
         aria-label="调整底部终端高度"
         onMouseDown={startResize}
       />
       <section
-        className={`terminal-dock ${visible ? '' : 'hidden'}`}
+        className={`terminal-dock ${visible ? "" : "hidden"}`}
         style={{ height }}
         data-testid="terminal-dock"
         data-focus-region="terminal"
@@ -835,14 +1206,26 @@ export function TerminalDock({ nodeId, hostName, sessionId, cwd, theme, visible,
       >
         <header className="terminal-header">
           <div className="terminal-meta">
-            <span className="terminal-host-badge mono"><Server size={11} /><span>{hostName}</span></span>
-            <span className="terminal-cwd mono" title={activeTab?.cwd ?? cwd}>{activeTab?.cwd ?? cwd}</span>
-            <div className="terminal-tabs" role="tablist" aria-label="终端标签页">
+            <span className="terminal-host-badge mono">
+              <Server size={11} />
+              <span>{hostName}</span>
+            </span>
+            <span className="terminal-cwd mono" title={activeTab?.cwd ?? cwd}>
+              {activeTab?.cwd ?? cwd}
+            </span>
+            <div
+              className="terminal-tabs"
+              role="tablist"
+              aria-label="终端标签页"
+            >
               {tabs.map((tab) => {
-                const isActive = tab.id === activeTab?.id
-                const isRenaming = renamingTabId === tab.id
+                const isActive = tab.id === activeTab?.id;
+                const isRenaming = renamingTabId === tab.id;
                 return (
-                  <div key={tab.id} className={`terminal-tab mono ${isActive ? 'active' : ''}`}>
+                  <div
+                    key={tab.id}
+                    className={`terminal-tab mono ${isActive ? "active" : ""}`}
+                  >
                     {isRenaming ? (
                       <input
                         className="terminal-tab-rename mono"
@@ -851,8 +1234,14 @@ export function TerminalDock({ nodeId, hostName, sessionId, cwd, theme, visible,
                         onChange={(e) => setRenameDraft(e.target.value)}
                         onBlur={() => commitRename(tab)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter') { e.preventDefault(); commitRename(tab) }
-                          else if (e.key === 'Escape') { e.preventDefault(); setRenamingTabId(null); focusActiveTerminal() }
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitRename(tab);
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            setRenamingTabId(null);
+                            focusActiveTerminal();
+                          }
                         }}
                       />
                     ) : (
@@ -860,23 +1249,29 @@ export function TerminalDock({ nodeId, hostName, sessionId, cwd, theme, visible,
                         type="button"
                         className="terminal-tab-btn"
                         onClick={() => {
-                          setActiveTabId(tab.id)
-                          requestAnimationFrame(() => instancesRef.current.get(tab.id)?.term.focus())
+                          setActiveTabId(tab.id);
+                          requestAnimationFrame(() =>
+                            instancesRef.current.get(tab.id)?.term.focus(),
+                          );
                         }}
                         onDoubleClick={() => beginRename(tab)}
                         title="双击重命名"
                       >
                         <TerminalIcon size={11} />
                         <span>{tab.title}</span>
-                        {tab.status === 'exited' && (
+                        {tab.status === "exited" && (
                           <span
-                            className={`terminal-tab-exit-dot ${tab.exitCode === 0 ? 'ok' : ''}`}
-                            title={tab.exitCode != null ? `已退出 (${tab.exitCode})` : '已退出'}
+                            className={`terminal-tab-exit-dot ${tab.exitCode === 0 ? "ok" : ""}`}
+                            title={
+                              tab.exitCode != null
+                                ? `已退出 (${tab.exitCode})`
+                                : "已退出"
+                            }
                           />
                         )}
                       </button>
                     )}
-                    {tab.status === 'exited' && (
+                    {tab.status === "exited" && (
                       <button
                         type="button"
                         className="terminal-tab-close"
@@ -896,15 +1291,22 @@ export function TerminalDock({ nodeId, hostName, sessionId, cwd, theme, visible,
                       <X size={11} />
                     </button>
                   </div>
-                )
+                );
               })}
               <div className="terminal-add-group" ref={shellMenuRef}>
                 <button
                   type="button"
                   className="icon-btn icon-btn-sm"
-                  onClick={() => addTab()}
+                  disabled={draftRequiresMessage}
+                  onClick={() => {
+                    if (!draftRequiresMessage) addTab();
+                  }}
                   aria-label="新建终端标签页"
-                  title="新建终端标签页"
+                  title={
+                    draftRequiresMessage
+                      ? "发送首条消息后即可启动终端"
+                      : "新建终端标签页"
+                  }
                 >
                   <Plus size={13} />
                 </button>
@@ -920,7 +1322,11 @@ export function TerminalDock({ nodeId, hostName, sessionId, cwd, theme, visible,
                   </button>
                 )}
                 {shellMenuOpen && shells.length > 1 && (
-                  <div className="terminal-shell-menu" role="menu" aria-label="可用 Shell">
+                  <div
+                    className="terminal-shell-menu"
+                    role="menu"
+                    aria-label="可用 Shell"
+                  >
                     {shells.map((sh) => (
                       <button
                         key={sh.path}
@@ -941,10 +1347,10 @@ export function TerminalDock({ nodeId, hostName, sessionId, cwd, theme, visible,
           <div className="terminal-actions">
             <button
               type="button"
-              className={`icon-btn icon-btn-sm ${searchOpen ? 'active' : ''}`}
+              className={`icon-btn icon-btn-sm ${searchOpen ? "active" : ""}`}
               onClick={() => (searchOpen ? closeSearchBar() : openSearchBar())}
               aria-label="在终端中查找"
-              title={`查找 (${formatBinding('mod+f')})`}
+              title={`查找 (${formatBinding("mod+f")})`}
             >
               <Search size={12} />
             </button>
@@ -953,7 +1359,7 @@ export function TerminalDock({ nodeId, hostName, sessionId, cwd, theme, visible,
               className="icon-btn icon-btn-sm"
               onClick={onClose}
               aria-label="收起底部终端"
-              title={`收起底部终端 (${formatBinding('ctrl+`')})`}
+              title={`收起底部终端 (${formatBinding("ctrl+`")})`}
             >
               <X size={14} />
             </button>
@@ -961,7 +1367,11 @@ export function TerminalDock({ nodeId, hostName, sessionId, cwd, theme, visible,
         </header>
         <div className="terminal-body">
           {searchOpen && (
-            <div className="terminal-search-bar" role="search" aria-label="终端搜索">
+            <div
+              className="terminal-search-bar"
+              role="search"
+              aria-label="终端搜索"
+            >
               <input
                 ref={searchInputRef}
                 className="terminal-search-input mono"
@@ -969,41 +1379,74 @@ export function TerminalDock({ nodeId, hostName, sessionId, cwd, theme, visible,
                 placeholder="搜索终端输出…"
                 value={searchQuery}
                 onChange={(e) => {
-                  const next = e.target.value
-                  setSearchQuery(next)
-                  runSearch('next', next)
+                  const next = e.target.value;
+                  setSearchQuery(next);
+                  runSearch("next", next);
                 }}
                 onKeyDown={onSearchKeyDown}
               />
-              <button type="button" className="icon-btn icon-btn-sm" aria-label="上一个匹配" title="上一个 (Shift+Enter)" onClick={() => runSearch('prev')}>
+              <button
+                type="button"
+                className="icon-btn icon-btn-sm"
+                aria-label="上一个匹配"
+                title="上一个 (Shift+Enter)"
+                onClick={() => runSearch("prev")}
+              >
                 <ChevronUp size={12} />
               </button>
-              <button type="button" className="icon-btn icon-btn-sm" aria-label="下一个匹配" title="下一个 (Enter)" onClick={() => runSearch('next')}>
+              <button
+                type="button"
+                className="icon-btn icon-btn-sm"
+                aria-label="下一个匹配"
+                title="下一个 (Enter)"
+                onClick={() => runSearch("next")}
+              >
                 <ChevronDown size={12} />
               </button>
-              <button type="button" className="icon-btn icon-btn-sm" aria-label="关闭搜索" title="关闭 (Esc)" onClick={closeSearchBar}>
+              <button
+                type="button"
+                className="icon-btn icon-btn-sm"
+                aria-label="关闭搜索"
+                title="关闭 (Esc)"
+                onClick={closeSearchBar}
+              >
                 <X size={12} />
               </button>
             </div>
           )}
-          <div className="terminal-xterm-host" data-testid="terminal-xterm-host" onContextMenu={onHostContextMenu}>
-            {tabs.map((tab) => (
-              <div
-                key={tab.id}
-                className={`terminal-tab-pane ${tab.id === activeTab?.id ? 'active' : ''}`}
-                data-focus-primary={tab.id === activeTab?.id ? 'true' : undefined}
-                ref={(el) => {
-                  if (el) {
-                    hostElsRef.current.set(tab.id, el)
-                  } else {
-                    hostElsRef.current.delete(tab.id)
+          {draftRequiresMessage ? (
+            <div
+              className="empty-state"
+              style={{ color: "var(--metis-text-muted)", flex: 1 }}
+            >
+              发送首条消息后即可启动终端
+            </div>
+          ) : (
+            <div
+              className="terminal-xterm-host"
+              data-testid="terminal-xterm-host"
+              onContextMenu={onHostContextMenu}
+            >
+              {tabs.map((tab) => (
+                <div
+                  key={tab.id}
+                  className={`terminal-tab-pane ${tab.id === activeTab?.id ? "active" : ""}`}
+                  data-focus-primary={
+                    tab.id === activeTab?.id ? "true" : undefined
                   }
-                }}
-              />
-            ))}
-          </div>
+                  ref={(el) => {
+                    if (el) {
+                      hostElsRef.current.set(tab.id, el);
+                    } else {
+                      hostElsRef.current.delete(tab.id);
+                    }
+                  }}
+                />
+              ))}
+            </div>
+          )}
         </div>
       </section>
     </>
-  )
+  );
 }

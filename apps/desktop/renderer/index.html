@@ -1,10 +1,24 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" href="data:," />
     <title>Metis Desktop</title>
+    <style>
+      :where(html, body) {
+        margin: 0;
+        background-color: #121317;
+        color-scheme: dark;
+      }
+      @media (prefers-color-scheme: light) {
+        html:not([data-theme]),
+        html:not([data-theme]) body {
+          background-color: #f4f2ef;
+          color-scheme: light;
+        }
+      }
+    </style>
   </head>
   <body>
     <div id="root"></div>

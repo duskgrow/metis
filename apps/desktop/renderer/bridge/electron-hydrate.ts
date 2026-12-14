@@ -1,20 +1,39 @@
 import {
-  extractCredentialRefs, normalizeConfigurableProviders, normalizeMcpStatus,
-  normalizeModelCatalog, normalizeSessions, normalizeSettingsDescribe, normalizeWorkspaces,
+  extractCredentialRefs,
+  normalizeConfigurableProviders,
+  normalizeMcpStatus,
+  normalizeModelCatalog,
+  normalizeSessions,
+  normalizeSettingsDescribe,
+  normalizeWorkspaces,
   type NormalizedWorkspaceData,
-} from './dsh-normalizers'
-import { buildExternalModelEntries, isAcpSessionId, normalizeAcpSessionSummary } from './electron-acp'
-import { safeInvoke, type ElectronDesktopApi, type ElectronPublicConfig } from './electron-ipc-types'
-import { formatUserError } from './error-messages'
-import type { DesktopSnapshot, ExternalEngineInfo, SessionItem } from './types'
+} from "./dsh-normalizers";
+import {
+  buildExternalModelEntries,
+  isAcpSessionId,
+  normalizeAcpSessionSummary,
+} from "./electron-acp";
+import {
+  safeInvoke,
+  type ElectronDesktopApi,
+  type ElectronPublicConfig,
+} from "./electron-ipc-types";
+import { formatUserError } from "./error-messages";
+import type { DesktopSnapshot, ExternalEngineInfo, SessionItem } from "./types";
+
+export interface HydrateNodeOptions {
+  readonly abortingSessions?: Map<string, number>;
+  readonly optimisticRunningUntil?: Map<string, number>;
+  readonly now?: () => number;
+}
 
 export function buildInitialLiveSnapshot(): DesktopSnapshot {
   return {
-    fixture: 'normal',
+    fixture: "normal",
     isLiveMode: true,
     zoomFactor: 1,
-    themePreference: 'system',
-    defaultDensity: 'standard',
+    themePreference: "system",
+    defaultDensity: "standard",
     hiddenHostIds: [],
     effortByModel: {},
     modelCatalogByNode: {},
@@ -24,60 +43,127 @@ export function buildInitialLiveSnapshot(): DesktopSnapshot {
     lastError: null,
     hosts: [],
     sessions: [],
+    draftSession: null,
     activeSessionId: null,
     messagesBySession: {},
-    pendingApproval: null,
-    pendingQuestion: null,
+    pendingApprovalsBySession: {},
+    pendingQuestionsBySession: {},
+    queuedMessagesBySession: {},
     workItems: [],
-    identityFingerprint: '',
+    identityFingerprint: "",
     publicKeyPem: undefined,
-    hubUrl: '',
+    hubUrl: "",
     hubConnected: false,
     directNodes: [],
     settingsByNode: {},
     terminals: [],
     lastUndoArchive: null,
-  }
+  };
 }
 
-export function applyPublicConfig(state: DesktopSnapshot, cfg: ElectronPublicConfig): void {
-  if (cfg.hubUrl !== undefined) state.hubUrl = cfg.hubUrl
-  if (cfg.publicKeyPem) state.publicKeyPem = cfg.publicKeyPem
-  if (cfg.deviceId) state.identityFingerprint = `ed25519:${cfg.deviceId.slice(0, 19)}`
+export function applyPublicConfig(
+  state: DesktopSnapshot,
+  cfg: ElectronPublicConfig,
+): void {
+  if (cfg.hubUrl !== undefined) state.hubUrl = cfg.hubUrl;
+  if (cfg.publicKeyPem) state.publicKeyPem = cfg.publicKeyPem;
+  if (cfg.deviceId)
+    state.identityFingerprint = `ed25519:${cfg.deviceId.slice(0, 19)}`;
   if (cfg.directNodes) {
-    state.directNodes = cfg.directNodes.map((n) => ({ id: n.id, label: n.name, url: n.url }))
+    state.directNodes = cfg.directNodes.map((n) => ({
+      id: n.id,
+      label: n.name,
+      url: n.url,
+    }));
   }
-  if (typeof cfg.zoomFactor === 'number' && Number.isFinite(cfg.zoomFactor)) {
-    state.zoomFactor = cfg.zoomFactor
+  if (typeof cfg.zoomFactor === "number" && Number.isFinite(cfg.zoomFactor)) {
+    state.zoomFactor = cfg.zoomFactor;
   }
-  if (cfg.theme === 'system' || cfg.theme === 'light' || cfg.theme === 'dark') {
-    state.themePreference = cfg.theme
+  if (cfg.theme === "system" || cfg.theme === "light" || cfg.theme === "dark") {
+    state.themePreference = cfg.theme;
   }
-  if (cfg.defaultDensity === 'compact' || cfg.defaultDensity === 'standard' || cfg.defaultDensity === 'detailed') {
-    state.defaultDensity = cfg.defaultDensity
+  if (
+    cfg.defaultDensity === "compact" ||
+    cfg.defaultDensity === "standard" ||
+    cfg.defaultDensity === "detailed"
+  ) {
+    state.defaultDensity = cfg.defaultDensity;
   }
   if (Array.isArray(cfg.hiddenNodeIds)) {
-    state.hiddenHostIds = [...cfg.hiddenNodeIds]
+    state.hiddenHostIds = [...cfg.hiddenNodeIds];
   }
-  if (cfg.effortByModel && typeof cfg.effortByModel === 'object') {
-    state.effortByModel = { ...cfg.effortByModel }
+  if (cfg.effortByModel && typeof cfg.effortByModel === "object") {
+    state.effortByModel = { ...cfg.effortByModel };
   }
 }
 
-function mergeNodeSessions(existing: SessionItem[], nodeId: string, incoming: SessionItem[]): SessionItem[] {
-  const prevMap = new Map(existing.filter((s) => s.hostId === nodeId).map((s) => [s.id, s]))
+function hasActiveWindow(
+  map: Map<string, number> | undefined,
+  sessionId: string,
+  now: number,
+): boolean {
+  if (!map) return false;
+  const until = map.get(sessionId);
+  if (until === undefined) return false;
+  if (now >= until) {
+    map.delete(sessionId);
+    return false;
+  }
+  return true;
+}
+
+function mergeNodeSessions(
+  existing: SessionItem[],
+  nodeId: string,
+  incoming: SessionItem[],
+  state: DesktopSnapshot,
+  opts?: HydrateNodeOptions,
+): SessionItem[] {
+  const now = opts?.now ? opts.now() : Date.now();
+  const prevMap = new Map(
+    existing.filter((s) => s.hostId === nodeId).map((s) => [s.id, s]),
+  );
   const mergedIncoming = incoming.map((s) => {
-    const prev = prevMap.get(s.id)
-    if (!prev) return s
+    const prev = prevMap.get(s.id);
+    const aborting = hasActiveWindow(opts?.abortingSessions, s.id, now);
+    const optimisticRunning = hasActiveWindow(
+      opts?.optimisticRunningUntil,
+      s.id,
+      now,
+    );
+    if (!prev) {
+      if (aborting && s.status === "running")
+        return { ...s, status: "idle" as const };
+      return s;
+    }
+    let nextStatus = s.status;
+    if (s.archived) {
+      nextStatus = "archived";
+    } else if (aborting) {
+      nextStatus = "idle";
+    } else if (
+      (prev.status === "approval" &&
+        Boolean(state.pendingApprovalsBySession[s.id])) ||
+      (prev.status === "question" &&
+        Boolean(state.pendingQuestionsBySession[s.id]))
+    ) {
+      nextStatus = prev.status;
+    } else if (
+      prev.status === "running" &&
+      s.status === "idle" &&
+      optimisticRunning
+    ) {
+      nextStatus = "running";
+    } else {
+      nextStatus = s.status;
+    }
+    const queuedCount =
+      state.queuedMessagesBySession?.[s.id]?.length ?? prev.queuedCount;
     return {
       ...s,
       unread: prev.unread,
-      status:
-        prev.status === 'approval' || prev.status === 'question'
-          ? prev.status
-          : prev.status === 'running' && !s.archived
-            ? 'running'
-            : s.status,
+      status: nextStatus,
+      ...(queuedCount !== undefined ? { queuedCount } : {}),
       provider: s.provider ?? prev.provider,
       model: s.model ?? prev.model,
       effort: s.effort ?? prev.effort,
@@ -86,15 +172,22 @@ function mergeNodeSessions(existing: SessionItem[], nodeId: string, incoming: Se
         ...prev.telemetry,
         hostName: s.telemetry.hostName || prev.telemetry.hostName,
         branch: s.telemetry.branch || prev.telemetry.branch,
-        mcpConnected: s.telemetry.mcpConnected > 0 ? s.telemetry.mcpConnected : prev.telemetry.mcpConnected,
-        backgroundJobs: s.status === 'running'
-          ? Math.max(s.telemetry.backgroundJobs, prev.telemetry.backgroundJobs)
-          : s.telemetry.backgroundJobs,
+        mcpConnected:
+          s.telemetry.mcpConnected > 0
+            ? s.telemetry.mcpConnected
+            : prev.telemetry.mcpConnected,
+        backgroundJobs:
+          nextStatus === "running"
+            ? Math.max(
+                s.telemetry.backgroundJobs,
+                prev.telemetry.backgroundJobs,
+              )
+            : s.telemetry.backgroundJobs,
       },
-    }
-  })
-  const others = existing.filter((s) => s.hostId !== nodeId)
-  return [...others, ...mergedIncoming]
+    };
+  });
+  const others = existing.filter((s) => s.hostId !== nodeId);
+  return [...others, ...mergedIncoming];
 }
 
 export async function hydrateNodeModelsAndSettings(
@@ -102,67 +195,98 @@ export async function hydrateNodeModelsAndSettings(
   state: DesktopSnapshot,
   nodeId: string,
 ): Promise<void> {
-  const [modelsRes, cfgProvRes, settingsRes, acpEnginesRes] = await Promise.all([
-    safeInvoke(() => api.models?.list({ nodeId })),
-    safeInvoke(() => api.models?.listConfigurable({ nodeId })),
-    safeInvoke(() => api.settings?.describe({ nodeId })),
-    safeInvoke(() => api.acp?.enginesList({ nodeId, probe: false })),
-  ])
-  const routableProviders = new Set<string>()
-  let failuresByProvider: Record<string, string> = {}
-  const acpData = acpEnginesRes?.ok && typeof acpEnginesRes.data === 'object' && acpEnginesRes.data !== null
-    ? (acpEnginesRes.data as Record<string, unknown>)
-    : null
-  const acpEngines = Array.isArray(acpData?.engines) ? (acpData.engines as ExternalEngineInfo[]) : []
-  const externalModelEntries = buildExternalModelEntries(acpEngines)
+  const [modelsRes, cfgProvRes, settingsRes, acpEnginesRes] = await Promise.all(
+    [
+      safeInvoke(() => api.models?.list({ nodeId })),
+      safeInvoke(() => api.models?.listConfigurable({ nodeId })),
+      safeInvoke(() => api.settings?.describe({ nodeId })),
+      safeInvoke(() => api.acp?.enginesList({ nodeId, probe: false })),
+    ],
+  );
+  const routableProviders = new Set<string>();
+  let failuresByProvider: Record<string, string> = {};
+  const acpData =
+    acpEnginesRes?.ok &&
+    typeof acpEnginesRes.data === "object" &&
+    acpEnginesRes.data !== null
+      ? (acpEnginesRes.data as Record<string, unknown>)
+      : null;
+  const acpEngines = Array.isArray(acpData?.engines)
+    ? (acpData.engines as ExternalEngineInfo[])
+    : [];
+  const externalModelEntries = buildExternalModelEntries(acpEngines);
 
   if (modelsRes?.ok && modelsRes.data !== undefined) {
-    const rawCatalog = modelsRes.data as Record<string, unknown>
-    if (typeof rawCatalog === 'object' && rawCatalog !== null && Array.isArray(rawCatalog.routableProviders)) {
-      for (const p of rawCatalog.routableProviders) if (typeof p === 'string') routableProviders.add(p)
+    const rawCatalog = modelsRes.data as Record<string, unknown>;
+    if (
+      typeof rawCatalog === "object" &&
+      rawCatalog !== null &&
+      Array.isArray(rawCatalog.routableProviders)
+    ) {
+      for (const p of rawCatalog.routableProviders)
+        if (typeof p === "string") routableProviders.add(p);
     }
-    const { entries, defaultSelection, failuresByProvider: failures } = normalizeModelCatalog(modelsRes.data)
-    failuresByProvider = failures
-    const mergedEntries = [...entries, ...externalModelEntries]
-    state.modelCatalogByNode[nodeId] = mergedEntries
-    if (defaultSelection && entries.some((e) => e.configured) && !state.activeProvider) {
-      state.activeProvider = defaultSelection.provider
+    const {
+      entries,
+      defaultSelection,
+      failuresByProvider: failures,
+    } = normalizeModelCatalog(modelsRes.data);
+    failuresByProvider = failures;
+    const mergedEntries = [...entries, ...externalModelEntries];
+    state.modelCatalogByNode[nodeId] = mergedEntries;
+    if (
+      defaultSelection &&
+      entries.some((e) => e.configured) &&
+      !state.activeProvider
+    ) {
+      state.activeProvider = defaultSelection.provider;
     } else if (!state.activeProvider && externalModelEntries.length > 0) {
-      state.activeProvider = externalModelEntries[0]?.provider
+      state.activeProvider = externalModelEntries[0]?.provider;
     }
   } else if (externalModelEntries.length > 0) {
-    state.modelCatalogByNode[nodeId] = externalModelEntries
-    if (!state.activeProvider) state.activeProvider = externalModelEntries[0]?.provider
+    state.modelCatalogByNode[nodeId] = externalModelEntries;
+    if (!state.activeProvider)
+      state.activeProvider = externalModelEntries[0]?.provider;
   }
   if (settingsRes?.ok && settingsRes.data !== undefined) {
-    state.settingsByNode[nodeId] = normalizeSettingsDescribe(settingsRes.data)
+    state.settingsByNode[nodeId] = normalizeSettingsDescribe(settingsRes.data);
   }
   if (cfgProvRes?.ok && cfgProvRes.data !== undefined) {
-    const refs = extractCredentialRefs(cfgProvRes.data, settingsRes?.data)
-    const credRes = refs.length > 0
-      ? await safeInvoke(() => api.credentials?.describe({ nodeId, refs }))
-      : undefined
+    const refs = extractCredentialRefs(cfgProvRes.data, settingsRes?.data);
+    const credRes =
+      refs.length > 0
+        ? await safeInvoke(() => api.credentials?.describe({ nodeId, refs }))
+        : undefined;
     state.providersByNode[nodeId] = normalizeConfigurableProviders(
       cfgProvRes.data,
       settingsRes?.data,
       credRes?.ok ? credRes.data : undefined,
       routableProviders,
       failuresByProvider,
-    )
+    );
   }
 }
 
-function shouldSurfaceError(res: { ok: boolean; code?: string } | undefined): boolean {
-  return Boolean(res && !res.ok && res.code !== 'UNSUPPORTED_METHOD' && res.code !== 'NOT_CONNECTED')
+function shouldSurfaceError(
+  res: { ok: boolean; code?: string } | undefined,
+): boolean {
+  return Boolean(
+    res &&
+    !res.ok &&
+    res.code !== "UNSUPPORTED_METHOD" &&
+    res.code !== "NOT_CONNECTED",
+  );
 }
 
 export async function hydrateNodeData(
   api: ElectronDesktopApi,
   state: DesktopSnapshot,
   nodeId: string,
+  opts?: HydrateNodeOptions,
 ): Promise<NormalizedWorkspaceData | undefined> {
-  const host = state.hosts.find((h) => h.id === nodeId)
-  if (!host || host.status !== 'online' || host.lifecycle === 'hidden') return undefined
+  const host = state.hosts.find((h) => h.id === nodeId);
+  if (!host || host.status !== "online" || host.lifecycle === "hidden")
+    return undefined;
 
   const [wsRes, sessRes, mcpRes, acpSessRes] = await Promise.all([
     safeInvoke(() => api.workspaces?.list({ nodeId })),
@@ -170,39 +294,76 @@ export async function hydrateNodeData(
     safeInvoke(() => api.mcp?.status({ nodeId })),
     safeInvoke(() => api.acp?.sessionsList({ nodeId })),
     hydrateNodeModelsAndSettings(api, state, nodeId),
-  ])
+  ]);
 
-  const wsData = normalizeWorkspaces(wsRes?.ok ? wsRes.data : undefined)
-  if (wsData.projects.length > 0) host.projects = wsData.projects
+  const wsData = normalizeWorkspaces(wsRes?.ok ? wsRes.data : undefined);
+  if (wsData.projects.length > 0) host.projects = wsData.projects;
 
   const acpSessRaw =
-    acpSessRes?.ok && typeof acpSessRes.data === 'object' && acpSessRes.data !== null
+    acpSessRes?.ok &&
+    typeof acpSessRes.data === "object" &&
+    acpSessRes.data !== null
       ? (acpSessRes.data as Record<string, unknown>).sessions
-      : undefined
+      : undefined;
   const acpSessions: SessionItem[] = Array.isArray(acpSessRaw)
-    ? acpSessRaw.map((raw) => normalizeAcpSessionSummary(raw, host)).filter((s): s is SessionItem => s !== null)
-    : state.sessions.filter((s) => s.hostId === nodeId && isAcpSessionId(s.id))
+    ? acpSessRaw
+        .map((raw) => normalizeAcpSessionSummary(raw, host))
+        .filter((s): s is SessionItem => s !== null)
+    : state.sessions.filter((s) => s.hostId === nodeId && isAcpSessionId(s.id));
 
   if (sessRes?.ok && sessRes.data !== undefined) {
-    const normalized = normalizeSessions(sessRes.data, host, wsData)
-    state.sessions = mergeNodeSessions(state.sessions, nodeId, [...acpSessions, ...normalized])
-    const activeMcp = (state.mcpServersByNode[nodeId] ?? []).filter((m) => m.status === 'connected').length
+    const prevNodeSessionIds = state.sessions
+      .filter((s) => s.hostId === nodeId)
+      .map((s) => s.id);
+    const normalized = normalizeSessions(sessRes.data, host, wsData);
+    state.sessions = mergeNodeSessions(
+      state.sessions,
+      nodeId,
+      [...acpSessions, ...normalized],
+      state,
+      opts,
+    );
+    const activeNodeSessionIds = new Set(
+      state.sessions
+        .filter((s) => s.hostId === nodeId && !s.archived)
+        .map((s) => s.id),
+    );
+    for (const prevId of prevNodeSessionIds) {
+      if (!activeNodeSessionIds.has(prevId)) {
+        delete state.pendingApprovalsBySession[prevId];
+        delete state.pendingQuestionsBySession[prevId];
+        if (state.queuedMessagesBySession) {
+          delete state.queuedMessagesBySession[prevId];
+        }
+      }
+    }
+    const activeMcp = (state.mcpServersByNode[nodeId] ?? []).filter(
+      (m) => m.status === "connected",
+    ).length;
     for (const s of state.sessions) {
-      if (s.hostId === nodeId) s.telemetry.mcpConnected = activeMcp
+      if (s.hostId === nodeId) s.telemetry.mcpConnected = activeMcp;
     }
   } else if (acpSessions.length > 0) {
-    state.sessions = mergeNodeSessions(state.sessions, nodeId, acpSessions)
+    state.sessions = mergeNodeSessions(
+      state.sessions,
+      nodeId,
+      acpSessions,
+      state,
+      opts,
+    );
   } else if (shouldSurfaceError(sessRes)) {
-    state.lastError = sessRes?.error ? formatUserError(sessRes.error) : `加载节点 ${host.name} 会话列表失败`
+    state.lastError = sessRes?.error
+      ? formatUserError(sessRes.error)
+      : `加载节点 ${host.name} 会话列表失败`;
   }
 
   if (mcpRes?.ok && mcpRes.data !== undefined) {
-    const servers = normalizeMcpStatus(mcpRes.data)
-    state.mcpServersByNode[nodeId] = servers
-    const activeMcp = servers.filter((m) => m.status === 'connected').length
+    const servers = normalizeMcpStatus(mcpRes.data);
+    state.mcpServersByNode[nodeId] = servers;
+    const activeMcp = servers.filter((m) => m.status === "connected").length;
     for (const s of state.sessions) {
-      if (s.hostId === nodeId) s.telemetry.mcpConnected = activeMcp
+      if (s.hostId === nodeId) s.telemetry.mcpConnected = activeMcp;
     }
   }
-  return wsData
+  return wsData;
 }
