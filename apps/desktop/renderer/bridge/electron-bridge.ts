@@ -2,7 +2,10 @@ import {
   normalizeChatHistory,
   normalizeHostNodes,
 } from "./dsh-event-normalizers";
-import type { NormalizedWorkspaceData } from "./dsh-normalizers";
+import {
+  stripOfflineWorkspacePathStatus,
+  type NormalizedWorkspaceData,
+} from "./dsh-normalizers";
 import { createElectronExtraActions } from "./electron-actions";
 import { createAcpSessionPoller, isAcpSessionId } from "./electron-acp";
 import {
@@ -21,8 +24,13 @@ import {
 import { createElectronSessionActions } from "./electron-session-actions";
 import { applyElectronStreamBatch } from "./electron-stream";
 import { formatUserError } from "./error-messages";
-import { formatSessionMarkdown, recomputeHostCounts } from "./snapshot-utils";
-import type { DesktopSnapshot, RendererBridge } from "./types";
+import {
+  formatSessionMarkdown,
+  reconcileActiveSession,
+  recomputeHostCounts,
+  type ReconcileActiveSessionResult,
+} from "./snapshot-utils";
+import type { DesktopSnapshot, RendererBridge, WorkspaceEntry } from "./types";
 
 export type { ElectronDesktopApi } from "./electron-ipc-types";
 
@@ -59,13 +67,33 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
 
   const acpPoller = createAcpSessionPoller({ api, state, emit });
 
+  const unfollowSession = (
+    nodeId: string | undefined,
+    sessionId: string,
+  ): void => {
+    if (isAcpSessionId(sessionId)) {
+      acpPoller.stopPolling(sessionId);
+      return;
+    }
+    if (followed && followed.sessionId === sessionId) {
+      const prev = followed;
+      followed = null;
+      void safeInvoke(() => api.sessions?.unfollow(prev));
+    } else if (nodeId && followed === null) {
+      void safeInvoke(() => api.sessions?.unfollow({ nodeId, sessionId }));
+    }
+  };
+
   const followActive = async (
     nodeId: string,
     sessionId: string,
   ): Promise<void> => {
     if (isAcpSessionId(sessionId)) {
       const target = state.sessions.find((s) => s.id === sessionId);
-      if (target?.status === "running" || target?.status === "approval") {
+      if (
+        !target?.archived &&
+        (target?.status === "running" || target?.status === "approval")
+      ) {
         acpPoller.startPolling(nodeId, sessionId);
       } else {
         await acpPoller.pollOnce(nodeId, sessionId);
@@ -102,13 +130,44 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     emit();
   };
 
+  const transitionActiveSession = (
+    result: ReconcileActiveSessionResult,
+  ): void => {
+    if (!result.changed) return;
+    if (result.previousActiveId) {
+      const prevNodeId =
+        result.previousActiveSession?.hostId ??
+        nodeIdFor(result.previousActiveId);
+      unfollowSession(prevNodeId, result.previousActiveId);
+    }
+    const next = result.nextActiveSession;
+    if (next) {
+      next.unread = false;
+      void followActive(next.hostId, next.id);
+      if (next.hostId && next.cwd) {
+        void extra.refreshWorkspaceGit(next.hostId, next.cwd, {
+          mode: "head",
+          sessionId: next.id,
+        });
+      }
+    }
+  };
+
   const hydrateAndSync = async (nodeId: string): Promise<void> => {
+    const prevSessions = [...state.sessions];
     const wsData = await hydrateNodeData(api, state, nodeId, {
       abortingSessions,
       optimisticRunningUntil,
     });
     if (wsData) workspacesByNode.set(nodeId, wsData);
-    if (!state.activeSessionId && !state.draftSession) {
+    if (state.activeSessionId) {
+      // Defensive reconciliation: if activeSessionId was deleted remotely, transition cleanly.
+      // Intentionally opened archived sessions still exist in state.sessions and are preserved.
+      const transition = reconcileActiveSession(state, { prevSessions });
+      if (transition.changed) {
+        transitionActiveSession(transition);
+      }
+    } else if (!state.draftSession) {
       const first = state.sessions.find((s) => !s.archived);
       if (first) {
         state.activeSessionId = first.id;
@@ -145,10 +204,26 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     coord: CoordinatorSnapshot,
     hydrateNew = false,
   ): void => {
+    const prevById = new Map(state.hosts.map((h) => [h.id, h]));
     const prevOnline = new Set(
       state.hosts.filter((h) => h.status === "online").map((h) => h.id),
     );
-    state.hosts = normalizeHostNodes(coord, state.hiddenHostIds, state.hosts);
+    state.hosts = normalizeHostNodes(
+      coord,
+      state.hiddenHostIds,
+      state.hosts,
+    ).map((h) => {
+      const prevEntries = prevById.get(h.id)?.workspaceEntries;
+      if (!prevEntries) return h;
+      const workspaceEntries: readonly WorkspaceEntry[] | undefined =
+        h.status === "online"
+          ? prevEntries.map((e) => ({ ...e }))
+          : stripOfflineWorkspacePathStatus(prevEntries);
+      return {
+        ...h,
+        ...(workspaceEntries ? { workspaceEntries } : {}),
+      };
+    });
     if (coord.hubUrl !== undefined) state.hubUrl = coord.hubUrl;
     state.hubConnected = coord.hubConnected;
     if (coord.publicKeyPem) state.publicKeyPem = coord.publicKeyPem;
@@ -201,23 +276,6 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     await Promise.all(onlineVisible.map((h) => hydrateAndSync(h.id)));
   };
 
-  (api.stream?.onBatch ?? api.onStreamBatch)?.((batch) => {
-    const changed = applyElectronStreamBatch(batch, state, {
-      abortingSessions,
-      optimisticRunningUntil,
-      onCoordinator: (coord) => applyCoordinator(coord, true),
-      onHydrateNode: (nodeId) => {
-        void hydrateAndSync(nodeId);
-      },
-      onRefreshModelsAndSettings: (nodeId) => {
-        void hydrateNodeModelsAndSettings(api, state, nodeId).then(emit);
-      },
-    });
-    if (changed) emit();
-  });
-
-  void refreshLiveState();
-
   const extra = createElectronExtraActions({
     api,
     state,
@@ -226,6 +284,10 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     applyCoordinator,
     hydrateAndSync,
     refreshLiveState,
+    acpPoller,
+    createSession: (nodeId, workspaceId, initialDraftGit) =>
+      sessionActions.createSession(nodeId, workspaceId, initialDraftGit),
+    onActiveSessionTransition: transitionActiveSession,
   });
   const sessionActions = createElectronSessionActions({
     api,
@@ -240,7 +302,44 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     acpPoller,
     abortingSessions,
     optimisticRunningUntil,
+    onGitRefresh: (hostId, cwd, sessionId) => {
+      void extra.refreshWorkspaceGit(hostId, cwd, {
+        mode: "head",
+        ...(sessionId ? { sessionId } : {}),
+      });
+    },
+    onWorktreeListRefresh: (hostId, cwd) => {
+      void extra.listWorkspaceWorktrees(hostId, cwd);
+    },
+    onActiveSessionTransition: transitionActiveSession,
   });
+
+  (api.stream?.onBatch ?? api.onStreamBatch)?.((batch) => {
+    const changed = applyElectronStreamBatch(batch, state, {
+      abortingSessions,
+      optimisticRunningUntil,
+      onCoordinator: (coord) => applyCoordinator(coord, true),
+      onHydrateNode: (nodeId) => {
+        void hydrateAndSync(nodeId);
+      },
+      onRefreshModelsAndSettings: (nodeId) => {
+        void hydrateNodeModelsAndSettings(api, state, nodeId).then(emit);
+      },
+      onGitRefresh: (hostId, cwd, _reason, sessionId) => {
+        void extra.refreshWorkspaceGit(hostId, cwd, {
+          mode: "head",
+          ...(sessionId ? { sessionId } : {}),
+        });
+      },
+      onSessionRemoved: (sessionId, nodeId) => {
+        unfollowSession(nodeId, sessionId);
+      },
+      onActiveSessionTransition: transitionActiveSession,
+    });
+    if (changed) emit();
+  });
+
+  void refreshLiveState();
 
   const bridge: RendererBridge = {
     ...extra,
@@ -258,6 +357,12 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       const target = state.sessions.find((s) => s.id === sessionId);
       if (target) target.unread = false;
       emit();
+      if (target?.hostId && target?.cwd) {
+        void extra.refreshWorkspaceGit(target.hostId, target.cwd, {
+          mode: "head",
+          sessionId,
+        });
+      }
       const nid = target?.hostId ?? nodeIdFor(sessionId);
       if (nid) await followActive(nid, sessionId);
     },

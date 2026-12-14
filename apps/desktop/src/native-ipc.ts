@@ -54,6 +54,12 @@ const NON_RPC_CHANNELS = new Set<string>([
   METIS_IPC_CHANNELS.workspacesPickDir, METIS_IPC_CHANNELS.workspacesOpenPath, METIS_IPC_CHANNELS.streamBatch,
 ])
 
+const OPTIONAL_NODE_ID_RPC_CHANNELS = new Set<string>([
+  METIS_IPC_CHANNELS.acpSessionArchive,
+  METIS_IPC_CHANNELS.acpSessionRestore,
+  METIS_IPC_CHANNELS.acpSessionDelete,
+])
+
 const NODE_RPC_ROUTES: ReadonlyArray<readonly [channel: string, method: string]> = Object.values(METIS_IPC_CHANNELS)
   .filter((channel) => !NON_RPC_CHANNELS.has(channel))
   .map((channel) => [channel, channel.replace(/^metis:/, '')] as const)
@@ -236,7 +242,10 @@ export function registerNativeIpc(deps: NativeIpcDeps): NativeIpcHandle {
 
   for (const [channel, method] of NODE_RPC_ROUTES) {
     bind(channel, async (payload) => {
-      const nodeId = extractNodeId(payload)
+      let nodeId = extractNodeId(payload)
+      if (!nodeId && OPTIONAL_NODE_ID_RPC_CHANNELS.has(channel)) {
+        nodeId = deps.getSnapshot().activeNodeId?.trim() || 'local-private'
+      }
       if (!nodeId) return INVALID_REQ
       if (!deps.nodeRpc) return { ok: false, error: 'not_connected', code: 'NOT_CONNECTED' }
       return deps.nodeRpc.call(nodeId, method, payload)

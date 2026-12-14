@@ -13,6 +13,8 @@ export const METIS_IPC_CHANNELS = {
 
   workspacesList: "metis:workspaces:list",
   workspacesCreate: "metis:workspaces:create",
+  workspacesDelete: "metis:workspaces:delete",
+  workspacesCheckPaths: "metis:workspaces:checkPaths",
   workspacesPickDir: "metis:workspaces:pickDir",
   workspacesBrowseDir: "metis:workspaces:browseDir",
   workspacesOpenPath: "metis:workspaces:openPath",
@@ -66,10 +68,18 @@ export const METIS_IPC_CHANNELS = {
   acpSessionCancel: "metis:acp:sessionCancel",
   acpSessionPermission: "metis:acp:sessionPermission",
   acpSessionClose: "metis:acp:sessionClose",
+  acpSessionArchive: "metis:acp:sessionArchive",
+  acpSessionRestore: "metis:acp:sessionRestore",
+  acpSessionDelete: "metis:acp:sessionDelete",
 
   workspaceDiff: "metis:workspace:diff",
   workspaceFiles: "metis:workspace:files",
   workspaceReadFile: "metis:workspace:readFile",
+  workspaceGit: "metis:workspace:git",
+  workspaceGitCheckout: "metis:workspace:gitCheckout",
+  workspaceGitWorktreeCreate: "metis:workspace:gitWorktreeCreate",
+  workspaceGitWorktrees: "metis:workspace:gitWorktrees",
+  workspaceGitWorktreeRemove: "metis:workspace:gitWorktreeRemove",
 
   terminalOpen: "metis:terminal:open",
   terminalList: "metis:terminal:list",
@@ -95,7 +105,12 @@ export type MetisIpcChannel = MetisIpcChannels[keyof MetisIpcChannels];
 
 export type IpcResult<T> =
   | { readonly ok: true; readonly data: T }
-  | { readonly ok: false; readonly error: string; readonly code?: string };
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly dirtyCount?: number;
+    };
 
 type RpcRes = Promise<IpcResult<unknown>>;
 
@@ -143,6 +158,84 @@ export interface ViewZoomPayload {
 export interface WorkspaceOpenPathResult {
   readonly path: string;
 }
+export interface WorkspaceDeleteResult {
+  readonly deleted: boolean;
+  readonly workspaceId: string;
+}
+export interface WorkspacePathCheckEntry {
+  readonly exists: boolean;
+  readonly isDirectory: boolean;
+  readonly isGitRepo: boolean;
+  readonly isWorktree: boolean;
+  readonly branch: string;
+}
+export interface WorkspacePathsCheckResult {
+  readonly results: Readonly<Record<string, WorkspacePathCheckEntry>>;
+}
+export type WorkspaceGitMergeState =
+  "merge" | "rebase" | "cherry-pick" | "revert";
+export interface WorkspaceGitBranchInfo {
+  readonly name: string;
+  readonly current: boolean;
+  readonly isRemote?: boolean;
+  readonly headSha?: string;
+}
+export interface WorkspaceGitStatusResult {
+  readonly cwd: string;
+  readonly pathExists: boolean;
+  readonly isGitRepo: boolean;
+  readonly repoRoot?: string;
+  readonly mainRepoRoot?: string;
+  readonly commonDir?: string;
+  readonly isWorktree: boolean;
+  readonly branch: string;
+  readonly detached: boolean;
+  readonly headSha?: string;
+  readonly mergeState?: WorkspaceGitMergeState | null;
+  readonly dirtyCount?: number;
+  readonly stagedCount?: number;
+  readonly unstagedCount?: number;
+  readonly untrackedCount?: number;
+  readonly ahead?: number;
+  readonly behind?: number;
+  readonly upstream?: string | null;
+  readonly branches?: readonly WorkspaceGitBranchInfo[];
+  readonly refreshedAt: number;
+}
+export interface WorkspaceGitWorktreeResult {
+  readonly ok: true;
+  readonly worktreePath: string;
+  readonly branch: string;
+  readonly baseRef: string;
+  readonly repoRoot: string;
+  readonly git: WorkspaceGitStatusResult;
+}
+export interface WorkspaceGitWorktreeEntry {
+  readonly path: string;
+  readonly branch: string;
+  readonly headSha?: string;
+  readonly detached: boolean;
+  readonly isMain: boolean;
+  readonly isManaged: boolean;
+  readonly pathExists: boolean;
+  readonly dirtyCount?: number;
+  readonly prunable?: boolean;
+}
+export interface WorkspaceGitWorktreesResult {
+  readonly repoRoot: string;
+  readonly managedRoot: string;
+  readonly worktrees: readonly WorkspaceGitWorktreeEntry[];
+  readonly refreshedAt: number;
+}
+export interface WorkspaceGitWorktreeRemoveResult {
+  readonly ok: boolean;
+  readonly removedPath: string;
+  readonly repoRoot?: string;
+  readonly branch?: string;
+  readonly branchDeleted?: boolean;
+  readonly branchDeleteError?: string;
+  readonly dirtyCount?: number;
+}
 export interface HostMutationResult {
   readonly config: DesktopPublicConfig;
   readonly snapshot: DesktopPublicSnapshot;
@@ -172,6 +265,49 @@ export interface WorkspaceCreateRequest extends NodeScopedRequest {
   readonly cwd?: string;
   readonly name?: string;
   readonly title?: string;
+}
+export interface WorkspaceDeleteRequest {
+  readonly nodeId?: string;
+  readonly workspaceId: string;
+}
+export interface WorkspacePathsCheckRequest {
+  readonly nodeId?: string;
+  readonly paths: readonly string[];
+}
+export interface WorkspaceGitStatusRequest {
+  readonly nodeId?: string;
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly mode?: "head" | "full";
+  readonly includeBranches?: boolean;
+}
+export interface WorkspaceGitCheckoutRequest {
+  readonly nodeId?: string;
+  readonly cwd: string;
+  readonly branch: string;
+  readonly create?: boolean;
+  readonly baseRef?: string;
+}
+export interface WorkspaceGitWorktreeCreateRequest {
+  readonly nodeId?: string;
+  readonly cwd: string;
+  readonly baseRef?: string;
+  readonly branchName?: string;
+  readonly existingBranch?: string;
+}
+export interface WorkspaceGitWorktreesRequest {
+  readonly nodeId?: string;
+  readonly cwd: string;
+  readonly includeStatus?: boolean;
+  readonly refresh?: boolean;
+}
+export interface WorkspaceGitWorktreeRemoveRequest {
+  readonly nodeId?: string;
+  readonly cwd?: string;
+  readonly worktreePath: string;
+  readonly force?: boolean;
+  readonly deleteBranch?: boolean;
+  readonly allowExternal?: boolean;
 }
 export interface WorkspacePickDirRequest extends NodeScopedRequest {
   readonly defaultPath?: string;
@@ -372,6 +508,37 @@ export interface AcpSessionPermissionRequest extends SessionScopedRequest {
   readonly optionId?: string;
   readonly cancel?: boolean;
 }
+export interface AcpSessionArchiveRequest {
+  readonly nodeId?: string;
+  readonly sessionId: string;
+  readonly force?: boolean;
+}
+export interface AcpSessionRestoreRequest {
+  readonly nodeId?: string;
+  readonly sessionId: string;
+}
+export interface AcpSessionDeleteRequest {
+  readonly nodeId?: string;
+  readonly sessionId: string;
+  readonly force?: boolean;
+}
+export interface AcpSessionArchiveResult {
+  readonly ok: boolean;
+  readonly session?: unknown;
+  readonly code?: string;
+  readonly error?: string;
+}
+export interface AcpSessionRestoreResult {
+  readonly ok: boolean;
+  readonly session?: unknown;
+  readonly code?: string;
+  readonly error?: string;
+}
+export interface AcpSessionDeleteResult {
+  readonly ok: boolean;
+  readonly code?: string;
+  readonly error?: string;
+}
 
 export interface MetisDesktopBridge {
   readonly platform: string;
@@ -384,6 +551,27 @@ export interface MetisDesktopBridge {
   readonly workspaces: {
     list(req: NodeScopedRequest): RpcRes;
     create(req: WorkspaceCreateRequest): RpcRes;
+    delete(
+      req: WorkspaceDeleteRequest,
+    ): Promise<IpcResult<WorkspaceDeleteResult>>;
+    checkPaths(
+      req: WorkspacePathsCheckRequest,
+    ): Promise<IpcResult<WorkspacePathsCheckResult>>;
+    gitStatus(
+      req: WorkspaceGitStatusRequest,
+    ): Promise<IpcResult<WorkspaceGitStatusResult>>;
+    gitCheckout(
+      req: WorkspaceGitCheckoutRequest,
+    ): Promise<IpcResult<WorkspaceGitStatusResult>>;
+    gitWorktreeCreate(
+      req: WorkspaceGitWorktreeCreateRequest,
+    ): Promise<IpcResult<WorkspaceGitWorktreeResult>>;
+    gitWorktrees(
+      req: WorkspaceGitWorktreesRequest,
+    ): Promise<IpcResult<WorkspaceGitWorktreesResult>>;
+    gitWorktreeRemove(
+      req: WorkspaceGitWorktreeRemoveRequest,
+    ): Promise<IpcResult<WorkspaceGitWorktreeRemoveResult>>;
     pickDir(req: WorkspacePickDirRequest): RpcRes;
     browseDir(req: WorkspaceBrowseDirRequest): RpcRes;
     openPath(localPath: string): Promise<IpcResult<WorkspaceOpenPathResult>>;
@@ -446,6 +634,15 @@ export interface MetisDesktopBridge {
     sessionCancel(req: SessionScopedRequest): RpcRes;
     sessionPermission(req: AcpSessionPermissionRequest): RpcRes;
     sessionClose(req: SessionScopedRequest): RpcRes;
+    sessionArchive(
+      req: AcpSessionArchiveRequest,
+    ): Promise<IpcResult<AcpSessionArchiveResult>>;
+    sessionRestore(
+      req: AcpSessionRestoreRequest,
+    ): Promise<IpcResult<AcpSessionRestoreResult>>;
+    sessionDelete(
+      req: AcpSessionDeleteRequest,
+    ): Promise<IpcResult<AcpSessionDeleteResult>>;
   };
   readonly workspace: {
     diff(req: WorkspaceDiffRequest): RpcRes;

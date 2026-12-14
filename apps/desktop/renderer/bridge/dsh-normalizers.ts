@@ -1,3 +1,11 @@
+import {
+  isLikelyManagedWorktreePath,
+  normalizeWorkspacePath,
+  pathBaseName,
+  resolveMainRepoRootFromGit,
+  sameWorkspacePath,
+  workspaceGitKey,
+} from "./path-utils";
 import type {
   DiffFileEntry,
   DiffHunk,
@@ -10,7 +18,9 @@ import type {
   SettingsNamespaceSchema,
   WorkspaceDiffResult,
   WorkspaceDiffScope,
+  WorkspaceEntry,
   WorkspaceFileNode,
+  WorkspaceGitStatus,
 } from "./types";
 
 export {
@@ -27,12 +37,7 @@ const str = (v: unknown): string | undefined =>
   typeof v === "string" && v.trim() ? v.trim() : undefined;
 const num = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) ? v : undefined;
-const pathBase = (p: string): string =>
-  p
-    .replace(/[/\\]+$/, "")
-    .split(/[/\\]/)
-    .filter(Boolean)
-    .pop() ?? p;
+const pathBase = (p: string): string => pathBaseName(p) || p;
 
 export const DEFAULT_SESSION_TITLE = "新会话";
 
@@ -129,6 +134,72 @@ export function normalizeWorkspaces(raw: unknown): NormalizedWorkspaceData {
   return { projects, entries, bySessionId, byPath, archivedIds, pinnedIds };
 }
 
+export function buildWorkspaceEntries(
+  wsData: NormalizedWorkspaceData,
+  prevEntries?: readonly WorkspaceEntry[],
+  isOnline = true,
+  gitContext?: {
+    readonly hostId: string;
+    readonly gitStatusByCwd: Readonly<Record<string, WorkspaceGitStatus>>;
+  },
+): WorkspaceEntry[] {
+  const prevById = new Map<string, WorkspaceEntry>();
+  const prevByCwd = new Map<string, WorkspaceEntry>();
+  if (prevEntries) {
+    for (const prev of prevEntries) {
+      prevById.set(prev.id, prev);
+      const norm = normalizeWorkspacePath(prev.cwd);
+      if (norm) prevByCwd.set(norm, prev);
+    }
+  }
+  return wsData.entries.map((entry) => {
+    const normPath = normalizeWorkspacePath(entry.path);
+    const prev =
+      prevById.get(entry.id) ?? (normPath ? prevByCwd.get(normPath) : undefined);
+    const cachedGit =
+      gitContext && entry.path
+        ? gitContext.gitStatusByCwd[workspaceGitKey(gitContext.hostId, entry.path)]
+        : undefined;
+    const isGitRepo = cachedGit?.isGitRepo ?? prev?.isGitRepo;
+    const isWorktree = cachedGit?.isWorktree ?? prev?.isWorktree;
+    const mainRepoRoot = isWorktree
+      ? resolveMainRepoRootFromGit(cachedGit, prev?.mainRepoRoot)
+      : (cachedGit?.mainRepoRoot ?? prev?.mainRepoRoot);
+    const isManagedWorktree =
+      prev?.isManagedWorktree ??
+      (isWorktree && isLikelyManagedWorktreePath(entry.path) ? true : undefined);
+    const pathExists = isOnline
+      ? (cachedGit?.pathExists ?? prev?.pathExists)
+      : undefined;
+    const branch =
+      cachedGit?.isGitRepo && cachedGit.branch
+        ? cachedGit.branch
+        : prev?.branch;
+    return {
+      id: entry.id,
+      project: entry.title,
+      cwd: entry.path,
+      ...(pathExists !== undefined ? { pathExists } : {}),
+      ...(isGitRepo !== undefined ? { isGitRepo } : {}),
+      ...(isWorktree !== undefined ? { isWorktree } : {}),
+      ...(mainRepoRoot ? { mainRepoRoot } : {}),
+      ...(isManagedWorktree !== undefined ? { isManagedWorktree } : {}),
+      ...(branch !== undefined ? { branch } : {}),
+    };
+  });
+}
+
+export function stripOfflineWorkspacePathStatus(
+  entries: readonly WorkspaceEntry[] | undefined,
+): readonly WorkspaceEntry[] | undefined {
+  if (!entries) return undefined;
+  return entries.map((entry) => {
+    if (entry.pathExists === undefined) return { ...entry };
+    const { pathExists: _drop, ...rest } = entry;
+    return rest;
+  });
+}
+
 export function normalizeSessions(
   raw: unknown,
   host: HostNode,
@@ -153,8 +224,61 @@ export function normalizeSessions(
         : {};
     const cwd = str(row.cwd) ?? str(proj.cwd) ?? "";
     const matchedWs =
-      ws.bySessionId.get(id) ?? (cwd ? ws.byPath.get(cwd) : undefined);
-    const project = matchedWs?.title ?? (cwd ? pathBase(cwd) : host.name);
+      ws.bySessionId.get(id) ??
+      (cwd
+        ? (ws.byPath.get(cwd) ??
+          ws.entries.find((e) => sameWorkspacePath(e.path, cwd)))
+        : undefined);
+    const effectiveCwd = cwd || matchedWs?.path || "";
+    const matchedHostWs = effectiveCwd
+      ? host.workspaceEntries?.find((e) => sameWorkspacePath(e.cwd, effectiveCwd))
+      : undefined;
+    const isWorktree =
+      row.isWorktree === true ||
+      proj.isWorktree === true ||
+      matchedHostWs?.isWorktree === true
+        ? true
+        : undefined;
+    const rawRepoRoot = str(row.repoRoot) ?? str(proj.repoRoot);
+    const rawMainRepoRoot = str(row.mainRepoRoot) ?? str(proj.mainRepoRoot);
+    const mainRepoRoot = isWorktree
+      ? resolveMainRepoRootFromGit(
+          {
+            cwd: effectiveCwd,
+            isWorktree: true,
+            repoRoot: rawRepoRoot,
+            mainRepoRoot: rawMainRepoRoot,
+          },
+          matchedHostWs?.mainRepoRoot,
+        )
+      : (rawMainRepoRoot ?? rawRepoRoot);
+    const repoRoot = isWorktree ? mainRepoRoot : rawRepoRoot;
+    const isManagedWorktree = isWorktree
+      ? matchedHostWs?.isManagedWorktree ||
+        isLikelyManagedWorktreePath(effectiveCwd) ||
+        undefined
+      : undefined;
+    const mainHostWs =
+      isWorktree && mainRepoRoot
+        ? (host.workspaceEntries?.find(
+            (e) => !e.isWorktree && sameWorkspacePath(e.cwd, mainRepoRoot),
+          ) ??
+          host.workspaceEntries?.find((e) =>
+            sameWorkspacePath(e.cwd, mainRepoRoot),
+          ))
+        : undefined;
+    const mainRawWs =
+      isWorktree && mainRepoRoot
+        ? ws.entries.find((e) => sameWorkspacePath(e.path, mainRepoRoot))
+        : undefined;
+    const project =
+      isWorktree && mainRepoRoot
+        ? (mainHostWs?.project ??
+          mainRawWs?.title ??
+          pathBaseName(mainRepoRoot) ??
+          matchedWs?.title ??
+          host.name)
+        : (matchedWs?.title ?? (effectiveCwd ? pathBase(effectiveCwd) : host.name));
     const title =
       str(row.title) ??
       str(proj.title) ??
@@ -173,6 +297,19 @@ export function normalizeSessions(
     const provider = str(row.provider) ?? str(modelObj?.provider);
     const model = str(row.model) ?? str(modelObj?.model);
     const effort = str(row.reasoningEffort) ?? str(modelObj?.reasoningEffort);
+    const updatedAtMs =
+      typeof row.updatedAt === "number" && Number.isFinite(row.updatedAt)
+        ? row.updatedAt
+        : typeof row.updatedAt === "string"
+          ? (() => {
+              const parsed = Date.parse(row.updatedAt);
+              return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+            })()
+          : undefined;
+    const cwdExists =
+      typeof matchedHostWs?.pathExists === "boolean"
+        ? matchedHostWs.pathExists
+        : undefined;
     out.push({
       id,
       title,
@@ -181,13 +318,20 @@ export function normalizeSessions(
       isRemote: !host.isLocal,
       project,
       workspaceId: matchedWs?.id,
-      cwd: cwd || matchedWs?.path || "",
+      cwd: effectiveCwd,
       branch,
+      ...(isWorktree !== undefined ? { isWorktree } : {}),
+      ...(isManagedWorktree !== undefined ? { isManagedWorktree } : {}),
+      ...(repoRoot ? { repoRoot } : {}),
+      ...(mainRepoRoot ? { mainRepoRoot } : {}),
+      ...(!isWorktree && branch ? { baselineBranch: branch } : {}),
       status: archived ? "archived" : running ? "running" : "idle",
       unread: false,
       pinned,
       archived,
       updatedLabel: formatRelativeTime(row.updatedAt),
+      ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+      ...(cwdExists !== undefined ? { cwdExists } : {}),
       parentSessionId: str(row.parentSessionId),
       provider,
       model,

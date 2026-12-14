@@ -1,6 +1,11 @@
 import { serializePromptWithAttachments } from "./context-serialization";
 import { DEFAULT_SESSION_TITLE, formatClockTime } from "./dsh-normalizers";
 import {
+  formatDisplayBranch,
+  validateWorktreeBranchName,
+  workspaceGitKey,
+} from "./electron-actions";
+import {
   acpDriverIdFromProvider,
   isAcpProvider,
   isAcpSessionId,
@@ -13,9 +18,21 @@ import {
 } from "./electron-ipc-types";
 import { markStepEnded } from "./electron-stream";
 import { formatUserError } from "./error-messages";
-import { nextSeqFor } from "./snapshot-utils";
+import {
+  isLikelyManagedWorktreePath,
+  pathBaseName,
+  sameWorkspacePath,
+} from "./path-utils";
+import {
+  nextSeqFor,
+  normalizeDraftGitConfig,
+  reconcileActiveSession,
+  upsertWorktreeCacheEntry,
+  type ReconcileActiveSessionResult,
+} from "./snapshot-utils";
 import type {
   DesktopSnapshot,
+  DraftGitConfig,
   MessageItem,
   PermissionMode,
   QueuedMessageItem,
@@ -51,15 +68,27 @@ export interface ElectronSessionActionDeps {
   readonly acpPoller?: AcpSessionPoller;
   readonly abortingSessions?: Map<string, number>;
   readonly optimisticRunningUntil?: Map<string, number>;
+  readonly onGitRefresh?: (
+    hostId: string,
+    cwd: string,
+    sessionId?: string,
+  ) => void;
+  readonly onWorktreeListRefresh?: (hostId: string, cwd: string) => void;
+  readonly onActiveSessionTransition?: (
+    result: ReconcileActiveSessionResult,
+  ) => void;
 }
 
 export type ElectronSessionActions = Pick<
   RendererBridge,
   | "createSession"
+  | "setDraftGitConfig"
   | "renameSession"
   | "toggleArchiveSession"
   | "archiveSession"
   | "restoreSession"
+  | "deleteSession"
+  | "undoArchiveSession"
   | "togglePinSession"
   | "reorderSessionInWorkspace"
   | "forkSession"
@@ -69,6 +98,14 @@ export type ElectronSessionActions = Pick<
   | "sendPrompt"
   | "sendMessage"
 >;
+
+type MutableSessionArchiveFields = {
+  archived: boolean;
+  status: SessionItem["status"];
+  archivedAtMs?: number;
+  cwdExists?: boolean;
+  updatedAtMs?: number;
+};
 
 function extractCreatedSessionId(data: unknown): string | undefined {
   if (typeof data !== "object" || data === null) return undefined;
@@ -149,14 +186,17 @@ export function createElectronSessionActions(
     acpPoller,
     abortingSessions,
     optimisticRunningUntil,
+    onGitRefresh,
+    onWorktreeListRefresh,
+    onActiveSessionTransition,
   } = deps;
   const materializingDrafts = new WeakSet<SessionItem>();
 
   const actions: ElectronSessionActions = {
-    async createSession(nodeId, workspaceId) {
+    async createSession(nodeId, workspaceId = "", initialDraftGit) {
       const host = state.hosts.find((h) => h.id === nodeId) ?? state.hosts[0];
       if (!host) return null;
-      const trimmed = workspaceId.trim();
+      const trimmed = (workspaceId ?? "").trim();
       const wsInfo = resolveWorkspaceInfo?.(host.id, trimmed);
       const resolvedWsId =
         wsInfo?.id ??
@@ -165,16 +205,25 @@ export function createElectronSessionActions(
         (s) =>
           s.hostId === host.id &&
           !s.archived &&
+          !s.isWorktree &&
           ((resolvedWsId && s.workspaceId === resolvedWsId) ||
             (trimmed && (s.project === trimmed || s.cwd === trimmed))),
       );
+      const wsEntry = host.workspaceEntries?.find(
+        (e) =>
+          (resolvedWsId && e.id === resolvedWsId) ||
+          (trimmed &&
+            (e.id === trimmed || e.project === trimmed || e.cwd === trimmed)),
+      );
       const cwd =
         wsInfo?.path ||
+        wsEntry?.cwd ||
         (trimmed && isFilesystemPath(trimmed) ? trimmed : "") ||
         peerSession?.cwd ||
         "";
       const project =
         wsInfo?.title ||
+        wsEntry?.project ||
         (trimmed
           ? isFilesystemPath(trimmed)
             ? pathBasename(trimmed)
@@ -183,7 +232,14 @@ export function createElectronSessionActions(
         peerSession?.project ||
         host.projects[0] ||
         host.name;
-      const branch = peerSession?.branch ?? "";
+      const cachedGit = cwd
+        ? state.gitStatusByCwd[workspaceGitKey(host.id, cwd)]
+        : undefined;
+      const branch =
+        (cachedGit ? formatDisplayBranch(cachedGit) : undefined) ||
+        wsEntry?.branch ||
+        peerSession?.branch ||
+        "";
       const activeMcp = (state.mcpServersByNode[host.id] ?? []).filter(
         (m) => m.status === "connected",
       ).length;
@@ -200,7 +256,12 @@ export function createElectronSessionActions(
             effort: prevDraft?.effort,
           }
         : resolveDefaultModelSelection(state, host.id);
-      const draftId = `draft:${host.id}:${resolvedWsId || project || "default"}`;
+      const draftId = `draft:${host.id}:${resolvedWsId || wsEntry?.id || project || "default"}`;
+      const mainRepoRoot =
+        cachedGit?.mainRepoRoot ??
+        wsEntry?.mainRepoRoot ??
+        (!cachedGit?.isWorktree ? cachedGit?.repoRoot : undefined);
+      const draftGit = normalizeDraftGitConfig(initialDraftGit);
 
       const draft: SessionItem = {
         id: draftId,
@@ -210,9 +271,19 @@ export function createElectronSessionActions(
         hostName: host.name,
         isRemote: !host.isLocal,
         project,
-        ...(resolvedWsId ? { workspaceId: resolvedWsId } : {}),
+        ...(resolvedWsId || wsEntry?.id
+          ? { workspaceId: resolvedWsId ?? wsEntry?.id }
+          : {}),
         cwd,
         branch,
+        ...(cachedGit?.isWorktree !== undefined
+          ? { isWorktree: cachedGit.isWorktree }
+          : wsEntry?.isWorktree !== undefined
+            ? { isWorktree: wsEntry.isWorktree }
+            : {}),
+        ...(cachedGit?.repoRoot ? { repoRoot: cachedGit.repoRoot } : {}),
+        ...(mainRepoRoot ? { mainRepoRoot } : {}),
+        draftGit,
         status: "idle",
         unread: false,
         pinned: false,
@@ -244,7 +315,28 @@ export function createElectronSessionActions(
       state.activeSessionId = null;
       state.messagesBySession[draftId] = [];
       emit();
+      if (cwd) onGitRefresh?.(host.id, cwd);
+      if (
+        draftGit.mode === "existing-worktree" &&
+        draftGit.worktreePath &&
+        !sameWorkspacePath(draftGit.worktreePath, cwd)
+      ) {
+        onGitRefresh?.(host.id, draftGit.worktreePath);
+      }
       return structuredClone(draft);
+    },
+    setDraftGitConfig(config) {
+      if (!state.draftSession) return;
+      const next = normalizeDraftGitConfig(config);
+      (state.draftSession as { draftGit?: DraftGitConfig }).draftGit = next;
+      emit();
+      if (
+        next.mode === "existing-worktree" &&
+        next.worktreePath &&
+        !sameWorkspacePath(next.worktreePath, state.draftSession.cwd)
+      ) {
+        onGitRefresh?.(state.draftSession.hostId, next.worktreePath);
+      }
     },
     async renameSession(sessionId, title) {
       const nodeId = nodeIdFor(sessionId);
@@ -271,6 +363,92 @@ export function createElectronSessionActions(
     async archiveSession(sessionId, opts) {
       const nodeId = nodeIdFor(sessionId);
       if (!nodeId) return { ok: false };
+      if (isAcpSessionId(sessionId)) {
+        const target = state.sessions.find((s) => s.id === sessionId);
+        const busy = Boolean(
+          target &&
+            (target.status === "running" ||
+              target.status === "approval" ||
+              target.status === "question"),
+        );
+        if (busy && !opts?.force) {
+          return { ok: false, requiresConfirm: true };
+        }
+        acpPoller?.stopPolling(sessionId);
+        const archiveRes = await safeInvoke(() =>
+          api.acp?.sessionArchive?.({
+            nodeId: target?.hostId ?? nodeId,
+            sessionId,
+            ...(opts?.force ? { force: true } : {}),
+          }),
+        );
+        if (!archiveRes?.ok || (archiveRes.data && archiveRes.data.ok === false)) {
+          const errCode = archiveRes?.code ?? archiveRes?.data?.code;
+          if (!opts?.force && errCode === "SESSION_BUSY") {
+            return { ok: false, requiresConfirm: true };
+          }
+          recordError(archiveRes, "归档外部引擎会话失败");
+          return { ok: false };
+        }
+        const resSession =
+          archiveRes.data &&
+          typeof archiveRes.data === "object" &&
+          "session" in archiveRes.data &&
+          typeof archiveRes.data.session === "object" &&
+          archiveRes.data.session !== null
+            ? (archiveRes.data.session as Record<string, unknown>)
+            : undefined;
+        const archivedAtMs =
+          typeof resSession?.archivedAtMs === "number" &&
+          Number.isFinite(resSession.archivedAtMs)
+            ? resSession.archivedAtMs
+            : Date.now();
+        const prevActiveId = state.activeSessionId;
+        const prevSessions = [...state.sessions];
+        if (target) {
+          const mutable = target as MutableSessionArchiveFields;
+          mutable.archived = true;
+          mutable.status = "archived";
+          mutable.archivedAtMs = archivedAtMs;
+        }
+        delete state.pendingApprovalsBySession[sessionId];
+        delete state.pendingQuestionsBySession[sessionId];
+        if (state.queuedMessagesBySession) {
+          delete state.queuedMessagesBySession[sessionId];
+        }
+        const undoId = `undo-${Date.now()}`;
+        if (target) {
+          state.lastUndoArchive = {
+            undoId,
+            sessionId,
+            title: target.title,
+            wasActive: prevActiveId === sessionId,
+            previousActiveSessionId: prevActiveId,
+          };
+        }
+        const transition = reconcileActiveSession(state, {
+          affectedSessionIds: new Set([sessionId]),
+          prevSessions,
+        });
+        if (transition.changed && transition.nextActiveSession) {
+          transition.nextActiveSession.unread = false;
+        }
+        emit();
+        if (transition.changed) {
+          if (onActiveSessionTransition) {
+            onActiveSessionTransition(transition);
+          } else {
+            const next = transition.nextActiveSession;
+            if (next) {
+              void followActive(next.hostId, next.id);
+              if (next.hostId && next.cwd) {
+                onGitRefresh?.(next.hostId, next.cwd, next.id);
+              }
+            }
+          }
+        }
+        return { ok: true, undoId };
+      }
       const res = await safeInvoke(() =>
         api.sessions?.archive({ nodeId, sessionId, stopActivity: opts?.force }),
       );
@@ -285,37 +463,266 @@ export function createElectronSessionActions(
         recordError(res, "归档会话失败");
         return { ok: false };
       }
+      const prevActiveId = state.activeSessionId;
+      const prevSessions = [...state.sessions];
       const target = state.sessions.find((s) => s.id === sessionId);
       if (target) {
-        target.archived = true;
-        target.status = "archived";
+        const mutable = target as MutableSessionArchiveFields;
+        mutable.archived = true;
+        mutable.status = "archived";
+        mutable.archivedAtMs = Date.now();
       }
       delete state.pendingApprovalsBySession[sessionId];
       delete state.pendingQuestionsBySession[sessionId];
+      if (state.queuedMessagesBySession) {
+        delete state.queuedMessagesBySession[sessionId];
+      }
       const undoId = `undo-${Date.now()}`;
-      if (target)
-        state.lastUndoArchive = { undoId, sessionId, title: target.title };
+      if (target) {
+        state.lastUndoArchive = {
+          undoId,
+          sessionId,
+          title: target.title,
+          wasActive: prevActiveId === sessionId,
+          previousActiveSessionId: prevActiveId,
+        };
+      }
+      const transition = reconcileActiveSession(state, {
+        affectedSessionIds: new Set([sessionId]),
+        prevSessions,
+      });
+      if (transition.changed && transition.nextActiveSession) {
+        transition.nextActiveSession.unread = false;
+      }
       emit();
+      if (transition.changed) {
+        if (onActiveSessionTransition) {
+          onActiveSessionTransition(transition);
+        } else {
+          if (transition.previousActiveId) {
+            if (isAcpSessionId(transition.previousActiveId)) {
+              acpPoller?.stopPolling(transition.previousActiveId);
+            } else {
+              void safeInvoke(() =>
+                api.sessions?.unfollow?.({
+                  nodeId:
+                    transition.previousActiveSession?.hostId ?? nodeId,
+                  sessionId: transition.previousActiveId!,
+                }),
+              );
+            }
+          }
+          const next = transition.nextActiveSession;
+          if (next) {
+            void followActive(next.hostId, next.id);
+            if (next.hostId && next.cwd) {
+              onGitRefresh?.(next.hostId, next.cwd, next.id);
+            }
+          }
+        }
+      }
       return { ok: true, undoId };
     },
     async restoreSession(sessionId) {
       const nodeId = nodeIdFor(sessionId);
-      if (!nodeId) return;
+      if (!nodeId) {
+        return {
+          ok: false,
+          code: "SESSION_NOT_FOUND",
+          error: "未找到对应会话或主机节点",
+        };
+      }
+      const target = state.sessions.find((s) => s.id === sessionId);
+      if (isAcpSessionId(sessionId)) {
+        const res = await safeInvoke(() =>
+          api.acp?.sessionRestore?.({
+            nodeId: target?.hostId ?? nodeId,
+            sessionId,
+          }),
+        );
+        if (!res?.ok || (res.data && res.data.ok === false)) {
+          const code = res?.code ?? res?.data?.code;
+          const rawErr = res?.error ?? res?.data?.error;
+          if (code === "CWD_MISSING") {
+            if (target) {
+              (target as MutableSessionArchiveFields).cwdExists = false;
+              emit();
+            }
+            const errMsg = rawErr || "原目录或 Worktree 已不存在，无法恢复";
+            return { ok: false, code: "CWD_MISSING", error: errMsg };
+          }
+          recordError(res, "恢复外部引擎会话失败");
+          return {
+            ok: false,
+            ...(code ? { code } : {}),
+            error: rawErr ? formatUserError(rawErr) : "恢复外部引擎会话失败",
+          };
+        }
+        const matchingUndo =
+          state.lastUndoArchive?.sessionId === sessionId
+            ? state.lastUndoArchive
+            : null;
+        const shouldActivate =
+          Boolean(matchingUndo?.wasActive) ||
+          (state.activeSessionId === null && !state.draftSession);
+        if (target) {
+          const mutable = target as MutableSessionArchiveFields;
+          mutable.archived = false;
+          mutable.status = "idle";
+          mutable.archivedAtMs = undefined;
+          mutable.cwdExists = true;
+          mutable.updatedAtMs = Date.now();
+        }
+        if (state.lastUndoArchive?.sessionId === sessionId)
+          state.lastUndoArchive = null;
+        if (target && shouldActivate) {
+          if (state.draftSession) {
+            delete state.messagesBySession[state.draftSession.id];
+            state.draftSession = null;
+          }
+          state.activeSessionId = sessionId;
+          target.unread = false;
+          emit();
+          await followActive(target.hostId, sessionId);
+          if (target.hostId && target.cwd) {
+            onGitRefresh?.(target.hostId, target.cwd, sessionId);
+          }
+          return { ok: true };
+        }
+        emit();
+        return { ok: true };
+      }
       const res = await safeInvoke(() =>
         api.sessions?.restore({ nodeId, sessionId }),
       );
       if (!res?.ok) {
         recordError(res, "恢复会话失败");
-        return;
+        return {
+          ok: false,
+          ...(res?.code ? { code: res.code } : {}),
+          error: res?.error ? formatUserError(res.error) : "恢复会话失败",
+        };
       }
-      const target = state.sessions.find((s) => s.id === sessionId);
+      const matchingUndo =
+        state.lastUndoArchive?.sessionId === sessionId
+          ? state.lastUndoArchive
+          : null;
+      const shouldActivate =
+        Boolean(matchingUndo?.wasActive) ||
+        (state.activeSessionId === null && !state.draftSession);
       if (target) {
-        target.archived = false;
-        target.status = "idle";
+        const mutable = target as MutableSessionArchiveFields;
+        mutable.archived = false;
+        mutable.status = "idle";
+        mutable.archivedAtMs = undefined;
       }
       if (state.lastUndoArchive?.sessionId === sessionId)
         state.lastUndoArchive = null;
+      if (target && shouldActivate) {
+        if (state.draftSession) {
+          delete state.messagesBySession[state.draftSession.id];
+          state.draftSession = null;
+        }
+        state.activeSessionId = sessionId;
+        target.unread = false;
+        emit();
+        await followActive(target.hostId, sessionId);
+        if (target.hostId && target.cwd) {
+          onGitRefresh?.(target.hostId, target.cwd, sessionId);
+        }
+        return { ok: true };
+      }
       emit();
+      return { ok: true };
+    },
+    async deleteSession(sessionId, opts) {
+      if (!isAcpSessionId(sessionId)) {
+        return {
+          ok: false,
+          code: "UNSUPPORTED",
+          error: "原生会话暂不支持永久删除，请保留在已归档中",
+        };
+      }
+      const nodeId = nodeIdFor(sessionId);
+      if (!nodeId) {
+        return {
+          ok: false,
+          code: "SESSION_NOT_FOUND",
+          error: "未找到对应会话或主机节点",
+        };
+      }
+      const target = state.sessions.find((s) => s.id === sessionId);
+      const busy = Boolean(
+        target &&
+          (target.status === "running" ||
+            target.status === "approval" ||
+            target.status === "question"),
+      );
+      if (busy && !opts?.force) {
+        return {
+          ok: false,
+          code: "SESSION_BUSY",
+          error: "会话正在运行，请先停止或确认强制删除",
+        };
+      }
+      acpPoller?.stopPolling(sessionId);
+      const res = await safeInvoke(() =>
+        api.acp?.sessionDelete?.({
+          nodeId: target?.hostId ?? nodeId,
+          sessionId,
+          ...(opts?.force ? { force: true } : {}),
+        }),
+      );
+      if (!res?.ok || (res.data && res.data.ok === false)) {
+        const code = res?.code ?? res?.data?.code;
+        const rawErr = res?.error ?? res?.data?.error;
+        if (code !== "SESSION_BUSY") {
+          recordError(res, "永久删除外部引擎会话失败");
+        }
+        return {
+          ok: false,
+          ...(code ? { code } : {}),
+          error: rawErr ? formatUserError(rawErr) : "永久删除外部引擎会话失败",
+        };
+      }
+      const prevSessions = [...state.sessions];
+      state.sessions = state.sessions.filter((s) => s.id !== sessionId);
+      delete state.messagesBySession[sessionId];
+      delete state.pendingApprovalsBySession[sessionId];
+      delete state.pendingQuestionsBySession[sessionId];
+      if (state.queuedMessagesBySession) {
+        delete state.queuedMessagesBySession[sessionId];
+      }
+      if (state.lastUndoArchive?.sessionId === sessionId) {
+        state.lastUndoArchive = null;
+      }
+      const transition = reconcileActiveSession(state, {
+        affectedSessionIds: new Set([sessionId]),
+        prevSessions,
+      });
+      if (transition.changed && transition.nextActiveSession) {
+        transition.nextActiveSession.unread = false;
+      }
+      emit();
+      if (transition.changed) {
+        if (onActiveSessionTransition) {
+          onActiveSessionTransition(transition);
+        } else {
+          const next = transition.nextActiveSession;
+          if (next) {
+            void followActive(next.hostId, next.id);
+            if (next.hostId && next.cwd) {
+              onGitRefresh?.(next.hostId, next.cwd, next.id);
+            }
+          }
+        }
+      }
+      return { ok: true };
+    },
+    async undoArchiveSession() {
+      const sid = state.lastUndoArchive?.sessionId;
+      if (!sid) return;
+      await actions.restoreSession(sid);
     },
     async togglePinSession(sessionId) {
       const target = state.sessions.find((s) => s.id === sessionId);
@@ -517,6 +924,14 @@ export function createElectronSessionActions(
         state.draftSession?.id === sessionId ? state.draftSession : null;
       if (draft && materializingDrafts.has(draft)) return;
 
+      const session = draft ?? state.sessions.find((s) => s.id === sessionId);
+      if (!draft && session?.archived) {
+        const error = "该会话已归档，请先恢复后再发送消息";
+        state.lastError = error;
+        emit();
+        return { ok: false, error };
+      }
+
       const nodeId = draft?.hostId ?? nodeIdFor(sessionId);
       if (!nodeId) {
         recordError(undefined, "无法确定目标宿主节点");
@@ -526,7 +941,6 @@ export function createElectronSessionActions(
       const configuredCount = (catalog ?? []).filter(
         (m) => m.configured,
       ).length;
-      const session = draft ?? state.sessions.find((s) => s.id === sessionId);
       if (
         configuredCount === 0 &&
         (catalog !== undefined || !(session?.provider && session?.model))
@@ -582,6 +996,135 @@ export function createElectronSessionActions(
         };
 
         try {
+          let worktreeResult:
+            | {
+                readonly worktreePath: string;
+                readonly branch: string;
+                readonly repoRoot: string;
+                readonly isManagedWorktree: boolean;
+                readonly createdNew: boolean;
+              }
+            | undefined;
+
+          if (draft.draftGit?.mode === "existing-worktree") {
+            const targetCwd = draft.draftGit.worktreePath?.trim() ?? "";
+            if (!targetCwd) {
+              rollbackDraft();
+              const error = "请选择有效的 Worktree";
+              state.lastError = error;
+              emit();
+              return { ok: false, error };
+            }
+            const draftGitStatus = draft.cwd.trim()
+              ? state.gitStatusByCwd[workspaceGitKey(nodeId, draft.cwd.trim())]
+              : undefined;
+            const targetGitStatus =
+              state.gitStatusByCwd[workspaceGitKey(nodeId, targetCwd)];
+            const mainRepoRoot =
+              draft.mainRepoRoot?.trim() ||
+              draftGitStatus?.mainRepoRoot?.trim() ||
+              draft.repoRoot?.trim() ||
+              targetGitStatus?.mainRepoRoot?.trim() ||
+              draft.cwd.trim();
+            const cachedBucket = mainRepoRoot
+              ? state.worktreesByRepo[workspaceGitKey(nodeId, mainRepoRoot)]
+              : undefined;
+            const cachedWtEntry = cachedBucket?.worktrees.find((w) =>
+              sameWorkspacePath(w.path, targetCwd),
+            );
+            const wtBranch =
+              draft.draftGit.worktreeBranch?.trim() ||
+              targetGitStatus?.branch?.trim() ||
+              cachedWtEntry?.branch?.trim() ||
+              "";
+            const isManagedWorktree =
+              draft.draftGit.isManagedWorktree ??
+              cachedWtEntry?.isManaged ??
+              isLikelyManagedWorktreePath(targetCwd, cachedBucket?.managedRoot);
+            worktreeResult = {
+              worktreePath: targetCwd,
+              branch: wtBranch,
+              repoRoot: mainRepoRoot,
+              isManagedWorktree,
+              createdNew: false,
+            };
+          } else if (draft.draftGit?.mode === "worktree" && draft.cwd.trim()) {
+            const customBranchName = draft.draftGit?.branchName?.trim();
+            if (customBranchName) {
+              const branchErr = validateWorktreeBranchName(customBranchName);
+              if (branchErr) {
+                rollbackDraft();
+                recordError(undefined, branchErr);
+                return;
+              }
+            }
+            if (!api.workspaces?.gitWorktreeCreate) {
+              rollbackDraft();
+              recordError(
+                undefined,
+                "当前宿主暂不支持创建 Git Worktree，已取消发送",
+              );
+              return;
+            }
+            const baseRef = draft.draftGit?.baseBranch?.trim();
+            const wtRes = await safeInvoke(() =>
+              api.workspaces?.gitWorktreeCreate?.({
+                nodeId,
+                cwd: draft.cwd.trim(),
+                ...(baseRef ? { baseRef } : {}),
+                ...(customBranchName ? { branchName: customBranchName } : {}),
+              }),
+            );
+            const wtPath = wtRes?.ok ? wtRes.data?.worktreePath?.trim() : "";
+            if (!wtRes?.ok || !wtRes.data?.ok || !wtPath) {
+              rollbackDraft();
+              recordError(
+                wtRes,
+                "创建 Git Worktree 失败，已取消发送以避免在主仓库中执行",
+              );
+              return;
+            }
+            const wtBranch = wtRes.data.branch?.trim() || draft.branch;
+            const wtRepoRoot =
+              wtRes.data.git?.mainRepoRoot?.trim() ||
+              wtRes.data.repoRoot?.trim() ||
+              draft.mainRepoRoot?.trim() ||
+              draft.repoRoot?.trim() ||
+              draft.cwd.trim();
+            if (wtRes.data.git) {
+              state.gitStatusByCwd[workspaceGitKey(nodeId, wtPath)] = {
+                ...wtRes.data.git,
+                isWorktree: true,
+                mainRepoRoot:
+                  wtRes.data.git.mainRepoRoot?.trim() || wtRepoRoot,
+              };
+            }
+            upsertWorktreeCacheEntry(state, nodeId, {
+              repoRoot: wtRepoRoot,
+              entry: {
+                path: wtPath,
+                branch: wtBranch,
+                ...(wtRes.data.git?.headSha
+                  ? { headSha: wtRes.data.git.headSha }
+                  : {}),
+                detached: wtRes.data.git?.detached ?? false,
+                isMain: false,
+                isManaged: true,
+                pathExists: true,
+                dirtyCount: wtRes.data.git?.dirtyCount ?? 0,
+                prunable: false,
+              },
+            });
+            onWorktreeListRefresh?.(nodeId, wtRepoRoot);
+            worktreeResult = {
+              worktreePath: wtPath,
+              branch: wtBranch,
+              repoRoot: wtRepoRoot,
+              isManagedWorktree: true,
+              createdNew: true,
+            };
+          }
+
           const targetProvider =
             draft.provider ??
             (isAcpProvider(state.activeProvider)
@@ -589,7 +1132,8 @@ export function createElectronSessionActions(
               : undefined);
           if (isAcpProvider(targetProvider)) {
             const driverId = acpDriverIdFromProvider(targetProvider!);
-            const cwd = draft.cwd?.trim() || "/";
+            const cwd =
+              worktreeResult?.worktreePath ?? (draft.cwd?.trim() || "/");
             const created = await safeInvoke(() =>
               api.acp?.sessionCreate({ nodeId, driverId, cwd }),
             );
@@ -640,6 +1184,8 @@ export function createElectronSessionActions(
             const {
               isDraft: _dropDraft,
               draftPrefill: _dropPrefill,
+              draftGit: _dropDraftGit,
+              workspaceId: prevWorkspaceId,
               ...rest
             } = draft;
             const optimisticTitle = buildOptimisticSessionTitle(content);
@@ -648,12 +1194,56 @@ export function createElectronSessionActions(
               optimisticTitle
                 ? optimisticTitle
                 : rest.title;
+            const effectiveBranch = worktreeResult
+              ? worktreeResult.branch
+              : rest.branch;
+            const wtHost = state.hosts.find((h) => h.id === nodeId);
+            const wtMainWs = worktreeResult
+              ? (wtHost?.workspaceEntries?.find(
+                  (e) =>
+                    !e.isWorktree &&
+                    sameWorkspacePath(e.cwd, worktreeResult.repoRoot),
+                ) ??
+                wtHost?.workspaceEntries?.find((e) =>
+                  sameWorkspacePath(e.cwd, worktreeResult.repoRoot),
+                ))
+              : undefined;
+            const effectiveProject = worktreeResult
+              ? wtMainWs?.project ||
+                rest.project ||
+                pathBaseName(worktreeResult.repoRoot)
+              : rest.project;
             const realSession: SessionItem = {
               ...rest,
+              project: effectiveProject,
+              ...(worktreeResult
+                ? {
+                    cwd: worktreeResult.worktreePath,
+                    branch: effectiveBranch,
+                    isWorktree: true,
+                    isManagedWorktree: worktreeResult.isManagedWorktree,
+                    ...(effectiveBranch
+                      ? { baselineBranch: effectiveBranch }
+                      : {}),
+                    repoRoot: worktreeResult.repoRoot,
+                    mainRepoRoot: worktreeResult.repoRoot,
+                    telemetry: { ...rest.telemetry, branch: effectiveBranch },
+                  }
+                : {
+                    ...(prevWorkspaceId
+                      ? { workspaceId: prevWorkspaceId }
+                      : {}),
+                    ...(!rest.isWorktree && effectiveBranch
+                      ? { baselineBranch: effectiveBranch }
+                      : {}),
+                  }),
               id: newAcpId,
               title: initialTitle,
               provider: targetProvider,
+              engineLabel: driverId,
+              cwdExists: true,
               updatedLabel: "刚刚",
+              updatedAtMs: Date.now(),
               status: "running",
             };
             const existingIdx = state.sessions.findIndex(
@@ -676,6 +1266,9 @@ export function createElectronSessionActions(
               state.activeSessionId = newAcpId;
             }
             emit();
+            if (worktreeResult && !worktreeResult.createdNew) {
+              onGitRefresh?.(nodeId, worktreeResult.worktreePath, newAcpId);
+            }
 
             const promptRes = await safeInvoke(() =>
               api.acp?.sessionPrompt({
@@ -707,14 +1300,17 @@ export function createElectronSessionActions(
             return;
           }
 
-          const resolvedWsId =
-            draft.workspaceId ??
-            resolveWorkspaceId(nodeId, draft.project || draft.cwd);
-          const createReq = resolvedWsId
-            ? { nodeId, workspaceId: resolvedWsId }
-            : draft.cwd && isFilesystemPath(draft.cwd)
-              ? { nodeId, cwd: draft.cwd }
-              : { nodeId };
+          const resolvedWsId = worktreeResult
+            ? undefined
+            : (draft.workspaceId ??
+              resolveWorkspaceId(nodeId, draft.project || draft.cwd));
+          const createReq = worktreeResult
+            ? { nodeId, cwd: worktreeResult.worktreePath }
+            : resolvedWsId
+              ? { nodeId, workspaceId: resolvedWsId }
+              : draft.cwd && isFilesystemPath(draft.cwd)
+                ? { nodeId, cwd: draft.cwd }
+                : { nodeId };
           const createdRes = await safeInvoke(() =>
             api.sessions?.create(createReq),
           );
@@ -756,6 +1352,8 @@ export function createElectronSessionActions(
           const {
             isDraft: _dropDraft,
             draftPrefill: _dropPrefill,
+            draftGit: _dropDraftGit,
+            workspaceId: prevWorkspaceId,
             ...rest
           } = draft;
           const optimisticTitle = sendRes?.ok
@@ -766,11 +1364,52 @@ export function createElectronSessionActions(
             optimisticTitle
               ? optimisticTitle
               : rest.title;
+          const effectiveBranch = worktreeResult
+            ? worktreeResult.branch
+            : rest.branch;
+          const wtHost = state.hosts.find((h) => h.id === nodeId);
+          const wtMainWs = worktreeResult
+            ? (wtHost?.workspaceEntries?.find(
+                (e) =>
+                  !e.isWorktree &&
+                  sameWorkspacePath(e.cwd, worktreeResult.repoRoot),
+              ) ??
+              wtHost?.workspaceEntries?.find((e) =>
+                sameWorkspacePath(e.cwd, worktreeResult.repoRoot),
+              ))
+            : undefined;
+          const effectiveProject = worktreeResult
+            ? wtMainWs?.project ||
+              rest.project ||
+              pathBaseName(worktreeResult.repoRoot)
+            : rest.project;
           const realSession: SessionItem = {
             ...rest,
+            project: effectiveProject,
+            ...(worktreeResult
+              ? {
+                  cwd: worktreeResult.worktreePath,
+                  branch: effectiveBranch,
+                  isWorktree: true,
+                  isManagedWorktree: worktreeResult.isManagedWorktree,
+                  ...(effectiveBranch
+                    ? { baselineBranch: effectiveBranch }
+                    : {}),
+                  repoRoot: worktreeResult.repoRoot,
+                  mainRepoRoot: worktreeResult.repoRoot,
+                  telemetry: { ...rest.telemetry, branch: effectiveBranch },
+                }
+              : {
+                  ...(prevWorkspaceId ? { workspaceId: prevWorkspaceId } : {}),
+                  ...(!rest.isWorktree && effectiveBranch
+                    ? { baselineBranch: effectiveBranch }
+                    : {}),
+                }),
             id: realSessionId,
             title: initialTitle,
+            cwdExists: true,
             updatedLabel: "刚刚",
+            updatedAtMs: Date.now(),
             status: sendRes?.ok ? "running" : "idle",
             ...(!sendRes?.ok ? { draftPrefill: content } : {}),
           };
@@ -806,6 +1445,9 @@ export function createElectronSessionActions(
             state.activeSessionId = realSessionId;
           }
           emit();
+          if (worktreeResult && !worktreeResult.createdNew) {
+            onGitRefresh?.(nodeId, worktreeResult.worktreePath, realSessionId);
+          }
           if (wasActiveDraft) void followActive(nodeId, realSessionId);
           void hydrateAndSync(nodeId);
           return;

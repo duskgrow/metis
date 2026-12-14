@@ -1,4 +1,5 @@
 import {
+  buildWorkspaceEntries,
   DEFAULT_SESSION_TITLE,
   extractCredentialRefs,
   normalizeConfigurableProviders,
@@ -20,7 +21,19 @@ import {
   type ElectronPublicConfig,
 } from "./electron-ipc-types";
 import { formatUserError } from "./error-messages";
-import type { DesktopSnapshot, ExternalEngineInfo, SessionItem } from "./types";
+import {
+  isLikelyManagedWorktreePath,
+  pathBaseName,
+  resolveMainRepoRootFromGit,
+  sameWorkspacePath,
+  workspaceGitKey,
+} from "./path-utils";
+import type {
+  DesktopSnapshot,
+  ExternalEngineInfo,
+  SessionItem,
+  WorkspaceEntry,
+} from "./types";
 
 export interface HydrateNodeOptions {
   readonly abortingSessions?: Map<string, number>;
@@ -58,6 +71,8 @@ export function buildInitialLiveSnapshot(): DesktopSnapshot {
     directNodes: [],
     settingsByNode: {},
     terminals: [],
+    gitStatusByCwd: {},
+    worktreesByRepo: {},
     lastUndoArchive: null,
   };
 }
@@ -121,9 +136,106 @@ function mergeNodeSessions(
   opts?: HydrateNodeOptions,
 ): SessionItem[] {
   const now = opts?.now ? opts.now() : Date.now();
+  const host = state.hosts.find((h) => h.id === nodeId);
   const prevMap = new Map(
     existing.filter((s) => s.hostId === nodeId).map((s) => [s.id, s]),
   );
+
+  const resolveWorktreeFields = (
+    s: SessionItem,
+    prev: SessionItem | undefined,
+  ): {
+    readonly project: string;
+    readonly isWorktree?: boolean;
+    readonly isManagedWorktree?: boolean;
+    readonly repoRoot?: string;
+    readonly mainRepoRoot?: string;
+    readonly effectiveBranch: string;
+    readonly cwdExists?: boolean;
+  } => {
+    const cachedGit = s.cwd
+      ? state.gitStatusByCwd[workspaceGitKey(nodeId, s.cwd)]
+      : undefined;
+    const wsEntry = s.cwd
+      ? host?.workspaceEntries?.find((e) => sameWorkspacePath(e.cwd, s.cwd))
+      : undefined;
+    const cwdExists =
+      s.cwdExists ??
+      cachedGit?.pathExists ??
+      wsEntry?.pathExists ??
+      prev?.cwdExists;
+    const isWorktree =
+      s.isWorktree ??
+      cachedGit?.isWorktree ??
+      wsEntry?.isWorktree ??
+      prev?.isWorktree;
+    const prevMainRoot =
+      prev?.mainRepoRoot ??
+      (prev?.repoRoot && !sameWorkspacePath(prev.repoRoot, s.cwd)
+        ? prev.repoRoot
+        : undefined);
+    const mainRepoRoot = isWorktree
+      ? resolveMainRepoRootFromGit(
+          {
+            cwd: s.cwd,
+            isWorktree: true,
+            repoRoot: s.repoRoot,
+            mainRepoRoot: s.mainRepoRoot,
+          },
+          resolveMainRepoRootFromGit(
+            cachedGit,
+            wsEntry?.mainRepoRoot ?? prevMainRoot,
+          ),
+        )
+      : (s.mainRepoRoot ??
+        cachedGit?.mainRepoRoot ??
+        s.repoRoot ??
+        cachedGit?.repoRoot ??
+        prev?.mainRepoRoot ??
+        prev?.repoRoot);
+    const repoRoot = isWorktree
+      ? mainRepoRoot
+      : (s.repoRoot ?? cachedGit?.repoRoot ?? prev?.repoRoot);
+    const isManagedWorktree =
+      s.isManagedWorktree ??
+      wsEntry?.isManagedWorktree ??
+      prev?.isManagedWorktree ??
+      (isWorktree && isLikelyManagedWorktreePath(s.cwd) ? true : undefined);
+
+    let project = s.project;
+    if (isWorktree) {
+      if (mainRepoRoot) {
+        const mainWs =
+          host?.workspaceEntries?.find(
+            (e) => !e.isWorktree && sameWorkspacePath(e.cwd, mainRepoRoot),
+          ) ??
+          host?.workspaceEntries?.find((e) =>
+            sameWorkspacePath(e.cwd, mainRepoRoot),
+          );
+        project =
+          mainWs?.project ||
+          pathBaseName(mainRepoRoot) ||
+          prev?.project ||
+          s.project;
+      } else if (prev?.project && prev.project !== pathBaseName(s.cwd)) {
+        project = prev.project;
+      }
+    }
+
+    const effectiveBranch =
+      s.branch || (cachedGit?.isGitRepo ? cachedGit.branch : "") || prev?.branch || "";
+
+    return {
+      project,
+      isWorktree,
+      isManagedWorktree,
+      repoRoot,
+      mainRepoRoot,
+      effectiveBranch,
+      cwdExists,
+    };
+  };
+
   const mergedIncoming = incoming.map((s) => {
     const prev = prevMap.get(s.id);
     const aborting = hasActiveWindow(opts?.abortingSessions, s.id, now);
@@ -132,10 +244,32 @@ function mergeNodeSessions(
       s.id,
       now,
     );
+    const wt = resolveWorktreeFields(s, prev);
+
     if (!prev) {
-      if (aborting && s.status === "running")
-        return { ...s, status: "idle" as const };
-      return s;
+      const nextStatus =
+        aborting && s.status === "running" ? ("idle" as const) : s.status;
+      const baselineBranch =
+        s.baselineBranch ??
+        (!wt.isWorktree && wt.effectiveBranch ? wt.effectiveBranch : undefined);
+      return {
+        ...s,
+        project: wt.project,
+        status: nextStatus,
+        branch: wt.effectiveBranch,
+        ...(wt.isWorktree !== undefined ? { isWorktree: wt.isWorktree } : {}),
+        ...(wt.isManagedWorktree !== undefined
+          ? { isManagedWorktree: wt.isManagedWorktree }
+          : {}),
+        ...(wt.repoRoot ? { repoRoot: wt.repoRoot } : {}),
+        ...(wt.mainRepoRoot ? { mainRepoRoot: wt.mainRepoRoot } : {}),
+        ...(baselineBranch ? { baselineBranch } : {}),
+        ...(wt.cwdExists !== undefined ? { cwdExists: wt.cwdExists } : {}),
+        telemetry: {
+          ...s.telemetry,
+          branch: wt.effectiveBranch || s.telemetry.branch,
+        },
+      };
     }
     let nextStatus = s.status;
     if (s.archived) {
@@ -166,11 +300,37 @@ function mergeNodeSessions(
       prev.title !== DEFAULT_SESSION_TITLE
         ? prev.title
         : s.title;
+    const baselineBranch =
+      prev.baselineBranch ??
+      (!wt.isWorktree && wt.effectiveBranch ? wt.effectiveBranch : undefined);
+    const nextUpdatedAtMs = s.updatedAtMs ?? prev.updatedAtMs;
+    const nextArchivedAtMs = s.archived
+      ? (s.archivedAtMs ?? prev.archivedAtMs)
+      : undefined;
+    const nextEngineLabel = s.engineLabel ?? prev.engineLabel;
     return {
       ...s,
+      project: wt.project,
       title: nextTitle,
       unread: prev.unread,
       status: nextStatus,
+      branch: wt.effectiveBranch,
+      ...(wt.isWorktree !== undefined ? { isWorktree: wt.isWorktree } : {}),
+      ...(wt.isManagedWorktree !== undefined
+        ? { isManagedWorktree: wt.isManagedWorktree }
+        : {}),
+      ...(wt.repoRoot ? { repoRoot: wt.repoRoot } : {}),
+      ...(wt.mainRepoRoot ? { mainRepoRoot: wt.mainRepoRoot } : {}),
+      ...(baselineBranch ? { baselineBranch } : {}),
+      ...(prev.branchDrift !== undefined
+        ? { branchDrift: prev.branchDrift }
+        : {}),
+      ...(nextUpdatedAtMs !== undefined ? { updatedAtMs: nextUpdatedAtMs } : {}),
+      ...(nextArchivedAtMs !== undefined
+        ? { archivedAtMs: nextArchivedAtMs }
+        : {}),
+      ...(wt.cwdExists !== undefined ? { cwdExists: wt.cwdExists } : {}),
+      ...(nextEngineLabel !== undefined ? { engineLabel: nextEngineLabel } : {}),
       ...(queuedCount !== undefined ? { queuedCount } : {}),
       provider: s.provider ?? prev.provider,
       model: s.model ?? prev.model,
@@ -179,7 +339,7 @@ function mergeNodeSessions(
       telemetry: {
         ...prev.telemetry,
         hostName: s.telemetry.hostName || prev.telemetry.hostName,
-        branch: s.telemetry.branch || prev.telemetry.branch,
+        branch: wt.effectiveBranch || prev.telemetry.branch,
         mcpConnected:
           s.telemetry.mcpConnected > 0
             ? s.telemetry.mcpConnected
@@ -305,7 +465,17 @@ export async function hydrateNodeData(
   ]);
 
   const wsData = normalizeWorkspaces(wsRes?.ok ? wsRes.data : undefined);
-  if (wsData.projects.length > 0) host.projects = wsData.projects;
+  if (wsRes?.ok) {
+    host.projects = wsData.projects;
+    (
+      host as { workspaceEntries?: readonly WorkspaceEntry[] }
+    ).workspaceEntries = buildWorkspaceEntries(
+      wsData,
+      host.workspaceEntries,
+      host.status === "online",
+      { hostId: nodeId, gitStatusByCwd: state.gitStatusByCwd },
+    );
+  }
 
   const acpSessRaw =
     acpSessRes?.ok &&

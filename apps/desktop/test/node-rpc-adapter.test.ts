@@ -1095,3 +1095,735 @@ test("dispatches sessions:updateQueue and emits approval/question resolved event
     await adapter.dispose();
   }
 });
+
+test("workspaces:delete forwards workspace.delete RPC and validates workspaceId", async () => {
+  const invoked: Array<{ service: string; method: string; args: unknown[] }> =
+    [];
+  let upstreamReturn: unknown = undefined;
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      invoke: (service, method, args) => {
+        invoked.push({ service, method, args });
+        return upstreamReturn;
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-ws-del",
+  });
+
+  try {
+    const missing = await adapter.call("local-private", "workspaces:delete", {
+      nodeId: "local-private",
+      workspaceId: "   ",
+    });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.code, "INVALID_REQUEST");
+    assert.equal(invoked.length, 0);
+
+    const res1 = await adapter.call("local-private", "workspaces:delete", {
+      nodeId: "local-private",
+      workspaceId: "ws-42",
+    });
+    assert.deepEqual(res1, {
+      ok: true,
+      data: { deleted: true, workspaceId: "ws-42" },
+    });
+    assert.deepEqual(invoked[0], {
+      service: "workspace",
+      method: "delete",
+      args: [{ workspaceId: "ws-42" }],
+    });
+
+    upstreamReturn = { deleted: true, workspaceId: "ws-99", pruned: 2 };
+    const res2 = await adapter.call("local-private", "workspaces:delete", {
+      nodeId: "local-private",
+      workspaceId: "ws-99",
+    });
+    assert.deepEqual(res2, {
+      ok: true,
+      data: { deleted: true, workspaceId: "ws-99", pruned: 2 },
+    });
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("workspaces:checkPaths forwards POST check and gracefully degrades on HTTP 404", async () => {
+  const calls: Array<{ path: string; method?: string; body?: string }> = [];
+  let mode: "ok" | "404" = "ok";
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path, init) => {
+        calls.push({
+          path,
+          method: init?.method,
+          body: typeof init?.body === "string" ? init.body : undefined,
+        });
+        if (mode === "404") {
+          throw new Error(
+            'dsh-adapter: fetchJson(/api/metis/workspace-paths/check) failed on node "local-private" with HTTP 404: Not Found',
+          );
+        }
+        return {
+          results: {
+            "/srv/repo": { exists: true, isDirectory: true, isGitRepo: true },
+            "/srv/missing": { exists: false },
+          },
+        };
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-ws-check",
+  });
+
+  try {
+    const bad = await adapter.call("local-private", "workspaces:checkPaths", {
+      nodeId: "local-private",
+    });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.code, "INVALID_REQUEST");
+
+    const empty = await adapter.call("local-private", "workspaces:checkPaths", {
+      nodeId: "local-private",
+      paths: ["  ", ""],
+    });
+    assert.deepEqual(empty, { ok: true, data: { results: {} } });
+    assert.equal(calls.length, 0);
+
+    const okRes = await adapter.call("local-private", "workspaces:checkPaths", {
+      nodeId: "local-private",
+      paths: [" /srv/repo ", "/srv/missing"],
+    });
+    assert.deepEqual(okRes, {
+      ok: true,
+      data: {
+        results: {
+          "/srv/repo": { exists: true, isDirectory: true, isGitRepo: true },
+          "/srv/missing": { exists: false },
+        },
+      },
+    });
+    assert.equal(calls[0]?.path, "/api/metis/workspace-paths/check");
+    assert.equal(calls[0]?.method, "POST");
+    assert.deepEqual(JSON.parse(calls[0]?.body ?? "{}"), {
+      paths: ["/srv/repo", "/srv/missing"],
+    });
+
+    mode = "404";
+    const degraded = await adapter.call(
+      "local-private",
+      "workspaces:checkPaths",
+      {
+        nodeId: "local-private",
+        paths: ["/srv/repo"],
+      },
+    );
+    assert.deepEqual(degraded, { ok: true, data: { results: {} } });
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("workspace:git forwards head/full + includeBranches, resolves cwd ignoring draft ids, and degrades on 404", async () => {
+  const fetchedUrls: string[] = [];
+  let sessionListCalls = 0;
+  let force404 = false;
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      invoke: (service, method) => {
+        if (service === "session" && method === "list") {
+          sessionListCalls += 1;
+          return {
+            items: [{ sessionId: "s-real", cwd: "/srv/session-repo" }],
+          };
+        }
+        return {};
+      },
+      fetchJson: (path) => {
+        fetchedUrls.push(path);
+        if (force404) {
+          throw new Error(
+            'dsh-adapter: fetchJson(/api/metis/workspace-git) failed on node "local-private" with HTTP 404: Not Found',
+          );
+        }
+        return {
+          cwd: "/srv/session-repo",
+          pathExists: true,
+          isGitRepo: true,
+          isWorktree: false,
+          branch: "main",
+          detached: false,
+          branches: [{ name: "main", current: true }],
+          refreshedAt: 1700000000000,
+        };
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-ws-git",
+  });
+
+  try {
+    // 1. Explicit cwd + head mode (does not invoke session.list)
+    const headRes = await adapter.call("local-private", "workspace:git", {
+      nodeId: "local-private",
+      sessionId: "draft:local-private:ws-1",
+      cwd: "/srv/draft-repo",
+      mode: "head",
+    });
+    assert.equal(headRes.ok, true);
+    assert.equal(sessionListCalls, 0);
+    assert.equal(
+      fetchedUrls[0],
+      "/api/metis/workspace-git?cwd=%2Fsrv%2Fdraft-repo&mode=head",
+    );
+
+    // 2. Full mode + includeBranches resolved via real sessionId
+    const fullRes = await adapter.call("local-private", "workspace:git", {
+      nodeId: "local-private",
+      sessionId: "s-real",
+      mode: "full",
+      includeBranches: true,
+    });
+    assert.equal(fullRes.ok, true);
+    assert.equal(sessionListCalls, 1);
+    assert.equal(
+      fetchedUrls[1],
+      "/api/metis/workspace-git?cwd=%2Fsrv%2Fsession-repo&mode=full&includeBranches=1",
+    );
+
+    // 3. Draft sessionId without explicit cwd ignores fake draft ID instead of searching for it
+    const draftFallback = await adapter.call("local-private", "workspace:git", {
+      nodeId: "local-private",
+      sessionId: "draft:local-private:new",
+      mode: "head",
+    });
+    assert.equal(draftFallback.ok, true);
+    assert.equal(
+      fetchedUrls[2],
+      "/api/metis/workspace-git?cwd=%2Fsrv%2Fsession-repo&mode=head",
+    );
+
+    // 4. Legacy node HTTP 404 gracefully degrades
+    force404 = true;
+    const degraded = await adapter.call<{
+      cwd: string;
+      pathExists: boolean;
+      isGitRepo: boolean;
+      isWorktree: boolean;
+      branch: string;
+      detached: boolean;
+      refreshedAt: number;
+    }>("local-private", "workspace:git", {
+      nodeId: "local-private",
+      cwd: "/srv/legacy-repo",
+      mode: "head",
+    });
+    assert.equal(degraded.ok, true);
+    if (degraded.ok) {
+      assert.equal(degraded.data.cwd, "/srv/legacy-repo");
+      assert.equal(degraded.data.pathExists, true);
+      assert.equal(degraded.data.isGitRepo, false);
+      assert.equal(degraded.data.isWorktree, false);
+      assert.equal(degraded.data.branch, "");
+      assert.equal(degraded.data.detached, false);
+      assert.equal(typeof degraded.data.refreshedAt, "number");
+    }
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("workspace:gitCheckout and workspace:gitWorktreeCreate forward POST payloads and propagate structured errors", async () => {
+  const calls: Array<{ path: string; method?: string; body?: string }> = [];
+  let nextResponse: (() => unknown) | undefined;
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path, init) => {
+        calls.push({
+          path,
+          method: init?.method,
+          body: typeof init?.body === "string" ? init.body : undefined,
+        });
+        return nextResponse ? nextResponse() : { ok: true };
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-ws-git-ops",
+  });
+
+  try {
+    // 1. Validation failures
+    const badCheckout = await adapter.call(
+      "local-private",
+      "workspace:gitCheckout",
+      { nodeId: "local-private", cwd: "/srv/repo", branch: "   " },
+    );
+    assert.equal(badCheckout.ok, false);
+    assert.equal(badCheckout.code, "INVALID_REQUEST");
+
+    const badWorktree = await adapter.call(
+      "local-private",
+      "workspace:gitWorktreeCreate",
+      { nodeId: "local-private", cwd: "" },
+    );
+    assert.equal(badWorktree.ok, false);
+    assert.equal(badWorktree.code, "INVALID_REQUEST");
+    assert.equal(calls.length, 0);
+
+    // 2. Normal gitCheckout
+    nextResponse = () => ({
+      ok: true,
+      branch: "feat/demo",
+      created: true,
+      git: {
+        cwd: "/srv/repo",
+        pathExists: true,
+        isGitRepo: true,
+        isWorktree: false,
+        branch: "feat/demo",
+        detached: false,
+        refreshedAt: 1700000000001,
+      },
+    });
+    const checkoutOk = await adapter.call(
+      "local-private",
+      "workspace:gitCheckout",
+      {
+        nodeId: "local-private",
+        cwd: "/srv/repo",
+        branch: "feat/demo",
+        create: true,
+        baseRef: "main",
+      },
+    );
+    assert.equal(checkoutOk.ok, true);
+    assert.equal(calls[0]?.path, "/api/metis/workspace-git/checkout");
+    assert.equal(calls[0]?.method, "POST");
+    assert.deepEqual(JSON.parse(calls[0]?.body ?? "{}"), {
+      cwd: "/srv/repo",
+      branch: "feat/demo",
+      create: true,
+      baseRef: "main",
+    });
+
+    // 3. Structured error from HTTP 409 JSON body on gitCheckout
+    nextResponse = () => {
+      throw new Error(
+        'dsh-adapter: fetchJson(/api/metis/workspace-git/checkout) failed on node "local-private" with HTTP 409: {"ok":false,"code":"DIRTY_WORKTREE","error":"Uncommitted changes in working tree"}',
+      );
+    };
+    const checkoutDirty = await adapter.call(
+      "local-private",
+      "workspace:gitCheckout",
+      {
+        nodeId: "local-private",
+        cwd: "/srv/repo",
+        branch: "main",
+      },
+    );
+    assert.deepEqual(checkoutDirty, {
+      ok: false,
+      code: "DIRTY_WORKTREE",
+      error: "Uncommitted changes in working tree",
+    });
+
+    // 4. Plain HTTP 404 on legacy node returns UNSUPPORTED
+    nextResponse = () => {
+      throw new Error(
+        'dsh-adapter: fetchJson(/api/metis/workspace-git/checkout) failed on node "local-private" with HTTP 404: Not Found',
+      );
+    };
+    const checkoutUnsupported = await adapter.call(
+      "local-private",
+      "workspace:gitCheckout",
+      {
+        nodeId: "local-private",
+        cwd: "/srv/repo",
+        branch: "main",
+      },
+    );
+    assert.equal(checkoutUnsupported.ok, false);
+    assert.equal(checkoutUnsupported.code, "UNSUPPORTED");
+
+    // 5. Normal gitWorktreeCreate
+    nextResponse = () => ({
+      ok: true,
+      worktreePath: "/srv/repo-wt-feat",
+      branch: "feat/wt",
+      baseRef: "main",
+      repoRoot: "/srv/repo",
+      git: {
+        cwd: "/srv/repo-wt-feat",
+        pathExists: true,
+        isGitRepo: true,
+        isWorktree: true,
+        branch: "feat/wt",
+        detached: false,
+        refreshedAt: 1700000000002,
+      },
+    });
+    const wtOk = await adapter.call(
+      "local-private",
+      "workspace:gitWorktreeCreate",
+      {
+        nodeId: "local-private",
+        cwd: "/srv/repo",
+        baseRef: "main",
+        branchName: "feat/wt",
+      },
+    );
+    assert.equal(wtOk.ok, true);
+    if (wtOk.ok) {
+      assert.equal(
+        (wtOk.data as { worktreePath?: string }).worktreePath,
+        "/srv/repo-wt-feat",
+      );
+      assert.equal((wtOk.data as { repoRoot?: string }).repoRoot, "/srv/repo");
+    }
+    const wtCall = calls.at(-1);
+    assert.equal(wtCall?.path, "/api/metis/workspace-git/worktree");
+    assert.equal(wtCall?.method, "POST");
+    assert.deepEqual(JSON.parse(wtCall?.body ?? "{}"), {
+      cwd: "/srv/repo",
+      baseRef: "main",
+      branchName: "feat/wt",
+    });
+
+    // 6. Structured error returned as ok: false payload on gitWorktreeCreate
+    nextResponse = () => ({
+      ok: false,
+      code: "BRANCH_EXISTS",
+      error: "Branch feat/wt already exists",
+    });
+    const wtErr = await adapter.call(
+      "local-private",
+      "workspace:gitWorktreeCreate",
+      {
+        nodeId: "local-private",
+        cwd: "/srv/repo",
+        branchName: "feat/wt",
+      },
+    );
+    assert.deepEqual(wtErr, {
+      ok: false,
+      code: "BRANCH_EXISTS",
+      error: "Branch feat/wt already exists",
+    });
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("workspace:gitWorktrees lists worktrees, validates cwd, and gracefully degrades on HTTP 404", async () => {
+  const fetchedUrls: string[] = [];
+  let mode: "ok" | "404-plain" | "404-json" = "ok";
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path) => {
+        fetchedUrls.push(path);
+        if (mode === "404-plain") {
+          throw new Error(
+            'dsh-adapter: fetchJson(/api/metis/workspace-git/worktrees) failed on node "local-private" with HTTP 404: Not Found',
+          );
+        }
+        if (mode === "404-json") {
+          throw new Error(
+            'dsh-adapter: fetchJson(/api/metis/workspace-git/worktrees) failed on node "local-private" with HTTP 404: {"ok":false,"error":"not-found","code":"NOT_FOUND"}',
+          );
+        }
+        return {
+          repoRoot: "/srv/repo",
+          managedRoot: "/home/u/.metis/worktrees",
+          worktrees: [
+            {
+              path: "/srv/repo",
+              branch: "main",
+              headSha: "abc1234",
+              detached: false,
+              isMain: true,
+              isManaged: false,
+              pathExists: true,
+            },
+            {
+              path: "/home/u/.metis/worktrees/repo-wt-1",
+              branch: "feat/wt-1",
+              headSha: "def5678",
+              detached: false,
+              isMain: false,
+              isManaged: true,
+              pathExists: true,
+              dirtyCount: 2,
+              prunable: false,
+            },
+          ],
+          refreshedAt: 1700000000123,
+        };
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-ws-worktrees",
+  });
+
+  try {
+    // 1. Missing / blank cwd rejected before RPC
+    const missing = await adapter.call(
+      "local-private",
+      "workspace:gitWorktrees",
+      { nodeId: "local-private", cwd: "   " },
+    );
+    assert.equal(missing.ok, false);
+    assert.equal(missing.code, "INVALID_REQUEST");
+    assert.equal(fetchedUrls.length, 0);
+
+    // 2. Normal listing
+    const okRes = await adapter.call<{
+      repoRoot: string;
+      managedRoot: string;
+      worktrees: Array<{
+        path: string;
+        branch: string;
+        isMain: boolean;
+        isManaged: boolean;
+        dirtyCount?: number;
+      }>;
+      refreshedAt: number;
+    }>("local-private", "workspace:gitWorktrees", {
+      nodeId: "local-private",
+      cwd: "/srv/repo",
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(
+      fetchedUrls[0],
+      "/api/metis/workspace-git/worktrees?cwd=%2Fsrv%2Frepo",
+    );
+    if (okRes.ok) {
+      assert.equal(okRes.data.repoRoot, "/srv/repo");
+      assert.equal(okRes.data.managedRoot, "/home/u/.metis/worktrees");
+      assert.equal(okRes.data.worktrees.length, 2);
+      assert.equal(okRes.data.worktrees[1]?.isManaged, true);
+      assert.equal(okRes.data.worktrees[1]?.dirtyCount, 2);
+      assert.equal(okRes.data.refreshedAt, 1700000000123);
+    }
+
+    // 3. Legacy node plain HTTP 404 gracefully degrades
+    mode = "404-plain";
+    const degradedPlain = await adapter.call<{
+      repoRoot: string;
+      managedRoot: string;
+      worktrees: unknown[];
+      refreshedAt: number;
+    }>("local-private", "workspace:gitWorktrees", {
+      nodeId: "local-private",
+      cwd: "/srv/legacy-repo",
+    });
+    assert.equal(degradedPlain.ok, true);
+    if (degradedPlain.ok) {
+      assert.equal(degradedPlain.data.repoRoot, "");
+      assert.equal(degradedPlain.data.managedRoot, "");
+      assert.deepEqual(degradedPlain.data.worktrees, []);
+      assert.equal(typeof degradedPlain.data.refreshedAt, "number");
+    }
+
+    // 4. Older agent-server JSON HTTP 404 also gracefully degrades
+    mode = "404-json";
+    const degradedJson = await adapter.call<{
+      repoRoot: string;
+      managedRoot: string;
+      worktrees: unknown[];
+      refreshedAt: number;
+    }>("local-private", "workspace:gitWorktrees", {
+      nodeId: "local-private",
+      cwd: "/srv/legacy-repo",
+    });
+    assert.equal(degradedJson.ok, true);
+    if (degradedJson.ok) {
+      assert.equal(degradedJson.data.repoRoot, "");
+      assert.equal(degradedJson.data.managedRoot, "");
+      assert.deepEqual(degradedJson.data.worktrees, []);
+      assert.equal(typeof degradedJson.data.refreshedAt, "number");
+    }
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("workspace:gitWorktreeRemove validates params, forwards POST payload, and propagates DIRTY_WORKTREE/UNMANAGED_WORKTREE errors", async () => {
+  const calls: Array<{ path: string; method?: string; body?: string }> = [];
+  let nextResponse: (() => unknown) | undefined;
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path, init) => {
+        calls.push({
+          path,
+          method: init?.method,
+          body: typeof init?.body === "string" ? init.body : undefined,
+        });
+        return nextResponse ? nextResponse() : { ok: true };
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-ws-worktree-rm",
+  });
+
+  try {
+    // 1. Missing worktreePath rejected
+    const bad = await adapter.call(
+      "local-private",
+      "workspace:gitWorktreeRemove",
+      { nodeId: "local-private", worktreePath: "   " },
+    );
+    assert.equal(bad.ok, false);
+    assert.equal(bad.code, "INVALID_REQUEST");
+    assert.equal(calls.length, 0);
+
+    // 2. Normal remove
+    nextResponse = () => ({
+      ok: true,
+      removedPath: "/home/u/.metis/worktrees/repo-wt-1",
+      repoRoot: "/srv/repo",
+      branch: "feat/wt-1",
+      branchDeleted: true,
+    });
+    const okRes = await adapter.call<{
+      ok: boolean;
+      removedPath: string;
+      repoRoot?: string;
+      branch?: string;
+      branchDeleted?: boolean;
+    }>("local-private", "workspace:gitWorktreeRemove", {
+      nodeId: "local-private",
+      cwd: "/srv/repo",
+      worktreePath: "/home/u/.metis/worktrees/repo-wt-1",
+      force: true,
+      deleteBranch: true,
+    });
+    assert.equal(okRes.ok, true);
+    if (okRes.ok) {
+      assert.equal(
+        okRes.data.removedPath,
+        "/home/u/.metis/worktrees/repo-wt-1",
+      );
+      assert.equal(okRes.data.branchDeleted, true);
+    }
+    assert.equal(calls[0]?.path, "/api/metis/workspace-git/worktree/remove");
+    assert.equal(calls[0]?.method, "POST");
+    assert.deepEqual(JSON.parse(calls[0]?.body ?? "{}"), {
+      cwd: "/srv/repo",
+      worktreePath: "/home/u/.metis/worktrees/repo-wt-1",
+      force: true,
+      deleteBranch: true,
+    });
+
+    // 3. DIRTY_WORKTREE via HTTP 409 JSON body preserves code, error, and dirtyCount
+    nextResponse = () => {
+      throw new Error(
+        'dsh-adapter: fetchJson(/api/metis/workspace-git/worktree/remove) failed on node "local-private" with HTTP 409: {"ok":false,"code":"DIRTY_WORKTREE","error":"Worktree has uncommitted changes","dirtyCount":3}',
+      );
+    };
+    const dirtyHttp = await adapter.call(
+      "local-private",
+      "workspace:gitWorktreeRemove",
+      {
+        nodeId: "local-private",
+        worktreePath: "/home/u/.metis/worktrees/repo-wt-1",
+      },
+    );
+    assert.deepEqual(dirtyHttp, {
+      ok: false,
+      code: "DIRTY_WORKTREE",
+      error: "Worktree has uncommitted changes",
+      dirtyCount: 3,
+    });
+
+    // 4. DIRTY_WORKTREE via HTTP 200 ok: false body also preserves dirtyCount
+    nextResponse = () => ({
+      ok: false,
+      code: "DIRTY_WORKTREE",
+      error: "Worktree has 5 uncommitted changes",
+      dirtyCount: 5,
+    });
+    const dirtyBody = await adapter.call(
+      "local-private",
+      "workspace:gitWorktreeRemove",
+      {
+        nodeId: "local-private",
+        worktreePath: "/home/u/.metis/worktrees/repo-wt-1",
+      },
+    );
+    assert.deepEqual(dirtyBody, {
+      ok: false,
+      code: "DIRTY_WORKTREE",
+      error: "Worktree has 5 uncommitted changes",
+      dirtyCount: 5,
+    });
+
+    // 5. UNMANAGED_WORKTREE via HTTP 403 JSON body
+    nextResponse = () => {
+      throw new Error(
+        'dsh-adapter: fetchJson(/api/metis/workspace-git/worktree/remove) failed on node "local-private" with HTTP 403: {"ok":false,"code":"UNMANAGED_WORKTREE","error":"Refusing to remove worktree outside METIS_HOME/worktrees"}',
+      );
+    };
+    const unmanaged = await adapter.call(
+      "local-private",
+      "workspace:gitWorktreeRemove",
+      {
+        nodeId: "local-private",
+        worktreePath: "/srv/external-wt",
+      },
+    );
+    assert.deepEqual(unmanaged, {
+      ok: false,
+      code: "UNMANAGED_WORKTREE",
+      error: "Refusing to remove worktree outside METIS_HOME/worktrees",
+    });
+
+    // 6. Plain HTTP 404 on legacy node returns UNSUPPORTED
+    nextResponse = () => {
+      throw new Error(
+        'dsh-adapter: fetchJson(/api/metis/workspace-git/worktree/remove) failed on node "local-private" with HTTP 404: Not Found',
+      );
+    };
+    const unsupported = await adapter.call(
+      "local-private",
+      "workspace:gitWorktreeRemove",
+      {
+        nodeId: "local-private",
+        worktreePath: "/home/u/.metis/worktrees/repo-wt-1",
+      },
+    );
+    assert.equal(unsupported.ok, false);
+    assert.equal(unsupported.code, "UNSUPPORTED");
+  } finally {
+    await adapter.dispose();
+  }
+});

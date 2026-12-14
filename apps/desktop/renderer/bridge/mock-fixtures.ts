@@ -12,6 +12,10 @@ import type {
   SessionItem,
   SessionTelemetry,
   ToolCallItem,
+  WorkspaceEntry,
+  WorkspaceGitStatus,
+  WorkspaceGitWorktreeEntry,
+  WorkspaceGitWorktreesResult,
 } from "./types";
 
 const DEMO_PUBLIC_KEY =
@@ -28,6 +32,26 @@ const BASE_HOSTS: HostNode[] = [
     endpoint: "127.0.0.1:4190",
     endpointUrl: "http://127.0.0.1:4190",
     projects: ["metis", "metis-mobile"],
+    workspaceEntries: [
+      {
+        id: "ws-local-metis",
+        project: "metis",
+        cwd: "~/project/metis",
+        pathExists: true,
+        isGitRepo: true,
+        isWorktree: false,
+        branch: "feat/desktop-native-v2",
+      },
+      {
+        id: "ws-local-mobile",
+        project: "metis-mobile",
+        cwd: "~/project/metis-mobile",
+        pathExists: true,
+        isGitRepo: true,
+        isWorktree: false,
+        branch: "main",
+      },
+    ],
     pendingCount: 0,
     runningCount: 0,
   },
@@ -41,10 +65,328 @@ const BASE_HOSTS: HostNode[] = [
     endpoint: "wss://hub.metis.dev/n/nix-home",
     endpointUrl: "https://hub.metis.dev/nodes/nix-home",
     projects: ["metis", "gpu-worker"],
+    workspaceEntries: [
+      {
+        id: "ws-nix-metis",
+        project: "metis",
+        cwd: "/srv/metis",
+        pathExists: true,
+        isGitRepo: true,
+        isWorktree: false,
+        branch: "fix/relay-keepalive",
+      },
+      {
+        id: "ws-nix-gpu",
+        project: "gpu-worker",
+        cwd: "/srv/gpu-worker",
+        pathExists: true,
+        isGitRepo: true,
+        isWorktree: true,
+        branch: "feat/gpu-wt-01",
+      },
+    ],
     pendingCount: 0,
     runningCount: 0,
   },
 ];
+
+function buildBaseGitStatusByCwd(): Record<string, WorkspaceGitStatus> {
+  const now = Date.now();
+  return {
+    "local::~/project/metis": {
+      cwd: "~/project/metis",
+      pathExists: true,
+      isGitRepo: true,
+      repoRoot: "~/project/metis",
+      mainRepoRoot: "~/project/metis",
+      commonDir: "~/project/metis/.git",
+      isWorktree: false,
+      branch: "feat/desktop-native-v2",
+      detached: false,
+      headSha: "a1b2c3d",
+      mergeState: null,
+      dirtyCount: 3,
+      stagedCount: 1,
+      unstagedCount: 2,
+      untrackedCount: 0,
+      ahead: 2,
+      behind: 0,
+      upstream: "origin/feat/desktop-native-v2",
+      branches: [
+        { name: "main", current: false, headSha: "9f8e7d6" },
+        { name: "feat/desktop-native-v2", current: true, headSha: "a1b2c3d" },
+        { name: "fix/sidebar-scroll", current: false, headSha: "4c5d6e7" },
+        { name: "metis/wt-auth-refactor", current: false, headSha: "8d7c6b5" },
+        { name: "metis/wt-clean-docs", current: false, headSha: "5a4b3c2" },
+        { name: "hotfix/ext-nav", current: false, headSha: "6e5d4c3" },
+      ],
+      refreshedAt: now,
+    },
+    "local::~/project/metis-hotfix": {
+      cwd: "~/project/metis-hotfix",
+      pathExists: true,
+      isGitRepo: true,
+      repoRoot: "~/project/metis",
+      mainRepoRoot: "~/project/metis",
+      commonDir: "~/project/metis/.git",
+      isWorktree: true,
+      branch: "hotfix/ext-nav",
+      detached: false,
+      headSha: "6e5d4c3",
+      mergeState: null,
+      dirtyCount: 1,
+      stagedCount: 0,
+      unstagedCount: 1,
+      untrackedCount: 0,
+      ahead: 0,
+      behind: 0,
+      upstream: null,
+      branches: [
+        { name: "main", current: false, headSha: "9f8e7d6" },
+        { name: "hotfix/ext-nav", current: true, headSha: "6e5d4c3" },
+      ],
+      refreshedAt: now,
+    },
+    "local::~/project/metis/.worktrees/wt-auth-refactor": {
+      cwd: "~/project/metis/.worktrees/wt-auth-refactor",
+      pathExists: true,
+      isGitRepo: true,
+      repoRoot: "~/project/metis",
+      mainRepoRoot: "~/project/metis",
+      commonDir: "~/project/metis/.git",
+      isWorktree: true,
+      branch: "metis/wt-auth-refactor",
+      detached: false,
+      headSha: "8d7c6b5",
+      mergeState: null,
+      dirtyCount: 2,
+      stagedCount: 1,
+      unstagedCount: 1,
+      untrackedCount: 0,
+      ahead: 1,
+      behind: 0,
+      upstream: null,
+      branches: [
+        { name: "main", current: false, headSha: "9f8e7d6" },
+        { name: "metis/wt-auth-refactor", current: true, headSha: "8d7c6b5" },
+      ],
+      refreshedAt: now,
+    },
+    "local::~/project/metis/.worktrees/wt-clean-docs": {
+      cwd: "~/project/metis/.worktrees/wt-clean-docs",
+      pathExists: true,
+      isGitRepo: true,
+      repoRoot: "~/project/metis",
+      mainRepoRoot: "~/project/metis",
+      commonDir: "~/project/metis/.git",
+      isWorktree: true,
+      branch: "metis/wt-clean-docs",
+      detached: false,
+      headSha: "5a4b3c2",
+      mergeState: null,
+      dirtyCount: 0,
+      stagedCount: 0,
+      unstagedCount: 0,
+      untrackedCount: 0,
+      ahead: 0,
+      behind: 0,
+      upstream: null,
+      branches: [
+        { name: "main", current: false, headSha: "9f8e7d6" },
+        { name: "metis/wt-clean-docs", current: true, headSha: "5a4b3c2" },
+      ],
+      refreshedAt: now,
+    },
+    "local::~/project/metis-mobile": {
+      cwd: "~/project/metis-mobile",
+      pathExists: true,
+      isGitRepo: true,
+      repoRoot: "~/project/metis-mobile",
+      commonDir: "~/project/metis-mobile/.git",
+      isWorktree: false,
+      branch: "main",
+      detached: false,
+      headSha: "7e6f5a4",
+      mergeState: null,
+      dirtyCount: 0,
+      stagedCount: 0,
+      unstagedCount: 0,
+      untrackedCount: 0,
+      ahead: 0,
+      behind: 0,
+      upstream: "origin/main",
+      branches: [
+        { name: "main", current: true, headSha: "7e6f5a4" },
+        { name: "feat/ios-shell", current: false, headSha: "3b2a1c0" },
+      ],
+      refreshedAt: now,
+    },
+    "nix-home::/srv/metis": {
+      cwd: "/srv/metis",
+      pathExists: true,
+      isGitRepo: true,
+      repoRoot: "/srv/metis",
+      commonDir: "/srv/metis/.git",
+      isWorktree: false,
+      branch: "fix/relay-keepalive",
+      detached: false,
+      headSha: "c0ffee1",
+      mergeState: null,
+      dirtyCount: 1,
+      stagedCount: 0,
+      unstagedCount: 1,
+      untrackedCount: 0,
+      ahead: 1,
+      behind: 0,
+      upstream: "origin/fix/relay-keepalive",
+      branches: [
+        { name: "main", current: false, headSha: "1122334" },
+        { name: "fix/relay-keepalive", current: true, headSha: "c0ffee1" },
+      ],
+      refreshedAt: now,
+    },
+    "nix-home::/srv/gpu-worker": {
+      cwd: "/srv/gpu-worker",
+      pathExists: true,
+      isGitRepo: true,
+      repoRoot: "/srv/gpu-worker-main",
+      commonDir: "/srv/gpu-worker-main/.git",
+      isWorktree: true,
+      branch: "feat/gpu-wt-01",
+      detached: false,
+      headSha: "deadbee",
+      mergeState: null,
+      dirtyCount: 0,
+      stagedCount: 0,
+      unstagedCount: 0,
+      untrackedCount: 0,
+      ahead: 0,
+      behind: 0,
+      upstream: null,
+      branches: [
+        { name: "main", current: false, headSha: "abc1234" },
+        { name: "feat/gpu-wt-01", current: true, headSha: "deadbee" },
+      ],
+      refreshedAt: now,
+    },
+  };
+}
+
+export interface MockRepoWorktreesState {
+  readonly repoRoot: string;
+  readonly managedRoot: string;
+  worktrees: WorkspaceGitWorktreeEntry[];
+}
+
+export function buildBaseWorktreesByRepo(): Record<
+  string,
+  MockRepoWorktreesState
+> {
+  return {
+    "local::~/project/metis": {
+      repoRoot: "~/project/metis",
+      managedRoot: "~/project/metis/.worktrees",
+      worktrees: [
+        {
+          path: "~/project/metis",
+          branch: "feat/desktop-native-v2",
+          headSha: "a1b2c3d",
+          detached: false,
+          isMain: true,
+          isManaged: false,
+          pathExists: true,
+          dirtyCount: 3,
+          prunable: false,
+        },
+        {
+          path: "~/project/metis/.worktrees/wt-auth-refactor",
+          branch: "metis/wt-auth-refactor",
+          headSha: "8d7c6b5",
+          detached: false,
+          isMain: false,
+          isManaged: true,
+          pathExists: true,
+          dirtyCount: 2,
+          prunable: false,
+        },
+        {
+          path: "~/project/metis/.worktrees/wt-clean-docs",
+          branch: "metis/wt-clean-docs",
+          headSha: "5a4b3c2",
+          detached: false,
+          isMain: false,
+          isManaged: true,
+          pathExists: true,
+          dirtyCount: 0,
+          prunable: false,
+        },
+        {
+          path: "~/project/metis-hotfix",
+          branch: "hotfix/ext-nav",
+          headSha: "6e5d4c3",
+          detached: false,
+          isMain: false,
+          isManaged: false,
+          pathExists: true,
+          dirtyCount: 1,
+          prunable: false,
+        },
+      ],
+    },
+    "local::~/project/metis-mobile": {
+      repoRoot: "~/project/metis-mobile",
+      managedRoot: "~/project/metis-mobile/.worktrees",
+      worktrees: [
+        {
+          path: "~/project/metis-mobile",
+          branch: "main",
+          headSha: "7e6f5a4",
+          detached: false,
+          isMain: true,
+          isManaged: false,
+          pathExists: true,
+          dirtyCount: 0,
+          prunable: false,
+        },
+      ],
+    },
+    "nix-home::/srv/metis": {
+      repoRoot: "/srv/metis",
+      managedRoot: "/srv/metis/.worktrees",
+      worktrees: [
+        {
+          path: "/srv/metis",
+          branch: "fix/relay-keepalive",
+          headSha: "c0ffee1",
+          detached: false,
+          isMain: true,
+          isManaged: false,
+          pathExists: true,
+          dirtyCount: 1,
+          prunable: false,
+        },
+      ],
+    },
+  };
+}
+
+export function buildBaseWorktreesSnapshot(
+  source: Readonly<
+    Record<string, MockRepoWorktreesState>
+  > = buildBaseWorktreesByRepo(),
+  refreshedAt = Date.now(),
+): Record<string, WorkspaceGitWorktreesResult> {
+  const out: Record<string, WorkspaceGitWorktreesResult> = {};
+  for (const [key, bucket] of Object.entries(source)) {
+    out[key] = {
+      repoRoot: bucket.repoRoot,
+      managedRoot: bucket.managedRoot,
+      worktrees: bucket.worktrees.map((w) => ({ ...w })),
+      refreshedAt,
+    };
+  }
+  return out;
+}
 
 const makeTelemetry = (
   hostName: string,
@@ -76,6 +418,10 @@ const withTools = (
 });
 
 function baseSessions(): SessionItem[] {
+  const now = Date.now();
+  const MINUTE = 60_000;
+  const HOUR = 3_600_000;
+  const DAY = 86_400_000;
   return [
     {
       id: "s-1",
@@ -84,14 +430,20 @@ function baseSessions(): SessionItem[] {
       hostName: "local-mac",
       isRemote: false,
       project: "metis",
+      workspaceId: "ws-local-metis",
       cwd: "~/project/metis",
       branch: "feat/desktop-native-v2",
+      isWorktree: false,
+      repoRoot: "~/project/metis",
+      baselineBranch: "feat/desktop-native-v2",
       status: "idle",
       unread: false,
       pinned: true,
       archived: false,
       diffStat: "+148 -22",
       updatedLabel: "2m",
+      updatedAtMs: now - 2 * MINUTE,
+      cwdExists: true,
       provider: "anthropic",
       model: "claude-sonnet-4-6",
       permissionPreset: "auto-edit",
@@ -128,14 +480,20 @@ function baseSessions(): SessionItem[] {
       hostName: "nix-home",
       isRemote: true,
       project: "metis",
+      workspaceId: "ws-nix-metis",
       cwd: "/srv/metis",
       branch: "fix/relay-keepalive",
+      isWorktree: false,
+      repoRoot: "/srv/metis",
+      baselineBranch: "fix/relay-keepalive",
       status: "idle",
       unread: true,
       pinned: false,
       archived: false,
       diffStat: "+34 -9",
       updatedLabel: "14m",
+      updatedAtMs: now - 14 * MINUTE,
+      cwdExists: true,
       provider: "openai",
       model: "gpt-5.4-codex",
       permissionPreset: "default",
@@ -172,13 +530,17 @@ function baseSessions(): SessionItem[] {
       hostName: "local-mac",
       isRemote: false,
       project: "metis",
+      workspaceId: "ws-local-metis",
       cwd: "~/project/metis",
       branch: "main",
       status: "archived",
       unread: false,
       pinned: false,
       archived: true,
-      updatedLabel: "3d",
+      updatedLabel: "2h",
+      updatedAtMs: now - 2 * HOUR,
+      archivedAtMs: now - 2 * HOUR,
+      cwdExists: true,
       telemetry: makeTelemetry(
         "local-mac",
         "main",
@@ -205,19 +567,68 @@ function baseSessions(): SessionItem[] {
       ),
     },
     {
+      id: "acp-agy-arch-1",
+      title: "归档：外部引擎 Worktree 迁移审查",
+      hostId: "local",
+      hostName: "local-mac",
+      isRemote: false,
+      project: "metis",
+      cwd: "~/project/metis/.worktrees/wt-legacy-acp",
+      branch: "feat/acp-archive-spike",
+      isWorktree: true,
+      isManagedWorktree: true,
+      repoRoot: "~/project/metis",
+      mainRepoRoot: "~/project/metis",
+      status: "archived",
+      unread: false,
+      pinned: false,
+      archived: true,
+      updatedLabel: "3d",
+      updatedAtMs: now - 3 * DAY,
+      archivedAtMs: now - 3 * DAY,
+      cwdExists: false,
+      engineLabel: "agy",
+      provider: "acp:agy",
+      model: "gemini-2.5-pro",
+      effort: "high",
+      telemetry: makeTelemetry(
+        "local-mac",
+        "feat/acp-archive-spike",
+        0,
+        0,
+        52.4,
+        82,
+        31,
+        "62.0k",
+        {
+          contextUsedTokens: 62_000,
+          contextWindow: 200_000,
+          ttftMs: 440,
+          llmMs: 9_800,
+          toolMs: 1_450,
+        },
+      ),
+    },
+    {
       id: "s-arch-2",
       title: "归档：TUI 弱网重连状态机草案",
       hostId: "nix-home",
       hostName: "nix-home",
       isRemote: true,
       project: "gpu-worker",
+      workspaceId: "ws-nix-gpu",
       cwd: "/srv/gpu-worker",
       branch: "chore/tui-reconnect",
+      isWorktree: true,
+      repoRoot: "/srv/gpu-worker-main",
       status: "archived",
       unread: false,
       pinned: false,
       archived: true,
-      updatedLabel: "6d",
+      updatedLabel: "14d",
+      updatedAtMs: now - 14 * DAY,
+      archivedAtMs: now - 14 * DAY,
+      cwdExists: true,
       telemetry: makeTelemetry(
         "nix-home",
         "chore/tui-reconnect",
@@ -370,6 +781,42 @@ function baseMessages(): Record<string, MessageItem[]> {
         },
       },
     ],
+    "s-arch-1": [
+      {
+        id: "m-arch-11",
+        seq: 1,
+        role: "user",
+        timestamp: "08:10",
+        content: "校验协议契约脚本是否覆盖 `dsh-adapter` 边界检查。",
+      },
+      {
+        id: "m-arch-12",
+        seq: 2,
+        role: "assistant",
+        timestamp: "08:11",
+        elapsedMs: 4_120,
+        content:
+          "已核对 `scripts/verify-contract.mjs`，所有 `@deepseek-ai/dsh*` 导入均被限制在 `packages/dsh-adapter` 内。",
+      },
+    ],
+    "acp-agy-arch-1": [
+      {
+        id: "acp-u-acp-agy-arch-1-1",
+        seq: 1,
+        role: "user",
+        timestamp: "16:20",
+        content: "梳理外部引擎会话在删除 Worktree 后的归档保留与只读回看策略。",
+      },
+      {
+        id: "acp-a-acp-agy-arch-1-2",
+        seq: 2,
+        role: "assistant",
+        timestamp: "16:21",
+        elapsedMs: 5_340,
+        content:
+          "已完成迁移审查：删除 Worktree 前调用 `acp.sessionArchive` 释放目录句柄并持久化完整对话记录，删除后标记 `cwdExists: false` 以仅允许只读回看或永久删除。",
+      },
+    ],
   };
 }
 
@@ -399,7 +846,13 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
     },
     activeProvider: "anthropic",
     lastError: null,
-    hosts: BASE_HOSTS.map((h) => ({ ...h, projects: [...h.projects] })),
+    hosts: BASE_HOSTS.map((h) => ({
+      ...h,
+      projects: [...h.projects],
+      ...(h.workspaceEntries
+        ? { workspaceEntries: h.workspaceEntries.map((e) => ({ ...e })) }
+        : {}),
+    })),
     sessions: baseSessions(),
     draftSession: null,
     activeSessionId: "s-1",
@@ -453,6 +906,8 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
         status: "open",
       },
     ],
+    gitStatusByCwd: buildBaseGitStatusByCwd(),
+    worktreesByRepo: buildBaseWorktreesSnapshot(),
     lastUndoArchive: null,
   };
 
@@ -543,7 +998,18 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
       ],
     };
   } else if (fixture === "offline") {
-    if (snap.hosts[1]) snap.hosts[1].status = "offline";
+    const offlineHost = snap.hosts[1];
+    if (offlineHost) {
+      offlineHost.status = "offline";
+      if (offlineHost.workspaceEntries) {
+        (
+          offlineHost as { workspaceEntries?: readonly WorkspaceEntry[] }
+        ).workspaceEntries = offlineHost.workspaceEntries.map((entry) => {
+          const { pathExists: _drop, ...rest } = entry;
+          return rest;
+        });
+      }
+    }
     snap.activeSessionId = "s-2";
   }
   return snap;

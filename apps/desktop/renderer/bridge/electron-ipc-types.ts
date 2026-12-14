@@ -3,6 +3,8 @@ import type {
   HostStatus,
   ReadingDensity,
   ThemePreference,
+  WorkspaceGitStatus,
+  WorkspaceGitWorktreeEntry,
 } from "./types";
 
 export interface ElectronIpcResult<T = unknown> {
@@ -112,6 +114,78 @@ export interface ElectronDesktopApi {
       title?: string;
     }): RpcRes;
     browseDir?(req: { nodeId: string; path?: string }): RpcRes;
+    openPath?(localPath: string): RpcRes<{ readonly path: string }>;
+    delete?(req: {
+      nodeId?: string;
+      workspaceId: string;
+    }): RpcRes<{ deleted?: boolean; workspaceId?: string }>;
+    checkPaths?(req: { nodeId?: string; paths: readonly string[] }): RpcRes<{
+      results: Record<
+        string,
+        {
+          exists: boolean;
+          isDirectory: boolean;
+          isGitRepo: boolean;
+          isWorktree: boolean;
+          branch: string;
+        }
+      >;
+    }>;
+    gitStatus?(req: {
+      nodeId?: string;
+      sessionId?: string;
+      cwd?: string;
+      mode?: "head" | "full";
+      includeBranches?: boolean;
+    }): RpcRes<WorkspaceGitStatus>;
+    gitCheckout?(req: {
+      nodeId?: string;
+      cwd: string;
+      branch: string;
+      create?: boolean;
+      baseRef?: string;
+    }): RpcRes<WorkspaceGitStatus>;
+    gitWorktreeCreate?(req: {
+      nodeId?: string;
+      cwd: string;
+      baseRef?: string;
+      branchName?: string;
+      existingBranch?: string;
+    }): RpcRes<{
+      ok: boolean;
+      worktreePath: string;
+      branch: string;
+      baseRef?: string;
+      repoRoot: string;
+      git?: WorkspaceGitStatus;
+    }>;
+    gitWorktrees?(req: {
+      nodeId?: string;
+      cwd: string;
+      includeStatus?: boolean;
+      refresh?: boolean;
+    }): RpcRes<{
+      repoRoot: string;
+      managedRoot: string;
+      worktrees: readonly WorkspaceGitWorktreeEntry[];
+      refreshedAt: number;
+    }>;
+    gitWorktreeRemove?(req: {
+      nodeId?: string;
+      cwd?: string;
+      worktreePath: string;
+      force?: boolean;
+      deleteBranch?: boolean;
+      allowExternal?: boolean;
+    }): RpcRes<{
+      ok: boolean;
+      removedPath: string;
+      repoRoot?: string;
+      branch?: string;
+      branchDeleted?: boolean;
+      branchDeleteError?: string;
+      dirtyCount?: number;
+    }>;
   };
   readonly sessions?: {
     list(req: { nodeId: string }): RpcRes;
@@ -295,6 +369,20 @@ export interface ElectronDesktopApi {
       cancel?: boolean;
     }): RpcRes;
     sessionClose(req: { nodeId: string; sessionId: string }): RpcRes;
+    sessionArchive?(req: {
+      nodeId?: string;
+      sessionId: string;
+      force?: boolean;
+    }): RpcRes<{ ok: boolean; session?: unknown; code?: string; error?: string }>;
+    sessionRestore?(req: {
+      nodeId?: string;
+      sessionId: string;
+    }): RpcRes<{ ok: boolean; session?: unknown; code?: string; error?: string }>;
+    sessionDelete?(req: {
+      nodeId?: string;
+      sessionId: string;
+      force?: boolean;
+    }): RpcRes<{ ok: boolean; code?: string; error?: string }>;
   };
   readonly workspace?: {
     diff(req: WorkspaceDiffRequest): RpcRes;

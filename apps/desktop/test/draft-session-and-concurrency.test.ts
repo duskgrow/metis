@@ -1518,3 +1518,1234 @@ test("draft materialization sets optimistic title and hydrateNodeData does not r
     "排查 Tool Call 与标题同步",
   );
 });
+
+test("deleteWorkspace blocks busy sessions, archives idle sessions on demand, and cleans or switches draftSession", async () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts.push({
+    id: "local",
+    name: "本机",
+    isLocal: true,
+    status: "online",
+    lifecycle: "active",
+    endpoint: "local",
+    projects: ["repo-a", "repo-b"],
+    workspaceEntries: [
+      {
+        id: "ws-a",
+        project: "repo-a",
+        cwd: "/work/repo-a",
+        pathExists: true,
+        isGitRepo: true,
+        branch: "main",
+      },
+      {
+        id: "ws-b",
+        project: "repo-b",
+        cwd: "/work/repo-b",
+        pathExists: true,
+        isGitRepo: true,
+        branch: "dev",
+      },
+    ],
+    pendingCount: 0,
+    runningCount: 0,
+  });
+
+  state.sessions = [
+    makeSession("s-busy", {
+      workspaceId: "ws-a",
+      project: "repo-a",
+      cwd: "/work/repo-a",
+      status: "running",
+    }),
+    makeSession("s-idle", {
+      workspaceId: "ws-a",
+      project: "repo-a",
+      cwd: "/work/repo-a",
+      status: "idle",
+    }),
+    makeSession("acp-1", {
+      workspaceId: "ws-a",
+      project: "repo-a",
+      cwd: "/work/repo-a",
+      status: "idle",
+      provider: "acp:codex",
+    }),
+  ];
+  state.draftSession = {
+    ...makeSession("draft:local:ws-a", {
+      isDraft: true,
+      workspaceId: "ws-a",
+      project: "repo-a",
+      cwd: "/work/repo-a",
+      draftGit: { mode: "worktree", baseBranch: "main" },
+    }),
+  };
+  state.messagesBySession["draft:local:ws-a"] = [];
+
+  let wsItems = [
+    { workspaceId: "ws-a", title: "repo-a", path: "/work/repo-a" },
+    { workspaceId: "ws-b", title: "repo-b", path: "/work/repo-b" },
+  ];
+  const deletedWsIds: string[] = [];
+  const archivedSids: string[] = [];
+  const acpArchivedSids: string[] = [];
+
+  const api = {
+    workspaces: {
+      list: async () => ({ ok: true, data: { items: wsItems } }),
+      create: async () => ({ ok: true, data: {} }),
+      pickDir: async () => ({ ok: true, data: null }),
+      delete: async (req: { workspaceId: string }) => {
+        deletedWsIds.push(req.workspaceId);
+        wsItems = wsItems.filter((w) => w.workspaceId !== req.workspaceId);
+        return {
+          ok: true,
+          data: { deleted: true, workspaceId: req.workspaceId },
+        };
+      },
+      checkPaths: async (req: { paths: readonly string[] }) => ({
+        ok: true,
+        data: {
+          results: Object.fromEntries(
+            req.paths.map((p) => [
+              p,
+              {
+                exists: false,
+                isDirectory: false,
+                isGitRepo: false,
+                isWorktree: false,
+                branch: "",
+              },
+            ]),
+          ),
+        },
+      }),
+    },
+    sessions: {
+      list: async () => ({
+        ok: true,
+        data: {
+          items: state.sessions.map((s) => ({
+            sessionId: s.id,
+            cwd: s.cwd,
+            running: s.status === "running",
+            archived: s.archived,
+            title: s.title,
+          })),
+        },
+      }),
+      archive: async (req: { sessionId: string }) => {
+        archivedSids.push(req.sessionId);
+        return { ok: true, data: {} };
+      },
+    },
+    acp: {
+      sessionArchive: async (req: { sessionId: string }) => {
+        acpArchivedSids.push(req.sessionId);
+        return { ok: true, data: { ok: true } };
+      },
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const extra = createElectronExtraActions({
+    api,
+    state,
+    emit: () => {},
+    recordError: (_res, fb) => {
+      state.lastError = fb;
+    },
+    applyCoordinator: () => {},
+    hydrateAndSync: async (nodeId) => {
+      await hydrateNodeData(api, state, nodeId);
+    },
+    refreshLiveState: async () => {},
+  });
+
+  // 1. Busy session in ws-a blocks deleteWorkspace
+  const blocked = await extra.deleteWorkspace("local", "ws-a", {
+    archiveActiveSessions: true,
+  });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error ?? "", /正在运行|待处理/);
+  assert.deepEqual(deletedWsIds, []);
+  assert.deepEqual(archivedSids, []);
+
+  // 2. Once busy session is idle, archiveActiveSessions archives idle DSH & ACP sessions and removes ws-a
+  state.sessions[0]!.status = "idle";
+  const removed = await extra.deleteWorkspace("local", "ws-a", {
+    archiveActiveSessions: true,
+  });
+  assert.equal(removed.ok, true);
+  assert.deepEqual(archivedSids, ["s-busy", "s-idle"]);
+  assert.deepEqual(acpArchivedSids, ["acp-1"]);
+  assert.deepEqual(removed.archivedSessionIds, ["acp-1", "s-busy", "s-idle"]);
+  assert.deepEqual(deletedWsIds, ["ws-a"]);
+  assert.deepEqual(
+    state.hosts[0]!.workspaceEntries?.map((e) => e.id),
+    ["ws-b"],
+  );
+  // Draft targeting removed ws-a switches to next available ws-b and resets draftGit
+  assert.equal(state.draftSession?.workspaceId, "ws-b");
+  assert.equal(state.draftSession?.cwd, "/work/repo-b");
+  assert.deepEqual(state.draftSession?.draftGit, { mode: "local" });
+
+  // 3. Deleting the last remaining workspace clears draftSession to null
+  const removedLast = await extra.deleteWorkspace("local", "ws-b");
+  assert.equal(removedLast.ok, true);
+  assert.equal(state.draftSession, null);
+  assert.deepEqual(state.hosts[0]!.workspaceEntries, []);
+
+  // 4. Offline host never gets pathExists=false from checkWorkspacePaths
+  state.hosts[0]!.status = "offline";
+  (
+    state.hosts[0]! as {
+      workspaceEntries?: readonly {
+        id: string;
+        project: string;
+        cwd: string;
+        pathExists?: boolean;
+      }[];
+    }
+  ).workspaceEntries = [{ id: "ws-x", project: "x", cwd: "/work/x" }];
+  await extra.checkWorkspacePaths("local");
+  assert.equal(state.hosts[0]!.workspaceEntries?.[0]?.pathExists, undefined);
+});
+
+test("L1/L2 git refresh detects branch drift, preserves/invalidates L2 branches, and clears drift via acknowledge/checkout", async () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts.push({
+    id: "local",
+    name: "本机",
+    isLocal: true,
+    status: "online",
+    lifecycle: "active",
+    endpoint: "local",
+    projects: ["metis"],
+    workspaceEntries: [
+      {
+        id: "ws-1",
+        project: "metis",
+        cwd: "/work/metis",
+        pathExists: true,
+        isGitRepo: true,
+        branch: "main",
+      },
+    ],
+    pendingCount: 0,
+    runningCount: 0,
+  });
+  state.sessions = [
+    makeSession("s-main", {
+      cwd: "/work/metis",
+      branch: "main",
+      status: "idle",
+    }),
+    makeSession("s-wt", {
+      cwd: "/work/metis-wt",
+      branch: "wt/a",
+      isWorktree: true,
+      baselineBranch: "wt/a",
+      status: "idle",
+    }),
+  ];
+
+  let currentBranch = "main";
+  let currentDirty = 2;
+  let nowMs = 10_000;
+
+  const api = {
+    workspaces: {
+      list: async () => ({ ok: true, data: { items: [] } }),
+      create: async () => ({ ok: true, data: {} }),
+      pickDir: async () => ({ ok: true, data: null }),
+      gitStatus: async (req: {
+        cwd?: string;
+        mode?: "head" | "full";
+        includeBranches?: boolean;
+      }) => {
+        const isWt = req.cwd === "/work/metis-wt";
+        const base = {
+          cwd: req.cwd ?? "/work/metis",
+          pathExists: true,
+          isGitRepo: true,
+          repoRoot: "/work/metis",
+          isWorktree: isWt,
+          branch: isWt ? "wt/changed" : currentBranch,
+          detached: false,
+          headSha: "abc1234",
+          refreshedAt: nowMs,
+        };
+        if (req.mode === "full" || req.includeBranches) {
+          return {
+            ok: true,
+            data: {
+              ...base,
+              dirtyCount: currentDirty,
+              branches: [
+                { name: "main", current: currentBranch === "main" },
+                { name: "feat/drift", current: currentBranch === "feat/drift" },
+                { name: "feat/new", current: currentBranch === "feat/new" },
+              ],
+            },
+          };
+        }
+        return { ok: true, data: base };
+      },
+      gitCheckout: async (req: { cwd: string; branch: string }) => {
+        currentBranch = req.branch;
+        return {
+          ok: true,
+          data: {
+            cwd: req.cwd,
+            pathExists: true,
+            isGitRepo: true,
+            repoRoot: "/work/metis",
+            isWorktree: false,
+            branch: req.branch,
+            detached: false,
+            headSha: "def5678",
+            dirtyCount: 0,
+            branches: [
+              { name: "main", current: req.branch === "main" },
+              { name: "feat/drift", current: req.branch === "feat/drift" },
+              { name: "feat/new", current: req.branch === "feat/new" },
+            ],
+            refreshedAt: nowMs,
+          },
+        };
+      },
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const extra = createElectronExtraActions({
+    api,
+    state,
+    emit: () => {},
+    recordError: (_res, fb) => {
+      state.lastError = fb;
+    },
+    applyCoordinator: () => {},
+    hydrateAndSync: async () => {},
+    refreshLiveState: async () => {},
+    now: () => nowMs,
+  });
+
+  // 1. L2 full refresh caches branches & sets baselineBranch=main
+  await extra.refreshWorkspaceGit("local", "/work/metis", {
+    mode: "full",
+    includeBranches: true,
+  });
+  const key = "local::/work/metis";
+  assert.equal(state.gitStatusByCwd[key]?.branches?.length, 3);
+  assert.equal(state.sessions[0]!.baselineBranch, "main");
+  assert.equal(state.sessions[0]!.branchDrift, null);
+
+  // 2. L1 head refresh on same branch preserves cached L2 branches
+  nowMs += 1000;
+  await extra.refreshWorkspaceGit("local", "/work/metis", { mode: "head" });
+  assert.equal(state.gitStatusByCwd[key]?.branches?.length, 3);
+
+  // 3. External branch switch A -> B while running triggers drift & clears stale L2 fields
+  state.sessions[0]!.status = "running";
+  currentBranch = "feat/drift";
+  nowMs += 1000;
+  await extra.refreshWorkspaceGit("local", "/work/metis", { mode: "head" });
+  assert.equal(state.gitStatusByCwd[key]?.branches, undefined);
+  assert.equal(state.gitStatusByCwd[key]?.dirtyCount, undefined);
+  assert.equal(state.sessions[0]!.branch, "feat/drift");
+  assert.deepEqual(state.sessions[0]!.branchDrift, {
+    from: "main",
+    to: "feat/drift",
+    duringRun: true,
+    detectedAt: nowMs,
+  });
+
+  // 4. Checkout blocked while session is running
+  const busyCheckout = await extra.checkoutWorkspaceBranch(
+    "local",
+    "/work/metis",
+    { branch: "feat/new", sessionId: "s-main" },
+  );
+  assert.equal(busyCheckout.ok, false);
+  assert.equal(busyCheckout.code, "SESSION_BUSY");
+
+  // 5. acknowledgeBranchDrift updates baselineBranch to current branch and clears branchDrift
+  extra.acknowledgeBranchDrift("s-main");
+  assert.equal(state.sessions[0]!.baselineBranch, "feat/drift");
+  assert.equal(state.sessions[0]!.branchDrift, null);
+
+  // 6. Another external drift feat/drift -> main, then idle checkoutWorkspaceBranch clears drift and updates baseline
+  state.sessions[0]!.status = "idle";
+  currentBranch = "main";
+  nowMs += 1000;
+  await extra.refreshWorkspaceGit("local", "/work/metis", { mode: "head" });
+  assert.equal(state.sessions[0]!.branchDrift?.from, "feat/drift");
+  assert.equal(state.sessions[0]!.branchDrift?.to, "main");
+  assert.equal(state.sessions[0]!.branchDrift?.duringRun, false);
+
+  const checkoutOk = await extra.checkoutWorkspaceBranch(
+    "local",
+    "/work/metis",
+    { branch: "feat/new", sessionId: "s-main" },
+  );
+  assert.equal(checkoutOk.ok, true);
+  assert.equal(state.sessions[0]!.branch, "feat/new");
+  assert.equal(state.sessions[0]!.baselineBranch, "feat/new");
+  assert.equal(state.sessions[0]!.branchDrift, null);
+
+  // 7. Worktree sessions do not raise branchDrift warnings
+  await extra.refreshWorkspaceGit("local", "/work/metis-wt", { mode: "head" });
+  assert.equal(state.sessions[1]!.branch, "wt/changed");
+  assert.equal(state.sessions[1]!.branchDrift, undefined);
+
+  // 8. Stream events trigger onGitRefresh with >=1500ms throttling for shell tool/result
+  const refreshes: Array<{ hostId: string; cwd: string; reason: string }> = [];
+  let streamNow = 50_000;
+  const streamHooks = {
+    ...noopHooks,
+    now: () => streamNow,
+    onGitRefresh: (hostId: string, cwd: string, reason: string) => {
+      refreshes.push({ hostId, cwd, reason });
+    },
+  };
+  applyElectronStreamBatch(
+    {
+      seq: 1,
+      flushedAt: streamNow,
+      events: [
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-main",
+          timestamp: streamNow,
+          payload: { type: "turn/start" },
+        },
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-main",
+          timestamp: streamNow,
+          payload: {
+            type: "tool/result",
+            data: { toolName: "bash", toolCallId: "tc-1", output: "ok" },
+          },
+        },
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-main",
+          timestamp: streamNow + 500,
+          payload: {
+            type: "tool/result",
+            data: { toolName: "bash", toolCallId: "tc-2", output: "ok" },
+          },
+        },
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-main",
+          timestamp: streamNow + 600,
+          payload: {
+            type: "tool/result",
+            data: { toolName: "read_file", toolCallId: "tc-3", output: "ok" },
+          },
+        },
+      ],
+    },
+    state,
+    streamHooks,
+  );
+  // Expect turn/start + 1 throttled bash tool/result (2nd bash within 1500ms skipped; read_file ignored)
+  assert.deepEqual(
+    refreshes.map((r) => r.reason),
+    ["turn/start", "shell/tool_result"],
+  );
+
+  // After 1500ms, another shell tool/result fires again, plus turn/end
+  streamNow += 1600;
+  applyElectronStreamBatch(
+    {
+      seq: 2,
+      flushedAt: streamNow,
+      events: [
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-main",
+          timestamp: streamNow,
+          payload: {
+            type: "tool/result",
+            data: { toolName: "shell_exec", toolCallId: "tc-4", output: "ok" },
+          },
+        },
+        {
+          type: "session.event",
+          nodeId: "local",
+          sessionId: "s-main",
+          timestamp: streamNow,
+          payload: { type: "turn/end" },
+        },
+      ],
+    },
+    state,
+    streamHooks,
+  );
+  assert.deepEqual(
+    refreshes.map((r) => r.reason),
+    ["turn/start", "shell/tool_result", "shell/tool_result", "turn/end"],
+  );
+});
+
+test("draft worktree mode calls gitWorktreeCreate before session creation and never falls back to main repo on failure", async () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts.push({
+    id: "local",
+    name: "本机",
+    isLocal: true,
+    status: "online",
+    lifecycle: "active",
+    endpoint: "local",
+    projects: ["metis", "other"],
+    workspaceEntries: [
+      {
+        id: "ws-1",
+        project: "metis",
+        cwd: "/work/metis",
+        pathExists: true,
+        isGitRepo: true,
+        branch: "main",
+      },
+      {
+        id: "ws-2",
+        project: "other",
+        cwd: "/work/other",
+        pathExists: true,
+        isGitRepo: true,
+        branch: "dev",
+      },
+    ],
+    pendingCount: 0,
+    runningCount: 0,
+  });
+  state.modelCatalogByNode["local"] = [
+    {
+      id: "claude-sonnet-4-6",
+      provider: "anthropic",
+      providerName: "Anthropic",
+      displayName: "Claude Sonnet 4.6",
+      supportsTools: true,
+      supportsVision: true,
+      reasoning: { kind: "none" },
+      configured: true,
+    },
+  ];
+
+  const callOrder: Array<{ method: string; req: unknown }> = [];
+  let failWorktree = true;
+
+  const api = {
+    workspaces: {
+      list: async () => ({ ok: true, data: { items: [] } }),
+      create: async () => ({ ok: true, data: {} }),
+      pickDir: async () => ({ ok: true, data: null }),
+      gitWorktreeCreate: async (req: unknown) => {
+        callOrder.push({ method: "workspaces.gitWorktreeCreate", req });
+        if (failWorktree) {
+          return { ok: false, error: "worktree path already exists" };
+        }
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            worktreePath: "/work/.worktrees/metis-wt-1",
+            branch: "wt/main-01",
+            baseRef: "main",
+            repoRoot: "/work/metis",
+          },
+        };
+      },
+    },
+    sessions: {
+      list: async () => ({ ok: true, data: { items: [] } }),
+      create: async (req: unknown) => {
+        callOrder.push({ method: "sessions.create", req });
+        return { ok: true, data: { sessionId: "real-wt-s1" } };
+      },
+    },
+    models: {
+      list: async () => ({ ok: true, data: {} }),
+      listConfigurable: async () => ({ ok: true, data: {} }),
+      discover: async () => ({ ok: true, data: { models: [] } }),
+      select: async (req: unknown) => {
+        callOrder.push({ method: "models.select", req });
+        return { ok: true, data: {} };
+      },
+    },
+    chat: {
+      history: async () => ({ ok: true, data: [] }),
+      send: async (req: unknown) => {
+        callOrder.push({ method: "chat.send", req });
+        return { ok: true, data: {} };
+      },
+      steer: async () => ({ ok: true, data: {} }),
+      queue: async () => ({ ok: true, data: {} }),
+      abort: async () => ({ ok: true, data: {} }),
+      exportMarkdown: async () => ({ ok: true, data: "" }),
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const gitRefreshCalls: Array<{ hostId: string; cwd: string }> = [];
+  const sessionActions = createElectronSessionActions({
+    api,
+    state,
+    emit: () => {},
+    recordError: (res, fb) => {
+      state.lastError = res?.error || fb;
+    },
+    nodeIdFor: () => "local",
+    resolveWorkspaceId: (_n, ref) => (ref === "metis" ? "ws-1" : "ws-2"),
+    resolveWorkspaceInfo: (_n, ref) =>
+      ref === "metis" || ref === "ws-1"
+        ? { id: "ws-1", title: "metis", path: "/work/metis" }
+        : { id: "ws-2", title: "other", path: "/work/other" },
+    followActive: async () => {},
+    hydrateAndSync: async () => {},
+    onGitRefresh: (hostId, cwd) => {
+      gitRefreshCalls.push({ hostId, cwd });
+    },
+  });
+
+  // 1. Draft defaults to local mode and triggers L1 refresh
+  const draft1 = await sessionActions.createSession("local", "metis");
+  assert.ok(draft1);
+  assert.deepEqual(draft1?.draftGit, { mode: "local" });
+  assert.deepEqual(gitRefreshCalls, [{ hostId: "local", cwd: "/work/metis" }]);
+
+  // 2. Switching project resets draftGit back to local (clears baseBranch)
+  sessionActions.setDraftGitConfig({ mode: "worktree", baseBranch: "main" });
+  assert.deepEqual(state.draftSession?.draftGit, {
+    mode: "worktree",
+    baseBranch: "main",
+  });
+  await sessionActions.createSession("local", "other");
+  assert.deepEqual(state.draftSession?.draftGit, { mode: "local" });
+
+  // Switch back to metis and configure worktree mode
+  const draft = await sessionActions.createSession("local", "metis");
+  assert.ok(draft);
+  sessionActions.setDraftGitConfig({ mode: "worktree", baseBranch: "main" });
+
+  // 3. Failure in gitWorktreeCreate rolls back draft & NEVER falls back to main repo
+  await sessionActions.sendMessage(draft!.id, "在独立 worktree 中重构认证模块");
+  assert.deepEqual(
+    callOrder.map((c) => c.method),
+    ["workspaces.gitWorktreeCreate"],
+  );
+  assert.equal(state.draftSession?.id, draft!.id);
+  assert.equal(state.draftSession?.status, "idle");
+  assert.equal(
+    state.draftSession?.draftPrefill,
+    "在独立 worktree 中重构认证模块",
+  );
+  assert.equal(state.messagesBySession[draft!.id]?.length, 0);
+  assert.equal(state.sessions.length, 0);
+  assert.ok(state.lastError);
+
+  // 4. Succeeding gitWorktreeCreate passes cwd=worktreePath (NO main workspaceId) and tags session as worktree
+  callOrder.length = 0;
+  failWorktree = false;
+  await sessionActions.sendMessage(draft!.id, "在独立 worktree 中重构认证模块");
+  assert.deepEqual(
+    callOrder.map((c) => c.method),
+    [
+      "workspaces.gitWorktreeCreate",
+      "sessions.create",
+      "models.select",
+      "chat.send",
+    ],
+  );
+  assert.deepEqual(callOrder[0]!.req, {
+    nodeId: "local",
+    cwd: "/work/metis",
+    baseRef: "main",
+  });
+  assert.deepEqual(callOrder[1]!.req, {
+    nodeId: "local",
+    cwd: "/work/.worktrees/metis-wt-1",
+  });
+  assert.equal(state.draftSession, null);
+  assert.equal(state.activeSessionId, "real-wt-s1");
+  const created = state.sessions.find((s) => s.id === "real-wt-s1");
+  assert.ok(created);
+  assert.equal(created?.cwd, "/work/.worktrees/metis-wt-1");
+  assert.equal(created?.workspaceId, undefined);
+  assert.equal(created?.isWorktree, true);
+  assert.equal(created?.branch, "wt/main-01");
+  assert.equal(created?.baselineBranch, "wt/main-01");
+  assert.equal(created?.repoRoot, "/work/metis");
+  assert.equal(created?.draftGit, undefined);
+
+  // 5. Mock bridge also supports draft worktree materialization, checkout, and workspace deletion
+  const mockBridge = createMockBridge("normal");
+  const mockDraft = await mockBridge.createSession("local", "metis");
+  assert.ok(mockDraft);
+  mockBridge.setDraftGitConfig({ mode: "worktree", baseBranch: "main" });
+  await mockBridge.sendMessage(mockDraft!.id, "mock worktree test");
+  const mockSnap = await mockBridge.getSnapshot();
+  const mockMat = mockSnap.sessions.find(
+    (s) => s.id === mockSnap.activeSessionId,
+  );
+  assert.equal(mockMat?.isWorktree, true);
+  assert.equal(mockMat?.repoRoot, "~/project/metis");
+  assert.ok(mockMat?.cwd.includes("/.worktrees/"));
+  const coRes = await mockBridge.checkoutWorkspaceBranch(
+    "local",
+    "~/project/metis",
+    { branch: "main", sessionId: "s-1" },
+  );
+  assert.equal(coRes.ok, true);
+});
+
+test("draft worktree mode validates and forwards custom branchName to gitWorktreeCreate (Electron & Mock)", async () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts.push({
+    id: "local",
+    name: "本机",
+    isLocal: true,
+    status: "online",
+    lifecycle: "active",
+    endpoint: "local",
+    projects: ["metis"],
+    workspaceEntries: [
+      {
+        id: "ws-1",
+        project: "metis",
+        cwd: "/work/metis",
+        pathExists: true,
+        isGitRepo: true,
+        branch: "main",
+      },
+    ],
+    pendingCount: 0,
+    runningCount: 0,
+  });
+  state.modelCatalogByNode["local"] = [
+    {
+      id: "claude-sonnet-4-6",
+      provider: "anthropic",
+      providerName: "Anthropic",
+      displayName: "Claude Sonnet 4.6",
+      supportsTools: true,
+      supportsVision: true,
+      reasoning: { kind: "none" },
+      configured: true,
+    },
+  ];
+
+  const wtCreateCalls: unknown[] = [];
+  const sessionCreateCalls: unknown[] = [];
+
+  const api = {
+    workspaces: {
+      list: async () => ({ ok: true, data: { items: [] } }),
+      create: async () => ({ ok: true, data: {} }),
+      pickDir: async () => ({ ok: true, data: null }),
+      gitWorktreeCreate: async (req: {
+        nodeId?: string;
+        cwd: string;
+        baseRef?: string;
+        branchName?: string;
+      }) => {
+        wtCreateCalls.push(req);
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            worktreePath: "/work/.worktrees/metis-custom",
+            branch: req.branchName || "metis/wt-auto",
+            baseRef: req.baseRef || "main",
+            repoRoot: "/work/metis",
+          },
+        };
+      },
+    },
+    sessions: {
+      list: async () => ({ ok: true, data: { items: [] } }),
+      create: async (req: unknown) => {
+        sessionCreateCalls.push(req);
+        return { ok: true, data: { sessionId: "real-custom-wt" } };
+      },
+    },
+    models: {
+      list: async () => ({ ok: true, data: {} }),
+      listConfigurable: async () => ({ ok: true, data: {} }),
+      discover: async () => ({ ok: true, data: { models: [] } }),
+      select: async () => ({ ok: true, data: {} }),
+    },
+    chat: {
+      history: async () => ({ ok: true, data: [] }),
+      send: async () => ({ ok: true, data: {} }),
+      steer: async () => ({ ok: true, data: {} }),
+      queue: async () => ({ ok: true, data: {} }),
+      abort: async () => ({ ok: true, data: {} }),
+      exportMarkdown: async () => ({ ok: true, data: "" }),
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const sessionActions = createElectronSessionActions({
+    api,
+    state,
+    emit: () => {},
+    recordError: (res, fb) => {
+      state.lastError = res?.error || fb;
+    },
+    nodeIdFor: () => "local",
+    resolveWorkspaceId: () => "ws-1",
+    resolveWorkspaceInfo: () => ({
+      id: "ws-1",
+      title: "metis",
+      path: "/work/metis",
+    }),
+    followActive: async () => {},
+    hydrateAndSync: async () => {},
+  });
+
+  const draft = await sessionActions.createSession("local", "metis");
+  assert.ok(draft);
+
+  // 1. Invalid custom branchName is rejected before calling gitWorktreeCreate or sessions.create
+  sessionActions.setDraftGitConfig({
+    mode: "worktree",
+    baseBranch: "main",
+    branchName: "feat/invalid..branch",
+  });
+  await sessionActions.sendMessage(draft!.id, "校验非法分支名");
+  assert.equal(wtCreateCalls.length, 0);
+  assert.equal(sessionCreateCalls.length, 0);
+  assert.equal(state.draftSession?.id, draft!.id);
+  assert.equal(state.draftSession?.draftPrefill, "校验非法分支名");
+  assert.match(state.lastError ?? "", /无效的 Git 分支名/);
+
+  // 2. Valid trimmed custom branchName is forwarded to gitWorktreeCreate
+  state.lastError = null;
+  sessionActions.setDraftGitConfig({
+    mode: "worktree",
+    baseBranch: "  main  ",
+    branchName: "  feat/custom-wt-01  ",
+  });
+  assert.deepEqual(state.draftSession?.draftGit, {
+    mode: "worktree",
+    baseBranch: "main",
+    branchName: "feat/custom-wt-01",
+  });
+
+  await sessionActions.sendMessage(draft!.id, "使用自定义分支创建 worktree");
+  assert.deepEqual(wtCreateCalls, [
+    {
+      nodeId: "local",
+      cwd: "/work/metis",
+      baseRef: "main",
+      branchName: "feat/custom-wt-01",
+    },
+  ]);
+  assert.equal(sessionCreateCalls.length, 1);
+  const created = state.sessions.find((s) => s.id === "real-custom-wt");
+  assert.equal(created?.branch, "feat/custom-wt-01");
+  assert.equal(created?.baselineBranch, "feat/custom-wt-01");
+  assert.equal(created?.isWorktree, true);
+
+  // 3. Mock bridge validates custom branchName, uses custom name or metis/wt-* default, and registers worktree
+  const mockBridge = createMockBridge("normal");
+  const mockDraft1 = await mockBridge.createSession("local", "metis");
+  assert.ok(mockDraft1);
+  mockBridge.setDraftGitConfig({
+    mode: "worktree",
+    baseBranch: "main",
+    branchName: "-bad-flag",
+  });
+  await mockBridge.sendMessage(mockDraft1!.id, "invalid mock branch");
+  const snapAfterInvalid = await mockBridge.getSnapshot();
+  assert.equal(snapAfterInvalid.draftSession?.id, mockDraft1!.id);
+  assert.match(snapAfterInvalid.lastError ?? "", /无效的 Git 分支名/);
+
+  mockBridge.setDraftGitConfig({
+    mode: "worktree",
+    baseBranch: "main",
+    branchName: "feat/mock-custom-wt",
+  });
+  await mockBridge.sendMessage(mockDraft1!.id, "valid mock branch");
+  const snapCustom = await mockBridge.getSnapshot();
+  const customMat = snapCustom.sessions.find(
+    (s) => s.id === snapCustom.activeSessionId,
+  );
+  assert.equal(customMat?.branch, "feat/mock-custom-wt");
+  assert.equal(customMat?.isWorktree, true);
+  const mockWtList = await mockBridge.listWorkspaceWorktrees(
+    "local",
+    "~/project/metis",
+  );
+  assert.ok(
+    mockWtList?.worktrees.some(
+      (w) => w.path === customMat?.cwd && w.branch === "feat/mock-custom-wt",
+    ),
+  );
+
+  // Default branch name when branchName omitted uses metis/wt-*
+  const mockDraft2 = await mockBridge.createSession("local", "metis");
+  assert.ok(mockDraft2);
+  mockBridge.setDraftGitConfig({ mode: "worktree", baseBranch: "main" });
+  await mockBridge.sendMessage(mockDraft2!.id, "default mock wt branch");
+  const snapDefault = await mockBridge.getSnapshot();
+  const defaultMat = snapDefault.sessions.find(
+    (s) => s.id === snapDefault.activeSessionId,
+  );
+  assert.match(defaultMat?.branch ?? "", /^metis\/wt-/);
+});
+
+test("listWorkspaceWorktrees and removeWorkspaceWorktree guard active sessions, propagate DIRTY_WORKTREE without archiving, clear cache, archive on demand, and refresh main repo", async () => {
+  const state = buildInitialLiveSnapshot();
+  state.hosts.push({
+    id: "local",
+    name: "本机",
+    isLocal: true,
+    status: "online",
+    lifecycle: "active",
+    endpoint: "local",
+    projects: ["metis"],
+    workspaceEntries: [
+      {
+        id: "ws-main",
+        project: "metis",
+        cwd: "/work/metis",
+        pathExists: true,
+        isGitRepo: true,
+        branch: "main",
+      },
+    ],
+    pendingCount: 0,
+    runningCount: 0,
+  });
+
+  const wtPath1 = "/work/.worktrees/wt-1";
+  const wtPath2 = "/work/.worktrees/wt-2";
+  state.gitStatusByCwd[`local::${wtPath1}`] = {
+    cwd: wtPath1,
+    pathExists: true,
+    isGitRepo: true,
+    repoRoot: "/work/metis",
+    isWorktree: true,
+    branch: "feat/wt-1",
+    detached: false,
+    dirtyCount: 3,
+    refreshedAt: 1000,
+  };
+  state.gitStatusByCwd[`local::${wtPath2}`] = {
+    cwd: wtPath2,
+    pathExists: true,
+    isGitRepo: true,
+    repoRoot: "/work/metis",
+    isWorktree: true,
+    branch: "feat/wt-2",
+    detached: false,
+    dirtyCount: 0,
+    refreshedAt: 1000,
+  };
+
+  state.sessions = [
+    makeSession("s-wt1-busy", {
+      cwd: wtPath1,
+      branch: "feat/wt-1",
+      isWorktree: true,
+      repoRoot: "/work/metis",
+      status: "running",
+    }),
+    makeSession("s-wt1-idle", {
+      cwd: wtPath1,
+      branch: "feat/wt-1",
+      isWorktree: true,
+      repoRoot: "/work/metis",
+      status: "idle",
+    }),
+    makeSession("acp-wt1", {
+      cwd: wtPath1,
+      branch: "feat/wt-1",
+      isWorktree: true,
+      repoRoot: "/work/metis",
+      status: "idle",
+      provider: "acp:codex",
+    }),
+    makeSession("s-wt2-idle", {
+      cwd: wtPath2,
+      branch: "feat/wt-2",
+      isWorktree: true,
+      repoRoot: "/work/metis",
+      status: "idle",
+    }),
+  ];
+  state.draftSession = {
+    ...makeSession("draft:local:wt-1", {
+      isDraft: true,
+      cwd: wtPath1,
+      branch: "feat/wt-1",
+      isWorktree: true,
+      repoRoot: "/work/metis",
+    }),
+  };
+  state.messagesBySession["draft:local:wt-1"] = [];
+
+  const removeCalls: unknown[] = [];
+  const archivedSids: string[] = [];
+  const acpClosedSids: string[] = [];
+  const gitStatusCalls: unknown[] = [];
+
+  const api = {
+    workspaces: {
+      list: async () => ({ ok: true, data: { items: [] } }),
+      create: async () => ({ ok: true, data: {} }),
+      pickDir: async () => ({ ok: true, data: null }),
+      gitStatus: async (req: unknown) => {
+        gitStatusCalls.push(req);
+        return {
+          ok: true,
+          data: {
+            cwd: "/work/metis",
+            pathExists: true,
+            isGitRepo: true,
+            repoRoot: "/work/metis",
+            isWorktree: false,
+            branch: "main",
+            detached: false,
+            dirtyCount: 0,
+            branches: [{ name: "main", current: true }],
+            refreshedAt: 2000,
+          },
+        };
+      },
+      gitWorktrees: async () => ({
+        ok: true,
+        data: {
+          repoRoot: "/work/metis",
+          managedRoot: "/work/.worktrees",
+          worktrees: [
+            {
+              path: "/work/metis",
+              branch: "main",
+              detached: false,
+              isMain: true,
+              isManaged: false,
+              pathExists: true,
+              dirtyCount: 0,
+            },
+            {
+              path: wtPath1,
+              branch: "feat/wt-1",
+              detached: false,
+              isMain: false,
+              isManaged: true,
+              pathExists: true,
+              dirtyCount: 3,
+            },
+          ],
+          refreshedAt: 1500,
+        },
+      }),
+      gitWorktreeRemove: async (req: {
+        worktreePath: string;
+        force?: boolean;
+        deleteBranch?: boolean;
+      }) => {
+        removeCalls.push(req);
+        if (req.worktreePath.replace(/\/+$/, "") === wtPath1 && !req.force) {
+          return {
+            ok: false,
+            code: "DIRTY_WORKTREE",
+            error: "worktree has uncommitted changes",
+            data: {
+              ok: false,
+              removedPath: "",
+              dirtyCount: 3,
+            },
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            removedPath: req.worktreePath.replace(/\/+$/, ""),
+            repoRoot: "/work/metis",
+            branch:
+              req.worktreePath.replace(/\/+$/, "") === wtPath1
+                ? "feat/wt-1"
+                : "feat/wt-2",
+            branchDeleted: Boolean(req.deleteBranch),
+          },
+        };
+      },
+    },
+    sessions: {
+      list: async () => ({ ok: true, data: { items: [] } }),
+      archive: async (req: { sessionId: string }) => {
+        archivedSids.push(req.sessionId);
+        return { ok: true, data: {} };
+      },
+    },
+    acp: {
+      sessionArchive: async (req: { sessionId: string }) => {
+        acpClosedSids.push(req.sessionId);
+        return { ok: true, data: { ok: true } };
+      },
+    },
+  } as unknown as ElectronDesktopApi;
+
+  const extra = createElectronExtraActions({
+    api,
+    state,
+    emit: () => {},
+    recordError: () => {},
+    applyCoordinator: () => {},
+    hydrateAndSync: async () => {},
+    refreshLiveState: async () => {},
+  });
+
+  // 1. listWorkspaceWorktrees returns normalized worktree list
+  const listed = await extra.listWorkspaceWorktrees("local", "/work/metis");
+  assert.ok(listed);
+  assert.equal(listed?.repoRoot, "/work/metis");
+  assert.equal(listed?.managedRoot, "/work/.worktrees");
+  assert.equal(listed?.worktrees.length, 2);
+
+  // 2. Active running session blocks removal (with trailing slash path normalization)
+  const blocked = await extra.removeWorkspaceWorktree("local", `${wtPath1}/`, {
+    cwd: "/work/metis",
+    archiveSessions: true,
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, "SESSION_ACTIVE");
+  assert.equal(removeCalls.length, 0);
+  assert.equal(archivedSids.length, 0);
+
+  // 3. DIRTY_WORKTREE from backend is passed through with dirtyCount and NEVER archives sessions or clears cache
+  state.sessions[0]!.status = "idle";
+  const dirtyRes = await extra.removeWorkspaceWorktree("local", wtPath1, {
+    cwd: "/work/metis",
+    archiveSessions: true,
+  });
+  assert.equal(dirtyRes.ok, false);
+  assert.equal(dirtyRes.code, "DIRTY_WORKTREE");
+  assert.equal(dirtyRes.dirtyCount, 3);
+  assert.equal(archivedSids.length, 0);
+  assert.equal(acpClosedSids.length, 0);
+  assert.ok(state.gitStatusByCwd[`local::${wtPath1}`]);
+  assert.equal(state.sessions[0]!.archived, false);
+  assert.equal(state.sessions[1]!.archived, false);
+
+  // 4. Removing wtPath2 with archiveSessions: false cleans cache without archiving idle session
+  const skipArchiveRes = await extra.removeWorkspaceWorktree("local", wtPath2, {
+    archiveSessions: false,
+  });
+  assert.equal(skipArchiveRes.ok, true);
+  assert.deepEqual(skipArchiveRes.archivedSessionIds, []);
+  assert.equal(state.gitStatusByCwd[`local::${wtPath2}`], undefined);
+  assert.equal(
+    state.sessions.find((s) => s.id === "s-wt2-idle")?.archived,
+    false,
+  );
+
+  // 5. Force removing wtPath1 with archiveSessions: true archives idle DSH & ACP sessions, marks cwdExists: false, cleans cache, switches draftSession, and refreshes main repo git
+  const forceRes = await extra.removeWorkspaceWorktree("local", `${wtPath1}/`, {
+    cwd: "/work/metis",
+    force: true,
+    deleteBranch: true,
+    archiveSessions: true,
+  });
+  assert.equal(forceRes.ok, true);
+  assert.equal(forceRes.removedPath, wtPath1);
+  assert.equal(forceRes.branch, "feat/wt-1");
+  assert.equal(forceRes.branchDeleted, true);
+  assert.deepEqual(forceRes.archivedSessionIds, [
+    "acp-wt1",
+    "s-wt1-busy",
+    "s-wt1-idle",
+  ]);
+  assert.deepEqual(archivedSids, ["s-wt1-busy", "s-wt1-idle"]);
+  assert.deepEqual(acpClosedSids, ["acp-wt1"]);
+  const archivedAcpWt1 = state.sessions.find((s) => s.id === "acp-wt1");
+  assert.ok(archivedAcpWt1);
+  assert.equal(archivedAcpWt1.archived, true);
+  assert.equal(archivedAcpWt1.status, "archived");
+  assert.equal(archivedAcpWt1.cwdExists, false);
+  assert.equal(state.gitStatusByCwd[`local::${wtPath1}`], undefined);
+  assert.equal(state.draftSession?.cwd, "/work/metis");
+  assert.equal(state.draftSession?.workspaceId, "ws-main");
+
+  // Wait a microtask tick for async main repo git refresh
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(gitStatusCalls.length, 1);
+  assert.deepEqual(gitStatusCalls[0], {
+    nodeId: "local",
+    cwd: "/work/metis",
+    mode: "full",
+    includeBranches: true,
+  });
+
+  // 6. Mock bridge full dirty -> force remove flow
+  const mockBridge = createMockBridge("normal");
+  const mockList = await mockBridge.listWorkspaceWorktrees(
+    "local",
+    "~/project/metis",
+  );
+  assert.ok(mockList);
+  const dirtyMockWt = mockList!.worktrees.find(
+    (w) => w.isManaged && (w.dirtyCount ?? 0) > 0,
+  );
+  assert.ok(dirtyMockWt);
+
+  // Main worktree is rejected as MAIN_WORKTREE_FORBIDDEN
+  const mainRemove = await mockBridge.removeWorkspaceWorktree(
+    "local",
+    "~/project/metis",
+  );
+  assert.equal(mainRemove.ok, false);
+  assert.equal(mainRemove.code, "MAIN_WORKTREE_FORBIDDEN");
+
+  // Dirty managed worktree returns DIRTY_WORKTREE without force
+  const mockDirtyErr = await mockBridge.removeWorkspaceWorktree(
+    "local",
+    dirtyMockWt!.path,
+    { cwd: "~/project/metis" },
+  );
+  assert.equal(mockDirtyErr.ok, false);
+  assert.equal(mockDirtyErr.code, "DIRTY_WORKTREE");
+  assert.equal(mockDirtyErr.dirtyCount, dirtyMockWt!.dirtyCount);
+
+  // Dirty managed worktree succeeds with force: true and deleteBranch: true
+  const mockForceOk = await mockBridge.removeWorkspaceWorktree(
+    "local",
+    dirtyMockWt!.path,
+    { cwd: "~/project/metis", force: true, deleteBranch: true },
+  );
+  assert.equal(mockForceOk.ok, true);
+  assert.equal(mockForceOk.removedPath, dirtyMockWt!.path);
+  assert.equal(mockForceOk.branchDeleted, true);
+
+  const mockSnapAfter = await mockBridge.getSnapshot();
+  assert.equal(
+    mockSnapAfter.gitStatusByCwd[`local::${dirtyMockWt!.path}`],
+    undefined,
+  );
+  const mainBranchesAfter =
+    mockSnapAfter.gitStatusByCwd["local::~/project/metis"]?.branches ?? [];
+  assert.equal(
+    mainBranchesAfter.some((b) => b.name === dirtyMockWt!.branch),
+    false,
+  );
+  const mockListAfter = await mockBridge.listWorkspaceWorktrees(
+    "local",
+    "~/project/metis",
+  );
+  assert.equal(
+    mockListAfter?.worktrees.some((w) => w.path === dirtyMockWt!.path),
+    false,
+  );
+});

@@ -14,7 +14,11 @@ import {
   stampTurnChangesOnAssistant,
   type ToolResultApplyOptions,
 } from "./dsh-event-normalizers";
-import { formatClockTime, normalizeMcpStatus } from "./dsh-normalizers";
+import {
+  formatClockTime,
+  normalizeMcpStatus,
+  stripOfflineWorkspacePathStatus,
+} from "./dsh-normalizers";
 import {
   applyProjectionChangesToTelemetry,
   applyProjectionsToTelemetry,
@@ -30,12 +34,18 @@ import {
   type CoordinatorSnapshot,
   type ElectronStreamBatch,
 } from "./electron-ipc-types";
-import { nextSeqFor } from "./snapshot-utils";
+import {
+  nextSeqFor,
+  reconcileActiveSession,
+  type ReconcileActiveSessionResult,
+} from "./snapshot-utils";
 import type {
   DesktopSnapshot,
   MessageItem,
   QueuedMessageItem,
+  SessionItem,
   ToolCallItem,
+  WorkspaceEntry,
 } from "./types";
 
 type Rec = Record<string, unknown>;
@@ -166,10 +176,39 @@ function extractTitleFromProjections(payload: Rec): string | undefined {
   return undefined;
 }
 
+const SHELL_GIT_REFRESH_THROTTLE_MS = 1500;
+const SHELL_TOOL_NAME_RE =
+  /(?:^|[_:/-])(?:bash|shell|sh|zsh|cmd|pwsh|powershell|terminal|exec|run_command|execute_command|command)(?:$|[_:/-])/i;
+const shellGitRefreshAtByState = new WeakMap<
+  DesktopSnapshot,
+  Map<string, number>
+>();
+const getShellGitRefreshAt = (state: DesktopSnapshot): Map<string, number> => {
+  let m = shellGitRefreshAtByState.get(state);
+  if (!m) {
+    m = new Map();
+    shellGitRefreshAtByState.set(state, m);
+  }
+  return m;
+};
+
+export type GitRefreshReason =
+  "turn/start" | "turn/end" | "workspace/changes" | "shell/tool_result";
+
 export interface StreamGuardHooks {
   readonly abortingSessions?: Map<string, number>;
   readonly optimisticRunningUntil?: Map<string, number>;
   readonly now?: () => number;
+  readonly onGitRefresh?: (
+    hostId: string,
+    cwd: string,
+    reason: GitRefreshReason,
+    sessionId?: string,
+  ) => void;
+  readonly onSessionRemoved?: (sessionId: string, nodeId?: string) => void;
+  readonly onActiveSessionTransition?: (
+    result: ReconcileActiveSessionResult,
+  ) => void;
 }
 
 export interface StreamHooks extends StreamGuardHooks {
@@ -791,6 +830,70 @@ function applyStreamChunk(
   return hit;
 }
 
+function isShellToolResult(
+  state: DesktopSnapshot,
+  sessionId: string,
+  payload: Rec,
+  callId: string | undefined,
+): boolean {
+  const data = isRec(payload.data) ? payload.data : payload;
+  const toolMsg = isRec(data.message) ? data.message : null;
+  let toolName =
+    str(toolMsg?.toolName) ??
+    str(toolMsg?.name) ??
+    str(data.toolName) ??
+    str(data.name) ??
+    str(payload.toolName) ??
+    str(payload.name);
+  if (!toolName && callId) {
+    const msgs = state.messagesBySession[sessionId] ?? [];
+    for (let i = msgs.length - 1; i >= 0 && !toolName; i--) {
+      const m = msgs[i];
+      if (!m) continue;
+      for (const tc of m.toolCalls ?? m.tools ?? []) {
+        if (tc.id === callId) {
+          toolName = tc.name;
+          break;
+        }
+      }
+      if (!toolName && m.blocks) {
+        for (const blk of m.blocks) {
+          if (blk.kind !== "tools") continue;
+          const hit = blk.tools.find((tc) => tc.id === callId);
+          if (hit) {
+            toolName = hit.name;
+            break;
+          }
+        }
+      }
+    }
+  }
+  return Boolean(toolName && SHELL_TOOL_NAME_RE.test(toolName));
+}
+
+function triggerGitRefresh(
+  state: DesktopSnapshot,
+  session: SessionItem | undefined,
+  reason: GitRefreshReason,
+  hooks: StreamGuardHooks | undefined,
+  sessionId: string,
+): void {
+  if (!session || !session.hostId || !session.cwd || !hooks?.onGitRefresh) {
+    return;
+  }
+  if (reason === "shell/tool_result") {
+    const map = getShellGitRefreshAt(state);
+    const key = `${session.hostId}::${session.cwd}`;
+    const now = hooks.now ? hooks.now() : Date.now();
+    const prev = map.get(key);
+    if (prev !== undefined && now - prev < SHELL_GIT_REFRESH_THROTTLE_MS) {
+      return;
+    }
+    map.set(key, now);
+  }
+  hooks.onGitRefresh(session.hostId, session.cwd, reason, sessionId);
+}
+
 export function applySessionEvent(
   state: DesktopSnapshot,
   sessionId: string,
@@ -830,8 +933,10 @@ export function applySessionEvent(
         evSeq,
         turn,
       );
+      triggerGitRefresh(state, session, "workspace/changes", hooks, sessionId);
       return true;
     }
+    triggerGitRefresh(state, session, "workspace/changes", hooks, sessionId);
     return false;
   }
   if (kind === "assistant-stream" || isRec(payload.frame)) {
@@ -882,6 +987,15 @@ export function applySessionEvent(
   if (kind === "turn/start") {
     hooks?.abortingSessions?.delete(sessionId);
     getTurnStarts(state).set(sessionId, num(payload.time) ?? Date.now());
+    if (
+      session &&
+      !session.isWorktree &&
+      !session.baselineBranch &&
+      session.branch
+    ) {
+      (session as { baselineBranch?: string }).baselineBranch = session.branch;
+    }
+    triggerGitRefresh(state, session, "turn/start", hooks, sessionId);
     if (session && !session.archived) {
       session.status = "running";
       return true;
@@ -907,6 +1021,7 @@ export function applySessionEvent(
       state.lastError = err;
       appendErrorNotice(state, sessionId, err, batchSeq);
     }
+    triggerGitRefresh(state, session, "turn/end", hooks, sessionId);
     return true;
   }
   if (kind === "tool/result" || kind === "tool_result") {
@@ -930,11 +1045,15 @@ export function applySessionEvent(
       serverResultTime,
       eventTimestamp,
     );
-    return applyToolResultToMessages(
+    const applied = applyToolResultToMessages(
       state.messagesBySession[sessionId] ?? [],
       payload,
       timingOpts,
     );
+    if (isShellToolResult(state, sessionId, payload, callId)) {
+      triggerGitRefresh(state, session, "shell/tool_result", hooks, sessionId);
+    }
+    return applied;
   }
   const usage =
     isRec(payload.data) && isRec(payload.data.usage)
@@ -1011,6 +1130,13 @@ export function applyElectronStreamBatch(
         const nextStatus = mapHostStatus(raw),
           becameOnline = host.status !== "online" && nextStatus === "online";
         host.status = nextStatus;
+        if (nextStatus !== "online" && host.workspaceEntries) {
+          (
+            host as { workspaceEntries?: readonly WorkspaceEntry[] }
+          ).workspaceEntries = stripOfflineWorkspacePathStatus(
+            host.workspaceEntries,
+          );
+        }
         changed = true;
         if (becameOnline && host.lifecycle !== "hidden")
           hooks.onHydrateNode(ev.nodeId);
@@ -1042,15 +1168,24 @@ export function applyElectronStreamBatch(
       continue;
     }
     if (
-      (ev.type === "session.added" ||
-        ev.type === "session.created" ||
-        ev.type === "session.removed" ||
-        ev.type === "session.deleted") &&
-      ev.nodeId
+      ev.type === "session.added" ||
+      ev.type === "session.created" ||
+      ev.type === "session.removed" ||
+      ev.type === "session.deleted"
     ) {
       if (ev.type === "session.removed" || ev.type === "session.deleted") {
         const removedSid = ev.sessionId ?? (p ? str(p.sessionId) : undefined);
         if (removedSid) {
+          const prevSessions = [...state.sessions];
+          const prevLen = state.sessions.length;
+          state.sessions = state.sessions.filter((s) => s.id !== removedSid);
+          if (state.sessions.length !== prevLen) {
+            changed = true;
+          }
+          if (state.messagesBySession?.[removedSid]) {
+            delete state.messagesBySession[removedSid];
+            changed = true;
+          }
           if (state.pendingApprovalsBySession?.[removedSid]) {
             delete state.pendingApprovalsBySession[removedSid];
             changed = true;
@@ -1063,11 +1198,27 @@ export function applyElectronStreamBatch(
             delete state.queuedMessagesBySession[removedSid];
             changed = true;
           }
+          if (state.lastUndoArchive?.sessionId === removedSid) {
+            state.lastUndoArchive = null;
+            changed = true;
+          }
           hooks.abortingSessions?.delete(removedSid);
           hooks.optimisticRunningUntil?.delete(removedSid);
+          hooks.onSessionRemoved?.(removedSid, ev.nodeId);
+          const transition = reconcileActiveSession(state, {
+            affectedSessionIds: new Set([removedSid]),
+            prevSessions,
+          });
+          if (transition.changed) {
+            if (transition.nextActiveSession) {
+              transition.nextActiveSession.unread = false;
+            }
+            changed = true;
+            hooks.onActiveSessionTransition?.(transition);
+          }
         }
       }
-      hooks.onHydrateNode(ev.nodeId);
+      if (ev.nodeId) hooks.onHydrateNode(ev.nodeId);
       continue;
     }
     const sid =
@@ -1204,6 +1355,7 @@ export function applyElectronStreamBatch(
         state.lastError = err;
         appendErrorNotice(state, sid, err, batch.seq);
       }
+      triggerGitRefresh(state, session, "turn/end", hooks, sid);
       changed = true;
     } else if (ev.type === "approval.requested") {
       if (!aborting) {

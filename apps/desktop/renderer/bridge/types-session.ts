@@ -184,6 +184,19 @@ export interface ArchiveSessionResult {
   undoId?: string;
 }
 
+export interface LastUndoArchive {
+  readonly undoId: string;
+  readonly sessionId: string;
+  readonly title: string;
+  readonly wasActive?: boolean;
+  readonly previousActiveSessionId?: string | null;
+}
+
+export interface SendMessageResult {
+  readonly ok: boolean;
+  readonly error?: string;
+}
+
 export interface ForkSessionOptions {
   atSeq?: number;
   prefillDraft?: string;
@@ -195,4 +208,124 @@ export interface SendMessageOptions {
   permissionPreset?: string;
   model?: string;
   effort?: string;
+}
+
+export interface WorkspaceEntry {
+  readonly id: string;
+  readonly project: string;
+  readonly cwd: string;
+  readonly pathExists?: boolean;
+  readonly isGitRepo?: boolean;
+  readonly isWorktree?: boolean;
+  readonly mainRepoRoot?: string;
+  readonly isManagedWorktree?: boolean;
+  readonly branch?: string;
+}
+
+export interface WorkspaceGitBranchInfo {
+  readonly name: string;
+  readonly current: boolean;
+  readonly isRemote?: boolean;
+  readonly headSha?: string;
+}
+
+export interface WorkspaceGitStatus {
+  readonly cwd: string;
+  readonly pathExists: boolean;
+  readonly isGitRepo: boolean;
+  readonly repoRoot?: string;
+  readonly mainRepoRoot?: string;
+  readonly commonDir?: string;
+  readonly isWorktree: boolean;
+  readonly branch: string;
+  readonly detached: boolean;
+  readonly headSha?: string;
+  readonly mergeState?: "merge" | "rebase" | "cherry-pick" | "revert" | null;
+  readonly dirtyCount?: number;
+  readonly stagedCount?: number;
+  readonly unstagedCount?: number;
+  readonly untrackedCount?: number;
+  readonly ahead?: number;
+  readonly behind?: number;
+  readonly upstream?: string | null;
+  readonly branches?: readonly WorkspaceGitBranchInfo[];
+  readonly refreshedAt: number;
+}
+
+export interface BranchDriftInfo {
+  readonly from: string;
+  readonly to: string;
+  readonly duringRun: boolean;
+  readonly detectedAt: number;
+}
+
+export interface DraftGitConfig {
+  readonly mode: "local" | "worktree" | "existing-worktree";
+  /** Used when mode === "worktree" (create new) */
+  readonly baseBranch?: string;
+  readonly branchName?: string;
+  /** Used when mode === "existing-worktree" (reuse an existing linked worktree) */
+  readonly worktreePath?: string;
+  readonly worktreeBranch?: string;
+  readonly isManagedWorktree?: boolean;
+}
+
+export interface WorkspaceGitWorktreeEntry {
+  readonly path: string;
+  readonly branch: string;
+  readonly headSha?: string;
+  readonly detached: boolean;
+  readonly isMain: boolean;
+  readonly isManaged: boolean;
+  readonly pathExists: boolean;
+  readonly dirtyCount?: number;
+  readonly prunable?: boolean;
+}
+
+export interface WorkspaceGitWorktreesResult {
+  readonly repoRoot: string;
+  readonly managedRoot: string;
+  readonly worktrees: readonly WorkspaceGitWorktreeEntry[];
+  readonly refreshedAt: number;
+}
+
+export interface ListWorkspaceWorktreesOptions {
+  readonly includeStatus?: boolean;
+  readonly refresh?: boolean;
+}
+
+export interface CreateWorkspaceWorktreeOptions {
+  readonly baseRef?: string;
+  readonly branchName?: string;
+  readonly existingBranch?: string;
+}
+
+export interface CreateWorkspaceWorktreeResult {
+  readonly ok: boolean;
+  readonly worktreePath?: string;
+  readonly branch?: string;
+  readonly baseRef?: string;
+  readonly repoRoot?: string;
+  readonly code?: string;
+  readonly error?: string;
+}
+
+export interface RemoveWorkspaceWorktreeOptions {
+  readonly cwd?: string;
+  readonly force?: boolean;
+  readonly deleteBranch?: boolean;
+  readonly archiveSessions?: boolean;
+  readonly allowExternal?: boolean;
+}
+
+export interface RemoveWorktreeResult {
+  readonly ok: boolean;
+  readonly error?: string;
+  readonly code?: string;
+  readonly dirtyCount?: number;
+  readonly removedPath?: string;
+  readonly branch?: string;
+  readonly branchDeleted?: boolean;
+  readonly branchDeleteError?: string;
+  readonly archivedSessionIds?: readonly string[];
 }

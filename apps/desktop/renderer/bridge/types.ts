@@ -15,15 +15,29 @@ import type {
 } from "./types-models";
 import type {
   ArchiveSessionResult,
+  BranchDriftInfo,
+  CreateWorkspaceWorktreeOptions,
+  CreateWorkspaceWorktreeResult,
+  DraftGitConfig,
   ForkSessionOptions,
+  LastUndoArchive,
+  ListWorkspaceWorktreesOptions,
   MessageItem,
   PendingApproval,
   PendingQuestion,
   QueuedMessageItem,
+  RemoveWorkspaceWorktreeOptions,
+  RemoveWorktreeResult,
   SendMessageOptions,
+  SendMessageResult,
   SessionTelemetry,
   TurnChangeAnnouncement,
   WorkItemPreview,
+  WorkspaceEntry,
+  WorkspaceGitBranchInfo,
+  WorkspaceGitStatus,
+  WorkspaceGitWorktreeEntry,
+  WorkspaceGitWorktreesResult,
 } from "./types-session";
 import type {
   DirectNodeConfig,
@@ -59,21 +73,35 @@ export type {
   AssistantBlock,
   SystemContextNote,
   AuditReceipt,
+  BranchDriftInfo,
   ComposerAttachment,
   ComposerAttachmentKind,
+  CreateWorkspaceWorktreeOptions,
+  CreateWorkspaceWorktreeResult,
   DiffCommentPayload,
+  DraftGitConfig,
   ForkSessionOptions,
+  LastUndoArchive,
+  ListWorkspaceWorktreesOptions,
   MessageItem,
   PendingApproval,
   PendingQuestion,
   QueuedMessageItem,
+  RemoveWorkspaceWorktreeOptions,
+  RemoveWorktreeResult,
   SendMessageOptions,
+  SendMessageResult,
   SessionTelemetry,
   ToolCallItem,
   ToolTrace,
   TurnChangeAnnouncement,
   TurnDeliverable,
   WorkItemPreview,
+  WorkspaceEntry,
+  WorkspaceGitBranchInfo,
+  WorkspaceGitStatus,
+  WorkspaceGitWorktreeEntry,
+  WorkspaceGitWorktreesResult,
 } from "./types-session";
 
 export type {
@@ -118,6 +146,7 @@ export interface HostNode {
   status: HostStatus;
   endpoint: string;
   projects: string[];
+  readonly workspaceEntries?: readonly WorkspaceEntry[];
   pendingCount: number;
   runningCount: number;
   kind?: "local-private" | "hub" | "direct";
@@ -139,6 +168,13 @@ export interface SessionItem {
   workspaceId?: string;
   cwd: string;
   branch: string;
+  readonly isWorktree?: boolean;
+  readonly isManagedWorktree?: boolean;
+  readonly repoRoot?: string;
+  readonly mainRepoRoot?: string;
+  readonly baselineBranch?: string;
+  readonly branchDrift?: BranchDriftInfo | null;
+  readonly draftGit?: DraftGitConfig;
   status: SessionStatus;
   unread: boolean;
   pinned: boolean;
@@ -146,6 +182,10 @@ export interface SessionItem {
   elapsed?: string;
   diffStat?: string;
   updatedLabel: string;
+  readonly updatedAtMs?: number;
+  readonly archivedAtMs?: number;
+  readonly cwdExists?: boolean;
+  readonly engineLabel?: string;
   telemetry: SessionTelemetry;
   parentSessionId?: string;
   forkedAtSeq?: number;
@@ -190,7 +230,11 @@ export interface DesktopSnapshot {
   directNodes: DirectNodeConfig[];
   settingsByNode: Record<string, SettingsNamespaceSchema[]>;
   terminals: TerminalTab[];
-  lastUndoArchive?: { undoId: string; sessionId: string; title: string } | null;
+  readonly gitStatusByCwd: Record<string, WorkspaceGitStatus>;
+  readonly worktreesByRepo: Readonly<
+    Record<string, WorkspaceGitWorktreesResult>
+  >;
+  lastUndoArchive?: LastUndoArchive | null;
 }
 
 export type WorkbenchSnapshot = DesktopSnapshot;
@@ -209,19 +253,74 @@ export interface RendererBridge {
   selectSession(sessionId: string): Promise<void>;
   createSession(
     nodeId: string,
-    workspaceId: string,
+    workspaceId?: string,
+    initialDraftGit?: DraftGitConfig,
   ): Promise<SessionItem | null>;
   createWorkspace(
     hostId: string,
     dirPath?: string,
   ): Promise<CreateWorkspaceResult>;
+  deleteWorkspace(
+    hostId: string,
+    workspaceId: string,
+    opts?: { archiveActiveSessions?: boolean },
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    archivedSessionIds?: readonly string[];
+  }>;
+  checkWorkspacePaths(hostId: string): Promise<void>;
+  refreshWorkspaceGit(
+    hostId: string,
+    cwd: string,
+    opts?: {
+      mode?: "head" | "full";
+      includeBranches?: boolean;
+      sessionId?: string;
+    },
+  ): Promise<WorkspaceGitStatus | null>;
+  checkoutWorkspaceBranch(
+    hostId: string,
+    cwd: string,
+    req: {
+      branch: string;
+      create?: boolean;
+      baseRef?: string;
+      sessionId?: string;
+    },
+  ): Promise<{ ok: boolean; error?: string; code?: string }>;
+  listWorkspaceWorktrees(
+    hostId: string,
+    cwd: string,
+    opts?: ListWorkspaceWorktreesOptions,
+  ): Promise<WorkspaceGitWorktreesResult | null>;
+  createWorkspaceWorktree?(
+    hostId: string,
+    repoCwd: string,
+    opts?: CreateWorkspaceWorktreeOptions,
+  ): Promise<CreateWorkspaceWorktreeResult>;
+  removeWorkspaceWorktree(
+    hostId: string,
+    worktreePath: string,
+    opts?: RemoveWorkspaceWorktreeOptions,
+  ): Promise<RemoveWorktreeResult>;
+  discoverHostWorktrees?(hostIds?: readonly string[]): Promise<void>;
+  setDraftGitConfig(config: DraftGitConfig): void;
+  acknowledgeBranchDrift(sessionId: string): void;
   renameSession(sessionId: string, title: string): Promise<void>;
   toggleArchiveSession(sessionId: string): Promise<void>;
   archiveSession(
     sessionId: string,
     opts?: { force?: boolean },
   ): Promise<ArchiveSessionResult>;
-  restoreSession(sessionId: string): Promise<void>;
+  restoreSession(
+    sessionId: string,
+  ): Promise<{ ok: boolean; code?: string; error?: string } | void>;
+  deleteSession?(
+    sessionId: string,
+    opts?: { force?: boolean },
+  ): Promise<{ ok: boolean; code?: string; error?: string }>;
+  undoArchiveSession?(): Promise<void>;
   togglePinSession(sessionId: string): Promise<void>;
   reorderSessionInWorkspace(
     workspaceId: string,
@@ -244,7 +343,7 @@ export interface RendererBridge {
     sessionId: string,
     content: string,
     opts?: SendMessageOptions,
-  ): Promise<void>;
+  ): Promise<SendMessageResult | void>;
   resolveApproval(
     approvalId: string,
     decision: "allow" | "deny",

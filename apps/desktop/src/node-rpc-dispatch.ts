@@ -4,13 +4,19 @@ import {
   buildPromptContent,
   compactObj,
   fetchWorkspaceDiff,
+  fetchWorkspaceGit,
+  fetchWorkspaceGitWorktrees,
+  fetchWorkspacePathsCheck,
   finiteNum,
   invalid,
   isRecord,
   ok,
   parseIntOpt,
   strTrim,
+  toAcpHttpError,
   toNodeRpcError,
+  toWorkspaceHttpError,
+  unwrapWorkspaceHttpResult,
 } from "./node-rpc-helpers.js";
 import {
   readFirstStreamFrame,
@@ -135,32 +141,40 @@ async function dispatchAcp(
     }
     case "acp:sessionPrompt": {
       if (!sessionId) return invalid("missing_session_id");
-      return ok(
-        await handle.fetchJson(
-          "/api/metis/acp/sessions/prompt",
-          jsonPostInit(
-            compactObj({
-              sessionId,
-              text: typeof p.text === "string" ? p.text : undefined,
-              blocks: Array.isArray(p.blocks) ? p.blocks : undefined,
-              idempotencyKey: strTrim(p, "idempotencyKey"),
-              async: p.async === true ? true : undefined,
-            }),
+      try {
+        return ok(
+          await handle.fetchJson(
+            "/api/metis/acp/sessions/prompt",
+            jsonPostInit(
+              compactObj({
+                sessionId,
+                text: typeof p.text === "string" ? p.text : undefined,
+                blocks: Array.isArray(p.blocks) ? p.blocks : undefined,
+                idempotencyKey: strTrim(p, "idempotencyKey"),
+                async: p.async === true ? true : undefined,
+              }),
+            ),
           ),
-        ),
-      );
+        );
+      } catch (error) {
+        return toAcpHttpError(error);
+      }
     }
     case "acp:sessionConfig": {
       const configId = strTrim(p, "configId");
       const value = strTrim(p, "value");
       if (!sessionId || !configId || !value)
         return invalid("missing_config_fields");
-      return ok(
-        await handle.fetchJson(
-          "/api/metis/acp/sessions/config",
-          jsonPostInit({ sessionId, configId, value }),
-        ),
-      );
+      try {
+        return ok(
+          await handle.fetchJson(
+            "/api/metis/acp/sessions/config",
+            jsonPostInit({ sessionId, configId, value }),
+          ),
+        );
+      } catch (error) {
+        return toAcpHttpError(error);
+      }
     }
     case "acp:sessionCancel":
       return !sessionId
@@ -188,15 +202,68 @@ async function dispatchAcp(
         ),
       );
     }
-    case "acp:sessionClose":
-      return !sessionId
-        ? invalid("missing_session_id")
-        : ok(
-            await handle.fetchJson(
-              "/api/metis/acp/sessions/close",
-              jsonPostInit({ sessionId }),
+    case "acp:sessionClose": {
+      if (!sessionId) return invalid("missing_session_id");
+      try {
+        return unwrapWorkspaceHttpResult(
+          await handle.fetchJson(
+            "/api/metis/acp/sessions/close",
+            jsonPostInit({ sessionId }),
+          ),
+        );
+      } catch (error) {
+        return toAcpHttpError(error);
+      }
+    }
+    case "acp:sessionArchive": {
+      if (!sessionId) return invalid("missing_session_id");
+      try {
+        return unwrapWorkspaceHttpResult(
+          await handle.fetchJson(
+            "/api/metis/acp/sessions/archive",
+            jsonPostInit(
+              compactObj({
+                sessionId,
+                force: typeof p.force === "boolean" ? p.force : undefined,
+              }),
             ),
-          );
+          ),
+        );
+      } catch (error) {
+        return toAcpHttpError(error);
+      }
+    }
+    case "acp:sessionRestore": {
+      if (!sessionId) return invalid("missing_session_id");
+      try {
+        return unwrapWorkspaceHttpResult(
+          await handle.fetchJson(
+            "/api/metis/acp/sessions/restore",
+            jsonPostInit({ sessionId }),
+          ),
+        );
+      } catch (error) {
+        return toAcpHttpError(error);
+      }
+    }
+    case "acp:sessionDelete": {
+      if (!sessionId) return invalid("missing_session_id");
+      try {
+        return unwrapWorkspaceHttpResult(
+          await handle.fetchJson(
+            "/api/metis/acp/sessions/delete",
+            jsonPostInit(
+              compactObj({
+                sessionId,
+                force: typeof p.force === "boolean" ? p.force : undefined,
+              }),
+            ),
+          ),
+        );
+      } catch (error) {
+        return toAcpHttpError(error);
+      }
+    }
     default:
       return undefined;
   }
@@ -330,6 +397,105 @@ async function dispatchConfigAndWorkspace(
         ]),
       );
     }
+    case "workspace:git": {
+      const mode = p.mode === "head" || p.mode === "full" ? p.mode : undefined;
+      try {
+        return ok(
+          await fetchWorkspaceGit(handle, {
+            sessionId,
+            cwd: strTrim(p, "cwd"),
+            mode,
+            includeBranches: p.includeBranches === true,
+          }),
+        );
+      } catch (error) {
+        return toWorkspaceHttpError(error);
+      }
+    }
+    case "workspace:gitCheckout": {
+      const cwd = strTrim(p, "cwd");
+      const branch = strTrim(p, "branch");
+      if (!cwd || !branch) return invalid("missing_cwd_or_branch");
+      try {
+        const res = await handle.fetchJson(
+          "/api/metis/workspace-git/checkout",
+          jsonPostInit(
+            compactObj({
+              cwd,
+              branch,
+              create: typeof p.create === "boolean" ? p.create : undefined,
+              baseRef: strTrim(p, "baseRef"),
+            }),
+          ),
+        );
+        return unwrapWorkspaceHttpResult(res);
+      } catch (error) {
+        return toWorkspaceHttpError(error);
+      }
+    }
+    case "workspace:gitWorktreeCreate": {
+      const cwd = strTrim(p, "cwd");
+      if (!cwd) return invalid("missing_cwd");
+      try {
+        const res = await handle.fetchJson(
+          "/api/metis/workspace-git/worktree",
+          jsonPostInit(
+            compactObj({
+              cwd,
+              baseRef: strTrim(p, "baseRef"),
+              branchName: strTrim(p, "branchName"),
+              existingBranch: strTrim(p, "existingBranch"),
+            }),
+          ),
+        );
+        return unwrapWorkspaceHttpResult(res);
+      } catch (error) {
+        return toWorkspaceHttpError(error);
+      }
+    }
+    case "workspace:gitWorktrees": {
+      const cwd = strTrim(p, "cwd");
+      if (!cwd) return invalid("missing_cwd");
+      try {
+        const res = await fetchWorkspaceGitWorktrees(handle, {
+          cwd,
+          ...(typeof p.includeStatus === "boolean"
+            ? { includeStatus: p.includeStatus }
+            : {}),
+          ...(typeof p.refresh === "boolean" ? { refresh: p.refresh } : {}),
+        });
+        return unwrapWorkspaceHttpResult(res);
+      } catch (error) {
+        return toWorkspaceHttpError(error);
+      }
+    }
+    case "workspace:gitWorktreeRemove": {
+      const worktreePath = strTrim(p, "worktreePath");
+      if (!worktreePath) return invalid("missing_worktree_path");
+      try {
+        const res = await handle.fetchJson(
+          "/api/metis/workspace-git/worktree/remove",
+          jsonPostInit(
+            compactObj({
+              cwd: strTrim(p, "cwd"),
+              worktreePath,
+              force: typeof p.force === "boolean" ? p.force : undefined,
+              deleteBranch:
+                typeof p.deleteBranch === "boolean"
+                  ? p.deleteBranch
+                  : undefined,
+              allowExternal:
+                typeof p.allowExternal === "boolean"
+                  ? p.allowExternal
+                  : undefined,
+            }),
+          ),
+        );
+        return unwrapWorkspaceHttpResult(res);
+      } catch (error) {
+        return toWorkspaceHttpError(error);
+      }
+    }
     default:
       return undefined;
   }
@@ -382,6 +548,33 @@ export async function dispatchNodeRpc(
         return !path
           ? invalid("missing_path")
           : ok(await handle.invoke("workspace", "create", [{ path }]));
+      }
+      case "workspaces:delete": {
+        const workspaceId = strTrim(p, "workspaceId");
+        if (!workspaceId) return invalid("missing_workspace_id");
+        const res = await handle.invoke("workspace", "delete", [
+          { workspaceId },
+        ]);
+        if (isRecord(res)) {
+          return ok({
+            ...res,
+            deleted: typeof res.deleted === "boolean" ? res.deleted : true,
+            workspaceId: strTrim(res, "workspaceId") ?? workspaceId,
+          });
+        }
+        return ok({ deleted: true, workspaceId });
+      }
+      case "workspaces:checkPaths": {
+        if (!Array.isArray(p.paths)) return invalid("missing_paths");
+        const paths = p.paths
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim())
+          .filter((item) => item.length > 0);
+        try {
+          return ok(await fetchWorkspacePathsCheck(handle, paths));
+        } catch (error) {
+          return toWorkspaceHttpError(error);
+        }
       }
       case "workspaces:pickDir":
         return ok(await handle.invoke("directoryPicker", "pick", []));

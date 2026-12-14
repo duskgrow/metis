@@ -64,11 +64,12 @@ export function buildExternalModelEntries(
   return entries;
 }
 
-function projectNameFromCwd(cwd: string): string {
-  const clean = cwd.replace(/[\\/]+$/, "");
-  const parts = clean.split(/[\\/]/);
-  return parts[parts.length - 1] || cwd || "workspace";
-}
+import {
+  isLikelyManagedWorktreePath,
+  pathBaseName,
+  resolveMainRepoRootFromGit,
+  sameWorkspacePath,
+} from "./path-utils";
 
 export function normalizeAcpSessionSummary(
   raw: unknown,
@@ -79,12 +80,64 @@ export function normalizeAcpSessionSummary(
   const driverId = str(raw.driverId);
   if (!id || !driverId) return null;
   const cwd = str(raw.cwd) ?? "";
+  const matchedHostWs = cwd
+    ? host.workspaceEntries?.find((e) => sameWorkspacePath(e.cwd, cwd))
+    : undefined;
+  const isWorktree =
+    raw.isWorktree === true || matchedHostWs?.isWorktree === true
+      ? true
+      : undefined;
+  const rawRepoRoot = str(raw.repoRoot);
+  const rawMainRepoRoot = str(raw.mainRepoRoot);
+  const mainRepoRoot = isWorktree
+    ? resolveMainRepoRootFromGit(
+        {
+          cwd,
+          isWorktree: true,
+          repoRoot: rawRepoRoot,
+          mainRepoRoot: rawMainRepoRoot,
+        },
+        matchedHostWs?.mainRepoRoot,
+      )
+    : (rawMainRepoRoot ?? rawRepoRoot);
+  const repoRoot = isWorktree ? mainRepoRoot : rawRepoRoot;
+  const isManagedWorktree = isWorktree
+    ? matchedHostWs?.isManagedWorktree ||
+      isLikelyManagedWorktreePath(cwd) ||
+      undefined
+    : undefined;
+  const mainHostWs =
+    isWorktree && mainRepoRoot
+      ? (host.workspaceEntries?.find(
+          (e) => !e.isWorktree && sameWorkspacePath(e.cwd, mainRepoRoot),
+        ) ??
+        host.workspaceEntries?.find((e) =>
+          sameWorkspacePath(e.cwd, mainRepoRoot),
+        ))
+      : undefined;
+  const project =
+    isWorktree && mainRepoRoot
+      ? mainHostWs?.project || pathBaseName(mainRepoRoot) || pathBaseName(cwd) || cwd || "workspace"
+      : (!matchedHostWs?.isWorktree && matchedHostWs?.project) ||
+        pathBaseName(cwd) ||
+        cwd ||
+        "workspace";
+  const archived = raw.archived === true;
+  const archivedAtMs = num(raw.archivedAtMs);
+  const cwdExists =
+    typeof raw.cwdExists === "boolean"
+      ? raw.cwdExists
+      : matchedHostWs?.pathExists;
+  const updatedAtMs = num(raw.lastActivityMs) ?? num(raw.createdAtMs);
+  const engineLabel = str(raw.driverName) ?? driverId;
+  const branch = str(raw.branch) ?? "";
   const rawState = str(raw.state);
   const pendingPerms = Array.isArray(raw.pendingPermissions)
     ? raw.pendingPermissions
     : [];
-  const status: SessionItem["status"] =
-    pendingPerms.length > 0
+  const status: SessionItem["status"] = archived
+    ? "archived"
+    : pendingPerms.length > 0
       ? "approval"
       : rawState === "running"
         ? "running"
@@ -97,8 +150,12 @@ export function normalizeAcpSessionSummary(
   const effortOpt = configOptions.find(
     (o) => isRec(o) && str(o.id) === "thought_level",
   );
-  const model = isRec(modelOpt) ? str(modelOpt.currentValue) : undefined;
-  const effort = isRec(effortOpt) ? str(effortOpt.currentValue) : undefined;
+  const model =
+    (isRec(modelOpt) ? str(modelOpt.currentValue) : undefined) ??
+    str(raw.model);
+  const effort =
+    (isRec(effortOpt) ? str(effortOpt.currentValue) : undefined) ??
+    str(raw.thoughtLevel);
   const usage = isRec(raw.usage) ? raw.usage : undefined;
   const used = num(usage?.contextUsedTokens) ?? 0;
   const size = num(usage?.contextWindowTokens) ?? 0;
@@ -111,20 +168,28 @@ export function normalizeAcpSessionSummary(
     hostId: host.id,
     hostName: host.name,
     isRemote: !host.isLocal,
-    project: projectNameFromCwd(cwd),
+    project,
     cwd,
-    branch: "",
+    branch,
+    ...(isWorktree !== undefined ? { isWorktree } : {}),
+    ...(isManagedWorktree !== undefined ? { isManagedWorktree } : {}),
+    ...(repoRoot ? { repoRoot } : {}),
+    ...(mainRepoRoot ? { mainRepoRoot } : {}),
     status,
     unread: false,
     pinned: false,
-    archived: false,
-    updatedLabel: formatRelativeTime(num(raw.lastActivityMs) ?? Date.now()),
+    archived,
+    updatedLabel: formatRelativeTime(updatedAtMs ?? Date.now()),
+    ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+    ...(archived && archivedAtMs !== undefined ? { archivedAtMs } : {}),
+    ...(cwdExists !== undefined ? { cwdExists } : {}),
+    engineLabel,
     provider: `acp:${driverId}`,
     model,
     effort,
     telemetry: {
       hostName: host.name,
-      branch: "",
+      branch,
       mcpConnected: 0,
       backgroundJobs: status === "running" ? 1 : 0,
       tokPerSec: 0,
@@ -277,10 +342,57 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     const kind = str(ev.kind);
     const session = state.sessions.find((s) => s.id === sessionId);
 
+    if (kind === "message_chunk" && str(ev.role) === "user") {
+      const text = typeof ev.text === "string" ? ev.text : "";
+      if (!text) return false;
+      const list = state.messagesBySession[sessionId] ?? [];
+      state.messagesBySession[sessionId] = list;
+      const stableId =
+        seq !== undefined
+          ? `acp-u-${sessionId}-${seq}`
+          : `acp-u-${sessionId}-${list.length}`;
+      if (list.some((m) => m.id === stableId)) return false;
+      const trimmedText = text.trim();
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const candidate = list[i];
+        if (!candidate) continue;
+        if (candidate.role !== "user") {
+          if (!candidate.streaming) break;
+          continue;
+        }
+        if (candidate.id.startsWith("acp-u-")) break;
+        const candidateTrimmed = candidate.content.trim();
+        const matchesExact = candidateTrimmed === trimmedText;
+        const matchesAttachmentPrompt =
+          Boolean(candidate.attachments?.length) &&
+          candidateTrimmed.length > 0 &&
+          trimmedText.includes(candidateTrimmed);
+        if (matchesExact || matchesAttachmentPrompt) {
+          candidate.renderKey = candidate.renderKey ?? candidate.id;
+          candidate.id = stableId;
+          return true;
+        }
+        break;
+      }
+      const tail = list[list.length - 1];
+      if (tail && tail.role === "assistant" && tail.streaming) {
+        tail.streaming = false;
+      }
+      const ts = num(env.timestamp) ?? Date.now();
+      list.push({
+        id: stableId,
+        seq: nextSeqFor(list),
+        role: "user",
+        content: text,
+        timestamp: formatClockTime(ts),
+        createdAt: ts,
+      });
+      return true;
+    }
     if (kind === "message_chunk" && str(ev.role) === "assistant") {
       const msg = ensureStreamingAssistant(state, sessionId);
       appendTextBlock(msg, "text", typeof ev.text === "string" ? ev.text : "");
-      if (session) session.status = "running";
+      if (session && !session.archived) session.status = "running";
       return true;
     }
     if (kind === "thought_chunk") {
@@ -290,7 +402,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         "reasoning",
         typeof ev.text === "string" ? ev.text : "",
       );
-      if (session) session.status = "running";
+      if (session && !session.archived) session.status = "running";
       return true;
     }
     if (kind === "tool_call" && isRec(ev.tool)) {
@@ -335,7 +447,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     if (kind === "state_update" && session) {
       const st = str(ev.state);
       if (st === "idle") {
-        session.status = "idle";
+        if (!session.archived) session.status = "idle";
         session.telemetry.backgroundJobs = 0;
         const list = state.messagesBySession[sessionId] ?? [];
         const last = list[list.length - 1];
@@ -345,6 +457,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
             last.elapsedMs = Math.max(0, Date.now() - last.startedAt);
         }
         if (
+          !session.archived &&
           str(ev.stopReason) === "error" &&
           isRec(ev.error) &&
           str(ev.error.message)
@@ -353,10 +466,14 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         }
         stopPolling(sessionId);
       } else if (st === "running") {
-        session.status = "running";
-        session.telemetry.backgroundJobs = 1;
+        if (!session.archived) {
+          session.status = "running";
+          session.telemetry.backgroundJobs = 1;
+        }
       } else if (st === "requires_action") {
-        session.status = "approval";
+        if (!session.archived) {
+          session.status = "approval";
+        }
       }
       return true;
     }
@@ -378,6 +495,14 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       : [];
     const session = state.sessions.find((s) => s.id === sessionId);
     const existing = state.pendingApprovalsBySession[sessionId];
+    if (session?.archived || rawSession.archived === true) {
+      if (existing) {
+        delete state.pendingApprovalsBySession[sessionId];
+        permOptionsByRequest.delete(existing.id);
+        return true;
+      }
+      return false;
+    }
     if (perms.length > 0 && isRec(perms[0])) {
       const first = perms[0];
       const reqId = str(first.requestId);
@@ -457,7 +582,26 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           changed = true;
         }
       }
-      if (str(rawSess.state) === "idle" && sess?.status === "running") {
+      const rawState = str(rawSess.state);
+      const isArchived = Boolean(sess?.archived || rawSess.archived === true);
+      if (isArchived || rawState === "idle" || rawState === "closed") {
+        const list = state.messagesBySession[sessionId] ?? [];
+        const last = list[list.length - 1];
+        if (last && last.role === "assistant" && last.streaming) {
+          last.streaming = false;
+          changed = true;
+        }
+      }
+      if (sess && isArchived) {
+        if (sess.status !== "archived") {
+          sess.status = "archived";
+          changed = true;
+        }
+        if (sess.telemetry.backgroundJobs !== 0) {
+          sess.telemetry.backgroundJobs = 0;
+          changed = true;
+        }
+      } else if (rawState === "idle" && sess?.status === "running") {
         sess.status = "idle";
         sess.telemetry.backgroundJobs = 0;
         stopPolling(sessionId);

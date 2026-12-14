@@ -1,4 +1,9 @@
-import { buildFixtureSnapshot } from "./mock-fixtures";
+import { validateWorktreeBranchName } from "./electron-actions";
+import { isAcpSessionId } from "./electron-acp";
+import {
+  buildBaseWorktreesByRepo,
+  buildFixtureSnapshot,
+} from "./mock-fixtures";
 import {
   APPROVAL_LABEL,
   appendReceiptMessage,
@@ -7,9 +12,22 @@ import {
   formatSessionMarkdown,
   nextSeqFor,
   recomputeHostCounts,
+  slugifyMockWorktreeBranch,
 } from "./mock-helpers";
+import {
+  isLikelyManagedWorktreePath,
+  pathBaseName,
+  sameWorkspacePath,
+  workspaceGitKey,
+} from "./path-utils";
+import {
+  normalizeDraftGitConfig,
+  reconcileActiveSession,
+  setWorktreesCacheEntry,
+} from "./snapshot-utils";
 import type {
   DesktopSnapshot,
+  DraftGitConfig,
   FixtureName,
   PermissionMode,
   RendererBridge,
@@ -28,7 +46,8 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
     listeners.forEach((fn) => fn(copy));
   };
 
-  const extra = createMockExtraActions(state, emit);
+  const worktreesByRepo = buildBaseWorktreesByRepo();
+  const extra = createMockExtraActions(state, emit, worktreesByRepo);
 
   const bridge: RendererBridge = {
     ...extra,
@@ -48,18 +67,35 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       if (target) target.unread = false;
       emit();
     },
-    async createSession(nodeId, workspaceId) {
+    async createSession(nodeId, workspaceId = "", initialDraftGit) {
       const host = state.hosts.find((h) => h.id === nodeId) ?? state.hosts[0];
       if (!host) return null;
-      const proj = workspaceId.trim() || host.projects[0] || "metis";
-      const draftId = `draft:${host.id}:${proj}`;
+      const ref =
+        (workspaceId ?? "").trim() ||
+        host.workspaceEntries?.[0]?.id ||
+        host.projects[0] ||
+        "metis";
+      const entry = host.workspaceEntries?.find(
+        (e) => e.id === ref || e.project === ref || e.cwd === ref,
+      );
+      const draftId = `draft:${host.id}:${entry?.id ?? ref}`;
       const prevDraft = state.draftSession;
-      const base = buildNewSession(draftId, host, proj);
+      const base = buildNewSession(draftId, host, ref);
+      const baseGit = base.cwd
+        ? state.gitStatusByCwd[workspaceGitKey(host.id, base.cwd)]
+        : undefined;
+      const mainRepoRoot =
+        entry?.mainRepoRoot ??
+        baseGit?.mainRepoRoot ??
+        (!baseGit?.isWorktree ? baseGit?.repoRoot : undefined);
+      const draftGit = normalizeDraftGitConfig(initialDraftGit);
       const draft: SessionItem = {
         ...base,
+        ...(mainRepoRoot ? { mainRepoRoot } : {}),
         isDraft: true,
         title: "新会话",
         updatedLabel: "草稿",
+        draftGit,
         ...(prevDraft && prevDraft.hostId === host.id
           ? {
               provider: prevDraft.provider ?? base.provider,
@@ -78,6 +114,12 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       state.messagesBySession[draftId] = [];
       emit();
       return structuredClone(draft);
+    },
+    setDraftGitConfig(config) {
+      if (!state.draftSession) return;
+      const next = normalizeDraftGitConfig(config);
+      (state.draftSession as { draftGit?: DraftGitConfig }).draftGit = next;
+      emit();
     },
     async renameSession(sessionId, title) {
       const target = state.sessions.find((s) => s.id === sessionId);
@@ -100,24 +142,142 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         target.status === "approval" ||
         target.status === "question";
       if (busy && !opts?.force) return { ok: false, requiresConfirm: true };
-      target.archived = true;
-      target.status = "archived";
+      const prevActiveId = state.activeSessionId;
+      const prevSessions = [...state.sessions];
+      const mutable = target as {
+        archived: boolean;
+        status: SessionItem["status"];
+        archivedAtMs?: number;
+      };
+      mutable.archived = true;
+      mutable.status = "archived";
+      mutable.archivedAtMs = Date.now();
       target.elapsed = undefined;
       delete state.pendingApprovalsBySession[sessionId];
       delete state.pendingQuestionsBySession[sessionId];
+      if (state.queuedMessagesBySession) {
+        delete state.queuedMessagesBySession[sessionId];
+      }
       const undoId = nextId("undo");
-      state.lastUndoArchive = { undoId, sessionId, title: target.title };
+      state.lastUndoArchive = {
+        undoId,
+        sessionId,
+        title: target.title,
+        wasActive: prevActiveId === sessionId,
+        previousActiveSessionId: prevActiveId,
+      };
+      const transition = reconcileActiveSession(state, {
+        affectedSessionIds: new Set([sessionId]),
+        prevSessions,
+      });
+      if (transition.changed && transition.nextActiveSession) {
+        transition.nextActiveSession.unread = false;
+      }
       emit();
       return { ok: true, undoId };
     },
     async restoreSession(sessionId) {
       const target = state.sessions.find((s) => s.id === sessionId);
-      if (!target) return;
-      target.archived = false;
-      target.status = "idle";
+      if (!target) {
+        return {
+          ok: false,
+          code: "SESSION_NOT_FOUND",
+          error: "未找到对应会话",
+        };
+      }
+      if (isAcpSessionId(sessionId) && target.cwdExists === false) {
+        return {
+          ok: false,
+          code: "CWD_MISSING",
+          error: "原目录或 Worktree 已不存在，无法恢复",
+        };
+      }
+      const matchingUndo =
+        state.lastUndoArchive?.sessionId === sessionId
+          ? state.lastUndoArchive
+          : null;
+      const shouldActivate =
+        Boolean(matchingUndo?.wasActive) ||
+        (state.activeSessionId === null && !state.draftSession);
+      const mutable = target as {
+        archived: boolean;
+        status: SessionItem["status"];
+        archivedAtMs?: number;
+        cwdExists?: boolean;
+        updatedAtMs?: number;
+      };
+      mutable.archived = false;
+      mutable.status = "idle";
+      mutable.archivedAtMs = undefined;
+      if (isAcpSessionId(sessionId)) {
+        mutable.cwdExists = true;
+      }
+      mutable.updatedAtMs = Date.now();
       if (state.lastUndoArchive?.sessionId === sessionId)
         state.lastUndoArchive = null;
+      if (shouldActivate) {
+        if (state.draftSession) {
+          delete state.messagesBySession[state.draftSession.id];
+          state.draftSession = null;
+        }
+        state.activeSessionId = sessionId;
+        target.unread = false;
+      }
       emit();
+      return { ok: true };
+    },
+    async deleteSession(sessionId, opts) {
+      if (!isAcpSessionId(sessionId)) {
+        return {
+          ok: false,
+          code: "UNSUPPORTED",
+          error: "原生会话暂不支持永久删除，请保留在已归档中",
+        };
+      }
+      const target = state.sessions.find((s) => s.id === sessionId);
+      if (!target) {
+        return {
+          ok: false,
+          code: "SESSION_NOT_FOUND",
+          error: "未找到对应会话",
+        };
+      }
+      const busy =
+        target.status === "running" ||
+        target.status === "approval" ||
+        target.status === "question";
+      if (busy && !opts?.force) {
+        return {
+          ok: false,
+          code: "SESSION_BUSY",
+          error: "会话正在运行，请先停止或确认强制删除",
+        };
+      }
+      const prevSessions = [...state.sessions];
+      state.sessions = state.sessions.filter((s) => s.id !== sessionId);
+      delete state.messagesBySession[sessionId];
+      delete state.pendingApprovalsBySession[sessionId];
+      delete state.pendingQuestionsBySession[sessionId];
+      if (state.queuedMessagesBySession) {
+        delete state.queuedMessagesBySession[sessionId];
+      }
+      if (state.lastUndoArchive?.sessionId === sessionId) {
+        state.lastUndoArchive = null;
+      }
+      const transition = reconcileActiveSession(state, {
+        affectedSessionIds: new Set([sessionId]),
+        prevSessions,
+      });
+      if (transition.changed && transition.nextActiveSession) {
+        transition.nextActiveSession.unread = false;
+      }
+      emit();
+      return { ok: true };
+    },
+    async undoArchiveSession() {
+      const sid = state.lastUndoArchive?.sessionId;
+      if (!sid) return;
+      await bridge.restoreSession(sid);
     },
     async togglePinSession(sessionId) {
       const target = state.sessions.find((s) => s.id === sessionId);
@@ -210,23 +370,237 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       await bridge.sendMessage(sessionId, text, { mode });
     },
     async sendMessage(sessionId, content, opts) {
+      const draft =
+        state.draftSession?.id === sessionId ? state.draftSession : null;
+      if (!draft) {
+        const existingSession = state.sessions.find((s) => s.id === sessionId);
+        if (existingSession?.archived) {
+          const error = "该会话已归档，请先恢复后再发送消息";
+          state.lastError = error;
+          emit();
+          return { ok: false, error };
+        }
+      }
       const trimmed = content.trim();
       if (!trimmed && (!opts?.attachments || opts.attachments.length === 0))
         return;
       let targetSessionId = sessionId;
-      const draft =
-        state.draftSession?.id === sessionId ? state.draftSession : null;
       if (draft) {
         const realId = nextId("s");
         const {
           isDraft: _dropDraft,
           draftPrefill: _dropPrefill,
+          draftGit,
+          workspaceId: prevWorkspaceId,
           ...rest
         } = draft;
+        const isExistingWorktreeMode = draftGit?.mode === "existing-worktree";
+        const isWorktreeMode =
+          draftGit?.mode === "worktree" && Boolean(draft.cwd.trim());
+        const customBranchName = draftGit?.branchName?.trim();
+        if (isExistingWorktreeMode && !draftGit?.worktreePath?.trim()) {
+          const error = "请选择有效的 Worktree";
+          state.lastError = error;
+          draft.draftPrefill = content;
+          emit();
+          return { ok: false, error };
+        }
+        if (isWorktreeMode && customBranchName) {
+          const branchErr = validateWorktreeBranchName(customBranchName);
+          if (branchErr) {
+            state.lastError = branchErr;
+            draft.draftPrefill = content;
+            emit();
+            return;
+          }
+        }
+        const draftGitStatus = draft.cwd.trim()
+          ? state.gitStatusByCwd[workspaceGitKey(draft.hostId, draft.cwd.trim())]
+          : undefined;
+        const existingTargetCwd = isExistingWorktreeMode
+          ? draftGit!.worktreePath!.trim()
+          : "";
+        const targetGitStatus = existingTargetCwd
+          ? state.gitStatusByCwd[
+              workspaceGitKey(draft.hostId, existingTargetCwd)
+            ]
+          : undefined;
+        const mainRepoRoot =
+          draft.mainRepoRoot?.trim() ||
+          draftGitStatus?.mainRepoRoot?.trim() ||
+          (draft.isWorktree ? draft.repoRoot?.trim() : draft.repoRoot?.trim()) ||
+          targetGitStatus?.mainRepoRoot?.trim() ||
+          draft.cwd;
+        const host = state.hosts.find((h) => h.id === draft.hostId);
+        const mainWs = host?.workspaceEntries?.find(
+          (e) => !e.isWorktree && sameWorkspacePath(e.cwd, mainRepoRoot),
+        );
+        const mainProjectName =
+          mainWs?.project || draft.project || pathBaseName(mainRepoRoot);
+        const cleanRepoRoot = mainRepoRoot.replace(/[/\\]+$/, "");
+        const repoKey = workspaceGitKey(draft.hostId, mainRepoRoot);
+        const mainGit = state.gitStatusByCwd[repoKey];
+        let wtPath = rest.cwd;
+        let wtBranch = rest.branch;
+        let wtIsManaged = true;
+
+        if (isExistingWorktreeMode) {
+          wtPath = existingTargetCwd;
+          const existingBucket = worktreesByRepo[repoKey];
+          const existingEntry = existingBucket?.worktrees.find((w) =>
+            sameWorkspacePath(w.path, wtPath),
+          );
+          wtBranch =
+            draftGit?.worktreeBranch?.trim() ||
+            targetGitStatus?.branch?.trim() ||
+            existingEntry?.branch?.trim() ||
+            "";
+          wtIsManaged =
+            draftGit?.isManagedWorktree ??
+            existingEntry?.isManaged ??
+            isLikelyManagedWorktreePath(wtPath, existingBucket?.managedRoot);
+          const targetGitKey = workspaceGitKey(draft.hostId, wtPath);
+          if (targetGitStatus) {
+            state.gitStatusByCwd[targetGitKey] = {
+              ...targetGitStatus,
+              isWorktree: true,
+              mainRepoRoot: targetGitStatus.mainRepoRoot || mainRepoRoot,
+              refreshedAt: Date.now(),
+            };
+          } else {
+            state.gitStatusByCwd[targetGitKey] = {
+              cwd: wtPath,
+              pathExists: true,
+              isGitRepo: true,
+              repoRoot: mainRepoRoot,
+              mainRepoRoot,
+              isWorktree: true,
+              branch: wtBranch,
+              detached: false,
+              headSha: existingEntry?.headSha ?? "wt00001",
+              mergeState: null,
+              dirtyCount: existingEntry?.dirtyCount ?? 0,
+              ...(wtBranch
+                ? {
+                    branches: [
+                      {
+                        name: wtBranch,
+                        current: true,
+                        headSha: existingEntry?.headSha ?? "wt00001",
+                      },
+                    ],
+                  }
+                : {}),
+              refreshedAt: Date.now(),
+            };
+          }
+        } else if (isWorktreeMode) {
+          wtBranch = customBranchName || `metis/wt-${seqCounter}`;
+          const bucket =
+            worktreesByRepo[repoKey] ??
+            (worktreesByRepo[repoKey] = {
+              repoRoot: mainRepoRoot,
+              managedRoot: `${cleanRepoRoot}/.worktrees`,
+              worktrees: [
+                {
+                  path: mainRepoRoot,
+                  branch: mainGit?.branch ?? draft.branch ?? "main",
+                  headSha: mainGit?.headSha ?? "0000001",
+                  detached: mainGit?.detached ?? false,
+                  isMain: true,
+                  isManaged: false,
+                  pathExists: true,
+                  dirtyCount: mainGit?.dirtyCount ?? 0,
+                  prunable: false,
+                },
+              ],
+            });
+          const baseSlug = slugifyMockWorktreeBranch(
+            wtBranch,
+            `wt-${seqCounter}`,
+          );
+          let candidateSlug = baseSlug;
+          let suffix = 2;
+          while (
+            bucket.worktrees.some((w) =>
+              sameWorkspacePath(
+                w.path,
+                `${bucket.managedRoot}/${candidateSlug}`,
+              ),
+            )
+          ) {
+            candidateSlug = `${baseSlug}-${suffix}`;
+            suffix += 1;
+          }
+          wtPath = `${bucket.managedRoot}/${candidateSlug}`;
+          state.gitStatusByCwd[workspaceGitKey(draft.hostId, wtPath)] = {
+            cwd: wtPath,
+            pathExists: true,
+            isGitRepo: true,
+            repoRoot: mainRepoRoot,
+            mainRepoRoot,
+            isWorktree: true,
+            branch: wtBranch,
+            detached: false,
+            headSha: "wt00001",
+            mergeState: null,
+            dirtyCount: 0,
+            branches: [{ name: wtBranch, current: true, headSha: "wt00001" }],
+            refreshedAt: Date.now(),
+          };
+          if (
+            mainGit?.branches &&
+            !mainGit.branches.some((b) => b.name === wtBranch)
+          ) {
+            state.gitStatusByCwd[repoKey] = {
+              ...mainGit,
+              branches: [
+                ...mainGit.branches,
+                { name: wtBranch, current: false, headSha: "wt00001" },
+              ],
+            };
+          }
+          bucket.worktrees.push({
+            path: wtPath,
+            branch: wtBranch,
+            headSha: "wt00001",
+            detached: false,
+            isMain: false,
+            isManaged: true,
+            pathExists: true,
+            dirtyCount: 0,
+            prunable: false,
+          });
+          setWorktreesCacheEntry(state, draft.hostId, {
+            repoRoot: bucket.repoRoot,
+            managedRoot: bucket.managedRoot,
+            worktrees: bucket.worktrees,
+            refreshedAt: Date.now(),
+          });
+        }
+        const isAnyWorktreeMode = isWorktreeMode || isExistingWorktreeMode;
         const materialized: SessionItem = {
           ...rest,
+          ...(isAnyWorktreeMode
+            ? {
+                project: mainProjectName,
+                cwd: wtPath,
+                branch: wtBranch,
+                isWorktree: true,
+                isManagedWorktree: wtIsManaged,
+                repoRoot: mainRepoRoot,
+                mainRepoRoot,
+                ...(wtBranch ? { baselineBranch: wtBranch } : {}),
+                telemetry: { ...rest.telemetry, branch: wtBranch },
+              }
+            : {
+                ...(prevWorkspaceId ? { workspaceId: prevWorkspaceId } : {}),
+                ...(!rest.isWorktree && rest.branch
+                  ? { baselineBranch: rest.branch }
+                  : {}),
+              }),
           id: realId,
-          title: trimmed ? trimmed.slice(0, 36) : `${draft.project} 新会话`,
+          title: trimmed ? trimmed.slice(0, 36) : `${mainProjectName} 新会话`,
           updatedLabel: "刚刚",
         };
         state.sessions.unshift(materialized);

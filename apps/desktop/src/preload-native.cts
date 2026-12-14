@@ -32,6 +32,8 @@ const CHANNELS: MetisIpcChannels = {
 
     workspacesList: "metis:workspaces:list",
     workspacesCreate: "metis:workspaces:create",
+    workspacesDelete: "metis:workspaces:delete",
+    workspacesCheckPaths: "metis:workspaces:checkPaths",
     workspacesPickDir: "metis:workspaces:pickDir",
     workspacesBrowseDir: "metis:workspaces:browseDir",
     workspacesOpenPath: "metis:workspaces:openPath",
@@ -85,10 +87,18 @@ const CHANNELS: MetisIpcChannels = {
     acpSessionCancel: "metis:acp:sessionCancel",
     acpSessionPermission: "metis:acp:sessionPermission",
     acpSessionClose: "metis:acp:sessionClose",
+    acpSessionArchive: "metis:acp:sessionArchive",
+    acpSessionRestore: "metis:acp:sessionRestore",
+    acpSessionDelete: "metis:acp:sessionDelete",
 
     workspaceDiff: "metis:workspace:diff",
     workspaceFiles: "metis:workspace:files",
     workspaceReadFile: "metis:workspace:readFile",
+    workspaceGit: "metis:workspace:git",
+    workspaceGitCheckout: "metis:workspace:gitCheckout",
+    workspaceGitWorktreeCreate: "metis:workspace:gitWorktreeCreate",
+    workspaceGitWorktrees: "metis:workspace:gitWorktrees",
+    workspaceGitWorktreeRemove: "metis:workspace:gitWorktreeRemove",
 
     terminalOpen: "metis:terminal:open",
     terminalList: "metis:terminal:list",
@@ -168,6 +178,15 @@ const api: MetisDesktopBridge = {
     workspaces: {
         list: (req) => call(CHANNELS.workspacesList, req),
         create: (req) => call(CHANNELS.workspacesCreate, req),
+        delete: (req) => call(CHANNELS.workspacesDelete, req),
+        checkPaths: (req) => call(CHANNELS.workspacesCheckPaths, req),
+        gitStatus: (req) => call(CHANNELS.workspaceGit, req),
+        gitCheckout: (req) => call(CHANNELS.workspaceGitCheckout, req),
+        gitWorktreeCreate: (req) =>
+            call(CHANNELS.workspaceGitWorktreeCreate, req),
+        gitWorktrees: (req) => call(CHANNELS.workspaceGitWorktrees, req),
+        gitWorktreeRemove: (req) =>
+            call(CHANNELS.workspaceGitWorktreeRemove, req),
         pickDir: (req) => call(CHANNELS.workspacesPickDir, req),
         browseDir: (req) => call(CHANNELS.workspacesBrowseDir, req),
         openPath: (localPath) => call(CHANNELS.workspacesOpenPath, localPath),
@@ -230,6 +249,9 @@ const api: MetisDesktopBridge = {
         sessionCancel: (req) => call(CHANNELS.acpSessionCancel, req),
         sessionPermission: (req) => call(CHANNELS.acpSessionPermission, req),
         sessionClose: (req) => call(CHANNELS.acpSessionClose, req),
+        sessionArchive: (req) => call(CHANNELS.acpSessionArchive, req),
+        sessionRestore: (req) => call(CHANNELS.acpSessionRestore, req),
+        sessionDelete: (req) => call(CHANNELS.acpSessionDelete, req),
     },
     workspace: {
         diff: (req) => call(CHANNELS.workspaceDiff, req),

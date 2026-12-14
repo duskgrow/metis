@@ -2,7 +2,12 @@ import {
   MetisRemoteInvokeError,
   type MetisNodeHandle,
 } from "@metis/dsh-adapter";
-import type { IpcResult } from "./ipc-contract.js";
+import type {
+  IpcResult,
+  WorkspaceGitStatusResult,
+  WorkspaceGitWorktreesResult,
+  WorkspacePathsCheckResult,
+} from "./ipc-contract.js";
 import { readFirstStreamFrame } from "./node-rpc-streams.js";
 
 export const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -47,8 +52,168 @@ const isUnavailable = (e: unknown): boolean =>
   (e instanceof MetisRemoteInvokeError &&
     (e.code === "METHOD_NOT_FOUND" || e.code === "UNSUPPORTED_METHOD")) ||
   (e instanceof Error && /remote method .* is not available/iu.test(e.message));
-const isHttp404 = (e: unknown): boolean =>
+export const isHttp404 = (e: unknown): boolean =>
   e instanceof Error && /\bHTTP 404\b/u.test(e.message);
+
+export function parseHttpErrorPayload(message: string): {
+  readonly status?: number;
+  readonly code?: string;
+  readonly error?: string;
+  readonly dirtyCount?: number;
+} {
+  const statusMatch = /\bHTTP (\d{3})\b/u.exec(message);
+  if (!statusMatch) return {};
+  const status = Number.parseInt(statusMatch[1] ?? "", 10);
+  const afterStatus = message.slice(statusMatch.index + statusMatch[0].length);
+  const jsonStart = afterStatus.indexOf("{");
+  if (jsonStart !== -1) {
+    const rawSnippet = afterStatus.slice(jsonStart).trim();
+    try {
+      const parsed: unknown = JSON.parse(rawSnippet);
+      if (isRecord(parsed)) {
+        return {
+          status,
+          code: strTrim(parsed, "code"),
+          error: strTrim(parsed, "error") ?? strTrim(parsed, "message"),
+          dirtyCount: finiteNum(parsed, "dirtyCount"),
+        };
+      }
+    } catch {
+      const codeMatch = /"code"\s*:\s*"([^"]+)"/u.exec(rawSnippet);
+      const errorMatch = /"(?:error|message)"\s*:\s*"([^"]+)"/u.exec(
+        rawSnippet,
+      );
+      const dirtyCountMatch = /"dirtyCount"\s*:\s*(\d+)/u.exec(rawSnippet);
+      const dirtyCount = dirtyCountMatch?.[1]
+        ? Number.parseInt(dirtyCountMatch[1], 10)
+        : undefined;
+      if (codeMatch?.[1] || errorMatch?.[1] || dirtyCount !== undefined) {
+        return {
+          status,
+          code: codeMatch?.[1]?.trim() || undefined,
+          error: errorMatch?.[1]?.trim() || undefined,
+          dirtyCount,
+        };
+      }
+    }
+  }
+  return { status };
+}
+
+function buildWorkspaceHttpError(
+  code: string,
+  error: string,
+  dirtyCount?: number,
+): {
+  readonly ok: false;
+  readonly error: string;
+  readonly code: string;
+  readonly dirtyCount?: number;
+} {
+  return dirtyCount !== undefined
+    ? { ok: false, error, code, dirtyCount }
+    : { ok: false, error, code };
+}
+
+export function toWorkspaceHttpError(error: unknown): {
+  readonly ok: false;
+  readonly error: string;
+  readonly code: string;
+  readonly dirtyCount?: number;
+} {
+  if (error instanceof MetisRemoteInvokeError) {
+    return { ok: false, error: error.message, code: error.code };
+  }
+  if (error instanceof Error) {
+    const parsed = parseHttpErrorPayload(error.message);
+    if (parsed.code) {
+      return buildWorkspaceHttpError(
+        parsed.code,
+        parsed.error ?? error.message,
+        parsed.dirtyCount,
+      );
+    }
+    if (parsed.status === 404) {
+      return buildWorkspaceHttpError(
+        "UNSUPPORTED",
+        parsed.error ?? error.message,
+        parsed.dirtyCount,
+      );
+    }
+    const errCode = (error as { readonly code?: unknown }).code;
+    if (typeof errCode === "string" && errCode.trim().length > 0) {
+      return buildWorkspaceHttpError(
+        errCode.trim(),
+        parsed.error ?? error.message,
+        parsed.dirtyCount,
+      );
+    }
+    if (parsed.error) {
+      return buildWorkspaceHttpError(
+        "RPC_ERROR",
+        parsed.error,
+        parsed.dirtyCount,
+      );
+    }
+  }
+  return toNodeRpcError(error);
+}
+
+export function toAcpHttpError(error: unknown): {
+  readonly ok: false;
+  readonly error: string;
+  readonly code: string;
+} {
+  if (error instanceof MetisRemoteInvokeError) {
+    return { ok: false, error: error.message, code: error.code };
+  }
+  if (error instanceof Error) {
+    const parsed = parseHttpErrorPayload(error.message);
+    if (parsed.code) {
+      return {
+        ok: false,
+        code: parsed.code,
+        error: parsed.error ?? error.message,
+      };
+    }
+    if (parsed.status === 404) {
+      return {
+        ok: false,
+        code: "UNSUPPORTED",
+        error: parsed.error ?? error.message,
+      };
+    }
+    const errCode = (error as { readonly code?: unknown }).code;
+    if (typeof errCode === "string" && errCode.trim().length > 0) {
+      return {
+        ok: false,
+        code: errCode.trim(),
+        error: parsed.error ?? error.message,
+      };
+    }
+    if (parsed.error) {
+      return {
+        ok: false,
+        code: "RPC_ERROR",
+        error: parsed.error,
+      };
+    }
+  }
+  return toNodeRpcError(error);
+}
+
+export function unwrapWorkspaceHttpResult<T>(res: unknown): IpcResult<T> {
+  if (isRecord(res) && res.ok === false) {
+    return buildWorkspaceHttpError(
+      strTrim(res, "code") ?? "RPC_ERROR",
+      strTrim(res, "error") ??
+        strTrim(res, "message") ??
+        "workspace_operation_failed",
+      finiteNum(res, "dirtyCount"),
+    );
+  }
+  return ok(res as T);
+}
 
 export function toNodeRpcError(error: unknown): {
   readonly ok: false;
@@ -122,13 +287,15 @@ function extractSessionCwd(row: Record<string, unknown>): string | undefined {
   );
 }
 
-async function resolveWorkspaceDiffCwd(
+export async function resolveWorkspaceCwd(
   handle: MetisNodeHandle,
   sessionId: string | undefined,
   explicitCwd?: string,
 ): Promise<string | undefined> {
   const trimmedExplicit = explicitCwd?.trim();
   if (trimmedExplicit) return trimmedExplicit;
+  const effectiveSessionId =
+    sessionId && !sessionId.startsWith("draft:") ? sessionId : undefined;
 
   // 1. Look up session cwd from session/list (bounded pagination if sessionId is specified).
   try {
@@ -149,18 +316,18 @@ async function resolveWorkspaceDiffCwd(
         if (!isRecord(row)) continue;
         const cwd = extractSessionCwd(row);
         if (!cwd) continue;
-        if (!sessionId) return cwd;
+        if (!effectiveSessionId) return cwd;
         const rowId = strTrim(row, "sessionId") ?? strTrim(row, "id");
-        if (rowId === sessionId) return cwd;
+        if (rowId === effectiveSessionId) return cwd;
         if (!firstAvailableCwd) firstAvailableCwd = cwd;
       }
       const nextCursor = isRecord(res)
         ? (strTrim(res, "nextCursor") ?? strTrim(res, "cursor"))
         : undefined;
-      if (!sessionId || !nextCursor || nextCursor === cursor) break;
+      if (!effectiveSessionId || !nextCursor || nextCursor === cursor) break;
       cursor = nextCursor;
     }
-    if (!sessionId && firstAvailableCwd) return firstAvailableCwd;
+    if (!effectiveSessionId && firstAvailableCwd) return firstAvailableCwd;
   } catch {
     // Fall through to workspace list fallback.
   }
@@ -185,8 +352,11 @@ async function resolveWorkspaceDiffCwd(
       if (!isRecord(item)) continue;
       const wsPath = strTrim(item, "path") ?? strTrim(item, "cwd");
       if (!wsPath) continue;
-      if (!sessionId) return wsPath;
-      if (Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId))
+      if (!effectiveSessionId) return wsPath;
+      if (
+        Array.isArray(item.sessionIds) &&
+        item.sessionIds.includes(effectiveSessionId)
+      )
         return wsPath;
     }
   } catch {
@@ -338,7 +508,7 @@ export async function fetchWorkspaceDiff(
     return { ...envelopeBase, files };
   }
 
-  const cwd = await resolveWorkspaceDiffCwd(handle, sessionId, options.cwd);
+  const cwd = await resolveWorkspaceCwd(handle, sessionId, options.cwd);
   if (!cwd) return { ...EMPTY_WORKING_TREE_DIFF, files: [] };
 
   const query = new URLSearchParams({ cwd });
@@ -351,6 +521,119 @@ export async function fetchWorkspaceDiff(
     );
   } catch (error) {
     if (isHttp404(error)) return { ...EMPTY_WORKING_TREE_DIFF, files: [] };
+    throw error;
+  }
+}
+
+export interface FetchWorkspaceGitOptions {
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly mode?: "head" | "full";
+  readonly includeBranches?: boolean;
+  readonly now?: () => number;
+}
+
+function fallbackWorkspaceGitStatus(
+  cwd: string,
+  now: () => number,
+): WorkspaceGitStatusResult {
+  return {
+    cwd,
+    pathExists: true,
+    isGitRepo: false,
+    isWorktree: false,
+    branch: "",
+    detached: false,
+    refreshedAt: now(),
+  };
+}
+
+export async function fetchWorkspaceGit(
+  handle: MetisNodeHandle,
+  options: FetchWorkspaceGitOptions = {},
+): Promise<WorkspaceGitStatusResult> {
+  const now = options.now ?? (() => Date.now());
+  const cwd = await resolveWorkspaceCwd(handle, options.sessionId, options.cwd);
+  if (!cwd) return fallbackWorkspaceGitStatus("", now);
+
+  const query = new URLSearchParams({ cwd });
+  if (options.mode === "head" || options.mode === "full") {
+    query.set("mode", options.mode);
+  }
+  if (options.includeBranches) {
+    query.set("includeBranches", "1");
+  }
+  try {
+    return await handle.fetchJson<WorkspaceGitStatusResult>(
+      `/api/metis/workspace-git?${query.toString()}`,
+    );
+  } catch (error) {
+    if (isHttp404(error)) return fallbackWorkspaceGitStatus(cwd, now);
+    throw error;
+  }
+}
+
+export interface FetchWorkspaceGitWorktreesOptions {
+  readonly cwd: string;
+  readonly includeStatus?: boolean;
+  readonly refresh?: boolean;
+  readonly now?: () => number;
+}
+
+function fallbackWorkspaceGitWorktrees(
+  now: () => number,
+): WorkspaceGitWorktreesResult {
+  return {
+    repoRoot: "",
+    managedRoot: "",
+    worktrees: [],
+    refreshedAt: now(),
+  };
+}
+
+export async function fetchWorkspaceGitWorktrees(
+  handle: MetisNodeHandle,
+  options: FetchWorkspaceGitWorktreesOptions,
+): Promise<WorkspaceGitWorktreesResult> {
+  const now = options.now ?? (() => Date.now());
+  const query = new URLSearchParams({ cwd: options.cwd });
+  if (options.includeStatus === false) {
+    query.set("includeStatus", "0");
+  } else if (options.includeStatus === true) {
+    query.set("includeStatus", "1");
+  }
+  if (options.refresh === true) {
+    query.set("refresh", "1");
+  }
+  try {
+    return await handle.fetchJson<WorkspaceGitWorktreesResult>(
+      `/api/metis/workspace-git/worktrees?${query.toString()}`,
+    );
+  } catch (error) {
+    if (isHttp404(error)) return fallbackWorkspaceGitWorktrees(now);
+    throw error;
+  }
+}
+
+export async function fetchWorkspacePathsCheck(
+  handle: MetisNodeHandle,
+  paths: readonly string[],
+): Promise<WorkspacePathsCheckResult> {
+  if (paths.length === 0) return { results: {} };
+  try {
+    const res = await handle.fetchJson<WorkspacePathsCheckResult>(
+      "/api/metis/workspace-paths/check",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ paths }),
+      },
+    );
+    return isRecord(res) && isRecord(res.results)
+      ? (res as unknown as WorkspacePathsCheckResult)
+      : { results: {} };
+  } catch (error) {
+    if (isHttp404(error)) return { results: {} };
     throw error;
   }
 }
