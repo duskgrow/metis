@@ -4,7 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  realpathSync,
+  realpathSync as fsRealpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -34,6 +34,9 @@ import {
   type WorkspacePathsCheckWireResponse,
 } from "../src/workspace-git.ts";
 import { apply } from "../dist/index.js";
+
+// Native realpath expands Windows 8.3 temp names so fixture roots match Git.
+const realpathSync = fsRealpathSync.native;
 
 function git(cwd: string, args: readonly string[]): string {
   return execFileSync("git", args, {
