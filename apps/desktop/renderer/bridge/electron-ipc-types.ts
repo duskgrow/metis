@@ -2,6 +2,7 @@ import type {
   ApprovalDecision,
   HostStatus,
   ReadingDensity,
+  SshNodeConnectRequest,
   ThemePreference,
   WorkspaceGitStatus,
   WorkspaceGitWorktreeEntry,
@@ -94,6 +95,15 @@ type RpcRes<T = unknown> = Promise<ElectronIpcResult<T>>;
 export interface ElectronDesktopApi {
   readonly workbench?: { snapshot(): RpcRes<CoordinatorSnapshot> };
   readonly nodes?: { refresh(): RpcRes<CoordinatorSnapshot> };
+  readonly ssh?: {
+    connect(req: SshNodeConnectRequest): RpcRes<{
+      readonly nodeId: string;
+      readonly action: "reuse" | "recover" | "bootstrap";
+      readonly endpoint: string;
+      readonly config: ElectronPublicConfig;
+      readonly snapshot: CoordinatorSnapshot;
+    }>;
+  };
   readonly config?: {
     get(): RpcRes<ElectronPublicConfig>;
     update(patch: Record<string, unknown>): RpcRes<ElectronPublicConfig>;

@@ -7,6 +7,7 @@ import type { DesktopSnapshot } from './coordinator.js'
 import {
   METIS_IPC_CHANNELS, type DesktopConfigPatch, type DesktopPublicConfig,
   type DesktopPublicSnapshot, type HostMutationResult, type IpcResult,
+  type SshNodeConnectRequest, type SshNodeConnectResult,
   type StreamEvent, type StreamEventBatch,
 } from './ipc-contract.js'
 import { StreamCoalescer } from './stream-coalescer.js'
@@ -25,6 +26,10 @@ export interface NativeIpcDeps {
   readonly configStore: DesktopConfigStore
   readonly getSnapshot: () => DesktopSnapshot
   readonly refreshNodes: () => Promise<void>
+  readonly connectSshNode?: (request: SshNodeConnectRequest) => Promise<Omit<SshNodeConnectResult, 'config' | 'snapshot'> & {
+    readonly config: DesktopConfig
+    readonly snapshot: DesktopSnapshot
+  }>
   readonly onConfigUpdated?: (patch: DesktopConfigPatch) => Promise<DesktopConfig> | DesktopConfig
   readonly nodeRpc?: NativeNodeRpcAdapter
   readonly pickLocalDirectory?: (opts: { readonly defaultPath?: string; readonly title?: string }) => Promise<string | null>
@@ -48,6 +53,7 @@ export interface NativeIpcHandle {
 
 const NON_RPC_CHANNELS = new Set<string>([
   METIS_IPC_CHANNELS.workbenchSnapshot, METIS_IPC_CHANNELS.nodesRefresh,
+  METIS_IPC_CHANNELS.sshNodeConnect,
   METIS_IPC_CHANNELS.configGet, METIS_IPC_CHANNELS.configUpdate,
   METIS_IPC_CHANNELS.viewGetZoom, METIS_IPC_CHANNELS.viewSetZoom,
   METIS_IPC_CHANNELS.hostsHide, METIS_IPC_CHANNELS.hostsUnhide, METIS_IPC_CHANNELS.hostsRemove,
@@ -84,6 +90,23 @@ const extractNodeId = (p: unknown): string => (isRecord(p) && typeof p.nodeId ==
 const optStr = (r: Record<string, unknown>, k: string): string | undefined =>
   typeof r[k] === 'string' && (r[k] as string).trim() ? (r[k] as string).trim() : undefined
 const INVALID_REQ: IpcResult<never> = { ok: false, error: 'invalid_request', code: 'INVALID_REQUEST' }
+
+function sanitizeSshNodeConnectRequest(raw: unknown): SshNodeConnectRequest | undefined {
+  if (!isRecord(raw)) return undefined
+  const host = optStr(raw, 'host')
+  if (!host) return undefined
+  const rawPort = raw.port
+  const port = rawPort === undefined || rawPort === '' ? undefined : Number(rawPort)
+  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) return undefined
+  const user = optStr(raw, 'user')
+  const identityFile = optStr(raw, 'identityFile')
+  return {
+    host,
+    ...(user ? { user } : {}),
+    ...(port !== undefined ? { port } : {}),
+    ...(identityFile ? { identityFile } : {}),
+  }
+}
 
 function sanitizeConfigPatch(raw: unknown): DesktopConfigPatch {
   if (!isRecord(raw)) return {}
@@ -147,6 +170,22 @@ export function registerNativeIpc(deps: NativeIpcDeps): NativeIpcHandle {
 
   bind(METIS_IPC_CHANNELS.workbenchSnapshot, () => ({ ok: true, data: toPublicDesktopSnapshot(deps.getSnapshot()) }))
   bind(METIS_IPC_CHANNELS.nodesRefresh, async () => { await deps.refreshNodes(); return { ok: true, data: toPublicDesktopSnapshot(deps.getSnapshot()) } })
+  bind(METIS_IPC_CHANNELS.sshNodeConnect, async (payload) => {
+    if (!deps.connectSshNode) return { ok: false, error: 'ssh_unavailable', code: 'UNAVAILABLE' }
+    const request = sanitizeSshNodeConnectRequest(payload)
+    if (!request) return INVALID_REQ
+    const connected = await deps.connectSshNode(request)
+    return {
+      ok: true,
+      data: {
+        nodeId: connected.nodeId,
+        action: connected.action,
+        endpoint: connected.endpoint,
+        config: toPublicDesktopConfig(connected.config),
+        snapshot: toPublicDesktopSnapshot(connected.snapshot),
+      },
+    }
+  })
   bind(METIS_IPC_CHANNELS.configGet, () => ({ ok: true, data: toPublicDesktopConfig(deps.configStore.loadOrInit()) }))
   bind(METIS_IPC_CHANNELS.configUpdate, async (payload) => {
     const patch = sanitizeConfigPatch(payload)

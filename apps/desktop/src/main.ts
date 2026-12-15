@@ -1,5 +1,6 @@
 export * from './config-store.js'
 export * from './local-server.js'
+export * from './ssh-node.js'
 export * from './coordinator.js'
 export * from './ui-mode.js'
 export * from './ipc-contract.js'

@@ -103,6 +103,17 @@ export function SettingsModal({
   }>({});
   const [hubDraft, setHubDraft] = useState(snapshot.hubUrl);
   const [newDirect, setNewDirect] = useState({ label: "", url: "" });
+  const [newSsh, setNewSsh] = useState({
+    host: "",
+    user: "",
+    port: "",
+    identityFile: "",
+  });
+  const [sshPending, setSshPending] = useState(false);
+  const [sshStatus, setSshStatus] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [confirmRemoveDirectKey, setConfirmRemoveDirectKey] = useState<
     string | null
@@ -234,6 +245,36 @@ export function SettingsModal({
       directNodes: [...snapshot.directNodes, { label, url }],
     });
     setNewDirect({ label: "", url: "" });
+  };
+  const handleConnectSsh = async () => {
+    const host = newSsh.host.trim();
+    const portText = newSsh.port.trim();
+    const port = portText ? Number(portText) : undefined;
+    if (!host) return;
+    if (
+      port !== undefined &&
+      (!Number.isInteger(port) || port < 1 || port > 65535)
+    ) {
+      setSshStatus({ ok: false, message: "SSH 端口必须是 1–65535 之间的整数" });
+      return;
+    }
+    setSshPending(true);
+    setSshStatus(null);
+    try {
+      const result = await bridge.connectSshNode({
+        host,
+        user: newSsh.user.trim() || undefined,
+        port,
+        identityFile: newSsh.identityFile.trim() || undefined,
+      });
+      setSshStatus(
+        result.ok
+          ? { ok: true, message: "已连接并加入节点列表" }
+          : { ok: false, message: result.error || "SSH 节点连接失败" },
+      );
+    } finally {
+      setSshPending(false);
+    }
   };
   const navIcon = (id: SettingsTab) =>
     id === "models" ? (
@@ -385,8 +426,8 @@ export function SettingsModal({
             {tab === "hosts" && (
               <>
                 <div className="st-hint-banner">
-                  本机已自动就绪；如需连接远程节点，可接入中转网关（Hub）或添加直连地址（支持
-                  http:// 与 https://）。
+                  本机已自动就绪；如需连接远程节点，可接入中转网关（Hub）、通过
+                  SSH 自举，或添加直连地址（支持 http:// 与 https://）。
                 </div>
                 <section className="st-section">
                   <div className="st-section-head">
@@ -416,6 +457,77 @@ export function SettingsModal({
                       <span>{copied.hub ? "已保存" : "保存"}</span>
                     </button>
                   </div>
+                </section>
+                <section className="st-section">
+                  <div className="st-section-title">SSH 节点</div>
+                  <div className="st-row-desc">
+                    使用系统 OpenSSH
+                    探测现有节点；没有可复用节点时自动自举临时节点。远程目标支持
+                    Linux / macOS。
+                  </div>
+                  <div className="st-inline-form">
+                    <input
+                      type="text"
+                      className="st-input st-input-grow mono"
+                      aria-label="SSH 主机"
+                      placeholder="主机或 ~/.ssh/config 别名"
+                      value={newSsh.host}
+                      onChange={(e) =>
+                        setNewSsh((p) => ({ ...p, host: e.target.value }))
+                      }
+                    />
+                    <input
+                      type="text"
+                      className="st-input mono"
+                      style={{ width: 120 }}
+                      aria-label="SSH 用户"
+                      placeholder="用户（可选）"
+                      value={newSsh.user}
+                      onChange={(e) =>
+                        setNewSsh((p) => ({ ...p, user: e.target.value }))
+                      }
+                    />
+                    <input
+                      type="number"
+                      className="st-input mono"
+                      style={{ width: 104 }}
+                      aria-label="SSH 端口"
+                      placeholder="端口 22"
+                      min={1}
+                      max={65535}
+                      value={newSsh.port}
+                      onChange={(e) =>
+                        setNewSsh((p) => ({ ...p, port: e.target.value }))
+                      }
+                    />
+                    <input
+                      type="text"
+                      className="st-input st-input-grow mono"
+                      aria-label="SSH Identity 文件"
+                      placeholder="Identity 文件（可选）"
+                      value={newSsh.identityFile}
+                      onChange={(e) =>
+                        setNewSsh((p) => ({
+                          ...p,
+                          identityFile: e.target.value,
+                        }))
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="btn-secondary st-btn-sm"
+                      disabled={sshPending || !newSsh.host.trim()}
+                      onClick={() => void handleConnectSsh()}
+                    >
+                      <Plus size={12} />
+                      <span>{sshPending ? "连接中…" : "连接"}</span>
+                    </button>
+                  </div>
+                  {sshStatus ? (
+                    <div className="st-row-desc" role="status">
+                      {sshStatus.message}
+                    </div>
+                  ) : null}
                 </section>
                 <section className="st-section">
                   <div className="st-section-title">直连节点</div>

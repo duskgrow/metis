@@ -57,6 +57,9 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
     async refreshLiveState() {
       emit();
     },
+    async connectSshNode() {
+      return { ok: false, error: "预览模式不支持 SSH 连接" };
+    },
     async selectSession(sessionId) {
       if (state.draftSession) {
         delete state.messagesBySession[state.draftSession.id];

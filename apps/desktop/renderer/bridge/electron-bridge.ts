@@ -348,6 +348,18 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       return structuredClone(state);
     },
     refreshLiveState,
+    async connectSshNode(request) {
+      const res = await safeInvoke(() => api.ssh?.connect(request));
+      if (!res?.ok || !res.data) {
+        const error = res?.error || res?.code || "SSH 节点连接失败";
+        recordError(res, "SSH 节点连接失败");
+        return { ok: false, error };
+      }
+      applyPublicConfig(state, res.data.config);
+      applyCoordinator(res.data.snapshot, false);
+      await refreshLiveState();
+      return { ok: true };
+    },
     async selectSession(sessionId) {
       if (state.draftSession) {
         delete state.messagesBySession[state.draftSession.id];

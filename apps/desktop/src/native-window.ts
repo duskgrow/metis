@@ -16,6 +16,7 @@ import {
   toPublicDesktopSnapshot,
   type NativeIpcHandle,
   type NativeIpcMain,
+  type NativeIpcDeps,
   type NativeNodeRpcAdapter,
 } from "./native-ipc.js";
 import {
@@ -116,6 +117,7 @@ export interface LaunchNativeWindowDeps {
   readonly configStore: DesktopConfigStore;
   readonly getSnapshot: () => DesktopSnapshot;
   readonly refreshNodes: () => Promise<void>;
+  readonly connectSshNode?: NativeIpcDeps["connectSshNode"];
   readonly onConfigUpdated: (
     patch: DesktopConfigPatch,
   ) => Promise<DesktopConfig>;
@@ -326,6 +328,7 @@ export async function launchNativeDesktopWindow(
     configStore: deps.configStore,
     getSnapshot: deps.getSnapshot,
     refreshNodes: deps.refreshNodes,
+    connectSshNode: deps.connectSshNode,
     onConfigUpdated: deps.onConfigUpdated,
     nodeRpc: activeNodeRpc,
     pickLocalDirectory,

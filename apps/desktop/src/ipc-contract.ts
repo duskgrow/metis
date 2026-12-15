@@ -8,6 +8,7 @@ import type { DesktopNodeItem, DesktopSnapshot } from "./coordinator.js";
 export const METIS_IPC_CHANNELS = {
   workbenchSnapshot: "metis:workbench:snapshot",
   nodesRefresh: "metis:nodes:refresh",
+  sshNodeConnect: "metis:ssh-node:connect",
   configGet: "metis:config:get",
   configUpdate: "metis:config:update",
 
@@ -239,6 +240,17 @@ export interface WorkspaceGitWorktreeRemoveResult {
 export interface HostMutationResult {
   readonly config: DesktopPublicConfig;
   readonly snapshot: DesktopPublicSnapshot;
+}
+export interface SshNodeConnectRequest {
+  readonly host: string;
+  readonly user?: string;
+  readonly port?: number;
+  readonly identityFile?: string;
+}
+export interface SshNodeConnectResult extends HostMutationResult {
+  readonly nodeId: string;
+  readonly action: "reuse" | "recover" | "bootstrap";
+  readonly endpoint: string;
 }
 export interface StreamEvent {
   readonly type: string;
@@ -544,6 +556,11 @@ export interface MetisDesktopBridge {
   readonly platform: string;
   readonly workbench: { snapshot(): Promise<IpcResult<DesktopPublicSnapshot>> };
   readonly nodes: { refresh(): Promise<IpcResult<DesktopPublicSnapshot>> };
+  readonly ssh: {
+    connect(
+      req: SshNodeConnectRequest,
+    ): Promise<IpcResult<SshNodeConnectResult>>;
+  };
   readonly config: {
     get(): Promise<IpcResult<DesktopPublicConfig>>;
     update(patch: DesktopConfigPatch): Promise<IpcResult<DesktopPublicConfig>>;

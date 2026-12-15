@@ -2,9 +2,17 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AuthorizedDeviceStore, type NodeDescriptor } from '@metis/protocol'
+import { METIS_VERSION } from '@metis/server/dist/version.generated.js'
 import { MetisClientCore } from '@metis/client-core'
 import { DesktopConfigStore, resolveMetisHome, type DesktopConfig } from './config-store.js'
 import { PrivateLocalServerManager } from './local-server.js'
+import {
+  SystemSshRunner,
+  connectSshNode,
+  sshDirectNodeId,
+  validateSshConnection,
+  type SshNodeConnection,
+} from './ssh-node.js'
 import {
   buildDesktopNodeList,
   type DesktopNodeItem,
@@ -96,6 +104,13 @@ export async function runDesktopApp(): Promise<void> {
   let activeNodeId: string | undefined = config.lastActiveNodeId
   let nativeSession: NativeWindowSession | undefined
   let hubClient: MetisClientCore | undefined
+  const sshConnections = new Map<string, SshNodeConnection>()
+  const sshErrors = new Map<string, string>(
+    config.directNodes
+      .filter((node) => node.id.startsWith('ssh-'))
+      .map((node) => [node.id, 'SSH session is not running; reconnect from Settings → Nodes']),
+  )
+  let quitting = false
 
   const uiMode = resolveDesktopUiMode(process.env)
   console.log('[metis-desktop] ui mode:', uiMode)
@@ -105,6 +120,10 @@ export async function runDesktopApp(): Promise<void> {
       config,
       localState: localServer.getState(),
       hubNodes,
+    }).map((node) => {
+      if (!node.id.startsWith('direct:ssh-')) return node
+      const error = sshErrors.get(node.id.slice('direct:'.length))
+      return error ? { ...node, status: 'error', detail: error } : node
     })
 
   const getSnapshot = (): DesktopSnapshot => ({
@@ -120,6 +139,60 @@ export async function runDesktopApp(): Promise<void> {
 
   const pushSnapshot = (): void => {
     nativeSession?.pushSnapshot()
+  }
+
+  const connectSsh = async (rawRequest: {
+    readonly host: string
+    readonly user?: string
+    readonly port?: number
+    readonly identityFile?: string
+  }) => {
+    const request = validateSshConnection(rawRequest)
+    const bookmarkId = sshDirectNodeId(request)
+    sshConnections.get(bookmarkId)?.close()
+    sshConnections.delete(bookmarkId)
+    sshErrors.delete(bookmarkId)
+    try {
+      const connection = await connectSshNode({
+        runner: new SystemSshRunner(request),
+        device: {
+          deviceId: config.deviceId,
+          deviceLabel: config.deviceLabel,
+          publicKeyPem: config.publicKeyPem,
+        },
+        releaseBaseUrl: process.env.METIS_RELEASE_BASE_URL || undefined,
+        releaseVersion: METIS_VERSION,
+      })
+      const name = `SSH ${request.user ? `${request.user}@` : ''}${request.host}`
+      const directNodes = [
+        ...config.directNodes.filter((node) => node.id !== bookmarkId),
+        { id: bookmarkId, name, url: connection.endpoint },
+      ]
+      config = configStore.update({ directNodes, lastActiveNodeId: `direct:${bookmarkId}` })
+      activeNodeId = `direct:${bookmarkId}`
+      sshConnections.set(bookmarkId, connection)
+      void connection.exited.then((exit) => {
+        if (sshConnections.get(bookmarkId) !== connection) return
+        sshConnections.delete(bookmarkId)
+        if (!quitting) {
+          sshErrors.set(bookmarkId, exit.error ?? `SSH session exited (code=${String(exit.code)})`)
+          pushSnapshot()
+        }
+      })
+      pushSnapshot()
+      return {
+        nodeId: connection.nodeId,
+        action: connection.action,
+        endpoint: connection.endpoint,
+        config,
+        snapshot: getSnapshot(),
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      sshErrors.set(bookmarkId, message)
+      pushSnapshot()
+      throw error
+    }
   }
 
   const refreshHubNodes = async (): Promise<void> => {
@@ -162,10 +235,20 @@ export async function runDesktopApp(): Promise<void> {
     getSnapshot,
     getHubClient: () => hubClient,
     refreshNodes: refreshHubNodes,
+    connectSshNode: connectSsh,
     onConfigUpdated: async (patch: DesktopConfigPatch) => {
       config = configStore.update(toConfigStorePatch(patch))
       if ('lastActiveNodeId' in patch) {
         activeNodeId = config.lastActiveNodeId
+      }
+      if ('directNodes' in patch) {
+        const retained = new Set((patch.directNodes ?? []).map((node) => node.id))
+        for (const [id, connection] of sshConnections) {
+          if (retained.has(id)) continue
+          connection.close()
+          sshConnections.delete(id)
+          sshErrors.delete(id)
+        }
       }
       if (config.enableLocalPrivate && localServer.getState().phase === 'stopped') {
         void localServer.start()
@@ -209,9 +292,12 @@ export async function runDesktopApp(): Promise<void> {
   }, 15_000)
 
   app.on('before-quit', () => {
+    quitting = true
     clearInterval(pollTimer)
     nativeSession?.dispose()
     localServer.stop()
+    for (const connection of sshConnections.values()) connection.close()
+    sshConnections.clear()
   })
 
   app.on('window-all-closed', () => {

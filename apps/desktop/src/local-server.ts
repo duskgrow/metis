@@ -1,11 +1,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import {
   buildIsolatedRuntimeEnv,
   resolveMetisDefaultWorkspaceDir,
   resolveMetisHome,
 } from "@metis/dsh-adapter";
+import { DesktopConfigStore } from "./config-store.js";
 
 function isPlainNodeBinary(executablePath: string): boolean {
   const base = executablePath.split(/[\\/]/).pop() ?? "";
@@ -50,6 +52,7 @@ export interface LocalServerState {
 export interface ManagedLocalNodeOptions {
   readonly serverBinPath: string;
   readonly metisHome?: string;
+  readonly ownerDeviceId?: string;
   readonly runtimeExecutable?: string;
   readonly dshInstallDir?: string;
   readonly profileDir?: string;
@@ -129,6 +132,13 @@ export class PrivateLocalServerManager extends EventEmitter {
       explicitExecutable: this.options.runtimeExecutable,
       env: process.env,
     });
+    const metisHome = this.options.metisHome ?? resolveMetisHome();
+    const ownerDeviceId =
+      this.options.ownerDeviceId ??
+      new DesktopConfigStore(
+        process.env.METIS_DESKTOP_CONFIG ||
+          join(metisHome, "desktop-config.json"),
+      ).loadOrInit().deviceId;
     const cliArgs = [
       this.options.serverBinPath,
       "start",
@@ -136,6 +146,10 @@ export class PrivateLocalServerManager extends EventEmitter {
       host,
       "--port",
       String(port),
+      "--node-kind",
+      "private",
+      "--owner-device-id",
+      ownerDeviceId,
     ];
     if (this.options.profileDir)
       cliArgs.push("--profile-dir", this.options.profileDir);
@@ -143,7 +157,6 @@ export class PrivateLocalServerManager extends EventEmitter {
       cliArgs.push("--dsh-dir", this.options.dshInstallDir);
 
     this.setState({ phase: "starting" });
-    const metisHome = this.options.metisHome ?? resolveMetisHome();
     const defaultWorkspaceDir = resolveMetisDefaultWorkspaceDir(metisHome);
     mkdirSync(defaultWorkspaceDir, { recursive: true });
     const isolatedEnv = buildIsolatedRuntimeEnv({

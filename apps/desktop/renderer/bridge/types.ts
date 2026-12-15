@@ -139,6 +139,13 @@ export type SessionStatus =
   "idle" | "running" | "approval" | "question" | "archived";
 export type ApprovalDecision = "allow_once" | "allow_session" | "deny";
 
+export interface SshNodeConnectRequest {
+  readonly host: string;
+  readonly user?: string;
+  readonly port?: number;
+  readonly identityFile?: string;
+}
+
 export interface HostNode {
   id: string;
   name: string;
@@ -441,6 +448,9 @@ export interface RendererBridge {
     expectedRevision?: number,
   ): Promise<void>;
   updateHubConfig(patch: HubConfigPatch): Promise<void>;
+  connectSshNode(
+    request: SshNodeConnectRequest,
+  ): Promise<{ readonly ok: boolean; readonly error?: string }>;
   setZoomFactor(zoom: number): Promise<void>;
   setThemePreference(theme: ThemePreference): Promise<void>;
   setDefaultDensity(density: ReadingDensity): Promise<void>;
