@@ -1,10 +1,10 @@
 # Thin CI orchestration layer: triggers, matrix, and permissions only.
 # Repeatable release logic lives in scripts/nightly-check.mjs, scripts/gen-version.mjs,
-# and scripts/publish-release.mjs.
+# scripts/publish-release.mjs, and scripts/update-flake-pin.mjs.
 #
 # Runs early morning UTC. The check job reads the latest nightly release from
-# the GitHub Releases API and compares its timestamp against the newest commit
-# on main; only when main moved on does the matrix build and publish. Nightly
+# GitHub Releases API and compares its timestamp against the newest commit
+# without [skip-nightly]; only real new work builds and publishes. Nightly
 # versions are date-suffixed (e.g. 0.1.0-nightly.20261215), computed in
 # scripts/nightly-check.mjs and injected via METIS_RELEASE_VERSION.
 name: Nightly
@@ -94,7 +94,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.check.outputs.sha }}
+          ref: main
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
@@ -106,3 +107,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           METIS_RELEASE_FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force && '1' || '0' }}
+      - uses: DeterminateSystems/nix-installer-action@main
+      - name: Refresh nightly flake pin
+        run: >-
+          node scripts/update-flake-pin.mjs
+          --channel nightly
+          --version "${{ needs.check.outputs.tag }}"
+          --url "https://github.com/${{ github.repository }}/releases/download/${{ needs.check.outputs.tag }}/metis-host-linux-x64.tar.gz"
+          --url "https://github.com/${{ github.repository }}/releases/download/${{ needs.check.outputs.tag }}/metis-host-darwin-arm64.tar.gz"
+          --commit --push

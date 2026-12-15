@@ -1,10 +1,11 @@
 # Thin CI orchestration layer: triggers, matrix, and permissions only.
-# Repeatable release logic lives in scripts/gen-version.mjs and scripts/publish-release.mjs.
+# Repeatable release logic lives in scripts/gen-version.mjs, scripts/publish-release.mjs,
+# and scripts/update-flake-pin.mjs.
 #
 # Stable releases are cut by pushing a `vX.Y.Z` tag. Each matrix job builds the
 # self-contained host package natively (package:host bundles process.execPath)
 # and the publish job creates/updates the GitHub Release with the tarballs and
-# a SHA256SUMS checksum file.
+# a SHA256SUMS checksum file, then refreshes the stable flake pin on main.
 name: Release
 
 on:
@@ -59,6 +60,9 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
@@ -69,3 +73,12 @@ jobs:
       - run: node scripts/publish-release.mjs --tag "$GITHUB_REF_NAME"
         env:
           GH_TOKEN: ${{ github.token }}
+      - uses: DeterminateSystems/nix-installer-action@main
+      - name: Refresh stable flake pin
+        run: >-
+          node scripts/update-flake-pin.mjs
+          --channel stable
+          --version "$GITHUB_REF_NAME"
+          --url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/metis-host-linux-x64.tar.gz"
+          --url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/metis-host-darwin-arm64.tar.gz"
+          --commit --push

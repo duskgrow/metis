@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const rootDir = fileURLToPath(new URL("..", import.meta.url));
+export const SKIP_NIGHTLY_MARKER = "[skip-nightly]";
 
 /**
  * Date-suffixed nightly version, e.g. base `0.1.0` -> `0.1.0-nightly.20261215`
@@ -17,8 +18,8 @@ export function computeNightlyVersion({ baseVersion, now = new Date() }) {
 /**
  * Decide whether main has new commits since the latest nightly release.
  * The latest nightly release is discovered via the GitHub Releases API and
- * compared by timestamp: publish only when the newest commit on main is newer
- * than that release (or no nightly release exists yet).
+ * compared by timestamp: publish only when the newest commit on main without
+ * the skip marker is newer than that release (or no nightly release exists).
  */
 export function decideNightlyBuild({
   latestMainCommitIso,
@@ -26,6 +27,12 @@ export function decideNightlyBuild({
 }) {
   if (!latestNightlyReleaseIso) {
     return { shouldPublish: true, reason: "no nightly release yet" };
+  }
+  if (!latestMainCommitIso) {
+    return {
+      shouldPublish: false,
+      reason: `no commits without ${SKIP_NIGHTLY_MARKER}`,
+    };
   }
   const commitTime = Date.parse(latestMainCommitIso);
   const releaseTime = Date.parse(latestNightlyReleaseIso);
@@ -40,12 +47,12 @@ export function decideNightlyBuild({
   if (commitTime > releaseTime) {
     return {
       shouldPublish: true,
-      reason: "main has commits newer than the latest nightly release",
+      reason: "main has new work newer than the latest nightly release",
     };
   }
   return {
     shouldPublish: false,
-    reason: "no commits on main since the latest nightly release",
+    reason: "no new work on main since the latest nightly release",
   };
 }
 
@@ -55,16 +62,44 @@ function runCapture(command, args, opts = {}) {
   return res;
 }
 
-function readLatestMainCommitIso() {
-  // The workflow checks out main explicitly; the matching SHA output pins all
-  // subsequent build and publish checkouts to this same commit.
-  const res = runCapture("git", ["log", "-1", "--format=%cI", "HEAD"], {
-    cwd: rootDir,
+export function parseMainCommitLog(output) {
+  return output.split("\x1e").flatMap((record) => {
+    const value = record.trim();
+    if (!value) return [];
+    const separator = value.indexOf("\x1f");
+    if (separator < 0) throw new Error("malformed git log record");
+    return [
+      {
+        committedAt: value.slice(0, separator).trim(),
+        message: value.slice(separator + 1).trim(),
+      },
+    ];
   });
+}
+
+export function decideNightlyBuildFromCommits({
+  commits,
+  latestNightlyReleaseIso,
+}) {
+  const latestWorkCommit = commits.find(
+    (commit) => !commit.message.includes(SKIP_NIGHTLY_MARKER),
+  );
+  return decideNightlyBuild({
+    latestMainCommitIso: latestWorkCommit?.committedAt ?? "",
+    latestNightlyReleaseIso,
+  });
+}
+
+export function readMainCommits({ run = runCapture, cwd = rootDir } = {}) {
+  // Unit separators keep multiline commit bodies intact; record separators
+  // delimit commits. The newest non-marker commit drives the publish decision.
+  const res = run("git", ["log", "--format=%cI%x1f%B%x1e", "HEAD"], { cwd });
   if (res.status !== 0) {
-    throw new Error(`failed to read HEAD commit: ${(res.stderr || "").trim()}`);
+    throw new Error(
+      `failed to read main history: ${(res.stderr || "").trim()}`,
+    );
   }
-  return res.stdout.trim();
+  return parseMainCommitLog(res.stdout);
 }
 
 function readLatestMainCommitSha() {
@@ -117,14 +152,23 @@ if (
   // Local/CI stub hooks keep the full pipeline dry-runnable without network access.
   const stubbedCommitIso = process.env.METIS_DRY_COMMIT_ISO;
   const stubbedReleaseIso = process.env.METIS_DRY_RELEASE_ISO;
-  const latestMainCommitIso = stubbedCommitIso ?? readLatestMainCommitIso();
+  const mainCommits =
+    stubbedCommitIso !== undefined
+      ? [{ committedAt: stubbedCommitIso, message: "" }]
+      : readMainCommits();
+  const latestMainCommitIso =
+    mainCommits.find((commit) => !commit.message.includes(SKIP_NIGHTLY_MARKER))
+      ?.committedAt ?? "";
   const mainSha = process.env.METIS_DRY_COMMIT_SHA ?? readLatestMainCommitSha();
   const latestNightlyReleaseIso =
     stubbedReleaseIso ??
     readLatestNightlyReleaseIso(process.env.GITHUB_REPOSITORY ?? "");
   const decision = forced
     ? { shouldPublish: true, reason: "forced via METIS_NIGHTLY_FORCE=1" }
-    : decideNightlyBuild({ latestMainCommitIso, latestNightlyReleaseIso });
+    : decideNightlyBuildFromCommits({
+        commits: mainCommits,
+        latestNightlyReleaseIso,
+      });
 
   console.log(
     `[nightly-check] latest main commit   : ${mainSha} (${latestMainCommitIso || "<none>"})`,
