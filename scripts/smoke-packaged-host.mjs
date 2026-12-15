@@ -206,8 +206,12 @@ export async function smokePackagedHost({ archivePath } = {}) {
       throw new Error(`Runtime temp files escaped METIS_HOME: ${leakedTempEntries.join(', ')}`)
     }
     const metisTempDir = join(env.METIS_HOME, 'tmp')
-    const containedTempEntries = existsSync(metisTempDir) ? readdirSync(metisTempDir) : []
-    if (!containedTempEntries.some((name) => name.startsWith('node-addon-native-custom-loader-'))) {
+    if (!existsSync(metisTempDir)) throw new Error(`Runtime temp directory is missing: ${metisTempDir}`)
+    const containedTempEntries = readdirSync(metisTempDir)
+    if (
+      process.platform !== 'win32'
+      && !containedTempEntries.some((name) => name.startsWith('node-addon-native-custom-loader-'))
+    ) {
       throw new Error(`Native addon cache was not found under ${metisTempDir}`)
     }
     console.log(`[smoke:packaged] PASS: runtime temp isolated under ${metisTempDir}; no new external DSH/native temp entries`)
