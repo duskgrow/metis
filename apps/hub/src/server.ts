@@ -1,10 +1,8 @@
 import { createServer, type IncomingMessage } from 'node:http'
 import type { Socket } from 'node:net'
-import type {
-  AuthorizedDeviceStore,
-  HubLoginRequest,
-  NodeRegisterPayload,
-} from '@metis/protocol'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import type { AuthorizedDeviceStore, HubLoginRequest } from '@metis/protocol'
 import { HubAuthGate } from './auth.js'
 import {
   isExternalHttpsRequest,
@@ -13,18 +11,15 @@ import {
   proxyUpgradeToNode,
 } from './proxy.js'
 import { NodeRegistry } from './registry.js'
-import {
-  assertHubStartupSecurity,
-  isLoopbackHost,
-  validateUpstreamUrl,
-  type UpstreamUrlValidationResult,
-} from './security.js'
+import { assertHubStartupSecurity, isLoopbackHost } from './security.js'
+import { TUNNEL_CHALLENGE_PATH, TUNNEL_PATH, TunnelRegistry } from './tunnel.js'
 
 export {
   NodeRegistry,
+  TUNNEL_CHALLENGE_PATH,
+  TUNNEL_PATH,
+  TunnelRegistry,
   isLoopbackHost,
-  validateUpstreamUrl,
-  type UpstreamUrlValidationResult,
 }
 
 export interface HubServerOptions {
@@ -34,12 +29,14 @@ export interface HubServerOptions {
   readonly publicUrl?: string
   /** Trust X-Forwarded-Proto / X-Forwarded-Host from an upstream reverse proxy. Default: true. */
   readonly trustProxy?: boolean
-  /** Shared bearer secret required by nodes posting heartbeats (required on non-loopback Hub). */
+  /** Shared bearer secret required on the node tunnel handshake (required on non-loopback Hub). */
   readonly nodeSecret?: string
+  /** TOFU nodeId/public-key pins. Defaults to `<METIS_HOME>/hub-nodes.json`. */
+  readonly nodePinsFile?: string
+  /** Grace between a node tunnel closing and the node being listed offline. Default: 3s. */
+  readonly offlineGraceMs?: number
   /** Explicit local-dev escape hatch disabling auth and non-loopback nodeSecret enforcement. */
   readonly disableAuth?: boolean
-  /** Mark a node offline after missing heartbeats for this duration. Default: 45s. */
-  readonly offlineThresholdMs?: number
   /** Authorized device store enabling self-contained Ed25519 Hub authentication. */
   readonly deviceStore?: AuthorizedDeviceStore
   /** Optional explicit HMAC secret for Hub session cookies. */
@@ -61,7 +58,18 @@ async function readJson<T>(req: IncomingMessage, maxBytes = 64 * 1024): Promise<
 export function createHubServer(options: HubServerOptions = {}) {
   assertHubStartupSecurity(options)
 
-  const registry = new NodeRegistry(options.offlineThresholdMs)
+  const registry = new NodeRegistry()
+  const metisHome = process.env.METIS_HOME?.trim() || join(homedir(), '.metis')
+  const nodePinsFile = options.nodePinsFile
+    ?? (options.deviceStore
+      ? join(dirname(options.deviceStore.path), 'hub-nodes.json')
+      : join(metisHome, 'hub-nodes.json'))
+  const tunnels = new TunnelRegistry({
+    nodeSecret: options.nodeSecret,
+    nodePinsFile,
+    registry,
+    offlineGraceMs: options.offlineGraceMs,
+  })
   const authGate = options.deviceStore
     ? new HubAuthGate({
         deviceStore: options.deviceStore,
@@ -73,6 +81,9 @@ export function createHubServer(options: HubServerOptions = {}) {
   const server = createServer(async (req, res) => {
     const rawUrl = req.url ?? '/'
     const url = new URL(rawUrl, 'http://metis.hub')
+
+    // Node challenges use the shared bearer, independently of client sessions.
+    if (tunnels.handleChallenge(req, res)) return
 
     if (req.method === 'GET' && url.pathname === '/api/hub/health') {
       res.writeHead(200, {
@@ -109,38 +120,6 @@ export function createHubServer(options: HubServerOptions = {}) {
       return
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/hub/nodes/heartbeat') {
-      if (options.nodeSecret) {
-        const expected = `Bearer ${options.nodeSecret}`
-        if (req.headers.authorization !== expected) {
-          res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' })
-          res.end(JSON.stringify({ ok: false, error: 'unauthorized-node' }))
-          return
-        }
-      }
-      try {
-        const payload = await readJson<NodeRegisterPayload>(req)
-        if (!payload.nodeId || !payload.upstreamUrl) {
-          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
-          res.end(JSON.stringify({ ok: false, error: 'missing-node-fields' }))
-          return
-        }
-        const urlCheck = validateUpstreamUrl(payload.upstreamUrl)
-        if (!urlCheck.ok) {
-          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
-          res.end(JSON.stringify({ ok: false, error: 'invalid-upstream-url', reason: urlCheck.reason }))
-          return
-        }
-        const saved = registry.upsertHeartbeat({ ...payload, upstreamUrl: urlCheck.url })
-        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
-        res.end(JSON.stringify({ ok: true, node: saved }))
-      } catch {
-        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
-        res.end(JSON.stringify({ ok: false, error: 'invalid-json' }))
-      }
-      return
-    }
-
     if (authGate && !authGate.authenticateRequest(req)) {
       res.writeHead(401, {
         'content-type': 'application/json; charset=utf-8',
@@ -170,14 +149,14 @@ export function createHubServer(options: HubServerOptions = {}) {
         res.end()
         return
       }
-      const node = registry.get(routed.nodeId)
-      if (!node || node.status === 'offline') {
+      const tunnel = tunnels.get(routed.nodeId)
+      if (!tunnel) {
         res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' })
         res.end(JSON.stringify({ ok: false, error: 'node-offline', nodeId: routed.nodeId }))
         return
       }
       const forceSecure = isExternalHttpsRequest(req, options.trustProxy ?? true)
-      proxyHttpToNode(req, res, routed.nodeId, node.upstreamUrl, routed.restPath, forceSecure)
+      void proxyHttpToNode(req, res, tunnel, routed.restPath, forceSecure)
       return
     }
 
@@ -186,6 +165,9 @@ export function createHubServer(options: HubServerOptions = {}) {
   })
 
   server.on('upgrade', (req, socket, head) => {
+    // Outbound node tunnels authenticate with the shared node secret instead of
+    // Hub session cookies, so they are handled before the client auth gate.
+    if (tunnels.handleUpgrade(req, socket, head)) return
     if (authGate && !authGate.authenticateRequest(req)) {
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
       socket.destroy()
@@ -196,13 +178,13 @@ export function createHubServer(options: HubServerOptions = {}) {
       socket.destroy()
       return
     }
-    const node = registry.get(routed.nodeId)
-    if (!node || node.status === 'offline') {
+    const tunnel = tunnels.get(routed.nodeId)
+    if (!tunnel) {
       socket.destroy()
       return
     }
-    proxyUpgradeToNode(req, socket as Socket, head, node.upstreamUrl, routed.restPath)
+    void proxyUpgradeToNode(req, socket as Socket, head, tunnel, routed.restPath)
   })
 
-  return { server, registry }
+  return { server, registry, tunnels, nodePinsFile }
 }

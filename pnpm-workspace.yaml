@@ -1,48 +1,50 @@
 packages:
-  - 'packages/*'
-  - 'apps/*'
+  - "packages/*"
+  - "apps/*"
 
 catalog:
-  '@deepseek-ai/cordis': '~4.1.0'
-  '@deepseek-ai/schemastery': '~3.19.0'
-  '@deepseek-ai/dsh': '0.2.2-rc.5'
-  '@deepseek-ai/dsh-app-boot': '0.2.2-rc.5'
-  '@deepseek-ai/dsh-base': '0.2.2-rc.5'
-  '@deepseek-ai/dsh-web-app': '0.2.2-rc.5'
-  '@deepseek-ai/dsh-host-webserver': '0.2.2-rc.5'
-  '@deepseek-ai/dsh-client-connection': '0.2.2-rc.5'
-  '@deepseek-ai/dsh-api-gateway': '0.2.2-rc.5'
-  '@deepseek-ai/dsh-api-remotes': '0.2.2-rc.5'
-  '@deepseek-ai/dsh-credentials': '0.2.2-rc.5'
-  '@deepseek-ai/dsh-home-paths': '0.2.2-rc.5'
-  '@deepseek-ai/dsh-typert-protocol': '0.2.2-rc.5'
-  typescript: '^5.8.3'
-  tsx: '^4.19.3'
-  ws: '^8.18.3'
-  '@types/node': '^24.0.0'
-  '@types/ws': '^8.18.1'
-  commander: '^13.1.0'
-  electron: '44.11.5'
-  react: '^18.3.1'
-  'react-dom': '^18.3.1'
-  'lucide-react': '^0.468.0'
-  '@types/react': '^18.3.12'
-  '@types/react-dom': '^18.3.1'
-  vite: '^6.2.0'
-  '@vitejs/plugin-react': '^4.3.4'
-  'playwright-core': '^1.51.0'
-  'react-markdown': '^9.0.1'
-  'remark-gfm': '^4.0.0'
-  'highlight.js': '^11.11.1'
-  '@xterm/xterm': '^5.5.0'
-  '@xterm/addon-fit': '^0.10.0'
-  '@xterm/addon-webgl': '^0.18.0'
-  '@xterm/addon-unicode11': '^0.8.0'
-  '@xterm/addon-web-links': '^0.11.0'
-  '@xterm/addon-search': '^0.15.0'
+  "@deepseek-ai/cordis": "~4.1.0"
+  "@deepseek-ai/schemastery": "~3.19.0"
+  "@deepseek-ai/dsh": "0.2.2-rc.5"
+  "@deepseek-ai/dsh-app-boot": "0.2.2-rc.5"
+  "@deepseek-ai/dsh-base": "0.2.2-rc.5"
+  "@deepseek-ai/dsh-web-app": "0.2.2-rc.5"
+  "@deepseek-ai/dsh-host-webserver": "0.2.2-rc.5"
+  "@deepseek-ai/dsh-client-connection": "0.2.2-rc.5"
+  "@deepseek-ai/dsh-api-gateway": "0.2.2-rc.5"
+  "@deepseek-ai/dsh-api-remotes": "0.2.2-rc.5"
+  "@deepseek-ai/dsh-credentials": "0.2.2-rc.5"
+  "@deepseek-ai/dsh-home-paths": "0.2.2-rc.5"
+  "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.5"
+  typescript: "^5.8.3"
+  tsx: "^4.19.3"
+  ws: "^8.18.3"
+  "@types/node": "^24.0.0"
+  "@types/ws": "^8.18.1"
+  "@libp2p/yamux": "8.0.13"
+  it-ws: "6.1.5"
+  commander: "^13.1.0"
+  electron: "44.11.5"
+  react: "^18.3.1"
+  "react-dom": "^18.3.1"
+  "lucide-react": "^0.468.0"
+  "@types/react": "^18.3.12"
+  "@types/react-dom": "^18.3.1"
+  vite: "^6.2.0"
+  "@vitejs/plugin-react": "^4.3.4"
+  "playwright-core": "^1.51.0"
+  "react-markdown": "^9.0.1"
+  "remark-gfm": "^4.0.0"
+  "highlight.js": "^11.11.1"
+  "@xterm/xterm": "^5.5.0"
+  "@xterm/addon-fit": "^0.10.0"
+  "@xterm/addon-webgl": "^0.18.0"
+  "@xterm/addon-unicode11": "^0.8.0"
+  "@xterm/addon-web-links": "^0.11.0"
+  "@xterm/addon-search": "^0.15.0"
 
 allowBuilds:
-  '@deepseek-ai/dsh-subprocess-local': true
+  "@deepseek-ai/dsh-subprocess-local": true
   electron: true
   esbuild: true
   koffi: true

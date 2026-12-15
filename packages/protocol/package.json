@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./tunnel": {
+      "types": "./dist/tunnel.d.ts",
+      "default": "./dist/tunnel.js"
     }
   },
   "scripts": {
@@ -19,5 +23,8 @@
   "devDependencies": {
     "@types/node": "catalog:",
     "typescript": "catalog:"
+  },
+  "dependencies": {
+    "@libp2p/yamux": "catalog:"
   }
 }

@@ -12,7 +12,6 @@ export interface NodeDescriptor {
   readonly arch: string
   readonly dshVersion: string
   readonly metisVersion: string
-  readonly upstreamUrl: string
   readonly tags: readonly string[]
   readonly status: NodeStatus
   readonly lastSeenAt: number
@@ -20,7 +19,7 @@ export interface NodeDescriptor {
   readonly pendingApprovals?: number
 }
 
-/** Heartbeat / registration payload sent by a node to the Hub. */
+/** Registration payload carried by a node's outbound tunnel handshake. */
 export interface NodeRegisterPayload {
   readonly nodeId: string
   readonly name: string
@@ -28,7 +27,6 @@ export interface NodeRegisterPayload {
   readonly arch: string
   readonly dshVersion: string
   readonly metisVersion: string
-  readonly upstreamUrl: string
   readonly tags?: readonly string[]
   readonly activeSessions?: number
   readonly pendingApprovals?: number

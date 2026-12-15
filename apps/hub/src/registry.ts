@@ -1,14 +1,15 @@
 import type { NodeDescriptor, NodeRegisterPayload } from '@metis/protocol'
 
+/**
+ * Tracks node descriptors for the Hub's public node listing. Online status is
+ * driven by live tunnel connections (ADR 0009): a successful tunnel handshake
+ * registers a node online, and tunnel teardown marks it offline. No time-based
+ * decay is involved anymore.
+ */
 export class NodeRegistry {
   private readonly nodes = new Map<string, NodeDescriptor>()
-  private readonly offlineThresholdMs: number
 
-  constructor(offlineThresholdMs = 45_000) {
-    this.offlineThresholdMs = offlineThresholdMs
-  }
-
-  upsertHeartbeat(payload: NodeRegisterPayload, now = Date.now()): NodeDescriptor {
+  register(payload: NodeRegisterPayload, now = Date.now()): NodeDescriptor {
     const descriptor: NodeDescriptor = {
       nodeId: payload.nodeId,
       name: payload.name,
@@ -16,7 +17,6 @@ export class NodeRegistry {
       arch: payload.arch,
       dshVersion: payload.dshVersion,
       metisVersion: payload.metisVersion,
-      upstreamUrl: payload.upstreamUrl.replace(/\/+$/, ''),
       tags: payload.tags ?? [],
       status: 'online',
       lastSeenAt: now,
@@ -27,16 +27,17 @@ export class NodeRegistry {
     return descriptor
   }
 
-  get(nodeId: string, now = Date.now()): NodeDescriptor | undefined {
+  markOffline(nodeId: string): void {
     const item = this.nodes.get(nodeId)
-    if (!item) return undefined
-    const status = now - item.lastSeenAt > this.offlineThresholdMs ? 'offline' : item.status
-    return { ...item, status }
+    if (!item || item.status === 'offline') return
+    this.nodes.set(nodeId, { ...item, status: 'offline' })
   }
 
-  list(now = Date.now()): NodeDescriptor[] {
-    return Array.from(this.nodes.keys())
-      .map((id) => this.get(id, now)!)
-      .sort((a, b) => a.name.localeCompare(b.name))
+  get(nodeId: string): NodeDescriptor | undefined {
+    return this.nodes.get(nodeId)
+  }
+
+  list(): NodeDescriptor[] {
+    return Array.from(this.nodes.values()).sort((a, b) => a.name.localeCompare(b.name))
   }
 }

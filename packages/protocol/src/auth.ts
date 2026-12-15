@@ -1,4 +1,5 @@
 import {
+  createHash,
   createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
@@ -28,6 +29,73 @@ export function generateDeviceKeyPair(): DeviceKeyPair {
 
 export function createAuthNonce(byteLength = 16): string {
   return randomBytes(byteLength).toString('base64url')
+}
+
+function ed25519PublicKey(publicKeyPem: string) {
+  const key = createPublicKey(publicKeyPem)
+  if (key.asymmetricKeyType !== 'ed25519') {
+    throw new Error('node tunnel identity must be an Ed25519 key')
+  }
+  return key
+}
+
+/** Stable SHA-256 fingerprint of an Ed25519 public key's SPKI encoding. */
+export function fingerprintNodePublicKey(publicKeyPem: string): string {
+  const der = ed25519PublicKey(publicKeyPem).export({ type: 'spki', format: 'der' })
+  return createHash('sha256').update(der).digest('base64url')
+}
+
+/** Encode an Ed25519 public key for a tunnel handshake HTTP header. */
+export function encodeNodeTunnelPublicKey(publicKeyPem: string): string {
+  return ed25519PublicKey(publicKeyPem)
+    .export({ type: 'spki', format: 'der' })
+    .toString('base64url')
+}
+
+/** Decode and validate an Ed25519 public key from a tunnel handshake header. */
+export function decodeNodeTunnelPublicKey(encoded: string): string {
+  const key = createPublicKey({
+    key: Buffer.from(encoded, 'base64url'),
+    format: 'der',
+    type: 'spki',
+  })
+  if (key.asymmetricKeyType !== 'ed25519') {
+    throw new Error('node tunnel identity must be an Ed25519 key')
+  }
+  return key.export({ type: 'spki', format: 'pem' }).toString()
+}
+
+export function canonicalNodeTunnelChallenge(nodeId: string, challenge: string): string {
+  return ['metis-node-tunnel-v1', nodeId, challenge].join('\n')
+}
+
+export function signNodeTunnelChallenge(params: {
+  readonly nodeId: string
+  readonly challenge: string
+  readonly privateKeyPem: string
+}): string {
+  const message = canonicalNodeTunnelChallenge(params.nodeId, params.challenge)
+  return sign(null, Buffer.from(message, 'utf8'), createPrivateKey(params.privateKeyPem))
+    .toString('base64url')
+}
+
+export function verifyNodeTunnelChallenge(params: {
+  readonly nodeId: string
+  readonly challenge: string
+  readonly publicKeyPem: string
+  readonly signature: string
+}): boolean {
+  try {
+    const message = canonicalNodeTunnelChallenge(params.nodeId, params.challenge)
+    return verify(
+      null,
+      Buffer.from(message, 'utf8'),
+      ed25519PublicKey(params.publicKeyPem),
+      Buffer.from(params.signature, 'base64url'),
+    )
+  } catch {
+    return false
+  }
 }
 
 export function canonicalExchangeMessage(params: {

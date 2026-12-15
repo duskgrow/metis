@@ -21,6 +21,8 @@ import {
   type StoredCustomDriver,
 } from "./acp-service.js";
 import { createAuthExchangeHandler } from "./auth-exchange.js";
+import { loadOrCreateNodeIdentity } from "./node-identity.js";
+import { startNodeTunnelClient, type NodeTunnelClient } from "./tunnel.js";
 import {
   WORKSPACE_DIFF_PATH,
   computeWorkspaceGitDiff,
@@ -80,6 +82,13 @@ export {
   type StoredCustomDriver,
 };
 export { createAuthExchangeHandler } from "./auth-exchange.js";
+export { loadOrCreateNodeIdentity } from "./node-identity.js";
+export {
+  buildTunnelUrl,
+  startNodeTunnelClient,
+  type NodeTunnelClient,
+  type NodeTunnelClientOptions,
+} from "./tunnel.js";
 export {
   WORKSPACE_DIFF_PATH,
   computeWorkspaceGitDiff,
@@ -134,8 +143,7 @@ export interface MetisServerConfig {
   readonly authorizedDevicesFile?: string;
   readonly hubUrl?: string;
   readonly hubToken?: string;
-  readonly advertisedUpstreamUrl?: string;
-  readonly heartbeatIntervalMs?: number;
+  readonly metisVersion?: string;
   readonly tags?: readonly string[];
 }
 
@@ -156,6 +164,7 @@ export function apply(
       .toLowerCase()
       .replace(/[^a-z0-9-]/g, "-");
   const nodeName = config.nodeName || hostname();
+  const metisVersion = config.metisVersion || "0.1.0";
   const metisHome = process.env.METIS_HOME?.trim() || join(homedir(), ".metis");
   const devicesFile =
     config.authorizedDevicesFile || join(metisHome, "authorized_devices.json");
@@ -168,7 +177,7 @@ export function apply(
       nodeId,
       name: nodeName,
       platform: process.platform,
-      metisVersion: "0.1.0",
+      metisVersion,
       dshVersion: DSH_TARGET_VERSION,
       uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     };
@@ -460,50 +469,63 @@ export function apply(
 
   if (config.hubUrl) {
     const hubUrl = config.hubUrl.replace(/\/+$/, "");
-    const intervalMs = config.heartbeatIntervalMs ?? 15_000;
-
-    const pushHeartbeat = async (): Promise<void> => {
-      const upstreamUrl =
-        config.advertisedUpstreamUrl ||
-        (typeof ctx.webServer?.getOrigin === "function"
-          ? ctx.webServer.getOrigin()
-          : undefined);
-      if (!upstreamUrl) return;
-
-      const payload: NodeRegisterPayload = {
-        nodeId,
-        name: nodeName,
-        platform: normalizePlatform(process.platform),
-        arch: process.arch,
-        dshVersion: DSH_TARGET_VERSION,
-        metisVersion: "0.1.0",
-        upstreamUrl,
-        tags: config.tags ?? [],
-      };
-
+    const identity = loadOrCreateNodeIdentity(
+      join(metisHome, "node-identity.json"),
+    );
+    const register: NodeRegisterPayload = {
+      nodeId,
+      name: nodeName,
+      platform: normalizePlatform(process.platform),
+      arch: process.arch,
+      dshVersion: DSH_TARGET_VERSION,
+      metisVersion,
+      tags: config.tags ?? [],
+    };
+    const resolveOrigin = (): string | undefined => {
+      if (typeof ctx.webServer?.getOrigin !== "function") return undefined;
       try {
-        await fetch(`${hubUrl}/api/hub/nodes/heartbeat`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            ...(config.hubToken
-              ? { authorization: `Bearer ${config.hubToken}` }
-              : {}),
-          },
-          body: JSON.stringify(payload),
-        });
+        return ctx.webServer.getOrigin() as string;
       } catch {
-        // Retry on next heartbeat.
+        return undefined;
       }
     };
 
+    // Outbound-tunnel lifecycle (ADR 0009): connect with the registration
+    // handshake, reconnect with exponential backoff, go offline on disconnect.
     ctx.effect?.(() => {
-      void pushHeartbeat();
-      const timer = setInterval(() => {
-        void pushHeartbeat();
-      }, intervalMs);
-      timer.unref?.();
-      return () => clearInterval(timer);
+      let client: NodeTunnelClient | undefined;
+      const start = (): void => {
+        if (client) return;
+        client = startNodeTunnelClient({
+          hubUrl,
+          hubToken: config.hubToken,
+          register,
+          identity,
+          localOrigin: resolveOrigin,
+          onStatusChange: (online) => {
+            console.log(
+              `[metis-server] hub tunnel: ${online ? "connected" : "disconnected"}`,
+            );
+          },
+          onError: (error) => {
+            console.error(`[metis-server] hub tunnel: ${error.message}`);
+          },
+        });
+      };
+      const settled = ctx.get?.("loader")?.await?.() as
+        Promise<unknown> | undefined;
+      if (settled && typeof settled.then === "function") {
+        void settled.then(
+          () => start(),
+          () => {},
+        );
+      } else {
+        start();
+      }
+      return () => {
+        client?.close();
+        client = undefined;
+      };
     });
   }
 }

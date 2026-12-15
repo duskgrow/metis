@@ -70,7 +70,7 @@ try {
     await new Promise((r) => setTimeout(r, 150))
     nodes = await client.listNodes()
   }
-  assert.equal(nodes.length, 1, 'Expected real DSH node to register with Hub via heartbeat')
+  assert.equal(nodes.length, 1, 'Expected real DSH node to register with Hub via outbound tunnel')
   assert.equal(nodes[0]?.nodeId, 'local-smoke')
 
   // 1. Check /metis/health proxied through Hub -> real DSH webServer
@@ -123,7 +123,7 @@ try {
   })
   assert.equal(indexRes.status, 404, `Expected DSH Web UI index 404 in API-only mode, got ${indexRes.status}`)
 
-  console.log(`[smoke:real-dsh] PASS: real DSH 0.2.2-rc.5 booted in default API-only headless mode, registered with Hub, verified /metis/health, 403 browser-mode rejection, ${apiRes.status} API cookie exchange, and 404 on GET /!`)
+  console.log(`[smoke:real-dsh] PASS: real DSH 0.2.2-rc.5 booted in default API-only headless mode, registered with Hub over the outbound tunnel, verified /metis/health, 403 browser-mode rejection, ${apiRes.status} API cookie exchange, and 404 on GET /!`)
 } catch (error) {
   exitCode = 1
   console.error('[smoke:real-dsh] FAIL:', error)

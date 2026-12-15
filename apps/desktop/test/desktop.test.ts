@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { AuthorizedDeviceStore } from '@metis/protocol'
-import { createAuthExchangeHandler } from '@metis/agent-server'
+import { createAuthExchangeHandler, startNodeTunnelClient } from '@metis/agent-server'
 import { createHubServer } from '../../hub/dist/server.js'
 import {
   DesktopConfigStore,
@@ -106,32 +106,36 @@ test('prepareNodeNavigation prepares local-private URL and Hub-proxied remote co
     await new Promise<void>((resolve) => mockNode.listen(0, '127.0.0.1', resolve))
     const nodePort = (mockNode.address() as AddressInfo).port
 
-    const { server: hub } = createHubServer({
+    const { server: hub, registry } = createHubServer({
       nodeSecret: 'nav-secret',
       deviceStore: devices,
+      offlineGraceMs: 200,
     })
     await new Promise<void>((resolve) => hub.listen(0, '127.0.0.1', resolve))
     const hubPort = (hub.address() as AddressInfo).port
     const hubUrl = `http://127.0.0.1:${hubPort}`
 
+    let tunnelClient: ReturnType<typeof startNodeTunnelClient> | undefined
     try {
-      await fetch(`${hubUrl}/api/hub/nodes/heartbeat`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: 'Bearer nav-secret',
-        },
-        body: JSON.stringify({
+      // Register the mock node with the Hub over its outbound tunnel (ADR 0009).
+      tunnelClient = startNodeTunnelClient({
+        hubUrl,
+        hubToken: 'nav-secret',
+        register: {
           nodeId: 'lab-linux',
           name: 'Lab Linux',
           platform: 'linux',
           arch: 'x64',
           dshVersion: '0.2.2-rc.5',
           metisVersion: '0.1.0',
-          upstreamUrl: `http://127.0.0.1:${nodePort}`,
           tags: ['gpu'],
-        }),
+        },
+        localOrigin: () => `http://127.0.0.1:${nodePort}`,
       })
+      for (let i = 0; i < 100 && registry.list().length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      assert.equal(registry.list().length, 1)
 
       const fullConfig = configStore.update({ hubUrl })
       const nodes = buildDesktopNodeList({
@@ -149,7 +153,6 @@ test('prepareNodeNavigation prepares local-private URL and Hub-proxied remote co
             arch: 'x64',
             dshVersion: '0.2.2-rc.5',
             metisVersion: '0.1.0',
-            upstreamUrl: `http://127.0.0.1:${nodePort}`,
             tags: ['gpu'],
             status: 'online',
             lastSeenAt: Date.now(),
@@ -168,6 +171,7 @@ test('prepareNodeNavigation prepares local-private URL and Hub-proxied remote co
       assert.ok(names.includes('metis-hub-session'))
       assert.ok(names.includes('dsh-auth-remote'))
     } finally {
+      tunnelClient?.close()
       hub.close()
       mockNode.close()
     }
