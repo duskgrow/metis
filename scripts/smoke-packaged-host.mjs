@@ -53,7 +53,7 @@ function spawnLauncher(launcher, args, env) {
     return spawn(launcher, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
   }
   const commandLine = [launcher, ...args].map(quoteWindowsArg).join(' ')
-  return spawn(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', commandLine], {
+  return spawn(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', commandLine], {
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsVerbatimArguments: true,
