@@ -100,6 +100,49 @@ function runCapture(command, args) {
   return result;
 }
 
+function runCommand(command, args, { allowFailure = false } = {}) {
+  const result = runCapture(command, args);
+  if (!allowFailure && result.status !== 0) {
+    const detail = (result.stderr || result.stdout || "").trim();
+    throw new Error(
+      `${command} ${args.join(" ")} failed${detail ? `: ${detail}` : ""}`,
+    );
+  }
+  return result;
+}
+
+export function flakePinCommitSubject(channel) {
+  return `chore(nix): update ${channel} flake pin [skip-nightly]`;
+}
+
+export function planFlakePinPullRequest({ channel, version, branch }) {
+  if (!branch || /\s/.test(branch)) {
+    throw new Error(`invalid branch name for flake pin PR: ${branch ?? ""}`);
+  }
+  const subject = flakePinCommitSubject(channel);
+  const body = [
+    `Refreshes the ${channel} flake pin to ${version} after the release assets were published.`,
+    "[skip-nightly]",
+  ].join("\n\n");
+  return {
+    subject,
+    body,
+    create: [
+      "pr",
+      "create",
+      "--base",
+      "main",
+      "--head",
+      branch,
+      "--title",
+      subject,
+      "--body",
+      body,
+    ],
+    merge: ["pr", "merge", branch, "--squash", "--subject", subject],
+  };
+}
+
 export function prefetchUnpackedHash({ url, run = runCapture }) {
   const result = run("nix", [
     "store",
@@ -128,14 +171,19 @@ export function prefetchUnpackedHash({ url, run = runCapture }) {
 }
 
 function parseArgs(argv) {
-  const options = { urls: [], commit: false, push: false };
+  const options = { urls: [], commit: false, push: false, pr: false };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
-    if (arg === "--commit" || arg === "--push") {
+    if (arg === "--commit" || arg === "--push" || arg === "--pr") {
       options[arg.slice(2)] = true;
       continue;
     }
-    if (arg === "--channel" || arg === "--version" || arg === "--url") {
+    if (
+      arg === "--channel" ||
+      arg === "--version" ||
+      arg === "--url" ||
+      arg === "--branch"
+    ) {
       const value = argv[index + 1];
       if (!value) throw new Error(`${arg} requires a value`);
       index += 1;
@@ -147,22 +195,23 @@ function parseArgs(argv) {
   }
   if (!options.channel || !options.version || options.urls.length === 0) {
     throw new Error(
-      "usage: node scripts/update-flake-pin.mjs --channel <stable|nightly> --version <tag> --url <tarball> [--url <tarball>] [--commit --push]",
+      "usage: node scripts/update-flake-pin.mjs --channel <stable|nightly> --version <tag> --url <tarball> [--url <tarball>] [--commit (--push | --pr --branch <name>)]",
     );
   }
-  if (options.push && !options.commit) {
-    throw new Error("--push requires --commit");
+  if (options.push && options.pr) {
+    throw new Error("--push and --pr are mutually exclusive");
+  }
+  if ((options.push || options.pr) && !options.commit) {
+    throw new Error("--push and --pr require --commit");
+  }
+  if (options.pr && !options.branch) {
+    throw new Error("--pr requires --branch");
   }
   return options;
 }
 
 function runGit(args) {
-  const result = runCapture("git", args);
-  if (result.status !== 0) {
-    throw new Error(
-      `git ${args.join(" ")} failed: ${(result.stderr || "").trim()}`,
-    );
-  }
+  runCommand("git", args);
 }
 
 if (
@@ -192,10 +241,13 @@ if (
     process.exit(0);
   }
 
+  if (options.pr) {
+    runGit(["switch", "-c", options.branch]);
+  }
   writeFileSync(flakePath, after, "utf8");
   console.log(`[update-flake-pin] updated ${options.channel} pin in flake.nix`);
   if (options.commit) {
-    const subject = `chore(nix): update ${options.channel} flake pin [skip-nightly]`;
+    const subject = flakePinCommitSubject(options.channel);
     runGit([
       "-c",
       "user.name=github-actions[bot]",
@@ -212,5 +264,32 @@ if (
   if (options.push) {
     runGit(["push", "origin", "HEAD:main"]);
     console.log("[update-flake-pin] pushed main");
+  }
+  if (options.pr) {
+    runGit(["push", "origin", `HEAD:refs/heads/${options.branch}`]);
+    const plan = planFlakePinPullRequest({
+      channel: options.channel,
+      version: options.version,
+      branch: options.branch,
+    });
+    const created = runCommand("gh", plan.create);
+    const prUrl = (created.stdout || "").trim();
+    console.log(
+      `[update-flake-pin] opened PR for ${options.branch}${prUrl ? `: ${prUrl}` : ""}`,
+    );
+    runCommand("gh", plan.merge);
+    console.log(`[update-flake-pin] merged PR for ${options.branch}`);
+    const deleted = runCommand(
+      "git",
+      ["push", "origin", "--delete", options.branch],
+      { allowFailure: true },
+    );
+    if (deleted.status === 0) {
+      console.log(`[update-flake-pin] deleted branch ${options.branch}`);
+    } else {
+      console.warn(
+        `[update-flake-pin] warning: could not delete branch ${options.branch}: ${(deleted.stderr || "").trim()}`,
+      );
+    }
   }
 }

@@ -7,12 +7,21 @@ const rootDir = fileURLToPath(new URL("..", import.meta.url));
 export const SKIP_NIGHTLY_MARKER = "[skip-nightly]";
 
 /**
- * Date-suffixed nightly version, e.g. base `0.1.0` -> `0.1.0-nightly.20261215`
- * (UTC date of the build). The clock is injectable for deterministic tests.
+ * Immutable nightly version derived from the UTC date, source commit, and
+ * workflow build id, e.g. base `0.1.0` -> `0.1.0-nightly.20261215.a19b0ed.42.1`.
+ * The source commit and build id are known before the build starts, so the
+ * version never depends on the later flake-pin commit. The clock is injectable
+ * for deterministic tests.
  */
-export function computeNightlyVersion({ baseVersion, now = new Date() }) {
+export function computeNightlyVersion({ baseVersion, now = new Date(), sha, buildId }) {
+  if (!/^[0-9a-f]{40}$/i.test(sha ?? "")) {
+    throw new Error(`invalid source commit SHA for nightly version: ${sha ?? ""}`);
+  }
+  if (!/^[0-9A-Za-z][0-9A-Za-z.-]*$/.test(buildId ?? "")) {
+    throw new Error(`invalid nightly build id: ${buildId ?? ""}`);
+  }
   const date = now.toISOString().slice(0, 10).replaceAll("-", "");
-  return `${baseVersion}-nightly.${date}`;
+  return `${baseVersion}-nightly.${date}.${sha.slice(0, 7).toLowerCase()}.${buildId}`;
 }
 
 /**
@@ -20,6 +29,8 @@ export function computeNightlyVersion({ baseVersion, now = new Date() }) {
  * The latest nightly release is discovered via the GitHub Releases API and
  * compared by timestamp: publish only when the newest commit on main without
  * the skip marker is newer than that release (or no nightly release exists).
+ * Versions are immutable; forcing a build creates a new tag instead of
+ * replacing an existing release's assets.
  */
 export function decideNightlyBuild({
   latestMainCommitIso,
@@ -146,8 +157,6 @@ if (
   const baseVersion = JSON.parse(
     readFileSync(join(rootDir, "package.json"), "utf8"),
   ).version;
-  const version = computeNightlyVersion({ baseVersion });
-  const tag = `v${version}`;
 
   // Local/CI stub hooks keep the full pipeline dry-runnable without network access.
   const stubbedCommitIso = process.env.METIS_DRY_COMMIT_ISO;
@@ -160,6 +169,17 @@ if (
     mainCommits.find((commit) => !commit.message.includes(SKIP_NIGHTLY_MARKER))
       ?.committedAt ?? "";
   const mainSha = process.env.METIS_DRY_COMMIT_SHA ?? readLatestMainCommitSha();
+  const buildId =
+    process.env.METIS_NIGHTLY_BUILD_ID ??
+    (process.env.GITHUB_RUN_NUMBER
+      ? `${process.env.GITHUB_RUN_NUMBER}.${process.env.GITHUB_RUN_ATTEMPT ?? "1"}`
+      : "0");
+  const version = computeNightlyVersion({
+    baseVersion,
+    sha: mainSha,
+    buildId,
+  });
+  const tag = `v${version}`;
   const latestNightlyReleaseIso =
     stubbedReleaseIso ??
     readLatestNightlyReleaseIso(process.env.GITHUB_REPOSITORY ?? "");

@@ -11,9 +11,9 @@ GitHub Releases 是 Metis 无头服务端的发行通道，每个 Release 发布
 | 通道    | 发布方式                                                                        | 版本格式                                        | 适用场景                 |
 | ------- | ------------------------------------------------------------------------------- | ----------------------------------------------- | ------------------------ |
 | 稳定版  | 推送 `vX.Y.Z` 标签，触发 `.github/workflows/release.yml`                        | `X.Y.Z`                                         | 固定版本的常驻部署       |
-| Nightly | `.github/workflows/nightly.yml` 每天 04:00 UTC 检查，也可手动触发并选择 `force` | `X.Y.Z-nightly.YYYYMMDD`（Git 标签带 `v` 前缀） | 跟踪 `main` 的预发布验证 |
+| Nightly | `.github/workflows/nightly.yml` 每天 04:00 UTC 检查，也可手动触发并选择 `force` | `X.Y.Z-nightly.YYYYMMDD.<短SHA>.<run>.<attempt>`（Git 标签带 `v` 前缀） | 跟踪 `main` 的预发布验证 |
 
-两个工作流都通过 `package:host` 在对应平台原生构建 `linux-x64`、`win32-x64` 与 `darwin-arm64` 包。Nightly 仅在 `main` 比最新 Nightly Release 更新时发布；提交主题或正文带 `[skip-nightly]` 标记时不视为新工作，因此自动更新 flake pin 的提交不会触发后续 Nightly。手动 `force` 可跳过这一条件，并可将同日 Nightly 重新指向新提交、替换资产。
+两个工作流都通过 `package:host` 在对应平台原生构建 `linux-x64`、`win32-x64` 与 `darwin-arm64` 包。Nightly 仅在 `main` 比最新 Nightly Release 更新时发布；提交主题或正文带 `[skip-nightly]` 标记时不视为新工作，因此自动更新 flake pin 的提交不会触发后续 Nightly。Nightly 版本由 UTC 日期、构建源提交短 SHA 与工作流 `run_number.run_attempt` 组成：每个标签对应不可变的 Release 资产，构建源提交在构建前已知，不依赖之后的 flake pin 提交。手动 `force` 会跳过更新判定并创建新的不可变 Nightly，而不是覆盖既有标签或资产。
 
 版本以根目录 `package.json` 的 `version` 为基础 SSOT；`scripts/gen-version.mjs` 在构建时生成 `apps/server/src/version.generated.ts`，发行标签可通过构建环境覆盖基础版本。因此 `bin/metis --version` 与包内 `manifest.json` 使用同一个发行版本。发布辅助逻辑位于 `scripts/nightly-check.mjs`、`scripts/publish-release.mjs` 与 `scripts/update-flake-pin.mjs`，发布脚本支持 `--dry-run`。
 
@@ -37,7 +37,7 @@ macOS 可将最后一行的 `sha256sum` 换成 `shasum -a 256`。校验失败时
 - `packages.metis-host-nightly`：固定到某个 Nightly Release；
 - `nixosModules.metis`（别名 `nixosModules.default`）：生成 `metis-hub` 与 `metis-server` 两个 systemd **用户**服务。
 
-两个包都通过 `fetchzip` 获取官方 Release tarball 并校验 SRI hash，绝不从源码重建 JavaScript 栈。版本与各系统 hash 集中固定在 `flake.nix` 的 `metisHostChannels`；对应发布工作流成功上传 Release 资产后，会通过 `nix store prefetch-file --unpack --json` 计算解包后的目录树 hash，自动更新版本和各系统 hash 并推送 `main`。因此不能直接复用 `SHA256SUMS` 中的压缩包 SHA-256；手动刷新时，准确命令以 `flake.nix` 和 `nix/metis-host.nix` 内注释为准。
+两个包都通过 `fetchzip` 获取官方 Release tarball 并校验 SRI hash，绝不从源码重建 JavaScript 栈。版本与各系统 hash 集中固定在 `flake.nix` 的 `metisHostChannels`；对应发布工作流成功上传 Release 资产后，会通过 `nix store prefetch-file --unpack --json` 计算解包后的目录树 hash，在独立分支提交 flake pin 更新并创建自动 squash 合并的 PR 写入 `main`（遵守 `main` 的分支规则）。Nightly Release 标签指向构建源提交，flake pin 更新是随后合并到 `main` 的独立提交；因此 flake 部署应锁定包含 pin 的 `main` 提交（例如通过 `flake.lock`），不要把 Nightly Release 标签直接作为 flake input。另外不能直接复用 `SHA256SUMS` 中的压缩包 SHA-256；手动刷新时，准确命令以 `flake.nix` 和 `nix/metis-host.nix` 内注释为准。
 
 > 仓库内包使用 Metis 官方 GitHub Releases 坐标；稳定版与尚未固定 hash 的平台仍保留占位值。实际使用前请确认目标通道和平台已有真实固定值；也可以使用 `metis.lib.mkMetisHost` 为 fork、镜像或自定义版本/hash 构造包。
 

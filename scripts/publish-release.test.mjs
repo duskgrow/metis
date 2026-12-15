@@ -46,23 +46,30 @@ describe("publish-release", () => {
   it("accepts only well-formed release tags", () => {
     assert.equal(validateReleaseTag("v0.1.0"), true);
     assert.equal(validateReleaseTag("v0.1.0-nightly.20261215"), true);
-    assert.equal(validateReleaseTag("v0.1.0-nightly.20261215.2"), true);
+    assert.equal(validateReleaseTag("v0.1.0-nightly.20261215.a19b0ed.42.1"), true);
     for (const bad of ["0.1.0", "v0.1", "main", "v0.1.0; rm -rf /"]) {
       assert.equal(validateReleaseTag(bad), false);
     }
   });
 
-  it("plans stable releases and SHA-pinned prerelease nightlies with explicit force semantics", () => {
+  it("plans stable releases and immutable SHA-pinned prerelease nightlies", () => {
     const stable = planReleaseCommands({ tag: "v0.1.0", isNightly: false });
     assert.deepEqual(stable.existsCheck, ["release", "view", "v0.1.0"]);
     assert.ok(stable.create.includes("--verify-tag"));
     assert.ok(stable.create.includes("--generate-notes"));
     assert.ok(!stable.create.includes("--target"));
     assert.ok(!stable.create.includes("--prerelease"));
+    assert.deepEqual(stable.upload(["a.tar.gz"]), [
+      "release",
+      "upload",
+      "v0.1.0",
+      "--clobber",
+      "a.tar.gz",
+    ]);
 
     const target = "a".repeat(40);
     const nightly = planReleaseCommands({
-      tag: "v0.1.0-nightly.20261215",
+      tag: "v0.1.0-nightly.20261215.a19b0ed.42.1",
       target,
       notes: "Nightly build",
       isNightly: true,
@@ -70,7 +77,7 @@ describe("publish-release", () => {
     assert.deepEqual(nightly.create.slice(0, 5), [
       "release",
       "create",
-      "v0.1.0-nightly.20261215",
+      "v0.1.0-nightly.20261215.a19b0ed.42.1",
       "--target",
       target,
     ]);
@@ -80,28 +87,15 @@ describe("publish-release", () => {
     assert.deepEqual(nightly.upload(["a.tar.gz", "SHA256SUMS"]), [
       "release",
       "upload",
-      "v0.1.0-nightly.20261215",
+      "v0.1.0-nightly.20261215.a19b0ed.42.1",
       "a.tar.gz",
       "SHA256SUMS",
     ]);
-
-    const forced = planReleaseCommands({
-      tag: "v0.1.0-nightly.20261215",
-      target,
-      isNightly: true,
-      force: true,
-    });
-    assert.deepEqual(forced.upload(["a.tar.gz"]), [
-      "release",
-      "upload",
-      "v0.1.0-nightly.20261215",
-      "--clobber",
-      "a.tar.gz",
-    ]);
-    assert.deepEqual(forced.targetCheck, [
+    assert.ok(!nightly.upload(["a.tar.gz"]).includes("--clobber"));
+    assert.deepEqual(nightly.targetCheck, [
       "release",
       "view",
-      "v0.1.0-nightly.20261215",
+      "v0.1.0-nightly.20261215.a19b0ed.42.1",
       "--json",
       "targetCommitish",
       "--jq",
@@ -109,78 +103,30 @@ describe("publish-release", () => {
     ]);
   });
 
-  const tag = "v0.1.0-nightly.20261215";
+  const tag = "v0.1.0-nightly.20261215.a19b0ed.42.1";
   const target = "a".repeat(40);
   const otherTarget = "b".repeat(40);
-  const assetPaths = ["metis-host-linux-x64.tar.gz", "SHA256SUMS"];
 
-  it("skips an existing same-SHA nightly without force", () => {
+  it("skips an existing same-SHA nightly without mutating its assets", () => {
     assert.deepEqual(
       planExistingNightlyRelease({
         tag,
         target,
         existingTarget: target,
-        assetPaths,
       }),
       { action: "skip", commands: [] },
     );
   });
 
-  it("clobbers assets for a forced same-SHA nightly", () => {
-    assert.deepEqual(
-      planExistingNightlyRelease({
-        tag,
-        target,
-        existingTarget: target,
-        force: true,
-        assetPaths,
-      }),
-      {
-        action: "upload",
-        commands: [["release", "upload", tag, "--clobber", ...assetPaths]],
-      },
-    );
-  });
-
-  it("recreates a forced different-SHA nightly at the new target", () => {
-    assert.deepEqual(
-      planExistingNightlyRelease({
-        tag,
-        target: otherTarget,
-        existingTarget: target,
-        force: true,
-        assetPaths,
-      }),
-      {
-        action: "replace",
-        commands: [
-          ["release", "delete", tag, "--cleanup-tag", "--yes"],
-          [
-            "release",
-            "create",
-            tag,
-            "--target",
-            otherTarget,
-            "--prerelease",
-            "--title",
-            tag,
-            ...assetPaths,
-          ],
-        ],
-      },
-    );
-  });
-
-  it("refuses a non-force different-SHA nightly", () => {
+  it("refuses a tag collision on a different commit instead of replacing assets", () => {
     assert.throws(
       () =>
         planExistingNightlyRelease({
           tag,
           target: otherTarget,
           existingTarget: target,
-          assetPaths,
         }),
-      /refusing to mix commits/,
+      /nightly releases are immutable/,
     );
   });
 });

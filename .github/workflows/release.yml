@@ -5,7 +5,8 @@
 # Stable releases are cut by pushing a `vX.Y.Z` tag. Each matrix job builds the
 # self-contained host package natively (package:host bundles process.execPath)
 # and the publish job creates/updates the GitHub Release with the tarballs and
-# a SHA256SUMS checksum file, then refreshes the stable flake pin on main.
+# a SHA256SUMS checksum file, then refreshes the stable flake pin via an
+# auto-merged bot pull request.
 name: Release
 
 on:
@@ -58,6 +59,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -75,10 +77,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       - uses: DeterminateSystems/nix-installer-action@main
       - name: Refresh stable flake pin
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: >-
           node scripts/update-flake-pin.mjs
           --channel stable
           --version "$GITHUB_REF_NAME"
           --url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/metis-host-linux-x64.tar.gz"
           --url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/metis-host-darwin-arm64.tar.gz"
-          --commit --push
+          --commit --pr --branch "chore/nix-stable-pin-${{ github.run_id }}-${{ github.run_attempt }}"

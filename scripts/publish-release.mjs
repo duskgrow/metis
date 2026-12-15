@@ -43,17 +43,11 @@ export function listArchiveAssets(dir) {
 
 /**
  * Plan the `gh release` invocation.
- * - Existing nightlies are skipped unless force explicitly permits replacement.
- * - Otherwise the release is created: with `--target` (nightly, tag does not
- *   exist yet) or `--verify-tag` (stable, tag pushed via git).
+ * - Nightly uploads are immutable and never use `--clobber`.
+ * - The release is created with `--target` (nightly, tag does not exist yet)
+ *   or `--verify-tag` (stable, tag pushed via git).
  */
-export function planReleaseCommands({
-  tag,
-  target,
-  notes,
-  isNightly,
-  force = false,
-}) {
+export function planReleaseCommands({ tag, target, notes, isNightly }) {
   const createArgs = ["release", "create", tag];
   if (target) {
     createArgs.push("--target", target);
@@ -83,50 +77,22 @@ export function planReleaseCommands({
       "release",
       "upload",
       tag,
-      ...(!isNightly || force ? ["--clobber"] : []),
+      ...(!isNightly ? ["--clobber"] : []),
       ...assetPaths,
     ],
   };
 }
 
 /**
- * Plan an existing nightly without ever mixing assets from different commits.
- * A forced target change recreates the prerelease and cleans up its nightly tag
- * so the replacement tag is created at the new commit.
+ * An existing nightly tag must never be mutated. Re-running the same target is
+ * an idempotent skip; a different target means a tag collision and is refused.
  */
-export function planExistingNightlyRelease({
-  tag,
-  target,
-  existingTarget,
-  force = false,
-  assetPaths,
-  notes,
-}) {
+export function planExistingNightlyRelease({ tag, target, existingTarget }) {
   const sameTarget = existingTarget.toLowerCase() === target.toLowerCase();
-  if (!force) {
-    if (sameTarget) return { action: "skip", commands: [] };
-    throw new Error(
-      `[publish-release] ${tag} targets ${existingTarget || "<unknown>"}, not ${target}; refusing to mix commits`,
-    );
-  }
-
-  const plan = planReleaseCommands({
-    tag,
-    target,
-    notes,
-    isNightly: true,
-    force,
-  });
-  if (sameTarget) {
-    return { action: "upload", commands: [plan.upload(assetPaths)] };
-  }
-  return {
-    action: "replace",
-    commands: [
-      ["release", "delete", tag, "--cleanup-tag", "--yes"],
-      [...plan.create, ...assetPaths],
-    ],
-  };
+  if (sameTarget) return { action: "skip", commands: [] };
+  throw new Error(
+    `[publish-release] ${tag} already targets ${existingTarget || "<unknown>"}, not ${target}; nightly releases are immutable`,
+  );
 }
 
 function runGh(args, { allowFailure = false } = {}) {
@@ -164,8 +130,6 @@ if (
   const tag = getArg(argv, "--tag") ?? process.env.METIS_RELEASE_TAG;
   const target = getArg(argv, "--target");
   const notes = getArg(argv, "--notes");
-  const force =
-    argv.includes("--force") || process.env.METIS_RELEASE_FORCE === "1";
 
   if (!tag) {
     console.error("[publish-release] missing --tag (or METIS_RELEASE_TAG)");
@@ -183,9 +147,9 @@ if (
     );
     process.exit(1);
   }
-  if (force && !isNightly) {
+  if (argv.includes("--force") || process.env.METIS_RELEASE_FORCE === "1") {
     console.error(
-      "[publish-release] --force is only supported for nightly releases",
+      "[publish-release] nightly releases are immutable; --force is no longer supported",
     );
     process.exit(1);
   }
@@ -213,7 +177,6 @@ if (
     target,
     notes,
     isNightly,
-    force,
   });
 
   if (dryRun) {
@@ -223,16 +186,9 @@ if (
     console.log(
       `[publish-release] release missing -> gh ${[...plan.create, ...uploadPaths].join(" ")}`,
     );
-    if (isNightly && !force) {
+    if (isNightly) {
       console.log(
-        "[publish-release] existing release with matching target -> skip; different target -> refuse",
-      );
-    } else if (isNightly) {
-      console.log(
-        `[publish-release] existing release with matching target -> gh ${plan.upload(uploadPaths).join(" ")}`,
-      );
-      console.log(
-        "[publish-release] existing release with different target -> delete nightly release/tag, then recreate at the new target",
+        "[publish-release] existing release with matching target -> skip; different target -> refuse (immutable)",
       );
     } else {
       console.log(
@@ -254,17 +210,13 @@ if (
         tag,
         target,
         existingTarget,
-        force,
-        assetPaths: uploadPaths,
-        notes,
       });
       if (existingPlan.action === "skip") {
         console.log(
-          `[publish-release] ${tag} already targets ${target}; skipping without replacing assets`,
+          `[publish-release] ${tag} already targets ${target}; skipping immutable nightly`,
         );
         process.exit(0);
       }
-      for (const command of existingPlan.commands) runGh(command);
     }
   } else {
     runGh([...plan.create, ...uploadPaths]);

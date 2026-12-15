@@ -5,7 +5,8 @@
 # Runs early morning UTC. The check job reads the latest nightly release from
 # GitHub Releases API and compares its timestamp against the newest commit
 # without [skip-nightly]; only real new work builds and publishes. Nightly
-# versions are date-suffixed (e.g. 0.1.0-nightly.20261215), computed in
+# versions are immutable and derived from the UTC date, source commit, and
+# workflow run/attempt (e.g. 0.1.0-nightly.20261215.a19b0ed.42.1), computed in
 # scripts/nightly-check.mjs and injected via METIS_RELEASE_VERSION.
 name: Nightly
 
@@ -15,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Force a rebuild and permit asset replacement for an existing nightly at the same commit
+        description: Force a new immutable nightly release even when main has no work since the latest nightly
         type: boolean
         default: false
 
@@ -35,6 +36,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: main
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
@@ -43,6 +45,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           METIS_NIGHTLY_FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force && '1' || '0' }}
+          METIS_NIGHTLY_BUILD_ID: ${{ github.run_number }}.${{ github.run_attempt }}
 
   build:
     name: build (${{ matrix.platform }}-${{ matrix.arch }})
@@ -91,6 +94,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,13 +110,14 @@ jobs:
       - run: node scripts/publish-release.mjs --tag "${{ needs.check.outputs.tag }}" --target "${{ needs.check.outputs.sha }}" --notes "Nightly build from commit ${{ needs.check.outputs.sha }} (tag ${{ needs.check.outputs.tag }})."
         env:
           GH_TOKEN: ${{ github.token }}
-          METIS_RELEASE_FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force && '1' || '0' }}
       - uses: DeterminateSystems/nix-installer-action@main
       - name: Refresh nightly flake pin
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: >-
           node scripts/update-flake-pin.mjs
           --channel nightly
           --version "${{ needs.check.outputs.tag }}"
           --url "https://github.com/${{ github.repository }}/releases/download/${{ needs.check.outputs.tag }}/metis-host-linux-x64.tar.gz"
           --url "https://github.com/${{ github.repository }}/releases/download/${{ needs.check.outputs.tag }}/metis-host-darwin-arm64.tar.gz"
-          --commit --push
+          --commit --pr --branch "chore/nix-nightly-pin-${{ github.run_id }}-${{ github.run_attempt }}"

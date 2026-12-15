@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  flakePinCommitSubject,
+  planFlakePinPullRequest,
   prefetchUnpackedHash,
   rewriteFlakePin,
   systemForTarballUrl,
@@ -117,6 +119,49 @@ describe("update-flake-pin", () => {
           hashes: { "x86_64-linux": newLinuxHash },
         }),
       /unsupported flake channel/,
+    );
+  });
+
+  it("plans a squash-merged PR that carries the skip-nightly marker", () => {
+    const plan = planFlakePinPullRequest({
+      channel: "nightly",
+      version: "v0.1.0-nightly.20261215.a19b0ed.42.1",
+      branch: "chore/nix-nightly-pin-123-1",
+    });
+    assert.equal(
+      plan.subject,
+      "chore(nix): update nightly flake pin [skip-nightly]",
+    );
+    assert.equal(plan.subject, flakePinCommitSubject("nightly"));
+    assert.match(plan.body, /v0\.1\.0-nightly\.20261215\.a19b0ed\.42\.1/);
+    assert.match(plan.body, /\[skip-nightly\]/);
+    assert.deepEqual(plan.create.slice(0, 8), [
+      "pr",
+      "create",
+      "--base",
+      "main",
+      "--head",
+      "chore/nix-nightly-pin-123-1",
+      "--title",
+      plan.subject,
+    ]);
+    assert.ok(plan.create.includes("--body"));
+    assert.deepEqual(plan.merge, [
+      "pr",
+      "merge",
+      "chore/nix-nightly-pin-123-1",
+      "--squash",
+      "--subject",
+      plan.subject,
+    ]);
+    assert.throws(
+      () =>
+        planFlakePinPullRequest({
+          channel: "nightly",
+          version: "v0.1.0-nightly.20261215.a19b0ed.42.1",
+          branch: "",
+        }),
+      /invalid branch name/,
     );
   });
 

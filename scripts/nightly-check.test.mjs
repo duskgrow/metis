@@ -9,13 +9,44 @@ import {
 } from './nightly-check.mjs'
 
 describe('nightly-check', () => {
-  it('computes date-suffixed nightly versions from an injected clock (UTC)', () => {
+  it('computes immutable nightly versions from UTC date, source commit, and build id', () => {
+    const sha = 'a19b0edac57bc728948a289da600980c75fece17'
     const now = new Date('2026-12-15T04:00:00.000Z')
-    assert.equal(computeNightlyVersion({ baseVersion: '0.1.0', now }), '0.1.0-nightly.20261215')
+    assert.equal(
+      computeNightlyVersion({ baseVersion: '0.1.0', now, sha, buildId: '42.1' }),
+      '0.1.0-nightly.20261215.a19b0ed.42.1',
+    )
     // Late-evening local time must still use the UTC date.
     assert.equal(
-      computeNightlyVersion({ baseVersion: '0.1.0', now: new Date('2026-12-15T23:59:00.000Z') }),
-      '0.1.0-nightly.20261215',
+      computeNightlyVersion({
+        baseVersion: '0.1.0',
+        now: new Date('2026-12-15T23:59:00.000Z'),
+        sha,
+        buildId: '42.1',
+      }),
+      '0.1.0-nightly.20261215.a19b0ed.42.1',
+    )
+    // Different build attempts or commits produce distinct immutable tags.
+    assert.notEqual(
+      computeNightlyVersion({ baseVersion: '0.1.0', now, sha, buildId: '42.1' }),
+      computeNightlyVersion({ baseVersion: '0.1.0', now, sha, buildId: '42.2' }),
+    )
+    assert.notEqual(
+      computeNightlyVersion({ baseVersion: '0.1.0', now, sha, buildId: '42.1' }),
+      computeNightlyVersion({
+        baseVersion: '0.1.0',
+        now,
+        sha: 'b'.repeat(40),
+        buildId: '42.1',
+      }),
+    )
+    assert.throws(
+      () => computeNightlyVersion({ baseVersion: '0.1.0', now, sha: 'not-a-sha', buildId: '42.1' }),
+      /invalid source commit SHA/,
+    )
+    assert.throws(
+      () => computeNightlyVersion({ baseVersion: '0.1.0', now, sha, buildId: 'bad id' }),
+      /invalid nightly build id/,
     )
   })
 
