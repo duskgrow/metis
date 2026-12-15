@@ -1,6 +1,6 @@
 # 多机部署与接入指南
 
-Metis Server（含 Hub 模式）以单一自包含便携包 `metis-host-<os>-<arch>.tar.gz` 交付，内含匹配版本的 Node.js、裁剪后的运行时依赖与统一入口 `bin/metis`，无需在目标主机安装全局 Node、pnpm、源码或外部 runtime 目录。所有运行态数据位于 `METIS_HOME`（默认 `~/.metis`），不触碰宿主 `~/.dsh`。
+Metis Server（含 Hub 模式）以单一自包含便携包 `metis-host-<os>-<arch>.tar.gz` 交付，内含匹配版本的 Node.js、裁剪后的运行时依赖与统一入口 `bin/metis`，无需在目标主机安装全局 Node、pnpm、源码或外部 runtime 目录。所有运行态数据位于 `METIS_HOME`（默认 `~/.metis`），包括运行时临时目录 `<METIS_HOME>/tmp`，不触碰宿主 `~/.dsh`。
 
 本文覆盖发行通道、常驻部署、公网入口、SSH 接入与节点发现；组件边界见 [系统架构](architecture.md)，分发形态见 [ADR 0007](decisions/0007-distribution-and-isolated-bootstrapping.md)，隧道与节点生命周期的设计约束分别见 [ADR 0009](decisions/0009-outbound-tunnel-as-sole-hub-node-transport.md) 和 [ADR 0010](decisions/0010-node-lifecycle-classification-and-discovery.md)。
 
@@ -13,7 +13,7 @@ GitHub Releases 是 Metis 无头服务端的发行通道，每个 Release 发布
 | 稳定版  | 推送 `vX.Y.Z` 标签，触发 `.github/workflows/release.yml`                        | `X.Y.Z`                                         | 固定版本的常驻部署       |
 | Nightly | `.github/workflows/nightly.yml` 每天 04:00 UTC 检查，也可手动触发并选择 `force` | `X.Y.Z-nightly.YYYYMMDD`（Git 标签带 `v` 前缀） | 跟踪 `main` 的预发布验证 |
 
-两个工作流都通过 `package:host` 在对应平台原生构建 `linux-x64`、`win32-x64` 与 `darwin-arm64` 包。Nightly 仅在 `main` 比最新 Nightly Release 更新时发布，手动 `force` 可跳过这一条件。
+两个工作流都通过 `package:host` 在对应平台原生构建 `linux-x64`、`win32-x64` 与 `darwin-arm64` 包。Nightly 仅在 `main` 比最新 Nightly Release 更新时发布，手动 `force` 可跳过这一条件，并可将同日 Nightly 重新指向新提交、替换资产。
 
 版本以根目录 `package.json` 的 `version` 为基础 SSOT；`scripts/gen-version.mjs` 在构建时生成 `apps/server/src/version.generated.ts`，发行标签可通过构建环境覆盖基础版本。因此 `bin/metis --version` 与包内 `manifest.json` 使用同一个发行版本。发布辅助逻辑位于 `scripts/nightly-check.mjs` 与 `scripts/publish-release.mjs`，后者支持 `--dry-run`。
 
@@ -81,6 +81,8 @@ sudo loginctl enable-linger alice
 ```
 
 ## 3. 部署通道 B：传统 tarball + systemd 用户单元
+
+传统 tarball 面向通用 glibc Linux、macOS 与 Windows。NixOS 主机不能直接使用该通道：包内预构建 Node 需要 ELF patching 才能运行，必须使用上述 Nix flake 通道，由 `autoPatchelfHook` 自动处理预构建二进制。
 
 仓库提供两份可直接复制的模板：
 
