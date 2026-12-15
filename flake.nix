@@ -25,7 +25,7 @@
       # nix-prefetch-url --unpack also works but prints base32 — convert with
       # `nix hash convert --hash-algo sha256 --to sri <base32>`.)
       # A hash-mismatch build error also prints the expected SRI hash.
-      # The hashes below are placeholders until the first public release exists.
+      # Placeholder hashes keep not-yet-pinned channel/platform combinations evaluable.
       #
       # Release matrix (see .github/workflows/release.yml): linux-x64,
       # win32-x64, and darwin-arm64 are published today. Nix host packages are
@@ -45,9 +45,9 @@
         # Nightly tags look like v0.1.0-nightly.YYYYMMDD; refresh version+hash
         # together whenever you want to pin a newer nightly.
         nightly = {
-          version = "v0.1.0-nightly.20250101";
+          version = "v0.1.0-nightly.20261215";
           hash = {
-            x86_64-linux = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+            x86_64-linux = "sha256-umUHdsKQvVKuyIvWNeDS/AHvncWTWkk9OCMfw2VwxA8=";
             aarch64-darwin = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
           };
         };
@@ -63,6 +63,8 @@
           pkgs.callPackage ./nix/metis-host.nix {
             inherit system;
             inherit (channel) version;
+            owner = "duskgrow";
+            repo = "metis";
             hash = channel.hash.${system};
             pname = if channelName == "nightly" then "metis-host-nightly" else "metis-host";
           };

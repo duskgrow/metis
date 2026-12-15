@@ -22,8 +22,8 @@
   system,
   version,
   hash,
-  # GitHub coordinates are placeholders until the repository is public;
-  # override per-call for forks, mirrors, or a different release host.
+  # Generic constructor defaults are placeholders; callers must provide real
+  # release coordinates (the official flake packages do so).
   owner ? "OWNER",
   repo ? "REPO",
   pname ? "metis-host",
@@ -55,8 +55,13 @@ let
   # Keep placeholder packages evaluable by `nix flake check`, but fail their
   # builds before fetchzip turns the scaffolding into an opaque HTTP 404.
   configurationError =
-    if url == null && (owner == "OWNER" || repo == "REPO") then
-      "GitHub coordinates are still OWNER/REPO placeholders; set owner and repo (or pass url) and provide the release hash (see flake.nix)"
+    if
+      url == null
+      && (
+        owner == "OWNER" || repo == "REPO" || hash == "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      )
+    then
+      "GitHub coordinates or release hash are still placeholders; set owner and repo (or pass url) and provide the release hash (see flake.nix)"
     else
       null;
 in
@@ -75,6 +80,10 @@ pkgs.stdenv.mkDerivation {
 
   nativeBuildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.autoPatchelfHook ];
   buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.stdenv.cc.cc.lib ];
+  # The release ships both glibc and musl koffi variants; NixOS uses the glibc one.
+  autoPatchelfIgnoreMissingDeps = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+    "libc.musl-x86_64.so.1"
+  ];
 
   dontConfigure = true;
   dontBuild = true;

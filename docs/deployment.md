@@ -39,7 +39,7 @@ macOS 可将最后一行的 `sha256sum` 换成 `shasum -a 256`。校验失败时
 
 两个包都通过 `fetchzip` 获取官方 Release tarball 并校验 SRI hash，绝不从源码重建 JavaScript 栈。版本与各系统 hash 集中固定在 `flake.nix` 的 `metisHostChannels`；升级时必须一起更新版本和 hash。`fetchzip` 校验的是**解包后的目录树**，不能直接复用 `SHA256SUMS` 中的压缩包 SHA-256；准确的 hash 刷新命令以 `flake.nix` 和 `nix/metis-host.nix` 内注释为准。
 
-> 首个正式 Release 前，包定义中的 owner/repo 与 channel hash 仍是占位值。实际使用时先配置真实 Release 坐标并刷新固定值；也可以使用 `metis.lib.mkMetisHost` 为 fork、镜像或自定义版本/hash 构造包。
+> 仓库内包使用 Metis 官方 GitHub Releases 坐标；稳定版与尚未固定 hash 的平台仍保留占位值。实际使用前请确认目标通道和平台已有真实固定值；也可以使用 `metis.lib.mkMetisHost` 为 fork、镜像或自定义版本/hash 构造包。
 
 ### NixOS 配置示例
 
