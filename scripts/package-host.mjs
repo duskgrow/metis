@@ -240,7 +240,7 @@ export function buildHostPackage({
   writeFileSync(join(appDir, 'package.json'), `${JSON.stringify(appManifest, null, 2)}\n`, 'utf8')
 
   if (!skipRuntimeInstall) {
-    const pnpmRunner = process.env.METIS_PNPM_BIN || 'pnpm'
+    const pnpmRunner = process.env.METIS_PNPM_BIN || (process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm')
     // Use hoisted node_modules so the packaged archive is completely flat, portable, and read-only safe.
     writeFileSync(
       join(appDir, '.npmrc'),
@@ -249,6 +249,7 @@ export function buildHostPackage({
     )
     runOrThrow(pnpmRunner, ['install', '--prod', '--config.dangerously-allow-all-builds=true'], {
       cwd: appDir,
+      shell: process.platform === 'win32',
     })
   }
 
