@@ -126,6 +126,8 @@ pnpm run build
 pnpm run package:host   # 产出 dist/release/metis-host-<os>-<arch>.tar.gz
 ```
 
+便携包仅按根目录 `.node-version` 固定的 Node 版本验证；不要用任意系统 Node 替换包内 Node，否则可能破坏 `node-addon-require-builtin` 原生插件启动钩子。
+
 ## 4. Hub 公网接入与节点连接方向
 
 **Hub 是网格唯一的公网入口。** 配置 `--hub-url https://metis.example.com` 后，Server 主动建立到 `wss://metis.example.com/metis/tunnel` 的持久出站 WSS 隧道，并用 `METIS_HUB_TOKEN` 完成节点握手。Hub 的 HTTP 请求与客户端 WebSocket Upgrade 都通过这条隧道转发到节点本地监听端口；Hub 不会回拨节点。
@@ -158,6 +160,8 @@ ingress:
 ```
 
 可选叠加 Cloudflare Access 作为外层纵深防御；Metis Hub 自身的 Ed25519 门禁始终生效。
+
+临时演练可运行 `cloudflared tunnel --url http://127.0.0.1:4780 --protocol http2`，零配置获取 `trycloudflare.com` 临时公网 URL；Quick Tunnel 仅限演练，不用于生产。默认 QUIC 传输在部分网络可能失败，因此显式使用 `--protocol http2`；频繁重建若返回 429，请退避约 45 秒。
 
 ### 配方 B：Caddy（公网 Hub 自动 HTTPS）
 
@@ -204,6 +208,7 @@ SSH 接入适合尚未部署常驻 Server、但可以通过 SSH 登录的远程�
 
 - Desktop 使用系统 `ssh` 命令以及用户自己的 `~/.ssh/config` / ssh-agent，不引入第三方 SSH 依赖；Windows 需安装或启用 **OpenSSH Client**。
 - 远程目标 v1 支持 Linux / macOS。首次自举还需要远程存在 `curl` 或 `wget`，以及 `sha256sum` 或 `shasum`。
+- NixOS 目标目前不支持 SSH 自举：自举下载相同的通用 tarball，未修改的包内 Node 与传统 tarball 一样受 ELF 解释器限制而无法直接运行；NixOS 常驻节点请使用 Nix flake 通道。
 - 在 Desktop 打开 **设置 → 节点 → SSH 节点**，填写 host，以及可选的 user、SSH port、identity file。连接中与失败状态会显示在表单或节点列表中。
 
 ### 探测、复用与自举
@@ -250,6 +255,8 @@ node scripts/ssh-node.mjs --host <host> --user <user> --identity-file <path>
 ## 6. Presence 文件与节点发现
 
 每个 Metis Server 在 HTTP 监听成功后，原子写入 `<METIS_HOME>/host/server.json`，优雅退出时删除。异常退出可能留下旧文件，因此发现方还会校验 pid，并在复用常驻节点前请求 `/metis/health`；**不需要扫描或约定固定端口**。
+
+节点连接 Hub（使用隧道）时会创建 `<METIS_HOME>/node-identity.json`；不连接 Hub 的纯 SSH 临时节点不会创建该文件，这是预期行为，不是故障。
 
 文件包含以下字段：
 
