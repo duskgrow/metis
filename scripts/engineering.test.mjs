@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -38,6 +39,17 @@ describe('engineering scripts', () => {
       validateCommitMessage('feat(hub): valid\n\nCo-Authored-By: Claude <noreply@anthropic.com>').ok,
       false,
     )
+  })
+
+  it('accepts commit messages on stdin with or without a -- separator', () => {
+    for (const args of [['-'], ['--', '-']]) {
+      const result = spawnSync(process.execPath, [resolve('scripts/check-commit.mjs'), ...args], {
+        input: 'fix(release): isolate runtime temp files\n',
+        encoding: 'utf8',
+      })
+      assert.equal(result.status, 0, result.stderr)
+      assert.match(result.stdout, /\[check-commit\] OK/)
+    }
   })
 
   it('detects secret shapes while respecting pr-guard:allow markers', () => {

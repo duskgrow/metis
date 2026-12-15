@@ -84,7 +84,8 @@ export function validateCommitMessage(rawMessage) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const target = process.argv[2]
+  const args = process.argv.slice(2)
+  const target = args[0] === '--' ? args[1] : args[0]
   if (!target) {
     console.error('Usage: node scripts/check-commit.mjs <commit-msg-file | ->')
     process.exitCode = 2
