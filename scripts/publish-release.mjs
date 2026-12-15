@@ -89,6 +89,46 @@ export function planReleaseCommands({
   };
 }
 
+/**
+ * Plan an existing nightly without ever mixing assets from different commits.
+ * A forced target change recreates the prerelease and cleans up its nightly tag
+ * so the replacement tag is created at the new commit.
+ */
+export function planExistingNightlyRelease({
+  tag,
+  target,
+  existingTarget,
+  force = false,
+  assetPaths,
+  notes,
+}) {
+  const sameTarget = existingTarget.toLowerCase() === target.toLowerCase();
+  if (!force) {
+    if (sameTarget) return { action: "skip", commands: [] };
+    throw new Error(
+      `[publish-release] ${tag} targets ${existingTarget || "<unknown>"}, not ${target}; refusing to mix commits`,
+    );
+  }
+
+  const plan = planReleaseCommands({
+    tag,
+    target,
+    notes,
+    isNightly: true,
+    force,
+  });
+  if (sameTarget) {
+    return { action: "upload", commands: [plan.upload(assetPaths)] };
+  }
+  return {
+    action: "replace",
+    commands: [
+      ["release", "delete", tag, "--cleanup-tag", "--yes"],
+      [...plan.create, ...assetPaths],
+    ],
+  };
+}
+
 function runGh(args, { allowFailure = false } = {}) {
   const res = spawnSync("gh", args, { stdio: "inherit" });
   if (res.error) throw res.error;
@@ -185,11 +225,14 @@ if (
     );
     if (isNightly && !force) {
       console.log(
-        "[publish-release] release exists  -> skip (idempotent nightly re-run)",
+        "[publish-release] existing release with matching target -> skip; different target -> refuse",
       );
     } else if (isNightly) {
       console.log(
-        `[publish-release] release exists with matching target -> gh ${plan.upload(uploadPaths).join(" ")}`,
+        `[publish-release] existing release with matching target -> gh ${plan.upload(uploadPaths).join(" ")}`,
+      );
+      console.log(
+        "[publish-release] existing release with different target -> delete nightly release/tag, then recreate at the new target",
       );
     } else {
       console.log(
@@ -203,21 +246,26 @@ if (
   }
 
   if (runGh(plan.existsCheck, { allowFailure: true }) === 0) {
-    if (isNightly && !force) {
-      console.log(
-        `[publish-release] ${tag} already exists; skipping without replacing assets`,
-      );
-      process.exit(0);
-    }
-    if (isNightly) {
+    if (!isNightly) {
+      runGh(plan.upload(uploadPaths));
+    } else {
       const existingTarget = runGhCapture(plan.targetCheck);
-      if (existingTarget.toLowerCase() !== target.toLowerCase()) {
-        throw new Error(
-          `[publish-release] ${tag} targets ${existingTarget || "<unknown>"}, not ${target}; refusing to mix commits`,
+      const existingPlan = planExistingNightlyRelease({
+        tag,
+        target,
+        existingTarget,
+        force,
+        assetPaths: uploadPaths,
+        notes,
+      });
+      if (existingPlan.action === "skip") {
+        console.log(
+          `[publish-release] ${tag} already targets ${target}; skipping without replacing assets`,
         );
+        process.exit(0);
       }
+      for (const command of existingPlan.commands) runGh(command);
     }
-    runGh(plan.upload(uploadPaths));
   } else {
     runGh([...plan.create, ...uploadPaths]);
   }

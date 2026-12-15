@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   computeAssetChecksums,
+  planExistingNightlyRelease,
   planReleaseCommands,
   renderSha256Sums,
   sha256Of,
@@ -106,5 +107,80 @@ describe("publish-release", () => {
       "--jq",
       ".targetCommitish",
     ]);
+  });
+
+  const tag = "v0.1.0-nightly.20261215";
+  const target = "a".repeat(40);
+  const otherTarget = "b".repeat(40);
+  const assetPaths = ["metis-host-linux-x64.tar.gz", "SHA256SUMS"];
+
+  it("skips an existing same-SHA nightly without force", () => {
+    assert.deepEqual(
+      planExistingNightlyRelease({
+        tag,
+        target,
+        existingTarget: target,
+        assetPaths,
+      }),
+      { action: "skip", commands: [] },
+    );
+  });
+
+  it("clobbers assets for a forced same-SHA nightly", () => {
+    assert.deepEqual(
+      planExistingNightlyRelease({
+        tag,
+        target,
+        existingTarget: target,
+        force: true,
+        assetPaths,
+      }),
+      {
+        action: "upload",
+        commands: [["release", "upload", tag, "--clobber", ...assetPaths]],
+      },
+    );
+  });
+
+  it("recreates a forced different-SHA nightly at the new target", () => {
+    assert.deepEqual(
+      planExistingNightlyRelease({
+        tag,
+        target: otherTarget,
+        existingTarget: target,
+        force: true,
+        assetPaths,
+      }),
+      {
+        action: "replace",
+        commands: [
+          ["release", "delete", tag, "--cleanup-tag", "--yes"],
+          [
+            "release",
+            "create",
+            tag,
+            "--target",
+            otherTarget,
+            "--prerelease",
+            "--title",
+            tag,
+            ...assetPaths,
+          ],
+        ],
+      },
+    );
+  });
+
+  it("refuses a non-force different-SHA nightly", () => {
+    assert.throws(
+      () =>
+        planExistingNightlyRelease({
+          tag,
+          target: otherTarget,
+          existingTarget: target,
+          assetPaths,
+        }),
+      /refusing to mix commits/,
+    );
   });
 });
