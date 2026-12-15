@@ -10,6 +10,7 @@ import { safeRemoveTree } from './safe-rm.mjs'
 const NODE_ID = 'smoke-packaged-host'
 const NODE_SECRET = 'smoke-packaged-secret'
 const TIMEOUT_MS = 120_000
+const RUNTIME_TEMP_PREFIXES = ['dsh-spill-', 'node-addon-native-custom-loader-']
 
 const delay = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms))
 
@@ -32,6 +33,12 @@ async function findAvailablePort() {
   const { port } = address
   await new Promise((resolveClose) => server.close(resolveClose))
   return port
+}
+
+function listRuntimeTempEntries() {
+  return readdirSync(tmpdir())
+    .filter((name) => RUNTIME_TEMP_PREFIXES.some((prefix) => name.startsWith(prefix)))
+    .sort()
 }
 
 function extractArchive(archivePath, unpackDir) {
@@ -147,6 +154,7 @@ export async function smokePackagedHost({ archivePath } = {}) {
       const tracked = trackProcess(name, spawnLauncher(launcher, args, env))
       processes.push(tracked)
     }
+    const externalTempBefore = new Set(listRuntimeTempEntries())
 
     start('packaged-hub', [
       'hub',
@@ -193,6 +201,16 @@ export async function smokePackagedHost({ archivePath } = {}) {
       }
       return result
     }, processes)
+    const leakedTempEntries = listRuntimeTempEntries().filter((name) => !externalTempBefore.has(name))
+    if (leakedTempEntries.length > 0) {
+      throw new Error(`Runtime temp files escaped METIS_HOME: ${leakedTempEntries.join(', ')}`)
+    }
+    const metisTempDir = join(env.METIS_HOME, 'tmp')
+    const containedTempEntries = existsSync(metisTempDir) ? readdirSync(metisTempDir) : []
+    if (!containedTempEntries.some((name) => name.startsWith('node-addon-native-custom-loader-'))) {
+      throw new Error(`Native addon cache was not found under ${metisTempDir}`)
+    }
+    console.log(`[smoke:packaged] PASS: runtime temp isolated under ${metisTempDir}; no new external DSH/native temp entries`)
     console.log(`[smoke:packaged] PASS: packaged ${NODE_ID} registered over the tunnel; health ok=${health.ok}`)
   } finally {
     for (const tracked of [...processes].reverse()) {

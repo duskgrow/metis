@@ -189,6 +189,9 @@ importers:
       '@libp2p/yamux':
         specifier: 'catalog:'
         version: 8.0.13
+      '@metis/dsh-adapter':
+        specifier: workspace:*
+        version: link:../../packages/dsh-adapter
       '@metis/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol

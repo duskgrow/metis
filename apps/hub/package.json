@@ -22,6 +22,7 @@
   },
   "dependencies": {
     "@libp2p/yamux": "catalog:",
+    "@metis/dsh-adapter": "workspace:*",
     "@metis/protocol": "workspace:*",
     "it-ws": "catalog:",
     "ws": "catalog:"

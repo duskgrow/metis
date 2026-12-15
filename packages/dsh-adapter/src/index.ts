@@ -90,6 +90,7 @@ export {
   resolveMetisDefaultWorkspaceDir,
   resolveMetisHome,
   resolveMetisHostHome,
+  resolveMetisTempDir,
   resolveMetisWorktreesDir,
   type IsolatedRuntimeEnvOptions,
 } from "./runtime-env.ts";

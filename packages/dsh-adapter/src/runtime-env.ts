@@ -1,3 +1,4 @@
+import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -42,6 +43,11 @@ export function resolveMetisDefaultWorkspaceDir(metisHome: string): string {
   return join(resolve(metisHome), "workspace");
 }
 
+/** Resolve the private runtime temp directory under `METIS_HOME/tmp`. */
+export function resolveMetisTempDir(metisHome: string): string {
+  return join(resolve(metisHome), "tmp");
+}
+
 /** Resolve Metis managed Git worktrees root under `METIS_HOME/worktrees`. */
 export function resolveMetisWorktreesDir(metisHome: string): string {
   return join(resolve(metisHome), "worktrees");
@@ -65,7 +71,8 @@ export interface IsolatedRuntimeEnvOptions {
 /**
  * Build a sanitized process environment for the embedded runtime so Metis
  * never reads or mutates the host machine's `~/.dsh` or `~/.agents` state
- * (even when launched from inside another DSH session).
+ * (even when launched from inside another DSH session). Parent temp-directory
+ * overrides are intentionally ignored in favor of `<METIS_HOME>/tmp`.
  */
 export function buildIsolatedRuntimeEnv(
   options: IsolatedRuntimeEnvOptions,
@@ -83,6 +90,11 @@ export function buildIsolatedRuntimeEnv(
   env.METIS_HOME = metisHome;
   env.DSH_HOME = hostHome;
   env.DSH_AGENTS_HOME = agentsHome;
+  const tempDir = resolveMetisTempDir(metisHome);
+  mkdirSync(tempDir, { recursive: true, mode: 0o700 });
+  env.TMPDIR = tempDir;
+  env.TEMP = tempDir;
+  env.TMP = tempDir;
   if (options.dshInstallDir) {
     env.DSH_INSTALL_DIR = options.dshInstallDir;
   }
@@ -105,6 +117,9 @@ export function applyIsolatedRuntimeEnv(
   targetEnv.METIS_HOME = next.METIS_HOME;
   targetEnv.DSH_HOME = next.DSH_HOME;
   targetEnv.DSH_AGENTS_HOME = next.DSH_AGENTS_HOME;
+  targetEnv.TMPDIR = next.TMPDIR;
+  targetEnv.TEMP = next.TEMP;
+  targetEnv.TMP = next.TMP;
   if (next.DSH_INSTALL_DIR) {
     targetEnv.DSH_INSTALL_DIR = next.DSH_INSTALL_DIR;
   }

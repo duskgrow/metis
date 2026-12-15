@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { DSH_TARGET_VERSION, resolveMetisHome } from '@metis/dsh-adapter'
+import { DSH_TARGET_VERSION, applyIsolatedRuntimeEnv, resolveMetisHome } from '@metis/dsh-adapter'
 import { AuthorizedDeviceStore, generateDeviceKeyPair } from '@metis/protocol'
 import { createHubServer } from '@metis/hub'
 import { METIS_VERSION } from './version.generated.js'
@@ -150,6 +150,7 @@ export async function runMetisCli(
       const publicUrl = getFlag(argv, '--public-url') ?? io.env.METIS_PUBLIC_URL
       const nodeSecret = getFlag(argv, '--node-secret') ?? io.env.METIS_HUB_TOKEN
       const authDisabled = argv.includes('--disable-auth') || io.env.METIS_HUB_DISABLE_AUTH === '1'
+      applyIsolatedRuntimeEnv({ metisHome: resolveMetisHome(io.env) }, io.env)
       const deviceStore = authDisabled ? undefined : new AuthorizedDeviceStore(devicesFile)
 
       const { server } = createHubServer({

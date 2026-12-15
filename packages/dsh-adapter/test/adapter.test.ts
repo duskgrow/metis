@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import {
@@ -10,6 +12,7 @@ import {
   resolveMetisAgentsHome,
   resolveMetisDefaultWorkspaceDir,
   resolveMetisHostHome,
+  resolveMetisTempDir,
 } from "../dist/index.js";
 
 test("extractProcessLaunchToken reads token from authenticatedUrl", () => {
@@ -27,8 +30,10 @@ test("server profile stacks @metis bundles over @deepseek-ai/dsh-base", () => {
   assert.ok(METIS_PROFILE_BUNDLES.server.includes("@metis/agent-server"));
 });
 
-test("buildIsolatedRuntimeEnv isolates DSH_HOME and strips leaked host DSH env vars", () => {
-  const metisHome = resolve("/tmp/metis-isolated-test");
+test("buildIsolatedRuntimeEnv isolates DSH_HOME and strips leaked host DSH env vars", (t) => {
+  const testDir = mkdtempSync(join(tmpdir(), "metis-runtime-env-test-"));
+  t.after(() => rmSync(testDir, { recursive: true, force: true }));
+  const metisHome = join(testDir, "home");
   const dirtyParentEnv: NodeJS.ProcessEnv = {
     PATH: "/usr/bin",
     DEEPSEEK_API_KEY: "keep-user-provider-key",
@@ -39,6 +44,9 @@ test("buildIsolatedRuntimeEnv isolates DSH_HOME and strips leaked host DSH env v
     DSH_PROFILE: "web",
     DSH_NODE_EXECUTABLE: "/app/dsh/DeepSeek Harness",
     DSH_INSTALL_DIR: "/app/dsh/resources/app.asar/dsh",
+    TMPDIR: "/tmp/operator-tmp",
+    TEMP: "/tmp/operator-temp",
+    TMP: "/tmp/operator-tmp",
   };
 
   const clean = buildIsolatedRuntimeEnv({
@@ -53,6 +61,14 @@ test("buildIsolatedRuntimeEnv isolates DSH_HOME and strips leaked host DSH env v
   assert.equal(clean.DSH_AGENTS_HOME, resolveMetisAgentsHome(metisHome));
   assert.equal(clean.DSH_AGENTS_HOME, join(metisHome, "agents"));
   assert.equal(clean.DSH_INSTALL_DIR, "/opt/metis/runtime");
+  const expectedTempDir = resolveMetisTempDir(metisHome);
+  assert.equal(clean.TMPDIR, expectedTempDir);
+  assert.equal(clean.TEMP, expectedTempDir);
+  assert.equal(clean.TMP, expectedTempDir);
+  if (process.platform !== "win32") {
+    assert.equal(statSync(expectedTempDir).mode & 0o777, 0o700);
+  }
+  assert.equal(dirtyParentEnv.TMPDIR, "/tmp/operator-tmp");
   assert.equal(clean.DEEPSEEK_API_KEY, "keep-user-provider-key");
   assert.equal(clean.DSH_SESSION_ID, undefined);
   assert.equal(clean.DSH_WEB_URL, undefined);
@@ -66,11 +82,14 @@ test("buildIsolatedRuntimeEnv isolates DSH_HOME and strips leaked host DSH env v
   assert.equal(withoutExplicitInstall.DSH_INSTALL_DIR, undefined);
 });
 
-test("applyIsolatedRuntimeEnv mutates target env in-place and removes leaked vars", () => {
-  const metisHome = resolve("/tmp/metis-inplace-test");
+test("applyIsolatedRuntimeEnv mutates target env in-place and removes leaked vars", (t) => {
+  const testDir = mkdtempSync(join(tmpdir(), "metis-runtime-env-inplace-"));
+  t.after(() => rmSync(testDir, { recursive: true, force: true }));
+  const metisHome = join(testDir, "home");
   const env: NodeJS.ProcessEnv = {
     DSH_HOME: "/should/not/survive",
     DSH_SESSION_ID: "leaked",
+    TMPDIR: "/should/not/survive",
   };
 
   const paths = applyIsolatedRuntimeEnv({ metisHome }, env);
@@ -78,6 +97,9 @@ test("applyIsolatedRuntimeEnv mutates target env in-place and removes leaked var
   assert.equal(paths.hostHome, join(metisHome, "host"));
   assert.equal(env.DSH_HOME, join(metisHome, "host"));
   assert.equal(env.DSH_AGENTS_HOME, join(metisHome, "agents"));
+  assert.equal(env.TMPDIR, join(metisHome, "tmp"));
+  assert.equal(env.TEMP, join(metisHome, "tmp"));
+  assert.equal(env.TMP, join(metisHome, "tmp"));
   assert.equal(env.DSH_SESSION_ID, undefined);
 });
 
