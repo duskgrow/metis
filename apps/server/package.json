@@ -9,7 +9,7 @@
   },
   "scripts": {
     "dev": "node --experimental-strip-types src/bin.ts",
-    "build": "tsc -p tsconfig.json",
+    "build": "node ../../scripts/gen-version.mjs && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --experimental-strip-types --test --test-isolation=none test/*.test.ts"
   },

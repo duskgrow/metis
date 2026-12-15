@@ -18,6 +18,7 @@ const rootDir = fileURLToPath(new URL('..', import.meta.url))
 /** Workspace packages included in the self-contained headless host artifact. */
 export const HEADLESS_WORKSPACE_PACKAGES = [
   { name: '@metis/protocol', relDir: 'packages/protocol', assets: ['package.json', 'dist'] },
+  { name: '@metis/acp-runtime', relDir: 'packages/acp-runtime', assets: ['package.json', 'dist'] },
   { name: '@metis/dsh-adapter', relDir: 'packages/dsh-adapter', assets: ['package.json', 'dist'] },
   {
     name: '@metis/agent-base',
@@ -69,6 +70,31 @@ export function readDshBaselineVersion(workspaceRoot = rootDir) {
   return match[1]
 }
 
+/**
+ * The version string the bundled CLI was built with, read from the generated
+ * constant in apps/server/src/version.generated.ts (written by
+ * scripts/gen-version.mjs during `pnpm run build`). Using the generated file
+ * keeps the release manifest identical to `metis --version` output for both
+ * stable and nightly builds.
+ */
+export function readBuiltServerVersion(workspaceRoot = rootDir) {
+  const genFile = join(workspaceRoot, 'apps', 'server', 'src', 'version.generated.ts')
+  let source
+  try {
+    source = readFileSync(genFile, 'utf8')
+  } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      throw new Error(`Missing ${genFile} — run \`pnpm run build\` to generate it (scripts/gen-version.mjs)`)
+    }
+    throw error
+  }
+  const match = /export const METIS_VERSION = '([^']+)'/.exec(source)
+  if (!match || !match[1]) {
+    throw new Error(`Cannot parse METIS_VERSION from ${genFile} (run \`pnpm run build\` to regenerate it)`)
+  }
+  return match[1]
+}
+
 export function stripWorkspaceDepsForBundle(pkgJson) {
   const cleaned = { ...pkgJson }
   delete cleaned.devDependencies
@@ -82,6 +108,67 @@ export function stripWorkspaceDepsForBundle(pkgJson) {
     cleaned.dependencies = nextDeps
   }
   return cleaned
+}
+
+/** Merge the external runtime dependency closure declared by all bundled workspaces. */
+export function mergeRuntimeDependencies(packageJsons, { dshVersion, resolveCatalogVersion } = {}) {
+  const merged = new Map()
+
+  const addDependency = (dep, range, source) => {
+    if (String(range).startsWith('workspace:')) return
+    let resolvedRange = range
+    if (range === 'catalog:') {
+      resolvedRange = resolveCatalogVersion?.(dep)
+      if (!resolvedRange) {
+        throw new Error(`Cannot resolve ${dep} "catalog:" required by ${source} from pnpm-workspace.yaml`)
+      }
+    }
+    const existing = merged.get(dep)
+    if (existing && existing.range !== resolvedRange) {
+      throw new Error(
+        `Conflicting runtime dependency ranges for ${dep}: ${existing.source} requires "${existing.range}", but ${source} requires "${resolvedRange}"`,
+      )
+    }
+    merged.set(dep, {
+      range: resolvedRange,
+      source: existing?.source ?? source,
+    })
+  }
+
+  addDependency('@deepseek-ai/dsh', dshVersion, 'pinned runtime baseline')
+  for (const pkg of packageJsons) {
+    const source = pkg.name || 'unnamed workspace package'
+    for (const [dep, range] of Object.entries(pkg.dependencies ?? {})) {
+      addDependency(dep, range, source)
+    }
+  }
+
+  return Object.fromEntries(
+    [...merged.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([dep, entry]) => [dep, entry.range]),
+  )
+}
+
+export function readHeadlessRuntimeDependencies(
+  workspaceRoot = rootDir,
+  dshVersion = readDshBaselineVersion(workspaceRoot),
+) {
+  const workspaceYaml = readFileSync(join(workspaceRoot, 'pnpm-workspace.yaml'), 'utf8')
+  const packageJsons = HEADLESS_WORKSPACE_PACKAGES.map((pkg) =>
+    JSON.parse(readFileSync(join(workspaceRoot, pkg.relDir, 'package.json'), 'utf8')),
+  )
+  return mergeRuntimeDependencies(packageJsons, {
+    dshVersion,
+    resolveCatalogVersion: (dep) => {
+      const escaped = dep.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const match = new RegExp(
+        `^\\s*(?:["']${escaped}["']|${escaped})\\s*:\\s*["']([^"']+)["']\\s*(?:#.*)?$`,
+        'm',
+      ).exec(workspaceYaml)
+      return match?.[1]
+    },
+  })
 }
 
 function getArg(argv, flag) {
@@ -108,6 +195,7 @@ export function buildHostPackage({
 } = {}) {
   const rootPkg = JSON.parse(readFileSync(join(workspaceRoot, 'package.json'), 'utf8'))
   const dshVersion = readDshBaselineVersion(workspaceRoot)
+  const releaseVersion = readBuiltServerVersion(workspaceRoot)
   const bundleName = `metis-host-${platform}-${arch}`
   const stageDir = resolve(outRoot, bundleName)
   const appDir = join(stageDir, 'app')
@@ -141,15 +229,13 @@ export function buildHostPackage({
   const nodeVersionProbe = spawnSync(targetNodePath, ['-v'], { encoding: 'utf8' })
   const bundledNodeVersion = (nodeVersionProbe.stdout || process.version).trim().replace(/^v/, '')
 
-  // 2. Install the pinned upstream runtime (@deepseek-ai/dsh) inside app/node_modules (no Electron/devDeps).
+  // 2. Install the pinned upstream runtime plus every external dependency declared by the bundled workspaces.
   const appManifest = {
     name: 'metis-host-runtime',
     version: rootPkg.version,
     private: true,
     type: 'module',
-    dependencies: {
-      '@deepseek-ai/dsh': dshVersion,
-    },
+    dependencies: readHeadlessRuntimeDependencies(workspaceRoot, dshVersion),
   }
   writeFileSync(join(appDir, 'package.json'), `${JSON.stringify(appManifest, null, 2)}\n`, 'utf8')
 
@@ -195,7 +281,7 @@ export function buildHostPackage({
   // 5. Write release manifest.
   const manifest = {
     name: 'metis-host',
-    version: rootPkg.version,
+    version: releaseVersion,
     runtimeBaseline: dshVersion,
     nodeVersion: bundledNodeVersion,
     platform,

@@ -1,0 +1,108 @@
+# Thin CI orchestration layer: triggers, matrix, and permissions only.
+# Repeatable release logic lives in scripts/nightly-check.mjs, scripts/gen-version.mjs,
+# and scripts/publish-release.mjs.
+#
+# Runs early morning UTC. The check job reads the latest nightly release from
+# the GitHub Releases API and compares its timestamp against the newest commit
+# on main; only when main moved on does the matrix build and publish. Nightly
+# versions are date-suffixed (e.g. 0.1.0-nightly.20261215), computed in
+# scripts/nightly-check.mjs and injected via METIS_RELEASE_VERSION.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Force a rebuild and permit asset replacement for an existing nightly at the same commit
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check main for new commits
+    runs-on: ubuntu-latest
+    outputs:
+      should_publish: ${{ steps.check.outputs.should_publish }}
+      sha: ${{ steps.check.outputs.sha }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - id: check
+        run: node scripts/nightly-check.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          METIS_NIGHTLY_FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force && '1' || '0' }}
+
+  build:
+    name: build (${{ matrix.platform }}-${{ matrix.arch }})
+    needs: check
+    if: needs.check.outputs.should_publish == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            arch: x64
+          - os: windows-latest
+            platform: win32
+            arch: x64
+          - os: macos-14
+            platform: darwin
+            arch: arm64
+    env:
+      METIS_RELEASE_VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r run build
+      - run: pnpm run package:host
+      - run: pnpm run smoke:packaged -- --archive "dist/release/metis-host-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metis-host-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/release/metis-host-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish nightly release
+    needs: [check, build]
+    if: needs.check.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/release
+          merge-multiple: true
+      - run: node scripts/publish-release.mjs --tag "${{ needs.check.outputs.tag }}" --target "${{ needs.check.outputs.sha }}" --notes "Nightly build from commit ${{ needs.check.outputs.sha }} (tag ${{ needs.check.outputs.tag }})."
+        env:
+          GH_TOKEN: ${{ github.token }}
+          METIS_RELEASE_FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force && '1' || '0' }}

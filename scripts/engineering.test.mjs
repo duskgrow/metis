@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { resolve } from 'node:path'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
 import { resolveDesktopLaunchPlan } from '../apps/desktop/scripts/launch-electron.mjs'
 import { checkNodeVersion } from './check-node-version.mjs'
@@ -8,7 +10,10 @@ import { parseAddedLinesFromDiff, scanLinesForSecrets } from './pr-guard.mjs'
 import { extractListedSkills, extractRelativeMarkdownLinks, parseSkillFrontmatter } from './check-docs.mjs'
 import { formatSummary, runSteps } from './run-steps.mjs'
 import {
+  mergeRuntimeDependencies,
+  readBuiltServerVersion,
   readDshBaselineVersion,
+  readHeadlessRuntimeDependencies,
   renderPosixLauncher,
   renderWindowsLauncher,
   stripWorkspaceDepsForBundle,
@@ -103,6 +108,69 @@ describe('engineering scripts', () => {
     assert.deepEqual(cleaned.dependencies, { ws: '^8.0.0' })
     assert.equal(cleaned.devDependencies, undefined)
     assert.equal(cleaned.scripts, undefined)
+  })
+
+  it('merges the headless runtime dependency union and rejects conflicting ranges', () => {
+    const catalog = { ws: '^8.18.3' }
+    const merged = mergeRuntimeDependencies(
+      [
+        {
+          name: '@metis/one',
+          dependencies: {
+            '@metis/two': 'workspace:*',
+            'it-ws': '6.1.5',
+            ws: 'catalog:',
+          },
+        },
+        { name: '@metis/two', dependencies: { ws: 'catalog:' } },
+      ],
+      {
+        dshVersion: '0.2.2-rc.5',
+        resolveCatalogVersion: (dep) => catalog[dep],
+      },
+    )
+    assert.deepEqual(merged, {
+      '@deepseek-ai/dsh': '0.2.2-rc.5',
+      'it-ws': '6.1.5',
+      ws: '^8.18.3',
+    })
+    assert.throws(
+      () =>
+        mergeRuntimeDependencies(
+          [
+            { name: '@metis/one', dependencies: { ws: 'catalog:' } },
+            { name: '@metis/conflict', dependencies: { ws: '^9.0.0' } },
+          ],
+          {
+            dshVersion: '0.2.2-rc.5',
+            resolveCatalogVersion: (dep) => catalog[dep],
+          },
+        ),
+      /Conflicting runtime dependency ranges for ws/,
+    )
+
+    const actual = readHeadlessRuntimeDependencies()
+    assert.equal(actual['@deepseek-ai/dsh'], readDshBaselineVersion())
+    assert.ok(actual.ws)
+    assert.ok(actual['it-ws'])
+    assert.ok(Object.values(actual).every((range) => !String(range).startsWith('workspace:') && range !== 'catalog:'))
+  })
+
+  it('reads the built server version from the generated version module (manifest SSOT)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'metis-host-version-'))
+    try {
+      const srcDir = join(tmp, 'apps', 'server', 'src')
+      mkdirSync(srcDir, { recursive: true })
+      const genFile = join(srcDir, 'version.generated.ts')
+      writeFileSync(genFile, "export const METIS_VERSION = '0.1.0-nightly.20261215'\n", 'utf8')
+      assert.equal(readBuiltServerVersion(tmp), '0.1.0-nightly.20261215')
+      writeFileSync(genFile, 'export const SOMETHING_ELSE = 1\n', 'utf8')
+      assert.throws(() => readBuiltServerVersion(tmp), /Cannot parse METIS_VERSION/)
+      rmSync(genFile, { force: true })
+      assert.throws(() => readBuiltServerVersion(tmp), /Missing .*version\.generated\.ts/)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 
   it('isolates dev:desktop METIS_HOME by default while honoring explicit overrides and --prod-home', () => {

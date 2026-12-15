@@ -3,6 +3,8 @@ import { join } from 'node:path'
 import { DSH_TARGET_VERSION, resolveMetisHome } from '@metis/dsh-adapter'
 import { AuthorizedDeviceStore, generateDeviceKeyPair } from '@metis/protocol'
 import { createHubServer } from '@metis/hub'
+import { METIS_VERSION } from './version.generated.js'
+import { resolveNodeKind } from './presence.js'
 import { resolveServerProfileBundles, startMetisServer } from './launcher.js'
 
 export interface CliIo {
@@ -44,7 +46,7 @@ export function formatHelpText(): string {
   return `metis (headless host & hub CLI, runtime baseline ${DSH_TARGET_VERSION})
 
 Usage:
-  metis server [--host 127.0.0.1] [--port 4790] [--legacy-web-ui] [--hub-url <url>] [--hub-token <token>] [--trusted-host <host>]
+  metis server [--host 127.0.0.1] [--port 4790] [--node-kind <persistent|private|ephemeral>] [--owner-device-id <id>] [--legacy-web-ui] [--hub-url <url>] [--hub-token <token>] [--trusted-host <host>]
   metis hub    [--host 127.0.0.1] [--port 4780] [--public-url <url>] [--node-secret <token>] [--disable-auth]
   metis pair   --device-id <id> [--label <name>] [--pubkey <path-to-pem>]
   metis revoke --device-id <id>
@@ -55,6 +57,8 @@ Notes:
   - \`metis start\` is accepted as an alias for \`metis server\`.
   - \`metis server\` runs in API-only headless mode by default (pass \`--legacy-web-ui\` to opt in to legacy DSH Web UI).
   - All persistent state is strictly isolated under METIS_HOME (default ~/.metis).
+  - \`metis server\` writes a presence file at \`<METIS_HOME>/host/server.json\` after listen (ADR 0010);
+    \`--node-kind\` defaults to \`persistent\`, and \`--owner-device-id\` is only recorded for private/ephemeral nodes.
 `
 }
 
@@ -70,7 +74,7 @@ export async function runMetisCli(
   const devicesFile = resolveDevicesFile(argv, io.env)
 
   if (command === '--version' || command === '-v' || command === 'version') {
-    io.log(`metis 0.1.0 (runtime baseline ${DSH_TARGET_VERSION})`)
+    io.log(`metis ${METIS_VERSION} (runtime baseline ${DSH_TARGET_VERSION})`)
     return 0
   }
 
@@ -199,6 +203,8 @@ export async function runMetisCli(
         dshInstallDir: getFlag(argv, '--dsh-dir') ?? io.env.DSH_INSTALL_DIR,
         nodeId: getFlag(argv, '--node-id') ?? io.env.METIS_NODE_ID,
         nodeName: getFlag(argv, '--node-name') ?? io.env.METIS_NODE_NAME,
+        nodeKind: resolveNodeKind(getFlag(argv, '--node-kind') ?? io.env.METIS_NODE_KIND),
+        ownerDeviceId: getFlag(argv, '--owner-device-id') ?? io.env.METIS_OWNER_DEVICE_ID,
         hubUrl: getFlag(argv, '--hub-url') ?? io.env.METIS_HUB_URL,
         hubToken: getFlag(argv, '--hub-token') ?? io.env.METIS_HUB_TOKEN,
         authorizedDevicesFile: devicesFile,

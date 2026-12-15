@@ -1,0 +1,71 @@
+# Thin CI orchestration layer: triggers, matrix, and permissions only.
+# Repeatable release logic lives in scripts/gen-version.mjs and scripts/publish-release.mjs.
+#
+# Stable releases are cut by pushing a `vX.Y.Z` tag. Each matrix job builds the
+# self-contained host package natively (package:host bundles process.execPath)
+# and the publish job creates/updates the GitHub Release with the tarballs and
+# a SHA256SUMS checksum file.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.platform }}-${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            arch: x64
+          - os: windows-latest
+            platform: win32
+            arch: x64
+          - os: macos-14
+            platform: darwin
+            arch: arm64
+    env:
+      METIS_RELEASE_VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r run build
+      - run: pnpm run package:host
+      - run: pnpm run smoke:packaged -- --archive "dist/release/metis-host-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metis-host-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/release/metis-host-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/release
+          merge-multiple: true
+      - run: node scripts/publish-release.mjs --tag "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import {
   DSH_TARGET_VERSION,
@@ -8,6 +9,13 @@ import {
   resolveMetisHome,
   type InitializeMetisDefaultWorkspaceResult,
 } from "@metis/dsh-adapter";
+import {
+  createSighupShutdownHandler,
+  ensureServerPresence,
+  resolveServerPresenceConfig,
+  type MetisNodeKind,
+  type ServerPresenceContext,
+} from "./presence.js";
 import {
   buildApiOnlyPatchContent,
   ensureApiOnlyPatchFile,
@@ -38,6 +46,8 @@ export interface MetisServerLaunchOptions {
   readonly dshInstallDir?: string;
   readonly nodeId?: string;
   readonly nodeName?: string;
+  readonly nodeKind?: MetisNodeKind;
+  readonly ownerDeviceId?: string;
   readonly hubUrl?: string;
   readonly hubToken?: string;
   readonly authorizedDevicesFile?: string;
@@ -87,6 +97,17 @@ export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
     ? resolve(options.metisHome)
     : resolveMetisHome();
   const dshInstallDir = options.dshInstallDir ?? process.env.DSH_INSTALL_DIR;
+  process.env.METIS_VERSION = (await import("./version.generated.js")).METIS_VERSION;
+
+  // ADR 0010: kind is decided by the caller (with env fallback), never guessed.
+  // nodeId mirrors @metis/agent-server's own fallback so both report one id.
+  const nodeId =
+    options.nodeId ||
+    process.env.METIS_NODE_ID ||
+    hostname()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, "-");
+  const presence = resolveServerPresenceConfig(options, process.env);
   const headless =
     options.headless ??
     !(
@@ -162,6 +183,44 @@ export async function startMetisServer(options: MetisServerLaunchOptions = {}) {
     patchFiles,
     args: webArgs,
   });
+
+  if (presence.kind === "ephemeral") {
+    const shutdown = booted.shutdown as
+      { readonly shutdown?: (code: number) => unknown } | undefined;
+    if (typeof shutdown?.shutdown === "function") {
+      process.once(
+        "SIGHUP",
+        createSighupShutdownHandler(() => shutdown.shutdown!(0), {
+          error: (line) => console.error(line),
+          exit: (code) => process.exit(code),
+        }),
+      );
+    }
+  }
+
+  // ADR 0010: announce this node once the HTTP listener has actually bound a
+  // port, and remove the presence file when the booted fiber is disposed.
+  try {
+    const presenceWritten = await ensureServerPresence(
+      isolated.metisHome,
+      booted.ctx as ServerPresenceContext,
+      {
+        nodeId,
+        kind: presence.kind,
+        ownerDeviceId: presence.ownerDeviceId,
+        hubUrl: presence.hubUrl,
+      },
+    );
+    if (!presenceWritten) {
+      console.warn(
+        "[metis-server] presence: HTTP origin unavailable after boot; skipping presence file",
+      );
+    }
+  } catch (error) {
+    console.warn(
+      `[metis-server] presence: failed to write presence file: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 
   await bootstrapServerDefaultWorkspace(booted.ctx, isolated.metisHome);
 
