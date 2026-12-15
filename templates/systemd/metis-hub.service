@@ -1,0 +1,51 @@
+# metis-hub.service — systemd *user* unit for the Metis hub (tarball install).
+#
+# One-time install:
+#   mkdir -p ~/.local/share/metis
+#   tar -xzf metis-host-linux-x64.tar.gz -C ~/.local/share/metis
+#   mv ~/.local/share/metis/metis-host-linux-x64 ~/.local/share/metis/current
+#   mkdir -p ~/.config/systemd/user
+#   cp metis-hub.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now metis-hub
+#
+# Run without an active login session (needed on headless hosts):
+#   sudo loginctl enable-linger "$USER"
+#
+# Placeholders / conventions:
+#   %h                              systemd specifier for the service user's home.
+#   ~/.local/share/metis/current    extracted tarball root (adjust ExecStart if
+#                                   you install elsewhere). Must contain
+#                                   runtime/node, app/node_modules, bin/metis.
+#   METIS_HOME                      single state root (default ~/.metis). Use an
+#                                   absolute path or %h; literal ~ is not
+#                                   expanded by the Metis app.
+#   ~/.config/metis/hub.env         token file, see below.
+
+[Unit]
+Description=Metis Hub (headless host)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/share/metis/current/bin/metis hub
+Environment=METIS_HOME=%h/.metis
+Environment=METIS_HUB_HOST=127.0.0.1
+Environment=METIS_HUB_PORT=4780
+# Node secret (METIS_HUB_TOKEN) for pairing. Create the file with:
+#   mkdir -p ~/.config/metis
+#   umask 077
+#   printf 'METIS_HUB_TOKEN=%s\n' "$(openssl rand -hex 32)" > ~/.config/metis/hub.env
+#   chmod 600 ~/.config/metis/hub.env
+# The leading '-' keeps the unit starting when the file is absent. A loopback
+# hub without a secret permits local node registration without a token (local
+# dev only). Remove the '-' to make the token file mandatory — required when
+# METIS_HUB_HOST is not loopback.
+EnvironmentFile=-%h/.config/metis/hub.env
+# Optional: advertised public URL, e.g. https://metis.example.com
+# Environment=METIS_PUBLIC_URL=
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

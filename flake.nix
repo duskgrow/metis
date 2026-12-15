@@ -1,5 +1,5 @@
 {
-  description = "Metis development environment (Node.js pinned in .node-version, pnpm in package.json)";
+  description = "Metis development environment (Node.js pinned in .node-version, pnpm in package.json) and host distribution channel";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
@@ -12,13 +12,67 @@
       nixpkgs,
       flake-utils,
     }:
+    let
+      # -- Metis host release channel (GitHub Releases) ----------------------
+      # The flake is a distribution channel, not a build recipe: packages fetch
+      # the official release tarball produced by scripts/package-host.mjs via
+      # fetchzip (see nix/metis-host.nix). The JS stack is never rebuilt here.
+      #
+      # After a release is published, refresh the hash per system with:
+      #   nix store prefetch-file --unpack --json \
+      #     https://github.com/<owner>/<repo>/releases/download/<tag>/metis-host-linux-x64.tar.gz
+      # (--unpack: fetchzip hashes the unpacked tree, not the .tar.gz file;
+      # nix-prefetch-url --unpack also works but prints base32 — convert with
+      # `nix hash convert --hash-algo sha256 --to sri <base32>`.)
+      # A hash-mismatch build error also prints the expected SRI hash.
+      # The hashes below are placeholders until the first public release exists.
+      #
+      # Release matrix (see .github/workflows/release.yml): linux-x64,
+      # win32-x64, and darwin-arm64 are published today. Nix host packages are
+      # exposed only for the published Linux/macOS artifacts.
+      metisHostSystems = [
+        "x86_64-linux"
+        "aarch64-darwin"
+      ];
+      metisHostChannels = {
+        stable = {
+          version = "v0.1.0";
+          hash = {
+            x86_64-linux = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+            aarch64-darwin = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+          };
+        };
+        # Nightly tags look like v0.1.0-nightly.YYYYMMDD; refresh version+hash
+        # together whenever you want to pin a newer nightly.
+        nightly = {
+          version = "v0.1.0-nightly.20250101";
+          hash = {
+            x86_64-linux = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+            aarch64-darwin = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+          };
+        };
+      };
+    in
     flake-utils.lib.eachDefaultSystem (
       system:
       let
         pkgs = import nixpkgs { inherit system; };
         node = pkgs.callPackage ./nix/node.nix { inherit system; };
+        mkMetisHost =
+          channelName: channel:
+          pkgs.callPackage ./nix/metis-host.nix {
+            inherit system;
+            inherit (channel) version;
+            hash = channel.hash.${system};
+            pname = if channelName == "nightly" then "metis-host-nightly" else "metis-host";
+          };
       in
       {
+        packages = pkgs.lib.optionalAttrs (builtins.elem system metisHostSystems) {
+          metis-host = mkMetisHost "stable" metisHostChannels.stable;
+          metis-host-nightly = mkMetisHost "nightly" metisHostChannels.nightly;
+        };
+
         devShells.default = pkgs.mkShell {
           packages = [
             node
@@ -42,5 +96,14 @@
           '';
         };
       }
-    );
+    )
+    // {
+      # Build a metis-host package for an arbitrary version/hash using the
+      # caller's nixpkgs, e.g.:
+      #   metis.lib.mkMetisHost { inherit pkgs system version hash; }
+      lib.mkMetisHost = { pkgs, ... }@args: pkgs.callPackage ./nix/metis-host.nix args;
+
+      nixosModules.metis = import ./nix/modules/metis.nix;
+      nixosModules.default = self.nixosModules.metis;
+    };
 }

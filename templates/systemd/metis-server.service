@@ -1,0 +1,39 @@
+# metis-server.service — systemd *user* unit for the Metis server (tarball install).
+#
+# Install together with metis-hub.service (same tarball root and conventions):
+#   cp metis-server.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now metis-server
+#
+# Run without an active login session (needed on headless hosts):
+#   sudo loginctl enable-linger "$USER"
+#
+# The server registers with the loopback hub by default; both units share the
+# same METIS_HOME and the same METIS_HUB_TOKEN (via the hub.env file).
+
+[Unit]
+Description=Metis Server (headless host)
+After=network-online.target metis-hub.service
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/share/metis/current/bin/metis server
+Environment=METIS_HOME=%h/.metis
+# Persistent node classification for the headless host (ADR 0010).
+Environment=METIS_NODE_KIND=persistent
+Environment=METIS_BIND_HOST=127.0.0.1
+Environment=METIS_BIND_PORT=4790
+# Loopback hub; keep in sync with METIS_HUB_PORT in metis-hub.service.
+# Comment out (or leave empty) to run the server without a hub.
+Environment=METIS_HUB_URL=http://127.0.0.1:4780
+# Same node secret as the hub (create it once, see metis-hub.service comments).
+EnvironmentFile=-%h/.config/metis/hub.env
+# Optional identity / advertised URL:
+# Environment=METIS_NODE_NAME=metis-server
+# Environment=METIS_NODE_ID=
+# Environment=METIS_PUBLIC_URL=
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
