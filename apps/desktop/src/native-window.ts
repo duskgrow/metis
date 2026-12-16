@@ -117,6 +117,7 @@ export interface LaunchNativeWindowDeps {
   readonly configStore: DesktopConfigStore;
   readonly getSnapshot: () => DesktopSnapshot;
   readonly refreshNodes: () => Promise<void>;
+  readonly prepareNodeReconnect?: NativeIpcDeps["prepareNodeReconnect"];
   readonly connectSshNode?: NativeIpcDeps["connectSshNode"];
   readonly onConfigUpdated: (
     patch: DesktopConfigPatch,
@@ -328,6 +329,7 @@ export async function launchNativeDesktopWindow(
     configStore: deps.configStore,
     getSnapshot: deps.getSnapshot,
     refreshNodes: deps.refreshNodes,
+    prepareNodeReconnect: deps.prepareNodeReconnect,
     connectSshNode: deps.connectSshNode,
     onConfigUpdated: deps.onConfigUpdated,
     nodeRpc: activeNodeRpc,

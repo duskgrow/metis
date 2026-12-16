@@ -98,12 +98,13 @@ function createFakeHandle(
     ) => MetisRemoteStream<unknown, unknown>;
     fetchJson?: (path: string, init?: RequestInit) => unknown;
     fetchText?: (path: string) => string;
+    initialState?: NodeConnectionState;
   } = {},
 ) {
   const stateListeners = new Set<(state: NodeConnectionState) => void>();
   const eventListeners = new Map<string, Set<(...args: unknown[]) => void>>();
   const waterfalls = new Map<string, MetisWaterfallHandler<unknown, unknown>>();
-  let state: NodeConnectionState = "connected";
+  let state: NodeConnectionState = opts.initialState ?? "connected";
   let disposed = false;
   const handle: MetisNodeHandle = {
     nodeId,
@@ -163,6 +164,10 @@ function createFakeHandle(
   return {
     handle,
     isDisposed: () => disposed,
+    setState: (next: NodeConnectionState) => {
+      state = next;
+      for (const listener of [...stateListeners]) listener(next);
+    },
     subscribedEvents: () => [...eventListeners.keys()],
     emitEvent: (name: string, ...args: unknown[]) => {
       for (const fn of eventListeners.get(name) ?? []) fn(...args);
@@ -684,6 +689,213 @@ test("handles session follow, bidirectional terminal PTY, waterfalls, and clean 
   await adapter.dispose();
   assert.equal(fakePool.isDisposed(), true);
   assert.equal(followStreams[1]!.isDisposed(), true);
+});
+
+test("restores session follow and terminal streams after reconnect and handle refresh", async () => {
+  const followStreams: FakeStreamCtrl[] = [];
+  const attachStreams: FakeStreamCtrl[] = [];
+  const retainStreams: FakeStreamCtrl[] = [];
+  const events: StreamEvent[] = [];
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      invoke: (service, method) =>
+        service === "terminal" && method === "create"
+          ? { id: "t-restore" }
+          : { ok: true },
+      openStream: (service, method) => {
+        const ctrl = createFakeStream();
+        if (service === "session" && method === "follow") followStreams.push(ctrl);
+        else if (service === "terminal" && method === "attach") attachStreams.push(ctrl);
+        else if (service === "terminal" && method === "retain") retainStreams.push(ctrl);
+        return ctrl.stream;
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    onStreamEvent: (event) => events.push(event),
+    reconnectTimeoutMs: 200,
+  });
+
+  try {
+    await adapter.call("local-private", "sessions:follow", {
+      nodeId: "local-private",
+      sessionId: "s-1",
+    });
+    await adapter.call("local-private", "terminal:open", {
+      nodeId: "local-private",
+      sessionId: "s-1",
+      terminalId: "t-restore",
+      cols: 80,
+      rows: 24,
+    });
+    await adapter.call("local-private", "terminal:resize", {
+      nodeId: "local-private",
+      terminalId: "t-restore",
+      cols: 120,
+      rows: 40,
+    });
+    await adapter.call("local-private", "terminal:retain", {
+      nodeId: "local-private",
+      sessionId: "s-1",
+      terminalId: "t-restore",
+      retained: true,
+    });
+    assert.equal(followStreams.length, 1);
+    assert.equal(attachStreams.length, 1);
+    assert.equal(retainStreams.length, 1);
+
+    const firstHandle = fakePool.handles.get("local-private")!;
+    // Simulate transport loss: active streams end while the pool handle survives.
+    followStreams[0]!.stream.end();
+    attachStreams[0]!.stream.end();
+    retainStreams[0]!.stream.end();
+    await new Promise((r) => setTimeout(r, 10));
+    firstHandle.setState("reconnecting");
+    firstHandle.setState("connected");
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(followStreams.length, 2);
+    assert.equal(attachStreams.length, 2);
+    assert.equal(retainStreams.length, 2);
+    assert.deepEqual(attachStreams[1]!.sent, [
+      { type: "resize", sequence: 1, cols: 120, rows: 40 },
+    ]);
+    assert.ok(
+      events.some(
+        (event) =>
+          event.type === "node.state" &&
+          (event.payload as { state?: string }).state === "reconnecting",
+      ),
+    );
+
+    const pendingApproval = firstHandle.triggerWaterfall(
+      "approval/request",
+      { toolName: "bash", callId: "ap-reconnect", reason: "run" },
+      { agentId: "s-1" },
+    );
+    const refreshed = await adapter.refreshNode("local-private");
+    assert.deepEqual(refreshed, {
+      ok: true,
+      data: { nodeId: "local-private", state: "connected" },
+    });
+    assert.equal(await pendingApproval, "cancelled");
+    assert.ok(
+      events.some(
+        (event) =>
+          event.type === "approval.resolved" &&
+          (event.payload as { callId?: string; outcome?: string })
+            ?.callId === "ap-reconnect" &&
+          (event.payload as { outcome?: string })?.outcome === "cancelled",
+      ),
+    );
+    assert.equal(firstHandle.isDisposed(), true);
+    assert.equal(followStreams.length, 3);
+    assert.equal(attachStreams.length, 3);
+    assert.equal(retainStreams.length, 3);
+    assert.deepEqual(attachStreams[2]!.sent, [
+      { type: "resize", sequence: 1, cols: 120, rows: 40 },
+    ]);
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("refreshNode reports offline nodes and failed reconnects, and cookie refresh survives missing snapshot baseUrl", async () => {
+  let nodes: readonly DesktopNodeItem[] = SAMPLE_NODES;
+  const exchangedBaseUrls: Array<string | undefined> = [];
+  let capturedConfig: NodeConnectionConfig | undefined;
+  const fakePool = createFakePool((cfg) => {
+    capturedConfig = cfg;
+    return createFakeHandle(cfg.nodeId, {
+      initialState: cfg.nodeId === "slow-node" ? "connecting" : "connected",
+    });
+  });
+  const adapter = createNodeRpcAdapter({
+    getNodes: () =>
+      nodes.some((n) => n.id === "slow-node")
+        ? nodes
+        : [...nodes, {
+            id: "slow-node",
+            name: "Slow",
+            kind: "local-private",
+            platform: "linux",
+            status: "online",
+            tags: [],
+            baseUrl: "http://127.0.0.1:4999",
+          }],
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async (node) => {
+      exchangedBaseUrls.push(node.baseUrl);
+      return "dsh_sid=local";
+    },
+    reconnectTimeoutMs: 25,
+  });
+
+  try {
+    const connected = await adapter.call("local-private", "workspaces:browseDir", {
+      nodeId: "local-private",
+      path: "/srv/repo",
+    });
+    assert.equal(connected.ok, true);
+    // Snapshot temporarily loses baseUrl during a local server restart.
+    nodes = [
+      {
+        id: "local-private",
+        name: "Local",
+        kind: "local-private",
+        platform: "linux",
+        status: "error",
+        tags: [],
+      },
+    ];
+    assert.equal(await capturedConfig?.refreshCookie?.(), "dsh_sid=local");
+    assert.equal(exchangedBaseUrls[0], "http://127.0.0.1:4310");
+
+    const offline = await adapter.refreshNode("local-private");
+    assert.equal(offline.ok, false);
+    assert.equal(offline.code, "NODE_OFFLINE");
+
+    nodes = SAMPLE_NODES;
+    const timedOut = await adapter.refreshNode("slow-node");
+    assert.equal(timedOut.ok, false);
+    assert.equal(timedOut.code, "RECONNECT_FAILED");
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("refreshNode forces a Hub node connection even when the last poll marked it offline", async () => {
+  const fakePool = createFakePool((cfg) => createFakeHandle(cfg.nodeId));
+  const nodes: readonly DesktopNodeItem[] = [
+    {
+      id: "hub:reviving",
+      name: "Reviving",
+      kind: "hub",
+      platform: "linux",
+      status: "offline",
+      tags: [],
+      baseUrl: "http://hub.example.com/nodes/reviving",
+    },
+  ];
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => nodes,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    reconnectTimeoutMs: 100,
+  });
+  try {
+    assert.deepEqual(
+      await adapter.refreshNode("hub:reviving"),
+      { ok: true, data: { nodeId: "hub:reviving", state: "connected" } },
+    );
+  } finally {
+    await adapter.dispose();
+  }
 });
 
 test("workspace:diff supports summaryOnly (1 RTT in turn mode), single-file fileIndex/path fetch, and working-tree query forwarding", async () => {

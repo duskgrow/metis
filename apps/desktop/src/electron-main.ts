@@ -4,13 +4,21 @@ import { fileURLToPath } from 'node:url'
 import { AuthorizedDeviceStore, type NodeDescriptor } from '@metis/protocol'
 import { METIS_VERSION } from '@metis/server/dist/version.generated.js'
 import { MetisClientCore } from '@metis/client-core'
-import { DesktopConfigStore, resolveMetisHome, type DesktopConfig } from './config-store.js'
+import {
+  DesktopConfigStore,
+  preserveDirectNodeSshMetadata,
+  resolveMetisHome,
+  type DesktopConfig,
+  type DesktopDirectNodeConfig,
+} from './config-store.js'
 import { PrivateLocalServerManager } from './local-server.js'
 import {
   SystemSshRunner,
   connectSshNode,
+  recoverSshConnectionFromBookmark,
   sshDirectNodeId,
   validateSshConnection,
+  type SshConnectionOptions,
   type SshNodeConnection,
 } from './ssh-node.js'
 import {
@@ -18,7 +26,7 @@ import {
   type DesktopNodeItem,
   type DesktopSnapshot,
 } from './coordinator.js'
-import type { DesktopConfigPatch } from './ipc-contract.js'
+import type { DesktopConfigPatch, IpcResult } from './ipc-contract.js'
 import { toConfigStorePatch, type NativeIpcMain } from './native-ipc.js'
 import {
   launchNativeDesktopWindow,
@@ -105,12 +113,48 @@ export async function runDesktopApp(): Promise<void> {
   let nativeSession: NativeWindowSession | undefined
   let hubClient: MetisClientCore | undefined
   const sshConnections = new Map<string, SshNodeConnection>()
+  const sshPending = new Map<string, Promise<SshNodeConnection>>()
+  const sshRestartTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const sshRestartAttempts = new Map<string, number>()
+  const sshTokens = new Map<string, number>()
   const sshErrors = new Map<string, string>(
     config.directNodes
       .filter((node) => node.id.startsWith('ssh-'))
-      .map((node) => [node.id, 'SSH session is not running; reconnect from Settings → Nodes']),
+      .map((node) => [node.id, 'SSH session is not running; connecting or click reconnect']),
   )
   let quitting = false
+  let localRestartTimer: ReturnType<typeof setTimeout> | undefined
+  let localRestartAttempt = 0
+  const MAX_LOCAL_RESTART_ATTEMPTS = 10
+  const MAX_SSH_RESTART_ATTEMPTS = 10
+
+  const clearLocalRestart = (): void => {
+    if (localRestartTimer !== undefined) {
+      clearTimeout(localRestartTimer)
+      localRestartTimer = undefined
+    }
+  }
+
+  const scheduleLocalServerRestart = (reason: string): void => {
+    if (quitting || !config.enableLocalPrivate || localRestartTimer !== undefined) return
+    if (localRestartAttempt >= MAX_LOCAL_RESTART_ATTEMPTS) {
+      console.error(`[metis-desktop] local server restart limit reached: ${reason}`)
+      return
+    }
+    const delayMs = Math.min(10_000, 500 * 2 ** localRestartAttempt)
+    localRestartAttempt += 1
+    console.warn(
+      `[metis-desktop] local server exited (${reason}); restarting in ${String(delayMs)}ms `
+      + `(attempt ${String(localRestartAttempt)}/${String(MAX_LOCAL_RESTART_ATTEMPTS)})`,
+    )
+    localRestartTimer = setTimeout(() => {
+      localRestartTimer = undefined
+      if (quitting || !config.enableLocalPrivate) return
+      const phase = localServer.getState().phase
+      if (phase === 'starting' || phase === 'ready') return
+      void localServer.start()
+    }, delayMs)
+  }
 
   const uiMode = resolveDesktopUiMode(process.env)
   console.log('[metis-desktop] ui mode:', uiMode)
@@ -141,6 +185,150 @@ export async function runDesktopApp(): Promise<void> {
     nativeSession?.pushSnapshot()
   }
 
+  const clearSshRestart = (bookmarkId: string): void => {
+    const timer = sshRestartTimers.get(bookmarkId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      sshRestartTimers.delete(bookmarkId)
+    }
+  }
+
+  const nextSshToken = (bookmarkId: string): number => {
+    const token = (sshTokens.get(bookmarkId) ?? 0) + 1
+    sshTokens.set(bookmarkId, token)
+    return token
+  }
+
+  const resolveSshRequest = (
+    bookmarkId: string,
+  ): { readonly request: SshConnectionOptions; readonly node: DesktopDirectNodeConfig } | undefined => {
+    const node = config.directNodes.find((item) => item.id === bookmarkId)
+    if (!node) return undefined
+    if (node.ssh) {
+      try {
+        return { request: validateSshConnection(node.ssh), node }
+      } catch {
+        return undefined
+      }
+    }
+    const recovered = recoverSshConnectionFromBookmark(node)
+    return recovered ? { request: recovered, node } : undefined
+  }
+
+  const scheduleSshReconnect = (bookmarkId: string, reason: string): void => {
+    if (quitting || sshRestartTimers.has(bookmarkId)) return
+    const resolved = resolveSshRequest(bookmarkId)
+    if (!resolved) return
+    const attempts = sshRestartAttempts.get(bookmarkId) ?? 0
+    if (attempts >= MAX_SSH_RESTART_ATTEMPTS) {
+      console.error(`[metis-desktop] SSH reconnect limit reached for ${bookmarkId}: ${reason}`)
+      return
+    }
+    const delayMs = Math.min(10_000, 500 * 2 ** attempts)
+    sshRestartAttempts.set(bookmarkId, attempts + 1)
+    console.warn(
+      `[metis-desktop] SSH node ${bookmarkId} disconnected (${reason}); reconnecting in ${String(delayMs)}ms `
+      + `(attempt ${String(attempts + 1)}/${String(MAX_SSH_RESTART_ATTEMPTS)})`,
+    )
+    const timer = setTimeout(() => {
+      sshRestartTimers.delete(bookmarkId)
+      if (quitting) return
+      const current = resolveSshRequest(bookmarkId)
+      if (!current) return
+      void ensureSshConnected(bookmarkId, current.request, current.node.name, {
+        activate: false,
+        force: false,
+      }).catch(() => { /* reconnect failure is recorded and rescheduled */ })
+    }, delayMs)
+    sshRestartTimers.set(bookmarkId, timer)
+  }
+
+  const ensureSshConnected = async (
+    bookmarkId: string,
+    rawRequest: SshConnectionOptions,
+    name: string,
+    options: { readonly activate: boolean; readonly force: boolean },
+  ): Promise<SshNodeConnection> => {
+    const request = validateSshConnection(rawRequest)
+    if (!options.force) {
+      const pending = sshPending.get(bookmarkId)
+      if (pending) return pending
+    }
+    clearSshRestart(bookmarkId)
+    if (options.force) sshRestartAttempts.delete(bookmarkId)
+    const token = nextSshToken(bookmarkId)
+    const promise = (async (): Promise<SshNodeConnection> => {
+      if (options.force) {
+        const existing = sshConnections.get(bookmarkId)
+        if (existing) {
+          sshConnections.delete(bookmarkId)
+          existing.close()
+        }
+      }
+      try {
+        const connection = await connectSshNode({
+          runner: new SystemSshRunner(request),
+          device: {
+            deviceId: config.deviceId,
+            deviceLabel: config.deviceLabel,
+            publicKeyPem: config.publicKeyPem,
+          },
+          releaseBaseUrl: process.env.METIS_RELEASE_BASE_URL || undefined,
+          releaseVersion: METIS_VERSION,
+        })
+        if (quitting || sshTokens.get(bookmarkId) !== token) {
+          connection.close()
+          throw new Error('SSH connection superseded')
+        }
+        sshRestartAttempts.delete(bookmarkId)
+        sshErrors.delete(bookmarkId)
+        const directNodes = [
+          ...config.directNodes.filter((node) => node.id !== bookmarkId),
+          { id: bookmarkId, name, url: connection.endpoint, ssh: request },
+        ]
+        try {
+          config = configStore.update({
+            directNodes,
+            ...(options.activate ? { lastActiveNodeId: `direct:${bookmarkId}` } : {}),
+          })
+        } catch (error) {
+          connection.close()
+          throw error
+        }
+        if (options.activate) activeNodeId = `direct:${bookmarkId}`
+        sshConnections.set(bookmarkId, connection)
+        void connection.exited.then((exit) => {
+          if (sshConnections.get(bookmarkId) !== connection) return
+          sshConnections.delete(bookmarkId)
+          if (!quitting) {
+            const reason = exit.error ?? `SSH session exited (code=${String(exit.code)})`
+            sshErrors.set(bookmarkId, reason)
+            pushSnapshot()
+            scheduleSshReconnect(bookmarkId, reason)
+          }
+        })
+        pushSnapshot()
+        return connection
+      } catch (error) {
+        if (sshTokens.get(bookmarkId) === token) {
+          const message = error instanceof Error ? error.message : String(error)
+          sshErrors.set(bookmarkId, message)
+          pushSnapshot()
+          if (config.directNodes.some((node) => node.id === bookmarkId)) {
+            scheduleSshReconnect(bookmarkId, message)
+          }
+        }
+        throw error
+      }
+    })()
+    sshPending.set(bookmarkId, promise)
+    try {
+      return await promise
+    } finally {
+      if (sshPending.get(bookmarkId) === promise) sshPending.delete(bookmarkId)
+    }
+  }
+
   const connectSsh = async (rawRequest: {
     readonly host: string
     readonly user?: string
@@ -149,49 +337,17 @@ export async function runDesktopApp(): Promise<void> {
   }) => {
     const request = validateSshConnection(rawRequest)
     const bookmarkId = sshDirectNodeId(request)
-    sshConnections.get(bookmarkId)?.close()
-    sshConnections.delete(bookmarkId)
-    sshErrors.delete(bookmarkId)
-    try {
-      const connection = await connectSshNode({
-        runner: new SystemSshRunner(request),
-        device: {
-          deviceId: config.deviceId,
-          deviceLabel: config.deviceLabel,
-          publicKeyPem: config.publicKeyPem,
-        },
-        releaseBaseUrl: process.env.METIS_RELEASE_BASE_URL || undefined,
-        releaseVersion: METIS_VERSION,
-      })
-      const name = `SSH ${request.user ? `${request.user}@` : ''}${request.host}`
-      const directNodes = [
-        ...config.directNodes.filter((node) => node.id !== bookmarkId),
-        { id: bookmarkId, name, url: connection.endpoint },
-      ]
-      config = configStore.update({ directNodes, lastActiveNodeId: `direct:${bookmarkId}` })
-      activeNodeId = `direct:${bookmarkId}`
-      sshConnections.set(bookmarkId, connection)
-      void connection.exited.then((exit) => {
-        if (sshConnections.get(bookmarkId) !== connection) return
-        sshConnections.delete(bookmarkId)
-        if (!quitting) {
-          sshErrors.set(bookmarkId, exit.error ?? `SSH session exited (code=${String(exit.code)})`)
-          pushSnapshot()
-        }
-      })
-      pushSnapshot()
-      return {
-        nodeId: connection.nodeId,
-        action: connection.action,
-        endpoint: connection.endpoint,
-        config,
-        snapshot: getSnapshot(),
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      sshErrors.set(bookmarkId, message)
-      pushSnapshot()
-      throw error
+    const name = `SSH ${request.user ? `${request.user}@` : ''}${request.host}`
+    const connection = await ensureSshConnected(bookmarkId, request, name, {
+      activate: true,
+      force: true,
+    })
+    return {
+      nodeId: connection.nodeId,
+      action: connection.action,
+      endpoint: connection.endpoint,
+      config,
+      snapshot: getSnapshot(),
     }
   }
 
@@ -221,6 +377,52 @@ export async function runDesktopApp(): Promise<void> {
     pushSnapshot()
   }
 
+  const prepareNodeReconnect = async (nodeId: string): Promise<IpcResult<unknown>> => {
+    if (nodeId.startsWith('direct:ssh-')) {
+      const bookmarkId = nodeId.slice('direct:'.length)
+      const resolved = resolveSshRequest(bookmarkId)
+      if (!resolved) {
+        return {
+          ok: false,
+          error: 'SSH connection details are unavailable for this bookmark; reconnect it from Settings → Nodes',
+          code: 'SSH_CONNECTION_UNAVAILABLE',
+        }
+      }
+      try {
+        await ensureSshConnected(bookmarkId, resolved.request, resolved.node.name, {
+          activate: false,
+          force: true,
+        })
+        return { ok: true, data: undefined }
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+          code: 'SSH_RECONNECT_FAILED',
+        }
+      }
+    }
+    if (nodeId === 'local-private') {
+      if (!config.enableLocalPrivate) {
+        return { ok: false, error: 'Local private server is disabled', code: 'LOCAL_DISABLED' }
+      }
+      if (localServer.getState().phase !== 'ready') {
+        clearLocalRestart()
+        localRestartAttempt = 0
+        const started = await localServer.start()
+        if (started.phase !== 'ready') {
+          return {
+            ok: false,
+            error: started.error ?? 'Local server failed to start',
+            code: 'LOCAL_START_FAILED',
+          }
+        }
+      }
+    }
+    await refreshHubNodes()
+    return { ok: true, data: undefined }
+  }
+
   await app.whenReady()
   console.log('[metis-desktop] app.whenReady() settled, launching native BrowserWindow...')
 
@@ -235,24 +437,53 @@ export async function runDesktopApp(): Promise<void> {
     getSnapshot,
     getHubClient: () => hubClient,
     refreshNodes: refreshHubNodes,
+    prepareNodeReconnect,
     connectSshNode: connectSsh,
     onConfigUpdated: async (patch: DesktopConfigPatch) => {
-      config = configStore.update(toConfigStorePatch(patch))
+      let storePatch = toConfigStorePatch(patch)
+      if ('directNodes' in patch && storePatch.directNodes !== undefined) {
+        storePatch = {
+          ...storePatch,
+          directNodes: preserveDirectNodeSshMetadata(
+            config.directNodes,
+            storePatch.directNodes,
+          ),
+        }
+      }
+      config = configStore.update(storePatch)
       if ('lastActiveNodeId' in patch) {
         activeNodeId = config.lastActiveNodeId
       }
       if ('directNodes' in patch) {
         const retained = new Set((patch.directNodes ?? []).map((node) => node.id))
-        for (const [id, connection] of sshConnections) {
+        for (const id of new Set([...sshConnections.keys(), ...sshPending.keys()])) {
           if (retained.has(id)) continue
-          connection.close()
+          nextSshToken(id)
+          clearSshRestart(id)
+          sshRestartAttempts.delete(id)
+          const connection = sshConnections.get(id)
           sshConnections.delete(id)
+          connection?.close()
+          sshErrors.delete(id)
+        }
+        for (const id of [...sshRestartTimers.keys()]) {
+          if (retained.has(id)) continue
+          clearSshRestart(id)
+          sshRestartAttempts.delete(id)
+          sshErrors.delete(id)
+        }
+        for (const id of [...sshErrors.keys()]) {
+          if (retained.has(id)) continue
           sshErrors.delete(id)
         }
       }
       if (config.enableLocalPrivate && localServer.getState().phase === 'stopped') {
+        clearLocalRestart()
+        localRestartAttempt = 0
         void localServer.start()
       } else if (!config.enableLocalPrivate && localServer.getState().phase !== 'stopped') {
+        clearLocalRestart()
+        localRestartAttempt = 0
         localServer.stop()
       }
       const needsNodeRefresh =
@@ -275,7 +506,11 @@ export async function runDesktopApp(): Promise<void> {
   })
   localServer.on('state', (state) => {
     console.log('[metis-desktop] local server state:', state.phase, state.originUrl ?? state.error ?? '')
+    if (state.phase === 'ready') localRestartAttempt = 0
     pushSnapshot()
+    if (state.phase === 'error' && !quitting) {
+      scheduleLocalServerRestart(state.error ?? 'local server exited')
+    }
   })
 
   if (config.enableLocalPrivate) {
@@ -283,6 +518,15 @@ export async function runDesktopApp(): Promise<void> {
   }
   if (config.hubUrl) {
     void refreshHubNodes()
+  }
+  for (const node of config.directNodes) {
+    if (!node.id.startsWith('ssh-')) continue
+    const resolved = resolveSshRequest(node.id)
+    if (!resolved) continue
+    void ensureSshConnected(node.id, resolved.request, resolved.node.name, {
+      activate: false,
+      force: false,
+    }).catch(() => { /* startup failure is recorded and retried with backoff */ })
   }
 
   const pollTimer = setInterval(() => {
@@ -294,8 +538,12 @@ export async function runDesktopApp(): Promise<void> {
   app.on('before-quit', () => {
     quitting = true
     clearInterval(pollTimer)
+    clearLocalRestart()
     nativeSession?.dispose()
     localServer.stop()
+    for (const id of [...sshRestartTimers.keys()]) clearSshRestart(id)
+    sshPending.clear()
+    for (const id of [...sshTokens.keys()]) nextSshToken(id)
     for (const connection of sshConnections.values()) connection.close()
     sshConnections.clear()
   })

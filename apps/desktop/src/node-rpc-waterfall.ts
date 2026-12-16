@@ -157,6 +157,21 @@ export class NodeWaterfallRegistry {
     this.emit = emit;
     this.now = now;
     this.nextId = nextId;
+    this.registerListeners(handle);
+  }
+
+  private disposeListeners(): void {
+    for (const unsub of this.unsubs) {
+      try {
+        unsub();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.unsubs.length = 0;
+  }
+
+  private registerListeners(handle: MetisNodeHandle): void {
     try {
       this.unsubs.push(
         handle.onWaterfall("approval/request", (payload, meta) =>
@@ -171,6 +186,32 @@ export class NodeWaterfallRegistry {
     } catch {
       /* remote event bus unavailable on degraded handles */
     }
+  }
+
+  /** Move waterfall registrations to a replacement node connection handle. */
+  rebind(handle: MetisNodeHandle): void {
+    this.cancelPending(true);
+    this.disposeListeners();
+    this.registerListeners(handle);
+  }
+
+  private cancelPending(emitResolved: boolean): void {
+    for (const [callId, entry] of this.pendingApprovals) {
+      entry.cleanup();
+      entry.resolve("cancelled");
+      if (emitResolved) {
+        this.emitApprovalResolved(callId, entry.sessionId, "cancelled");
+      }
+    }
+    this.pendingApprovals.clear();
+    for (const [callId, entry] of this.pendingQuestions) {
+      entry.cleanup();
+      entry.resolve(undefined);
+      if (emitResolved) {
+        this.emitQuestionResolved(callId, entry.sessionId, "cancelled");
+      }
+    }
+    this.pendingQuestions.clear();
   }
 
   private emitApprovalResolved(
@@ -364,23 +405,7 @@ export class NodeWaterfallRegistry {
   }
 
   dispose(): void {
-    for (const unsub of this.unsubs) {
-      try {
-        unsub();
-      } catch {
-        /* ignore */
-      }
-    }
-    this.unsubs.length = 0;
-    for (const [, entry] of this.pendingApprovals) {
-      entry.cleanup();
-      entry.resolve("cancelled");
-    }
-    this.pendingApprovals.clear();
-    for (const [, entry] of this.pendingQuestions) {
-      entry.cleanup();
-      entry.resolve(undefined);
-    }
-    this.pendingQuestions.clear();
+    this.disposeListeners();
+    this.cancelPending(false);
   }
 }

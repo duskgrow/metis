@@ -489,6 +489,7 @@ export interface ElectronActionDeps {
   ) => void;
   readonly hydrateAndSync: (nodeId: string) => Promise<void>;
   readonly refreshLiveState: () => Promise<void>;
+  readonly followActive?: (nodeId: string, sessionId: string) => Promise<void>;
   readonly acpPoller?: AcpSessionPoller;
   readonly archiveSession?: (
     sessionId: string,
@@ -557,6 +558,7 @@ export function createElectronExtraActions(
     applyCoordinator,
     hydrateAndSync,
     refreshLiveState,
+    followActive,
     acpPoller,
     archiveSession,
     createSession,
@@ -2089,10 +2091,35 @@ export function createElectronExtraActions(
       return normalizeWorkspaceFileText(res.data);
     },
     async reconnectHost(hostId) {
-      const res = await safeInvoke(() => api.nodes?.refresh());
-      if (res?.ok && res.data) applyCoordinator(res.data, false);
-      if (api.reloadNode) await api.reloadNode(hostId).catch(() => undefined);
+      state.lastError = null;
+      emit();
+      const res = await safeInvoke(() =>
+        api.nodes?.reconnect
+          ? api.nodes.reconnect(hostId)
+          : api.nodes?.refresh(),
+      );
+      if (!res?.ok) {
+        recordError(res, "重连节点失败");
+        return;
+      }
+      if (res.data) applyCoordinator(res.data, false);
+      const host = state.hosts.find((h) => h.id === hostId);
+      if (!host || host.status !== "online") {
+        recordError(undefined, "重连节点失败");
+        return;
+      }
       await hydrateAndSync(hostId);
+      const active = state.activeSessionId
+        ? state.sessions.find((s) => s.id === state.activeSessionId)
+        : undefined;
+      if (
+        active &&
+        active.hostId === hostId &&
+        !active.archived &&
+        followActive
+      ) {
+        await followActive(hostId, active.id);
+      }
     },
     async copyPublicKey() {
       if (api.copyPublicKey) {

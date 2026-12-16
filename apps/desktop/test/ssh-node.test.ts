@@ -5,6 +5,7 @@ import {
   checksumForAsset,
   connectSshNode,
   probeSshNode,
+  recoverSshConnectionFromBookmark,
   releaseTagForVersion,
   resolveReleaseLocation,
   sshDirectNodeId,
@@ -462,5 +463,33 @@ test("SSH bookmark ids are stable per destination and reject unsafe device paths
         device: { ...DEVICE, deviceId: "../other" },
       }),
     /deviceId/u,
+  );
+});
+
+test("recoverSshConnectionFromBookmark reconstructs legacy SSH bookmark defaults and custom ports", () => {
+  assert.deepEqual(
+    recoverSshConnectionFromBookmark({
+      id: sshDirectNodeId({ host: "box.lan", user: "me" }),
+      name: "SSH me@box.lan",
+    }),
+    { host: "box.lan", user: "me" },
+  );
+  assert.deepEqual(
+    recoverSshConnectionFromBookmark({
+      id: sshDirectNodeId({ host: "box.lan", user: "me", port: 2222 }),
+      name: "SSH me@box.lan",
+    }),
+    { host: "box.lan", user: "me", port: 2222 },
+  );
+  assert.equal(
+    recoverSshConnectionFromBookmark({
+      id: "ssh-0000000000000000",
+      name: "SSH me@box.lan",
+    }),
+    undefined,
+  );
+  assert.equal(
+    recoverSshConnectionFromBookmark({ id: "direct-1", name: "SSH box" }),
+    undefined,
   );
 });

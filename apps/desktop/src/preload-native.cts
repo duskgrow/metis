@@ -27,6 +27,7 @@ interface ElectronPreloadModule {
 const CHANNELS: MetisIpcChannels = {
     workbenchSnapshot: "metis:workbench:snapshot",
     nodesRefresh: "metis:nodes:refresh",
+    nodesReconnect: "metis:nodes:reconnect",
     sshNodeConnect: "metis:ssh-node:connect",
     configGet: "metis:config:get",
     configUpdate: "metis:config:update",
@@ -171,7 +172,10 @@ function call<T = unknown>(
 const api: MetisDesktopBridge = {
     platform: desktopPlatform,
     workbench: { snapshot: () => call(CHANNELS.workbenchSnapshot) },
-    nodes: { refresh: () => call(CHANNELS.nodesRefresh) },
+    nodes: {
+        refresh: () => call(CHANNELS.nodesRefresh),
+        reconnect: (nodeId) => call(CHANNELS.nodesReconnect, { nodeId }),
+    },
     ssh: { connect: (req) => call(CHANNELS.sshNodeConnect, req) },
     config: {
         get: () => call(CHANNELS.configGet),

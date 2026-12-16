@@ -19,6 +19,7 @@ export interface NativeIpcMain {
 
 export interface NativeNodeRpcAdapter {
   call<T = unknown>(nodeId: string, method: string, params: unknown): Promise<IpcResult<T>>
+  refreshNode?: (nodeId: string) => Promise<IpcResult<unknown>>
 }
 
 export interface NativeIpcDeps {
@@ -26,6 +27,7 @@ export interface NativeIpcDeps {
   readonly configStore: DesktopConfigStore
   readonly getSnapshot: () => DesktopSnapshot
   readonly refreshNodes: () => Promise<void>
+  readonly prepareNodeReconnect?: (nodeId: string) => Promise<IpcResult<unknown>>
   readonly connectSshNode?: (request: SshNodeConnectRequest) => Promise<Omit<SshNodeConnectResult, 'config' | 'snapshot'> & {
     readonly config: DesktopConfig
     readonly snapshot: DesktopSnapshot
@@ -53,6 +55,7 @@ export interface NativeIpcHandle {
 
 const NON_RPC_CHANNELS = new Set<string>([
   METIS_IPC_CHANNELS.workbenchSnapshot, METIS_IPC_CHANNELS.nodesRefresh,
+  METIS_IPC_CHANNELS.nodesReconnect,
   METIS_IPC_CHANNELS.sshNodeConnect,
   METIS_IPC_CHANNELS.configGet, METIS_IPC_CHANNELS.configUpdate,
   METIS_IPC_CHANNELS.viewGetZoom, METIS_IPC_CHANNELS.viewSetZoom,
@@ -170,6 +173,25 @@ export function registerNativeIpc(deps: NativeIpcDeps): NativeIpcHandle {
 
   bind(METIS_IPC_CHANNELS.workbenchSnapshot, () => ({ ok: true, data: toPublicDesktopSnapshot(deps.getSnapshot()) }))
   bind(METIS_IPC_CHANNELS.nodesRefresh, async () => { await deps.refreshNodes(); return { ok: true, data: toPublicDesktopSnapshot(deps.getSnapshot()) } })
+  bind(METIS_IPC_CHANNELS.nodesReconnect, async (payload) => {
+    const nodeId = extractNodeId(payload)
+    if (!nodeId) return INVALID_REQ
+    if (deps.prepareNodeReconnect) {
+      const prepared = await deps.prepareNodeReconnect(nodeId)
+      if (!prepared.ok) return prepared
+    } else {
+      await deps.refreshNodes()
+    }
+    if (!deps.nodeRpc) return { ok: false, error: 'not_connected', code: 'NOT_CONNECTED' }
+    if (deps.nodeRpc.refreshNode) {
+      const refreshed = await deps.nodeRpc.refreshNode(nodeId)
+      if (!refreshed.ok) return refreshed
+      // A reconnect can wait for a reconnecting Hub node tunnel to come back;
+      // refresh the coordinator snapshot so the renderer immediately sees it online.
+      await deps.refreshNodes()
+    }
+    return { ok: true, data: toPublicDesktopSnapshot(deps.getSnapshot()) }
+  })
   bind(METIS_IPC_CHANNELS.sshNodeConnect, async (payload) => {
     if (!deps.connectSshNode) return { ok: false, error: 'ssh_unavailable', code: 'UNAVAILABLE' }
     const request = sanitizeSshNodeConnectRequest(payload)

@@ -12,6 +12,7 @@ import {
   DesktopConfigStore,
   buildDesktopNodeList,
   generateDesktopDeviceId,
+  preserveDirectNodeSshMetadata,
   parseSetCookieHeader,
   prepareNodeNavigation,
   resolveLocalServerExecutable,
@@ -46,6 +47,28 @@ test('DesktopConfigStore generates persistent Ed25519 identity and preserves upd
     assert.equal(reloaded.defaultDensity, 'detailed')
     assert.deepEqual(reloaded.hiddenNodeIds, ['hub:a', 'direct:b'])
     assert.deepEqual(reloaded.effortByModel, { 'deepseek/r1': 'high' })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('DesktopConfigStore persists SSH bookmark metadata and preserves it across direct-node edits', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'metis-desktop-ssh-'))
+  try {
+    const store = new DesktopConfigStore(join(dir, 'desktop-config.json'))
+    store.loadOrInit()
+    const ssh = { host: 'box.lan', user: 'me', port: 2222, identityFile: '/keys/id' }
+    const saved = store.update({
+      directNodes: [{ id: 'ssh-abc', name: 'SSH me@box.lan', url: 'http://127.0.0.1:4000', ssh }],
+    })
+    assert.deepEqual(saved.directNodes[0]?.ssh, ssh)
+    assert.deepEqual(store.loadOrInit().directNodes[0]?.ssh, ssh)
+    const merged = preserveDirectNodeSshMetadata(saved.directNodes, [
+      { id: 'ssh-abc', name: 'SSH me@box.lan', url: 'http://127.0.0.1:4100' },
+      { id: 'direct-1', name: 'Lab', url: 'http://10.0.0.5:4781' },
+    ])
+    assert.deepEqual(merged[0]?.ssh, ssh)
+    assert.equal(merged[1]?.ssh, undefined)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

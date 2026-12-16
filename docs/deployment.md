@@ -237,7 +237,7 @@ Desktop 按以下顺序探测，规则由 [ADR 0010](decisions/0010-node-lifecyc
 
 3. 在同一个 SSH 会话中建立 `ssh -L 127.0.0.1:<local-port>:127.0.0.1:<remote-port>`，本地同样使用随机回环端口。
 
-新自举的 Server 在带强制 PTY 的 SSH 会话前台运行；持有会话关闭时发送 `SIGHUP`，触发优雅退出与 presence 清理。Desktop 退出或移除对应书签会关闭自己持有的 SSH 会话。SSH 书签会保留，但 Desktop 重启后不会自动恢复会话，必须在 SSH 节点设置中显式重新连接。
+新自举的 Server 在带强制 PTY 的 SSH 会话前台运行；持有会话关闭时发送 `SIGHUP`，触发优雅退出与 presence 清理。Desktop 退出或移除对应书签会关闭自己持有的 SSH 会话。SSH 书签会持久化 host / user / port / identity file（旧书签会按 `SSH [user@]host` 名称与稳定 id 尽量恢复），Desktop 重启后自动重建 SSH 会话；会话意外断开时按退避自动重连，节点列表中的“重连”也会强制重建该 SSH 转发。
 
 v1 仅提供 Desktop 能力，不注册 Hub、不提供 Mobile 入口；远程目标不包含 Windows。
 

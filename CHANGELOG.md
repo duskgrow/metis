@@ -23,3 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - 移除节点周期心跳端点、`upstreamUrl` / `METIS_UPSTREAM_URL` 及 Hub 回拨拨号分支；配套 SSRF / upstream URL 校验守卫随回拨攻击面一并删除。Hub 的 Ed25519 门禁、Cookie 过滤与按节点路径隔离保持不变。
+
+### Fixed
+
+- 修复 Desktop 在 Server 或本机 Desktop 重启后不自动恢复连接的问题：节点重连时重新交换会话 Cookie，恢复活动会话 follow、终端 attach 与保留态流；本机私有 Server 异常退出后按退避自动重启，启动过程幂等且不会因重复启动/停止产生陈旧错误状态，并剥离宿主泄露的 Hub/节点环境变量；SSH 书签持久化连接参数，Desktop 重启后自动恢复 SSH 会话并按退避重连，节点“重连”可真正重建 SSH 转发；节点“重连”按钮通过 IPC 真正重建该节点连接（包括 Hub 列表暂时离线时主动重试）、等待就绪并重新拉取会话数据，失败时给出错误提示。

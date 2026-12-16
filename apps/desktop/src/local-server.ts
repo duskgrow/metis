@@ -95,6 +95,9 @@ export function parseLocalServerReadinessLine(
 export class PrivateLocalServerManager extends EventEmitter {
   private child: ChildProcess | undefined;
   private state: LocalServerState = { phase: "stopped" };
+  private pendingStart: Promise<LocalServerState> | undefined;
+  private pendingFinish: ((next: LocalServerState) => void) | undefined;
+  private generation = 0;
   private readonly options: ManagedLocalNodeOptions;
   private readonly recentLogs: string[] = [];
 
@@ -123,6 +126,7 @@ export class PrivateLocalServerManager extends EventEmitter {
 
   async start(): Promise<LocalServerState> {
     if (this.state.phase === "ready" && this.child) return this.state;
+    if (this.pendingStart) return this.pendingStart;
     if (this.child) this.stop();
 
     const host = this.options.host ?? "127.0.0.1";
@@ -156,7 +160,8 @@ export class PrivateLocalServerManager extends EventEmitter {
     if (this.options.dshInstallDir)
       cliArgs.push("--dsh-dir", this.options.dshInstallDir);
 
-    this.setState({ phase: "starting" });
+    this.generation += 1;
+    const generation = this.generation;
     const defaultWorkspaceDir = resolveMetisDefaultWorkspaceDir(metisHome);
     mkdirSync(defaultWorkspaceDir, { recursive: true });
     const isolatedEnv = buildIsolatedRuntimeEnv({
@@ -171,6 +176,29 @@ export class PrivateLocalServerManager extends EventEmitter {
         ? { METIS_AUTHORIZED_DEVICES_FILE: this.options.authorizedDevicesFile }
         : {}),
     };
+    // A managed private server is window-local; never inherit a host/service
+    // Hub or node configuration from the launching shell.
+    for (const key of [
+      "METIS_HUB_URL",
+      "METIS_HUB_TOKEN",
+      "METIS_HUB_HOST",
+      "METIS_HUB_PORT",
+      "METIS_HUB_DISABLE_AUTH",
+      "METIS_NODE_ID",
+      "METIS_NODE_NAME",
+      "METIS_NODE_KIND",
+      "METIS_BIND_HOST",
+      "METIS_BIND_PORT",
+      "METIS_OWNER_DEVICE_ID",
+      "METIS_PUBLIC_URL",
+      "METIS_API_ONLY",
+      "METIS_SERVER_HEADLESS",
+      "METIS_LEGACY_WEB_UI",
+      "METIS_DEVICE_ID",
+      "METIS_VERSION",
+    ]) {
+      delete spawnEnv[key];
+    }
     if (runtime.useElectronRunAsNode) spawnEnv.ELECTRON_RUN_AS_NODE = "1";
     else delete spawnEnv.ELECTRON_RUN_AS_NODE;
 
@@ -181,85 +209,112 @@ export class PrivateLocalServerManager extends EventEmitter {
     });
     this.child = child;
 
-    return new Promise<LocalServerState>((resolve) => {
-      let settled = false;
-      const finish = (next: LocalServerState): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.setState(next);
-        resolve(next);
-      };
-      const timer = setTimeout(() => {
-        if (this.child === child) this.child = undefined;
-        try {
-          child.kill();
-        } catch {
-          /* already exited */
-        }
+    let settled = false;
+    let resolveStart!: (state: LocalServerState) => void;
+    const promise = new Promise<LocalServerState>((resolve) => {
+      resolveStart = resolve;
+    });
+    this.pendingStart = promise;
+
+    const finish = (next: LocalServerState): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (this.pendingStart === promise) this.pendingStart = undefined;
+      if (this.pendingFinish === finish) this.pendingFinish = undefined;
+      if (generation !== this.generation) {
+        resolveStart(this.state);
+        return;
+      }
+      if (this.child === child && next.phase !== "ready") this.child = undefined;
+      this.setState(next);
+      resolveStart(next);
+    };
+    this.pendingFinish = finish;
+
+    const timer = setTimeout(() => {
+      if (generation !== this.generation) return;
+      if (this.child === child) this.child = undefined;
+      try {
+        child.kill();
+      } catch {
+        /* already exited */
+      }
+      finish({
+        phase: "error",
+        error: `Local private server timed out after ${timeoutMs}ms`,
+        pid: child.pid,
+      });
+    }, timeoutMs);
+
+    const inspectLine = (line: string): void => {
+      if (!line) return;
+      this.pushLog(line);
+      if (generation !== this.generation) return;
+      const ready = parseLocalServerReadinessLine(line);
+      if (ready) {
         finish({
-          phase: "error",
-          error: `Local private server timed out after ${timeoutMs}ms`,
+          phase: "ready",
+          ...(ready.authenticatedUrl !== undefined
+            ? { authenticatedUrl: ready.authenticatedUrl }
+            : {}),
+          ...(ready.originUrl !== undefined
+            ? { originUrl: ready.originUrl }
+            : {}),
           pid: child.pid,
         });
-      }, timeoutMs);
+      }
+    };
 
-      const inspectLine = (line: string): void => {
-        if (!line) return;
-        this.pushLog(line);
-        const ready = parseLocalServerReadinessLine(line);
-        if (ready) {
-          finish({
-            phase: "ready",
-            ...(ready.authenticatedUrl !== undefined
-              ? { authenticatedUrl: ready.authenticatedUrl }
-              : {}),
-            ...(ready.originUrl !== undefined
-              ? { originUrl: ready.originUrl }
-              : {}),
-            pid: child.pid,
-          });
-        }
-      };
-
-      const wire = (stream: NodeJS.ReadableStream | null): void => {
-        let buf = "";
-        stream?.setEncoding("utf8");
-        stream?.on("data", (chunk: string) => {
-          buf += chunk;
-          const lines = buf.split(/\r?\n/u);
-          buf = lines.pop() ?? "";
-          for (const line of lines) inspectLine(line);
-        });
-      };
-      wire(child.stdout);
-      wire(child.stderr);
-
-      child.once("error", (error) =>
-        finish({ phase: "error", error: error.message }),
-      );
-      child.once("exit", (code, signal) => {
-        if (this.child === child) this.child = undefined;
-        if (!settled) {
-          const tail = this.recentLogs.slice(-5).join("\n");
-          finish({
-            phase: "error",
-            error: `Local server exited early (code=${String(code)}, signal=${String(signal)})${tail ? `\n${tail}` : ""}`,
-          });
-        } else if (this.state.phase === "ready") {
-          this.setState({
-            phase: "error",
-            error: `Local server exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
-          });
-        }
+    const wire = (stream: NodeJS.ReadableStream | null): void => {
+      let buf = "";
+      stream?.setEncoding("utf8");
+      stream?.on("data", (chunk: string) => {
+        buf += chunk;
+        const lines = buf.split(/\r?\n/u);
+        buf = lines.pop() ?? "";
+        for (const line of lines) inspectLine(line);
       });
+    };
+    wire(child.stdout);
+    wire(child.stderr);
+
+    child.once("error", (error) => {
+      if (this.child === child) this.child = undefined;
+      finish({ phase: "error", error: error.message });
     });
+    child.once("exit", (code, signal) => {
+      if (this.child === child) this.child = undefined;
+      if (generation !== this.generation) {
+        finish(this.state);
+        return;
+      }
+      if (!settled) {
+        const tail = this.recentLogs.slice(-5).join("\n");
+        finish({
+          phase: "error",
+          error: `Local server exited early (code=${String(code)}, signal=${String(signal)})${tail ? `\n${tail}` : ""}`,
+        });
+      } else if (this.state.phase === "ready") {
+        this.setState({
+          phase: "error",
+          error: `Local server exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
+        });
+      }
+    });
+    this.setState({ phase: "starting" });
+    return promise;
   }
 
   stop(): void {
+    this.generation += 1;
     const child = this.child;
+    const finish = this.pendingFinish;
     this.child = undefined;
+    this.pendingStart = undefined;
+    this.pendingFinish = undefined;
     this.setState({ phase: "stopped" });
+    finish?.(this.state);
     if (!child) return;
     try {
       child.kill();

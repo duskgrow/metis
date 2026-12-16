@@ -921,3 +921,36 @@ export function sshDirectNodeId(connection: SshConnectionOptions): string {
     .slice(0, 16);
   return `ssh-${digest}`;
 }
+
+/**
+ * Recover connection parameters for legacy SSH bookmarks that only persisted
+ * id/name/url. Bookmark names use the `SSH [user@]host` format; a non-default
+ * port can be recovered by matching the stable bookmark hash.
+ */
+export function recoverSshConnectionFromBookmark(bookmark: {
+  readonly id: string;
+  readonly name: string;
+}): SshConnectionOptions | undefined {
+  if (!bookmark.id.startsWith("ssh-") || !bookmark.name.startsWith("SSH ")) {
+    return undefined;
+  }
+  const destination = bookmark.name.slice(4).trim();
+  if (!destination) return undefined;
+  const at = destination.lastIndexOf("@");
+  const user = at > 0 ? destination.slice(0, at) : undefined;
+  const host = at > 0 ? destination.slice(at + 1) : destination;
+  try {
+    const base = validateSshConnection({
+      host,
+      ...(user ? { user } : {}),
+    });
+    if (sshDirectNodeId(base) === bookmark.id) return base;
+    for (let port = 1; port <= 65_535; port += 1) {
+      const candidate = validateSshConnection({ ...base, port });
+      if (sshDirectNodeId(candidate) === bookmark.id) return candidate;
+    }
+  } catch {
+    // Invalid legacy destination text.
+  }
+  return undefined;
+}

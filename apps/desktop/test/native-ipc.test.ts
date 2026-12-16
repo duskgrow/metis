@@ -735,3 +735,85 @@ test("launchNativeDesktopWindow configures Windows titleBarOverlay, macOS hidden
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("nodesReconnect prepares the node, resets the RPC handle, and returns a fresh snapshot", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "metis-native-reconnect-"));
+  try {
+    const configStore = new DesktopConfigStore(
+      join(dir, "desktop-config.json"),
+    );
+    const fakeIpc = createFakeIpcMain();
+    const calls: string[] = [];
+    let prepareResult: { ok: true; data: undefined } | { ok: false; error: string; code: string } = {
+      ok: true,
+      data: undefined,
+    };
+    let refreshResult: { ok: true; data: unknown } | { ok: false; error: string; code: string } = {
+      ok: true,
+      data: { nodeId: "local-private", state: "connected" },
+    };
+    const handle = registerNativeIpc({
+      ipcMain: fakeIpc.ipcMain,
+      configStore,
+      getSnapshot: () => makeSnapshot(configStore),
+      refreshNodes: async () => {
+        calls.push("refresh");
+      },
+      prepareNodeReconnect: async (nodeId) => {
+        calls.push(`prepare:${nodeId}`);
+        return prepareResult;
+      },
+      nodeRpc: {
+        call: async () => ({ ok: true, data: {} as never }),
+        refreshNode: async (nodeId) => {
+          calls.push(`refreshNode:${nodeId}`);
+          return refreshResult;
+        },
+      },
+    });
+
+    const okRes = await fakeIpc.invoke<{
+      ok: boolean;
+      data?: DesktopPublicSnapshot;
+    }>(METIS_IPC_CHANNELS.nodesReconnect, { nodeId: "local-private" });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.data?.nodes[0]?.id, "local-private");
+    assert.deepEqual(calls, [
+      "prepare:local-private",
+      "refreshNode:local-private",
+      "refresh",
+    ]);
+
+    calls.length = 0;
+    prepareResult = { ok: false, error: "down", code: "LOCAL_START_FAILED" };
+    assert.deepEqual(
+      await fakeIpc.invoke(METIS_IPC_CHANNELS.nodesReconnect, {
+        nodeId: "local-private",
+      }),
+      { ok: false, error: "down", code: "LOCAL_START_FAILED" },
+    );
+    assert.deepEqual(calls, ["prepare:local-private"]);
+
+    calls.length = 0;
+    prepareResult = { ok: true, data: undefined };
+    refreshResult = { ok: false, error: "timeout", code: "RECONNECT_FAILED" };
+    assert.deepEqual(
+      await fakeIpc.invoke(METIS_IPC_CHANNELS.nodesReconnect, {
+        nodeId: "local-private",
+      }),
+      { ok: false, error: "timeout", code: "RECONNECT_FAILED" },
+    );
+    assert.deepEqual(calls, [
+      "prepare:local-private",
+      "refreshNode:local-private",
+    ]);
+
+    assert.deepEqual(
+      await fakeIpc.invoke(METIS_IPC_CHANNELS.nodesReconnect, { nodeId: " " }),
+      { ok: false, error: "invalid_request", code: "INVALID_REQUEST" },
+    );
+    handle.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -11,10 +11,19 @@ export const MIN_ZOOM_FACTOR = 0.75
 export const MAX_ZOOM_FACTOR = 2.0
 export const DEFAULT_ZOOM_FACTOR = 1.0
 
+export interface DesktopSshNodeConfig {
+  readonly host: string
+  readonly user?: string
+  readonly port?: number
+  readonly identityFile?: string
+}
+
 export interface DesktopDirectNodeConfig {
   readonly id: string
   readonly name: string
   readonly url: string
+  /** Persisted SSH connection parameters so the bookmark can be restored. */
+  readonly ssh?: DesktopSshNodeConfig
 }
 
 export interface DesktopConfig {
@@ -57,6 +66,37 @@ export function sanitizeDensity(value: unknown): DesktopDensity | undefined {
   return value === 'compact' || value === 'standard' || value === 'detailed' ? value : undefined
 }
 
+function sanitizeSshNodeConfig(value: unknown): DesktopSshNodeConfig | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const rec = value as Record<string, unknown>
+  if (typeof rec.host !== 'string') return undefined
+  const host = rec.host.trim()
+  if (!host || host.startsWith('-') || /[\s\0]/u.test(host)) return undefined
+  const user = typeof rec.user === 'string' ? rec.user.trim() : ''
+  if (user && (!/^[A-Za-z0-9._-]+$/u.test(user) || user.startsWith('-'))) return undefined
+  const port = typeof rec.port === 'number' ? rec.port : undefined
+  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65_535)) return undefined
+  const identityFile = typeof rec.identityFile === 'string' ? rec.identityFile.trim() : ''
+  if (identityFile.includes('\0')) return undefined
+  return {
+    host,
+    ...(user ? { user } : {}),
+    ...(port !== undefined ? { port } : {}),
+    ...(identityFile ? { identityFile } : {}),
+  }
+}
+
+export function preserveDirectNodeSshMetadata(
+  existing: readonly DesktopDirectNodeConfig[],
+  incoming: readonly DesktopDirectNodeConfig[],
+): DesktopDirectNodeConfig[] {
+  const existingById = new Map(existing.map((node) => [node.id, node]))
+  return incoming.map((node) => {
+    const previous = existingById.get(node.id)
+    return previous?.ssh ? { ...node, ssh: previous.ssh } : node
+  })
+}
+
 export function sanitizeDirectNodes(value: unknown): DesktopDirectNodeConfig[] | undefined {
   if (!Array.isArray(value)) return undefined
   const out: DesktopDirectNodeConfig[] = []
@@ -67,7 +107,10 @@ export function sanitizeDirectNodes(value: unknown): DesktopDirectNodeConfig[] |
     const id = rec.id.trim()
     const name = rec.name.trim()
     const url = rec.url.trim()
-    if (id && name && url) out.push({ id, name, url })
+    if (id && name && url) {
+      const ssh = sanitizeSshNodeConfig(rec.ssh)
+      out.push({ id, name, url, ...(ssh ? { ssh } : {}) })
+    }
   }
   return out
 }

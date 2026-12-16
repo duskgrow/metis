@@ -94,7 +94,10 @@ type RpcRes<T = unknown> = Promise<ElectronIpcResult<T>>;
 
 export interface ElectronDesktopApi {
   readonly workbench?: { snapshot(): RpcRes<CoordinatorSnapshot> };
-  readonly nodes?: { refresh(): RpcRes<CoordinatorSnapshot> };
+  readonly nodes?: {
+    refresh(): RpcRes<CoordinatorSnapshot>;
+    reconnect?(nodeId: string): RpcRes<CoordinatorSnapshot>;
+  };
   readonly ssh?: {
     connect(req: SshNodeConnectRequest): RpcRes<{
       readonly nodeId: string;
@@ -434,7 +437,6 @@ export interface ElectronDesktopApi {
     listener: (batch: ElectronStreamBatch) => void,
   ) => () => void;
   readonly copyPublicKey?: () => Promise<unknown>;
-  readonly reloadNode?: (nodeId: string) => Promise<unknown>;
 }
 
 export function mapHostStatus(raw: string): HostStatus {

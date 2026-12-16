@@ -53,6 +53,8 @@ flowchart TD
 
 桌面端对每个节点分配独立的视图与存储分区（`persist:metis-node-<nodeId>`），切换机器时保留各自页面状态，避免不同主机的会话状态串扰。
 
+Desktop 为每个节点维护独立的连接与 Cookie 生命周期：Server 或本机 Desktop 重启后，节点连接会自动重新交换会话 Cookie、恢复活动会话 follow 与终端流；本机私有 Server 异常退出后按退避自动重启；手动“重连”会强制重建该节点连接并等待就绪后再重新拉取数据。
+
 ## 单一状态根（`METIS_HOME`）
 
 `METIS_HOME` 是 Metis 在每台主机上的唯一状态根，默认为 `~/.metis`，参见 [ADR 0006](decisions/0006-single-state-root-metis-home.md)。使用不同的 `METIS_HOME` 可以在同一台机器上并行运行完全隔离的开发实例与生产实例。

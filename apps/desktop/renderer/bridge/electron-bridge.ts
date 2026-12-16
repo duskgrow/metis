@@ -287,6 +287,7 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     applyCoordinator,
     hydrateAndSync,
     refreshLiveState,
+    followActive,
     acpPoller,
     createSession: (nodeId, workspaceId, initialDraftGit) =>
       sessionActions.createSession(nodeId, workspaceId, initialDraftGit),

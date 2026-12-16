@@ -8,6 +8,7 @@ import type { DesktopNodeItem, DesktopSnapshot } from "./coordinator.js";
 export const METIS_IPC_CHANNELS = {
   workbenchSnapshot: "metis:workbench:snapshot",
   nodesRefresh: "metis:nodes:refresh",
+  nodesReconnect: "metis:nodes:reconnect",
   sshNodeConnect: "metis:ssh-node:connect",
   configGet: "metis:config:get",
   configUpdate: "metis:config:update",
@@ -555,7 +556,10 @@ export interface AcpSessionDeleteResult {
 export interface MetisDesktopBridge {
   readonly platform: string;
   readonly workbench: { snapshot(): Promise<IpcResult<DesktopPublicSnapshot>> };
-  readonly nodes: { refresh(): Promise<IpcResult<DesktopPublicSnapshot>> };
+  readonly nodes: {
+    refresh(): Promise<IpcResult<DesktopPublicSnapshot>>;
+    reconnect(nodeId: string): Promise<IpcResult<DesktopPublicSnapshot>>;
+  };
   readonly ssh: {
     connect(
       req: SshNodeConnectRequest,
