@@ -1,0 +1,787 @@
+import { open, readdir, realpath, stat } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+
+export const WORKSPACE_FILES_PATH = "/api/metis/workspace-files";
+export const WORKSPACE_FILE_PATH = "/api/metis/workspace-file";
+
+const DEFAULT_MAX_LIST_ENTRIES = 2_000;
+const DEFAULT_MAX_FILE_BYTES = 1024 * 1024; // 1 MiB
+const BINARY_SNIFF_BYTES = 8_192;
+const STAT_CONCURRENCY = 16;
+
+export type WorkspaceFileEntryType = "directory" | "file";
+
+export interface WorkspaceFileListEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly type: WorkspaceFileEntryType;
+  readonly size?: number;
+}
+
+export interface WorkspaceFilesListWireResponse {
+  readonly path: string;
+  readonly entries: readonly WorkspaceFileListEntry[];
+  readonly truncated: boolean;
+}
+
+export interface WorkspaceFileReadWireResponse {
+  readonly path: string;
+  readonly text: string | null;
+  readonly binary: boolean;
+  readonly truncated: boolean;
+  readonly totalLines: number;
+  readonly lines: number;
+  readonly startLine?: number;
+  readonly endLine?: number;
+  readonly eof: boolean;
+  readonly size: number;
+}
+
+export interface ListWorkspaceFilesOptions {
+  readonly maxEntries?: number;
+}
+
+export interface ReadWorkspaceFileOptions {
+  readonly startLine?: number;
+  readonly endLine?: number;
+  readonly maxBytes?: number;
+}
+
+export interface WorkspaceFilesFetchHandlerOptions {
+  readonly maxEntries?: number;
+  readonly maxBytes?: number;
+}
+
+export class WorkspaceFilesError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "WorkspaceFilesError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function getErrnoCode(error: unknown): string | undefined {
+  if (error && typeof error === "object" && "code" in error) {
+    const code = (error as { readonly code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+function normalizePathForCompare(targetPath: string): string {
+  const resolved = resolve(targetPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isSameCanonicalPath(a: string, b: string): boolean {
+  return normalizePathForCompare(a) === normalizePathForCompare(b);
+}
+
+function isPathEqualOrInside(
+  canonicalRoot: string,
+  canonicalTarget: string,
+): boolean {
+  const rootCmp = normalizePathForCompare(canonicalRoot);
+  const targetCmp = normalizePathForCompare(canonicalTarget);
+  if (rootCmp === targetCmp) return true;
+  const rel = relative(rootCmp, targetCmp);
+  if (!rel) return true;
+  if (
+    rel === ".." ||
+    rel.startsWith(`..${sep}`) ||
+    rel.startsWith("../") ||
+    rel.startsWith("..\\") ||
+    isAbsolute(rel)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function resolveCanonicalPath(targetPath: string): Promise<string> {
+  const normalized = resolve(targetPath);
+  try {
+    return await realpath(normalized);
+  } catch {
+    // Walk up to the nearest existing ancestor so symlinked ancestors escaping
+    // the workspace are caught even when the leaf entry does not exist.
+    const missingSegments: string[] = [];
+    let current = normalized;
+    while (true) {
+      const parent = dirname(current);
+      if (parent === current) {
+        return normalized;
+      }
+      missingSegments.push(basename(current));
+      current = parent;
+      try {
+        const realAncestor = await realpath(current);
+        return resolve(realAncestor, ...missingSegments.reverse());
+      } catch {
+        // Keep walking up.
+      }
+    }
+  }
+}
+
+function isAbsoluteOrDrivePath(rawPath: string): boolean {
+  return (
+    isAbsolute(rawPath) ||
+    rawPath.startsWith("/") ||
+    rawPath.startsWith("\\") ||
+    /^[A-Za-z]:/u.test(rawPath)
+  );
+}
+
+function toPosixRelativePath(rootPath: string, targetPath: string): string {
+  const rel = relative(rootPath, targetPath);
+  if (!rel || rel === ".") return "";
+  return rel.split(sep).join("/");
+}
+
+async function validateAndResolveCwd(rawCwd: string): Promise<string> {
+  if (!rawCwd) {
+    throw new WorkspaceFilesError(400, "MISSING_CWD", "missing-cwd");
+  }
+  if (rawCwd.includes("\0") || !isAbsolute(rawCwd)) {
+    throw new WorkspaceFilesError(400, "INVALID_CWD", "invalid-cwd");
+  }
+
+  let info;
+  try {
+    info = await stat(rawCwd);
+  } catch (error) {
+    const code = getErrnoCode(error);
+    if (code === "EACCES" || code === "EPERM") {
+      throw new WorkspaceFilesError(403, "PERMISSION_DENIED", "permission-denied");
+    }
+    throw new WorkspaceFilesError(400, "CWD_NOT_FOUND", "cwd-not-found");
+  }
+
+  if (!info.isDirectory()) {
+    throw new WorkspaceFilesError(400, "CWD_NOT_DIRECTORY", "cwd-not-directory");
+  }
+
+  try {
+    return await realpath(rawCwd);
+  } catch {
+    throw new WorkspaceFilesError(400, "CWD_NOT_FOUND", "cwd-not-found");
+  }
+}
+
+async function resolveContainedTarget(
+  realCwd: string,
+  normalizedRel: string,
+  notFoundCode: "DIR_NOT_FOUND" | "FILE_NOT_FOUND",
+): Promise<{ readonly candidatePath: string; readonly realTarget: string }> {
+  const candidatePath = normalizedRel
+    ? resolve(realCwd, normalizedRel)
+    : realCwd;
+
+  if (!isPathEqualOrInside(realCwd, candidatePath)) {
+    throw new WorkspaceFilesError(
+      403,
+      "PATH_OUTSIDE_WORKSPACE",
+      "path-outside-workspace",
+    );
+  }
+
+  try {
+    const realTarget = await realpath(candidatePath);
+    if (!isPathEqualOrInside(realCwd, realTarget)) {
+      throw new WorkspaceFilesError(
+        403,
+        "PATH_OUTSIDE_WORKSPACE",
+        "path-outside-workspace",
+      );
+    }
+    return { candidatePath, realTarget };
+  } catch (error) {
+    if (error instanceof WorkspaceFilesError) throw error;
+
+    // Even when realpath fails (e.g. ENOENT), verify that no existing ancestor
+    // symlink already escapes the workspace root.
+    const canonicalFallback = await resolveCanonicalPath(candidatePath);
+    if (!isPathEqualOrInside(realCwd, canonicalFallback)) {
+      throw new WorkspaceFilesError(
+        403,
+        "PATH_OUTSIDE_WORKSPACE",
+        "path-outside-workspace",
+      );
+    }
+
+    const code = getErrnoCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new WorkspaceFilesError(
+        404,
+        notFoundCode,
+        "workspace-file/not-found",
+      );
+    }
+    if (code === "ELOOP") {
+      throw new WorkspaceFilesError(400, "SYMLINK_LOOP", "symlink-loop");
+    }
+    if (code === "EACCES" || code === "EPERM") {
+      throw new WorkspaceFilesError(
+        403,
+        "PERMISSION_DENIED",
+        "permission-denied",
+      );
+    }
+    throw error;
+  }
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await worker(items[index] as T, index);
+      }
+    }),
+  );
+  return results;
+}
+
+function compareEntries(
+  a: { readonly name: string; readonly type: WorkspaceFileEntryType },
+  b: { readonly name: string; readonly type: WorkspaceFileEntryType },
+): number {
+  if (a.type !== b.type) return a.type === "directory" ? -1 : 1;
+  const cmp = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  if (cmp !== 0) return cmp;
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
+function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  // Walk back up to 3 continuation bytes (10xxxxxx) to find the leading byte.
+  let leadIdx = buf.length - 1;
+  let scanned = 0;
+  while (leadIdx > 0 && scanned < 3 && (buf[leadIdx]! & 0xc0) === 0x80) {
+    leadIdx -= 1;
+    scanned += 1;
+  }
+  const lead = buf[leadIdx]!;
+  let expectedLen = 1;
+  if ((lead & 0x80) === 0x00) {
+    expectedLen = 1;
+  } else if ((lead & 0xe0) === 0xc0) {
+    expectedLen = 2;
+  } else if ((lead & 0xf0) === 0xe0) {
+    expectedLen = 3;
+  } else if ((lead & 0xf8) === 0xf0) {
+    expectedLen = 4;
+  } else {
+    return buf;
+  }
+  const available = buf.length - leadIdx;
+  if (available < expectedLen) {
+    return buf.subarray(0, leadIdx);
+  }
+  return buf;
+}
+
+function splitLogicalLines(text: string): string[] {
+  if (text.length === 0) return [];
+  const normalized = text.replace(/\r\n/g, "\n");
+  const withoutFinalNewline = normalized.endsWith("\n")
+    ? normalized.slice(0, -1)
+    : normalized;
+  return withoutFinalNewline.split("\n");
+}
+
+function parsePositiveIntParam(
+  raw: string | null,
+): number | undefined | null {
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  if (!/^[1-9]\d*$/u.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) return null;
+  return parsed;
+}
+
+export async function listWorkspaceFiles(
+  cwd: string,
+  dir?: string,
+  options: ListWorkspaceFilesOptions = {},
+): Promise<WorkspaceFilesListWireResponse> {
+  const maxEntries = Math.max(
+    1,
+    Math.floor(options.maxEntries ?? DEFAULT_MAX_LIST_ENTRIES),
+  );
+  const realCwd = await validateAndResolveCwd(cwd);
+
+  const rawDir = typeof dir === "string" ? dir.trim() : "";
+  let normalizedDir = "";
+  if (rawDir.length > 0 && rawDir !== "." && rawDir !== "./") {
+    if (rawDir.includes("\0") || isAbsoluteOrDrivePath(rawDir)) {
+      throw new WorkspaceFilesError(400, "INVALID_PATH", "invalid-path");
+    }
+    normalizedDir = rawDir.replace(/\\/g, "/");
+  }
+
+  const { candidatePath, realTarget } = await resolveContainedTarget(
+    realCwd,
+    normalizedDir,
+    "DIR_NOT_FOUND",
+  );
+
+  let targetStat;
+  try {
+    targetStat = await stat(realTarget);
+  } catch (error) {
+    const code = getErrnoCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new WorkspaceFilesError(
+        404,
+        "DIR_NOT_FOUND",
+        "workspace-file/not-found",
+      );
+    }
+    if (code === "EACCES" || code === "EPERM") {
+      throw new WorkspaceFilesError(
+        403,
+        "PERMISSION_DENIED",
+        "permission-denied",
+      );
+    }
+    throw error;
+  }
+
+  if (!targetStat.isDirectory()) {
+    throw new WorkspaceFilesError(400, "NOT_A_DIRECTORY", "not-a-directory");
+  }
+
+  let dirents;
+  try {
+    dirents = await readdir(realTarget, { withFileTypes: true });
+  } catch (error) {
+    const code = getErrnoCode(error);
+    if (code === "EACCES" || code === "EPERM") {
+      throw new WorkspaceFilesError(
+        403,
+        "PERMISSION_DENIED",
+        "permission-denied",
+      );
+    }
+    throw error;
+  }
+
+  const baseRelPath = toPosixRelativePath(realCwd, candidatePath);
+
+  interface ClassifiedEntry {
+    readonly name: string;
+    readonly type: WorkspaceFileEntryType;
+    readonly resolvedPath: string;
+    readonly size?: number;
+  }
+
+  const classified: ClassifiedEntry[] = [];
+  const symlinks: string[] = [];
+
+  for (const dirent of dirents) {
+    const entryName = dirent.name;
+    if (entryName === ".git") continue;
+
+    if (dirent.isDirectory()) {
+      classified.push({
+        name: entryName,
+        type: "directory",
+        resolvedPath: join(realTarget, entryName),
+      });
+    } else if (dirent.isFile()) {
+      classified.push({
+        name: entryName,
+        type: "file",
+        resolvedPath: join(realTarget, entryName),
+      });
+    } else if (dirent.isSymbolicLink()) {
+      symlinks.push(entryName);
+    }
+  }
+
+  if (symlinks.length > 0) {
+    const resolvedSymlinks = await runWithConcurrency(
+      symlinks,
+      STAT_CONCURRENCY,
+      async (entryName): Promise<ClassifiedEntry | null> => {
+        const linkPath = join(realTarget, entryName);
+        try {
+          const linkTarget = await realpath(linkPath);
+          if (!isPathEqualOrInside(realCwd, linkTarget)) {
+            return null;
+          }
+          const info = await stat(linkTarget);
+          if (info.isDirectory()) {
+            return {
+              name: entryName,
+              type: "directory",
+              resolvedPath: linkTarget,
+            };
+          }
+          if (info.isFile()) {
+            return {
+              name: entryName,
+              type: "file",
+              resolvedPath: linkTarget,
+              size: info.size,
+            };
+          }
+          return null;
+        } catch {
+          // Skip broken or unreadable symlinks.
+          return null;
+        }
+      },
+    );
+    for (const item of resolvedSymlinks) {
+      if (item) classified.push(item);
+    }
+  }
+
+  classified.sort(compareEntries);
+
+  const truncated = classified.length > maxEntries;
+  const kept = truncated ? classified.slice(0, maxEntries) : classified;
+
+  const entries = await runWithConcurrency(
+    kept,
+    STAT_CONCURRENCY,
+    async (item): Promise<WorkspaceFileListEntry | null> => {
+      const entryPath = baseRelPath ? `${baseRelPath}/${item.name}` : item.name;
+      if (item.type === "directory") {
+        return {
+          name: item.name,
+          path: entryPath,
+          type: "directory",
+        };
+      }
+      if (item.size !== undefined) {
+        return {
+          name: item.name,
+          path: entryPath,
+          type: "file",
+          size: item.size,
+        };
+      }
+      try {
+        const info = await stat(item.resolvedPath);
+        return {
+          name: item.name,
+          path: entryPath,
+          type: "file",
+          size: info.size,
+        };
+      } catch {
+        // File vanished between readdir and stat; omit it cleanly.
+        return null;
+      }
+    },
+  );
+
+  return {
+    path: baseRelPath,
+    entries: entries.filter(
+      (entry): entry is WorkspaceFileListEntry => entry !== null,
+    ),
+    truncated,
+  };
+}
+
+export async function readWorkspaceFile(
+  cwd: string,
+  filePath: string,
+  options: ReadWorkspaceFileOptions = {},
+): Promise<WorkspaceFileReadWireResponse> {
+  const maxBytes = Math.max(
+    1,
+    Math.floor(options.maxBytes ?? DEFAULT_MAX_FILE_BYTES),
+  );
+  const { startLine, endLine } = options;
+
+  if (
+    (startLine !== undefined &&
+      (!Number.isSafeInteger(startLine) || startLine < 1)) ||
+    (endLine !== undefined &&
+      (!Number.isSafeInteger(endLine) || endLine < 1)) ||
+    (startLine !== undefined && endLine !== undefined && endLine < startLine)
+  ) {
+    throw new WorkspaceFilesError(
+      400,
+      "INVALID_LINE_RANGE",
+      "invalid-line-range",
+    );
+  }
+
+  const realCwd = await validateAndResolveCwd(cwd);
+
+  if (!filePath || filePath.trim().length === 0) {
+    throw new WorkspaceFilesError(400, "MISSING_PATH", "missing-path");
+  }
+  if (filePath.includes("\0") || isAbsoluteOrDrivePath(filePath)) {
+    throw new WorkspaceFilesError(400, "INVALID_PATH", "invalid-path");
+  }
+
+  const normalizedRel = filePath.replace(/\\/g, "/");
+  const { candidatePath, realTarget } = await resolveContainedTarget(
+    realCwd,
+    normalizedRel,
+    "FILE_NOT_FOUND",
+  );
+
+  if (isSameCanonicalPath(realCwd, realTarget)) {
+    throw new WorkspaceFilesError(400, "NOT_A_FILE", "not-a-file");
+  }
+
+  let fh;
+  try {
+    fh = await open(realTarget, "r");
+  } catch (error) {
+    const code = getErrnoCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new WorkspaceFilesError(
+        404,
+        "FILE_NOT_FOUND",
+        "workspace-file/not-found",
+      );
+    }
+    if (code === "EISDIR") {
+      throw new WorkspaceFilesError(400, "NOT_A_FILE", "not-a-file");
+    }
+    if (code === "EACCES" || code === "EPERM") {
+      throw new WorkspaceFilesError(
+        403,
+        "PERMISSION_DENIED",
+        "permission-denied",
+      );
+    }
+    throw error;
+  }
+
+  let fileSize = 0;
+  let buf: Buffer;
+  let byteTruncated = false;
+
+  try {
+    const info = await fh.stat();
+    if (!info.isFile()) {
+      throw new WorkspaceFilesError(400, "NOT_A_FILE", "not-a-file");
+    }
+    fileSize = info.size;
+    const bytesToRead = Math.min(fileSize, maxBytes);
+    byteTruncated = fileSize > maxBytes;
+    buf = Buffer.allocUnsafe(bytesToRead);
+
+    let offset = 0;
+    while (offset < bytesToRead) {
+      const { bytesRead } = await fh.read(
+        buf,
+        offset,
+        bytesToRead - offset,
+        offset,
+      );
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset < bytesToRead) {
+      buf = buf.subarray(0, offset);
+      byteTruncated = false;
+    }
+  } finally {
+    await fh.close();
+  }
+
+  const relPosix = toPosixRelativePath(realCwd, candidatePath);
+  const sniffLen = Math.min(buf.length, BINARY_SNIFF_BYTES);
+  if (sniffLen > 0 && buf.subarray(0, sniffLen).includes(0)) {
+    return {
+      path: relPosix,
+      text: null,
+      binary: true,
+      truncated: false,
+      totalLines: 0,
+      lines: 0,
+      eof: true,
+      size: fileSize,
+    };
+  }
+
+  const decodedBuf = byteTruncated ? trimIncompleteUtf8Tail(buf) : buf;
+  const rawText = decodedBuf.toString("utf8");
+  const allLines = splitLogicalLines(rawText);
+  const totalLines = allLines.length;
+
+  const hasRange = startLine !== undefined || endLine !== undefined;
+  if (!hasRange) {
+    return {
+      path: relPosix,
+      text: rawText,
+      binary: false,
+      truncated: byteTruncated,
+      totalLines,
+      lines: totalLines,
+      startLine: 1,
+      endLine: totalLines,
+      eof: !byteTruncated,
+      size: fileSize,
+    };
+  }
+
+  const effectiveStart = startLine ?? 1;
+  const effectiveEnd =
+    endLine !== undefined ? Math.min(endLine, totalLines) : totalLines;
+
+  if (totalLines === 0 || effectiveStart > totalLines) {
+    return {
+      path: relPosix,
+      text: "",
+      binary: false,
+      truncated: byteTruncated,
+      totalLines,
+      lines: 0,
+      startLine: effectiveStart,
+      endLine: Math.min(effectiveEnd, totalLines),
+      eof: !byteTruncated,
+      size: fileSize,
+    };
+  }
+
+  const sliced = allLines.slice(effectiveStart - 1, effectiveEnd);
+  const reachedEndOfLoaded = effectiveEnd >= totalLines;
+  return {
+    path: relPosix,
+    text: sliced.join("\n"),
+    binary: false,
+    truncated: byteTruncated,
+    totalLines,
+    lines: sliced.length,
+    startLine: effectiveStart,
+    endLine: effectiveStart + sliced.length - 1,
+    eof: !byteTruncated && reachedEndOfLoaded,
+    size: fileSize,
+  };
+}
+
+function jsonResponse(
+  payload: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
+  return Response.json(payload, {
+    status,
+    headers: {
+      "cache-control": "no-store",
+      ...extraHeaders,
+    },
+  });
+}
+
+export function createWorkspaceFilesFetchHandler(
+  options: WorkspaceFilesFetchHandlerOptions = {},
+): (request: Request) => Promise<Response> {
+  return async (request: Request): Promise<Response> => {
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+    const method = request.method.toUpperCase();
+
+    try {
+      if (pathname === WORKSPACE_FILES_PATH) {
+        if (method !== "GET") {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "METHOD_NOT_ALLOWED",
+              error: "method-not-allowed",
+            },
+            405,
+            { allow: "GET" },
+          );
+        }
+        const rawCwd = url.searchParams.get("cwd")?.trim() ?? "";
+        const rawDir = url.searchParams.get("dir") ?? undefined;
+        const payload = await listWorkspaceFiles(rawCwd, rawDir, {
+          ...(options.maxEntries !== undefined
+            ? { maxEntries: options.maxEntries }
+            : {}),
+        });
+        return jsonResponse(payload, 200);
+      }
+
+      if (pathname === WORKSPACE_FILE_PATH) {
+        if (method !== "GET") {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "METHOD_NOT_ALLOWED",
+              error: "method-not-allowed",
+            },
+            405,
+            { allow: "GET" },
+          );
+        }
+        const rawCwd = url.searchParams.get("cwd")?.trim() ?? "";
+        const rawPath = url.searchParams.get("path") ?? "";
+        const startLine = parsePositiveIntParam(
+          url.searchParams.get("startLine"),
+        );
+        const endLine = parsePositiveIntParam(url.searchParams.get("endLine"));
+        if (startLine === null || endLine === null) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "INVALID_LINE_RANGE",
+              error: "invalid-line-range",
+            },
+            400,
+          );
+        }
+        const payload = await readWorkspaceFile(rawCwd, rawPath, {
+          ...(startLine !== undefined ? { startLine } : {}),
+          ...(endLine !== undefined ? { endLine } : {}),
+          ...(options.maxBytes !== undefined
+            ? { maxBytes: options.maxBytes }
+            : {}),
+        });
+        return jsonResponse(payload, 200);
+      }
+
+      return jsonResponse(
+        { ok: false, code: "NOT_FOUND", error: "not-found" },
+        404,
+      );
+    } catch (error) {
+      if (error instanceof WorkspaceFilesError) {
+        return jsonResponse(
+          {
+            ok: false,
+            code: error.code,
+            error: error.message,
+          },
+          error.status,
+        );
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      return jsonResponse(
+        { ok: false, code: "INTERNAL_ERROR", error: message },
+        500,
+      );
+    }
+  };
+}

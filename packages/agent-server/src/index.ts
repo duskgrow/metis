@@ -34,6 +34,21 @@ import {
   type WorkingTreeDiffWireResponse,
 } from "./workspace-git-diff.js";
 import {
+  WORKSPACE_FILES_PATH,
+  WORKSPACE_FILE_PATH,
+  WorkspaceFilesError,
+  createWorkspaceFilesFetchHandler,
+  listWorkspaceFiles,
+  readWorkspaceFile,
+  type ListWorkspaceFilesOptions,
+  type ReadWorkspaceFileOptions,
+  type WorkspaceFileEntryType,
+  type WorkspaceFileListEntry,
+  type WorkspaceFileReadWireResponse,
+  type WorkspaceFilesFetchHandlerOptions,
+  type WorkspaceFilesListWireResponse,
+} from "./workspace-files.js";
+import {
   WORKSPACE_GIT_CHECKOUT_PATH,
   WORKSPACE_GIT_PATH,
   WORKSPACE_GIT_WORKTREE_PATH,
@@ -98,6 +113,21 @@ export {
   type WorkingTreeDiffFile,
   type WorkingTreeDiffHunk,
   type WorkingTreeDiffWireResponse,
+};
+export {
+  WORKSPACE_FILES_PATH,
+  WORKSPACE_FILE_PATH,
+  WorkspaceFilesError,
+  createWorkspaceFilesFetchHandler,
+  listWorkspaceFiles,
+  readWorkspaceFile,
+  type ListWorkspaceFilesOptions,
+  type ReadWorkspaceFileOptions,
+  type WorkspaceFileEntryType,
+  type WorkspaceFileListEntry,
+  type WorkspaceFileReadWireResponse,
+  type WorkspaceFilesFetchHandlerOptions,
+  type WorkspaceFilesListWireResponse,
 };
 export {
   WORKSPACE_GIT_CHECKOUT_PATH,
@@ -354,6 +384,71 @@ export function apply(
         },
       }),
     );
+  }
+
+  const workspaceFilesFetchHandler = createWorkspaceFilesFetchHandler();
+  const workspaceFilesRouteDefs: ReadonlyArray<{
+    readonly path: string;
+    readonly methods: readonly string[];
+  }> = [
+    { path: WORKSPACE_FILES_PATH, methods: ["GET"] },
+    { path: WORKSPACE_FILE_PATH, methods: ["GET"] },
+  ];
+
+  if (typeof ctx.connection?.fetch?.register === "function") {
+    for (const def of workspaceFilesRouteDefs) {
+      ctx.connection.fetch.register({
+        path: def.path,
+        methods: [...def.methods],
+        requestBody: "buffered",
+        fetch: workspaceFilesFetchHandler,
+      });
+    }
+  } else if (
+    typeof ctx.connection?.admit === "function" &&
+    typeof ctx.webServer?.register === "function"
+  ) {
+    for (const def of workspaceFilesRouteDefs) {
+      ctx.effect?.(() =>
+        ctx.webServer.register({
+          kind: "exact",
+          path: def.path,
+          handler: async (
+            req: IncomingMessage,
+            res: ServerResponse,
+          ): Promise<void> => {
+            const admission = ctx.connection.admit(req);
+            if ("rejection" in admission) {
+              res.writeHead(admission.rejection, {
+                "cache-control": "no-store",
+              });
+              res.end(
+                admission.rejection === 401 ? "unauthorized" : "forbidden",
+              );
+              return;
+            }
+            if (admission.peer?.principal?.kind !== "owner") {
+              res.writeHead(403, { "cache-control": "no-store" });
+              res.end("forbidden");
+              return;
+            }
+            const request = new Request(
+              new URL(req.url ?? def.path, "http://127.0.0.1"),
+              {
+                method: req.method ?? "GET",
+              },
+            );
+            const response = await workspaceFilesFetchHandler(request);
+            const headers: Record<string, string> = {};
+            response.headers.forEach((value, key) => {
+              headers[key] = value;
+            });
+            res.writeHead(response.status, headers);
+            res.end(await response.text());
+          },
+        }),
+      );
+    }
   }
 
   const workspaceGitService = new WorkspaceGitService({ metisHome });
