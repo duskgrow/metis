@@ -879,6 +879,8 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
       },
     ],
     identityFingerprint: "ed25519:7f3a:91c2:d408:e81b",
+    deviceId: "metis-0a:1b:2c:3d:4e:5f",
+    deviceLabel: "Demo Desktop",
     publicKeyPem: DEMO_PUBLIC_KEY,
     hubUrl: "wss://hub.metis.dev",
     hubConnected: true,

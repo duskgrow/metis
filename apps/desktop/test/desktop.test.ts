@@ -11,6 +11,7 @@ import { createHubServer } from '../../hub/dist/server.js'
 import {
   DesktopConfigStore,
   buildDesktopNodeList,
+  generateDesktopDeviceId,
   parseSetCookieHeader,
   prepareNodeNavigation,
   resolveLocalServerExecutable,
@@ -21,7 +22,7 @@ test('DesktopConfigStore generates persistent Ed25519 identity and preserves upd
   try {
     const store = new DesktopConfigStore(join(dir, 'desktop-config.json'))
     const first = store.loadOrInit()
-    assert.ok(first.deviceId.startsWith('desktop-'))
+    assert.match(first.deviceId, /^metis-([0-9a-f]{2}:){5}[0-9a-f]{2}$/)
     assert.match(first.publicKeyPem, /BEGIN PUBLIC KEY/)
     assert.match(first.privateKeyPem, /BEGIN PRIVATE KEY/)
     assert.equal(first.enableLocalPrivate, true)
@@ -48,6 +49,17 @@ test('DesktopConfigStore generates persistent Ed25519 identity and preserves upd
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('generateDesktopDeviceId generates MAC-like random ids and supports METIS_DEVICE_ID', () => {
+  const first = generateDesktopDeviceId('', Buffer.from([0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f]))
+  const second = generateDesktopDeviceId('', Buffer.from([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]))
+  assert.equal(first, 'metis-0a:1b:2c:3d:4e:5f')
+  assert.equal(second, 'metis-aa:bb:cc:dd:ee:ff')
+  assert.notEqual(first, second)
+  assert.equal(generateDesktopDeviceId('work laptop/1', Buffer.alloc(6)), 'work-laptop-1')
+  assert.equal(generateDesktopDeviceId('---', Buffer.from([1, 2, 3, 4, 5, 6])), 'metis-01:02:03:04:05:06')
+  assert.throws(() => generateDesktopDeviceId('', Buffer.alloc(5)), /6 random bytes/)
 })
 
 test('parseSetCookieHeader extracts cookie name, value, path, httpOnly, and secure flags', () => {

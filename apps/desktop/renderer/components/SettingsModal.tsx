@@ -39,7 +39,6 @@ export interface SettingsModalProps {
   theme: ThemeMode;
   onChangeTheme: (next: ThemeMode) => void;
   onReconnectHost: (hostId: string) => void;
-  onCopyPublicKey: () => Promise<boolean>;
   onClose: () => void;
   initialTab?: SettingsTab;
   initialProvider?: string;
@@ -67,6 +66,23 @@ const DENSITY_OPTIONS: Array<{ id: ReadingDensity; label: string }> = [
 ];
 const formatHostStatusShort = (status: HostNode["status"]): string =>
   status === "online" ? "在线" : status === "degraded" ? "异常" : "离线";
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\"'\"'")}'`;
+}
+
+function buildPairCommand(
+  deviceId: string,
+  deviceLabel: string,
+  publicKeyPem?: string,
+): string {
+  const prefix = `metis pair --device-id ${shellQuote(deviceId)} --label ${shellQuote(deviceLabel)}`;
+  if (!publicKeyPem?.trim()) {
+    return `${prefix} --pubkey <public-key.pem>`;
+  }
+  // /dev/stdin works with both older host packages (which only accept a path) and newer stdin-aware CLIs.
+  return `${prefix} --pubkey /dev/stdin <<'METIS_PUBKEY_EOF'\n${publicKeyPem.trim()}\nMETIS_PUBKEY_EOF`;
+}
 const formatHostStatus = (host: HostNode): string => {
   if (host.status === "offline") return "离线";
   if (host.status === "degraded") return "连接异常";
@@ -86,7 +102,6 @@ export function SettingsModal({
   snapshot,
   onChangeTheme,
   onReconnectHost,
-  onCopyPublicKey,
   onClose,
   initialTab,
   initialProvider,
@@ -97,11 +112,16 @@ export function SettingsModal({
   const [subModalOpen, setSubModalOpen] = useState(false);
   const prevInitialTabRef = useRef<SettingsTab | undefined>(initialTab);
   const [copied, setCopied] = useState<{
-    key?: boolean;
     pair?: boolean;
     hub?: boolean;
   }>({});
   const [hubDraft, setHubDraft] = useState(snapshot.hubUrl);
+  const [deviceLabelDraft, setDeviceLabelDraft] = useState(
+    () => snapshot.deviceLabel || "Metis Desktop",
+  );
+  const [pairStatus, setPairStatus] = useState<"idle" | "copied" | "error">(
+    "idle",
+  );
   const [newDirect, setNewDirect] = useState({ label: "", url: "" });
   const [newSsh, setNewSsh] = useState({
     host: "",
@@ -163,6 +183,9 @@ export function SettingsModal({
     setHubDraft(snapshot.hubUrl);
   }, [snapshot.hubUrl]);
   useEffect(() => {
+    if (snapshot.deviceLabel) setDeviceLabelDraft(snapshot.deviceLabel);
+  }, [snapshot.deviceLabel]);
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (subModalOpen) return;
       if (e.isComposing || e.keyCode === 229) return;
@@ -205,10 +228,10 @@ export function SettingsModal({
     [schemas, activeNs],
   );
   const currentNav = NAV_ITEMS.find((item) => item.id === tab) ?? NAV_ITEMS[0];
-  const deviceId = snapshot.identityFingerprint.replace(/^ed25519:/, "");
-  const pairCommand = `metis-server pair --hub ${snapshot.hubUrl || "https://hub.example.com"} --device ${deviceId}`;
+  const deviceId =
+    snapshot.deviceId || snapshot.identityFingerprint.replace(/^ed25519:/, "");
 
-  const flash = (field: "key" | "pair" | "hub") => {
+  const flash = (field: "pair" | "hub") => {
     const prev = timersRef.current[field];
     if (prev !== undefined) clearTimeout(prev);
     setCopied((c) => ({ ...c, [field]: true }));
@@ -221,16 +244,26 @@ export function SettingsModal({
     onChangeTheme(resolveThemeMode(pref));
     void bridge.setThemePreference(pref);
   };
-  const handleCopyKey = async () => {
-    if (await onCopyPublicKey()) flash("key");
-  };
-  const handleCopyPair = async () => {
-    if (!navigator.clipboard?.writeText) return;
+  const handleGeneratePair = async () => {
+    const label = deviceLabelDraft.trim();
+    if (!label || !snapshot.publicKeyPem || !deviceId) {
+      setPairStatus("error");
+      return;
+    }
+    if (!navigator.clipboard?.writeText) {
+      setPairStatus("error");
+      return;
+    }
     try {
-      await navigator.clipboard.writeText(pairCommand);
+      if (label !== (snapshot.deviceLabel ?? "")) {
+        await bridge.updateHubConfig({ deviceLabel: label });
+      }
+      const command = buildPairCommand(deviceId, label, snapshot.publicKeyPem);
+      await navigator.clipboard.writeText(command);
+      setPairStatus("copied");
       flash("pair");
     } catch {
-      /* ignore */
+      setPairStatus("error");
     }
   };
   const handleSaveHub = async () => {
@@ -763,46 +796,59 @@ export function SettingsModal({
             {tab === "identity" && (
               <>
                 <div className="st-hint-banner">
-                  这是本机的设备密钥（Ed25519
-                  公钥）。仅在需要连接远程节点时，将下方配对命令复制到目标节点终端执行一次即可；单机使用无需操作。
+                  用于把当前 Desktop 连接到 Hub/Server。填写一个自己能认出的设备名称并生成配对命令，再粘贴到 Hub 主机终端执行一次即可。
                 </div>
                 <section className="st-section">
-                  <div className="st-list">
-                    <div className="st-row">
-                      <span className="st-row-label">设备 ID</span>
-                      <span className="mono">{deviceId}</span>
+                  <div className="st-section-title">配对授权</div>
+                  <div className="st-pair-form">
+                    <label className="st-pair-label" htmlFor="metis-pair-device-label">
+                      设备名称
+                    </label>
+                    <input
+                      id="metis-pair-device-label"
+                      type="text"
+                      className="st-input"
+                      aria-label="设备名称"
+                      placeholder="例如：我的 Linux 工作站"
+                      value={deviceLabelDraft}
+                      onChange={(e) => {
+                        setDeviceLabelDraft(e.target.value);
+                        setPairStatus("idle");
+                      }}
+                    />
+                    <div className="st-pair-id-row">
+                      <span className="st-pair-label">设备 ID</span>
+                      <code className="st-pair-id mono">{deviceId}</code>
                     </div>
-                    <div className="st-row">
-                      <div className="st-row-meta">
-                        <span className="st-row-label">公钥指纹</span>
-                        <span className="st-row-desc mono">
-                          {snapshot.identityFingerprint}
-                        </span>
-                      </div>
+                    <div className="st-row-desc">
+                      设备名称会显示在 Hub 的已授权设备和节点列表中；设备 ID 由系统自动生成，用于唯一标识本机。
+                    </div>
+                    <div className="st-pair-actions">
                       <button
                         type="button"
-                        className="btn-secondary st-btn-sm"
-                        onClick={() => void handleCopyKey()}
+                        className="btn-primary st-btn-sm st-copy-command-btn"
+                        disabled={
+                          !deviceLabelDraft.trim() ||
+                          !snapshot.publicKeyPem ||
+                          !deviceId
+                        }
+                        onClick={() => void handleGeneratePair()}
                       >
-                        {copied.key ? <Check size={12} /> : <Copy size={12} />}
-                        <span>{copied.key ? "已复制" : "复制公钥"}</span>
+                        {copied.pair ? <Check size={12} /> : <Copy size={12} />}
+                        <span>{copied.pair ? "已复制" : "生成并复制配对命令"}</span>
                       </button>
+                      {pairStatus === "copied" ? (
+                        <span className="st-pair-status ok" role="status">
+                          <Check size={12} />
+                          已复制到剪贴板，请到 Hub 主机终端粘贴执行一次
+                        </span>
+                      ) : null}
+                      {pairStatus === "error" ? (
+                        <span className="st-pair-status error" role="alert">
+                          生成或复制失败，请检查剪贴板权限后重试
+                        </span>
+                      ) : null}
                     </div>
-                  </div>
-                </section>
-                <section className="st-section">
-                  <div className="st-section-title">远程节点配对命令</div>
-                  <div className="st-code-box">
-                    <code>{pairCommand}</code>
-                    <button
-                      type="button"
-                      className="icon-btn icon-btn-sm"
-                      aria-label="复制配对命令"
-                      title="复制"
-                      onClick={() => void handleCopyPair()}
-                    >
-                      {copied.pair ? <Check size={13} /> : <Copy size={13} />}
-                    </button>
                   </div>
                 </section>
               </>

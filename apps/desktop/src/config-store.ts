@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir, hostname } from 'node:os'
@@ -69,6 +70,23 @@ export function sanitizeDirectNodes(value: unknown): DesktopDirectNodeConfig[] |
     if (id && name && url) out.push({ id, name, url })
   }
   return out
+}
+
+/** Random MAC-like Desktop device id; METIS_DEVICE_ID can override a fresh profile. */
+export function generateDesktopDeviceId(
+  configured = process.env.METIS_DEVICE_ID,
+  random = randomBytes(6),
+): string {
+  const custom = typeof configured === 'string' ? configured.trim() : ''
+  if (custom) {
+    const sanitized = custom.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '')
+    if (sanitized) return sanitized
+  }
+  if (!random || random.length !== 6) {
+    throw new Error('Desktop device id requires 6 random bytes')
+  }
+  const bytes = [...random].map((byte) => byte.toString(16).padStart(2, '0'))
+  return `metis-${bytes.join(':')}`
 }
 
 export function sanitizeHiddenNodeIds(value: unknown): string[] | undefined {
@@ -149,10 +167,9 @@ export class DesktopConfigStore {
     }
 
     const keys = generateDeviceKeyPair()
-    const cleanHost = hostname().toLowerCase().replace(/[^a-z0-9-]/g, '-') || 'desktop'
     const fresh: DesktopConfig = {
       version: 1,
-      deviceId: `desktop-${cleanHost}`,
+      deviceId: generateDesktopDeviceId(),
       deviceLabel: `${hostname()} (Metis Desktop)`,
       publicKeyPem: keys.publicKeyPem,
       privateKeyPem: keys.privateKeyPem,

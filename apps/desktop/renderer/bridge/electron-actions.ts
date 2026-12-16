@@ -1945,6 +1945,7 @@ export function createElectronExtraActions(
     async updateHubConfig(patch) {
       const ipcPatch: Record<string, unknown> = {};
       if (patch.hubUrl !== undefined) ipcPatch.hubUrl = patch.hubUrl;
+      if (patch.deviceLabel !== undefined) ipcPatch.deviceLabel = patch.deviceLabel;
       if (patch.directNodes !== undefined) {
         ipcPatch.directNodes = patch.directNodes.map((n, i) => ({
           id: n.id ?? `direct-${i + 1}`,

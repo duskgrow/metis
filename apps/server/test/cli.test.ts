@@ -84,6 +84,47 @@ test("metis CLI supports pair --pubkey, devices, and revoke under isolated METIS
   }
 });
 
+test("metis CLI pair --pubkey - reads a PEM public key from stdin", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "metis-cli-stdin-test-"));
+  try {
+    const metisHome = join(tempDir, "metis-home");
+    const keys = generateDeviceKeyPair();
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const io = {
+      log: (line: string) => logs.push(line),
+      error: (line: string) => errors.push(line),
+      env: { METIS_HOME: metisHome },
+      readStdin: () => keys.publicKeyPem,
+    };
+
+    const code = await runMetisCli(
+      [
+        "pair",
+        "--device-id",
+        "stdin-desktop",
+        "--label",
+        "Stdin Desktop",
+        "--pubkey",
+        "-",
+      ],
+      io,
+    );
+    assert.equal(code, 0);
+    assert.equal(errors.length, 0);
+    assert.match(logs.at(-1) ?? "", /Existing client public key authorized/);
+
+    const listCode = await runMetisCli(["devices"], io);
+    assert.equal(listCode, 0);
+    const listed = JSON.parse(logs.at(-1) ?? "{}") as {
+      devices: Array<{ deviceId: string }>;
+    };
+    assert.equal(listed.devices[0]?.deviceId, "stdin-desktop");
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 test("ensureMetisServerProfile refreshes stale and dangling symlinks without clobbering real dirs", () => {
   const tempDir = mkdtempSync(join(tmpdir(), "metis-profile-links-"));
   const profileDir = join(tempDir, "profile");

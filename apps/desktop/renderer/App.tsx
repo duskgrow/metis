@@ -1341,7 +1341,6 @@ function DesktopWorkspace({
           theme={theme}
           onChangeTheme={setTheme}
           onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
-          onCopyPublicKey={() => bridge.copyPublicKey()}
           onClose={() => setSettingsOpen(false)}
           initialTab={settingsTarget.tab}
           initialProvider={settingsTarget.provider}

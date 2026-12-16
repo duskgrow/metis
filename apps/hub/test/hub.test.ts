@@ -64,6 +64,17 @@ test('Hub Ed25519 gate, tunnel registration, Cookie Path scoping, revocation, of
       await exchangeHandler(req, res)
       return
     }
+    if (req.url === '/slow' && req.method === 'POST') {
+      let body = ''
+      req.on('data', (chunk) => { body += String(chunk) })
+      req.on('end', () => {
+        setTimeout(() => {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, echoed: body }))
+        }, 50)
+      })
+      return
+    }
     res.writeHead(404)
     res.end()
   })
@@ -161,6 +172,18 @@ test('Hub Ed25519 gate, tunnel registration, Cookie Path scoping, revocation, of
     assert.equal(nodeHealth.nodeId, 'home-desktop')
     // Hub MUST strip metis-hub-session before forwarding to downstream nodes
     assert.equal(seenCookieOnNode, undefined)
+
+    // Async node responses after a POST body must not be dropped by a premature
+    // tunnel half-close (exercises session/list-style delayed responses).
+    const slowRes = await fetch(`${hubBase}/nodes/home-desktop/slow`, {
+      method: 'POST',
+      headers: { cookie: hubCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ hello: 'tunnel' }),
+    })
+    assert.equal(slowRes.status, 200)
+    const slowJson = (await slowRes.json()) as { ok: boolean; echoed: string }
+    assert.equal(slowJson.ok, true)
+    assert.equal(slowJson.echoed, JSON.stringify({ hello: 'tunnel' }))
 
     // 6. Trailing slash canonicalization on /nodes/<id> -> /nodes/<id>/
     const noSlashRes = await fetch(`${hubBase}/nodes/home-desktop`, {

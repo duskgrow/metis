@@ -65,6 +65,8 @@ export function buildInitialLiveSnapshot(): DesktopSnapshot {
     queuedMessagesBySession: {},
     workItems: [],
     identityFingerprint: "",
+    deviceId: "",
+    deviceLabel: "",
     publicKeyPem: undefined,
     hubUrl: "",
     hubConnected: false,
@@ -83,8 +85,11 @@ export function applyPublicConfig(
 ): void {
   if (cfg.hubUrl !== undefined) state.hubUrl = cfg.hubUrl;
   if (cfg.publicKeyPem) state.publicKeyPem = cfg.publicKeyPem;
-  if (cfg.deviceId)
+  if (cfg.deviceId) {
+    state.deviceId = cfg.deviceId;
     state.identityFingerprint = `ed25519:${cfg.deviceId.slice(0, 19)}`;
+  }
+  if (cfg.deviceLabel !== undefined) state.deviceLabel = cfg.deviceLabel;
   if (cfg.directNodes) {
     state.directNodes = cfg.directNodes.map((n) => ({
       id: n.id,

@@ -111,4 +111,5 @@ export interface DirectNodeConfig {
 export interface HubConfigPatch {
   hubUrl?: string
   directNodes?: DirectNodeConfig[]
+  deviceLabel?: string
 }

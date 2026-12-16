@@ -1423,6 +1423,9 @@ export function createMockExtraActions(
         state.hubUrl = patch.hubUrl.trim();
         state.hubConnected = Boolean(state.hubUrl);
       }
+      if (patch.deviceLabel !== undefined) {
+        state.deviceLabel = patch.deviceLabel.trim();
+      }
       if (patch.directNodes !== undefined) {
         state.directNodes = patch.directNodes.map((n, i) => ({
           id: n.id ?? `direct-${i + 1}`,

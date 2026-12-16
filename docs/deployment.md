@@ -112,12 +112,18 @@ sudo loginctl enable-linger "$USER"
 
 两个模板默认让 Server 连接同机 Hub。若 Hub 在另一台主机，将 `metis-server.service` 中的 `METIS_HUB_URL` 改为 Hub 的 HTTPS 入口，并在 `EnvironmentFile` 中配置相同的 `METIS_HUB_TOKEN`；Server 仍只需监听 `127.0.0.1`，无需开放入站端口。仅运行 Server 时，不要启用 `metis-hub.service`。
 
-首次接入前，先用同一发行包导入 Desktop / Mobile 等客户端的 Ed25519 公钥：
+首次接入前，先用同一发行包导入 Desktop / Mobile 等客户端的 Ed25519 公钥。`--pubkey -` 可从标准输入读取 PEM，无需单独维护公钥文件（Desktop 的“设置 → 身份”可直接复制包含公钥的完整配对命令）：
 
 ```bash
 ~/.local/share/metis/current/bin/metis pair \
-  --device-id desktop-win --label "Windows Desktop" --pubkey win.pub
+  --device-id desktop-win --label "Windows Desktop" --pubkey - <<'EOF'
+-----BEGIN PUBLIC KEY-----
+...
+-----END PUBLIC KEY-----
+EOF
 ```
+
+也可以继续使用 `--pubkey win.pub` 从文件读取；`--device-id` 必须与客户端配置中的设备 ID 一致。Desktop 首次初始化时自动生成类似 MAC 的随机唯一设备 ID（`metis-xx:xx:xx:xx:xx:xx`），可通过 `METIS_DEVICE_ID` 环境变量为全新配置指定自定义 ID。
 
 需要从源码自行构建便携包时，在目标架构主机执行：
 

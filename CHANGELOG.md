@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Hub ↔ 节点数据面统一为节点主动建立的持久出站 WSS 隧道（`/metis/tunnel`），通过 yamux 承载 HTTP 请求和客户端 WebSocket Upgrade；节点在线状态由活隧道与短暂重连宽限判定，Hub 不再要求节点暴露入站地址（ADR 0009）。
+- 简化设备配对流程：Desktop 身份页改为“填写设备名称 → 生成并复制配对命令”的表单，仅展示设备 ID 等必要信息，不展示原始命令与公钥；生成的命令通过 `/dev/stdin` 兼容旧版 host CLI；`metis pair --pubkey -` 支持从标准输入读取 PEM；全新 Desktop 配置自动生成 `metis-xx:xx:xx:xx:xx:xx` 格式的随机唯一设备 ID（可用 `METIS_DEVICE_ID` 覆盖）。
 
 ### Removed
 

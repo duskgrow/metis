@@ -207,7 +207,10 @@ export async function proxyHttpToNode(
         ? req
         : bufferedBody.length > 0 ? [bufferedBody] : []
       await writeToStream(stream, body)
-      await stream.close()
+      // Do NOT close the request stream here: a FIN makes the node relay
+      // half-close the local HTTP socket before the response is written, and
+      // Node's HTTP server drops async responses after a client half-close.
+      // The node closes the stream after the local response finishes instead.
     } catch {
       try {
         stream.abort(new Error('client request aborted'))

@@ -11,6 +11,7 @@ export interface CliIo {
   readonly log: (line: string) => void
   readonly error: (line: string) => void
   readonly env: NodeJS.ProcessEnv
+  readonly readStdin?: () => string
 }
 
 export function getFlag(args: readonly string[], name: string): string | undefined {
@@ -48,13 +49,14 @@ export function formatHelpText(): string {
 Usage:
   metis server [--host 127.0.0.1] [--port 4790] [--node-kind <persistent|private|ephemeral>] [--owner-device-id <id>] [--legacy-web-ui] [--hub-url <url>] [--hub-token <token>] [--trusted-host <host>]
   metis hub    [--host 127.0.0.1] [--port 4780] [--public-url <url>] [--node-secret <token>] [--disable-auth]
-  metis pair   --device-id <id> [--label <name>] [--pubkey <path-to-pem>]
+  metis pair   --device-id <id> [--label <name>] [--pubkey <path-to-pem|->]
   metis revoke --device-id <id>
   metis devices
   metis --version
 
 Notes:
   - \`metis start\` is accepted as an alias for \`metis server\`.
+  - \`metis pair --pubkey -\` reads the PEM public key from stdin instead of a file.
   - \`metis server\` runs in API-only headless mode by default (pass \`--legacy-web-ui\` to opt in to legacy DSH Web UI).
   - All persistent state is strictly isolated under METIS_HOME (default ~/.metis).
   - \`metis server\` writes a presence file at \`<METIS_HOME>/host/server.json\` after listen (ADR 0010);
@@ -86,9 +88,15 @@ export async function runMetisCli(
       const store = new AuthorizedDeviceStore(devicesFile)
 
       if (pubkeyPath) {
-        const publicKeyPem = readFileSync(pubkeyPath, 'utf8').trim()
+        const fromStdin = pubkeyPath === '-'
+        const sourceLabel = fromStdin ? '<stdin>' : pubkeyPath
+        const publicKeyPem = (
+          fromStdin
+            ? (io.readStdin?.() ?? readFileSync(0, 'utf8'))
+            : readFileSync(pubkeyPath, 'utf8')
+        ).trim()
         if (!publicKeyPem.includes('BEGIN PUBLIC KEY')) {
-          io.error(`error: ${pubkeyPath} does not contain a PEM public key`)
+          io.error(`error: ${sourceLabel} does not contain a PEM public key`)
           return 1
         }
         store.addOrUpdate({

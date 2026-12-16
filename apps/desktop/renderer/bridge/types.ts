@@ -231,6 +231,8 @@ export interface DesktopSnapshot {
   >;
   workItems: WorkItemPreview[];
   identityFingerprint: string;
+  deviceId?: string;
+  deviceLabel?: string;
   publicKeyPem?: string;
   hubUrl: string;
   hubConnected: boolean;

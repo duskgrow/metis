@@ -227,8 +227,11 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     if (coord.hubUrl !== undefined) state.hubUrl = coord.hubUrl;
     state.hubConnected = coord.hubConnected;
     if (coord.publicKeyPem) state.publicKeyPem = coord.publicKeyPem;
-    if (coord.deviceId)
+    if (coord.deviceId) {
+      state.deviceId = coord.deviceId;
       state.identityFingerprint = `ed25519:${coord.deviceId.slice(0, 19)}`;
+    }
+    if (coord.deviceLabel !== undefined) state.deviceLabel = coord.deviceLabel;
     emit();
     if (hydrateNew) {
       for (const h of state.hosts) {
