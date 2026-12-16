@@ -39,6 +39,9 @@ export const DSH_UPSTREAM_CONTRACT = {
     "@deepseek-ai/dsh-client-connection",
     "@deepseek-ai/dsh-api-gateway",
     "@deepseek-ai/dsh-api-remotes",
+    "@deepseek-ai/dsh-bash-local",
+    "@deepseek-ai/dsh-sandbox",
+    "@deepseek-ai/dsh-shell",
   ],
   referencedRowIds: {
     dshBase: ["system-prompt", "agent-default-model"],

@@ -9,6 +9,15 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json",
+    "./shell-executor": {
+      "types": "./dist/user-shell-executor.d.ts",
+      "default": "./dist/user-shell-executor.js"
+    },
+    "./shell-tool": {
+      "types": "./dist/user-shell-tool.d.ts",
+      "default": "./dist/user-shell-tool.js"
     }
   },
   "scripts": {
@@ -20,7 +29,10 @@
     "@deepseek-ai/cordis": "catalog:",
     "@deepseek-ai/dsh": "catalog:",
     "@deepseek-ai/dsh-api-remotes": "catalog:",
+    "@deepseek-ai/dsh-bash-local": "catalog:",
     "@deepseek-ai/dsh-client-connection": "catalog:",
+    "@deepseek-ai/dsh-sandbox": "catalog:",
+    "@deepseek-ai/dsh-shell": "catalog:",
     "@deepseek-ai/schemastery": "catalog:"
   },
   "devDependencies": {

@@ -75,6 +75,15 @@ flowchart TD
 
 **产品状态硬隔离**：Metis 启动底层运行时前会通过 `packages/dsh-adapter` 剥离父环境中可能泄露的 `DSH_*` 运行态变量，并将底层运行时根目录强制绑定到 `$METIS_HOME/host`、代理扩展目录绑定到 `$METIS_HOME/agents`。无论宿主机是否独立安装了官方 DeepSeek Harness，Metis 均不读取、不污染 `~/.dsh` 或 `~/.agents`。
 
+## 智能体 Shell 适配
+
+POSIX 主机上，`packages/dsh-adapter` 不再使用上游固定的 `bash -c` 执行器：
+
+- **按用户 shell 暴露工具**：与交互终端采用相同的解析顺序（`$SHELL` → 账户登录 shell）识别用户 shell，并按该 shell 注册模型工具（如 `zsh`、`bash`、`fish`），工具描述与 `command` 参数说明按对应方言生成，同时在该 agent 的工具视图中隐藏上游原始 `bash` 工具。后台任务、超时提升、沙箱提权审批与终端卡片仍复用上游工具定义。
+- **原生 shell 执行**：直接启动用户 shell 的交互模式 `<shell> -i -c <command>`，加载用户启动文件（PATH、别名与函数），不再经由 bash 转发；命令仍通过 `ctx.sandbox.confine` 保持 `read-only` / `workspace-write` / `danger-full-access` 文件边界。
+- **zsh 完成缓存**：沙箱内 `$HOME` 只读会使 `compinit` 写 completion dump 报错，适配器为 zsh 生成指向用户启动文件的临时 `ZDOTDIR`，并把该临时目录追加为 `workspace-write` 可写根，避免每次命令输出启动错误。
+- **平台边界**：Windows 保留上游 `pwsh` 工具栈；direnv 等 workspace 级环境加载属于后续能力，不在 shell 适配层内处理。
+
 ## 三段传输链路与加密威胁模型
 
 在公网与家庭多机混合环境下，必须按链路分段评估 HTTP / HTTPS 传输风险，不把“本机回环 HTTP”和“跨网络明文 HTTP”混为一谈：
