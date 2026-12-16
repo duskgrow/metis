@@ -4,6 +4,7 @@ import {
   buildPromptContent,
   compactObj,
   fetchWorkspaceDiff,
+  fetchWorkspaceFilesViaHttp,
   fetchWorkspaceGit,
   fetchWorkspaceGitWorktrees,
   fetchWorkspacePathsCheck,
@@ -12,6 +13,8 @@ import {
   isRecord,
   ok,
   parseIntOpt,
+  readWorkspaceFileViaHttp,
+  resolveWorkspaceCwd,
   strTrim,
   toAcpHttpError,
   toNodeRpcError,
@@ -19,6 +22,8 @@ import {
   unwrapWorkspaceHttpResult,
 } from "./node-rpc-helpers.js";
 import {
+  buildSessionAddress,
+  normalizeSubagentRef,
   readFirstStreamFrame,
   type NodeStreamManager,
 } from "./node-rpc-streams.js";
@@ -377,25 +382,118 @@ async function dispatchConfigAndWorkspace(
     }
     case "workspace:files": {
       const dir = strTrim(p, "dir") ?? ".";
-      return ok(
-        await handle.invoke("workspaceFiles", "list", [sessionId ?? "", dir]),
+      const explicitCwd = strTrim(p, "cwd");
+      const hasLiveDshSession = Boolean(
+        sessionId &&
+          !sessionId.startsWith("draft:") &&
+          !sessionId.startsWith("acp-"),
       );
+      const useHttpDirectly = Boolean(explicitCwd) || !hasLiveDshSession;
+      if (useHttpDirectly) {
+        const cwd = await resolveWorkspaceCwd(handle, sessionId, explicitCwd);
+        if (!cwd) return invalid("missing_workspace_cwd");
+        try {
+          return ok(await fetchWorkspaceFilesViaHttp(handle, cwd, dir));
+        } catch (error) {
+          const httpErr = toWorkspaceHttpError(error);
+          if (httpErr.code === "UNSUPPORTED" && hasLiveDshSession) {
+            return ok(
+              await handle.invoke("workspaceFiles", "list", [sessionId, dir]),
+            );
+          }
+          return httpErr;
+        }
+      }
+      try {
+        return ok(
+          await handle.invoke("workspaceFiles", "list", [sessionId, dir]),
+        );
+      } catch (dshError) {
+        const cwd = await resolveWorkspaceCwd(handle, sessionId);
+        if (!cwd) throw dshError;
+        try {
+          return ok(await fetchWorkspaceFilesViaHttp(handle, cwd, dir));
+        } catch (httpError) {
+          return toWorkspaceHttpError(httpError);
+        }
+      }
     }
     case "workspace:readFile": {
       const filePath = strTrim(p, "path");
       if (!filePath) return invalid("missing_path");
       const rawOffset = finiteNum(p, "offset");
+      const rawLimit = finiteNum(p, "limit");
+      const startLine = finiteNum(p, "startLine");
+      const endLine = finiteNum(p, "endLine");
       const range = {
-        offset: rawOffset !== undefined && rawOffset >= 1 ? rawOffset : 1,
-        limit: finiteNum(p, "limit") ?? 2000,
+        offset:
+          rawOffset !== undefined && rawOffset >= 1
+            ? rawOffset
+            : startLine !== undefined && startLine >= 1
+              ? startLine
+              : 1,
+        limit:
+          rawLimit !== undefined && rawLimit >= 1
+            ? rawLimit
+            : startLine !== undefined &&
+                endLine !== undefined &&
+                endLine >= startLine
+              ? endLine - startLine + 1
+              : 2000,
       };
-      return ok(
-        await handle.invoke("workspaceFiles", "read", [
-          sessionId ?? "",
-          filePath,
-          range,
-        ]),
+      const httpRange = {
+        offset: rawOffset,
+        limit: rawLimit,
+        startLine,
+        endLine,
+      };
+      const explicitCwd = strTrim(p, "cwd");
+      const hasLiveDshSession = Boolean(
+        sessionId &&
+          !sessionId.startsWith("draft:") &&
+          !sessionId.startsWith("acp-"),
       );
+      const useHttpDirectly = Boolean(explicitCwd) || !hasLiveDshSession;
+      if (useHttpDirectly) {
+        const cwd = await resolveWorkspaceCwd(handle, sessionId, explicitCwd);
+        if (!cwd) return invalid("missing_workspace_cwd");
+        try {
+          return ok(
+            await readWorkspaceFileViaHttp(handle, cwd, filePath, httpRange),
+          );
+        } catch (error) {
+          const httpErr = toWorkspaceHttpError(error);
+          if (httpErr.code === "UNSUPPORTED" && hasLiveDshSession) {
+            return ok(
+              await handle.invoke("workspaceFiles", "read", [
+                sessionId,
+                filePath,
+                range,
+              ]),
+            );
+          }
+          return httpErr;
+        }
+      }
+      try {
+        return ok(
+          await handle.invoke("workspaceFiles", "read", [
+            sessionId,
+            filePath,
+            range,
+          ]),
+        );
+      } catch (dshError) {
+        const cwd = await resolveWorkspaceCwd(handle, sessionId);
+        if (!cwd) throw dshError;
+        try {
+          return ok(
+            await readWorkspaceFileViaHttp(handle, cwd, filePath, httpRange),
+          );
+        } catch (httpError) {
+          return toWorkspaceHttpError(httpError);
+        }
+      }
     }
     case "workspace:git": {
       const mode = p.mode === "head" || p.mode === "full" ? p.mode : undefined;
@@ -689,19 +787,30 @@ export async function dispatchNodeRpc(
       }
       case "sessions:stop":
       case "chat:abort":
-        return !sessionId
-          ? invalid("missing_session_id")
-          : ok(await handle.invoke("session", "cancel", [{ sessionId }]));
+        if (!sessionId) return invalid("missing_session_id");
+        if (p.isSubagent === true) {
+          return ok(
+            await handle.invoke("subagents", "interruptByUser", [sessionId]),
+          );
+        }
+        return ok(await handle.invoke("session", "cancel", [{ sessionId }]));
       case "sessions:follow":
         return !sessionId
           ? invalid("missing_session_id")
-          : streams.followSession(handle, sessionId);
+          : streams.followSession(
+              handle,
+              sessionId,
+              normalizeSubagentRef(p.subagent),
+            );
       case "sessions:unfollow":
         return streams.unfollowSession(sessionId);
       case "chat:history": {
         if (!sessionId) return invalid("missing_session_id");
         const req = compactObj({
-          address: { kind: "session", sessionId },
+          address: buildSessionAddress(
+            sessionId,
+            normalizeSubagentRef(p.subagent),
+          ),
           beforeSeq: parseIntOpt(p.beforeSeq) ?? parseIntOpt(p.cursor),
           throughSeq: parseIntOpt(p.throughSeq),
           maxMessages: finiteNum(p, "limit"),
@@ -719,6 +828,23 @@ export async function dispatchNodeRpc(
               : undefined;
         if (!sessionId || text === undefined)
           return invalid("missing_session_or_text");
+        if (p.isSubagent === true) {
+          if (p.subagentMode === "one-shot") {
+            return {
+              ok: false,
+              error: "该子代理为一次性任务，仅支持只读查看",
+              code: "SUBAGENT_NOT_RESUMABLE",
+            };
+          }
+          const req = compactObj({
+            requestId: strTrim(p, "requestId") ?? nextId(),
+            childSessionId: sessionId,
+            delivery: method === "chat:steer" ? "steer" : "queue",
+            content: buildPromptContent(text, p.attachments),
+            clientTimeZone: strTrim(p, "clientTimeZone"),
+          });
+          return ok(await handle.invoke("subagents", "prompt", [req]));
+        }
         const req = {
           requestId: strTrim(p, "requestId") ?? nextId(),
           sessionId,

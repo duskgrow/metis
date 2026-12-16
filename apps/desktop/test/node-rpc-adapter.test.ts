@@ -10,8 +10,10 @@ import {
   type NodeConnectionState,
 } from "@metis/dsh-adapter";
 import {
+  buildSessionAddress,
   createNodeRpcAdapter,
   parseLocalServerReadinessLine,
+  resolveWorkspaceCwd,
   type DesktopConfig,
   type DesktopNodeItem,
   type NodeConnectionPoolLike,
@@ -2035,6 +2037,750 @@ test("workspace:gitWorktreeRemove validates params, forwards POST payload, and p
     );
     assert.equal(unsupported.ok, false);
     assert.equal(unsupported.code, "UNSUPPORTED");
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("buildSessionAddress and subagent follow/reconnect/history/prompt/interruptByUser routing", async () => {
+  assert.deepEqual(buildSessionAddress("s-1"), {
+    kind: "session",
+    sessionId: "s-1",
+  });
+  assert.deepEqual(
+    buildSessionAddress("child-1", { parentSessionId: "parent-1" }),
+    {
+      kind: "subagent",
+      parentSessionId: "parent-1",
+      childSessionId: "child-1",
+      mode: "unknown",
+    },
+  );
+  assert.deepEqual(
+    buildSessionAddress("child-1", {
+      parentSessionId: "parent-1",
+      mode: "continuable",
+    }),
+    {
+      kind: "subagent",
+      parentSessionId: "parent-1",
+      childSessionId: "child-1",
+      mode: "continuable",
+    },
+  );
+
+  const invoked: Array<{
+    service: string;
+    method: string;
+    args: readonly unknown[];
+  }> = [];
+  const followOpenCalls: Array<{
+    service: string;
+    method: string;
+    args: readonly unknown[];
+  }> = [];
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      invoke: (service, method, args) => {
+        invoked.push({ service, method, args });
+        if (service === "subagents" && method === "prompt") {
+          return { messageId: "msg-sub-1" };
+        }
+        if (service === "subagents" && method === "interruptByUser") {
+          return { accepted: true };
+        }
+        return { service, method, args };
+      },
+      openStream: (service, method, args) => {
+        if (service === "session" && method === "follow") {
+          followOpenCalls.push({ service, method, args });
+        }
+        return createFakeStream().stream;
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "req-sub-1",
+  });
+
+  try {
+    // 1. Subagent follow uses subagent address with activate: false
+    const followRes = await adapter.call("local-private", "sessions:follow", {
+      nodeId: "local-private",
+      sessionId: "child-1",
+      subagent: { parentSessionId: "parent-1", mode: "continuable" },
+    });
+    assert.deepEqual(followRes, {
+      ok: true,
+      data: { following: true, sessionId: "child-1" },
+    });
+    assert.deepEqual(followOpenCalls[0], {
+      service: "session",
+      method: "follow",
+      args: [
+        {
+          address: {
+            kind: "subagent",
+            parentSessionId: "parent-1",
+            childSessionId: "child-1",
+            mode: "continuable",
+          },
+          activate: false,
+          assistantStream: true,
+        },
+      ],
+    });
+
+    // 2. Connection restored reconnects with the exact same subagent address
+    const fakeHandle = fakePool.handles.get("local-private")!;
+    fakeHandle.setState("reconnecting");
+    fakeHandle.setState("connected");
+    assert.equal(followOpenCalls.length, 2);
+    assert.deepEqual(followOpenCalls[1], followOpenCalls[0]);
+
+    // 3. chat:history uses subagent SessionAddress
+    const histRes = await adapter.call("local-private", "chat:history", {
+      nodeId: "local-private",
+      sessionId: "child-1",
+      subagent: { parentSessionId: "parent-1", mode: "one-shot" },
+      limit: 50,
+    });
+    assert.equal(histRes.ok, true);
+    assert.deepEqual(invoked.at(-1), {
+      service: "session",
+      method: "events",
+      args: [
+        {
+          address: {
+            kind: "subagent",
+            parentSessionId: "parent-1",
+            childSessionId: "child-1",
+            mode: "one-shot",
+          },
+          maxMessages: 50,
+        },
+      ],
+    });
+
+    // 4. chat:send / chat:steer on continuable subagent route to subagents/prompt
+    const sendRes = await adapter.call("local-private", "chat:send", {
+      nodeId: "local-private",
+      sessionId: "child-1",
+      text: "continue task",
+      isSubagent: true,
+      subagentMode: "continuable",
+      clientTimeZone: "Asia/Shanghai",
+    });
+    assert.deepEqual(sendRes, { ok: true, data: { messageId: "msg-sub-1" } });
+    assert.deepEqual(invoked.at(-1), {
+      service: "subagents",
+      method: "prompt",
+      args: [
+        {
+          requestId: "req-sub-1",
+          childSessionId: "child-1",
+          delivery: "queue",
+          content: [{ type: "text", text: "continue task" }],
+          clientTimeZone: "Asia/Shanghai",
+        },
+      ],
+    });
+
+    const steerRes = await adapter.call("local-private", "chat:steer", {
+      nodeId: "local-private",
+      sessionId: "child-1",
+      text: "pivot now",
+      isSubagent: true,
+    });
+    assert.deepEqual(steerRes, { ok: true, data: { messageId: "msg-sub-1" } });
+    assert.deepEqual(invoked.at(-1), {
+      service: "subagents",
+      method: "prompt",
+      args: [
+        {
+          requestId: "req-sub-1",
+          childSessionId: "child-1",
+          delivery: "steer",
+          content: [{ type: "text", text: "pivot now" }],
+        },
+      ],
+    });
+
+    // 5. one-shot subagent prompt is rejected cleanly without invoking DSH
+    const invokeCountBeforeOneShot = invoked.length;
+    const oneShotRes = await adapter.call("local-private", "chat:send", {
+      nodeId: "local-private",
+      sessionId: "child-1",
+      text: "should fail",
+      isSubagent: true,
+      subagentMode: "one-shot",
+    });
+    assert.equal(oneShotRes.ok, false);
+    assert.equal(oneShotRes.code, "SUBAGENT_NOT_RESUMABLE");
+    assert.equal(invoked.length, invokeCountBeforeOneShot);
+
+    // 6. sessions:stop and chat:abort route to subagents/interruptByUser
+    const stopRes = await adapter.call("local-private", "sessions:stop", {
+      nodeId: "local-private",
+      sessionId: "child-1",
+      isSubagent: true,
+    });
+    assert.deepEqual(stopRes, { ok: true, data: { accepted: true } });
+    assert.deepEqual(invoked.at(-1), {
+      service: "subagents",
+      method: "interruptByUser",
+      args: ["child-1"],
+    });
+
+    const abortRes = await adapter.call("local-private", "chat:abort", {
+      nodeId: "local-private",
+      sessionId: "child-1",
+      isSubagent: true,
+    });
+    assert.deepEqual(abortRes, { ok: true, data: { accepted: true } });
+    assert.deepEqual(invoked.at(-1), {
+      service: "subagents",
+      method: "interruptByUser",
+      args: ["child-1"],
+    });
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("pumpSessionFollow emits session.error on active stream failure but suppresses error after unfollow", async () => {
+  const events: StreamEvent[] = [];
+  let rejectNext: ((err: Error) => void) | undefined;
+
+  const makeFailingStream = (): MetisRemoteStream<unknown, unknown> => {
+    let closed = false;
+    return {
+      send() {},
+      end() {
+        closed = true;
+      },
+      dispose() {
+        closed = true;
+      },
+      [Symbol.asyncIterator]() {
+        return {
+          next() {
+            if (closed) return Promise.resolve({ done: true, value: undefined });
+            return new Promise<IteratorResult<unknown>>((_resolve, reject) => {
+              rejectNext = reject;
+            });
+          },
+          return() {
+            closed = true;
+            return Promise.resolve({ done: true, value: undefined });
+          },
+        };
+      },
+    };
+  };
+
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      openStream: (service, method) => {
+        if (service === "session" && method === "follow") {
+          return makeFailingStream();
+        }
+        return createFakeStream().stream;
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    onStreamEvent: (e) => events.push(e),
+    now: () => 2000,
+  });
+
+  try {
+    // 1. Active stream rejects -> emits session.error
+    await adapter.call("local-private", "sessions:follow", {
+      nodeId: "local-private",
+      sessionId: "child-err",
+      subagent: { parentSessionId: "p1", mode: "unknown" },
+    });
+    const activeReject = rejectNext!;
+    const err = Object.assign(new Error("session/agent-busy"), {
+      code: "session/agent-busy",
+    });
+    activeReject(err);
+    await new Promise((r) => setTimeout(r, 15));
+
+    const errEvents = events.filter((e) => e.type === "session.error");
+    assert.equal(errEvents.length, 1);
+    assert.deepEqual(errEvents[0], {
+      type: "session.error",
+      nodeId: "local-private",
+      sessionId: "child-err",
+      timestamp: 2000,
+      payload: {
+        message: "session/agent-busy",
+        code: "session/agent-busy",
+        source: "session.follow",
+      },
+    });
+
+    // 2. Stream rejects AFTER unfollow -> suppressed (no spurious session.error)
+    events.length = 0;
+    await adapter.call("local-private", "sessions:follow", {
+      nodeId: "local-private",
+      sessionId: "child-unfollow",
+    });
+    const staleReject = rejectNext!;
+    await adapter.call("local-private", "sessions:unfollow", {
+      nodeId: "local-private",
+      sessionId: "child-unfollow",
+    });
+    staleReject(new Error("stream closed"));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(events.filter((e) => e.type === "session.error").length, 0);
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("resolveWorkspaceCwd resolves acp-* sessions via /api/metis/acp/sessions so workspace:diff and workspace:git work for ACP", async () => {
+  const fetchedUrls: string[] = [];
+  let sessionListCalls = 0;
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      invoke: (service, method) => {
+        if (service === "session" && method === "list") {
+          sessionListCalls += 1;
+          return { items: [{ sessionId: "dsh-1", cwd: "/srv/dsh-repo" }] };
+        }
+        return {};
+      },
+      fetchJson: (path) => {
+        fetchedUrls.push(path);
+        if (path === "/api/metis/acp/sessions") {
+          return {
+            sessions: [
+              { sessionId: "acp-claude-123", cwd: "/srv/acp-repo" },
+              { sessionId: "acp-other", cwd: "/srv/other-repo" },
+            ],
+          };
+        }
+        if (path.startsWith("/api/metis/workspace-diff?")) {
+          return {
+            scope: "working-tree",
+            isGitRepo: true,
+            total: 1,
+            added: 4,
+            deleted: 1,
+            files: [{ path: "src/app.ts", status: "M", added: 4, deleted: 1 }],
+          };
+        }
+        if (path.startsWith("/api/metis/workspace-git?")) {
+          return {
+            cwd: "/srv/acp-repo",
+            pathExists: true,
+            isGitRepo: true,
+            isWorktree: false,
+            branch: "main",
+            detached: false,
+            refreshedAt: 1234,
+          };
+        }
+        return {};
+      },
+    }),
+  );
+
+  // Direct unit check on resolveWorkspaceCwd
+  const directHandle = createFakeHandle("local-private", {
+    invoke: () => {
+      throw new Error("should not call DSH session/list for acp-* fast path");
+    },
+    fetchJson: (path) => {
+      if (path === "/api/metis/acp/sessions") {
+        return {
+          sessions: [{ sessionId: "acp-42", cwd: "/srv/acp-direct" }],
+        };
+      }
+      return {};
+    },
+  });
+  assert.equal(
+    await resolveWorkspaceCwd(directHandle.handle, "acp-42"),
+    "/srv/acp-direct",
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+  });
+
+  try {
+    const diffRes = await adapter.call<{
+      isGitRepo: boolean;
+      total: number;
+      files: Array<{ path: string }>;
+    }>("local-private", "workspace:diff", {
+      nodeId: "local-private",
+      sessionId: "acp-claude-123",
+    });
+    assert.equal(diffRes.ok, true);
+    if (diffRes.ok) {
+      assert.equal(diffRes.data.isGitRepo, true);
+      assert.equal(diffRes.data.total, 1);
+      assert.equal(diffRes.data.files[0]?.path, "src/app.ts");
+    }
+    assert.equal(sessionListCalls, 0);
+    assert.deepEqual(fetchedUrls, [
+      "/api/metis/acp/sessions",
+      "/api/metis/workspace-diff?cwd=%2Fsrv%2Facp-repo",
+    ]);
+
+    fetchedUrls.length = 0;
+    const gitRes = await adapter.call<{ isGitRepo: boolean; branch: string }>(
+      "local-private",
+      "workspace:git",
+      {
+        nodeId: "local-private",
+        sessionId: "acp-claude-123",
+        mode: "head",
+      },
+    );
+    assert.equal(gitRes.ok, true);
+    if (gitRes.ok) {
+      assert.equal(gitRes.data.isGitRepo, true);
+      assert.equal(gitRes.data.branch, "main");
+    }
+    assert.deepEqual(fetchedUrls, [
+      "/api/metis/acp/sessions",
+      "/api/metis/workspace-git?cwd=%2Fsrv%2Facp-repo&mode=head",
+    ]);
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("workspace:files and workspace:readFile support explicit cwd, draft, ACP, and DSH-to-HTTP fallback", async () => {
+  const fetchedUrls: string[] = [];
+  const dshCalls: Array<{
+    service: string;
+    method: string;
+    args: readonly unknown[];
+  }> = [];
+  let failDshWorkspaceFiles = false;
+
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      invoke: (service, method, args) => {
+        dshCalls.push({ service, method, args });
+        if (service === "workspaceFiles" && failDshWorkspaceFiles) {
+          throw new Error("session cold / unavailable");
+        }
+        if (service === "session" && method === "list") {
+          return { items: [{ sessionId: "s-cold", cwd: "/srv/cold-repo" }] };
+        }
+        return { service, method, args };
+      },
+      fetchJson: (path) => {
+        fetchedUrls.push(path);
+        if (path === "/api/metis/acp/sessions") {
+          return {
+            sessions: [{ sessionId: "acp-99", cwd: "/srv/acp-files-repo" }],
+          };
+        }
+        if (path.startsWith("/api/metis/workspace-files?")) {
+          return {
+            path: "src",
+            entries: [{ name: "index.ts", type: "file", size: 42 }],
+            truncated: false,
+          };
+        }
+        if (path.startsWith("/api/metis/workspace-file?")) {
+          return {
+            text: "export const ok = true;\n",
+            lines: 1,
+            eof: true,
+          };
+        }
+        return {};
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+  });
+
+  try {
+    // 1. Explicit cwd (empty workspace, no sessionId) routes directly to HTTP
+    const emptyWsFiles = await adapter.call("local-private", "workspace:files", {
+      nodeId: "local-private",
+      cwd: "/srv/empty-ws",
+      dir: "src",
+    });
+    assert.equal(emptyWsFiles.ok, true);
+    assert.equal(dshCalls.length, 0);
+    assert.equal(
+      fetchedUrls[0],
+      "/api/metis/workspace-files?cwd=%2Fsrv%2Fempty-ws&dir=src",
+    );
+
+    fetchedUrls.length = 0;
+    const emptyWsRead = await adapter.call(
+      "local-private",
+      "workspace:readFile",
+      {
+        nodeId: "local-private",
+        cwd: "/srv/empty-ws",
+        path: "src/index.ts",
+        startLine: 10,
+        endLine: 40,
+      },
+    );
+    assert.equal(emptyWsRead.ok, true);
+    assert.equal(dshCalls.length, 0);
+    assert.equal(
+      fetchedUrls[0],
+      "/api/metis/workspace-file?cwd=%2Fsrv%2Fempty-ws&path=src%2Findex.ts&startLine=10&endLine=40",
+    );
+
+    // 2. Draft session with explicit cwd routes directly to HTTP (with offset/limit -> startLine/endLine)
+    fetchedUrls.length = 0;
+    const draftRead = await adapter.call(
+      "local-private",
+      "workspace:readFile",
+      {
+        nodeId: "local-private",
+        sessionId: "draft:local-private:new",
+        cwd: "/srv/draft-ws",
+        path: "README.md",
+        offset: 1,
+        limit: 200,
+      },
+    );
+    assert.equal(draftRead.ok, true);
+    assert.equal(
+      fetchedUrls[0],
+      "/api/metis/workspace-file?cwd=%2Fsrv%2Fdraft-ws&path=README.md&startLine=1&endLine=200",
+    );
+
+    // 3. ACP session without explicit cwd resolves via /api/metis/acp/sessions then HTTP
+    fetchedUrls.length = 0;
+    const acpFiles = await adapter.call("local-private", "workspace:files", {
+      nodeId: "local-private",
+      sessionId: "acp-99",
+      dir: ".",
+    });
+    assert.equal(acpFiles.ok, true);
+    assert.deepEqual(fetchedUrls, [
+      "/api/metis/acp/sessions",
+      "/api/metis/workspace-files?cwd=%2Fsrv%2Facp-files-repo",
+    ]);
+
+    fetchedUrls.length = 0;
+    const acpRead = await adapter.call("local-private", "workspace:readFile", {
+      nodeId: "local-private",
+      sessionId: "acp-99",
+      path: "src/index.ts",
+    });
+    assert.equal(acpRead.ok, true);
+    assert.deepEqual(fetchedUrls, [
+      "/api/metis/acp/sessions",
+      "/api/metis/workspace-file?cwd=%2Fsrv%2Facp-files-repo&path=src%2Findex.ts",
+    ]);
+
+    // 4. Cold DSH session fails workspaceFiles.list/read -> falls back to resolveWorkspaceCwd + HTTP
+    failDshWorkspaceFiles = true;
+    fetchedUrls.length = 0;
+    dshCalls.length = 0;
+    const coldFiles = await adapter.call("local-private", "workspace:files", {
+      nodeId: "local-private",
+      sessionId: "s-cold",
+      dir: "src",
+    });
+    assert.equal(coldFiles.ok, true);
+    assert.equal(dshCalls[0]?.service, "workspaceFiles");
+    assert.equal(dshCalls[0]?.method, "list");
+    assert.equal(dshCalls[1]?.service, "session");
+    assert.equal(dshCalls[1]?.method, "list");
+    assert.equal(
+      fetchedUrls[0],
+      "/api/metis/workspace-files?cwd=%2Fsrv%2Fcold-repo&dir=src",
+    );
+
+    fetchedUrls.length = 0;
+    dshCalls.length = 0;
+    const coldRead = await adapter.call("local-private", "workspace:readFile", {
+      nodeId: "local-private",
+      sessionId: "s-cold",
+      path: "src/index.ts",
+    });
+    assert.equal(coldRead.ok, true);
+    assert.equal(dshCalls[0]?.service, "workspaceFiles");
+    assert.equal(dshCalls[0]?.method, "read");
+    assert.equal(
+      fetchedUrls[0],
+      "/api/metis/workspace-file?cwd=%2Fsrv%2Fcold-repo&path=src%2Findex.ts",
+    );
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("workspace:files and workspace:readFile fall back to DSH RPC on legacy node HTTP 404 when live sessionId is provided with cwd", async () => {
+  const dshCalls: Array<{
+    service: string;
+    method: string;
+    args: readonly unknown[];
+  }> = [];
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      invoke: (service, method, args) => {
+        dshCalls.push({ service, method, args });
+        return { service, method, args };
+      },
+      fetchJson: (path) => {
+        throw new Error(
+          `dsh-adapter: fetchJson(${path}) failed on node "local-private" with HTTP 404: Not Found`,
+        );
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+  });
+
+  try {
+    const listRes = await adapter.call("local-private", "workspace:files", {
+      nodeId: "local-private",
+      sessionId: "s-live-1",
+      cwd: "/srv/legacy-repo",
+      dir: "src",
+    });
+    assert.equal(listRes.ok, true);
+    assert.deepEqual(dshCalls[0], {
+      service: "workspaceFiles",
+      method: "list",
+      args: ["s-live-1", "src"],
+    });
+
+    const readRes = await adapter.call("local-private", "workspace:readFile", {
+      nodeId: "local-private",
+      sessionId: "s-live-1",
+      cwd: "/srv/legacy-repo",
+      path: "src/app.ts",
+      startLine: 5,
+      endLine: 20,
+    });
+    assert.equal(readRes.ok, true);
+    assert.deepEqual(dshCalls[1], {
+      service: "workspaceFiles",
+      method: "read",
+      args: ["s-live-1", "src/app.ts", { offset: 5, limit: 16 }],
+    });
+
+    // Empty workspace (no live DSH session) still surfaces UNSUPPORTED on legacy 404
+    const noSessionRes = await adapter.call("local-private", "workspace:files", {
+      nodeId: "local-private",
+      cwd: "/srv/legacy-repo",
+      dir: ".",
+    });
+    assert.equal(noSessionRes.ok, false);
+    assert.equal(noSessionRes.code, "UNSUPPORTED");
+  } finally {
+    await adapter.dispose();
+  }
+});
+
+test("root sessions:follow uses passive activate: false initially and after reconnect while streaming live events", async () => {
+  const followOpenCalls: Array<{
+    readonly service: string;
+    readonly method: string;
+    readonly args: readonly unknown[];
+  }> = [];
+  const followStreams: Array<ReturnType<typeof createFakeStream>> = [];
+  const events: StreamEvent[] = [];
+
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      openStream: (service, method, args) => {
+        const ctrl = createFakeStream();
+        if (service === "session" && method === "follow") {
+          followOpenCalls.push({ service, method, args });
+          followStreams.push(ctrl);
+        }
+        return ctrl.stream;
+      },
+    }),
+  );
+
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    onStreamEvent: (ev) => events.push(ev),
+  });
+
+  try {
+    const res = await adapter.call("local-private", "sessions:follow", {
+      nodeId: "local-private",
+      sessionId: "root-cold-1",
+    });
+    assert.deepEqual(res, {
+      ok: true,
+      data: { following: true, sessionId: "root-cold-1" },
+    });
+    assert.deepEqual(followOpenCalls[0], {
+      service: "session",
+      method: "follow",
+      args: [
+        {
+          address: { kind: "session", sessionId: "root-cold-1" },
+          activate: false,
+          assistantStream: true,
+        },
+      ],
+    });
+
+    // Live assistantStream chunks still stream when passive follow is active
+    followStreams[0]?.push({
+      type: "assistant-stream",
+      frame: {
+        type: "chunk",
+        chunk: { type: "text-delta", text: "hello live" },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(
+      events.some(
+        (ev) =>
+          ev.type === "conversation.delta" &&
+          ev.sessionId === "root-cold-1" &&
+          (ev.payload as { delta?: string })?.delta === "hello live",
+      ),
+    );
+
+    // Connection restore also re-opens follow with activate: false
+    const fakeHandle = fakePool.handles.get("local-private")!;
+    fakeHandle.setState("reconnecting");
+    fakeHandle.setState("connected");
+    assert.equal(followOpenCalls.length, 2);
+    assert.deepEqual(followOpenCalls[1], followOpenCalls[0]);
   } finally {
     await adapter.dispose();
   }

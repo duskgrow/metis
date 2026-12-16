@@ -249,8 +249,16 @@
     animation: metis-tool-running-pulse 1.8s ease-in-out infinite;
   }
 }
+.tool-row-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  border-radius: 7px;
+}
 .tool-row-btn {
-  width: 100%;
+  flex: 1 1 0;
+  min-width: 0;
   padding: 6px 10px;
   display: flex;
   align-items: center;
@@ -268,7 +276,37 @@
   background: var(--metis-bg-hover);
   color: var(--metis-text-primary);
 }
-.tool-row-card.open .tool-row-btn {
+.tool-subagent-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  margin-right: 6px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  flex-shrink: 0;
+  white-space: nowrap;
+  color: var(--metis-accent);
+  background: color-mix(in oklch, var(--metis-accent) 10%, transparent);
+  border: 1px solid
+    color-mix(in oklch, var(--metis-accent) 26%, var(--metis-border-subtle));
+  transition:
+    background-color 100ms ease,
+    border-color 100ms ease,
+    color 100ms ease;
+}
+.tool-subagent-link-btn:hover {
+  background: color-mix(in oklch, var(--metis-accent) 16%, transparent);
+  border-color: color-mix(
+    in oklch,
+    var(--metis-accent) 46%,
+    var(--metis-border-strong)
+  );
+  color: var(--metis-text-primary);
+}
+.tool-row-card.open .tool-row-header {
   position: sticky;
   top: 0;
   z-index: 5;
@@ -278,6 +316,9 @@
     var(--metis-border-hairline, var(--metis-border-subtle));
   box-shadow: 0 -2px 0 var(--metis-bg-canvas);
 }
+.tool-row-card.open .tool-row-btn {
+  border-radius: 8px 0 0 0;
+}
 .tool-row-card.open .tool-row-btn:hover:not(:disabled) {
   background: color-mix(
     in oklch,
@@ -285,7 +326,7 @@
     var(--metis-bg-surface, var(--metis-bg-elevated))
   );
 }
-.tool-row-card.open[data-status="error"] .tool-row-btn {
+.tool-row-card.open[data-status="error"] .tool-row-header {
   background: color-mix(
     in oklch,
     var(--metis-status-danger) 6%,
@@ -295,12 +336,12 @@
     inset 3px 0 0 var(--metis-status-danger),
     0 -2px 0 var(--metis-bg-canvas);
 }
-.tool-row-card.open[data-status="running"] .tool-row-btn {
+.tool-row-card.open[data-status="running"] .tool-row-header {
   box-shadow:
     inset 2.5px 0 0 var(--metis-status-working),
     0 -2px 0 var(--metis-bg-canvas);
 }
-.tool-timeline.inline .tool-row-card.open .tool-row-btn {
+.tool-timeline.inline .tool-row-card.open .tool-row-header {
   z-index: 4;
 }
 .tool-row-main {
@@ -874,6 +915,26 @@
 .cmdk-item:hover {
   background: var(--metis-accent-subtle);
 }
+.cmdk-item-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.cmdk-item-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  flex-shrink: 0;
+  color: var(--metis-text-secondary);
+  background: color-mix(in oklch, var(--metis-text-muted) 12%, transparent);
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+}
 .cmdk-item-sub {
   font-size: 11.5px;
   color: var(--metis-text-muted);
@@ -983,6 +1044,207 @@
 }
 .session-empty-hint-sep {
   opacity: 0.5;
+}
+
+/* Honest Session Error Canvas */
+.session-error-canvas {
+  background: radial-gradient(
+    ellipse 70% 56% at 50% 34%,
+    color-mix(in oklch, var(--metis-status-danger) 7%, transparent),
+    transparent 72%
+  );
+}
+.session-error-icon-wrap {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--metis-status-danger);
+  background: color-mix(in oklch, var(--metis-status-danger) 12%, transparent);
+  border: 1px solid
+    color-mix(in oklch, var(--metis-status-danger) 28%, transparent);
+}
+.session-error-detail {
+  max-width: 440px;
+  color: var(--metis-text-secondary);
+  word-break: break-word;
+}
+.session-error-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* Empty Workspace Landing Canvas (Linear / Codex-inspired) */
+.workspace-landing {
+  margin: auto;
+  padding: 40px 24px 36px;
+  max-width: 580px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 20px;
+  border-radius: 20px;
+  background: radial-gradient(
+    ellipse 74% 58% at 50% 28%,
+    color-mix(in oklch, var(--metis-accent) 6%, transparent),
+    transparent 74%
+  );
+}
+.workspace-landing-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+}
+.workspace-landing-title-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 100%;
+}
+.workspace-landing-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--metis-text-secondary);
+  background: var(--metis-bg-surface, var(--metis-bg-elevated));
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  box-shadow: var(--metis-surface-highlight, inset 0 1px 0 oklch(1 0 0 / 0.06));
+}
+.workspace-landing-icon.is-worktree {
+  color: var(--metis-accent);
+  border-color: color-mix(
+    in oklch,
+    var(--metis-accent) 30%,
+    var(--metis-border-subtle)
+  );
+  background: color-mix(
+    in oklch,
+    var(--metis-accent) 8%,
+    var(--metis-bg-surface, var(--metis-bg-elevated))
+  );
+}
+.workspace-landing-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--metis-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+.workspace-landing-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--metis-text-secondary);
+  background: var(--metis-bg-surface, var(--metis-bg-elevated));
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  flex-shrink: 0;
+}
+.workspace-landing-dirty-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--metis-status-working);
+  flex-shrink: 0;
+}
+.workspace-landing-path {
+  font-size: 11.5px;
+  color: var(--metis-text-muted);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 8px;
+}
+.workspace-landing-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+.workspace-landing-action-btn {
+  height: 36px;
+  padding: 0 13px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--metis-text-secondary);
+  background: var(--metis-bg-surface, var(--metis-bg-elevated));
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  box-shadow: var(--metis-surface-highlight, inset 0 1px 0 oklch(1 0 0 / 0.06));
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  transition:
+    background-color 110ms ease,
+    border-color 110ms ease,
+    color 110ms ease,
+    transform 110ms ease;
+}
+.workspace-landing-action-btn:hover:not(:disabled) {
+  color: var(--metis-text-primary);
+  border-color: color-mix(
+    in oklch,
+    var(--metis-accent) 40%,
+    var(--metis-border-strong)
+  );
+  background: color-mix(
+    in oklch,
+    var(--metis-accent) 6%,
+    var(--metis-bg-surface, var(--metis-bg-elevated))
+  );
+  transform: translateY(-1px);
+}
+@media (prefers-reduced-motion: reduce) {
+  .workspace-landing-action-btn:hover:not(:disabled) {
+    transform: none;
+  }
+}
+.workspace-landing-start {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 9px;
+  margin-top: 2px;
+}
+.workspace-landing-cta {
+  height: 34px;
+  padding: 0 16px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.workspace-landing-hint {
+  font-size: 11.5px;
+  color: var(--metis-text-muted);
 }
 
 /* Collapsible Reasoning & System Context Trace */

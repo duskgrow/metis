@@ -14,6 +14,7 @@ import { workspaceGitKey } from "./bridge/electron-actions";
 import { pathBaseName, sameWorkspacePath } from "./bridge/path-utils";
 import { findBorrowableSessionId } from "./bridge/snapshot-utils";
 import type {
+  ActiveWorkspaceContext,
   ComposerAttachment,
   DesktopSnapshot,
   DraftGitConfig,
@@ -185,31 +186,60 @@ function DesktopWorkspace({
     snapshot.sessions.find((s) => s.id === snapshot.activeSessionId) ??
     snapshot.draftSession ??
     null;
+  const activeWorkspace = snapshot.activeWorkspace ?? null;
   const activeSessionKey = activeSession?.id ?? null;
-  const borrowedSessionId = useMemo(
-    () =>
-      activeSession?.isDraft
-        ? findBorrowableSessionId(snapshot.sessions, activeSession)
-        : undefined,
-    [activeSession, snapshot.sessions],
-  );
+  const activeContextKey =
+    activeSessionKey ??
+    (activeWorkspace
+      ? `${activeWorkspace.hostId}::${activeWorkspace.worktreePath ?? activeWorkspace.cwd}`
+      : null);
+  const borrowedSessionId = useMemo(() => {
+    if (
+      activeSession?.isDraft ||
+      (activeSession && isAcpSessionId(activeSession.id))
+    ) {
+      return findBorrowableSessionId(snapshot.sessions, activeSession);
+    }
+    if (!activeSession && activeWorkspace) {
+      return findBorrowableSessionId(snapshot.sessions, {
+        hostId: activeWorkspace.hostId,
+        cwd: activeWorkspace.worktreePath ?? activeWorkspace.cwd,
+        project: activeWorkspace.project,
+      });
+    }
+    return undefined;
+  }, [activeSession, activeWorkspace, snapshot.sessions]);
   const fallbackHost =
     visibleHosts.find((h) => h.status === "online") ??
     visibleHosts[0] ??
     snapshot.hosts[0] ??
     null;
-  const activeNodeId = activeSession?.hostId ?? fallbackHost?.id ?? "";
+  const activeNodeId =
+    activeSession?.hostId ?? activeWorkspace?.hostId ?? fallbackHost?.id ?? "";
   const activeHost =
     snapshot.hosts.find((h) => h.id === activeNodeId) ?? fallbackHost;
   const activeHostName = activeSession?.hostName ?? activeHost?.name ?? "本机";
   const activeWorkspaceId =
-    activeSession?.project ?? activeHost?.projects[0] ?? "";
+    activeSession?.project ??
+    activeWorkspace?.project ??
+    activeHost?.projects[0] ??
+    "";
+  const activeDraftWorktreePath =
+    activeSession?.isDraft &&
+    activeSession.draftGit?.mode === "existing-worktree" &&
+    activeSession.draftGit.worktreePath
+      ? activeSession.draftGit.worktreePath
+      : undefined;
+  const activeWorkspaceCwd =
+    activeDraftWorktreePath ??
+    activeSession?.cwd ??
+    activeWorkspace?.worktreePath ??
+    activeWorkspace?.cwd;
   const activeCwd =
-    activeSession?.cwd ?? (activeWorkspaceId ? `~/${activeWorkspaceId}` : "~");
-  const activeSessionHostOnline = Boolean(
-    activeSession &&
-    snapshot.hosts.find((h) => h.id === activeSession.hostId)?.status ===
-      "online",
+    activeWorkspaceCwd ?? (activeWorkspaceId ? `~/${activeWorkspaceId}` : "~");
+  const activeContextHostOnline = Boolean(
+    activeNodeId &&
+      snapshot.hosts.find((h) => h.id === activeNodeId)?.status === "online",
   );
 
   const gitStatusByCwdRef = useRef(snapshot.gitStatusByCwd);
@@ -217,37 +247,37 @@ function DesktopWorkspace({
   const activeGitTargetRef = useRef<{
     hostId: string;
     cwd: string;
-    sessionId: string;
+    sessionId?: string;
     online: boolean;
   } | null>(null);
   activeGitTargetRef.current =
-    activeSession && activeSession.cwd?.trim()
+    activeNodeId && activeWorkspaceCwd?.trim()
       ? {
-          hostId: activeSession.hostId,
-          cwd: activeSession.cwd.trim(),
-          sessionId: activeSession.id,
-          online: activeSessionHostOnline,
+          hostId: activeNodeId,
+          cwd: activeWorkspaceCwd.trim(),
+          ...(activeSession?.id ? { sessionId: activeSession.id } : {}),
+          online: activeContextHostOnline,
         }
       : null;
   const lastGitFocusRefreshAtRef = useRef(0);
 
   useEffect(() => {
-    const hostId = activeSession?.hostId;
-    const cwd = activeSession?.cwd?.trim();
+    const hostId = activeNodeId;
+    const cwd = activeWorkspaceCwd?.trim();
     const sessionId = activeSession?.id;
-    if (!hostId || !cwd || !sessionId || !activeSessionHostOnline) return;
+    if (!hostId || !cwd || !activeContextHostOnline) return;
     const key = workspaceGitKey(hostId, cwd);
     if (gitStatusByCwdRef.current[key]) return;
     lastGitFocusRefreshAtRef.current = Date.now();
     void bridge.refreshWorkspaceGit(hostId, cwd, {
       mode: "head",
-      sessionId,
+      ...(sessionId ? { sessionId } : {}),
     });
   }, [
     activeSession?.id,
-    activeSession?.hostId,
-    activeSession?.cwd,
-    activeSessionHostOnline,
+    activeNodeId,
+    activeWorkspaceCwd,
+    activeContextHostOnline,
     bridge,
   ]);
 
@@ -264,7 +294,7 @@ function DesktopWorkspace({
       lastGitFocusRefreshAtRef.current = now;
       void bridge.refreshWorkspaceGit(target.hostId, target.cwd, {
         mode: "head",
-        sessionId: target.sessionId,
+        ...(target.sessionId ? { sessionId: target.sessionId } : {}),
       });
     };
     const onFocus = () => triggerHeadRefresh();
@@ -286,7 +316,7 @@ function DesktopWorkspace({
     setComments([]);
     setIncomingAttachment(null);
     setAttentionBanner(null);
-  }, [activeSessionKey]);
+  }, [activeContextKey]);
 
   const nextOtherPending = useMemo(
     () =>
@@ -667,6 +697,14 @@ function DesktopWorkspace({
     [applyThemePref, theme],
   );
 
+  const selectSession = useCallback(
+    (id: string) => {
+      selectPrimaryTab("sessions");
+      void bridge.selectSession(id);
+    },
+    [bridge, selectPrimaryTab],
+  );
+
   useSyncFocusRegions(
     kb.activeRegion,
     [sidebarOpen, diffOpen, terminalOpen, activeSection, activeSessionKey],
@@ -681,12 +719,14 @@ function DesktopWorkspace({
     primaryTab: activeSection,
     sidebarOpen,
     diffPanelOpen: diffOpen,
+    inspectorTab,
     terminalOpen,
     composerTextareaRef: composerRef,
     setPrimaryTab: selectPrimaryTab,
     toggleArchiveView,
     setSidebarOpen,
     setDiffPanelOpen: setDiffOpen,
+    setInspectorTab,
     setInspectorFullWidth: setInspectorFull,
     setTerminalOpen,
     toggleCommandPalette,
@@ -694,6 +734,7 @@ function DesktopWorkspace({
     toggleSettings,
     toggleShortcutSheet,
     focusNextAttention,
+    onSelectSession: selectSession,
     onToggleTheme: toggleTheme,
   });
 
@@ -715,8 +756,35 @@ function DesktopWorkspace({
   const openSessionDiff = useCallback(() => {
     setInspectorTab("diff");
     setDiffOpen(true);
-    kb.focusRegion("inspector");
+    requestAnimationFrame(() => kb.focusRegion("inspector"));
   }, [kb]);
+  const openSessionFiles = useCallback(() => {
+    setInspectorTab("files");
+    setDiffOpen(true);
+    requestAnimationFrame(() => kb.focusRegion("inspector"));
+  }, [kb]);
+  const openTerminal = useCallback(() => {
+    setTerminalOpen(true);
+    requestAnimationFrame(() => kb.focusRegion("terminal"));
+  }, [kb]);
+  const handleOpenWorkspaceInspector = useCallback(
+    (ctx: ActiveWorkspaceContext, tab: InspectorTab) => {
+      selectPrimaryTab("sessions");
+      void bridge.selectWorkspace(ctx, { selectRecentSession: true });
+      setInspectorTab(tab);
+      setDiffOpen(true);
+      requestAnimationFrame(() => kb.focusRegion("inspector"));
+    },
+    [bridge, kb, selectPrimaryTab],
+  );
+  const handleOpenWorkspaceFiles = useCallback(
+    (ctx: ActiveWorkspaceContext) => handleOpenWorkspaceInspector(ctx, "files"),
+    [handleOpenWorkspaceInspector],
+  );
+  const handleOpenWorkspaceDiff = useCallback(
+    (ctx: ActiveWorkspaceContext) => handleOpenWorkspaceInspector(ctx, "diff"),
+    [handleOpenWorkspaceInspector],
+  );
   const addComment = useCallback((c: Omit<InlineDiffComment, "id">) => {
     commentSeqRef.current += 1;
     setComments((p) => [...p, { ...c, id: `cmt-${commentSeqRef.current}` }]);
@@ -817,10 +885,14 @@ function DesktopWorkspace({
     selectPrimaryTab("sessions");
     focusComposer();
   };
-  const selectSession = (id: string) => {
-    selectPrimaryTab("sessions");
-    void bridge.selectSession(id);
-  };
+  const handleSelectWorkspace = useCallback(
+    (ctx: ActiveWorkspaceContext) => {
+      selectPrimaryTab("sessions");
+      void bridge.selectWorkspace(ctx, { selectRecentSession: true });
+      notifyWorkspaceSwitch(ctx.project);
+    },
+    [bridge, notifyWorkspaceSwitch, selectPrimaryTab],
+  );
   const createSession = useCallback(
     (hostId: string, project: string, initialDraftGit?: DraftGitConfig) => {
       selectPrimaryTab("sessions");
@@ -1102,6 +1174,8 @@ function DesktopWorkspace({
             onCreateSessionInWorktree={handleCreateSessionInWorktree}
             onOpenCreateWorktree={setCreateWorktreeTarget}
             onRequestRemoveWorktree={setRemoveWorktreeTarget}
+            onOpenWorkspaceFiles={handleOpenWorkspaceFiles}
+            onOpenWorkspaceDiff={handleOpenWorkspaceDiff}
             onPickProjectFolder={pickProjectFolder}
             onFocusComposer={focusComposer}
             onOpenSettings={(tab = "models") => openSettings(tab)}
@@ -1127,10 +1201,12 @@ function DesktopWorkspace({
               <ConversationPane
                 snapshot={snapshot}
                 session={activeSession}
+                activeWorkspace={activeWorkspace}
                 sidebarOpen={sidebarOpen}
                 onRenameSession={(id, title) =>
                   void bridge.renameSession(id, title)
                 }
+                onSelectSession={selectSession}
                 onArchiveToggle={(id) => void bridge.toggleArchiveSession(id)}
                 onRestoreSession={handleRestoreSession}
                 openedFromArchive={openedArchivedFromView}
@@ -1156,6 +1232,8 @@ function DesktopWorkspace({
                 onReconnectHost={(hostId) => void bridge.reconnectHost(hostId)}
                 onOpenDiffFile={openDiffFile}
                 onOpenDiff={openSessionDiff}
+                onOpenFiles={openSessionFiles}
+                onOpenTerminal={openTerminal}
                 onOpenSettings={openSettings}
                 diffPanelOpen={diffOpen && inspectorTab === "diff"}
                 workspaceHighlightNonce={workspaceHighlightNonce}
@@ -1181,7 +1259,7 @@ function DesktopWorkspace({
                 nodeId={activeNodeId}
                 workspaceId={activeWorkspaceId}
                 sessionId={activeSession?.id}
-                cwd={activeSession?.cwd}
+                cwd={activeWorkspaceCwd}
                 isDraftSession={Boolean(activeSession?.isDraft)}
                 borrowedSessionId={borrowedSessionId}
                 hostName={activeHostName}
@@ -1284,7 +1362,11 @@ function DesktopWorkspace({
               nodeId={activeNodeId}
               hostName={activeHostName}
               sessionId={
-                activeSession?.isDraft ? borrowedSessionId : activeSession?.id
+                !activeSession ||
+                activeSession.isDraft ||
+                isAcpSessionId(activeSession.id)
+                  ? borrowedSessionId
+                  : activeSession.id
               }
               draftRequiresMessage={Boolean(
                 activeSession?.isDraft && !borrowedSessionId,
@@ -1328,6 +1410,7 @@ function DesktopWorkspace({
         terminalOpen={terminalOpen}
         onClose={() => setCmdOpen(false)}
         onSelectSession={selectSession}
+        onSelectWorkspace={handleSelectWorkspace}
         onCreateSession={createSession}
         onToggleDiffPanel={toggleDiff}
         onToggleTerminal={() => setTerminalOpen((v) => !v)}

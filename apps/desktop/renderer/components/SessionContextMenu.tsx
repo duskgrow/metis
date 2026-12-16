@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Archive,
   Copy,
+  CornerLeftUp,
   GitFork,
   Pencil,
   Pin,
@@ -11,6 +12,10 @@ import {
 import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
 import type { SessionItem } from "../bridge/types";
 import { useRegisterOverlay } from "../keyboard/context";
+import {
+  getSubagentDisplayTitle,
+  isSubagentSession,
+} from "./sidebar-subagent-utils";
 
 export interface ContextMenuState {
   session: SessionItem;
@@ -29,6 +34,7 @@ interface SessionContextMenuProps {
   onStopRun: (session: SessionItem) => void;
   onArchive: (session: SessionItem) => void;
   onRestore: (session: SessionItem) => void;
+  onJumpToParent?: (parentSessionId: string) => void;
 }
 
 export function SessionContextMenu({
@@ -40,12 +46,20 @@ export function SessionContextMenu({
   onStopRun,
   onArchive,
   onRestore,
+  onJumpToParent,
 }: SessionContextMenuProps) {
   useRegisterOverlay(true);
   const menuRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: menu.x, top: menu.y });
 
   const { session, hasCompletedTurn } = menu;
+  const isSubagent = isSubagentSession(session);
+  const canJumpToParent = Boolean(
+    isSubagent && session.parentSessionId && onJumpToParent,
+  );
+  const displayTitle = isSubagent
+    ? getSubagentDisplayTitle(session)
+    : session.title;
   const isBusy =
     session.status === "running" ||
     session.status === "approval" ||
@@ -53,6 +67,7 @@ export function SessionContextMenu({
   const isAcpSession =
     isAcpSessionId(session.id) || isAcpProvider(session.provider);
   const canFork =
+    !isSubagent &&
     !session.archived &&
     hasCompletedTurn &&
     !isBusy &&
@@ -116,12 +131,26 @@ export function SessionContextMenu({
       ref={menuRef}
       className="session-context-menu"
       role="menu"
-      aria-label={`会话「${session.title}」操作菜单`}
+      aria-label={`会话「${displayTitle}」操作菜单`}
       style={{ left: pos.left, top: pos.top }}
       onClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
     >
-      {!session.archived && (
+      {canJumpToParent && (
+        <button
+          type="button"
+          role="menuitem"
+          className="popover-item"
+          onClick={() => run(() => onJumpToParent!(session.parentSessionId!))}
+        >
+          <span className="menu-item-label">
+            <CornerLeftUp size={13} />
+            <span>跳到父会话</span>
+          </span>
+        </button>
+      )}
+
+      {!session.archived && !isSubagent && (
         <button
           type="button"
           role="menuitem"
@@ -151,7 +180,7 @@ export function SessionContextMenu({
         </button>
       )}
 
-      {!session.archived && (
+      {!session.archived && !isSubagent && (
         <span
           className="menu-item-tooltip-wrap"
           title={canFork ? undefined : forkDisabledReason}

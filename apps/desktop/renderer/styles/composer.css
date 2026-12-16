@@ -60,6 +60,83 @@
   border-color: var(--metis-border-subtle);
   background: color-mix(in oklch, var(--metis-text-muted) 10%, transparent);
 }
+.thread-subagent-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  flex: 0 1 auto;
+  margin-left: -6px;
+}
+.thread-subagent-parent-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--metis-text-secondary);
+  min-width: 0;
+  max-width: 180px;
+  transition:
+    background-color 95ms ease,
+    color 95ms ease;
+}
+.thread-subagent-parent-btn:hover {
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+.thread-subagent-parent-btn svg {
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+.thread-subagent-parent-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.thread-subagent-sep {
+  flex-shrink: 0;
+  color: var(--metis-text-muted);
+  opacity: 0.55;
+}
+.thread-subagent-title {
+  margin-left: 0;
+  min-width: 0;
+  max-width: 240px;
+}
+.thread-subagent-pill.is-continuable {
+  color: var(--metis-accent);
+  border-color: color-mix(
+    in oklch,
+    var(--metis-accent) 32%,
+    var(--metis-border-subtle)
+  );
+  background: color-mix(in oklch, var(--metis-accent) 9%, transparent);
+}
+.thread-subagent-pill.is-readonly {
+  color: var(--metis-text-secondary);
+  border-color: var(--metis-border-subtle);
+  background: color-mix(in oklch, var(--metis-text-muted) 10%, transparent);
+}
+.thread-ws-readonly {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--metis-border-hairline, var(--metis-border-subtle));
+  background: color-mix(in oklch, var(--metis-bg-hover) 50%, transparent);
+  color: var(--metis-text-secondary);
+  font-size: 12px;
+  min-width: 0;
+  max-width: 280px;
+  white-space: nowrap;
+}
 .thread-title-input {
   height: 28px;
   min-width: 180px;
@@ -972,6 +1049,13 @@
   .thread-ws-project {
     max-width: 116px;
   }
+  .thread-subagent-parent-btn {
+    max-width: 120px;
+  }
+  .thread-ws-readonly .thread-ws-branch,
+  .thread-ws-readonly .thread-ws-sep {
+    display: none;
+  }
 }
 @container thread-header (max-width: 440px) {
   .thread-remote-chip {
@@ -983,6 +1067,9 @@
   .thread-ws-pill {
     padding: 0 6px;
     gap: 4px;
+  }
+  .thread-ws-readonly {
+    display: none;
   }
 }
 
@@ -1377,6 +1464,48 @@
   opacity: 0.48;
   cursor: not-allowed;
   filter: none;
+}
+.subagent-readonly-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: var(--metis-radius-md);
+  border: 1px solid var(--metis-border-subtle);
+  background: var(--metis-bg-surface, var(--metis-bg-elevated));
+  box-shadow: var(--metis-surface-highlight, none);
+}
+.subagent-readonly-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--metis-text-secondary);
+  min-width: 0;
+}
+.subagent-readonly-icon {
+  color: var(--metis-text-muted);
+  flex-shrink: 0;
+}
+.subagent-readonly-icon.is-running {
+  color: var(--metis-status-working);
+}
+.subagent-readonly-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.subagent-stop-btn,
+.subagent-parent-btn {
+  height: 28px;
+  padding: 0 11px;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
 }
 .composer-card {
   border-radius: var(--metis-radius-lg);

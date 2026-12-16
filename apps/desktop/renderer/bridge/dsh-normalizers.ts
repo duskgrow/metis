@@ -200,6 +200,167 @@ export function stripOfflineWorkspacePathStatus(
   });
 }
 
+function normalizeSubagentMode(
+  raw: unknown,
+): "one-shot" | "continuable" | "unknown" | undefined {
+  if (raw === "one-shot" || raw === "continuable" || raw === "unknown") {
+    return raw;
+  }
+  return undefined;
+}
+
+function normalizeSubagentChildMode(
+  raw: unknown,
+): "one-shot" | "continuable" | "external" | "unknown" {
+  if (
+    raw === "one-shot" ||
+    raw === "continuable" ||
+    raw === "external" ||
+    raw === "unknown"
+  ) {
+    return raw;
+  }
+  return "unknown";
+}
+
+export function parseSubagentTiming(
+  raw: unknown,
+): SessionItem["subagentTiming"] {
+  if (!isRec(raw)) return undefined;
+  const settledMs = num(raw.settledMs);
+  let active: { since: number; through: number } | undefined;
+  if (isRec(raw.active)) {
+    const since = num(raw.active.since);
+    const through = num(raw.active.through);
+    if (since !== undefined && through !== undefined) {
+      active = { since, through };
+    }
+  }
+  const lastTurnCompleted =
+    typeof raw.lastTurnCompleted === "boolean"
+      ? raw.lastTurnCompleted
+      : undefined;
+  if (
+    settledMs === undefined &&
+    active === undefined &&
+    lastTurnCompleted === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    settledMs: settledMs ?? 0,
+    ...(active ? { active } : {}),
+    ...(lastTurnCompleted !== undefined ? { lastTurnCompleted } : {}),
+  };
+}
+
+export function parseSubagentCatalog(
+  raw: unknown,
+): SessionItem["subagentChildren"] {
+  type ChildEntry = NonNullable<SessionItem["subagentChildren"]>[number];
+  const parseEntry = (item: unknown, fallbackId?: string): ChildEntry | null => {
+    if (!isRec(item)) return null;
+    const id =
+      str(item.id) ??
+      str(item.childSessionId) ??
+      str(item.sessionId) ??
+      fallbackId;
+    if (!id) return null;
+    const createdAt =
+      num(item.createdAt) ??
+      (typeof item.createdAt === "string"
+        ? (() => {
+            const parsed = Date.parse(item.createdAt);
+            return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+          })()
+        : undefined);
+    const mode = normalizeSubagentChildMode(item.mode);
+    const label = str(item.label);
+    const name = str(item.name);
+    return {
+      id,
+      ...(createdAt !== undefined ? { createdAt } : {}),
+      mode,
+      ...(label ? { label } : {}),
+      ...(name ? { name } : {}),
+    };
+  };
+
+  const list = Array.isArray(raw)
+    ? raw
+    : isRec(raw)
+      ? Array.isArray(raw.children)
+        ? raw.children
+        : Array.isArray(raw.items)
+          ? raw.items
+          : Array.isArray(raw.entries)
+            ? raw.entries
+            : Array.isArray(raw.subagents)
+              ? raw.subagents
+              : null
+      : null;
+
+  const out: ChildEntry[] = [];
+  if (list) {
+    for (const item of list) {
+      const entry = parseEntry(item);
+      if (entry) out.push(entry);
+    }
+  } else if (isRec(raw)) {
+    for (const [key, val] of Object.entries(raw)) {
+      if (!key.trim() || !isRec(val)) continue;
+      const entry = parseEntry(val, key.trim());
+      if (entry) out.push(entry);
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export function applySubagentProjectionsToSession(
+  session: SessionItem,
+  proj: Rec,
+): boolean {
+  let changed = false;
+  if (isRec(proj.subagent)) {
+    const mode = normalizeSubagentMode(proj.subagent.mode);
+    if (mode && session.subagentMode !== mode) {
+      session.subagentMode = mode;
+      changed = true;
+    }
+    const label = str(proj.subagent.label);
+    if (label && session.subagentLabel !== label) {
+      session.subagentLabel = label;
+      if (
+        session.origin === "subagent" &&
+        (!session.title || session.title === DEFAULT_SESSION_TITLE)
+      ) {
+        session.title = label;
+      }
+      changed = true;
+    }
+    const name = str(proj.subagent.name);
+    if (name && session.subagentName !== name) {
+      session.subagentName = name;
+      changed = true;
+    }
+  }
+  if ("subagentTiming" in proj) {
+    const timing = parseSubagentTiming(proj.subagentTiming);
+    if (timing) {
+      session.subagentTiming = timing;
+      changed = true;
+    }
+  }
+  if ("subagentCatalog" in proj) {
+    const children = parseSubagentCatalog(proj.subagentCatalog);
+    if (children) {
+      session.subagentChildren = children;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 export function normalizeSessions(
   raw: unknown,
   host: HostNode,
@@ -213,7 +374,12 @@ export function normalizeSessions(
       : Array.isArray(rec.items)
         ? rec.items
         : [];
-  const out: SessionItem[] = [];
+  const entries: Array<{
+    item: SessionItem;
+    explicitTitle: string | undefined;
+    ownSubagentLabel: string | undefined;
+    hasMatchedWorkspace: boolean;
+  }> = [];
   for (const row of rows) {
     if (!isRec(row)) continue;
     const id = str(row.sessionId) ?? str(row.id);
@@ -222,6 +388,19 @@ export function normalizeSessions(
       isRec(row.projections) && isRec(row.projections.values)
         ? row.projections.values
         : {};
+    const origin = row.origin === "subagent" ? ("subagent" as const) : undefined;
+    const projSub = isRec(proj.subagent) ? proj.subagent : null;
+    const subagentMode = normalizeSubagentMode(
+      projSub?.mode ?? row.subagentMode,
+    );
+    const subagentLabel = str(projSub?.label) ?? str(row.subagentLabel);
+    const subagentName = str(projSub?.name) ?? str(row.subagentName);
+    const subagentTiming = parseSubagentTiming(proj.subagentTiming);
+    const subagentChildren = parseSubagentCatalog(proj.subagentCatalog);
+    const agentPreset = str(row.agentPreset) ?? str(proj.agentPreset);
+    const agentAvailable =
+      typeof row.agentAvailable === "boolean" ? row.agentAvailable : undefined;
+    const blank = typeof row.blank === "boolean" ? row.blank : undefined;
     const cwd = str(row.cwd) ?? str(proj.cwd) ?? "";
     const matchedWs =
       ws.bySessionId.get(id) ??
@@ -233,6 +412,7 @@ export function normalizeSessions(
     const matchedHostWs = effectiveCwd
       ? host.workspaceEntries?.find((e) => sameWorkspacePath(e.cwd, effectiveCwd))
       : undefined;
+    const hasMatchedWorkspace = Boolean(matchedWs || matchedHostWs);
     const isWorktree =
       row.isWorktree === true ||
       proj.isWorktree === true ||
@@ -279,11 +459,9 @@ export function normalizeSessions(
           matchedWs?.title ??
           host.name)
         : (matchedWs?.title ?? (effectiveCwd ? pathBase(effectiveCwd) : host.name));
-    const title =
-      str(row.title) ??
-      str(proj.title) ??
-      str(proj.sessionTitle) ??
-      DEFAULT_SESSION_TITLE;
+    const explicitTitle =
+      str(row.title) ?? str(proj.title) ?? str(proj.sessionTitle);
+    const title = explicitTitle ?? DEFAULT_SESSION_TITLE;
     const archived = ws.archivedIds.has(id) || row.archived === true;
     const pinned = ws.pinnedIds.has(id) || row.pinned === true;
     const running = row.running === true || row.status === "running";
@@ -310,7 +488,9 @@ export function normalizeSessions(
       typeof matchedHostWs?.pathExists === "boolean"
         ? matchedHostWs.pathExists
         : undefined;
-    out.push({
+    const parentSessionId =
+      str(row.parentSessionId) ?? str(projSub?.parentSessionId);
+    const item: SessionItem = {
       id,
       title,
       hostId: host.id,
@@ -332,7 +512,16 @@ export function normalizeSessions(
       updatedLabel: formatRelativeTime(row.updatedAt),
       ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
       ...(cwdExists !== undefined ? { cwdExists } : {}),
-      parentSessionId: str(row.parentSessionId),
+      parentSessionId,
+      ...(origin ? { origin } : {}),
+      ...(subagentMode ? { subagentMode } : {}),
+      ...(subagentLabel ? { subagentLabel } : {}),
+      ...(subagentName ? { subagentName } : {}),
+      ...(subagentTiming ? { subagentTiming } : {}),
+      ...(subagentChildren ? { subagentChildren } : {}),
+      ...(agentPreset ? { agentPreset } : {}),
+      ...(agentAvailable !== undefined ? { agentAvailable } : {}),
+      ...(blank !== undefined ? { blank } : {}),
       provider,
       model,
       effort,
@@ -346,9 +535,86 @@ export function normalizeSessions(
         contextPct: 0,
         contextTokens: "",
       },
+    };
+    entries.push({
+      item,
+      explicitTitle,
+      ownSubagentLabel: subagentLabel,
+      hasMatchedWorkspace,
     });
   }
-  return out;
+
+  // Second pass: cross-reference parent subagentChildren catalog, title fallback, and workspace inheritance.
+  const metaById = new Map(entries.map((e) => [e.item.id, e]));
+  const catalogByChildId = new Map<
+    string,
+    {
+      parentId: string;
+      entry: NonNullable<SessionItem["subagentChildren"]>[number];
+    }
+  >();
+  for (const { item } of entries) {
+    if (!item.subagentChildren) continue;
+    for (const child of item.subagentChildren) {
+      catalogByChildId.set(child.id, { parentId: item.id, entry: child });
+    }
+  }
+
+  for (const entry of entries) {
+    const { item } = entry;
+    if (item.origin !== "subagent") continue;
+
+    const cat = catalogByChildId.get(item.id);
+    if (!item.parentSessionId && cat?.parentId) {
+      item.parentSessionId = cat.parentId;
+    }
+    if (cat) {
+      if (cat.entry.name && !item.subagentName) {
+        item.subagentName = cat.entry.name;
+      }
+      if (cat.entry.label && !item.subagentLabel) {
+        item.subagentLabel = cat.entry.label;
+      }
+      if (
+        !item.subagentMode &&
+        cat.entry.mode &&
+        cat.entry.mode !== "external"
+      ) {
+        item.subagentMode = cat.entry.mode;
+      }
+    }
+
+    item.title =
+      entry.explicitTitle ||
+      entry.ownSubagentLabel ||
+      cat?.entry.label ||
+      cat?.entry.name ||
+      item.subagentName ||
+      DEFAULT_SESSION_TITLE;
+
+    if (!entry.hasMatchedWorkspace && item.parentSessionId) {
+      let ancestorId: string | undefined = item.parentSessionId;
+      const visited = new Set<string>([item.id]);
+      let resolvedAncestor: SessionItem | undefined;
+      while (ancestorId && !visited.has(ancestorId)) {
+        visited.add(ancestorId);
+        const ancMeta = metaById.get(ancestorId);
+        if (!ancMeta) break;
+        resolvedAncestor = ancMeta.item;
+        if (ancMeta.hasMatchedWorkspace) break;
+        ancestorId = ancMeta.item.parentSessionId;
+      }
+      if (resolvedAncestor) {
+        if (resolvedAncestor.project) item.project = resolvedAncestor.project;
+        if (resolvedAncestor.cwd) item.cwd = resolvedAncestor.cwd;
+        if (!item.workspaceId && resolvedAncestor.workspaceId) {
+          item.workspaceId = resolvedAncestor.workspaceId;
+        }
+      }
+    }
+  }
+
+  return entries.map((e) => e.item);
 }
 
 function extractLocalizedText(v: unknown): string | undefined {

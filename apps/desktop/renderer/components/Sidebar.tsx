@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import {
   Archive,
@@ -12,10 +13,12 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FileDiff,
   Filter,
   Folder,
   FolderMinus,
   FolderOpen,
+  FolderTree,
   GitBranch,
   GitFork,
   MessageSquare,
@@ -37,6 +40,7 @@ import {
 } from "../bridge/path-utils";
 import { writeClipboardText } from "../bridge/snapshot-utils";
 import type {
+  ActiveWorkspaceContext,
   DesktopSnapshot,
   DraftGitConfig,
   HostNode,
@@ -69,8 +73,21 @@ import { SessionPeekCard, type PeekState } from "./SessionPeekCard";
 import { type SettingsTab } from "./SettingsModal";
 import { SidebarRow, type RowDragHandlers } from "./SidebarRow";
 import {
+  buildStatusGroupsWithSubagents,
+  buildSubagentForest,
+  computeSubtreeUrgentStatus,
+  countSubtreeBusySessions,
+  filterForestByQuery,
+  flattenVisibleSubagents,
+  isSubagentParentExpanded,
+  isSubagentSession,
+  matchesSessionQuery,
+  type SubagentExpandOptions,
+  type SubagentForest,
+  type SubagentSummary,
+} from "./sidebar-subagent-utils";
+import {
   computeWorkspaceSessionStats,
-  isBusySessionStatus,
   resolveHostWorkspaceEntry,
   WorkspaceRemoveConfirmModal,
   type WorkspaceRemoveModalState,
@@ -112,6 +129,8 @@ export interface SidebarProps {
   ) => void;
   onOpenCreateWorktree?: (target: OpenCreateWorktreeTarget) => void;
   onRequestRemoveWorktree?: (target: RequestRemoveWorktreeTarget) => void;
+  onOpenWorkspaceFiles?: (ctx: ActiveWorkspaceContext) => void;
+  onOpenWorkspaceDiff?: (ctx: ActiveWorkspaceContext) => void;
   onPickProjectFolder?: (hostId: string) => void;
   onFocusComposer?: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
@@ -119,10 +138,13 @@ export interface SidebarProps {
   onCursorChange?: (id: string | null) => void;
 }
 
-interface StatusGroup {
-  readonly key: string;
-  readonly label: string;
-  readonly items: SessionItem[];
+interface StatusVisibleItem {
+  readonly id: string;
+  readonly session: SessionItem;
+  readonly parentId: string | null;
+  readonly hasSubagents: boolean;
+  readonly isSubagentExpanded: boolean;
+  readonly firstSubagentId: string | null;
 }
 
 interface WorktreeTreeNode {
@@ -193,8 +215,13 @@ type VisibleTreeNode =
       readonly kind: "session";
       readonly id: string;
       readonly parentId: string | null;
+      readonly workspaceNodeId?: string;
+      readonly worktreeNodeId?: string;
       readonly isDraft: boolean;
       readonly session: SessionItem;
+      readonly hasSubagents: boolean;
+      readonly isSubagentExpanded: boolean;
+      readonly firstSubagentId: string | null;
       readonly hostId: string;
       readonly hostName: string;
       readonly isLocalHost: boolean;
@@ -273,12 +300,16 @@ function WorkspaceGroupMenu({
   menu,
   onClose,
   onCreateSession,
+  onOpenFiles,
+  onOpenDiff,
   onOpenCreateWorktree,
   onRemove,
 }: {
   menu: WorkspaceGroupMenuState;
   onClose: () => void;
   onCreateSession: () => void;
+  onOpenFiles?: () => void;
+  onOpenDiff?: () => void;
   onOpenCreateWorktree?: () => void;
   onRemove: () => void;
 }) {
@@ -361,6 +392,57 @@ function WorkspaceGroupMenu({
         </span>
       </button>
 
+      {onOpenFiles && (
+        <button
+          type="button"
+          role="menuitem"
+          className="popover-item"
+          disabled={menu.hostOffline || !menu.cwd}
+          title={
+            menu.hostOffline
+              ? "节点离线"
+              : !menu.cwd
+                ? "暂无路径信息"
+                : undefined
+          }
+          onClick={() => {
+            onClose();
+            onOpenFiles();
+          }}
+        >
+          <span className="menu-item-label">
+            <FolderTree size={13} />
+            <span>浏览文件</span>
+          </span>
+          <kbd className="kbd mono">O</kbd>
+        </button>
+      )}
+
+      {menu.isGitRepo && onOpenDiff && (
+        <button
+          type="button"
+          role="menuitem"
+          className="popover-item"
+          disabled={menu.hostOffline || !menu.cwd}
+          title={
+            menu.hostOffline
+              ? "节点离线"
+              : !menu.cwd
+                ? "暂无路径信息"
+                : undefined
+          }
+          onClick={() => {
+            onClose();
+            onOpenDiff();
+          }}
+        >
+          <span className="menu-item-label">
+            <FileDiff size={13} />
+            <span>查看 Git Diff</span>
+          </span>
+        </button>
+      )}
+
       {showCreateWorktree && (
         <button
           type="button"
@@ -441,11 +523,15 @@ function WorktreeRowMenu({
   menu,
   onClose,
   onCreateSession,
+  onOpenFiles,
+  onOpenDiff,
   onRequestRemove,
 }: {
   menu: WorktreeRowMenuState;
   onClose: () => void;
   onCreateSession: () => void;
+  onOpenFiles?: () => void;
+  onOpenDiff?: () => void;
   onRequestRemove?: () => void;
 }) {
   useRegisterOverlay(true);
@@ -535,6 +621,49 @@ function WorktreeRowMenu({
           </span>
         </span>
       </button>
+
+      {onOpenFiles && (
+        <button
+          type="button"
+          role="menuitem"
+          className="popover-item"
+          disabled={menu.hostOffline || !wtPath}
+          title={
+            menu.hostOffline ? "节点离线" : !wtPath ? "暂无路径信息" : undefined
+          }
+          onClick={() => {
+            onClose();
+            onOpenFiles();
+          }}
+        >
+          <span className="menu-item-label">
+            <FolderTree size={13} />
+            <span>浏览文件</span>
+          </span>
+          <kbd className="kbd mono">O</kbd>
+        </button>
+      )}
+
+      {onOpenDiff && (
+        <button
+          type="button"
+          role="menuitem"
+          className="popover-item"
+          disabled={menu.hostOffline || !wtPath}
+          title={
+            menu.hostOffline ? "节点离线" : !wtPath ? "暂无路径信息" : undefined
+          }
+          onClick={() => {
+            onClose();
+            onOpenDiff();
+          }}
+        >
+          <span className="menu-item-label">
+            <FileDiff size={13} />
+            <span>查看 Git Diff</span>
+          </span>
+        </button>
+      )}
 
       <button
         type="button"
@@ -683,15 +812,72 @@ function hasCompletedTurn(
     : (messages ?? []).some((m) => m.role === "assistant" && !m.streaming);
 }
 
-function computeUrgentStatus(
-  sessions: readonly SessionItem[],
-): "approval" | "running" | null {
-  let hasRunning = false;
-  for (const s of sessions) {
-    if (s.status === "approval" || s.status === "question") return "approval";
-    if (s.status === "running") hasRunning = true;
+function buildWorkspaceContext(
+  ws: Pick<WorkspaceTreeNode, "hostId" | "project" | "cwd" | "flatSessions" | "worktrees">,
+): ActiveWorkspaceContext | null {
+  const cwd =
+    ws.cwd?.trim() ||
+    ws.flatSessions[0]?.cwd?.trim() ||
+    ws.worktrees[0]?.worktree.path?.trim() ||
+    "";
+  if (!cwd) return null;
+  return {
+    hostId: ws.hostId,
+    project: ws.project,
+    cwd,
+  };
+}
+
+function buildWorktreeContext(
+  ws: Pick<WorkspaceTreeNode, "hostId" | "project" | "cwd">,
+  wt: Pick<WorktreeTreeNode, "worktree">,
+): ActiveWorkspaceContext | null {
+  const wtPath = wt.worktree.path?.trim() || "";
+  const repoCwd = ws.cwd?.trim() || wtPath;
+  if (!repoCwd) return null;
+  return {
+    hostId: ws.hostId,
+    project: ws.project,
+    cwd: repoCwd,
+    ...(wtPath ? { worktreePath: wtPath } : {}),
+  };
+}
+
+function doesActiveWorkspaceMatchNode(
+  activeWorkspace: ActiveWorkspaceContext | null,
+  ws: WorkspaceTreeNode,
+): boolean {
+  if (!activeWorkspace || activeWorkspace.hostId !== ws.hostId) return false;
+  if (ws.cwd && activeWorkspace.cwd && sameWorkspacePath(ws.cwd, activeWorkspace.cwd)) {
+    return true;
   }
-  return hasRunning ? "running" : null;
+  const targetPath = activeWorkspace.worktreePath || activeWorkspace.cwd;
+  if (
+    targetPath &&
+    ws.worktrees.some((wt) => sameWorkspacePath(wt.worktree.path, targetPath))
+  ) {
+    return true;
+  }
+  return !ws.cwd && ws.project === activeWorkspace.project;
+}
+
+function doesActiveWorkspaceMatchWorktree(
+  activeWorkspace: ActiveWorkspaceContext | null,
+  ws: WorkspaceTreeNode,
+  wt: WorktreeTreeNode,
+): boolean {
+  if (!activeWorkspace || activeWorkspace.hostId !== ws.hostId) return false;
+  if (activeWorkspace.worktreePath) {
+    return sameWorkspacePath(wt.worktree.path, activeWorkspace.worktreePath);
+  }
+  if (
+    !wt.worktree.isMain &&
+    activeWorkspace.cwd &&
+    sameWorkspacePath(wt.worktree.path, activeWorkspace.cwd)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function findWorktreeBucketForWorkspace(
@@ -754,33 +940,6 @@ function filterMainWorkspaceEntries(
   });
 }
 
-function buildStatusGroups(
-  items: SessionItem[],
-  draftSession: SessionItem | null,
-): StatusGroup[] {
-  const attention = items.filter(
-    (s) => s.status === "approval" || s.status === "question",
-  );
-  const running = items.filter((s) => s.status === "running");
-  const recentSessions = items
-    .filter(
-      (s) =>
-        s.status !== "approval" &&
-        s.status !== "question" &&
-        s.status !== "running",
-    )
-    .sort((a, b) => Number(b.pinned) - Number(a.pinned));
-  const recent = draftSession
-    ? [draftSession, ...recentSessions]
-    : recentSessions;
-
-  return [
-    { key: "attention", label: "待处理", items: attention },
-    { key: "running", label: "运行中", items: running },
-    { key: "recent", label: "近期活跃", items: recent },
-  ].filter((g) => g.items.length > 0);
-}
-
 interface WorkspaceAccumulator {
   readonly key: string;
   readonly nodeId: string;
@@ -797,13 +956,14 @@ interface WorkspaceAccumulator {
 }
 
 function buildProjectTree(
-  items: SessionItem[],
+  items: readonly SessionItem[],
   draftSession: SessionItem | null,
   offlineHosts: ReadonlySet<string>,
   scopedHosts: readonly HostNode[],
   worktreesByRepo: Readonly<Record<string, WorkspaceGitWorktreesResult>>,
   gitStatusByCwd: Readonly<Record<string, WorkspaceGitStatus>>,
   searchQuery: string,
+  forest: SubagentForest,
 ): WorkspaceTreeNode[] {
   const hostById = new Map<string, HostNode>();
   const accumulators = new Map<string, WorkspaceAccumulator>();
@@ -1119,9 +1279,8 @@ function buildProjectTree(
         branchLabel: mainBranchLabel,
         sessions: mainSessions,
         draft: mainDraft,
-        urgentStatus: computeUrgentStatus(mainSessions),
-        busyCount: mainSessions.filter((s) => isBusySessionStatus(s.status))
-          .length,
+        urgentStatus: computeSubtreeUrgentStatus(mainSessions, forest),
+        busyCount: countSubtreeBusySessions(mainSessions, forest),
       };
 
       const managedNodes: WorktreeTreeNode[] = [];
@@ -1137,9 +1296,8 @@ function buildProjectTree(
           branchLabel: "",
           sessions: wtSessions,
           draft: wtDraft,
-          urgentStatus: computeUrgentStatus(wtSessions),
-          busyCount: wtSessions.filter((s) => isBusySessionStatus(s.status))
-            .length,
+          urgentStatus: computeSubtreeUrgentStatus(wtSessions, forest),
+          busyCount: countSubtreeBusySessions(wtSessions, forest),
         };
         if (wt.isManaged) managedNodes.push(wtNode);
         else externalNodes.push(wtNode);
@@ -1172,7 +1330,7 @@ function buildProjectTree(
       isGitRepo,
       isThreeLevel,
       totalSessionCount: acc.sessions.length,
-      urgentStatus: computeUrgentStatus(acc.sessions),
+      urgentStatus: computeSubtreeUrgentStatus(acc.sessions, forest),
       flatSessions: isThreeLevel ? [] : acc.sessions,
       flatDraft: isThreeLevel ? null : mainDraft,
       worktrees: worktreeNodes,
@@ -1196,6 +1354,8 @@ export function Sidebar({
   onCreateSessionInWorktree,
   onOpenCreateWorktree,
   onRequestRemoveWorktree,
+  onOpenWorkspaceFiles,
+  onOpenWorkspaceDiff,
   onPickProjectFolder,
   onFocusComposer,
   onOpenSettings,
@@ -1215,6 +1375,9 @@ export function Sidebar({
   const [collapsedNodes, setCollapsedNodes] = useState<Set<string>>(() =>
     loadCollapsedNodes(),
   );
+  const [subagentExpandOverrides, setSubagentExpandOverrides] = useState<
+    Record<string, boolean>
+  >({});
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [groupMenu, setGroupMenu] = useState<WorkspaceGroupMenuState | null>(
@@ -1341,6 +1504,38 @@ export function Sidebar({
       onCursorChange?.(id);
     },
     [onCursorChange],
+  );
+
+  const handleSelectWorkspace = useCallback(
+    (ctx: ActiveWorkspaceContext) => {
+      onSelectTab("sessions");
+      void bridge.selectWorkspace(ctx, { selectRecentSession: true });
+    },
+    [bridge, onSelectTab],
+  );
+
+  const handleOpenWorkspaceFiles = useCallback(
+    (ctx: ActiveWorkspaceContext) => {
+      onSelectTab("sessions");
+      if (onOpenWorkspaceFiles) {
+        onOpenWorkspaceFiles(ctx);
+        return;
+      }
+      void bridge.selectWorkspace(ctx, { selectRecentSession: false });
+    },
+    [bridge, onOpenWorkspaceFiles, onSelectTab],
+  );
+
+  const handleOpenWorkspaceDiff = useCallback(
+    (ctx: ActiveWorkspaceContext) => {
+      onSelectTab("sessions");
+      if (onOpenWorkspaceDiff) {
+        onOpenWorkspaceDiff(ctx);
+        return;
+      }
+      void bridge.selectWorkspace(ctx, { selectRecentSession: false });
+    },
+    [bridge, onOpenWorkspaceDiff, onSelectTab],
   );
 
   const createSessionInWorktree = useCallback(
@@ -1476,28 +1671,78 @@ export function Sidebar({
       ),
     [snapshot.hosts],
   );
-  const filtered = useMemo(() => {
-    const q = filterText.trim().toLowerCase();
-    return snapshot.sessions.filter(
-      (s) =>
-        (effectiveScope === "all"
+  const scopedSessions = useMemo(
+    () =>
+      snapshot.sessions.filter((s) =>
+        effectiveScope === "all"
           ? !hiddenHostSet.has(s.hostId)
-          : s.hostId === effectiveScope) &&
-        (!q ||
-          s.title.toLowerCase().includes(q) ||
-          s.project.toLowerCase().includes(q) ||
-          s.hostName.toLowerCase().includes(q) ||
-          s.branch.toLowerCase().includes(q)),
-    );
-  }, [snapshot.sessions, effectiveScope, hiddenHostSet, filterText]);
-
-  const activeSessions = useMemo(
-    () => filtered.filter((s) => !s.archived),
-    [filtered],
+          : s.hostId === effectiveScope,
+      ),
+    [snapshot.sessions, effectiveScope, hiddenHostSet],
   );
-  const archivedSessions = useMemo(
-    () => filtered.filter((s) => s.archived),
-    [filtered],
+
+  const scopedActiveSessions = useMemo(
+    () => scopedSessions.filter((s) => !s.archived),
+    [scopedSessions],
+  );
+
+  const fullActiveForest = useMemo(
+    () => buildSubagentForest(scopedActiveSessions),
+    [scopedActiveSessions],
+  );
+
+  const filteredActive = useMemo(
+    () => filterForestByQuery(fullActiveForest, filterText),
+    [fullActiveForest, filterText],
+  );
+  const activeForest = filteredActive.forest;
+  const filterMatchedParents = filteredActive.filterMatchedParents;
+  const activeSessions = filteredActive.keptSessions;
+
+  const archivedSessions = useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    return scopedSessions.filter(
+      (s) => s.archived && matchesSessionQuery(s, q),
+    );
+  }, [scopedSessions, filterText]);
+
+  const subagentExpandOpts = useMemo<SubagentExpandOptions>(
+    () => ({
+      activeSessionId: snapshot.activeSessionId,
+      manualOverrides: subagentExpandOverrides,
+      filterMatchedParents,
+    }),
+    [snapshot.activeSessionId, subagentExpandOverrides, filterMatchedParents],
+  );
+
+  const subagentStateRef = useRef({
+    activeForest,
+    subagentExpandOpts,
+  });
+  subagentStateRef.current = {
+    activeForest,
+    subagentExpandOpts,
+  };
+
+  const toggleSubagentExpanded = useCallback((sessionId: string) => {
+    const { activeForest: forest, subagentExpandOpts: opts } =
+      subagentStateRef.current;
+    const summary = forest.summaryByParent.get(sessionId);
+    const expanded = isSubagentParentExpanded(sessionId, summary, opts);
+    setSubagentExpandOverrides((prev) => ({
+      ...prev,
+      [sessionId]: !expanded,
+    }));
+  }, []);
+
+  const setSubagentExpanded = useCallback(
+    (sessionId: string, expanded: boolean) => {
+      setSubagentExpandOverrides((prev) => {
+        if (prev[sessionId] === expanded) return prev;
+        return { ...prev, [sessionId]: expanded };
+      });
+    },
+    [],
   );
   const totalArchivedCount = useMemo(
     () =>
@@ -1537,27 +1782,73 @@ export function Sidebar({
   const statusGroups = useMemo(
     () =>
       groupBy === "status"
-        ? buildStatusGroups(activeSessions, visibleDraftSession)
+        ? buildStatusGroupsWithSubagents(activeForest, visibleDraftSession)
         : [],
-    [groupBy, activeSessions, visibleDraftSession],
+    [groupBy, activeForest, visibleDraftSession],
   );
+
+  const statusVisibleItems = useMemo((): StatusVisibleItem[] => {
+    if (groupBy !== "status") return [];
+    const list: StatusVisibleItem[] = [];
+    for (const group of statusGroups) {
+      for (const s of group.items) {
+        const summary = activeForest.summaryByParent.get(s.id);
+        const hasSubagents = Boolean(summary && summary.total > 0);
+        const expanded =
+          hasSubagents &&
+          isSubagentParentExpanded(s.id, summary, subagentExpandOpts);
+        const directChildren = expanded
+          ? (activeForest.childrenByParent.get(s.id) ?? [])
+          : [];
+        list.push({
+          id: s.id,
+          session: s,
+          parentId: null,
+          hasSubagents,
+          isSubagentExpanded: expanded,
+          firstSubagentId: directChildren[0]?.id ?? null,
+        });
+        if (expanded) {
+          for (const sub of flattenVisibleSubagents(
+            s.id,
+            activeForest,
+            subagentExpandOpts,
+          )) {
+            const subChildren = sub.isExpanded
+              ? (activeForest.childrenByParent.get(sub.session.id) ?? [])
+              : [];
+            list.push({
+              id: sub.session.id,
+              session: sub.session,
+              parentId: sub.parentId,
+              hasSubagents: sub.hasChildren,
+              isSubagentExpanded: sub.isExpanded,
+              firstSubagentId: subChildren[0]?.id ?? null,
+            });
+          }
+        }
+      }
+    }
+    return list;
+  }, [groupBy, statusGroups, activeForest, subagentExpandOpts]);
 
   const projectTree = useMemo(
     () =>
       groupBy === "project"
         ? buildProjectTree(
-            activeSessions,
+            activeForest.rootSessions,
             visibleDraftSession,
             offlineHosts,
             scopedHosts,
             snapshot.worktreesByRepo,
             snapshot.gitStatusByCwd,
             filterText,
+            activeForest,
           )
         : [],
     [
       groupBy,
-      activeSessions,
+      activeForest,
       visibleDraftSession,
       offlineHosts,
       scopedHosts,
@@ -1620,6 +1911,81 @@ export function Sidebar({
   const visibleTreeNodes = useMemo((): VisibleTreeNode[] => {
     if (groupBy !== "project") return [];
     const nodes: VisibleTreeNode[] = [];
+
+    const pushSessionAndSubagents = (
+      s: SessionItem,
+      parentId: string,
+      ws: WorkspaceTreeNode,
+      opts: {
+        isDraft: boolean;
+        worktree?: WorkspaceGitWorktreeEntry;
+        worktreeNodeId?: string;
+      },
+    ) => {
+      const summary = opts.isDraft
+        ? undefined
+        : activeForest.summaryByParent.get(s.id);
+      const hasSubagents = Boolean(summary && summary.total > 0);
+      const isExpanded =
+        hasSubagents &&
+        isSubagentParentExpanded(s.id, summary, subagentExpandOpts);
+      const directChildren = isExpanded
+        ? (activeForest.childrenByParent.get(s.id) ?? [])
+        : [];
+      nodes.push({
+        kind: "session",
+        id: s.id,
+        parentId,
+        workspaceNodeId: ws.nodeId,
+        worktreeNodeId: opts.worktreeNodeId,
+        isDraft: opts.isDraft,
+        session: s,
+        hasSubagents,
+        isSubagentExpanded: isExpanded,
+        firstSubagentId: directChildren[0]?.id ?? null,
+        hostId: ws.hostId,
+        hostName: ws.hostName,
+        isLocalHost: ws.isLocalHost,
+        hostOffline: ws.hostOffline,
+        project: ws.project,
+        repoCwd: ws.cwd,
+        isGitRepo: ws.isGitRepo,
+        worktree: opts.worktree,
+      });
+
+      if (isExpanded) {
+        for (const sub of flattenVisibleSubagents(
+          s.id,
+          activeForest,
+          subagentExpandOpts,
+        )) {
+          const subChildren = sub.isExpanded
+            ? (activeForest.childrenByParent.get(sub.session.id) ?? [])
+            : [];
+          nodes.push({
+            kind: "session",
+            id: sub.session.id,
+            parentId: sub.parentId,
+            workspaceNodeId: ws.nodeId,
+            worktreeNodeId: opts.worktreeNodeId,
+            isDraft: false,
+            session: sub.session,
+            hasSubagents: sub.hasChildren,
+            isSubagentExpanded: sub.isExpanded,
+            firstSubagentId: subChildren[0]?.id ?? null,
+            hostId: ws.hostId,
+            hostName: ws.hostName,
+            isLocalHost: ws.isLocalHost,
+            hostOffline: ws.hostOffline,
+            project: ws.project,
+            repoCwd: ws.cwd,
+            isGitRepo: ws.isGitRepo,
+            worktree: opts.worktree,
+          });
+        }
+      }
+    };
+
     for (const ws of projectTree) {
       const wsCollapsed = collapsedNodes.has(ws.nodeId);
       const wsChildrenIds: string[] = [];
@@ -1673,118 +2039,54 @@ export function Sidebar({
           });
           if (wtCollapsed) continue;
           if (wt.draft) {
-            nodes.push({
-              kind: "session",
-              id: wt.draft.id,
-              parentId: wt.nodeId,
+            pushSessionAndSubagents(wt.draft, wt.nodeId, ws, {
               isDraft: true,
-              session: wt.draft,
-              hostId: ws.hostId,
-              hostName: ws.hostName,
-              isLocalHost: ws.isLocalHost,
-              hostOffline: ws.hostOffline,
-              project: ws.project,
-              repoCwd: ws.cwd,
-              isGitRepo: ws.isGitRepo,
               worktree: wt.worktree,
+              worktreeNodeId: wt.nodeId,
             });
           }
           for (const s of wt.sessions) {
-            nodes.push({
-              kind: "session",
-              id: s.id,
-              parentId: wt.nodeId,
+            pushSessionAndSubagents(s, wt.nodeId, ws, {
               isDraft: false,
-              session: s,
-              hostId: ws.hostId,
-              hostName: ws.hostName,
-              isLocalHost: ws.isLocalHost,
-              hostOffline: ws.hostOffline,
-              project: ws.project,
-              repoCwd: ws.cwd,
-              isGitRepo: ws.isGitRepo,
               worktree: wt.worktree,
+              worktreeNodeId: wt.nodeId,
             });
           }
         }
         if (ws.pendingWorktreeDraft) {
-          nodes.push({
-            kind: "session",
-            id: ws.pendingWorktreeDraft.id,
-            parentId: ws.nodeId,
+          pushSessionAndSubagents(ws.pendingWorktreeDraft, ws.nodeId, ws, {
             isDraft: true,
-            session: ws.pendingWorktreeDraft,
-            hostId: ws.hostId,
-            hostName: ws.hostName,
-            isLocalHost: ws.isLocalHost,
-            hostOffline: ws.hostOffline,
-            project: ws.project,
-            repoCwd: ws.cwd,
-            isGitRepo: ws.isGitRepo,
           });
         }
       } else {
         if (ws.pendingWorktreeDraft) {
-          nodes.push({
-            kind: "session",
-            id: ws.pendingWorktreeDraft.id,
-            parentId: ws.nodeId,
+          pushSessionAndSubagents(ws.pendingWorktreeDraft, ws.nodeId, ws, {
             isDraft: true,
-            session: ws.pendingWorktreeDraft,
-            hostId: ws.hostId,
-            hostName: ws.hostName,
-            isLocalHost: ws.isLocalHost,
-            hostOffline: ws.hostOffline,
-            project: ws.project,
-            repoCwd: ws.cwd,
-            isGitRepo: ws.isGitRepo,
           });
         }
         if (ws.flatDraft) {
-          nodes.push({
-            kind: "session",
-            id: ws.flatDraft.id,
-            parentId: ws.nodeId,
+          pushSessionAndSubagents(ws.flatDraft, ws.nodeId, ws, {
             isDraft: true,
-            session: ws.flatDraft,
-            hostId: ws.hostId,
-            hostName: ws.hostName,
-            isLocalHost: ws.isLocalHost,
-            hostOffline: ws.hostOffline,
-            project: ws.project,
-            repoCwd: ws.cwd,
-            isGitRepo: ws.isGitRepo,
           });
         }
         for (const s of ws.flatSessions) {
-          nodes.push({
-            kind: "session",
-            id: s.id,
-            parentId: ws.nodeId,
+          pushSessionAndSubagents(s, ws.nodeId, ws, {
             isDraft: false,
-            session: s,
-            hostId: ws.hostId,
-            hostName: ws.hostName,
-            isLocalHost: ws.isLocalHost,
-            hostOffline: ws.hostOffline,
-            project: ws.project,
-            repoCwd: ws.cwd,
-            isGitRepo: ws.isGitRepo,
           });
         }
       }
     }
     return nodes;
-  }, [groupBy, projectTree, collapsedNodes]);
+  }, [groupBy, projectTree, collapsedNodes, activeForest, subagentExpandOpts]);
 
   const orderedIds = useMemo(
     () =>
       groupBy === "status"
-        ? statusGroups.flatMap((g) => g.items.map((s) => s.id))
+        ? statusVisibleItems.map((item) => item.id)
         : visibleTreeNodes
             .filter((n) => n.kind === "session")
             .map((n) => n.id),
-    [groupBy, statusGroups, visibleTreeNodes],
+    [groupBy, statusVisibleItems, visibleTreeNodes],
   );
 
   const activeTreeFocusId = useMemo(() => {
@@ -2084,11 +2386,26 @@ export function Sidebar({
     onOpenSettings("workspaces");
   }, [onOpenSettings]);
 
+  const focusSessionRowById = useCallback(
+    (sessionId: string) => {
+      setFocusedTreeNodeId(sessionId);
+      setCursor(sessionId);
+      const el = listRef.current?.querySelector<HTMLElement>(
+        `[data-session-id="${CSS.escape(sessionId)}"]`,
+      );
+      el?.focus();
+      el?.scrollIntoView({ block: "nearest" });
+    },
+    [setCursor],
+  );
+
   const sidebarCmdRef = useRef({
     snapshot,
     groupBy,
     visibleDraftSession,
     projectTree,
+    statusVisibleItems,
+    activeForest,
     orderedIds,
     visibleTreeNodes,
     activeTreeFocusId,
@@ -2097,11 +2414,16 @@ export function Sidebar({
     moveCursor,
     setCursor,
     focusTreeNodeById,
+    focusSessionRowById,
     toggleNodeCollapsed,
     setNodeCollapsed,
     expandNodeIds,
+    toggleSubagentExpanded,
+    setSubagentExpanded,
     getWorkspaceSessionExpandIds,
     onSelectSession,
+    handleSelectWorkspace,
+    handleOpenWorkspaceFiles,
     onCreateSession,
     createSessionInWorktree,
     onOpenCreateWorktree,
@@ -2118,6 +2440,8 @@ export function Sidebar({
     groupBy,
     visibleDraftSession,
     projectTree,
+    statusVisibleItems,
+    activeForest,
     orderedIds,
     visibleTreeNodes,
     activeTreeFocusId,
@@ -2126,11 +2450,16 @@ export function Sidebar({
     moveCursor,
     setCursor,
     focusTreeNodeById,
+    focusSessionRowById,
     toggleNodeCollapsed,
     setNodeCollapsed,
     expandNodeIds,
+    toggleSubagentExpanded,
+    setSubagentExpanded,
     getWorkspaceSessionExpandIds,
     onSelectSession,
+    handleSelectWorkspace,
+    handleOpenWorkspaceFiles,
     onCreateSession,
     createSessionInWorktree,
     onOpenCreateWorktree,
@@ -2187,6 +2516,46 @@ export function Sidebar({
       return s.visibleTreeNodes.find((n) => n.id === focusedId) ?? null;
     };
 
+    const resolveFocusedStatusItem = (): StatusVisibleItem | null => {
+      const s = sidebarCmdRef.current;
+      if (s.groupBy !== "status") return null;
+      const focusedId =
+        getFocusedSessionId() ??
+        s.effectiveCursorId ??
+        s.snapshot.activeSessionId ??
+        s.visibleDraftSession?.id ??
+        s.orderedIds[0] ??
+        null;
+      if (!focusedId) return null;
+      return s.statusVisibleItems.find((item) => item.id === focusedId) ?? null;
+    };
+
+    const resolveWorkspaceContextFromTreeNode = (
+      node: VisibleTreeNode | null,
+    ): ActiveWorkspaceContext | null => {
+      if (!node) return null;
+      const s = sidebarCmdRef.current;
+      if (node.kind === "workspace") {
+        const ws = s.projectTree.find((item) => item.nodeId === node.id);
+        if (ws) return buildWorkspaceContext(ws);
+        return node.cwd
+          ? { hostId: node.hostId, project: node.project, cwd: node.cwd }
+          : null;
+      }
+      if (node.kind === "worktree") {
+        const ws = s.projectTree.find((item) => item.nodeId === node.parentId);
+        const repoCwd = ws?.cwd || node.repoCwd || node.worktree.path;
+        if (!repoCwd) return null;
+        return {
+          hostId: node.hostId,
+          project: node.project,
+          cwd: repoCwd,
+          ...(node.worktree.path ? { worktreePath: node.worktree.path } : {}),
+        };
+      }
+      return null;
+    };
+
     const resolveTargetSession = (): SessionItem | null => {
       // Never run session-level shortcuts when a Workspace/Worktree header is focused
       if (isTreeHeaderFocused()) return null;
@@ -2232,12 +2601,10 @@ export function Sidebar({
           };
         }
         if (node.kind === "session" && node.worktree) {
-          const parentWtId = node.parentId;
-          const parentWtNode = parentWtId
-            ? s.visibleTreeNodes.find((n) => n.id === parentWtId)
-            : null;
+          const parentWtId = node.worktreeNodeId ?? node.parentId;
+          const parentWsId = node.workspaceNodeId;
           const expandIds = [
-            ...(parentWtNode?.parentId ? [parentWtNode.parentId] : []),
+            ...(parentWsId ? [parentWsId] : []),
             ...(parentWtId ? [parentWtId] : []),
           ];
           return {
@@ -2265,7 +2632,11 @@ export function Sidebar({
         return {
           hostId: node.hostId,
           project: node.project,
-          expandIds: node.parentId ? [node.parentId] : [],
+          expandIds: node.workspaceNodeId
+            ? [node.workspaceNodeId]
+            : node.parentId
+              ? [node.parentId]
+              : [],
         };
       }
       const target = resolveTargetSession();
@@ -2424,27 +2795,54 @@ export function Sidebar({
         id: "sidebar.tree-right",
         title: "展开节点或进入子项",
         category: "导航",
-        defaultBindings: ["arrowright"],
+        defaultBindings: ["l", "arrowright"],
         regions: ["sidebar"],
         paletteHidden: true,
         allowRepeat: false,
-        when: (ctx) =>
-          canRunRowAction(ctx) &&
-          sidebarCmdRef.current.groupBy === "project" &&
-          Boolean(resolveFocusedTreeNode()),
+        when: (ctx) => {
+          if (!canRunRowAction(ctx)) return false;
+          const s = sidebarCmdRef.current;
+          if (s.groupBy === "project") {
+            return Boolean(resolveFocusedTreeNode());
+          }
+          const item = resolveFocusedStatusItem();
+          return Boolean(item && item.hasSubagents);
+        },
         run: () => {
           const s = sidebarCmdRef.current;
-          const node = resolveFocusedTreeNode();
-          if (!node) return;
-          if (node.kind === "workspace" || node.kind === "worktree") {
-            if (node.isCollapsed) {
-              if (node.kind === "workspace" || node.hasChildren) {
-                s.setNodeCollapsed(node.id, false);
+          if (s.groupBy === "project") {
+            const node = resolveFocusedTreeNode();
+            if (!node) return;
+            if (node.kind === "workspace" || node.kind === "worktree") {
+              if (node.isCollapsed) {
+                if (node.kind === "workspace" || node.hasChildren) {
+                  s.setNodeCollapsed(node.id, false);
+                }
+              } else if (node.firstChildId) {
+                dismissPeek();
+                s.focusTreeNodeById(node.firstChildId);
               }
-            } else if (node.firstChildId) {
-              dismissPeek();
-              s.focusTreeNodeById(node.firstChildId);
+              return;
             }
+            if (node.hasSubagents) {
+              if (!node.isSubagentExpanded) {
+                dismissPeek();
+                s.setSubagentExpanded(node.id, true);
+              } else if (node.firstSubagentId) {
+                dismissPeek();
+                s.focusTreeNodeById(node.firstSubagentId);
+              }
+            }
+            return;
+          }
+          const item = resolveFocusedStatusItem();
+          if (!item || !item.hasSubagents) return;
+          if (!item.isSubagentExpanded) {
+            dismissPeek();
+            s.setSubagentExpanded(item.id, true);
+          } else if (item.firstSubagentId) {
+            dismissPeek();
+            s.focusSessionRowById(item.firstSubagentId);
           }
         },
       },
@@ -2452,36 +2850,68 @@ export function Sidebar({
         id: "sidebar.tree-left",
         title: "折叠节点或返回父级",
         category: "导航",
-        defaultBindings: ["arrowleft"],
+        defaultBindings: ["h", "arrowleft"],
         regions: ["sidebar"],
         paletteHidden: true,
         allowRepeat: false,
-        when: (ctx) =>
-          canRunRowAction(ctx) &&
-          sidebarCmdRef.current.groupBy === "project" &&
-          Boolean(resolveFocusedTreeNode()),
+        when: (ctx) => {
+          if (!canRunRowAction(ctx)) return false;
+          const s = sidebarCmdRef.current;
+          if (s.groupBy === "project") {
+            return Boolean(resolveFocusedTreeNode());
+          }
+          const item = resolveFocusedStatusItem();
+          return Boolean(
+            item &&
+              ((item.hasSubagents && item.isSubagentExpanded) ||
+                Boolean(item.parentId)),
+          );
+        },
         run: () => {
           const s = sidebarCmdRef.current;
-          const node = resolveFocusedTreeNode();
-          if (!node) return;
-          if (
-            (node.kind === "workspace" ||
-              (node.kind === "worktree" && node.hasChildren)) &&
-            !node.isCollapsed
-          ) {
-            dismissPeek();
-            s.setNodeCollapsed(node.id, true);
+          if (s.groupBy === "project") {
+            const node = resolveFocusedTreeNode();
+            if (!node) return;
+            if (
+              (node.kind === "workspace" ||
+                (node.kind === "worktree" && node.hasChildren)) &&
+              !node.isCollapsed
+            ) {
+              dismissPeek();
+              s.setNodeCollapsed(node.id, true);
+              return;
+            }
+            if (
+              node.kind === "session" &&
+              node.hasSubagents &&
+              node.isSubagentExpanded
+            ) {
+              dismissPeek();
+              s.setSubagentExpanded(node.id, false);
+              return;
+            }
+            if (node.parentId) {
+              dismissPeek();
+              s.focusTreeNodeById(node.parentId);
+            }
             return;
           }
-          if (node.parentId) {
+          const item = resolveFocusedStatusItem();
+          if (!item) return;
+          if (item.hasSubagents && item.isSubagentExpanded) {
             dismissPeek();
-            s.focusTreeNodeById(node.parentId);
+            s.setSubagentExpanded(item.id, false);
+            return;
+          }
+          if (item.parentId) {
+            dismissPeek();
+            s.focusSessionRowById(item.parentId);
           }
         },
       },
       {
         id: "sidebar.open-session",
-        title: "打开焦点会话或切换节点折叠",
+        title: "打开焦点会话或激活工作区",
         category: "会话",
         defaultBindings: ["enter"],
         regions: ["sidebar"],
@@ -2494,13 +2924,10 @@ export function Sidebar({
           const s = sidebarCmdRef.current;
           if (isTreeHeaderFocused()) {
             const node = resolveFocusedTreeNode();
-            if (
-              node &&
-              (node.kind === "workspace" ||
-                (node.kind === "worktree" && node.hasChildren))
-            ) {
+            const wsCtx = resolveWorkspaceContextFromTreeNode(node);
+            if (wsCtx) {
               dismissPeek();
-              s.toggleNodeCollapsed(node.id);
+              s.handleSelectWorkspace(wsCtx);
             }
             return;
           }
@@ -2521,6 +2948,33 @@ export function Sidebar({
           dismissPeek();
           s.setCursor(target.id);
           s.onSelectSession(target.id);
+        },
+      },
+      {
+        id: "sidebar.open-workspace-files",
+        title: "浏览当前工作区文件",
+        category: "导航",
+        defaultBindings: ["o"],
+        regions: ["sidebar"],
+        paletteHidden: true,
+        allowRepeat: false,
+        when: (ctx) => {
+          if (!canRunRowAction(ctx) || !isTreeHeaderFocused()) return false;
+          const node = resolveFocusedTreeNode();
+          return Boolean(
+            node &&
+              !node.hostOffline &&
+              (node.kind === "workspace" || node.kind === "worktree") &&
+              resolveWorkspaceContextFromTreeNode(node),
+          );
+        },
+        run: () => {
+          const node = resolveFocusedTreeNode();
+          if (!node || node.hostOffline) return;
+          const wsCtx = resolveWorkspaceContextFromTreeNode(node);
+          if (!wsCtx) return;
+          dismissPeek();
+          sidebarCmdRef.current.handleOpenWorkspaceFiles(wsCtx);
         },
       },
       {
@@ -2551,6 +3005,12 @@ export function Sidebar({
           }
           const target = resolveTargetSession();
           if (!target) return;
+          const targetSummary = s.activeForest.summaryByParent.get(target.id);
+          if (targetSummary && targetSummary.total > 0) {
+            dismissPeek();
+            s.toggleSubagentExpanded(target.id);
+            return;
+          }
           const now = Date.now();
           const currentId = peekRef.current?.session.id ?? null;
           const res = resolveSpacePeekDown(currentId, target.id, now);
@@ -2691,11 +3151,11 @@ export function Sidebar({
         when: (ctx) => {
           if (!canRunRowAction(ctx)) return false;
           const target = resolveTargetSession();
-          return Boolean(target && !target.archived);
+          return Boolean(target && !target.archived && !isSubagentSession(target));
         },
         run: () => {
           const target = resolveTargetSession();
-          if (!target || target.archived) return;
+          if (!target || target.archived || isSubagentSession(target)) return;
           const s = sidebarCmdRef.current;
           if (
             hasCompletedTurn(target, s.snapshot.messagesBySession[target.id])
@@ -2715,11 +3175,11 @@ export function Sidebar({
         when: (ctx) => {
           if (!canRunRowAction(ctx)) return false;
           const target = resolveTargetSession();
-          return Boolean(target && !target.archived);
+          return Boolean(target && !target.archived && !isSubagentSession(target));
         },
         run: () => {
           const target = resolveTargetSession();
-          if (!target || target.archived) return;
+          if (!target || target.archived || isSubagentSession(target)) return;
           dismissPeek();
           setRenamingId(target.id);
         },
@@ -2806,6 +3266,9 @@ export function Sidebar({
     s: SessionItem,
     allowDrag: boolean,
     inWorktreeSubnode = false,
+    subagentDepth = 0,
+    subagentSummary?: SubagentSummary,
+    subagentExpanded = false,
   ) => {
     const isDraft = Boolean(s.isDraft);
     const isRowCursor =
@@ -2851,6 +3314,8 @@ export function Sidebar({
       );
     }
 
+    const canDrag = allowDrag && subagentDepth === 0;
+
     return (
       <SidebarRow
         key={s.id}
@@ -2861,9 +3326,13 @@ export function Sidebar({
         isPeeking={peek?.session.id === s.id}
         groupBy={groupBy}
         inWorktreeSubnode={inWorktreeSubnode}
+        subagentSummary={subagentSummary}
+        subagentExpanded={subagentExpanded}
+        onToggleSubagents={toggleSubagentExpanded}
+        subagentDepth={subagentDepth}
         isRenaming={renamingId === s.id}
-        draggable={allowDrag}
-        isDragOver={allowDrag && dragOverId === s.id}
+        draggable={canDrag}
+        isDragOver={canDrag && dragOverId === s.id}
         onSelect={(id) => {
           setFocusedTreeNodeId(id);
           setCursor(id);
@@ -2920,10 +3389,59 @@ export function Sidebar({
           });
         }}
         onHidePeek={(sid, onlySource) => dismissPeek(sid, onlySource)}
-        drag={allowDrag ? projectDrag : noopDrag}
+        drag={canDrag ? projectDrag : noopDrag}
       />
     );
   };
+
+  const renderSessionWithSubagents = (
+    s: SessionItem,
+    allowDrag: boolean,
+    inWorktreeSubnode = false,
+    depth = 0,
+  ): ReactNode => {
+    const isDraft = Boolean(s.isDraft);
+    const summary = isDraft ? undefined : activeForest.summaryByParent.get(s.id);
+    const hasSubagents = Boolean(summary && summary.total > 0);
+    const expanded = hasSubagents
+      ? isSubagentParentExpanded(s.id, summary, subagentExpandOpts)
+      : false;
+    const directChildren = expanded
+      ? (activeForest.childrenByParent.get(s.id) ?? [])
+      : [];
+
+    if (!hasSubagents) {
+      return renderRow(s, allowDrag, inWorktreeSubnode, depth);
+    }
+
+    return (
+      <div key={s.id} className="session-lineage-group">
+        {renderRow(s, allowDrag, inWorktreeSubnode, depth, summary, expanded)}
+        {expanded && directChildren.length > 0 && (
+          <div
+            className={`subagent-tree-children${depth >= 2 ? " is-depth-capped" : ""}`}
+            role="group"
+            data-testid={`subagent-children-${s.id}`}
+          >
+            {directChildren.map((child) =>
+              renderSessionWithSubagents(
+                child,
+                false,
+                inWorktreeSubnode,
+                depth + 1,
+              ),
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const isWorkspaceOnlyActive = Boolean(
+    snapshot.activeWorkspace &&
+      !snapshot.activeSessionId &&
+      !snapshot.draftSession,
+  );
 
   const isMainListEmpty =
     groupBy === "status" ? statusGroups.length === 0 : projectTree.length === 0;
@@ -3131,7 +3649,7 @@ export function Sidebar({
                   <span className="tnum">{g.items.length}</span>
                 </span>
               </div>
-              {g.items.map((s) => renderRow(s, false, false))}
+              {g.items.map((s) => renderSessionWithSubagents(s, false, false))}
             </div>
           ))
         ) : (
@@ -3139,6 +3657,28 @@ export function Sidebar({
             const isCollapsed = collapsedNodes.has(ws.nodeId);
             const isMenuOpen = groupMenu?.groupKey === ws.key;
             const isWsCursor = activeTreeFocusId === ws.nodeId;
+            const wsCtx = buildWorkspaceContext(ws);
+            const matchesActiveWs = doesActiveWorkspaceMatchNode(
+              snapshot.activeWorkspace,
+              ws,
+            );
+            const matchesSpecificWt = Boolean(
+              ws.isThreeLevel &&
+                snapshot.activeWorkspace?.worktreePath &&
+                ws.worktrees.some((wt) =>
+                  doesActiveWorkspaceMatchWorktree(
+                    snapshot.activeWorkspace,
+                    ws,
+                    wt,
+                  ),
+                ),
+            );
+            const isWsActive =
+              isWorkspaceOnlyActive &&
+              matchesActiveWs &&
+              (!matchesSpecificWt || isCollapsed);
+            const isWsCollapsedContext =
+              !isWsActive && isCollapsed && matchesActiveWs;
             const isEmptyFlat =
               !ws.isThreeLevel &&
               ws.flatSessions.length === 0 &&
@@ -3161,23 +3701,21 @@ export function Sidebar({
                 data-workspace-id={ws.workspaceId}
               >
                 <div
-                  className={`ws-tree-header${isMenuOpen ? " menu-open" : ""}${isWsCursor ? " cursor" : ""}`}
+                  className={`ws-tree-header${isWsActive ? " active" : ""}${isWsCollapsedContext ? " has-active-context" : ""}${isMenuOpen ? " menu-open" : ""}${isWsCursor ? " cursor" : ""}`}
                   role="button"
                   tabIndex={0}
                   aria-expanded={!isCollapsed}
                   data-tree-node-id={ws.nodeId}
                   data-tree-node-kind="workspace"
+                  data-active-workspace={matchesActiveWs ? "true" : undefined}
                   data-focus-primary={
                     primaryFocusId === ws.nodeId ? "true" : undefined
                   }
                   title={ws.cwd || ws.project}
                   onFocus={() => setFocusedTreeNodeId(ws.nodeId)}
-                  onClick={(e) => {
+                  onClick={() => {
                     setFocusedTreeNodeId(ws.nodeId);
-                    toggleNodeCollapsed(
-                      ws.nodeId,
-                      e.altKey ? allWorkspaceNodeIds : undefined,
-                    );
+                    if (wsCtx) handleSelectWorkspace(wsCtx);
                   }}
                   onContextMenu={(e) => {
                     e.preventDefault();
@@ -3185,13 +3723,33 @@ export function Sidebar({
                     openWorkspaceGroupMenu(ws, e.clientX, e.clientY);
                   }}
                 >
-                  <span className="ws-tree-chevron" aria-hidden="true">
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    className="ws-tree-chevron"
+                    aria-label={
+                      isCollapsed ? `展开 ${ws.project}` : `折叠 ${ws.project}`
+                    }
+                    title={
+                      isCollapsed
+                        ? "展开 (Alt+点击 批量展开)"
+                        : "折叠 (Alt+点击 批量折叠)"
+                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setFocusedTreeNodeId(ws.nodeId);
+                      toggleNodeCollapsed(
+                        ws.nodeId,
+                        e.altKey ? allWorkspaceNodeIds : undefined,
+                      );
+                    }}
+                  >
                     {isCollapsed ? (
                       <ChevronRight size={12} />
                     ) : (
                       <ChevronDown size={12} />
                     )}
-                  </span>
+                  </button>
                   <span className="ws-tree-icon" aria-hidden="true">
                     {ws.isGitRepo ? (
                       <GitBranch size={13} />
@@ -3222,6 +3780,21 @@ export function Sidebar({
                     className="ws-tree-actions"
                     onClick={(e) => e.stopPropagation()}
                   >
+                    {wsCtx && (
+                      <button
+                        type="button"
+                        className="icon-btn group-files-btn"
+                        disabled={ws.hostOffline}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleOpenWorkspaceFiles(wsCtx);
+                        }}
+                        aria-label={`浏览 ${ws.project} 工作区文件`}
+                        title={ws.hostOffline ? "节点离线" : "浏览工作区文件 (O)"}
+                      >
+                        <FolderTree size={12} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="icon-btn group-more-btn"
@@ -3272,6 +3845,14 @@ export function Sidebar({
                           wtHasChildren && collapsedNodes.has(wt.nodeId);
                         const isWtMenuOpen = worktreeMenu?.nodeId === wt.nodeId;
                         const isWtCursor = activeTreeFocusId === wt.nodeId;
+                        const wtCtx = buildWorktreeContext(ws, wt);
+                        const isWtActive =
+                          isWorkspaceOnlyActive &&
+                          doesActiveWorkspaceMatchWorktree(
+                            snapshot.activeWorkspace,
+                            ws,
+                            wt,
+                          );
                         const isExternal =
                           !wt.worktree.isMain && !wt.worktree.isManaged;
 
@@ -3287,7 +3868,7 @@ export function Sidebar({
                             }
                           >
                             <div
-                              className={`wt-tree-row${isWtMenuOpen ? " menu-open" : ""}${isWtCursor ? " cursor" : ""}`}
+                              className={`wt-tree-row${isWtActive ? " active" : ""}${isWtMenuOpen ? " menu-open" : ""}${isWtCursor ? " cursor" : ""}`}
                               role="button"
                               tabIndex={0}
                               aria-expanded={
@@ -3302,14 +3883,9 @@ export function Sidebar({
                               }
                               title={wt.worktree.path || wt.label}
                               onFocus={() => setFocusedTreeNodeId(wt.nodeId)}
-                              onClick={(e) => {
+                              onClick={() => {
                                 setFocusedTreeNodeId(wt.nodeId);
-                                if (wtHasChildren) {
-                                  toggleNodeCollapsed(
-                                    wt.nodeId,
-                                    e.altKey ? siblingWtIds : undefined,
-                                  );
-                                }
+                                if (wtCtx) handleSelectWorkspace(wtCtx);
                               }}
                               onContextMenu={(e) => {
                                 e.preventDefault();
@@ -3322,18 +3898,38 @@ export function Sidebar({
                                 );
                               }}
                             >
-                              <span
-                                className="wt-tree-chevron"
-                                aria-hidden="true"
-                              >
-                                {wtHasChildren ? (
-                                  wtCollapsed ? (
+                              {wtHasChildren ? (
+                                <button
+                                  type="button"
+                                  tabIndex={-1}
+                                  className="wt-tree-chevron"
+                                  aria-label={
+                                    wtCollapsed
+                                      ? `展开 ${wt.label}`
+                                      : `折叠 ${wt.label}`
+                                  }
+                                  title={wtCollapsed ? "展开" : "折叠"}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setFocusedTreeNodeId(wt.nodeId);
+                                    toggleNodeCollapsed(
+                                      wt.nodeId,
+                                      e.altKey ? siblingWtIds : undefined,
+                                    );
+                                  }}
+                                >
+                                  {wtCollapsed ? (
                                     <ChevronRight size={11} />
                                   ) : (
                                     <ChevronDown size={11} />
-                                  )
-                                ) : null}
-                              </span>
+                                  )}
+                                </button>
+                              ) : (
+                                <span
+                                  className="wt-tree-chevron is-empty"
+                                  aria-hidden="true"
+                                />
+                              )}
                               <span
                                 className={`wt-tree-icon${wt.worktree.isMain ? " is-main" : wt.worktree.isManaged ? " is-managed" : " is-external"}`}
                                 aria-hidden="true"
@@ -3382,6 +3978,25 @@ export function Sidebar({
                                 className="wt-tree-actions"
                                 onClick={(e) => e.stopPropagation()}
                               >
+                                {wtCtx && (
+                                  <button
+                                    type="button"
+                                    className="icon-btn group-files-btn"
+                                    disabled={ws.hostOffline}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleOpenWorkspaceFiles(wtCtx);
+                                    }}
+                                    aria-label={`浏览 ${wt.label} 工作区文件`}
+                                    title={
+                                      ws.hostOffline
+                                        ? "节点离线"
+                                        : "浏览工作区文件 (O)"
+                                    }
+                                  >
+                                    <FolderTree size={12} />
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   className="icon-btn group-more-btn"
@@ -3447,7 +4062,7 @@ export function Sidebar({
                               <div className="tree-wt-sessions">
                                 {wt.draft && renderRow(wt.draft, false, true)}
                                 {wt.sessions.map((s) =>
-                                  renderRow(s, true, true),
+                                  renderSessionWithSubagents(s, true, true),
                                 )}
                               </div>
                             )}
@@ -3473,7 +4088,50 @@ export function Sidebar({
                       )}
                     </div>
                   ) : isEmptyFlat ? (
-                    <div className="session-group-empty-hint">暂无会话</div>
+                    <div className="session-group-empty-hint">
+                      <span>暂无会话</span>
+                      {wsCtx && !ws.hostOffline && (
+                        <>
+                          <span
+                            className="session-group-empty-sep"
+                            aria-hidden="true"
+                          >
+                            ·
+                          </span>
+                          <button
+                            type="button"
+                            className="session-group-empty-link"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenWorkspaceFiles(wsCtx);
+                            }}
+                          >
+                            浏览文件
+                          </button>
+                        </>
+                      )}
+                      {!ws.hostOffline && (
+                        <>
+                          <span
+                            className="session-group-empty-sep"
+                            aria-hidden="true"
+                          >
+                            ·
+                          </span>
+                          <button
+                            type="button"
+                            className="session-group-empty-link"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              expandNodeIds(getWorkspaceSessionExpandIds(ws));
+                              onCreateSession(ws.hostId, ws.project);
+                            }}
+                          >
+                            新建会话
+                          </button>
+                        </>
+                      )}
+                    </div>
                   ) : (
                     <div className="ws-flat-sessions">
                       {ws.pendingWorktreeDraft && (
@@ -3492,7 +4150,9 @@ export function Sidebar({
                         </div>
                       )}
                       {ws.flatDraft && renderRow(ws.flatDraft, false, false)}
-                      {ws.flatSessions.map((s) => renderRow(s, true, false))}
+                      {ws.flatSessions.map((s) =>
+                        renderSessionWithSubagents(s, true, false),
+                      )}
                     </div>
                   ))}
               </div>
@@ -3543,6 +4203,19 @@ export function Sidebar({
           onStopRun={(s) => void bridge.stopSession(s.id)}
           onArchive={(s) => void runArchive(s)}
           onRestore={(s) => restoreSession(s.id)}
+          onJumpToParent={
+            contextMenu.session.parentSessionId &&
+            snapshot.sessions.some(
+              (item) => item.id === contextMenu.session.parentSessionId,
+            )
+              ? (parentId) => {
+                  onSelectTab("sessions");
+                  setCursor(parentId);
+                  setFocusedTreeNodeId(parentId);
+                  onSelectSession(parentId);
+                }
+              : undefined
+          }
         />
       )}
       {groupMenu && (
@@ -3554,6 +4227,26 @@ export function Sidebar({
             if (ws) expandNodeIds(getWorkspaceSessionExpandIds(ws));
             onCreateSession(groupMenu.hostId, groupMenu.project);
           }}
+          onOpenFiles={
+            groupMenu.cwd
+              ? () =>
+                  handleOpenWorkspaceFiles({
+                    hostId: groupMenu.hostId,
+                    project: groupMenu.project,
+                    cwd: groupMenu.cwd!,
+                  })
+              : undefined
+          }
+          onOpenDiff={
+            groupMenu.isGitRepo && groupMenu.cwd
+              ? () =>
+                  handleOpenWorkspaceDiff({
+                    hostId: groupMenu.hostId,
+                    project: groupMenu.project,
+                    cwd: groupMenu.cwd!,
+                  })
+              : undefined
+          }
           onOpenCreateWorktree={
             onOpenCreateWorktree && groupMenu.cwd
               ? () =>
@@ -3596,6 +4289,28 @@ export function Sidebar({
                   },
             );
           }}
+          onOpenFiles={
+            worktreeMenu.worktree.path
+              ? () =>
+                  handleOpenWorkspaceFiles({
+                    hostId: worktreeMenu.hostId,
+                    project: worktreeMenu.repoName,
+                    cwd: worktreeMenu.repoRoot || worktreeMenu.worktree.path,
+                    worktreePath: worktreeMenu.worktree.path,
+                  })
+              : undefined
+          }
+          onOpenDiff={
+            worktreeMenu.worktree.path
+              ? () =>
+                  handleOpenWorkspaceDiff({
+                    hostId: worktreeMenu.hostId,
+                    project: worktreeMenu.repoName,
+                    cwd: worktreeMenu.repoRoot || worktreeMenu.worktree.path,
+                    worktreePath: worktreeMenu.worktree.path,
+                  })
+              : undefined
+          }
           onRequestRemove={
             onRequestRemoveWorktree
               ? () =>

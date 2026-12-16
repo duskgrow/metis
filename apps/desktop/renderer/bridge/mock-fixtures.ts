@@ -821,6 +821,8 @@ function baseMessages(): Record<string, MessageItem[]> {
 }
 
 export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
+  const initialSessions = baseSessions();
+  const initialActive = initialSessions.find((s) => s.id === "s-1");
   const snap: DesktopSnapshot = {
     fixture,
     isLiveMode: false,
@@ -846,6 +848,7 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
     },
     activeProvider: "anthropic",
     lastError: null,
+    sessionErrorsBySession: {},
     hosts: BASE_HOSTS.map((h) => ({
       ...h,
       projects: [...h.projects],
@@ -853,9 +856,16 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
         ? { workspaceEntries: h.workspaceEntries.map((e) => ({ ...e })) }
         : {}),
     })),
-    sessions: baseSessions(),
+    sessions: initialSessions,
     draftSession: null,
     activeSessionId: "s-1",
+    activeWorkspace: initialActive
+      ? {
+          hostId: initialActive.hostId,
+          project: initialActive.project,
+          cwd: initialActive.cwd,
+        }
+      : null,
     messagesBySession: baseMessages(),
     pendingApprovalsBySession: {},
     pendingQuestionsBySession: {},
@@ -916,6 +926,7 @@ export function buildFixtureSnapshot(fixture: FixtureName): DesktopSnapshot {
   if (fixture === "empty") {
     snap.sessions = [];
     snap.activeSessionId = null;
+    snap.activeWorkspace = null;
     snap.messagesBySession = {};
   } else if (fixture === "running") {
     const active = snap.sessions[0];

@@ -630,12 +630,18 @@ export function createElectronExtraActions(
           branch: nextBranch,
         },
       };
+      state.activeWorkspace = {
+        hostId,
+        project: nextProj,
+        cwd: nextCwd,
+      };
       state.messagesBySession[nextDraftId] = [];
       emit();
       return;
     }
     delete state.messagesBySession[prevDraft.id];
     state.draftSession = null;
+    state.activeWorkspace = null;
     emit();
   };
 
@@ -933,6 +939,16 @@ export function createElectronExtraActions(
       const draftWasInDeleted = Boolean(
         state.draftSession && matchesWorkspace(state.draftSession),
       );
+      if (
+        state.activeWorkspace &&
+        state.activeWorkspace.hostId === hostId &&
+        ((targetCwd &&
+          (sameWorkspacePath(state.activeWorkspace.cwd, targetCwd) ||
+            sameWorkspacePath(state.activeWorkspace.worktreePath, targetCwd))) ||
+          (targetProject && state.activeWorkspace.project === targetProject))
+      ) {
+        state.activeWorkspace = null;
+      }
       await hydrateAndSync(hostId);
 
       if (
@@ -2045,16 +2061,44 @@ export function createElectronExtraActions(
       emit();
     },
     async getWorkspaceDiff(nodeId, _workspaceId, opts) {
+      const explicitSid = opts?.sessionId?.trim() || undefined;
+      const explicitCwd = opts?.cwd?.trim() || undefined;
       const rawSid =
-        opts?.sessionId ??
-        (opts?.cwd ? undefined : (state.activeSessionId ?? undefined));
+        explicitSid ??
+        (explicitCwd ? undefined : state.activeSessionId?.trim() || undefined);
+      const isDraft = Boolean(
+        isDraftSessionId(rawSid) ||
+          (!rawSid &&
+            !explicitCwd &&
+            state.draftSession &&
+            !state.activeSessionId),
+      );
       const sid = rawSid && !isDraftSessionId(rawSid) ? rawSid : undefined;
+      const matchedSession = rawSid
+        ? state.sessions.find((s) => s.id === rawSid)
+        : undefined;
       const mode =
         opts?.mode ?? (opts?.seq !== undefined ? "turn" : "working-tree");
+      const effectiveNodeId =
+        opts?.hostId?.trim() ||
+        nodeId?.trim() ||
+        matchedSession?.hostId ||
+        (isDraft ? state.draftSession?.hostId : undefined) ||
+        state.activeWorkspace?.hostId ||
+        "";
+      const effectiveCwd =
+        explicitCwd ||
+        (mode === "working-tree"
+          ? matchedSession?.cwd ||
+            (isDraft ? state.draftSession?.cwd : undefined) ||
+            state.activeWorkspace?.worktreePath ||
+            state.activeWorkspace?.cwd ||
+            undefined
+          : undefined);
       const req = {
-        nodeId,
+        nodeId: effectiveNodeId,
         ...(sid ? { sessionId: sid } : {}),
-        ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+        ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
         seq: opts?.seq,
         mode,
         path: opts?.path,
@@ -2069,23 +2113,97 @@ export function createElectronExtraActions(
         );
       return normalizeWorkspaceDiff(res.data);
     },
-    async getWorkspaceFiles(nodeId, dir, sessionId) {
-      const rawSid = sessionId ?? state.activeSessionId ?? undefined;
-      const sid = rawSid && !isDraftSessionId(rawSid) ? rawSid : undefined;
+    async getWorkspaceFiles(nodeId, dir, sessionId, opts) {
+      const explicitSid = sessionId?.trim() || undefined;
+      const explicitCwd = opts?.cwd?.trim() || undefined;
+      const rawSid =
+        explicitSid ??
+        (explicitCwd ? undefined : state.activeSessionId?.trim() || undefined);
+      const isDraft = Boolean(
+        isDraftSessionId(rawSid) ||
+          (!rawSid &&
+            !explicitCwd &&
+            state.draftSession &&
+            !state.activeSessionId),
+      );
+      const effectiveSessionId =
+        rawSid && !isDraftSessionId(rawSid) ? rawSid : undefined;
+      const matchedSession = rawSid
+        ? state.sessions.find((s) => s.id === rawSid)
+        : undefined;
+      const effectiveNodeId =
+        opts?.hostId?.trim() ||
+        nodeId?.trim() ||
+        matchedSession?.hostId ||
+        (isDraft ? state.draftSession?.hostId : undefined) ||
+        state.activeWorkspace?.hostId ||
+        "";
+      const effectiveCwd =
+        explicitCwd ||
+        matchedSession?.cwd ||
+        (isDraft ? state.draftSession?.cwd : undefined) ||
+        state.activeWorkspace?.worktreePath ||
+        state.activeWorkspace?.cwd ||
+        undefined;
       const trimmed =
         typeof dir === "string" ? dir.trim().replace(/^\/+|\/+$/g, "") : "";
       const relDir = !trimmed || trimmed === "." ? "" : trimmed;
       const res = await safeInvoke(() =>
-        api.workspace?.files({ nodeId, sessionId: sid, dir: relDir }),
+        api.workspace?.files({
+          nodeId: effectiveNodeId,
+          ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+          ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+          dir: relDir,
+        }),
       );
       if (!res?.ok) throw new Error(formatUserError(res?.error));
       return normalizeWorkspaceFiles(res.data);
     },
-    async readWorkspaceFile(nodeId, path, sessionId) {
-      const rawSid = sessionId ?? state.activeSessionId ?? undefined;
-      const sid = rawSid && !isDraftSessionId(rawSid) ? rawSid : undefined;
+    async readWorkspaceFile(nodeId, path, sessionId, opts) {
+      const explicitSid = sessionId?.trim() || undefined;
+      const explicitCwd = opts?.cwd?.trim() || undefined;
+      const rawSid =
+        explicitSid ??
+        (explicitCwd ? undefined : state.activeSessionId?.trim() || undefined);
+      const isDraft = Boolean(
+        isDraftSessionId(rawSid) ||
+          (!rawSid &&
+            !explicitCwd &&
+            state.draftSession &&
+            !state.activeSessionId),
+      );
+      const effectiveSessionId =
+        rawSid && !isDraftSessionId(rawSid) ? rawSid : undefined;
+      const matchedSession = rawSid
+        ? state.sessions.find((s) => s.id === rawSid)
+        : undefined;
+      const effectiveNodeId =
+        opts?.hostId?.trim() ||
+        nodeId?.trim() ||
+        matchedSession?.hostId ||
+        (isDraft ? state.draftSession?.hostId : undefined) ||
+        state.activeWorkspace?.hostId ||
+        "";
+      const effectiveCwd =
+        explicitCwd ||
+        matchedSession?.cwd ||
+        (isDraft ? state.draftSession?.cwd : undefined) ||
+        state.activeWorkspace?.worktreePath ||
+        state.activeWorkspace?.cwd ||
+        undefined;
       const res = await safeInvoke(() =>
-        api.workspace?.readFile({ nodeId, sessionId: sid, path }),
+        api.workspace?.readFile({
+          nodeId: effectiveNodeId,
+          ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+          ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+          path,
+          ...(opts?.offset !== undefined ? { offset: opts.offset } : {}),
+          ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+          ...(opts?.startLine !== undefined
+            ? { startLine: opts.startLine }
+            : {}),
+          ...(opts?.endLine !== undefined ? { endLine: opts.endLine } : {}),
+        }),
       );
       if (!res?.ok) throw new Error(formatUserError(res?.error));
       return normalizeWorkspaceFileText(res.data);

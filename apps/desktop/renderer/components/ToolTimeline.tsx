@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  ArrowRight,
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -9,13 +11,220 @@ import {
   Loader2,
   Wrench,
 } from "lucide-react";
+import { useMetisBridge } from "../bridge/context";
 import { writeClipboardText } from "../bridge/snapshot-utils";
-import type { ReadingDensity, ToolCallItem } from "../bridge/types";
+import type {
+  ReadingDensity,
+  SessionItem,
+  ToolCallItem,
+} from "../bridge/types";
 
 interface ToolTimelineProps {
   tools: ToolCallItem[];
   density: ReadingDensity;
   inlineExpanded?: boolean;
+  onSelectSession?: (sessionId: string) => void;
+}
+
+export interface MatchedSubagentTarget {
+  readonly id: string;
+  readonly label?: string;
+  readonly mode?: "one-shot" | "continuable" | "external" | "unknown";
+  readonly status?: SessionItem["status"];
+}
+
+const SUBAGENT_TOOL_EXACT = new Set([
+  "subagent",
+  "subagents",
+  "sub_agent",
+  "spawn_subagent",
+  "run_subagent",
+  "call_subagent",
+  "delegate",
+  "delegate_task",
+  "task",
+  "agent",
+  "spawn_agent",
+]);
+
+export function isSubagentToolName(toolName: string): boolean {
+  const norm = toolName.trim().toLowerCase();
+  if (!norm) return false;
+  if (SUBAGENT_TOOL_EXACT.has(norm)) return true;
+  return norm.includes("subagent") || norm.includes("delegate");
+}
+
+function tryParseJsonRecord(raw?: string): Record<string, unknown> | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Preview text may be truncated; fall back to raw string matching
+  }
+  return null;
+}
+
+function extractStringFields(
+  rec: Record<string, unknown> | null,
+  keys: readonly string[],
+): string[] {
+  if (!rec) return [];
+  const values: string[] = [];
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim()) {
+      values.push(val.trim());
+    }
+  }
+  return values;
+}
+
+export function matchSubagentChildForTool(
+  tool: ToolCallItem,
+  parentSession: SessionItem | null | undefined,
+  allSessions: readonly SessionItem[],
+): MatchedSubagentTarget | null {
+  if (!parentSession) return null;
+
+  const sessionById = new Map<string, SessionItem>();
+  for (const s of allSessions) sessionById.set(s.id, s);
+
+  const candidates = new Map<string, MatchedSubagentTarget>();
+  for (const s of allSessions) {
+    if (s.parentSessionId === parentSession.id && s.origin === "subagent") {
+      candidates.set(s.id, {
+        id: s.id,
+        label: s.subagentLabel || s.subagentName || s.title,
+        mode: s.subagentMode,
+        status: s.status,
+      });
+    }
+  }
+  if (parentSession.subagentChildren) {
+    for (const child of parentSession.subagentChildren) {
+      if (candidates.has(child.id)) continue;
+      const existing = sessionById.get(child.id);
+      if (child.mode === "external" && !existing) continue;
+      candidates.set(child.id, {
+        id: child.id,
+        label:
+          existing?.subagentLabel ||
+          existing?.subagentName ||
+          existing?.title ||
+          child.label ||
+          child.name,
+        mode: existing?.subagentMode ?? child.mode,
+        status: existing?.status,
+      });
+    }
+  }
+
+  const candidateList = Array.from(candidates.values());
+  if (candidateList.length === 0) return null;
+
+  const inputRec = tryParseJsonRecord(tool.inputPreview);
+  const outputRec = tryParseJsonRecord(tool.outputPreview);
+
+  // 1. Direct child session ID match in parsed JSON fields or raw preview text
+  const idFields = [
+    ...extractStringFields(outputRec, [
+      "childSessionId",
+      "subagentSessionId",
+      "sessionId",
+      "subagentId",
+      "agentId",
+      "id",
+    ]),
+    ...extractStringFields(inputRec, [
+      "childSessionId",
+      "subagentSessionId",
+      "sessionId",
+      "subagentId",
+      "agentId",
+    ]),
+  ];
+  for (const rawId of idFields) {
+    const exact = candidates.get(rawId);
+    if (exact) return exact;
+  }
+
+  const haystack = [tool.outputPreview ?? "", tool.inputPreview ?? "", tool.summary]
+    .filter(Boolean)
+    .join("\n");
+  for (const cand of candidateList) {
+    if (cand.id.length >= 4 && haystack.includes(cand.id)) {
+      return cand;
+    }
+  }
+
+  if (!isSubagentToolName(tool.name)) return null;
+
+  // 2. Match by label / name / title
+  const hints = [
+    ...extractStringFields(inputRec, [
+      "label",
+      "name",
+      "title",
+      "subagent",
+      "agent",
+      "task",
+      "description",
+    ]),
+    ...extractStringFields(outputRec, ["label", "name", "title"]),
+    tool.summary,
+  ]
+    .map((v) => v.trim().toLowerCase())
+    .filter((v) => v.length >= 2);
+
+  if (hints.length > 0) {
+    for (const cand of candidateList) {
+      const s = sessionById.get(cand.id);
+      const names = [
+        cand.label,
+        s?.subagentLabel,
+        s?.subagentName,
+        s?.title,
+      ]
+        .filter((v): v is string => Boolean(v && v.trim()))
+        .map((v) => v.trim().toLowerCase());
+      for (const name of names) {
+        if (hints.some((h) => h === name)) return cand;
+      }
+    }
+    for (const cand of candidateList) {
+      const s = sessionById.get(cand.id);
+      const names = [
+        cand.label,
+        s?.subagentLabel,
+        s?.subagentName,
+        s?.title,
+      ]
+        .filter((v): v is string => Boolean(v && v.trim().length >= 3))
+        .map((v) => v.trim().toLowerCase());
+      for (const name of names) {
+        if (
+          hints.some(
+            (h) =>
+              h.includes(name) || (h.length >= 3 && name.includes(h)),
+          )
+        ) {
+          return cand;
+        }
+      }
+    }
+  }
+
+  // 3. Unambiguous single-child fallback for subagent tool cards
+  if (candidateList.length === 1) {
+    return candidateList[0] ?? null;
+  }
+
+  return null;
 }
 
 function formatDuration(ms: number): string {
@@ -123,7 +332,9 @@ export function ToolTimeline({
   tools,
   density,
   inlineExpanded = false,
+  onSelectSession,
 }: ToolTimelineProps) {
+  const { bridge, snapshot } = useMetisBridge();
   const [compactOpen, setCompactOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState<Record<string, boolean>>({});
 
@@ -131,6 +342,18 @@ export function ToolTimeline({
     setCompactOpen(false);
     setManualOpen({});
   }, [density]);
+
+  const activeParentSession = useMemo(() => {
+    if (!snapshot?.activeSessionId) return null;
+    return (
+      snapshot.sessions.find((s) => s.id === snapshot.activeSessionId) ?? null
+    );
+  }, [snapshot?.activeSessionId, snapshot?.sessions]);
+
+  const openSubagent = (childSessionId: string) => {
+    if (onSelectSession) onSelectSession(childSessionId);
+    else void bridge.selectSession(childSessionId);
+  };
 
   if (tools.length === 0) return null;
 
@@ -202,50 +425,76 @@ export function ToolTimeline({
         const isExpanded = hasDetail
           ? (manualOpen[tool.id] ?? defaultExpanded)
           : false;
+        const matchedSubagent = snapshot
+          ? matchSubagentChildForTool(
+              tool,
+              activeParentSession,
+              snapshot.sessions,
+            )
+          : null;
         return (
           <div
             key={tool.id}
             className={`tool-row-card ${isExpanded ? "open" : ""}`.trim()}
             data-status={tool.status}
           >
-            <button
-              type="button"
-              className="tool-row-btn mono"
-              onClick={() => {
-                if (hasDetail) toggleRow(tool.id, isExpanded);
-              }}
-              aria-expanded={hasDetail ? isExpanded : undefined}
-              disabled={!hasDetail}
-            >
-              <span className="tool-row-main">
-                <ToolStatusIcon status={tool.status} />
-                <span
-                  style={{
-                    color: "var(--metis-text-primary)",
-                    fontWeight: 500,
-                  }}
-                >
-                  {tool.name}
-                </span>
-                <span className="tool-row-summary">{tool.summary}</span>
-              </span>
-              <span className="tool-row-meta tnum">
-                {tool.status === "error" && (
-                  <span className="tool-exit-pill mono tnum">
-                    {tool.exitCode !== undefined
-                      ? `exit ${tool.exitCode}`
-                      : "ERR"}
+            <div className="tool-row-header">
+              <button
+                type="button"
+                className="tool-row-btn mono"
+                onClick={() => {
+                  if (hasDetail) toggleRow(tool.id, isExpanded);
+                }}
+                aria-expanded={hasDetail ? isExpanded : undefined}
+                disabled={!hasDetail}
+              >
+                <span className="tool-row-main">
+                  <ToolStatusIcon status={tool.status} />
+                  <span
+                    style={{
+                      color: "var(--metis-text-primary)",
+                      fontWeight: 500,
+                    }}
+                  >
+                    {tool.name}
                   </span>
-                )}
-                <span>{formatDuration(tool.durationMs)}</span>
-                {hasDetail &&
-                  (isExpanded ? (
-                    <ChevronDown size={12} />
-                  ) : (
-                    <ChevronRight size={12} />
-                  ))}
-              </span>
-            </button>
+                  <span className="tool-row-summary">{tool.summary}</span>
+                </span>
+                <span className="tool-row-meta tnum">
+                  {tool.status === "error" && (
+                    <span className="tool-exit-pill mono tnum">
+                      {tool.exitCode !== undefined
+                        ? `exit ${tool.exitCode}`
+                        : "ERR"}
+                    </span>
+                  )}
+                  <span>{formatDuration(tool.durationMs)}</span>
+                  {hasDetail &&
+                    (isExpanded ? (
+                      <ChevronDown size={12} />
+                    ) : (
+                      <ChevronRight size={12} />
+                    ))}
+                </span>
+              </button>
+              {matchedSubagent && (
+                <button
+                  type="button"
+                  className="tool-subagent-link-btn"
+                  onClick={() => openSubagent(matchedSubagent.id)}
+                  title={
+                    matchedSubagent.label
+                      ? `查看子代理「${matchedSubagent.label}」对话`
+                      : "查看子代理对话"
+                  }
+                  data-testid="tool-subagent-drilldown"
+                >
+                  <Bot size={11} aria-hidden="true" />
+                  <span>查看子代理对话</span>
+                  <ArrowRight size={11} aria-hidden="true" />
+                </button>
+              )}
+            </div>
 
             {hasDetail && isExpanded && (
               <div className="tool-row-detail mono">

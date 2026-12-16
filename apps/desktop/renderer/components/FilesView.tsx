@@ -27,7 +27,11 @@ import {
   findBorrowableSessionId,
   isDraftSessionId,
 } from "../bridge/snapshot-utils";
-import type { ComposerAttachment, WorkspaceFileNode } from "../bridge/types";
+import type {
+  ComposerAttachment,
+  DesktopSnapshot,
+  WorkspaceFileNode,
+} from "../bridge/types";
 import { formatBinding } from "../keyboard/registry";
 import {
   SelectionPopover,
@@ -50,6 +54,8 @@ interface FilesViewProps {
   nodeId: string;
   workspaceId: string;
   sessionId?: string;
+  cwd?: string;
+  workspaceLabel?: string;
   isDraftSession?: boolean;
   borrowedSessionId?: string;
   wide?: boolean;
@@ -221,12 +227,213 @@ function findDirNode(
   return null;
 }
 
+export interface ResolvedFilesWorkspaceContext {
+  readonly rawSessionId: string | undefined;
+  readonly isDraft: boolean;
+  readonly isAcp: boolean;
+  readonly effectiveSessionId: string | undefined;
+  readonly effectiveNodeId: string;
+  readonly effectiveCwd: string | undefined;
+  readonly missingWorkspaceContext: boolean;
+  readonly hasActiveComposer: boolean;
+}
+
+export function resolveFilesWorkspaceContext(params: {
+  nodeId?: string;
+  sessionId?: string;
+  cwd?: string;
+  isDraftSession?: boolean;
+  borrowedSessionId?: string;
+  snapshot?: Pick<
+    DesktopSnapshot,
+    "activeSessionId" | "activeWorkspace" | "draftSession" | "hosts" | "sessions"
+  > | null;
+}): ResolvedFilesWorkspaceContext {
+  const {
+    nodeId,
+    sessionId,
+    cwd,
+    isDraftSession = false,
+    borrowedSessionId,
+    snapshot,
+  } = params;
+  const rawSessionId =
+    (sessionId ?? snapshot?.activeSessionId ?? "").trim() || undefined;
+  const isDraft = Boolean(isDraftSession || isDraftSessionId(rawSessionId));
+  const isAcp = Boolean(rawSessionId && rawSessionId.startsWith("acp-"));
+  const matchedSession = rawSessionId
+    ? snapshot?.sessions.find((s) => s.id === rawSessionId)
+    : undefined;
+  const resolvedBorrowed = isDraft
+    ? (borrowedSessionId?.trim() ||
+      (snapshot
+        ? findBorrowableSessionId(snapshot.sessions, snapshot.draftSession)
+        : undefined))
+    : undefined;
+  const effectiveSessionId = isDraft
+    ? resolvedBorrowed
+    : isAcp
+      ? undefined
+      : rawSessionId;
+  const explicitCwd = cwd?.trim() || undefined;
+  const activeWs = snapshot?.activeWorkspace ?? null;
+  const activeWsCwd =
+    activeWs?.worktreePath?.trim() || activeWs?.cwd?.trim() || undefined;
+  const effectiveCwd =
+    explicitCwd ||
+    matchedSession?.cwd?.trim() ||
+    (isDraft ? snapshot?.draftSession?.cwd?.trim() : undefined) ||
+    activeWsCwd ||
+    undefined;
+  const preferActiveWorkspaceMeta =
+    !rawSessionId && !explicitCwd && Boolean(activeWs);
+  const effectiveNodeId =
+    (preferActiveWorkspaceMeta ? activeWs?.hostId?.trim() : undefined) ||
+    nodeId?.trim() ||
+    matchedSession?.hostId?.trim() ||
+    (isDraft ? snapshot?.draftSession?.hostId?.trim() : undefined) ||
+    activeWs?.hostId?.trim() ||
+    snapshot?.hosts[0]?.id ||
+    "";
+  const missingWorkspaceContext = !effectiveCwd && !effectiveSessionId;
+  const hasActiveComposer = Boolean(rawSessionId);
+  return {
+    rawSessionId,
+    isDraft,
+    isAcp,
+    effectiveSessionId,
+    effectiveNodeId,
+    effectiveCwd,
+    missingWorkspaceContext,
+    hasActiveComposer,
+  };
+}
+
+export function buildFilesRequestOpts(
+  hostId?: string,
+  cwd?: string,
+): { hostId?: string; cwd?: string } {
+  return {
+    ...(hostId ? { hostId } : {}),
+    ...(cwd ? { cwd } : {}),
+  };
+}
+
+export interface VisibleFileTreeRow {
+  readonly node: WorkspaceFileNode;
+  readonly path: string;
+  readonly kind: WorkspaceFileNode["kind"];
+  readonly depth: number;
+  readonly parentPath: string | null;
+  readonly isExpanded: boolean;
+  readonly firstChildPath: string | null;
+}
+
+export function flattenVisibleFileTree(
+  nodes: readonly WorkspaceFileNode[],
+  expanded: Readonly<Record<string, boolean>>,
+  depth = 0,
+  parentPath: string | null = null,
+): VisibleFileTreeRow[] {
+  const rows: VisibleFileTreeRow[] = [];
+  for (const node of nodes) {
+    const isDir = node.kind === "dir";
+    const isExpanded = isDir && Boolean(expanded[node.path]);
+    const children = isDir && isExpanded && node.children ? node.children : [];
+    const firstChildPath = children.length > 0 ? (children[0]?.path ?? null) : null;
+    rows.push({
+      node,
+      path: node.path,
+      kind: node.kind,
+      depth,
+      parentPath,
+      isExpanded,
+      firstChildPath,
+    });
+    if (children.length > 0) {
+      rows.push(...flattenVisibleFileTree(children, expanded, depth + 1, node.path));
+    }
+  }
+  return rows;
+}
+
+export type FileTreeNavAction =
+  | { readonly type: "focus"; readonly path: string }
+  | { readonly type: "expand"; readonly node: WorkspaceFileNode }
+  | { readonly type: "collapse"; readonly node: WorkspaceFileNode }
+  | { readonly type: "toggle"; readonly node: WorkspaceFileNode }
+  | { readonly type: "open"; readonly path: string };
+
+export function resolveFileTreeKeyAction(
+  rows: readonly VisibleFileTreeRow[],
+  cursorPath: string | null,
+  key: string,
+): FileTreeNavAction | null {
+  if (rows.length === 0) return null;
+  const currentIdx = cursorPath
+    ? rows.findIndex((row) => row.path === cursorPath)
+    : -1;
+
+  if (key === "j" || key === "ArrowDown") {
+    if (currentIdx < 0) return { type: "focus", path: rows[0]!.path };
+    const nextIdx = Math.min(rows.length - 1, currentIdx + 1);
+    return { type: "focus", path: rows[nextIdx]!.path };
+  }
+
+  if (key === "k" || key === "ArrowUp") {
+    if (currentIdx < 0) return { type: "focus", path: rows[rows.length - 1]!.path };
+    const prevIdx = Math.max(0, currentIdx - 1);
+    return { type: "focus", path: rows[prevIdx]!.path };
+  }
+
+  if (key === "l" || key === "ArrowRight") {
+    if (currentIdx < 0) return { type: "focus", path: rows[0]!.path };
+    const row = rows[currentIdx]!;
+    if (row.kind === "dir") {
+      if (!row.isExpanded) return { type: "expand", node: row.node };
+      if (row.firstChildPath) return { type: "focus", path: row.firstChildPath };
+      return null;
+    }
+    return { type: "open", path: row.path };
+  }
+
+  if (key === "h" || key === "ArrowLeft") {
+    if (currentIdx < 0) return { type: "focus", path: rows[0]!.path };
+    const row = rows[currentIdx]!;
+    if (row.kind === "dir" && row.isExpanded) {
+      return { type: "collapse", node: row.node };
+    }
+    if (row.parentPath) {
+      return { type: "focus", path: row.parentPath };
+    }
+    return null;
+  }
+
+  if (key === "Enter") {
+    if (currentIdx < 0) return { type: "focus", path: rows[0]!.path };
+    const row = rows[currentIdx]!;
+    if (row.kind === "dir") return { type: "toggle", node: row.node };
+    return { type: "open", path: row.path };
+  }
+
+  return null;
+}
+
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return target.isContentEditable;
+}
+
 interface TreeRowsProps {
   nodes: WorkspaceFileNode[];
   depth: number;
   expanded: Record<string, boolean>;
   loadingDirs: Record<string, boolean>;
   selectedPath: string | null;
+  focusedPath: string | null;
+  onFocusNode: (path: string) => void;
   onToggleDir: (node: WorkspaceFileNode) => void;
   onSelectFile: (path: string) => void;
 }
@@ -237,6 +444,8 @@ function TreeRows({
   expanded,
   loadingDirs,
   selectedPath,
+  focusedPath,
+  onFocusNode,
   onToggleDir,
   onSelectFile,
 }: TreeRowsProps) {
@@ -247,16 +456,24 @@ function TreeRows({
         const isOpen = Boolean(expanded[node.path]);
         const isLoading = Boolean(loadingDirs[node.path]);
         const isSelected = !isDir && selectedPath === node.path;
+        const isFocused = focusedPath === node.path;
         return (
           <div key={node.path}>
             <button
               type="button"
-              className={`files-node-btn ${isSelected ? "active" : ""}`}
+              role="treeitem"
+              aria-expanded={isDir ? isOpen : undefined}
+              aria-selected={isSelected}
+              className={`files-node-btn ${isSelected ? "active" : ""} ${isFocused ? "cursor" : ""}`}
               style={{ paddingLeft: 8 + depth * 14 }}
-              onClick={() =>
-                isDir ? onToggleDir(node) : onSelectFile(node.path)
-              }
+              onFocus={() => onFocusNode(node.path)}
+              onClick={() => {
+                onFocusNode(node.path);
+                if (isDir) onToggleDir(node);
+                else onSelectFile(node.path);
+              }}
               title={node.path}
+              data-tree-path={node.path}
               data-file-path={isDir ? undefined : node.path}
             >
               {isDir ? (
@@ -291,6 +508,8 @@ function TreeRows({
                 expanded={expanded}
                 loadingDirs={loadingDirs}
                 selectedPath={selectedPath}
+                focusedPath={focusedPath}
+                onFocusNode={onFocusNode}
                 onToggleDir={onToggleDir}
                 onSelectFile={onSelectFile}
               />
@@ -305,6 +524,8 @@ function TreeRows({
 export function FilesView({
   nodeId,
   sessionId,
+  cwd,
+  workspaceLabel,
   isDraftSession = false,
   borrowedSessionId,
   wide = false,
@@ -313,25 +534,27 @@ export function FilesView({
   onAddAttachment,
 }: FilesViewProps) {
   const { bridge, snapshot } = useMetisBridge();
-  const rawSessionId = sessionId ?? snapshot?.activeSessionId ?? undefined;
-  const isDraft = Boolean(isDraftSession || isDraftSessionId(rawSessionId));
-  const resolvedBorrowed = isDraft
-    ? (borrowedSessionId ??
-      (snapshot
-        ? findBorrowableSessionId(snapshot.sessions, snapshot.draftSession)
-        : undefined))
-    : undefined;
-  const effectiveSessionId = isDraft ? resolvedBorrowed : rawSessionId;
-  const scopeKey = `${nodeId}::${effectiveSessionId ?? ""}`;
-  const missingDraftSession = isDraft && !effectiveSessionId;
-  const missingLiveSession =
-    missingDraftSession ||
-    (Boolean(snapshot?.isLiveMode) && !effectiveSessionId);
+  const {
+    effectiveSessionId,
+    effectiveNodeId,
+    effectiveCwd,
+    missingWorkspaceContext,
+    hasActiveComposer,
+  } = resolveFilesWorkspaceContext({
+    nodeId,
+    sessionId,
+    cwd,
+    isDraftSession,
+    borrowedSessionId,
+    snapshot,
+  });
+  const canQuoteToChat = Boolean(onAddAttachment && hasActiveComposer);
+  const scopeKey = `${effectiveNodeId}::${effectiveCwd ?? ""}::${effectiveSessionId ?? ""}`;
   const [tree, setTree] = useState<WorkspaceFileNode[]>(() =>
-    !missingLiveSession ? (treeCache.get(scopeKey) ?? []) : [],
+    !missingWorkspaceContext ? (treeCache.get(scopeKey) ?? []) : [],
   );
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => {
-    if (missingLiveSession) return {};
+    if (missingWorkspaceContext) return {};
     const cachedNodes = treeCache.get(scopeKey);
     if (!cachedNodes) return {};
     return {
@@ -343,10 +566,11 @@ export function FilesView({
     scope: string;
     path: string;
   } | null>(null);
+  const [focusedPath, setFocusedPath] = useState<string | null>(null);
   const [content, setContent] = useState<string | null>(null);
   const [loadedFilePath, setLoadedFilePath] = useState<string | null>(null);
   const [loadingTree, setLoadingTree] = useState<boolean>(
-    () => !missingLiveSession && !treeCache.has(scopeKey),
+    () => !missingWorkspaceContext && !treeCache.has(scopeKey),
   );
   const [refreshingTree, setRefreshingTree] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
@@ -414,6 +638,26 @@ export function FilesView({
     () => (content !== null ? content.split("\n") : []),
     [content],
   );
+  const visibleRows = useMemo(
+    () => flattenVisibleFileTree(tree, expanded),
+    [tree, expanded],
+  );
+
+  const focusTreeNodeByPath = useCallback((targetPath: string) => {
+    setFocusedPath(targetPath);
+    const treeEl = treeRef.current;
+    if (!treeEl || !treeEl.isConnected) return;
+    const buttons = treeEl.querySelectorAll<HTMLButtonElement>(
+      "button[data-tree-path]",
+    );
+    for (const btn of buttons) {
+      if (btn.dataset.treePath === targetPath) {
+        btn.focus({ preventScroll: true });
+        btn.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        break;
+      }
+    }
+  }, []);
 
   const clearFlashState = useCallback(() => {
     if (flashTimerRef.current !== undefined) {
@@ -532,8 +776,11 @@ export function FilesView({
     prevScopeKeyRef.current = scopeKey;
     handledJumpNonceRef.current = null;
     setSelectedState(null);
+    setFocusedPath(null);
     setTreeCollapsed(false);
+    setContent(null);
     setLoadedFilePath(null);
+    setFileError(null);
     setDragging(false);
     dragStartRef.current = null;
   }, [scopeKey]);
@@ -553,11 +800,12 @@ export function FilesView({
   }, [active]);
 
   useEffect(() => {
-    if (missingLiveSession) {
+    if (missingWorkspaceContext) {
       setTree([]);
       setExpanded({});
       setLoadingDirs({});
       setSelectedState(null);
+      setFocusedPath(null);
       setContent(null);
       setLoadedFilePath(null);
       setTreeError(null);
@@ -607,12 +855,19 @@ export function FilesView({
     if (keepVisibleWhileRefreshing) {
       setRefreshingTree(true);
     } else {
+      setTree([]);
+      setExpanded({});
       setLoadingTree(true);
     }
     setTreeError(null);
     setLoadingDirs({});
     void bridge
-      .getWorkspaceFiles(nodeId, "", effectiveSessionId)
+      .getWorkspaceFiles(
+        effectiveNodeId,
+        "",
+        effectiveSessionId,
+        buildFilesRequestOpts(effectiveNodeId, effectiveCwd),
+      )
       .then((nodes) => {
         if (!alive) return;
         setBoundedCache(treeCache, scopeKey, nodes, MAX_TREE_CACHE_ENTRIES);
@@ -655,15 +910,16 @@ export function FilesView({
     };
   }, [
     bridge,
-    nodeId,
+    effectiveNodeId,
     effectiveSessionId,
+    effectiveCwd,
     scopeKey,
-    missingLiveSession,
+    missingWorkspaceContext,
     reloadTick,
   ]);
 
   useEffect(() => {
-    if (!selectedPath) {
+    if (!selectedPath || missingWorkspaceContext) {
       setContent(null);
       setLoadedFilePath(null);
       setFileError(null);
@@ -705,7 +961,12 @@ export function FilesView({
     }
     setFileError(null);
     void bridge
-      .readWorkspaceFile(nodeId, selectedPath, effectiveSessionId)
+      .readWorkspaceFile(
+        effectiveNodeId,
+        selectedPath,
+        effectiveSessionId,
+        buildFilesRequestOpts(effectiveNodeId, effectiveCwd),
+      )
       .then((text) => {
         if (!alive) return;
         if (text !== null) {
@@ -738,17 +999,20 @@ export function FilesView({
     };
   }, [
     bridge,
-    nodeId,
+    effectiveNodeId,
+    effectiveCwd,
     selectedPath,
     effectiveSessionId,
     scopeKey,
+    missingWorkspaceContext,
     fileReloadTick,
   ]);
 
   useEffect(() => {
-    if (!focusedFileTarget?.path || missingLiveSession) return;
+    if (!focusedFileTarget?.path || missingWorkspaceContext) return;
     const targetPath = focusedFileTarget.path;
     setSelectedState({ scope: scopeKey, path: targetPath });
+    setFocusedPath(targetPath);
     const ancestors = getAncestorDirPaths(targetPath);
     if (ancestors.length === 0) return;
     setExpanded((prev) => {
@@ -768,11 +1032,12 @@ export function FilesView({
     focusedFileTarget?.path,
     focusedFileTarget?.nonce,
     scopeKey,
-    missingLiveSession,
+    missingWorkspaceContext,
   ]);
 
   useEffect(() => {
-    if (!focusedFileTarget?.path || loadingTree || missingLiveSession) return;
+    if (!focusedFileTarget?.path || loadingTree || missingWorkspaceContext)
+      return;
     const ancestors = getAncestorDirPaths(focusedFileTarget.path);
     if (ancestors.length === 0) return;
     let alive = true;
@@ -786,9 +1051,10 @@ export function FilesView({
         if (dirNode.children !== undefined) continue;
         try {
           const children = await bridge.getWorkspaceFiles(
-            nodeId,
+            effectiveNodeId,
             dirPath,
             effectiveSessionId,
+            buildFilesRequestOpts(effectiveNodeId, effectiveCwd),
           );
           if (!alive) return;
           currentNodes = setDirChildren(currentNodes, dirPath, children);
@@ -813,13 +1079,14 @@ export function FilesView({
     };
   }, [
     bridge,
-    nodeId,
+    effectiveNodeId,
     effectiveSessionId,
+    effectiveCwd,
     scopeKey,
     focusedFileTarget?.path,
     focusedFileTarget?.nonce,
     loadingTree,
-    missingLiveSession,
+    missingWorkspaceContext,
   ]);
 
   useEffect(() => {
@@ -1073,7 +1340,7 @@ export function FilesView({
   }, [active, lineRange, clearSelectionState]);
 
   useEffect(() => {
-    if (!active || !selectedPath || content === null || !onAddAttachment)
+    if (!active || !selectedPath || content === null || !canQuoteToChat || !onAddAttachment)
       return;
     const onQuoteSelection = (e: Event) => {
       if (e.defaultPrevented) return;
@@ -1126,6 +1393,7 @@ export function FilesView({
     selectedPath,
     content,
     lines,
+    canQuoteToChat,
     onAddAttachment,
     clearSelectionState,
   ]);
@@ -1180,7 +1448,7 @@ export function FilesView({
   };
 
   const handleQuoteWholeFile = () => {
-    if (!selectedPath || !onAddAttachment) return;
+    if (!selectedPath || !canQuoteToChat || !onAddAttachment) return;
     onAddAttachment({
       id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       kind: "file",
@@ -1189,24 +1457,11 @@ export function FilesView({
     });
   };
 
-  const handleShellKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-    if (e.key !== "Escape" || !selectedPath) return;
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
-    e.preventDefault();
-    e.stopPropagation();
-    if (lineRangeRef.current !== null || popover !== null) {
-      clearSelectionState();
-      return;
-    }
-    closePreview();
-  };
-
-  const handleToggleDir = (dirNode: WorkspaceFileNode) => {
-    const requestScopeKey = scopeKey;
-    const isOpen = Boolean(expanded[dirNode.path]);
-    if (isOpen) {
+  const collapseDir = useCallback(
+    (dirNode: WorkspaceFileNode) => {
+      const requestScopeKey = scopeKey;
       setExpanded((prev) => {
+        if (!prev[dirNode.path]) return prev;
         const next = { ...prev, [dirNode.path]: false };
         setBoundedCache(
           expandedCache,
@@ -1216,78 +1471,161 @@ export function FilesView({
         );
         return next;
       });
+    },
+    [scopeKey],
+  );
+
+  const expandDir = useCallback(
+    (dirNode: WorkspaceFileNode) => {
+      const requestScopeKey = scopeKey;
+      setExpanded((prev) => {
+        const next = { ...prev, [dirNode.path]: true };
+        setBoundedCache(
+          expandedCache,
+          requestScopeKey,
+          next,
+          MAX_TREE_CACHE_ENTRIES,
+        );
+        return next;
+      });
+      if (dirNode.children !== undefined || loadingDirs[dirNode.path]) return;
+      setLoadingDirs((prev) => ({ ...prev, [dirNode.path]: true }));
+      void bridge
+        .getWorkspaceFiles(
+          effectiveNodeId,
+          dirNode.path,
+          effectiveSessionId,
+          buildFilesRequestOpts(effectiveNodeId, effectiveCwd),
+        )
+        .then((children) => {
+          const cachedBase = treeCache.get(requestScopeKey);
+          if (cachedBase) {
+            setBoundedCache(
+              treeCache,
+              requestScopeKey,
+              setDirChildren(cachedBase, dirNode.path, children),
+              MAX_TREE_CACHE_ENTRIES,
+            );
+          }
+          if (scopeKeyRef.current !== requestScopeKey) return;
+          setTree((prev) => {
+            const next = setDirChildren(prev, dirNode.path, children);
+            setBoundedCache(
+              treeCache,
+              requestScopeKey,
+              next,
+              MAX_TREE_CACHE_ENTRIES,
+            );
+            return next;
+          });
+        })
+        .catch((err: unknown) => {
+          if (scopeKeyRef.current !== requestScopeKey) return;
+          setExpanded((prev) => {
+            const next = { ...prev, [dirNode.path]: false };
+            setBoundedCache(
+              expandedCache,
+              requestScopeKey,
+              next,
+              MAX_TREE_CACHE_ENTRIES,
+            );
+            return next;
+          });
+          setTreeError(
+            err instanceof Error && err.message
+              ? err.message
+              : `加载目录 ${dirNode.path} 失败`,
+          );
+        })
+        .finally(() => {
+          if (scopeKeyRef.current !== requestScopeKey) return;
+          setLoadingDirs((prev) => {
+            const next = { ...prev };
+            delete next[dirNode.path];
+            return next;
+          });
+        });
+    },
+    [bridge, effectiveNodeId, effectiveSessionId, effectiveCwd, loadingDirs, scopeKey],
+  );
+
+  const handleToggleDir = useCallback(
+    (dirNode: WorkspaceFileNode) => {
+      if (expanded[dirNode.path]) {
+        collapseDir(dirNode);
+      } else {
+        expandDir(dirNode);
+      }
+    },
+    [expanded, collapseDir, expandDir],
+  );
+
+  const handleShellKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+    if (e.key === "Escape" && selectedPath) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (lineRangeRef.current !== null || popover !== null) {
+        clearSelectionState();
+        return;
+      }
+      closePreview();
       return;
     }
-    setExpanded((prev) => {
-      const next = { ...prev, [dirNode.path]: true };
-      setBoundedCache(
-        expandedCache,
-        requestScopeKey,
-        next,
-        MAX_TREE_CACHE_ENTRIES,
-      );
-      return next;
-    });
-    if (dirNode.children !== undefined || loadingDirs[dirNode.path]) return;
-    setLoadingDirs((prev) => ({ ...prev, [dirNode.path]: true }));
-    void bridge
-      .getWorkspaceFiles(nodeId, dirNode.path, effectiveSessionId)
-      .then((children) => {
-        const cachedBase = treeCache.get(requestScopeKey);
-        if (cachedBase) {
-          setBoundedCache(
-            treeCache,
-            requestScopeKey,
-            setDirChildren(cachedBase, dirNode.path, children),
-            MAX_TREE_CACHE_ENTRIES,
-          );
-        }
-        if (scopeKeyRef.current !== requestScopeKey) return;
-        setTree((prev) => {
-          const next = setDirChildren(prev, dirNode.path, children);
-          setBoundedCache(
-            treeCache,
-            requestScopeKey,
-            next,
-            MAX_TREE_CACHE_ENTRIES,
-          );
-          return next;
-        });
-      })
-      .catch((err: unknown) => {
-        if (scopeKeyRef.current !== requestScopeKey) return;
-        setExpanded((prev) => {
-          const next = { ...prev, [dirNode.path]: false };
-          setBoundedCache(
-            expandedCache,
-            requestScopeKey,
-            next,
-            MAX_TREE_CACHE_ENTRIES,
-          );
-          return next;
-        });
-        setTreeError(
-          err instanceof Error && err.message
-            ? err.message
-            : `加载目录 ${dirNode.path} 失败`,
-        );
-      })
-      .finally(() => {
-        if (scopeKeyRef.current !== requestScopeKey) return;
-        setLoadingDirs((prev) => {
-          const next = { ...prev };
-          delete next[dirNode.path];
-          return next;
-        });
-      });
+
+    if (e.shiftKey) return;
+    if (isEditableKeyboardTarget(e.target)) return;
+    if (e.target instanceof Element && e.target.closest(".files-resizer")) return;
+    if (selectedPath !== null && treeCollapsed) return;
+
+    const targetEl = e.target instanceof HTMLElement ? e.target : null;
+    const isNonTreeButton = Boolean(
+      targetEl?.closest("button:not(.files-node-btn)"),
+    );
+    if (e.key === "Enter" && isNonTreeButton) return;
+
+    const treeItemPath =
+      targetEl?.closest<HTMLButtonElement>("button.files-node-btn")?.dataset
+        .treePath ?? null;
+    const currentCursor = treeItemPath ?? focusedPath ?? selectedPath;
+    const action = resolveFileTreeKeyAction(visibleRows, currentCursor, e.key);
+    if (!action) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+    switch (action.type) {
+      case "focus":
+        focusTreeNodeByPath(action.path);
+        break;
+      case "expand":
+        setFocusedPath(action.node.path);
+        expandDir(action.node);
+        break;
+      case "collapse":
+        setFocusedPath(action.node.path);
+        collapseDir(action.node);
+        break;
+      case "toggle":
+        setFocusedPath(action.node.path);
+        handleToggleDir(action.node);
+        break;
+      case "open":
+        setFocusedPath(action.path);
+        handleSelectFile(action.path);
+        break;
+    }
   };
 
-  if (missingLiveSession) {
+  if (missingWorkspaceContext) {
     return (
-      <div className="empty-state" style={{ color: "var(--metis-text-muted)" }}>
-        {missingDraftSession
-          ? "发送首条消息后即可浏览工作区文件"
-          : "当前暂无活跃会话，选择或新建会话后可浏览工作区文件"}
+      <div
+        className="empty-state"
+        data-testid="files-empty-workspace"
+        style={{ color: "var(--metis-text-muted)" }}
+      >
+        选择工作区或会话后可浏览文件
       </div>
     );
   }
@@ -1370,7 +1708,7 @@ export function FilesView({
   if (popover && selectedPath && content !== null) {
     const lineTag = formatLineTag(popover.startLine, popover.endLine);
     if (popover.mode === "text") {
-      if (onAddAttachment) {
+      if (canQuoteToChat && onAddAttachment) {
         popoverActions.push({
           id: "quote",
           label: `引用到对话 (${lineTag})`,
@@ -1395,6 +1733,7 @@ export function FilesView({
         id: "copy",
         label: "复制",
         icon: <Copy size={12} />,
+        primary: !canQuoteToChat,
         onSelect: () => {
           const text =
             popover.selectedText ?? window.getSelection()?.toString() ?? "";
@@ -1403,7 +1742,7 @@ export function FilesView({
         },
       });
     } else {
-      if (onAddAttachment) {
+      if (canQuoteToChat && onAddAttachment) {
         popoverActions.push({
           id: "quote",
           label: `引用 ${lineTag} 到对话`,
@@ -1427,6 +1766,7 @@ export function FilesView({
         id: "copy",
         label: "复制行",
         icon: <Copy size={12} />,
+        primary: !canQuoteToChat,
         onSelect: () => {
           const text = lines
             .slice(popover.startLine - 1, popover.endLine)
@@ -1451,6 +1791,7 @@ export function FilesView({
         style={treeStyle}
         role="tree"
         aria-label="工作区文件树"
+        data-focus-primary={active && !isTreeHidden ? "true" : undefined}
         tabIndex={-1}
       >
         <div
@@ -1471,7 +1812,11 @@ export function FilesView({
               fontSize: 11,
               fontWeight: 500,
               color: "var(--metis-text-muted)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
             }}
+            title={effectiveCwd || workspaceLabel || "工作区文件"}
           >
             工作区文件
           </span>
@@ -1504,6 +1849,8 @@ export function FilesView({
           expanded={expanded}
           loadingDirs={loadingDirs}
           selectedPath={selectedPath}
+          focusedPath={focusedPath}
+          onFocusNode={setFocusedPath}
           onToggleDir={handleToggleDir}
           onSelectFile={handleSelectFile}
         />
@@ -1588,8 +1935,13 @@ export function FilesView({
                     type="button"
                     className="icon-btn icon-btn-sm files-viewer-close"
                     onClick={handleQuoteWholeFile}
+                    disabled={!canQuoteToChat}
                     aria-label="引用整个文件到对话"
-                    title="引用整个文件到对话"
+                    title={
+                      canQuoteToChat
+                        ? "引用整个文件到对话"
+                        : "选择或新建会话后可引用到对话"
+                    }
                     data-testid="files-quote-whole-file"
                   >
                     <Quote size={12} />

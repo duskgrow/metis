@@ -196,6 +196,25 @@ export interface SessionItem {
   telemetry: SessionTelemetry;
   parentSessionId?: string;
   forkedAtSeq?: number;
+  origin?: "subagent";
+  subagentMode?: "one-shot" | "continuable" | "unknown";
+  subagentLabel?: string;
+  subagentName?: string;
+  subagentTiming?: {
+    settledMs: number;
+    active?: { since: number; through: number };
+    lastTurnCompleted?: boolean;
+  };
+  subagentChildren?: Array<{
+    id: string;
+    createdAt?: number;
+    mode: "one-shot" | "continuable" | "external" | "unknown";
+    label?: string;
+    name?: string;
+  }>;
+  agentPreset?: string;
+  agentAvailable?: boolean;
+  blank?: boolean;
   draftPrefill?: string;
   provider?: string;
   model?: string;
@@ -203,6 +222,13 @@ export interface SessionItem {
   effort?: ReasoningEffort;
   queuedCount?: number;
   turnChanges?: TurnChangeAnnouncement[];
+}
+
+export interface ActiveWorkspaceContext {
+  hostId: string;
+  project: string;
+  cwd: string;
+  worktreePath?: string;
 }
 
 export interface DesktopSnapshot {
@@ -218,10 +244,12 @@ export interface DesktopSnapshot {
   mcpServersByNode: Record<string, McpServerSummary[]>;
   activeProvider?: string;
   lastError?: string | null;
+  sessionErrorsBySession?: Record<string, string>;
   hosts: HostNode[];
   sessions: SessionItem[];
   draftSession: SessionItem | null;
   activeSessionId: string | null;
+  activeWorkspace: ActiveWorkspaceContext | null;
   messagesBySession: Record<string, MessageItem[]>;
   pendingApprovalsBySession: Record<string, PendingApproval>;
   pendingQuestionsBySession: Record<string, PendingQuestion>;
@@ -260,6 +288,10 @@ export interface RendererBridge {
   getSnapshot(): Promise<DesktopSnapshot>;
   refreshLiveState(): Promise<void>;
   selectSession(sessionId: string): Promise<void>;
+  selectWorkspace(
+    ctx: ActiveWorkspaceContext,
+    opts?: { selectRecentSession?: boolean },
+  ): Promise<void>;
   createSession(
     nodeId: string,
     workspaceId?: string,
@@ -464,6 +496,7 @@ export interface RendererBridge {
     nodeId: string,
     workspaceId?: string,
     opts?: {
+      hostId?: string;
       sessionId?: string;
       cwd?: string;
       seq?: number;
@@ -478,11 +511,20 @@ export interface RendererBridge {
     nodeId: string,
     dir?: string,
     sessionId?: string,
+    opts?: { hostId?: string; cwd?: string },
   ): Promise<WorkspaceFileNode[]>;
   readWorkspaceFile(
     nodeId: string,
     path: string,
     sessionId?: string,
+    opts?: {
+      hostId?: string;
+      cwd?: string;
+      offset?: number;
+      limit?: number;
+      startLine?: number;
+      endLine?: number;
+    },
   ): Promise<string | null>;
   reconnectHost(hostId: string): Promise<void>;
   copyPublicKey(): Promise<boolean>;
@@ -490,3 +532,4 @@ export interface RendererBridge {
 }
 
 export type MetisBridge = RendererBridge;
+export type DesktopBridge = RendererBridge;

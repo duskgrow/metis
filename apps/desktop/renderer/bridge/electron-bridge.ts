@@ -24,15 +24,51 @@ import {
 import { createElectronSessionActions } from "./electron-session-actions";
 import { applyElectronStreamBatch } from "./electron-stream";
 import { formatUserError } from "./error-messages";
+import { sameWorkspacePath } from "./path-utils";
 import {
   formatSessionMarkdown,
   reconcileActiveSession,
   recomputeHostCounts,
   type ReconcileActiveSessionResult,
 } from "./snapshot-utils";
-import type { DesktopSnapshot, RendererBridge, WorkspaceEntry } from "./types";
+import type {
+  ActiveWorkspaceContext,
+  DesktopSnapshot,
+  RendererBridge,
+  SessionItem,
+  WorkspaceEntry,
+} from "./types";
 
 export type { ElectronDesktopApi } from "./electron-ipc-types";
+
+function sessionMatchesTargetWorkspace(
+  session: SessionItem,
+  hostId: string,
+  targetCwd: string,
+): boolean {
+  return (
+    session.hostId === hostId &&
+    Boolean(session.cwd) &&
+    sameWorkspacePath(session.cwd, targetCwd)
+  );
+}
+
+function sessionOrAncestorMatchesWorkspace(
+  sessions: readonly SessionItem[],
+  session: SessionItem,
+  hostId: string,
+  targetCwd: string,
+): boolean {
+  let cur: SessionItem | undefined = session;
+  const visited = new Set<string>();
+  while (cur && !visited.has(cur.id)) {
+    visited.add(cur.id);
+    if (sessionMatchesTargetWorkspace(cur, hostId, targetCwd)) return true;
+    if (!cur.parentSessionId) break;
+    cur = sessions.find((s) => s.id === cur!.parentSessionId);
+  }
+  return false;
+}
 
 export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
   const state = buildInitialLiveSnapshot();
@@ -65,7 +101,17 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     state.hosts.find((h) => h.status === "online" && h.lifecycle !== "hidden")
       ?.id;
 
-  const acpPoller = createAcpSessionPoller({ api, state, emit });
+  const acpPoller = createAcpSessionPoller({
+    api,
+    state,
+    emit,
+    onGitRefresh: (hostId, cwd, sessionId) => {
+      void extra.refreshWorkspaceGit(hostId, cwd, {
+        mode: "head",
+        ...(sessionId ? { sessionId } : {}),
+      });
+    },
+  });
 
   const unfollowSession = (
     nodeId: string | undefined,
@@ -109,11 +155,34 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       void safeInvoke(() => api.sessions?.unfollow(prev));
     }
     followed = { nodeId, sessionId };
+    const targetSession = state.sessions.find((s) => s.id === sessionId);
+    const subagent =
+      targetSession?.origin === "subagent" && targetSession.parentSessionId
+        ? {
+            parentSessionId: targetSession.parentSessionId,
+            mode: targetSession.subagentMode ?? ("unknown" as const),
+          }
+        : undefined;
     const [followRes, histRes] = await Promise.all([
-      safeInvoke(() => api.sessions?.follow({ nodeId, sessionId })),
-      safeInvoke(() => api.chat?.history({ nodeId, sessionId, limit: 100 })),
+      safeInvoke(() =>
+        api.sessions?.follow({
+          nodeId,
+          sessionId,
+          ...(subagent ? { subagent } : {}),
+        }),
+      ),
+      safeInvoke(() =>
+        api.chat?.history({
+          nodeId,
+          sessionId,
+          limit: 100,
+          ...(subagent ? { subagent } : {}),
+        }),
+      ),
     ]);
+    if (!state.sessionErrorsBySession) state.sessionErrorsBySession = {};
     if (histRes?.ok && histRes.data !== undefined) {
+      delete state.sessionErrorsBySession[sessionId];
       const existing = state.messagesBySession[sessionId];
       if (!existing || existing.length === 0) {
         const session = state.sessions.find((s) => s.id === sessionId);
@@ -121,11 +190,20 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
         if (msgs.length > 0 || !existing)
           state.messagesBySession[sessionId] = msgs;
       }
+    } else if (histRes && !histRes.ok) {
+      const errRaw = histRes.error?.trim() || histRes.code?.trim();
+      state.sessionErrorsBySession[sessionId] = errRaw
+        ? formatUserError(errRaw)
+        : "加载会话历史失败";
     }
     if (followRes && !followRes.ok && followRes.code !== "UNSUPPORTED_METHOD") {
-      state.lastError = followRes.error
+      const followErr = followRes.error
         ? formatUserError(followRes.error)
         : "会话订阅失败";
+      state.lastError = followErr;
+      if (!state.sessionErrorsBySession[sessionId]) {
+        state.sessionErrorsBySession[sessionId] = followErr;
+      }
     }
     emit();
   };
@@ -143,6 +221,11 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
     const next = result.nextActiveSession;
     if (next) {
       next.unread = false;
+      state.activeWorkspace = {
+        hostId: next.hostId,
+        project: next.project,
+        cwd: next.cwd,
+      };
       void followActive(next.hostId, next.id);
       if (next.hostId && next.cwd) {
         void extra.refreshWorkspaceGit(next.hostId, next.cwd, {
@@ -160,19 +243,12 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       optimisticRunningUntil,
     });
     if (wsData) workspacesByNode.set(nodeId, wsData);
-    if (state.activeSessionId) {
-      // Defensive reconciliation: if activeSessionId was deleted remotely, transition cleanly.
-      // Intentionally opened archived sessions still exist in state.sessions and are preserved.
-      const transition = reconcileActiveSession(state, { prevSessions });
-      if (transition.changed) {
-        transitionActiveSession(transition);
-      }
-    } else if (!state.draftSession) {
-      const first = state.sessions.find((s) => !s.archived);
-      if (first) {
-        state.activeSessionId = first.id;
-        void followActive(first.hostId, first.id);
-      }
+    // Defensive reconciliation: if activeSessionId was deleted remotely, transition cleanly;
+    // if activeSessionId is empty and activeWorkspace is explicitly set, preserve workspace-only view;
+    // only auto-select a fallback when both activeSessionId and activeWorkspace are empty (and no draft).
+    const transition = reconcileActiveSession(state, { prevSessions });
+    if (transition.changed) {
+      transitionActiveSession(transition);
     }
     emit();
   };
@@ -371,7 +447,14 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       }
       state.activeSessionId = sessionId;
       const target = state.sessions.find((s) => s.id === sessionId);
-      if (target) target.unread = false;
+      if (target) {
+        target.unread = false;
+        state.activeWorkspace = {
+          hostId: target.hostId,
+          project: target.project,
+          cwd: target.cwd,
+        };
+      }
       emit();
       if (target?.hostId && target?.cwd) {
         void extra.refreshWorkspaceGit(target.hostId, target.cwd, {
@@ -381,6 +464,75 @@ export function createElectronBridge(api: ElectronDesktopApi): RendererBridge {
       }
       const nid = target?.hostId ?? nodeIdFor(sessionId);
       if (nid) await followActive(nid, sessionId);
+    },
+    async selectWorkspace(ctx: ActiveWorkspaceContext, opts) {
+      const nextWorkspace: ActiveWorkspaceContext = {
+        hostId: ctx.hostId,
+        project: ctx.project,
+        cwd: ctx.cwd,
+        ...(ctx.worktreePath ? { worktreePath: ctx.worktreePath } : {}),
+      };
+      const targetCwd = ctx.worktreePath || ctx.cwd;
+      if (opts?.selectRecentSession !== false) {
+        const currentActive = state.activeSessionId
+          ? state.sessions.find((s) => s.id === state.activeSessionId)
+          : undefined;
+        if (
+          currentActive &&
+          !currentActive.archived &&
+          sessionOrAncestorMatchesWorkspace(
+            state.sessions,
+            currentActive,
+            ctx.hostId,
+            targetCwd,
+          )
+        ) {
+          state.activeWorkspace = nextWorkspace;
+          emit();
+          if (ctx.hostId && targetCwd) {
+            void extra.refreshWorkspaceGit(ctx.hostId, targetCwd, {
+              mode: "head",
+              sessionId: currentActive.id,
+            });
+          }
+          return;
+        }
+        const matching = state.sessions.filter(
+          (s) =>
+            !s.archived &&
+            !s.isDraft &&
+            s.origin !== "subagent" &&
+            sessionMatchesTargetWorkspace(s, ctx.hostId, targetCwd),
+        );
+        if (matching.length > 0) {
+          const best = [...matching].sort(
+            (a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0),
+          )[0]!;
+          state.activeWorkspace = nextWorkspace;
+          await bridge.selectSession(best.id);
+          if (ctx.worktreePath) {
+            state.activeWorkspace = nextWorkspace;
+            emit();
+          }
+          return;
+        }
+      }
+
+      const prevActiveId = state.activeSessionId;
+      if (prevActiveId) {
+        const prevNodeId = nodeIdFor(prevActiveId);
+        unfollowSession(prevNodeId, prevActiveId);
+      }
+      if (state.draftSession) {
+        delete state.messagesBySession[state.draftSession.id];
+        state.draftSession = null;
+      }
+      state.activeSessionId = "";
+      state.activeWorkspace = nextWorkspace;
+      emit();
+      if (ctx.hostId && targetCwd) {
+        void extra.refreshWorkspaceGit(ctx.hostId, targetCwd, { mode: "head" });
+      }
     },
     async resolveApproval(id, decision, note) {
       return await bridge.respondApproval(

@@ -26,6 +26,7 @@ import {
   setWorktreesCacheEntry,
 } from "./snapshot-utils";
 import type {
+  ActiveWorkspaceContext,
   DesktopSnapshot,
   DraftGitConfig,
   FixtureName,
@@ -33,6 +34,35 @@ import type {
   RendererBridge,
   SessionItem,
 } from "./types";
+
+function sessionMatchesTargetWorkspace(
+  session: SessionItem,
+  hostId: string,
+  targetCwd: string,
+): boolean {
+  return (
+    session.hostId === hostId &&
+    Boolean(session.cwd) &&
+    sameWorkspacePath(session.cwd, targetCwd)
+  );
+}
+
+function sessionOrAncestorMatchesWorkspace(
+  sessions: readonly SessionItem[],
+  session: SessionItem,
+  hostId: string,
+  targetCwd: string,
+): boolean {
+  let cur: SessionItem | undefined = session;
+  const visited = new Set<string>();
+  while (cur && !visited.has(cur.id)) {
+    visited.add(cur.id);
+    if (sessionMatchesTargetWorkspace(cur, hostId, targetCwd)) return true;
+    if (!cur.parentSessionId) break;
+    cur = sessions.find((s) => s.id === cur!.parentSessionId);
+  }
+  return false;
+}
 
 export function createMockBridge(fixture: FixtureName): RendererBridge {
   const state = buildFixtureSnapshot(fixture);
@@ -67,8 +97,78 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       }
       state.activeSessionId = sessionId;
       const target = state.sessions.find((s) => s.id === sessionId);
-      if (target) target.unread = false;
+      if (target) {
+        target.unread = false;
+        state.activeWorkspace = {
+          hostId: target.hostId,
+          project: target.project,
+          cwd: target.cwd,
+        };
+      }
       emit();
+    },
+    async selectWorkspace(ctx: ActiveWorkspaceContext, opts) {
+      const nextWorkspace: ActiveWorkspaceContext = {
+        hostId: ctx.hostId,
+        project: ctx.project,
+        cwd: ctx.cwd,
+        ...(ctx.worktreePath ? { worktreePath: ctx.worktreePath } : {}),
+      };
+      const targetCwd = ctx.worktreePath || ctx.cwd;
+      if (opts?.selectRecentSession !== false) {
+        const currentActive = state.activeSessionId
+          ? state.sessions.find((s) => s.id === state.activeSessionId)
+          : undefined;
+        if (
+          currentActive &&
+          !currentActive.archived &&
+          sessionOrAncestorMatchesWorkspace(
+            state.sessions,
+            currentActive,
+            ctx.hostId,
+            targetCwd,
+          )
+        ) {
+          state.activeWorkspace = nextWorkspace;
+          emit();
+          if (ctx.hostId && targetCwd) {
+            void extra.refreshWorkspaceGit(ctx.hostId, targetCwd, {
+              mode: "head",
+              sessionId: currentActive.id,
+            });
+          }
+          return;
+        }
+        const matching = state.sessions.filter(
+          (s) =>
+            !s.archived &&
+            !s.isDraft &&
+            s.origin !== "subagent" &&
+            sessionMatchesTargetWorkspace(s, ctx.hostId, targetCwd),
+        );
+        if (matching.length > 0) {
+          const best = [...matching].sort(
+            (a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0),
+          )[0]!;
+          state.activeWorkspace = nextWorkspace;
+          await bridge.selectSession(best.id);
+          if (ctx.worktreePath) {
+            state.activeWorkspace = nextWorkspace;
+            emit();
+          }
+          return;
+        }
+      }
+      if (state.draftSession) {
+        delete state.messagesBySession[state.draftSession.id];
+        state.draftSession = null;
+      }
+      state.activeSessionId = "";
+      state.activeWorkspace = nextWorkspace;
+      emit();
+      if (ctx.hostId && targetCwd) {
+        void extra.refreshWorkspaceGit(ctx.hostId, targetCwd, { mode: "head" });
+      }
     },
     async createSession(nodeId, workspaceId = "", initialDraftGit) {
       const host = state.hosts.find((h) => h.id === nodeId) ?? state.hosts[0];
@@ -114,6 +214,14 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       }
       state.draftSession = draft;
       state.activeSessionId = null;
+      state.activeWorkspace = {
+        hostId: draft.hostId,
+        project: draft.project,
+        cwd: draft.cwd,
+        ...(draftGit.mode === "existing-worktree" && draftGit.worktreePath
+          ? { worktreePath: draftGit.worktreePath }
+          : {}),
+      };
       state.messagesBySession[draftId] = [];
       emit();
       return structuredClone(draft);
@@ -122,6 +230,14 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
       if (!state.draftSession) return;
       const next = normalizeDraftGitConfig(config);
       (state.draftSession as { draftGit?: DraftGitConfig }).draftGit = next;
+      state.activeWorkspace = {
+        hostId: state.draftSession.hostId,
+        project: state.draftSession.project,
+        cwd: state.draftSession.cwd,
+        ...(next.mode === "existing-worktree" && next.worktreePath
+          ? { worktreePath: next.worktreePath }
+          : {}),
+      };
       emit();
     },
     async renameSession(sessionId, title) {
@@ -610,6 +726,12 @@ export function createMockBridge(fixture: FixtureName): RendererBridge {
         delete state.messagesBySession[draft.id];
         state.draftSession = null;
         state.activeSessionId = realId;
+        state.activeWorkspace = {
+          hostId: materialized.hostId,
+          project: materialized.project,
+          cwd: materialized.cwd,
+          ...(materialized.isWorktree ? { worktreePath: materialized.cwd } : {}),
+        };
         targetSessionId = realId;
       }
       const mode = opts?.mode ?? "send";

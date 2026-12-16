@@ -287,6 +287,32 @@ function extractSessionCwd(row: Record<string, unknown>): string | undefined {
   );
 }
 
+async function resolveAcpSessionCwd(
+  handle: MetisNodeHandle,
+  sessionId: string,
+): Promise<string | undefined> {
+  try {
+    const res = await handle.fetchJson("/api/metis/acp/sessions");
+    const rows = Array.isArray(res)
+      ? res
+      : isRecord(res) && Array.isArray(res.sessions)
+        ? res.sessions
+        : isRecord(res) && Array.isArray(res.items)
+          ? res.items
+          : [];
+    for (const row of rows) {
+      if (!isRecord(row)) continue;
+      const rowId = strTrim(row, "sessionId") ?? strTrim(row, "id");
+      if (rowId !== sessionId) continue;
+      const cwd = extractSessionCwd(row);
+      if (cwd) return cwd;
+    }
+  } catch {
+    // Ignore ACP lookup failures and fall through.
+  }
+  return undefined;
+}
+
 export async function resolveWorkspaceCwd(
   handle: MetisNodeHandle,
   sessionId: string | undefined,
@@ -296,6 +322,12 @@ export async function resolveWorkspaceCwd(
   if (trimmedExplicit) return trimmedExplicit;
   const effectiveSessionId =
     sessionId && !sessionId.startsWith("draft:") ? sessionId : undefined;
+
+  // Fast-path ACP sessions via /api/metis/acp/sessions (DSH session/list never contains acp-*).
+  if (effectiveSessionId?.startsWith("acp-")) {
+    const acpCwd = await resolveAcpSessionCwd(handle, effectiveSessionId);
+    if (acpCwd) return acpCwd;
+  }
 
   // 1. Look up session cwd from session/list (bounded pagination if sessionId is specified).
   try {
@@ -360,7 +392,13 @@ export async function resolveWorkspaceCwd(
         return wsPath;
     }
   } catch {
-    // Ignore fallback failures and return undefined.
+    // Ignore fallback failures and fall through.
+  }
+
+  // 3. Final fallback for non-`acp-` prefixed ACP session IDs when DSH lookups miss.
+  if (effectiveSessionId && !effectiveSessionId.startsWith("acp-")) {
+    const acpCwd = await resolveAcpSessionCwd(handle, effectiveSessionId);
+    if (acpCwd) return acpCwd;
   }
 
   return undefined;
@@ -613,6 +651,56 @@ export async function fetchWorkspaceGitWorktrees(
     if (isHttp404(error)) return fallbackWorkspaceGitWorktrees(now);
     throw error;
   }
+}
+
+export interface WorkspaceFileReadRange {
+  readonly offset?: number;
+  readonly limit?: number;
+  readonly startLine?: number;
+  readonly endLine?: number;
+}
+
+export async function fetchWorkspaceFilesViaHttp(
+  handle: MetisNodeHandle,
+  cwd: string,
+  dir?: string,
+): Promise<unknown> {
+  const query = new URLSearchParams({ cwd });
+  const trimmedDir = dir?.trim();
+  if (trimmedDir && trimmedDir !== ".") {
+    query.set("dir", trimmedDir);
+  }
+  return await handle.fetchJson(
+    `/api/metis/workspace-files?${query.toString()}`,
+  );
+}
+
+export async function readWorkspaceFileViaHttp(
+  handle: MetisNodeHandle,
+  cwd: string,
+  filePath: string,
+  range?: WorkspaceFileReadRange,
+): Promise<unknown> {
+  const query = new URLSearchParams({ cwd, path: filePath });
+  const startLine =
+    range?.startLine !== undefined && range.startLine >= 1
+      ? Math.floor(range.startLine)
+      : range?.offset !== undefined && range.offset >= 1
+        ? Math.floor(range.offset)
+        : undefined;
+  const endLine =
+    range?.endLine !== undefined && range.endLine >= 1
+      ? Math.floor(range.endLine)
+      : startLine !== undefined &&
+          range?.limit !== undefined &&
+          range.limit >= 1
+        ? startLine + Math.floor(range.limit) - 1
+        : undefined;
+  if (startLine !== undefined) query.set("startLine", String(startLine));
+  if (endLine !== undefined) query.set("endLine", String(endLine));
+  return await handle.fetchJson(
+    `/api/metis/workspace-file?${query.toString()}`,
+  );
 }
 
 export async function fetchWorkspacePathsCheck(

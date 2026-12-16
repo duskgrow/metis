@@ -53,6 +53,7 @@ function makeSnapshot(
     sessions: [],
     draftSession: null,
     activeSessionId: null,
+    activeWorkspace: null,
     messagesBySession: {},
     pendingApprovalsBySession: {},
     pendingQuestionsBySession: {},

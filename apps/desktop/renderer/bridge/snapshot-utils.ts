@@ -36,7 +36,7 @@ export function pickNextActiveSession(
 
   const eligibleById = new Map<string, SessionItem>();
   for (const s of currentSessions) {
-    if (s.archived || s.isDraft) continue;
+    if (s.archived || s.isDraft || s.origin === "subagent") continue;
     if (affected?.has(s.id)) continue;
     eligibleById.set(s.id, s);
   }
@@ -92,8 +92,13 @@ export function pickNextActiveSession(
 }
 
 /**
- * Reconciles `state.activeSessionId` when one or more sessions are archived or removed.
- * - If `state.activeSessionId` is null, does nothing.
+ * Reconciles `state.activeSessionId` when one or more sessions are archived or removed,
+ * or during hydration.
+ * - If `state.activeSessionId` is empty (`""` or `null`):
+ *   - Respects an explicit `state.activeWorkspace` (e.g. user clicked an empty workspace)
+ *     or active `state.draftSession`, leaving `state.activeSessionId` untouched.
+ *   - Only auto-selects a fallback top-level session when BOTH `activeSessionId` is empty
+ *     AND `activeWorkspace` is null (and no `draftSession` and no `affectedSessionIds` mutation).
  * - If `state.activeSessionId` is NOT in `affectedSessionIds` AND still exists in `state.sessions`,
  *   does nothing (preserving explicitly opened archived sessions during hydration).
  * - Otherwise transitions `state.activeSessionId` to the best next active session or `null`.
@@ -104,11 +109,34 @@ export function reconcileActiveSession(
 ): ReconcileActiveSessionResult {
   const prevActiveId = state.activeSessionId;
   if (!prevActiveId) {
+    if (state.draftSession || state.activeWorkspace || opts?.affectedSessionIds) {
+      return {
+        changed: false,
+        previousActiveId: null,
+        previousActiveSession: null,
+        nextActiveSession: null,
+      };
+    }
+    const fallback = pickNextActiveSession(state.sessions, "", opts);
+    if (!fallback) {
+      return {
+        changed: false,
+        previousActiveId: null,
+        previousActiveSession: null,
+        nextActiveSession: null,
+      };
+    }
+    state.activeSessionId = fallback.id;
+    state.activeWorkspace = {
+      hostId: fallback.hostId,
+      project: fallback.project,
+      cwd: fallback.cwd,
+    };
     return {
-      changed: false,
+      changed: true,
       previousActiveId: null,
       previousActiveSession: null,
-      nextActiveSession: null,
+      nextActiveSession: fallback,
     };
   }
   const affected = opts?.affectedSessionIds;
@@ -134,6 +162,13 @@ export function reconcileActiveSession(
     opts,
   );
   state.activeSessionId = nextActiveSession ? nextActiveSession.id : null;
+  if (nextActiveSession) {
+    state.activeWorkspace = {
+      hostId: nextActiveSession.hostId,
+      project: nextActiveSession.project,
+      cwd: nextActiveSession.cwd,
+    };
+  }
   return {
     changed: true,
     previousActiveId: prevActiveId,

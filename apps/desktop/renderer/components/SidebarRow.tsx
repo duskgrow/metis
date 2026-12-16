@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Archive,
+  CornerDownRight,
   GitFork,
   MoreHorizontal,
   PenLine,
@@ -8,6 +9,13 @@ import {
   RotateCcw,
 } from "lucide-react";
 import type { SessionGroupBy, SessionItem } from "../bridge/types";
+import {
+  formatSubagentDuration,
+  getSubagentDisplayTitle,
+  getSubagentModeHint,
+  isSubagentSession,
+  type SubagentSummary,
+} from "./sidebar-subagent-utils";
 
 export interface RowDragHandlers {
   onStart: (session: SessionItem, e: React.DragEvent<HTMLDivElement>) => void;
@@ -25,6 +33,10 @@ interface SidebarRowProps {
   isPeeking?: boolean;
   groupBy: SessionGroupBy;
   inWorktreeSubnode?: boolean;
+  subagentSummary?: SubagentSummary;
+  subagentExpanded?: boolean;
+  onToggleSubagents?: (sessionId: string) => void;
+  subagentDepth?: number;
   isRenaming: boolean;
   draggable: boolean;
   isDragOver: boolean;
@@ -79,6 +91,99 @@ function renderRightMetric(session: SessionItem) {
   return <span className="session-metric mono">{session.updatedLabel}</span>;
 }
 
+function renderSubagentRightMetric(session: SessionItem) {
+  if (session.status === "approval") {
+    return <span className="session-metric mono metric-approval">待审批</span>;
+  }
+  if (session.status === "question") {
+    return <span className="session-metric mono metric-approval">待回复</span>;
+  }
+  const duration = formatSubagentDuration(session);
+  if (session.status === "running") {
+    const label = duration || "运行中";
+    return (
+      <span
+        className="session-metric mono metric-working"
+        title={label === "运行中" ? "运行中" : `运行中 ${label}`}
+      >
+        {label}
+      </span>
+    );
+  }
+  if (!duration) return null;
+  return <span className="session-metric mono">{duration}</span>;
+}
+
+function renderSubagentTogglePill(
+  sessionId: string,
+  summary: SubagentSummary,
+  expanded: boolean,
+  onToggle?: (id: string) => void,
+  compact = false,
+) {
+  const activeHint =
+    summary.attentionCount > 0
+      ? `${summary.attentionCount} 个待处理`
+      : summary.runningCount > 0
+        ? `${summary.runningCount} 个运行中`
+        : "全部已结束";
+  const title = `${expanded ? "收起" : "展开"}子任务 · 共 ${summary.total} 个（${activeHint}）`;
+  const toneClass =
+    summary.attentionCount > 0
+      ? " is-approval"
+      : summary.runningCount > 0
+        ? " is-working"
+        : "";
+
+  return (
+    <button
+      type="button"
+      tabIndex={-1}
+      className={`subagent-toggle-pill${toneClass}${expanded ? " is-expanded" : ""}${compact ? " is-compact" : ""}`}
+      aria-expanded={expanded}
+      aria-label={
+        expanded
+          ? `收起 ${summary.total} 个子任务`
+          : `展开 ${summary.total} 个子任务`
+      }
+      title={title}
+      data-testid="subagent-toggle-pill"
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggle?.(sessionId);
+      }}
+    >
+      {summary.attentionCount > 0 ? (
+        <>
+          <span className="subagent-pill-dot is-approval" aria-hidden="true" />
+          <span className="tnum">
+            {summary.busyCount}/{summary.total}
+          </span>
+        </>
+      ) : summary.runningCount > 0 ? (
+        <>
+          <span
+            className="subagent-pill-dot is-working pulse-dot"
+            aria-hidden="true"
+          />
+          <span className="tnum">
+            {summary.runningCount}/{summary.total}
+          </span>
+        </>
+      ) : (
+        <>
+          <CornerDownRight
+            size={10}
+            className="subagent-pill-icon"
+            aria-hidden="true"
+          />
+          <span className="tnum">{summary.total}</span>
+        </>
+      )}
+    </button>
+  );
+}
+
 export function SidebarRow({
   session,
   active,
@@ -87,6 +192,10 @@ export function SidebarRow({
   isPeeking = false,
   groupBy,
   inWorktreeSubnode = false,
+  subagentSummary,
+  subagentExpanded = false,
+  onToggleSubagents,
+  subagentDepth = 0,
   isRenaming,
   draggable,
   isDragOver,
@@ -112,6 +221,13 @@ export function SidebarRow({
   const [draft, setDraft] = useState(session.title);
 
   const isDraft = Boolean(session.isDraft);
+  const isSubagent = isSubagentSession(session);
+  const isSubagentChildRow = subagentDepth > 0;
+  const hasSubagents = Boolean(subagentSummary && subagentSummary.total > 0);
+  const subagentDisplayTitle = isSubagent
+    ? getSubagentDisplayTitle(session)
+    : session.title;
+  const subagentModeHint = isSubagent ? getSubagentModeHint(session) : null;
   const isDraftWorktree =
     isDraft &&
     (session.draftGit?.mode === "worktree" ||
@@ -132,10 +248,11 @@ export function SidebarRow({
           : ""
       : "") ||
     "";
-  const showLine2 =
+  const showMetaOnLine2 =
     groupBy === "status"
       ? true
       : !inWorktreeSubnode && (isWorktree || Boolean(branchLabel));
+  const showLine2 = !isSubagentChildRow && (showMetaOnLine2 || hasSubagents);
   const line2Text =
     groupBy === "status"
       ? isDraft
@@ -181,15 +298,26 @@ export function SidebarRow({
     else onCancelRename();
   };
 
+  const subagentRowTooltip = isSubagentChildRow
+    ? subagentModeHint
+      ? `${subagentDisplayTitle} · ${subagentModeHint}`
+      : subagentDisplayTitle
+    : undefined;
+
   return (
     <div
       ref={rowRef}
-      className={`session-row ${isDraft ? "session-row-draft" : ""} ${!showLine2 ? "session-row-compact" : ""} ${active ? "active" : ""} ${isCursor ? "cursor" : ""} ${isDragOver ? "drag-over" : ""}`}
+      className={`session-row ${isDraft ? "session-row-draft" : ""} ${isSubagentChildRow ? "session-row-subagent" : !showLine2 ? "session-row-compact" : ""} ${active ? "active" : ""} ${isCursor ? "cursor" : ""} ${isDragOver ? "drag-over" : ""}`}
       role="button"
       tabIndex={isRenaming ? -1 : 0}
-      draggable={!isDraft && draggable && !isRenaming}
+      aria-expanded={hasSubagents ? subagentExpanded : undefined}
+      title={subagentRowTooltip}
+      draggable={!isDraft && !isSubagentChildRow && draggable && !isRenaming}
       data-session-id={session.id}
       data-draft={isDraft ? "true" : undefined}
+      data-subagent={isSubagent ? "true" : undefined}
+      data-subagent-depth={isSubagentChildRow ? String(subagentDepth) : undefined}
+      data-subagent-mode={session.subagentMode}
       data-focus-primary={isPrimaryFocus ? "true" : undefined}
       onFocus={() => {
         if (!isRenaming) onFocusRow?.(session.id);
@@ -258,7 +386,11 @@ export function SidebarRow({
         ) : session.status === "approval" || session.status === "question" ? (
           <span className="status-dot dot-approval" />
         ) : session.status === "running" ? (
-          <span className="status-dot dot-working" />
+          <span
+            className={`status-dot dot-working${isSubagentChildRow ? " pulse-dot" : ""}`}
+          />
+        ) : isSubagentChildRow ? (
+          <span className="subagent-settled-dot" />
         ) : session.pinned ? (
           <Pin size={11} className="pin-slot-icon" />
         ) : null}
@@ -266,7 +398,7 @@ export function SidebarRow({
 
       <div className="session-content">
         <div className="session-line1">
-          {isRenaming ? (
+          {isRenaming && !isSubagent ? (
             <input
               ref={inputRef}
               type="text"
@@ -301,17 +433,37 @@ export function SidebarRow({
                 }
               }}
             />
+          ) : isSubagentChildRow ? (
+            <>
+              <div className="subagent-line-left">
+                {hasSubagents &&
+                  subagentSummary &&
+                  renderSubagentTogglePill(
+                    session.id,
+                    subagentSummary,
+                    subagentExpanded,
+                    onToggleSubagents,
+                    true,
+                  )}
+                <span
+                  className={`session-title subagent-title ${session.unread ? "unread" : ""}`}
+                >
+                  {subagentDisplayTitle}
+                </span>
+              </div>
+              {renderSubagentRightMetric(session)}
+            </>
           ) : (
             <>
               <span
                 className={`session-title ${!isDraft && session.unread ? "unread" : ""}`}
                 onDoubleClick={(e) => {
-                  if (isDraft || session.archived) return;
+                  if (isDraft || session.archived || isSubagent) return;
                   e.stopPropagation();
                   onStartRename(session.id);
                 }}
               >
-                {isDraft ? "新会话" : session.title}
+                {isDraft ? "新会话" : subagentDisplayTitle}
               </span>
               {isDraft ? (
                 <span
@@ -320,6 +472,8 @@ export function SidebarRow({
                 >
                   草稿
                 </span>
+              ) : isSubagent ? (
+                renderSubagentRightMetric(session)
               ) : (
                 renderRightMetric(session)
               )}
@@ -329,43 +483,57 @@ export function SidebarRow({
 
         {showLine2 && (
           <div className="session-line2">
-            {groupBy === "status" && session.isRemote && (
-              <span className="host-chip">{session.hostName}</span>
-            )}
-            {isWorktree ? (
+            {hasSubagents &&
+              subagentSummary &&
+              renderSubagentTogglePill(
+                session.id,
+                subagentSummary,
+                subagentExpanded,
+                onToggleSubagents,
+              )}
+            {showMetaOnLine2 && (
               <>
-                {groupBy === "status" && session.project && (
+                {groupBy === "status" && session.isRemote && (
+                  <span className="host-chip">{session.hostName}</span>
+                )}
+                {isWorktree ? (
                   <>
+                    {groupBy === "status" && session.project && (
+                      <>
+                        <span
+                          className="session-meta-text mono"
+                          title={session.project}
+                        >
+                          {session.project}
+                        </span>
+                        <span className="session-meta-sep" aria-hidden="true">
+                          ·
+                        </span>
+                      </>
+                    )}
                     <span
-                      className="session-meta-text mono"
-                      title={session.project}
+                      className="session-wt-meta mono"
+                      title={
+                        branchLabel ? `Worktree · ${branchLabel}` : "Worktree"
+                      }
+                      data-testid="sidebar-row-worktree-meta"
                     >
-                      {session.project}
-                    </span>
-                    <span className="session-meta-sep" aria-hidden="true">
-                      ·
+                      <GitFork
+                        size={11}
+                        className="session-wt-icon"
+                        aria-hidden="true"
+                      />
+                      <span className="session-meta-text">
+                        {branchLabel || "worktree"}
+                      </span>
                     </span>
                   </>
-                )}
-                <span
-                  className="session-wt-meta mono"
-                  title={branchLabel ? `Worktree · ${branchLabel}` : "Worktree"}
-                  data-testid="sidebar-row-worktree-meta"
-                >
-                  <GitFork
-                    size={11}
-                    className="session-wt-icon"
-                    aria-hidden="true"
-                  />
-                  <span className="session-meta-text">
-                    {branchLabel || "worktree"}
+                ) : (
+                  <span className="session-meta-text mono" title={line2Text}>
+                    {line2Text}
                   </span>
-                </span>
+                )}
               </>
-            ) : (
-              <span className="session-meta-text mono" title={line2Text}>
-                {line2Text}
-              </span>
             )}
           </div>
         )}

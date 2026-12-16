@@ -3,8 +3,11 @@ import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   Archive,
+  ArrowLeft,
+  Bot,
   Check,
   ChevronDown,
+  ChevronRight,
   Copy,
   CornerUpRight,
   Download,
@@ -61,6 +64,7 @@ interface ThreadHeaderProps {
   density: ReadingDensity;
   onChangeDensity: (d: ReadingDensity) => void;
   onRenameSession: (id: string, title: string) => void;
+  onSelectSession?: (id: string) => void;
   onArchiveToggle: (id: string) => void;
   onRestoreSession?: (id: string) => void;
   isArchivedCwdMissing?: boolean;
@@ -103,6 +107,7 @@ export function ThreadHeader({
   density,
   onChangeDensity,
   onRenameSession,
+  onSelectSession,
   onArchiveToggle,
   onRestoreSession,
   isArchivedCwdMissing,
@@ -234,6 +239,17 @@ export function ThreadHeader({
 
   const isDraft = Boolean(session.isDraft);
   const isArchived = Boolean(!isDraft && session.archived);
+  const isSubagent = session.origin === "subagent";
+  const isSubagentContinuable =
+    isSubagent && session.subagentMode === "continuable";
+  const parentSession = useMemo(
+    () =>
+      isSubagent && session.parentSessionId
+        ? (snapshot?.sessions.find((s) => s.id === session.parentSessionId) ??
+          null)
+        : null,
+    [isSubagent, session.parentSessionId, snapshot?.sessions],
+  );
   const isGitRepo = gitStatus
     ? gitStatus.isGitRepo
     : Boolean(session.branch?.trim());
@@ -241,9 +257,9 @@ export function ThreadHeader({
   const draftMode = session.draftGit?.mode ?? "local";
 
   useEffect(() => {
-    if (!isArchived) return;
+    if (!isArchived && !isSubagent) return;
     setEditingTitle(false);
-  }, [isArchived]);
+  }, [isArchived, isSubagent]);
 
   const toggleHeaderPicker = useCallback((next: "worktree" | "branch") => {
     setOpenPicker((cur) => (cur === next ? null : next));
@@ -252,7 +268,7 @@ export function ThreadHeader({
   // Listen to global keyboard command events (Mod+Shift+W / Mod+Shift+B)
   useEffect(() => {
     const onOpenGitPicker = (e: Event) => {
-      if (!isGitRepo) return;
+      if (!isGitRepo || isSubagent) return;
       const detail = (
         e as CustomEvent<{
           target?: "worktree" | "branch";
@@ -268,7 +284,7 @@ export function ThreadHeader({
     return () => {
       window.removeEventListener("metis:git-picker-open", onOpenGitPicker);
     };
-  }, [isGitRepo, toggleHeaderPicker]);
+  }, [isGitRepo, isSubagent, toggleHeaderPicker]);
 
   const worktreesResult = useMemo(
     () =>
@@ -950,6 +966,63 @@ export function ThreadHeader({
               <span>草稿</span>
             </span>
           </>
+        ) : isSubagent ? (
+          <>
+            <div
+              className="thread-subagent-crumb"
+              data-testid="thread-subagent-breadcrumb"
+            >
+              {session.parentSessionId && (
+                <>
+                  <button
+                    type="button"
+                    className="thread-subagent-parent-btn"
+                    onClick={() => {
+                      const parentId = session.parentSessionId;
+                      if (!parentId) return;
+                      if (onSelectSession) onSelectSession(parentId);
+                      else void bridge.selectSession(parentId);
+                    }}
+                    title="返回父会话 (g p)"
+                    data-testid="thread-subagent-parent-link"
+                  >
+                    <ArrowLeft size={11} aria-hidden="true" />
+                    <span className="thread-subagent-parent-title">
+                      {parentSession?.title || "父会话"}
+                    </span>
+                  </button>
+                  <ChevronRight
+                    size={12}
+                    className="thread-subagent-sep"
+                    aria-hidden="true"
+                  />
+                </>
+              )}
+              <span
+                className="thread-title-btn thread-title-readonly thread-subagent-title"
+                title={session.subagentLabel || session.title}
+                data-testid="thread-subagent-title"
+              >
+                {session.subagentLabel || session.title}
+              </span>
+            </div>
+            <span
+              className={`thread-fork-pill thread-subagent-pill ${
+                isSubagentContinuable ? "is-continuable" : "is-readonly"
+              }`}
+              title={
+                isSubagentContinuable
+                  ? "可续聊子代理：可直接发送后续指令"
+                  : "一次性子代理：仅支持只读查看"
+              }
+              data-testid="thread-subagent-mode-pill"
+            >
+              <Bot size={10} aria-hidden="true" />
+              <span>
+                {isSubagentContinuable ? "子代理 · 可续聊" : "子代理 · 只读"}
+              </span>
+            </span>
+          </>
         ) : isArchived ? (
           <>
             <span
@@ -998,7 +1071,7 @@ export function ThreadHeader({
           </button>
         )}
 
-        {!isDraft && session.parentSessionId && (
+        {!isDraft && session.parentSessionId && !isSubagent && (
           <span
             className="thread-fork-pill mono"
             title={`Fork 自 ${session.parentSessionId}`}
@@ -1015,7 +1088,33 @@ export function ThreadHeader({
 
         <span className="thread-header-divider" aria-hidden="true" />
 
-        {isGitRepo ? (
+        {isSubagent ? (
+          <span
+            className="thread-ws-readonly"
+            title={
+              cwdPath
+                ? `${mainProjectName}${branchName ? ` / ${branchName}` : ""} (${cwdPath})`
+                : mainProjectName
+            }
+            data-testid="thread-subagent-workspace-chip"
+          >
+            {isEffectiveWorktree ? (
+              <GitFork size={11} className="thread-ws-icon thread-ws-icon-wt" />
+            ) : (
+              <Folder size={11} className="thread-ws-icon" />
+            )}
+            <span className="thread-ws-project">{mainProjectName}</span>
+            {isGitRepo && branchName && (
+              <>
+                <span className="thread-ws-sep" aria-hidden="true">
+                  /
+                </span>
+                <GitBranch size={11} className="thread-ws-icon" />
+                <span className="thread-ws-branch mono">{branchName}</span>
+              </>
+            )}
+          </span>
+        ) : isGitRepo ? (
           <div className="thread-git-cluster">
             <div className="pop-anchor thread-ws-anchor">
               <button
@@ -1420,7 +1519,7 @@ export function ThreadHeader({
                       {exported ? "已导出 Markdown" : "导出 Markdown"}
                     </span>
                   </button>
-                  {(isArchived || !sidebarOpen) && (
+                  {!isSubagent && (isArchived || !sidebarOpen) && (
                     <>
                       <div className="popover-sep" />
                       {isArchived ? (

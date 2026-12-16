@@ -7,9 +7,14 @@ import {
 } from "react";
 import {
   Bell,
+  Bot,
   Command,
+  CornerUpLeft,
   Download,
   FileDiff,
+  Folder,
+  FolderTree,
+  GitFork,
   Keyboard,
   MessageSquare,
   Moon,
@@ -22,7 +27,16 @@ import {
   Terminal,
   ZoomIn,
 } from "lucide-react";
-import type { DesktopSnapshot, ThemeMode } from "../bridge/types";
+import {
+  normalizeWorkspacePath,
+  pathBaseName,
+  workspaceGitKey,
+} from "../bridge/path-utils";
+import type {
+  ActiveWorkspaceContext,
+  DesktopSnapshot,
+  ThemeMode,
+} from "../bridge/types";
 import { useKeyboard, useRegisterOverlay } from "../keyboard/context";
 import { formatBinding, formatBindingKeycaps } from "../keyboard/registry";
 import type {
@@ -39,6 +53,7 @@ export interface CommandPaletteProps {
   terminalOpen?: boolean;
   onClose: () => void;
   onSelectSession: (sessionId: string) => void;
+  onSelectWorkspace?: (ctx: ActiveWorkspaceContext) => void;
   onCreateSession: (hostId: string, project: string) => void;
   onToggleDiffPanel?: () => void;
   onToggleTerminal?: () => void;
@@ -49,9 +64,14 @@ export interface CommandPaletteProps {
 
 type EntryIconKind =
   | "session"
+  | "subagent"
+  | "workspace"
+  | "worktree"
   | "host"
   | "new"
   | "diff"
+  | "files"
+  | "parent"
   | "terminal"
   | "settings"
   | "theme"
@@ -62,14 +82,15 @@ type EntryIconKind =
   | "zoom"
   | "command";
 
-type PaletteGroup = "会话" | "节点" | "操作";
-type PaletteScope = "all" | "command" | "session" | "host";
+type PaletteGroup = "会话" | "工作区" | "节点" | "操作";
+type PaletteScope = "all" | "command" | "session" | "workspace" | "host";
 
 interface PaletteEntry {
   id: string;
   group: PaletteGroup;
   title: string;
   subtitle: string;
+  badge?: string;
   keywords: string;
   icon: EntryIconKind;
   shortcutCaps?: readonly string[];
@@ -88,12 +109,13 @@ const SCOPE_PREFIX_OPTIONS: readonly {
 }[] = [
   { scope: "command", prefix: ">", label: "命令" },
   { scope: "session", prefix: "#", label: "会话" },
+  { scope: "workspace", prefix: "~", label: "工作区" },
   { scope: "host", prefix: "@", label: "节点" },
 ];
 
-const GROUP_ORDER: readonly PaletteGroup[] = ["会话", "节点", "操作"];
+const GROUP_ORDER: readonly PaletteGroup[] = ["会话", "工作区", "节点", "操作"];
 
-function parsePaletteQuery(raw: string): {
+export function parsePaletteQuery(raw: string): {
   scope: PaletteScope;
   term: string;
 } {
@@ -103,6 +125,9 @@ function parsePaletteQuery(raw: string): {
   }
   if (trimmed.startsWith("#")) {
     return { scope: "session", term: trimmed.slice(1).trim() };
+  }
+  if (trimmed.startsWith("~") || trimmed.startsWith("/")) {
+    return { scope: "workspace", term: trimmed.slice(1).trim() };
   }
   if (trimmed.startsWith("@")) {
     return { scope: "host", term: trimmed.slice(1).trim() };
@@ -114,6 +139,7 @@ function matchesScope(group: PaletteGroup, scope: PaletteScope): boolean {
   if (scope === "all") return true;
   if (scope === "command") return group === "操作";
   if (scope === "session") return group === "会话";
+  if (scope === "workspace") return group === "工作区";
   return group === "节点";
 }
 
@@ -156,6 +182,8 @@ function scoreEntry(
 function resolveCommandIcon(cmd: CommandDefinition): EntryIconKind {
   if (cmd.id === "session.new") return "new";
   if (cmd.id.includes("export")) return "export";
+  if (cmd.id.includes("files")) return "files";
+  if (cmd.id.includes("parent")) return "parent";
   if (cmd.id.includes("inspector") || cmd.id.includes("diff")) return "diff";
   if (cmd.id.includes("terminal")) return "terminal";
   if (cmd.id.includes("settings") || cmd.id.includes("models"))
@@ -170,9 +198,14 @@ function resolveCommandIcon(cmd: CommandDefinition): EntryIconKind {
 
 function EntryIcon({ icon, theme }: { icon: EntryIconKind; theme: ThemeMode }) {
   if (icon === "session") return <MessageSquare size={14} />;
+  if (icon === "subagent") return <Bot size={14} />;
+  if (icon === "workspace") return <Folder size={14} />;
+  if (icon === "worktree") return <GitFork size={14} />;
   if (icon === "host") return <Server size={14} />;
   if (icon === "new") return <Plus size={14} />;
   if (icon === "diff") return <FileDiff size={14} />;
+  if (icon === "files") return <FolderTree size={14} />;
+  if (icon === "parent") return <CornerUpLeft size={14} />;
   if (icon === "terminal") return <Terminal size={14} />;
   if (icon === "settings") return <Settings size={14} />;
   if (icon === "shortcuts") return <Keyboard size={14} />;
@@ -191,6 +224,7 @@ export function CommandPalette({
   theme,
   onClose,
   onSelectSession,
+  onSelectWorkspace,
   onCreateSession,
   onToggleTheme,
 }: CommandPaletteProps) {
@@ -224,13 +258,19 @@ export function CommandPalette({
     [snapshot.sessions, snapshot.activeSessionId, snapshot.draftSession],
   );
 
-  const activeHost = useMemo(
-    () =>
-      activeSession
-        ? (snapshot.hosts.find((h) => h.id === activeSession.hostId) ?? null)
-        : (visibleHosts[0] ?? null),
-    [activeSession, snapshot.hosts, visibleHosts],
-  );
+  const activeHost = useMemo(() => {
+    const targetHostId =
+      activeSession?.hostId ?? snapshot.activeWorkspace?.hostId;
+    if (targetHostId) {
+      return snapshot.hosts.find((h) => h.id === targetHostId) ?? null;
+    }
+    return visibleHosts[0] ?? null;
+  }, [
+    activeSession,
+    snapshot.activeWorkspace,
+    snapshot.hosts,
+    visibleHosts,
+  ]);
 
   const contextLabel = useMemo(() => {
     if (activeSession) {
@@ -239,35 +279,211 @@ export function CommandPalette({
         .join(" / ");
       return ws ? `${ws} · ${activeSession.title}` : activeSession.title;
     }
+    if (snapshot.activeWorkspace) {
+      const hostName =
+        activeHost?.name ??
+        snapshot.hosts.find((h) => h.id === snapshot.activeWorkspace?.hostId)
+          ?.name;
+      return hostName
+        ? `${hostName} / ${snapshot.activeWorkspace.project}`
+        : snapshot.activeWorkspace.project;
+    }
     if (activeHost) {
       return activeHost.projects[0]
         ? `${activeHost.name} / ${activeHost.projects[0]}`
         : activeHost.name;
     }
     return null;
-  }, [activeSession, activeHost]);
+  }, [activeSession, snapshot.activeWorkspace, activeHost, snapshot.hosts]);
 
   const entries = useMemo<PaletteEntry[]>(() => {
-    const sessions: PaletteEntry[] = snapshot.sessions.map((s) => ({
-      id: `session:${s.id}`,
-      group: "会话",
-      title: s.title,
-      subtitle: [s.hostName, s.project, s.branch, s.archived ? "已归档" : ""]
-        .filter(Boolean)
-        .join(" · "),
-      keywords: [
-        s.title,
-        s.hostName,
-        s.project,
-        s.branch,
-        s.status,
-        s.archived ? "archived 已归档" : "",
-      ]
-        .filter(Boolean)
-        .join(" "),
-      icon: "session",
-      run: () => onSelectSession(s.id),
-    }));
+    const sessionById = new Map(snapshot.sessions.map((s) => [s.id, s]));
+    const sessions: PaletteEntry[] = snapshot.sessions.map((s) => {
+      const isSubagent = s.origin === "subagent";
+      const parentTitle =
+        isSubagent && s.parentSessionId
+          ? sessionById.get(s.parentSessionId)?.title
+          : undefined;
+      const badge = isSubagent
+        ? s.subagentMode === "continuable"
+          ? "子代理 · 可续聊"
+          : "子代理"
+        : undefined;
+      return {
+        id: `session:${s.id}`,
+        group: "会话",
+        title: s.title,
+        badge,
+        subtitle: [
+          parentTitle ? `父会话: ${parentTitle}` : "",
+          s.hostName,
+          s.project,
+          s.branch,
+          s.archived ? "已归档" : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        keywords: [
+          s.title,
+          s.subagentLabel ?? "",
+          s.subagentName ?? "",
+          parentTitle ?? "",
+          isSubagent ? "subagent child 子代理" : "",
+          s.hostName,
+          s.project,
+          s.branch,
+          s.status,
+          s.archived ? "archived 已归档" : "",
+        ]
+          .filter(Boolean)
+          .join(" "),
+        icon: isSubagent ? "subagent" : "session",
+        run: () => onSelectSession(s.id),
+      };
+    });
+
+    const workspaces: PaletteEntry[] = [];
+    const seenWorkspaceKeys = new Set<string>();
+    const multiHost = visibleHosts.length > 1;
+    const repoNameByRoot = new Map<string, string>();
+    const selectWs = (ctx: ActiveWorkspaceContext) => {
+      if (onSelectWorkspace) onSelectWorkspace(ctx);
+      else onCreateSession(ctx.hostId, ctx.project);
+    };
+
+    for (const host of visibleHosts) {
+      const wsEntries = host.workspaceEntries ?? [];
+      if (wsEntries.length > 0) {
+        for (const ws of wsEntries) {
+          const normPath = normalizeWorkspacePath(ws.cwd);
+          const key = `${host.id}::${normPath || ws.project}`;
+          if (seenWorkspaceKeys.has(key)) continue;
+          seenWorkspaceKeys.add(key);
+          if (!ws.isWorktree && normPath) {
+            repoNameByRoot.set(`${host.id}::${normPath}`, ws.project);
+          }
+          const git =
+            snapshot.gitStatusByCwd[workspaceGitKey(host.id, ws.cwd)];
+          const branch =
+            git?.branch?.trim() || ws.branch?.trim() || "";
+          const isWt = Boolean(ws.isWorktree || git?.isWorktree);
+          const ctx: ActiveWorkspaceContext = isWt
+            ? {
+                hostId: host.id,
+                project: ws.project,
+                cwd: ws.mainRepoRoot || git?.mainRepoRoot || ws.cwd,
+                worktreePath: ws.cwd,
+              }
+            : {
+                hostId: host.id,
+                project: ws.project,
+                cwd: ws.cwd,
+              };
+          workspaces.push({
+            id: `workspace:${host.id}:${normPath || ws.project}`,
+            group: "工作区",
+            title:
+              isWt && branch ? `${ws.project} / ${branch}` : ws.project,
+            badge: isWt ? "Worktree" : undefined,
+            subtitle: [
+              multiHost || !host.isLocal ? host.name : "",
+              branch,
+              ws.cwd,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+            keywords: [
+              ws.project,
+              ws.cwd,
+              branch,
+              host.name,
+              isWt ? "worktree 工作树" : "",
+              "workspace project repo 工作区 项目 仓库",
+            ]
+              .filter(Boolean)
+              .join(" "),
+            icon: isWt ? "worktree" : "workspace",
+            run: () => selectWs(ctx),
+          });
+        }
+      } else {
+        for (const project of host.projects) {
+          const key = `${host.id}::project::${project}`;
+          if (seenWorkspaceKeys.has(key)) continue;
+          seenWorkspaceKeys.add(key);
+          const ctx: ActiveWorkspaceContext = {
+            hostId: host.id,
+            project,
+            cwd: "",
+          };
+          workspaces.push({
+            id: `workspace:${host.id}:${project}`,
+            group: "工作区",
+            title: project,
+            subtitle: multiHost || !host.isLocal ? host.name : "工作区",
+            keywords: `${project} ${host.name} workspace project 工作区 项目`,
+            icon: "workspace",
+            run: () => selectWs(ctx),
+          });
+        }
+      }
+    }
+
+    // Include linked worktrees discovered in worktreesByRepo
+    const visibleHostById = new Map(visibleHosts.map((h) => [h.id, h]));
+    for (const [bucketKey, bucket] of Object.entries(
+      snapshot.worktreesByRepo ?? {},
+    )) {
+      const sepIdx = bucketKey.indexOf("::");
+      const hostId = sepIdx > 0 ? bucketKey.slice(0, sepIdx) : "";
+      const host = visibleHostById.get(hostId);
+      if (!host || !bucket?.worktrees?.length) continue;
+      const normRoot = normalizeWorkspacePath(bucket.repoRoot);
+      const repoProject =
+        repoNameByRoot.get(`${hostId}::${normRoot}`) ??
+        pathBaseName(bucket.repoRoot) ??
+        bucket.repoRoot;
+      for (const wt of bucket.worktrees) {
+        if (wt.isMain || !wt.path) continue;
+        const normWt = normalizeWorkspacePath(wt.path);
+        const dedupKey = `${hostId}::${normWt}`;
+        if (seenWorkspaceKeys.has(dedupKey)) continue;
+        seenWorkspaceKeys.add(dedupKey);
+        const branchLabel =
+          (!wt.detached && wt.branch?.trim()) ||
+          pathBaseName(wt.path) ||
+          wt.path;
+        const ctx: ActiveWorkspaceContext = {
+          hostId,
+          project: repoProject,
+          cwd: bucket.repoRoot,
+          worktreePath: wt.path,
+        };
+        workspaces.push({
+          id: `worktree:${hostId}:${normWt}`,
+          group: "工作区",
+          title: `${repoProject} / ${branchLabel}`,
+          badge: wt.isManaged ? "Worktree" : "外部 Worktree",
+          subtitle: [
+            multiHost || !host.isLocal ? host.name : "",
+            wt.path,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+          keywords: [
+            repoProject,
+            branchLabel,
+            wt.path,
+            host.name,
+            "worktree workspace 工作树 工作区",
+          ]
+            .filter(Boolean)
+            .join(" "),
+          icon: "worktree",
+          run: () => selectWs(ctx),
+        });
+      }
+    }
 
     const hosts: PaletteEntry[] = visibleHosts.map((h) => ({
       id: `host:${h.id}`,
@@ -366,18 +582,21 @@ export function CommandPalette({
       });
     }
 
-    return [...sessions, ...hosts, ...actions];
+    return [...sessions, ...workspaces, ...hosts, ...actions];
   }, [
     kb.activeRegion,
     kb.commands,
     kb.isMac,
     snapshot.sessions,
+    snapshot.gitStatusByCwd,
+    snapshot.worktreesByRepo,
     visibleHosts,
     activeSession,
     snapshot.pendingApprovalsBySession,
     snapshot.pendingQuestionsBySession,
     theme,
     onSelectSession,
+    onSelectWorkspace,
     onCreateSession,
     onToggleTheme,
   ]);
@@ -560,7 +779,7 @@ export function CommandPalette({
               setActiveIndex(0);
             }}
             onKeyDown={onKeyDown}
-            placeholder="搜索或命令…（> 命令 · # 会话 · @ 节点）"
+            placeholder="搜索或命令…（> 命令 · # 会话 · ~ 工作区 · @ 节点）"
           />
           <kbd className="kbd mono">Esc</kbd>
         </div>
@@ -590,7 +809,14 @@ export function CommandPalette({
                         <EntryIcon icon={item.icon} theme={theme} />
                       </span>
                       <span className="cmdk-item-text">
-                        <span className="cmdk-item-title">{item.title}</span>
+                        <span className="cmdk-item-title-row">
+                          <span className="cmdk-item-title">{item.title}</span>
+                          {item.badge && (
+                            <span className="cmdk-item-badge mono">
+                              {item.badge}
+                            </span>
+                          )}
+                        </span>
                         <span className="cmdk-item-sub mono">
                           {item.subtitle}
                         </span>

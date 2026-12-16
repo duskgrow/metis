@@ -15,6 +15,7 @@ import {
   type ToolResultApplyOptions,
 } from "./dsh-event-normalizers";
 import {
+  applySubagentProjectionsToSession,
   formatClockTime,
   normalizeMcpStatus,
   stripOfflineWorkspacePathStatus,
@@ -691,11 +692,16 @@ function applySessionSnapshot(
       if (str(model.reasoningEffort))
         session.effort = str(model.reasoningEffort);
     }
-    if (isRec(payload.projections) && isRec(payload.projections.values))
+    if (isRec(payload.projections) && isRec(payload.projections.values)) {
       applyProjectionsToTelemetry(
         session.telemetry,
         payload.projections.values,
       );
+      applySubagentProjectionsToSession(session, payload.projections.values);
+    }
+  }
+  if (state.sessionErrorsBySession?.[sessionId]) {
+    delete state.sessionErrorsBySession[sessionId];
   }
   const queued = extractQueuedMessagesFromProjections(
     payload.projections ?? payload,
@@ -1176,6 +1182,23 @@ export function applyElectronStreamBatch(
       if (ev.type === "session.removed" || ev.type === "session.deleted") {
         const removedSid = ev.sessionId ?? (p ? str(p.sessionId) : undefined);
         if (removedSid) {
+          const existingSession = state.sessions.find(
+            (s) => s.id === removedSid,
+          );
+          if (
+            ev.type === "session.removed" &&
+            existingSession?.origin === "subagent"
+          ) {
+            existingSession.status = "idle";
+            existingSession.agentAvailable = false;
+            existingSession.telemetry.backgroundJobs = 0;
+            finishStreaming(state, removedSid);
+            hooks.abortingSessions?.delete(removedSid);
+            hooks.optimisticRunningUntil?.delete(removedSid);
+            changed = true;
+            if (ev.nodeId) hooks.onHydrateNode(ev.nodeId);
+            continue;
+          }
           const prevSessions = [...state.sessions];
           const prevLen = state.sessions.length;
           state.sessions = state.sessions.filter((s) => s.id !== removedSid);
@@ -1184,6 +1207,10 @@ export function applyElectronStreamBatch(
           }
           if (state.messagesBySession?.[removedSid]) {
             delete state.messagesBySession[removedSid];
+            changed = true;
+          }
+          if (state.sessionErrorsBySession?.[removedSid]) {
+            delete state.sessionErrorsBySession[removedSid];
             changed = true;
           }
           if (state.pendingApprovalsBySession?.[removedSid]) {
@@ -1233,7 +1260,11 @@ export function applyElectronStreamBatch(
         hooks.abortingSessions?.delete(sid);
         hooks.optimisticRunningUntil?.delete(sid);
         finishStreaming(state, sid);
-        appendErrorNotice(state, sid, errMsg, batch.seq);
+        if (!state.sessionErrorsBySession) state.sessionErrorsBySession = {};
+        state.sessionErrorsBySession[sid] = errMsg;
+        if (!(p && p.source === "session.follow")) {
+          appendErrorNotice(state, sid, errMsg, batch.seq);
+        }
       }
       state.lastError = errMsg;
       changed = true;
@@ -1259,6 +1290,32 @@ export function applyElectronStreamBatch(
             : false)
       ) {
         changed = true;
+      }
+      if (session) {
+        if (isRec(p.values)) {
+          if (applySubagentProjectionsToSession(session, p.values)) {
+            changed = true;
+          }
+        } else if (Array.isArray(p.changes)) {
+          const projPatch: Rec = {};
+          for (const ch of p.changes) {
+            if (!isRec(ch)) continue;
+            const key = str(ch.key) ?? str(ch.name);
+            if (
+              key === "subagent" ||
+              key === "subagentTiming" ||
+              key === "subagentCatalog"
+            ) {
+              projPatch[key] = ch.value;
+            }
+          }
+          if (
+            Object.keys(projPatch).length > 0 &&
+            applySubagentProjectionsToSession(session, projPatch)
+          ) {
+            changed = true;
+          }
+        }
       }
       const nextTitle = extractTitleFromProjections(p);
       if (session && nextTitle && session.title !== nextTitle) {

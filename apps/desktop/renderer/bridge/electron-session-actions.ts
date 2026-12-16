@@ -313,6 +313,14 @@ export function createElectronSessionActions(
       }
       state.draftSession = draft;
       state.activeSessionId = null;
+      state.activeWorkspace = {
+        hostId: draft.hostId,
+        project: draft.project,
+        cwd: draft.cwd,
+        ...(draftGit.mode === "existing-worktree" && draftGit.worktreePath
+          ? { worktreePath: draftGit.worktreePath }
+          : {}),
+      };
       state.messagesBySession[draftId] = [];
       emit();
       if (cwd) onGitRefresh?.(host.id, cwd);
@@ -329,6 +337,14 @@ export function createElectronSessionActions(
       if (!state.draftSession) return;
       const next = normalizeDraftGitConfig(config);
       (state.draftSession as { draftGit?: DraftGitConfig }).draftGit = next;
+      state.activeWorkspace = {
+        hostId: state.draftSession.hostId,
+        project: state.draftSession.project,
+        cwd: state.draftSession.cwd,
+        ...(next.mode === "existing-worktree" && next.worktreePath
+          ? { worktreePath: next.worktreePath }
+          : {}),
+      };
       emit();
       if (
         next.mode === "existing-worktree" &&
@@ -858,13 +874,15 @@ export function createElectronSessionActions(
         );
       }
 
-      const res = await safeInvoke(() =>
-        api.sessions?.stop({ nodeId, sessionId }),
-      );
+      const isSubagent = target?.origin === "subagent";
+      const stopReq = {
+        nodeId,
+        sessionId,
+        ...(isSubagent ? { isSubagent: true } : {}),
+      };
+      const res = await safeInvoke(() => api.sessions?.stop(stopReq));
       if (!res?.ok) {
-        const abortRes = await safeInvoke(() =>
-          api.chat?.abort({ nodeId, sessionId }),
-        );
+        const abortRes = await safeInvoke(() => api.chat?.abort(stopReq));
         if (!abortRes?.ok) {
           recordError(abortRes ?? res, "停止运行失败");
           return;
@@ -937,11 +955,13 @@ export function createElectronSessionActions(
         recordError(undefined, "无法确定目标宿主节点");
         return;
       }
+      const isSubagentSession = session?.origin === "subagent";
       const catalog = state.modelCatalogByNode[nodeId];
       const configuredCount = (catalog ?? []).filter(
         (m) => m.configured,
       ).length;
       if (
+        !isSubagentSession &&
         configuredCount === 0 &&
         (catalog !== undefined || !(session?.provider && session?.model))
       ) {
@@ -1264,6 +1284,14 @@ export function createElectronSessionActions(
               delete state.messagesBySession[draft.id];
               state.draftSession = null;
               state.activeSessionId = newAcpId;
+              state.activeWorkspace = {
+                hostId: realSession.hostId,
+                project: realSession.project,
+                cwd: realSession.cwd,
+                ...(realSession.isWorktree
+                  ? { worktreePath: realSession.cwd }
+                  : {}),
+              };
             }
             emit();
             if (worktreeResult && !worktreeResult.createdNew) {
@@ -1443,6 +1471,14 @@ export function createElectronSessionActions(
             delete state.messagesBySession[draft.id];
             state.draftSession = null;
             state.activeSessionId = realSessionId;
+            state.activeWorkspace = {
+              hostId: realSession.hostId,
+              project: realSession.project,
+              cwd: realSession.cwd,
+              ...(realSession.isWorktree
+                ? { worktreePath: realSession.cwd }
+                : {}),
+            };
           }
           emit();
           if (worktreeResult && !worktreeResult.createdNew) {
@@ -1587,11 +1623,28 @@ export function createElectronSessionActions(
           ).length
         : 0;
 
+      const isSubagent = session?.origin === "subagent";
+      const clientTimeZone = isSubagent
+        ? (() => {
+            try {
+              return Intl.DateTimeFormat().resolvedOptions().timeZone;
+            } catch {
+              return undefined;
+            }
+          })()
+        : undefined;
       const req = {
         nodeId,
         sessionId,
         text: serializedText,
         attachments: undefined,
+        ...(isSubagent
+          ? {
+              isSubagent: true,
+              subagentMode: session?.subagentMode ?? ("unknown" as const),
+              ...(clientTimeZone ? { clientTimeZone } : {}),
+            }
+          : {}),
       };
       const res = await safeInvoke(() =>
         mode === "steer"

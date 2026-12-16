@@ -506,12 +506,17 @@ export function FloatingComposer({
     return () => window.removeEventListener("keydown", onEscapePopover, true);
   }, [openPop, previewChipId]);
 
+  const isSubagent = session.origin === "subagent";
+  const isContinuableSubagent =
+    isSubagent && session.subagentMode === "continuable";
   const configuredModelsCount = useMemo(
     () => activeModels.filter((m) => m.configured).length,
     [activeModels],
   );
   const noModelConfigured =
-    (isLiveMode || activeModels.length === 0) && configuredModelsCount === 0;
+    !isSubagent &&
+    (isLiveMode || activeModels.length === 0) &&
+    configuredModelsCount === 0;
   useEffect(() => {
     if (!noModelConfigured) setNeedModelWarn(false);
   }, [noModelConfigured]);
@@ -554,7 +559,10 @@ export function FloatingComposer({
             kind: "file" as const,
           }));
   }, [activeToken, activeTokenKey, dismissedTokenKey, workspaceFiles]);
-  cycleGuardRef.current = { disabled, hasSuggestions: suggestions.length > 0 };
+  cycleGuardRef.current = {
+    disabled: disabled || isSubagent,
+    hasSuggestions: suggestions.length > 0,
+  };
 
   useEffect(() => {
     return kb.registerCommands([
@@ -804,7 +812,9 @@ export function FloatingComposer({
       ? "请先配置模型后再发送消息…"
       : isRunning
         ? `继续输入… Enter 排队 · ${mod}Enter Steer`
-        : "输入消息，/ 命令，@ 文件…";
+        : isContinuableSubagent
+          ? "继续向此子代理发送指令…"
+          : "输入消息，/ 命令，@ 文件…";
 
   return (
     <div className="composer-inner">
@@ -1304,128 +1314,134 @@ export function FloatingComposer({
                 </div>
               )}
             </div>
-            <div className="pop-anchor">
-              <button
-                type="button"
-                className={`composer-chip perm-chip perm-${permMode}${permMode === "full-access" ? " danger" : ""}${permPulse ? " perm-pulse" : ""}`}
-                disabled={disabled}
-                onClick={() => togglePop("perm")}
-                title={`权限模式：${permLabel}（⇧Tab 切换）`}
-                data-perm-mode={permMode}
-              >
-                <Shield size={12} />
-                <span>{permLabel}</span>
-              </button>
-              {openPop === "perm" && (
-                <div className="popover-menu perm-popover">
-                  <div className="popover-label perm-popover-head">
-                    <span>权限模式</span>
-                    <span className="perm-kbd-hint mono">⇧Tab 切换</span>
-                  </div>
-                  {PERM_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.mode}
-                      type="button"
-                      className={`popover-item perm-item ${permMode === opt.mode ? "active" : ""}`}
-                      onClick={() => {
-                        if (
-                          opt.mode === "full-access" &&
-                          permMode !== "full-access"
-                        ) {
-                          setConfirmFull(true);
-                          return;
-                        }
-                        setPermMode(opt.mode);
-                        setConfirmFull(false);
-                        setOpenPop(null);
-                      }}
-                    >
-                      <span className="perm-item-head">
-                        <span>{opt.label}</span>
-                        {opt.mode === "full-access" && (
-                          <span className="perm-risk-tag">高风险</span>
-                        )}
-                      </span>
-                      <span className="perm-item-desc">{opt.desc}</span>
-                    </button>
-                  ))}
-                  {confirmFull && (
-                    <div
-                      className="perm-confirm-box"
-                      data-testid="full-access-confirm"
-                    >
-                      <span>
-                        切入完全访问将跳过全部命令与文件写入审批，确认继续？
-                      </span>
-                      <div className="perm-confirm-actions">
-                        <button
-                          type="button"
-                          className="btn-secondary"
-                          onClick={() => setConfirmFull(false)}
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-danger"
-                          onClick={() => {
-                            setPermMode("full-access");
-                            setConfirmFull(false);
-                            setOpenPop(null);
-                          }}
-                        >
-                          确认启用
-                        </button>
-                      </div>
+            {!isSubagent && (
+              <div className="pop-anchor">
+                <button
+                  type="button"
+                  className={`composer-chip perm-chip perm-${permMode}${permMode === "full-access" ? " danger" : ""}${permPulse ? " perm-pulse" : ""}`}
+                  disabled={disabled}
+                  onClick={() => togglePop("perm")}
+                  title={`权限模式：${permLabel}（⇧Tab 切换）`}
+                  data-perm-mode={permMode}
+                >
+                  <Shield size={12} />
+                  <span>{permLabel}</span>
+                </button>
+                {openPop === "perm" && (
+                  <div className="popover-menu perm-popover">
+                    <div className="popover-label perm-popover-head">
+                      <span>权限模式</span>
+                      <span className="perm-kbd-hint mono">⇧Tab 切换</span>
                     </div>
-                  )}
-                </div>
-              )}
-            </div>
+                    {PERM_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.mode}
+                        type="button"
+                        className={`popover-item perm-item ${permMode === opt.mode ? "active" : ""}`}
+                        onClick={() => {
+                          if (
+                            opt.mode === "full-access" &&
+                            permMode !== "full-access"
+                          ) {
+                            setConfirmFull(true);
+                            return;
+                          }
+                          setPermMode(opt.mode);
+                          setConfirmFull(false);
+                          setOpenPop(null);
+                        }}
+                      >
+                        <span className="perm-item-head">
+                          <span>{opt.label}</span>
+                          {opt.mode === "full-access" && (
+                            <span className="perm-risk-tag">高风险</span>
+                          )}
+                        </span>
+                        <span className="perm-item-desc">{opt.desc}</span>
+                      </button>
+                    ))}
+                    {confirmFull && (
+                      <div
+                        className="perm-confirm-box"
+                        data-testid="full-access-confirm"
+                      >
+                        <span>
+                          切入完全访问将跳过全部命令与文件写入审批，确认继续？
+                        </span>
+                        <div className="perm-confirm-actions">
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => setConfirmFull(false)}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-danger"
+                            onClick={() => {
+                              setPermMode("full-access");
+                              setConfirmFull(false);
+                              setOpenPop(null);
+                            }}
+                          >
+                            确认启用
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
           <div className="composer-right">
-            <ModelPicker
-              models={activeModels}
-              providers={configurableProviders}
-              activeProvider={provider ?? activeProvider}
-              activeModel={modelName}
-              effortByModel={effortByModel}
-              activeEffort={effort}
-              disabled={disabled}
-              open={openPop === "model"}
-              onOpenChange={(next) => {
-                setOpenPop(next ? "model" : null);
-                setConfirmFull(false);
-              }}
-              onSelectModel={(p, m, eff) => {
-                setProvider(p);
-                setModelName(m);
-                setEffort(eff);
-                onSelectModel?.(p, m, eff);
-              }}
-              onOpenModelSettings={onOpenModelSettings}
-              onReturnFocus={() => taRef.current?.focus()}
-            />
-            <EffortPicker
-              models={activeModels}
-              activeProvider={provider ?? activeProvider}
-              activeModel={modelName}
-              effortByModel={effortByModel}
-              activeEffort={effort}
-              disabled={disabled}
-              open={openPop === "effort"}
-              onOpenChange={(next) => {
-                setOpenPop(next ? "effort" : null);
-                setConfirmFull(false);
-              }}
-              onSelectModel={(p, m, eff) => {
-                setProvider(p);
-                setModelName(m);
-                setEffort(eff);
-                onSelectModel?.(p, m, eff);
-              }}
-              onReturnFocus={() => taRef.current?.focus()}
-            />
+            {!isSubagent && (
+              <>
+                <ModelPicker
+                  models={activeModels}
+                  providers={configurableProviders}
+                  activeProvider={provider ?? activeProvider}
+                  activeModel={modelName}
+                  effortByModel={effortByModel}
+                  activeEffort={effort}
+                  disabled={disabled}
+                  open={openPop === "model"}
+                  onOpenChange={(next) => {
+                    setOpenPop(next ? "model" : null);
+                    setConfirmFull(false);
+                  }}
+                  onSelectModel={(p, m, eff) => {
+                    setProvider(p);
+                    setModelName(m);
+                    setEffort(eff);
+                    onSelectModel?.(p, m, eff);
+                  }}
+                  onOpenModelSettings={onOpenModelSettings}
+                  onReturnFocus={() => taRef.current?.focus()}
+                />
+                <EffortPicker
+                  models={activeModels}
+                  activeProvider={provider ?? activeProvider}
+                  activeModel={modelName}
+                  effortByModel={effortByModel}
+                  activeEffort={effort}
+                  disabled={disabled}
+                  open={openPop === "effort"}
+                  onOpenChange={(next) => {
+                    setOpenPop(next ? "effort" : null);
+                    setConfirmFull(false);
+                  }}
+                  onSelectModel={(p, m, eff) => {
+                    setProvider(p);
+                    setModelName(m);
+                    setEffort(eff);
+                    onSelectModel?.(p, m, eff);
+                  }}
+                  onReturnFocus={() => taRef.current?.focus()}
+                />
+              </>
+            )}
             {isRunning && (
               <button
                 type="button"

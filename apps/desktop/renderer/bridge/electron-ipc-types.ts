@@ -78,6 +78,11 @@ export interface ElectronHostMutationResult {
   readonly snapshot: CoordinatorSnapshot;
 }
 
+export interface SubagentSessionRef {
+  readonly parentSessionId: string;
+  readonly mode?: "one-shot" | "continuable" | "unknown";
+}
+
 export interface WorkspaceDiffRequest {
   readonly nodeId: string;
   readonly sessionId?: string;
@@ -224,8 +229,16 @@ export interface ElectronDesktopApi {
       messageId?: string;
       title?: string;
     }): RpcRes;
-    stop(req: { nodeId: string; sessionId: string }): RpcRes;
-    follow(req: { nodeId: string; sessionId: string }): RpcRes;
+    stop(req: {
+      nodeId: string;
+      sessionId: string;
+      isSubagent?: boolean;
+    }): RpcRes;
+    follow(req: {
+      nodeId: string;
+      sessionId: string;
+      subagent?: SubagentSessionRef;
+    }): RpcRes;
     unfollow(req: { nodeId: string; sessionId: string }): RpcRes;
     reorder(req: {
       nodeId: string;
@@ -255,26 +268,40 @@ export interface ElectronDesktopApi {
       sessionId: string;
       cursor?: string;
       limit?: number;
+      subagent?: SubagentSessionRef;
     }): RpcRes;
     send(req: {
       nodeId: string;
       sessionId: string;
       text: string;
       attachments?: readonly unknown[];
+      isSubagent?: boolean;
+      subagentMode?: "one-shot" | "continuable" | "unknown";
+      clientTimeZone?: string;
     }): RpcRes;
     steer(req: {
       nodeId: string;
       sessionId: string;
       text: string;
       attachments?: readonly unknown[];
+      isSubagent?: boolean;
+      subagentMode?: "one-shot" | "continuable" | "unknown";
+      clientTimeZone?: string;
     }): RpcRes;
     queue(req: {
       nodeId: string;
       sessionId: string;
       text: string;
       attachments?: readonly unknown[];
+      isSubagent?: boolean;
+      subagentMode?: "one-shot" | "continuable" | "unknown";
+      clientTimeZone?: string;
     }): RpcRes;
-    abort(req: { nodeId: string; sessionId: string }): RpcRes;
+    abort(req: {
+      nodeId: string;
+      sessionId: string;
+      isSubagent?: boolean;
+    }): RpcRes;
     exportMarkdown(req: { nodeId: string; sessionId: string }): RpcRes;
   };
   readonly attention?: {
@@ -399,8 +426,22 @@ export interface ElectronDesktopApi {
   };
   readonly workspace?: {
     diff(req: WorkspaceDiffRequest): RpcRes;
-    files(req: { nodeId: string; sessionId?: string; dir?: string }): RpcRes;
-    readFile(req: { nodeId: string; sessionId?: string; path: string }): RpcRes;
+    files(req: {
+      nodeId: string;
+      sessionId?: string;
+      cwd?: string;
+      dir?: string;
+    }): RpcRes;
+    readFile(req: {
+      nodeId: string;
+      sessionId?: string;
+      cwd?: string;
+      path: string;
+      offset?: number;
+      limit?: number;
+      startLine?: number;
+      endLine?: number;
+    }): RpcRes;
   };
   readonly terminal?: {
     open(req: {

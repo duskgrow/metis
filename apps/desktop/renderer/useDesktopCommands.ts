@@ -26,12 +26,14 @@ export interface DesktopCommandBindings {
   primaryTab: PrimaryTab | "archive";
   sidebarOpen: boolean;
   diffPanelOpen: boolean;
+  inspectorTab?: "diff" | "files";
   terminalOpen: boolean;
   composerTextareaRef: MutableRefObject<HTMLTextAreaElement | null>;
   setPrimaryTab: (tab: PrimaryTab) => void;
   toggleArchiveView?: () => void;
   setSidebarOpen: (next: boolean | ((v: boolean) => boolean)) => void;
   setDiffPanelOpen: (next: boolean | ((v: boolean) => boolean)) => void;
+  setInspectorTab?: (tab: "diff" | "files") => void;
   setInspectorFullWidth: (next: boolean) => void;
   setTerminalOpen: (next: boolean | ((v: boolean) => boolean)) => void;
   toggleCommandPalette: () => void;
@@ -39,6 +41,7 @@ export interface DesktopCommandBindings {
   toggleSettings: () => void;
   toggleShortcutSheet: () => void;
   focusNextAttention: () => void;
+  onSelectSession?: (sessionId: string) => void;
   onToggleTheme?: () => void;
 }
 
@@ -156,95 +159,83 @@ export function useSyncFocusRegions(
   }, [activeRegion, composerTextareaRef, ...deps]);
 }
 
-export function useDesktopCommands(bindings: DesktopCommandBindings): void {
-  const kb = useKeyboard();
-  const ref = useRef<DesktopCommandBindings & { kb: KeyboardContextValue }>({
-    ...bindings,
-    kb,
-  });
-  ref.current = { ...bindings, kb };
+export interface DesktopCommandRef {
+  current: DesktopCommandBindings & { kb: KeyboardContextValue };
+}
 
-  const hasActiveSession = Boolean(
-    bindings.activeSession && !bindings.activeSession.isDraft,
-  );
-  const activeGitStatus = bindings.activeSession?.cwd
-    ? bindings.snapshot.gitStatusByCwd[
-        workspaceGitKey(
-          bindings.activeSession.hostId,
-          bindings.activeSession.cwd,
-        )
-      ]
-    : undefined;
-  const hasActiveGitSession = Boolean(
-    bindings.activeSession &&
-      (activeGitStatus
-        ? activeGitStatus.isGitRepo
-        : Boolean(bindings.activeSession.branch?.trim())),
-  );
-  const isActiveWorktreeSession = Boolean(
-    bindings.activeSession &&
-      !bindings.activeSession.isDraft &&
-      (bindings.activeSession.isWorktree || activeGitStatus?.isWorktree),
-  );
-  const hasThemeToggle = Boolean(bindings.onToggleTheme);
+export interface DesktopCommandFlags {
+  readonly hasActiveSession: boolean;
+  readonly hasActiveGitSession: boolean;
+  readonly isActiveWorktreeSession: boolean;
+  readonly hasThemeToggle: boolean;
+}
 
-  useEffect(() => {
-    const toggleInspector = (focusOnlyWhenOpen: boolean) => {
-      const s = ref.current;
-      if (!s.diffPanelOpen) {
-        s.setDiffPanelOpen(true);
-        requestAnimationFrame(() => s.kb.focusRegion("inspector"));
-      } else if (focusOnlyWhenOpen && s.kb.activeRegion !== "inspector") {
-        s.kb.focusRegion("inspector");
-      } else {
-        s.setDiffPanelOpen(false);
-        s.setInspectorFullWidth(false);
-        s.kb.focusRegion("stream");
-      }
-    };
-    const toggleTerminal = (focusOnlyWhenOpen: boolean) => {
-      const s = ref.current;
-      if (!s.terminalOpen) {
-        s.setTerminalOpen(true);
-        requestAnimationFrame(() => s.kb.focusRegion("terminal"));
-      } else if (focusOnlyWhenOpen && s.kb.activeRegion !== "terminal") {
-        s.kb.focusRegion("terminal");
-      } else {
-        s.setTerminalOpen(false);
-        s.kb.focusRegion("stream");
-      }
-    };
-    const focusComposer = () => {
-      const s = ref.current;
-      s.setPrimaryTab("sessions");
-      s.kb.focusRegion("composer");
-      if (s.composerTextareaRef.current) s.composerTextareaRef.current.focus();
-      else requestAnimationFrame(() => s.composerTextareaRef.current?.focus());
-    };
-    const stepZoom = (delta: number) => {
-      const s = ref.current;
-      const next = Math.min(
-        2,
-        Math.max(0.75, Math.round((s.snapshot.zoomFactor + delta) * 100) / 100),
-      );
-      void s.bridge.setZoomFactor(next);
-    };
-    const exportActiveMarkdown = () => {
-      const s = ref.current;
-      if (!s.activeSession) return;
-      const md = s.bridge.exportMarkdown(s.activeSession.id);
-      if (!md) return;
-      const url = URL.createObjectURL(
-        new Blob([md], { type: "text/markdown;charset=utf-8" }),
-      );
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${s.activeSession.id}.md`;
-      a.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    };
+export function createDesktopCommands(
+  ref: DesktopCommandRef,
+  flags: DesktopCommandFlags,
+): CommandDefinition[] {
+  const {
+    hasActiveSession,
+    hasActiveGitSession,
+    isActiveWorktreeSession,
+    hasThemeToggle,
+  } = flags;
+  const toggleInspector = (focusOnlyWhenOpen: boolean) => {
+    const s = ref.current;
+    if (!s.diffPanelOpen) {
+      s.setDiffPanelOpen(true);
+      requestAnimationFrame(() => s.kb.focusRegion("inspector"));
+    } else if (focusOnlyWhenOpen && s.kb.activeRegion !== "inspector") {
+      s.kb.focusRegion("inspector");
+    } else {
+      s.setDiffPanelOpen(false);
+      s.setInspectorFullWidth(false);
+      s.kb.focusRegion("stream");
+    }
+  };
+  const toggleTerminal = (focusOnlyWhenOpen: boolean) => {
+    const s = ref.current;
+    if (!s.terminalOpen) {
+      s.setTerminalOpen(true);
+      requestAnimationFrame(() => s.kb.focusRegion("terminal"));
+    } else if (focusOnlyWhenOpen && s.kb.activeRegion !== "terminal") {
+      s.kb.focusRegion("terminal");
+    } else {
+      s.setTerminalOpen(false);
+      s.kb.focusRegion("stream");
+    }
+  };
+  const focusComposer = () => {
+    const s = ref.current;
+    s.setPrimaryTab("sessions");
+    s.kb.focusRegion("composer");
+    if (s.composerTextareaRef.current) s.composerTextareaRef.current.focus();
+    else requestAnimationFrame(() => s.composerTextareaRef.current?.focus());
+  };
+  const stepZoom = (delta: number) => {
+    const s = ref.current;
+    const next = Math.min(
+      2,
+      Math.max(0.75, Math.round((s.snapshot.zoomFactor + delta) * 100) / 100),
+    );
+    void s.bridge.setZoomFactor(next);
+  };
+  const exportActiveMarkdown = () => {
+    const s = ref.current;
+    if (!s.activeSession) return;
+    const md = s.bridge.exportMarkdown(s.activeSession.id);
+    if (!md) return;
+    const url = URL.createObjectURL(
+      new Blob([md], { type: "text/markdown;charset=utf-8" }),
+    );
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${s.activeSession.id}.md`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
-    const cmds: CommandDefinition[] = [
+  return [
       {
         id: "app.command-palette",
         title: "打开命令面板",
@@ -543,7 +534,10 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
         keywords: ["effort", "reasoning", "thinking", "推理", "强度"],
         defaultBindings: ["mod+shift+e"],
         inputSafe: true,
-        when: () => !ref.current.activeSession?.archived,
+        when: () =>
+          Boolean(ref.current.activeSession) &&
+          !ref.current.activeSession?.archived &&
+          ref.current.activeSession?.origin !== "subagent",
         run: () =>
           cycleActiveEffort(
             ref.current.snapshot,
@@ -618,13 +612,91 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
       },
       {
         id: "chord.diff",
-        title: "切换 Diff / 文件面板",
-        chordLabel: "Diff / 文件",
+        title: "查看当前工作区 Diff",
+        chordLabel: "Diff",
         category: "审阅",
+        description: "在右侧审阅面板打开当前工作区代码改动",
+        keywords: ["diff", "changes", "review", "审阅", "改动", "差异"],
         defaultBindings: ["g d"],
-        paletteHidden: true,
         when: (ctx) => !ctx.hasOverlay,
-        run: () => toggleInspector(false),
+        run: () => {
+          const s = ref.current;
+          if (
+            s.diffPanelOpen &&
+            s.inspectorTab === "diff" &&
+            s.kb.activeRegion === "inspector"
+          ) {
+            s.setDiffPanelOpen(false);
+            s.setInspectorFullWidth(false);
+            s.kb.focusRegion("stream");
+            return;
+          }
+          s.setInspectorTab?.("diff");
+          s.setDiffPanelOpen(true);
+          requestAnimationFrame(() => s.kb.focusRegion("inspector"));
+        },
+      },
+      {
+        id: "chord.files",
+        title: "浏览当前工作区文件",
+        chordLabel: "文件",
+        category: "审阅",
+        description: "在右侧审阅面板打开当前工作区文件树",
+        keywords: [
+          "files",
+          "tree",
+          "explorer",
+          "browse",
+          "workspace",
+          "文件",
+          "目录",
+          "工作区",
+          "浏览",
+        ],
+        defaultBindings: ["g f"],
+        when: (ctx) => !ctx.hasOverlay,
+        run: () => {
+          const s = ref.current;
+          s.setInspectorTab?.("files");
+          s.setDiffPanelOpen(true);
+          requestAnimationFrame(() => s.kb.focusRegion("inspector"));
+        },
+      },
+      {
+        id: "chord.parent-session",
+        title: "返回父会话",
+        chordLabel: "父会话",
+        category: "导航",
+        description: "从当前子代理会话跳转回父会话",
+        keywords: [
+          "parent",
+          "subagent",
+          "back",
+          "up",
+          "父会话",
+          "子代理",
+          "返回",
+        ],
+        defaultBindings: ["g p"],
+        when: (ctx) =>
+          !ctx.hasOverlay &&
+          Boolean(
+            ref.current.activeSession?.origin === "subagent" &&
+              ref.current.activeSession?.parentSessionId,
+          ),
+        run: () => {
+          const s = ref.current;
+          const parentId =
+            s.activeSession?.origin === "subagent"
+              ? s.activeSession.parentSessionId
+              : undefined;
+          if (!parentId) return;
+          if (s.onSelectSession) s.onSelectSession(parentId);
+          else {
+            s.setPrimaryTab("sessions");
+            void s.bridge.selectSession(parentId);
+          }
+        },
       },
       {
         id: "chord.terminal",
@@ -730,13 +802,60 @@ export function useDesktopCommands(bindings: DesktopCommandBindings): void {
           s.kb.focusRegion(next);
         },
       },
-    ];
+  ];
+}
 
+export function useDesktopCommands(bindings: DesktopCommandBindings): void {
+  const kb = useKeyboard();
+  const ref = useRef<DesktopCommandBindings & { kb: KeyboardContextValue }>({
+    ...bindings,
+    kb,
+  });
+  ref.current = { ...bindings, kb };
+
+  const isSubagentSession = bindings.activeSession?.origin === "subagent";
+  const hasSubagentParent = Boolean(
+    isSubagentSession && bindings.activeSession?.parentSessionId,
+  );
+  const hasActiveSession = Boolean(
+    bindings.activeSession && !bindings.activeSession.isDraft,
+  );
+  const activeGitStatus = bindings.activeSession?.cwd
+    ? bindings.snapshot.gitStatusByCwd[
+        workspaceGitKey(
+          bindings.activeSession.hostId,
+          bindings.activeSession.cwd,
+        )
+      ]
+    : undefined;
+  const hasActiveGitSession = Boolean(
+    bindings.activeSession &&
+      !isSubagentSession &&
+      (activeGitStatus
+        ? activeGitStatus.isGitRepo
+        : Boolean(bindings.activeSession.branch?.trim())),
+  );
+  const isActiveWorktreeSession = Boolean(
+    bindings.activeSession &&
+      !bindings.activeSession.isDraft &&
+      !isSubagentSession &&
+      (bindings.activeSession.isWorktree || activeGitStatus?.isWorktree),
+  );
+  const hasThemeToggle = Boolean(bindings.onToggleTheme);
+
+  useEffect(() => {
+    const cmds = createDesktopCommands(ref, {
+      hasActiveSession,
+      hasActiveGitSession,
+      isActiveWorktreeSession,
+      hasThemeToggle,
+    });
     return kb.registerCommands(cmds);
   }, [
     hasActiveSession,
     hasActiveGitSession,
     isActiveWorktreeSession,
+    hasSubagentParent,
     hasThemeToggle,
     kb.registerCommands,
   ]);

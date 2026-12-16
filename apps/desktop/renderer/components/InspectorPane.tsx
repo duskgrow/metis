@@ -2,15 +2,139 @@ import {
   useEffect,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { FileDiff, FolderTree, Maximize2, Minimize2, X } from "lucide-react";
-import type { ComposerAttachment, InlineDiffComment } from "../bridge/types";
+import { useMetisBridge } from "../bridge/context";
+import type {
+  ComposerAttachment,
+  DesktopSnapshot,
+  InlineDiffComment,
+} from "../bridge/types";
 import { DiffView } from "./DiffView";
 import { FilesView, type FocusedFileTarget } from "./FilesView";
 
 export type { FocusedFileTarget };
 export type InspectorTab = "diff" | "files";
+
+const INSPECTOR_TABS: readonly InspectorTab[] = ["diff", "files"];
+
+export function stepInspectorTab(
+  current: InspectorTab,
+  direction: "prev" | "next",
+): InspectorTab {
+  const idx = INSPECTOR_TABS.indexOf(current);
+  if (idx < 0) return "diff";
+  const nextIdx =
+    direction === "next"
+      ? (idx + 1) % INSPECTOR_TABS.length
+      : (idx - 1 + INSPECTOR_TABS.length) % INSPECTOR_TABS.length;
+  return INSPECTOR_TABS[nextIdx] ?? "diff";
+}
+
+export function getWorkspaceDisplayLabel(
+  cwd?: string,
+  workspaceId?: string,
+): string {
+  const trimmedCwd = cwd?.trim();
+  if (trimmedCwd) {
+    const cleaned = trimmedCwd.replace(/[/\\]+$/, "");
+    if (!cleaned) return "/";
+    const idx = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
+    const base = idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
+    if (base) return base;
+  }
+  return workspaceId?.trim() || "";
+}
+
+export interface ResolvedInspectorWorkspaceContext {
+  readonly effectiveNodeId: string;
+  readonly effectiveWorkspaceId: string;
+  readonly effectiveCwd: string | undefined;
+  readonly effectiveHostName: string;
+  readonly isRemoteHost: boolean;
+  readonly workspaceLabel: string;
+  readonly headerIndicator: string;
+  readonly headerTooltip: string;
+}
+
+export function resolveInspectorWorkspaceContext(params: {
+  nodeId?: string;
+  workspaceId?: string;
+  sessionId?: string;
+  cwd?: string;
+  hostName?: string;
+  snapshot?: Pick<
+    DesktopSnapshot,
+    "activeWorkspace" | "draftSession" | "hosts" | "sessions"
+  > | null;
+}): ResolvedInspectorWorkspaceContext {
+  const { nodeId, workspaceId, sessionId, cwd, hostName = "", snapshot } =
+    params;
+  const trimmedSessionId = sessionId?.trim() || "";
+  const explicitCwd = cwd?.trim() || undefined;
+  const activeWs = snapshot?.activeWorkspace ?? null;
+  const activeWsCwd =
+    activeWs?.worktreePath?.trim() || activeWs?.cwd?.trim() || undefined;
+  const matchedSession = trimmedSessionId
+    ? snapshot?.sessions.find((s) => s.id === trimmedSessionId)
+    : undefined;
+  const effectiveCwd =
+    explicitCwd ||
+    matchedSession?.cwd?.trim() ||
+    activeWsCwd ||
+    undefined;
+  const preferActiveWorkspaceMeta =
+    !trimmedSessionId && !explicitCwd && Boolean(activeWs);
+  const effectiveNodeId =
+    (preferActiveWorkspaceMeta ? activeWs?.hostId?.trim() : undefined) ||
+    nodeId?.trim() ||
+    matchedSession?.hostId?.trim() ||
+    activeWs?.hostId?.trim() ||
+    snapshot?.hosts[0]?.id ||
+    "";
+  const effectiveWorkspaceId =
+    (preferActiveWorkspaceMeta ? activeWs?.project?.trim() : undefined) ||
+    workspaceId?.trim() ||
+    matchedSession?.project?.trim() ||
+    activeWs?.project?.trim() ||
+    "";
+  const effectiveHost = snapshot?.hosts.find((h) => h.id === effectiveNodeId);
+  const effectiveHostName = effectiveHost?.name || hostName;
+  const isRemoteHost = Boolean(effectiveHost && !effectiveHost.isLocal);
+  const workspaceLabel = getWorkspaceDisplayLabel(
+    effectiveCwd,
+    effectiveWorkspaceId,
+  );
+  const headerIndicator = isRemoteHost
+    ? workspaceLabel
+      ? `${effectiveHostName}/${workspaceLabel}`
+      : effectiveHostName
+    : workspaceLabel;
+  const headerTooltip = effectiveCwd
+    ? isRemoteHost && effectiveHostName
+      ? `${effectiveHostName} · ${effectiveCwd}`
+      : effectiveCwd
+    : headerIndicator;
+  return {
+    effectiveNodeId,
+    effectiveWorkspaceId,
+    effectiveCwd,
+    effectiveHostName,
+    isRemoteHost,
+    workspaceLabel,
+    headerIndicator,
+    headerTooltip,
+  };
+}
+
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return target.isContentEditable;
+}
 
 export interface FocusedDiffTarget {
   path: string;
@@ -76,11 +200,92 @@ export function InspectorPane({
   onAddAttachment,
   onClose,
 }: InspectorPaneProps) {
+  const { snapshot } = useMetisBridge();
+  const {
+    effectiveNodeId,
+    effectiveWorkspaceId,
+    effectiveCwd,
+    workspaceLabel,
+    headerIndicator,
+    headerTooltip,
+  } = resolveInspectorWorkspaceContext({
+    nodeId,
+    workspaceId,
+    sessionId,
+    cwd,
+    hostName,
+    snapshot,
+  });
+
   const [width, setWidth] = useState(440);
   const [dragging, setDragging] = useState(false);
   const [diffMounted, setDiffMounted] = useState(activeTab === "diff");
   const [filesMounted, setFilesMounted] = useState(activeTab === "files");
   const dragStartRef = useRef<{ x: number; width: number } | null>(null);
+  const diffTabRef = useRef<HTMLButtonElement | null>(null);
+  const filesTabRef = useRef<HTMLButtonElement | null>(null);
+
+  const selectAndFocusTab = (tab: InspectorTab) => {
+    onChangeTab(tab);
+    window.requestAnimationFrame(() => {
+      const btn = tab === "diff" ? diffTabRef.current : filesTabRef.current;
+      btn?.focus({ preventScroll: true });
+    });
+  };
+
+  const handleTabListKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "ArrowLeft" || e.key === "[") {
+      e.preventDefault();
+      e.stopPropagation();
+      selectAndFocusTab(stepInspectorTab(activeTab, "prev"));
+      return;
+    }
+    if (e.key === "ArrowRight" || e.key === "]") {
+      e.preventDefault();
+      e.stopPropagation();
+      selectAndFocusTab(stepInspectorTab(activeTab, "next"));
+      return;
+    }
+    if (e.key === "Home") {
+      e.preventDefault();
+      e.stopPropagation();
+      selectAndFocusTab("diff");
+      return;
+    }
+    if (e.key === "End") {
+      e.preventDefault();
+      e.stopPropagation();
+      selectAndFocusTab("files");
+    }
+  };
+
+  const handleAsideKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.ctrlKey || e.metaKey) return;
+    if (isEditableKeyboardTarget(e.target)) return;
+
+    if (e.key === "{" || (e.altKey && e.key === "[")) {
+      e.preventDefault();
+      e.stopPropagation();
+      onChangeTab(stepInspectorTab(activeTab, "prev"));
+      return;
+    }
+    if (e.key === "}" || (e.altKey && e.key === "]")) {
+      e.preventDefault();
+      e.stopPropagation();
+      onChangeTab(stepInspectorTab(activeTab, "next"));
+      return;
+    }
+    if (!e.altKey && !e.shiftKey && (e.key === "[" || e.key === "]")) {
+      e.preventDefault();
+      e.stopPropagation();
+      onChangeTab(
+        stepInspectorTab(activeTab, e.key === "[" ? "prev" : "next"),
+      );
+    }
+  };
 
   useEffect(() => {
     if (activeTab === "diff") setDiffMounted(true);
@@ -154,48 +359,61 @@ export function InspectorPane({
         style={asideStyle}
         aria-hidden={!visible || undefined}
         data-testid="inspector-pane"
+        data-focus-region="inspector"
+        tabIndex={-1}
+        onKeyDown={handleAsideKeyDown}
         aria-label="右侧 Diff 与文件审阅面板"
       >
         <header className="inspector-header">
-          <div
-            className="inspector-tabs"
-            role="tablist"
-            aria-label="审阅面板视图"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "diff"}
-              className={`inspector-tab ${activeTab === "diff" ? "active" : ""}`}
-              onClick={() => onChangeTab("diff")}
+          <div className="inspector-header-left">
+            <div
+              className="inspector-tabs"
+              role="tablist"
+              aria-label="审阅面板视图"
+              onKeyDown={handleTabListKeyDown}
             >
-              <FileDiff size={13} />
-              <span>Diff</span>
-              {inlineComments.length > 0 && (
-                <span className="inspector-badge tnum">
-                  {inlineComments.length}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "files"}
-              className={`inspector-tab ${activeTab === "files" ? "active" : ""}`}
-              onClick={() => onChangeTab("files")}
-            >
-              <FolderTree size={13} />
-              <span>Files</span>
-            </button>
+              <button
+                ref={diffTabRef}
+                type="button"
+                role="tab"
+                tabIndex={activeTab === "diff" ? 0 : -1}
+                aria-selected={activeTab === "diff"}
+                className={`inspector-tab ${activeTab === "diff" ? "active" : ""}`}
+                onClick={() => onChangeTab("diff")}
+              >
+                <FileDiff size={13} />
+                <span>Diff</span>
+                {inlineComments.length > 0 && (
+                  <span className="inspector-badge tnum">
+                    {inlineComments.length}
+                  </span>
+                )}
+              </button>
+              <button
+                ref={filesTabRef}
+                type="button"
+                role="tab"
+                tabIndex={activeTab === "files" ? 0 : -1}
+                aria-selected={activeTab === "files"}
+                className={`inspector-tab ${activeTab === "files" ? "active" : ""}`}
+                onClick={() => onChangeTab("files")}
+              >
+                <FolderTree size={13} />
+                <span>Files</span>
+              </button>
+            </div>
+            {headerIndicator && (
+              <span
+                className="inspector-workspace-tag mono"
+                title={headerTooltip}
+                data-testid="inspector-workspace-tag"
+              >
+                {headerIndicator}
+              </span>
+            )}
           </div>
 
           <div className="inspector-actions">
-            <span
-              className="inspector-host-tag mono"
-              title={`${hostName} / ${workspaceId}`}
-            >
-              {hostName}/{workspaceId}
-            </span>
             <button
               type="button"
               className={`inspector-fullwidth-btn ${fullWidth ? "active" : ""}`}
@@ -230,12 +448,13 @@ export function InspectorPane({
               }}
             >
               <DiffView
-                nodeId={nodeId}
-                workspaceId={workspaceId}
+                nodeId={effectiveNodeId}
+                workspaceId={effectiveWorkspaceId}
                 sessionId={sessionId}
-                cwd={cwd}
+                cwd={effectiveCwd}
                 isDraftSession={isDraftSession}
                 wide={isWide}
+                active={visible && activeTab === "diff"}
                 focusedFilePath={
                   focusedDiffTarget?.path ?? focusedFilePath ?? null
                 }
@@ -261,9 +480,11 @@ export function InspectorPane({
               }}
             >
               <FilesView
-                nodeId={nodeId}
-                workspaceId={workspaceId}
+                nodeId={effectiveNodeId}
+                workspaceId={effectiveWorkspaceId}
                 sessionId={sessionId}
+                cwd={effectiveCwd}
+                workspaceLabel={workspaceLabel}
                 isDraftSession={isDraftSession}
                 borrowedSessionId={borrowedSessionId}
                 wide={isWide}

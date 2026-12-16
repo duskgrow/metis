@@ -365,13 +365,27 @@ export interface SessionUpdateQueueRequest extends SessionScopedRequest {
   readonly itemId: string;
   readonly action: SessionQueueAction;
 }
+export interface SubagentSessionRef {
+  readonly parentSessionId: string;
+  readonly mode?: "one-shot" | "continuable" | "unknown";
+}
+export interface SessionFollowRequest extends SessionScopedRequest {
+  readonly subagent?: SubagentSessionRef;
+}
+export interface SessionStopRequest extends SessionScopedRequest {
+  readonly isSubagent?: boolean;
+}
 export interface ChatHistoryRequest extends SessionScopedRequest {
   readonly cursor?: string;
   readonly limit?: number;
+  readonly subagent?: SubagentSessionRef;
 }
 export interface ChatMessageRequest extends SessionScopedRequest {
   readonly text: string;
   readonly attachments?: readonly unknown[];
+  readonly isSubagent?: boolean;
+  readonly subagentMode?: "one-shot" | "continuable" | "unknown";
+  readonly clientTimeZone?: string;
 }
 export interface ApprovalResponseRequest extends SessionScopedRequest {
   readonly approvalId: string;
@@ -426,11 +440,17 @@ export interface WorkspaceDiffRequest extends NodeScopedRequest {
 }
 export interface WorkspaceFilesRequest extends NodeScopedRequest {
   readonly sessionId?: string;
+  readonly cwd?: string;
   readonly dir?: string;
 }
 export interface WorkspaceReadFileRequest extends NodeScopedRequest {
   readonly sessionId?: string;
+  readonly cwd?: string;
   readonly path: string;
+  readonly offset?: number;
+  readonly limit?: number;
+  readonly startLine?: number;
+  readonly endLine?: number;
 }
 export interface TerminalOpenRequest extends NodeScopedRequest {
   readonly sessionId?: string;
@@ -605,8 +625,8 @@ export interface MetisDesktopBridge {
     restore(req: SessionScopedRequest): RpcRes;
     pin(req: SessionPinRequest): RpcRes;
     fork(req: SessionForkRequest): RpcRes;
-    stop(req: SessionScopedRequest): RpcRes;
-    follow(req: SessionScopedRequest): RpcRes;
+    stop(req: SessionStopRequest): RpcRes;
+    follow(req: SessionFollowRequest): RpcRes;
     unfollow(req: SessionScopedRequest): RpcRes;
     reorder(req: SessionReorderRequest): RpcRes;
     updateQueue(req: SessionUpdateQueueRequest): RpcRes;
@@ -616,7 +636,7 @@ export interface MetisDesktopBridge {
     send(req: ChatMessageRequest): RpcRes;
     steer(req: ChatMessageRequest): RpcRes;
     queue(req: ChatMessageRequest): RpcRes;
-    abort(req: SessionScopedRequest): RpcRes;
+    abort(req: SessionStopRequest): RpcRes;
     exportMarkdown(req: SessionScopedRequest): RpcRes;
   };
   readonly attention: {

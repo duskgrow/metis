@@ -103,10 +103,18 @@
   gap: 8px;
   flex-shrink: 0;
 }
+.inspector-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
 .inspector-tabs {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  flex-shrink: 0;
 }
 .inspector-tab {
   height: 25px;
@@ -126,6 +134,21 @@
 .inspector-tab.active {
   background: var(--metis-bg-active);
   color: var(--metis-text-primary);
+}
+html[data-kb-nav="true"] .inspector-tab:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--metis-focus-ring);
+}
+.inspector-workspace-tag {
+  font-size: 11px;
+  color: var(--metis-text-muted);
+  padding-left: 8px;
+  border-left: 1px solid var(--metis-border-hairline);
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 .inspector-badge {
   min-width: 16px;
@@ -514,6 +537,15 @@
 .diff-file-btn.active {
   background: var(--metis-row-bg-active);
   color: var(--metis-text-primary);
+}
+html[data-kb-nav="true"] .diff-file-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--metis-focus-ring);
+}
+html[data-kb-nav="true"] .diff-file-btn.active:focus-visible {
+  box-shadow:
+    var(--metis-surface-highlight, inset 0 1px 0 oklch(1 0 0 / 0.06)),
+    inset 0 0 0 1.5px var(--metis-focus-ring);
 }
 .diff-file-name {
   display: inline-flex;
@@ -985,6 +1017,20 @@
 .files-node-btn.active {
   background: var(--metis-row-bg-active);
   color: var(--metis-text-primary);
+}
+html[data-kb-nav="true"] .files-node-btn.cursor,
+html[data-kb-nav="true"] .files-node-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--metis-focus-ring);
+  background: var(--metis-bg-hover);
+  color: var(--metis-text-primary);
+}
+html[data-kb-nav="true"] .files-node-btn.active.cursor,
+html[data-kb-nav="true"] .files-node-btn.active:focus-visible {
+  background: var(--metis-row-bg-active);
+  box-shadow:
+    var(--metis-surface-highlight, inset 0 1px 0 oklch(1 0 0 / 0.06)),
+    inset 0 0 0 1.5px var(--metis-focus-ring);
 }
 .files-viewer {
   flex: 1;

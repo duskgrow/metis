@@ -12,21 +12,30 @@ import {
   Archive,
   ArrowDown,
   ArrowLeft,
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
   CornerUpRight,
+  FileDiff,
+  Folder,
   FolderPlus,
+  FolderTree,
+  GitBranch,
   GitFork,
   HelpCircle,
+  Lock,
   Pencil,
   Plus,
   Quote,
   RefreshCw,
   RotateCcw,
+  Server,
   ShieldAlert,
+  Square,
+  Terminal,
   Trash2,
   WifiOff,
   X,
@@ -36,6 +45,7 @@ import { isAcpProvider, isAcpSessionId } from "../bridge/electron-acp";
 import { workspaceGitKey } from "../bridge/path-utils";
 import { findBorrowableSessionId } from "../bridge/snapshot-utils";
 import type {
+  ActiveWorkspaceContext,
   AuditReceipt,
   ComposerAttachment,
   DesktopSnapshot,
@@ -49,7 +59,8 @@ import type {
   WorkspaceFileNode,
 } from "../bridge/types";
 import type { DiffCommentPayload } from "../bridge/types-session";
-import { formatBinding } from "../keyboard/registry";
+import { useKeyboard } from "../keyboard/context";
+import { formatBinding, getCommandPrimaryBinding } from "../keyboard/registry";
 import {
   DeleteAcpSessionsModal,
   isAcpSession as isAcpArchivedSession,
@@ -82,8 +93,10 @@ export interface FocusedMessageTarget {
 interface ConversationPaneProps {
   snapshot: DesktopSnapshot;
   session: SessionItem | null;
+  activeWorkspace?: ActiveWorkspaceContext | null;
   sidebarOpen: boolean;
   onRenameSession: (id: string, title: string) => void;
+  onSelectSession?: (id: string) => void;
   onArchiveToggle: (id: string) => void;
   onRestoreSession?: (
     id: string,
@@ -120,6 +133,8 @@ interface ConversationPaneProps {
   onReconnectHost: (hostId: string) => void;
   onOpenDiffFile?: (path: string, turnSeq?: number) => void;
   onOpenDiff?: () => void;
+  onOpenFiles?: () => void;
+  onOpenTerminal?: () => void;
   onOpenSettings?: (tab?: SettingsTab) => void;
   diffPanelOpen?: boolean;
   workspaceHighlightNonce?: number;
@@ -576,8 +591,10 @@ function ReceiptCard({
 export function ConversationPane({
   snapshot,
   session,
+  activeWorkspace,
   sidebarOpen,
   onRenameSession,
+  onSelectSession,
   onArchiveToggle,
   onRestoreSession,
   openedFromArchive = false,
@@ -595,6 +612,8 @@ export function ConversationPane({
   onReconnectHost,
   onOpenDiffFile,
   onOpenDiff,
+  onOpenFiles,
+  onOpenTerminal,
   onOpenSettings,
   diffPanelOpen = false,
   workspaceHighlightNonce = 0,
@@ -615,6 +634,7 @@ export function ConversationPane({
   isRegionActive,
 }: ConversationPaneProps) {
   const { bridge } = useMetisBridge();
+  const kb = useKeyboard();
   const [densityOverride, setDensityOverride] = useState<ReadingDensity | null>(
     null,
   );
@@ -715,6 +735,11 @@ export function ConversationPane({
   const isArchivedAcp = Boolean(
     isArchived && session && isAcpArchivedSession(session),
   );
+  const isSubagent = session?.origin === "subagent";
+  const isSubagentContinuable = Boolean(
+    isSubagent && session?.subagentMode === "continuable",
+  );
+  const isSubagentReadOnly = Boolean(isSubagent && !isSubagentContinuable);
 
   useEffect(() => {
     setRestoreError(null);
@@ -736,7 +761,12 @@ export function ConversationPane({
       : session.id
     : undefined;
   const canQuoteToComposer = Boolean(
-    session && !hostOffline && !isArchived && !approval && !question,
+    session &&
+      !hostOffline &&
+      !isArchived &&
+      !isSubagentReadOnly &&
+      !approval &&
+      !question,
   );
   const sessionMessages = sessionId
     ? (snapshot.messagesBySession[sessionId] ?? [])
@@ -1047,13 +1077,16 @@ export function ConversationPane({
 
   useEffect(() => {
     if (!session) return;
-    if (!effectiveFilesSessionId) {
+    if (!effectiveFilesSessionId && !session.cwd) {
       setWorkspaceFiles([]);
       return;
     }
     let alive = true;
     void bridge
-      .getWorkspaceFiles(session.hostId, "", effectiveFilesSessionId)
+      .getWorkspaceFiles(session.hostId, "", effectiveFilesSessionId, {
+        hostId: session.hostId,
+        cwd: session.cwd,
+      })
       .then((nodes) => {
         if (alive) setWorkspaceFiles(flattenFiles(nodes));
       })
@@ -1063,9 +1096,185 @@ export function ConversationPane({
     return () => {
       alive = false;
     };
-  }, [bridge, session?.hostId, effectiveFilesSessionId]);
+  }, [bridge, session?.hostId, session?.cwd, effectiveFilesSessionId]);
 
   if (!session) {
+    const landingWs = activeWorkspace ?? snapshot.activeWorkspace ?? null;
+    if (landingWs) {
+      const wsCwd = (landingWs.worktreePath ?? landingWs.cwd).trim();
+      const wsHost =
+        snapshot.hosts.find((h) => h.id === landingWs.hostId) ?? null;
+      const wsHostOffline = Boolean(wsHost && wsHost.status !== "online");
+      const wsGit = wsCwd
+        ? snapshot.gitStatusByCwd[workspaceGitKey(landingWs.hostId, wsCwd)]
+        : undefined;
+      const wsBranch =
+        wsGit?.branch?.trim() ||
+        (wsGit?.detached && wsGit?.headSha
+          ? wsGit.headSha.slice(0, 7)
+          : "");
+      const wsIsWorktree = Boolean(
+        landingWs.worktreePath || wsGit?.isWorktree,
+      );
+      const filesShortcut =
+        getCommandPrimaryBinding(kb.commands, "chord.files", kb.isMac, "g f") ??
+        "g f";
+      const diffShortcut =
+        getCommandPrimaryBinding(kb.commands, "chord.diff", kb.isMac, "g d") ??
+        "g d";
+      const termShortcut =
+        getCommandPrimaryBinding(
+          kb.commands,
+          "chord.terminal",
+          kb.isMac,
+          "g t",
+        ) ?? "g t";
+      const startDraftInWorkspace = () => {
+        const draftGit: DraftGitConfig | undefined = landingWs.worktreePath
+          ? {
+              mode: "existing-worktree",
+              worktreePath: landingWs.worktreePath,
+              ...(wsBranch ? { worktreeBranch: wsBranch } : {}),
+            }
+          : undefined;
+        onCreateSession(landingWs.hostId, landingWs.project, draftGit);
+      };
+      return (
+        <section
+          className="main-pane"
+          data-testid="main-pane"
+          data-region-active={isRegionActive ? "true" : undefined}
+        >
+          <div
+            className="workspace-landing"
+            data-testid="workspace-landing"
+          >
+            <div className="workspace-landing-head">
+              <div className="workspace-landing-title-row">
+                <span
+                  className={`workspace-landing-icon ${wsIsWorktree ? "is-worktree" : ""}`}
+                  aria-hidden="true"
+                >
+                  {wsIsWorktree ? <GitFork size={16} /> : <Folder size={16} />}
+                </span>
+                <h1 className="workspace-landing-title">{landingWs.project}</h1>
+                {wsHost && !wsHost.isLocal && (
+                  <span
+                    className="workspace-landing-badge"
+                    title={`远程节点 · ${wsHost.name}`}
+                  >
+                    <Server size={11} aria-hidden="true" />
+                    <span>{wsHost.name}</span>
+                  </span>
+                )}
+                {wsBranch && (
+                  <span
+                    className="workspace-landing-badge mono"
+                    title={
+                      wsIsWorktree
+                        ? `Worktree 分支 · ${wsBranch}`
+                        : `当前分支 · ${wsBranch}`
+                    }
+                    data-testid="workspace-landing-branch"
+                  >
+                    <GitBranch size={11} aria-hidden="true" />
+                    <span>{wsBranch}</span>
+                    {(wsGit?.dirtyCount ?? 0) > 0 && (
+                      <span
+                        className="workspace-landing-dirty-dot"
+                        title={`未提交改动 ${wsGit?.dirtyCount} 处`}
+                      />
+                    )}
+                  </span>
+                )}
+              </div>
+              {wsCwd && (
+                <div
+                  className="workspace-landing-path mono"
+                  title={wsCwd}
+                  data-selectable="true"
+                  data-testid="workspace-landing-cwd"
+                >
+                  {wsCwd}
+                </div>
+              )}
+            </div>
+
+            <div className="workspace-landing-actions">
+              <button
+                type="button"
+                className="workspace-landing-action-btn"
+                onClick={() => onOpenFiles?.()}
+                disabled={!onOpenFiles}
+                title={`浏览工作区文件 (${filesShortcut})`}
+                data-testid="workspace-landing-files-btn"
+              >
+                <FolderTree size={14} aria-hidden="true" />
+                <span>浏览文件</span>
+                <kbd className="kbd mono">{filesShortcut}</kbd>
+              </button>
+              <button
+                type="button"
+                className="workspace-landing-action-btn"
+                onClick={() => onOpenDiff?.()}
+                disabled={!onOpenDiff}
+                title={`查看工作区 Diff (${diffShortcut})`}
+                data-testid="workspace-landing-diff-btn"
+              >
+                <FileDiff size={14} aria-hidden="true" />
+                <span>查看 Diff</span>
+                <kbd className="kbd mono">{diffShortcut}</kbd>
+              </button>
+              <button
+                type="button"
+                className="workspace-landing-action-btn"
+                onClick={() => onOpenTerminal?.()}
+                disabled={wsHostOffline || !onOpenTerminal}
+                title={
+                  wsHostOffline
+                    ? "节点已离线，无法打开终端"
+                    : `打开工作区终端 (${termShortcut})`
+                }
+                data-testid="workspace-landing-terminal-btn"
+              >
+                <Terminal size={14} aria-hidden="true" />
+                <span>打开终端</span>
+                <kbd className="kbd mono">{termShortcut}</kbd>
+              </button>
+            </div>
+
+            <div className="workspace-landing-start">
+              {wsHostOffline ? (
+                <button
+                  type="button"
+                  className="btn-secondary workspace-landing-cta"
+                  onClick={() => onReconnectHost(landingWs.hostId)}
+                >
+                  <RefreshCw size={13} aria-hidden="true" />
+                  <span>节点已离线 · 重试连接</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-primary workspace-landing-cta"
+                  onClick={startDraftInWorkspace}
+                  data-testid="workspace-landing-new-session"
+                >
+                  <Plus size={14} aria-hidden="true" />
+                  <span>新建会话</span>
+                </button>
+              )}
+              <div className="workspace-landing-hint">
+                {wsHostOffline
+                  ? "重连后即可在此工作区发起对话或使用终端"
+                  : "当前工作区暂无活跃会话 · 点击新建后进入草稿，发送首条消息再落盘"}
+              </div>
+            </div>
+          </div>
+        </section>
+      );
+    }
+
     const defaultHost =
         snapshot.hosts.find((h) => h.status === "online") ?? snapshot.hosts[0],
       defaultProj = defaultHost
@@ -1155,9 +1364,11 @@ export function ConversationPane({
     session.status === "question";
   const isAcpSession =
     isAcpSessionId(session.id) || isAcpProvider(session.provider);
+  const sessionError = snapshot.sessionErrorsBySession?.[session.id] ?? null;
   const canForkSession =
     !hostOffline &&
     !isArchived &&
+    !isSubagent &&
     !session.isDraft &&
     !isAcpSession &&
     !isSessionBusy;
@@ -1291,6 +1502,7 @@ export function ConversationPane({
         density={density}
         onChangeDensity={setDensityOverride}
         onRenameSession={onRenameSession}
+        onSelectSession={onSelectSession}
         onArchiveToggle={onArchiveToggle}
         onRestoreSession={(id) => void handleRestore(id)}
         isArchivedCwdMissing={isArchivedCwdMissing}
@@ -1476,52 +1688,106 @@ export function ConversationPane({
           }}
         >
           {messages.length === 0 ? (
-            <div
-              className="session-empty-canvas"
-              data-testid="session-empty-canvas"
-            >
-              <div className="session-empty-title">
-                {isArchived ? "此已归档会话暂无消息" : "开始对话"}
-              </div>
-              <div className="session-empty-sub">
-                {isArchived
-                  ? isArchivedCwdMissing
-                    ? "原目录或 Worktree 已清理，可在主仓新建会话继续"
-                    : "恢复会话后即可继续发送消息与协作"
-                  : "描述目标、粘贴日志或引用文件，让 Metis 协作推进"}
-              </div>
-              {!hostOffline && !isArchived && (
-                <div className="session-empty-prompts">
-                  {STARTER_PROMPTS.map((p) => (
+            sessionError ? (
+              <div
+                className="session-empty-canvas session-error-canvas"
+                role="alert"
+                data-testid="session-error-banner"
+              >
+                <div className="session-error-icon-wrap" aria-hidden="true">
+                  <AlertCircle size={18} />
+                </div>
+                <div className="session-empty-title">加载会话内容失败</div>
+                <div className="session-empty-sub session-error-detail">
+                  {sessionError}
+                </div>
+                <div className="session-error-actions">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => void bridge.selectSession(session.id)}
+                    data-testid="session-error-retry-btn"
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />
+                    <span>重试</span>
+                  </button>
+                  {isSubagent && session.parentSessionId && (
                     <button
-                      key={p}
                       type="button"
-                      className="session-prompt-chip"
-                      onClick={() =>
-                        setLocalDraft({ text: p, nonce: Date.now() })
-                      }
+                      className="btn-secondary"
+                      onClick={() => {
+                        const parentId = session.parentSessionId;
+                        if (!parentId) return;
+                        if (onSelectSession) onSelectSession(parentId);
+                        else void bridge.selectSession(parentId);
+                      }}
                     >
-                      {p}
+                      <ArrowLeft size={13} aria-hidden="true" />
+                      <span>返回父会话</span>
                     </button>
-                  ))}
+                  )}
                 </div>
-              )}
-              {!isArchived && (
-                <div className="session-empty-hints" aria-hidden="true">
-                  <span>
-                    <kbd className="kbd mono">/</kbd> 命令
-                  </span>
-                  <span className="session-empty-hint-sep">·</span>
-                  <span>
-                    <kbd className="kbd mono">@</kbd> 文件
-                  </span>
-                  <span className="session-empty-hint-sep">·</span>
-                  <span>
-                    <kbd className="kbd mono">?</kbd> 快捷键面板
-                  </span>
+              </div>
+            ) : (
+              <div
+                className="session-empty-canvas"
+                data-testid="session-empty-canvas"
+              >
+                <div className="session-empty-title">
+                  {isArchived
+                    ? "此已归档会话暂无消息"
+                    : isSubagent
+                      ? session.status === "running"
+                        ? "子代理正在执行任务…"
+                        : isSubagentContinuable
+                          ? "子代理对话"
+                          : "暂无子代理消息记录"
+                      : "开始对话"}
                 </div>
-              )}
-            </div>
+                <div className="session-empty-sub">
+                  {isArchived
+                    ? isArchivedCwdMissing
+                      ? "原目录或 Worktree 已清理，可在主仓新建会话继续"
+                      : "恢复会话后即可继续发送消息与协作"
+                    : isSubagent
+                      ? isSubagentContinuable
+                        ? "可继续向此子代理发送后续指令，或按 g p 返回父会话"
+                        : "此子代理为一次性任务，仅支持只读查看"
+                      : "描述目标、粘贴日志或引用文件，让 Metis 协作推进"}
+                </div>
+                {!hostOffline && !isArchived && !isSubagent && (
+                  <div className="session-empty-prompts">
+                    {STARTER_PROMPTS.map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        className="session-prompt-chip"
+                        onClick={() =>
+                          setLocalDraft({ text: p, nonce: Date.now() })
+                        }
+                      >
+                        {p}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {!isArchived && !isSubagent && (
+                  <div className="session-empty-hints" aria-hidden="true">
+                    <span>
+                      <kbd className="kbd mono">/</kbd> 命令
+                    </span>
+                    <span className="session-empty-hint-sep">·</span>
+                    <span>
+                      <kbd className="kbd mono">@</kbd> 文件
+                    </span>
+                    <span className="session-empty-hint-sep">·</span>
+                    <span>
+                      <kbd className="kbd mono">?</kbd> 快捷键面板
+                    </span>
+                  </div>
+                )}
+              </div>
+            )
           ) : (
             <div
               className="thread-column"
@@ -1702,6 +1968,37 @@ export function ConversationPane({
         )}
       </div>
       <div className="composer-dock-wrap">
+        {sessionError &&
+          messages.length > 0 &&
+          sessionError !== snapshot.lastError && (
+            <div className="composer-inner" style={{ marginBottom: 7 }}>
+              <div
+                className="composer-error-bar"
+                role="alert"
+                data-testid="session-inline-error-bar"
+              >
+                <span className="composer-inline">
+                  <AlertCircle
+                    size={13}
+                    style={{
+                      color: "var(--metis-status-danger)",
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span>{sessionError}</span>
+                </span>
+                <span className="composer-error-actions">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => void bridge.selectSession(session.id)}
+                  >
+                    重试
+                  </button>
+                </span>
+              </div>
+            </div>
+          )}
         {snapshot.lastError && (
           <div className="composer-inner" style={{ marginBottom: 7 }}>
             <div
@@ -1810,6 +2107,62 @@ export function ConversationPane({
               onRespondApproval={(id, d, n) => bridge.respondApproval(id, d, n)}
               onRespondQuestion={(id, a) => bridge.respondQuestion(id, a)}
             />
+          </div>
+        ) : isSubagentReadOnly ? (
+          <div className="composer-inner">
+            <div
+              className="subagent-readonly-bar"
+              role="region"
+              aria-label="子代理只读提示"
+              data-testid="subagent-readonly-bar"
+            >
+              <span className="subagent-readonly-copy">
+                {session.status === "running" ? (
+                  <Bot
+                    size={14}
+                    className="subagent-readonly-icon is-running"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <Lock
+                    size={14}
+                    className="subagent-readonly-icon"
+                    aria-hidden="true"
+                  />
+                )}
+                <span>此子代理为一次性任务，仅支持只读查看</span>
+              </span>
+              <span className="subagent-readonly-actions">
+                {session.status === "running" && (
+                  <button
+                    type="button"
+                    className="btn-danger subagent-stop-btn"
+                    onClick={() => onStopRun(session.id)}
+                    data-testid="subagent-stop-btn"
+                  >
+                    <Square size={11} aria-hidden="true" />
+                    <span>中断子代理</span>
+                  </button>
+                )}
+                {session.parentSessionId && (
+                  <button
+                    type="button"
+                    className="btn-primary subagent-parent-btn"
+                    onClick={() => {
+                      const parentId = session.parentSessionId;
+                      if (!parentId) return;
+                      if (onSelectSession) onSelectSession(parentId);
+                      else void bridge.selectSession(parentId);
+                    }}
+                    title="返回父会话 (g p)"
+                    data-testid="subagent-back-parent-btn"
+                  >
+                    <ArrowLeft size={12} aria-hidden="true" />
+                    <span>返回父会话</span>
+                  </button>
+                )}
+              </span>
+            </div>
           </div>
         ) : (
           <FloatingComposer

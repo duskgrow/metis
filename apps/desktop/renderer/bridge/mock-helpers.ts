@@ -450,6 +450,17 @@ export function createMockExtraActions(
         pruneWorktreeFromCache(state, hostId, [targetCwd]);
       }
 
+      if (
+        state.activeWorkspace &&
+        state.activeWorkspace.hostId === hostId &&
+        ((targetCwd &&
+          (sameWorkspacePath(state.activeWorkspace.cwd, targetCwd) ||
+            sameWorkspacePath(state.activeWorkspace.worktreePath, targetCwd))) ||
+          (targetProject && state.activeWorkspace.project === targetProject))
+      ) {
+        state.activeWorkspace = null;
+      }
+
       if (state.draftSession && matches(state.draftSession)) {
         const nextEntry = nextEntries[0];
         delete state.messagesBySession[state.draftSession.id];
@@ -461,6 +472,11 @@ export function createMockExtraActions(
             title: "新会话",
             updatedLabel: "草稿",
             draftGit: { mode: "local" },
+          };
+          state.activeWorkspace = {
+            hostId: host.id,
+            project: nextEntry.project,
+            cwd: nextEntry.cwd,
           };
           state.messagesBySession[nextDraftId] = [];
         } else {
@@ -1498,12 +1514,15 @@ export function createMockExtraActions(
       emit();
     },
     async getWorkspaceDiff(nodeId, workspaceId, opts) {
-      const sid = opts?.sessionId ?? state.activeSessionId;
+      const sid = opts?.sessionId ?? (state.activeSessionId || undefined);
+      const effectiveNodeId =
+        opts?.hostId || nodeId || state.activeWorkspace?.hostId || "local";
       const project =
         workspaceId ??
         state.sessions.find((s) => s.id === sid)?.project ??
+        state.activeWorkspace?.project ??
         "metis";
-      const allFiles = getMockWorkspaceDiff(nodeId, project).map(
+      const allFiles = getMockWorkspaceDiff(effectiveNodeId, project).map(
         (file, index) => ({
           ...file,
           fileIndex: index,
@@ -1531,19 +1550,25 @@ export function createMockExtraActions(
         files,
       };
     },
-    async getWorkspaceFiles(nodeId, dir, sessionId) {
-      const sid = sessionId ?? state.activeSessionId;
+    async getWorkspaceFiles(nodeId, dir, sessionId, opts) {
+      const sid = sessionId ?? (state.activeSessionId || undefined);
+      const effectiveNodeId =
+        opts?.hostId || nodeId || state.activeWorkspace?.hostId || "local";
       const project =
-        state.sessions.find((s) => s.id === sid)?.project ?? "metis";
+        state.sessions.find((s) => s.id === sid)?.project ??
+        state.activeWorkspace?.project ??
+        "metis";
       const trimmed =
         typeof dir === "string" ? dir.trim().replace(/^\/+|\/+$/g, "") : "";
       return getMockWorkspaceFiles(
-        nodeId,
+        effectiveNodeId,
         !trimmed || trimmed === "." ? project : trimmed,
       );
     },
-    async readWorkspaceFile(nodeId, path, _sessionId) {
-      return readMockWorkspaceFile(nodeId, path);
+    async readWorkspaceFile(nodeId, path, _sessionId, opts) {
+      const effectiveNodeId =
+        opts?.hostId || nodeId || state.activeWorkspace?.hostId || "local";
+      return readMockWorkspaceFile(effectiveNodeId, path);
     },
     async reconnectHost(hostId) {
       const host = state.hosts.find((h) => h.id === hostId);

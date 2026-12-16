@@ -209,6 +209,11 @@ export interface AcpPollerDeps {
   readonly api: ElectronDesktopApi;
   readonly state: DesktopSnapshot;
   readonly emit: () => void;
+  readonly onGitRefresh?: (
+    hostId: string,
+    cwd: string,
+    sessionId?: string,
+  ) => void;
 }
 
 export interface AcpSessionPoller {
@@ -321,7 +326,7 @@ function upsertToolCall(msg: MessageItem, rawTool: Rec): void {
 }
 
 export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
-  const { api, state, emit } = deps;
+  const { api, state, emit, onGitRefresh } = deps;
   const lastSeqBySession = new Map<string, number>();
   const timers = new Map<string, ReturnType<typeof setInterval>>();
   const pollGeneration = new Map<string, number>();
@@ -447,10 +452,14 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     if (kind === "state_update" && session) {
       const st = str(ev.state);
       if (st === "idle") {
-        if (!session.archived) session.status = "idle";
-        session.telemetry.backgroundJobs = 0;
         const list = state.messagesBySession[sessionId] ?? [];
         const last = list[list.length - 1];
+        const wasRunning =
+          session.status === "running" ||
+          session.status === "approval" ||
+          Boolean(last && last.role === "assistant" && last.streaming);
+        if (!session.archived) session.status = "idle";
+        session.telemetry.backgroundJobs = 0;
         if (last && last.role === "assistant" && last.streaming) {
           last.streaming = false;
           if (last.startedAt)
@@ -465,6 +474,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           state.lastError = str(ev.error.message)!;
         }
         stopPolling(sessionId);
+        if (wasRunning && session.hostId && session.cwd) {
+          onGitRefresh?.(session.hostId, session.cwd, sessionId);
+        }
       } else if (st === "running") {
         if (!session.archived) {
           session.status = "running";
@@ -606,6 +618,9 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         sess.telemetry.backgroundJobs = 0;
         stopPolling(sessionId);
         changed = true;
+        if (sess.hostId && sess.cwd) {
+          onGitRefresh?.(sess.hostId, sess.cwd, sessionId);
+        }
       }
     }
     if (changed) emit();

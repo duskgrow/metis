@@ -55,10 +55,12 @@ export function buildInitialLiveSnapshot(): DesktopSnapshot {
     mcpServersByNode: {},
     activeProvider: undefined,
     lastError: null,
+    sessionErrorsBySession: {},
     hosts: [],
     sessions: [],
     draftSession: null,
     activeSessionId: null,
+    activeWorkspace: null,
     messagesBySession: {},
     pendingApprovalsBySession: {},
     pendingQuestionsBySession: {},
@@ -313,6 +315,12 @@ function mergeNodeSessions(
       ? (s.archivedAtMs ?? prev.archivedAtMs)
       : undefined;
     const nextEngineLabel = s.engineLabel ?? prev.engineLabel;
+    const nextAgentAvailable =
+      s.agentAvailable !== undefined
+        ? s.agentAvailable
+        : prev.agentAvailable !== undefined && nextStatus !== "running"
+          ? prev.agentAvailable
+          : undefined;
     return {
       ...s,
       project: wt.project,
@@ -336,6 +344,9 @@ function mergeNodeSessions(
         : {}),
       ...(wt.cwdExists !== undefined ? { cwdExists: wt.cwdExists } : {}),
       ...(nextEngineLabel !== undefined ? { engineLabel: nextEngineLabel } : {}),
+      ...(nextAgentAvailable !== undefined
+        ? { agentAvailable: nextAgentAvailable }
+        : {}),
       ...(queuedCount !== undefined ? { queuedCount } : {}),
       provider: s.provider ?? prev.provider,
       model: s.model ?? prev.model,

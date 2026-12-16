@@ -1,8 +1,57 @@
 import type { MetisNodeHandle, MetisRemoteStream } from '@metis/dsh-adapter'
-import type { IpcResult, StreamEvent } from './ipc-contract.js'
+import type { IpcResult, StreamEvent, SubagentSessionRef } from './ipc-contract.js'
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
+
+export type SessionAddressPayload =
+  | { readonly kind: 'session'; readonly sessionId: string }
+  | {
+      readonly kind: 'subagent'
+      readonly parentSessionId: string
+      readonly childSessionId: string
+      readonly mode: 'one-shot' | 'continuable' | 'unknown'
+    }
+
+export function normalizeSubagentRef(raw: unknown): SubagentSessionRef | undefined {
+  if (!isRecord(raw)) return undefined
+  const parentSessionId =
+    typeof raw.parentSessionId === 'string' ? raw.parentSessionId.trim() : ''
+  if (!parentSessionId) return undefined
+  const mode =
+    raw.mode === 'one-shot' || raw.mode === 'continuable' || raw.mode === 'unknown'
+      ? raw.mode
+      : undefined
+  return mode !== undefined ? { parentSessionId, mode } : { parentSessionId }
+}
+
+export function buildSessionAddress(
+  sessionId: string,
+  subagent?: SubagentSessionRef,
+): SessionAddressPayload {
+  const parentSessionId = subagent?.parentSessionId?.trim()
+  if (parentSessionId) {
+    const mode =
+      subagent?.mode === 'one-shot' ||
+      subagent?.mode === 'continuable' ||
+      subagent?.mode === 'unknown'
+        ? subagent.mode
+        : 'unknown'
+    return {
+      kind: 'subagent',
+      parentSessionId,
+      childSessionId: sessionId,
+      mode,
+    }
+  }
+  return { kind: 'session', sessionId }
+}
+
+function extractStreamErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message.trim() || error.name || 'Session follow stream failed'
+  if (typeof error === 'string') return error.trim() || 'Session follow stream failed'
+  return String(error)
+}
 
 export async function readFirstStreamFrame<T = unknown>(
   stream: MetisRemoteStream<T, unknown>,
@@ -65,6 +114,12 @@ interface TerminalSpec {
   readonly rows?: number
 }
 
+interface FollowedSessionState {
+  readonly sessionId: string
+  readonly subagent?: SubagentSessionRef
+  readonly address: SessionAddressPayload
+}
+
 export class NodeStreamManager {
   private readonly nodeId: string
   private readonly emit: (event: StreamEvent) => void
@@ -75,7 +130,7 @@ export class NodeStreamManager {
   private readonly retainedTerminals = new Map<string, MetisRemoteStream<unknown, unknown>>()
   private readonly terminalSpecs = new Map<string, TerminalSpec>()
   private readonly retainedTerminalSpecs = new Map<string, TerminalSpec>()
-  private followedSessionId: string | undefined
+  private followedSession: FollowedSessionState | undefined
   private disposed = false
 
   constructor(nodeId: string, emit: (event: StreamEvent) => void, now: () => number) {
@@ -84,21 +139,36 @@ export class NodeStreamManager {
     this.now = now
   }
 
-  followSession(handle: MetisNodeHandle, sessionId: string): IpcResult<{ readonly following: true; readonly sessionId: string }> {
+  followSession(
+    handle: MetisNodeHandle,
+    sessionId: string,
+    subagent?: SubagentSessionRef,
+  ): IpcResult<{ readonly following: true; readonly sessionId: string }> {
     this.unfollowSession()
-    this.followedSessionId = sessionId
+    const normalizedSubagent = normalizeSubagentRef(subagent)
+    const address = buildSessionAddress(sessionId, normalizedSubagent)
+    const nextState: FollowedSessionState = {
+      sessionId,
+      ...(normalizedSubagent ? { subagent: normalizedSubagent } : {}),
+      address,
+    }
+    this.followedSession = nextState
     try {
-      this.openSessionFollowStreams(handle, sessionId)
+      this.openSessionFollowStreams(handle, nextState)
     } catch (error) {
-      this.followedSessionId = undefined
+      this.followedSession = undefined
       throw error
     }
     return { ok: true, data: { following: true, sessionId } }
   }
 
-  private openSessionFollowStreams(handle: MetisNodeHandle, sessionId: string): void {
+  private openSessionFollowStreams(handle: MetisNodeHandle, target: FollowedSessionState): void {
+    const { sessionId, address } = target
+    // Passive follow avoids eagerly acquiring DSH's cross-process session.lock on cold
+    // sessions just for viewing; write/interactive RPCs (prompt, selectModel, rename,
+    // updateQueue, terminal, userQuestions) activate the session on demand via resolveAgent().
     const stream = handle.openStream('session', 'follow', [
-      { address: { kind: 'session', sessionId }, activate: true, assistantStream: true },
+      { address, activate: false, assistantStream: true },
     ])
     this.sessionFollows.set(sessionId, stream)
     void this.pumpSessionFollow(sessionId, stream)
@@ -122,12 +192,12 @@ export class NodeStreamManager {
 
   unfollowSession(sessionId?: string): IpcResult<{ readonly unfollowed: true }> {
     if (sessionId === undefined) {
-      this.followedSessionId = undefined
+      this.followedSession = undefined
       this.disposeMapEntry(this.sessionFollows)
       this.disposeMapEntry(this.projectionFollows)
       return { ok: true, data: { unfollowed: true } }
     }
-    if (this.followedSessionId === sessionId) this.followedSessionId = undefined
+    if (this.followedSession?.sessionId === sessionId) this.followedSession = undefined
     this.disposeMapEntry(this.sessionFollows, sessionId)
     this.disposeMapEntry(this.projectionFollows, sessionId)
     return { ok: true, data: { unfollowed: true } }
@@ -138,9 +208,9 @@ export class NodeStreamManager {
     if (this.disposed) return
     this.disposeMapEntry(this.sessionFollows)
     this.disposeMapEntry(this.projectionFollows)
-    if (this.followedSessionId !== undefined) {
+    if (this.followedSession !== undefined) {
       try {
-        this.openSessionFollowStreams(handle, this.followedSessionId)
+        this.openSessionFollowStreams(handle, this.followedSession)
       } catch { /* retried on the next reconnect */ }
     }
     for (const [terminalId, entry] of [...this.terminals]) {
@@ -179,7 +249,26 @@ export class NodeStreamManager {
         if (this.disposed || this.sessionFollows.get(sessionId) !== stream) break
         this.forwardSessionFrame(sessionId, frame)
       }
-    } catch { /* closed or disposed */ } finally {
+    } catch (error) {
+      if (!this.disposed && this.sessionFollows.get(sessionId) === stream) {
+        const message = extractStreamErrorMessage(error)
+        const code =
+          isRecord(error) && typeof error.code === 'string' && error.code.trim().length > 0
+            ? error.code.trim()
+            : undefined
+        this.emit({
+          type: 'session.error',
+          nodeId: this.nodeId,
+          sessionId,
+          timestamp: this.now(),
+          payload: {
+            message,
+            ...(code ? { code } : {}),
+            source: 'session.follow',
+          },
+        })
+      }
+    } finally {
       if (this.sessionFollows.get(sessionId) === stream) this.sessionFollows.delete(sessionId)
     }
   }
@@ -346,7 +435,7 @@ export class NodeStreamManager {
 
   dispose(): void {
     this.disposed = true
-    this.followedSessionId = undefined
+    this.followedSession = undefined
     this.disposeMapEntry(this.sessionFollows)
     this.disposeMapEntry(this.projectionFollows)
     for (const [, entry] of this.terminals) { try { entry.stream.dispose() } catch { /* ignore */ } }

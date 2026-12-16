@@ -28,6 +28,7 @@ import { useMetisBridge } from "../bridge/context";
 import { isDraftSessionId } from "../bridge/snapshot-utils";
 import type {
   ComposerAttachment,
+  DesktopSnapshot,
   DiffFileEntry,
   InlineDiffComment,
   RendererBridge,
@@ -87,7 +88,8 @@ interface WorkspaceDiffResultShape {
   files: ExtendedDiffFileEntry[];
 }
 
-interface WorkspaceDiffQueryOpts {
+export interface WorkspaceDiffQueryOpts {
+  hostId?: string;
   sessionId?: string;
   cwd?: string;
   seq?: number;
@@ -105,6 +107,7 @@ export interface DiffViewProps {
   cwd?: string;
   isDraftSession?: boolean;
   wide?: boolean;
+  active?: boolean;
   focusedFilePath?: string | null;
   focusedLine?: number | null;
   focusedNonce?: number;
@@ -163,6 +166,155 @@ const MAX_LIST_W = 480;
 const MIN_VIEWER_W = 220;
 const KEYBOARD_NUDGE = 20;
 const FILTER_VISIBLE_THRESHOLD = 8;
+export const DIFF_BRACKET_CHORD_TIMEOUT_MS = 600;
+
+export interface ResolvedDiffWorkspaceContext {
+  readonly rawSessionId: string;
+  readonly isDraft: boolean;
+  readonly effectiveSessionId: string;
+  readonly effectiveNodeId: string;
+  readonly effectiveWorkspaceId: string;
+  readonly effectiveCwd: string | undefined;
+  readonly isSessionlessWorkspace: boolean;
+  readonly missingContext: boolean;
+  readonly hasSessionTarget: boolean;
+}
+
+export function resolveDiffWorkspaceContext(params: {
+  nodeId?: string;
+  workspaceId?: string;
+  sessionId?: string;
+  cwd?: string;
+  isDraftSession?: boolean;
+  snapshot?: Pick<
+    DesktopSnapshot,
+    "activeSessionId" | "activeWorkspace" | "draftSession" | "hosts" | "isLiveMode" | "sessions"
+  > | null;
+}): ResolvedDiffWorkspaceContext {
+  const { nodeId, workspaceId, sessionId, cwd, isDraftSession = false, snapshot } =
+    params;
+  const rawSessionId = (sessionId ?? snapshot?.activeSessionId ?? "").trim();
+  const isDraft = Boolean(isDraftSession || isDraftSessionId(rawSessionId));
+  const effectiveSessionId = isDraft ? "" : rawSessionId;
+  const matchedSession = rawSessionId
+    ? snapshot?.sessions.find((s) => s.id === rawSessionId)
+    : undefined;
+  const explicitCwd = cwd?.trim() || undefined;
+  const activeWs = snapshot?.activeWorkspace ?? null;
+  const activeWsCwd =
+    activeWs?.worktreePath?.trim() || activeWs?.cwd?.trim() || undefined;
+  const effectiveCwd =
+    explicitCwd ||
+    matchedSession?.cwd?.trim() ||
+    (isDraft ? snapshot?.draftSession?.cwd?.trim() : undefined) ||
+    activeWsCwd ||
+    undefined;
+  const preferActiveWorkspaceMeta =
+    !rawSessionId && !explicitCwd && Boolean(activeWs);
+  const effectiveNodeId =
+    (preferActiveWorkspaceMeta ? activeWs?.hostId?.trim() : undefined) ||
+    nodeId?.trim() ||
+    matchedSession?.hostId?.trim() ||
+    (isDraft ? snapshot?.draftSession?.hostId?.trim() : undefined) ||
+    activeWs?.hostId?.trim() ||
+    snapshot?.hosts[0]?.id ||
+    "";
+  const effectiveWorkspaceId =
+    (preferActiveWorkspaceMeta ? activeWs?.project?.trim() : undefined) ||
+    workspaceId?.trim() ||
+    matchedSession?.project?.trim() ||
+    activeWs?.project?.trim() ||
+    "";
+  const isSessionlessWorkspace =
+    !effectiveSessionId && !isDraft && Boolean(effectiveCwd);
+  const missingContext =
+    Boolean(snapshot?.isLiveMode) && !effectiveSessionId && !effectiveCwd;
+  const hasSessionTarget = Boolean(rawSessionId);
+  return {
+    rawSessionId,
+    isDraft,
+    effectiveSessionId,
+    effectiveNodeId,
+    effectiveWorkspaceId,
+    effectiveCwd,
+    isSessionlessWorkspace,
+    missingContext,
+    hasSessionTarget,
+  };
+}
+
+export function buildDiffQueryOpts(params: {
+  hostId?: string;
+  sessionId?: string;
+  cwd?: string;
+  mode: WorkspaceDiffScope;
+  turnSeq?: number | null;
+  summaryOnly?: boolean;
+  path?: string;
+  oldPath?: string;
+  fileIndex?: number;
+}): WorkspaceDiffQueryOpts {
+  const {
+    hostId,
+    sessionId,
+    cwd,
+    mode,
+    turnSeq,
+    summaryOnly,
+    path,
+    oldPath,
+    fileIndex,
+  } = params;
+  return {
+    ...(hostId ? { hostId } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(mode === "working-tree" && cwd ? { cwd } : {}),
+    mode,
+    ...(mode === "turn" && turnSeq != null ? { seq: turnSeq } : {}),
+    ...(summaryOnly ? { summaryOnly: true } : {}),
+    ...(path ? { path } : {}),
+    ...(oldPath ? { oldPath } : {}),
+    ...(fileIndex !== undefined ? { fileIndex } : {}),
+  };
+}
+
+export function stepDiffFilePath(
+  files: readonly { path: string }[],
+  currentPath: string | null,
+  direction: "next" | "prev",
+  opts?: { wrap?: boolean },
+): string | null {
+  if (files.length === 0) return null;
+  const wrap = opts?.wrap ?? true;
+  if (currentPath === null) {
+    return direction === "next"
+      ? (files[0]?.path ?? null)
+      : (files[files.length - 1]?.path ?? null);
+  }
+  const currentIdx = files.findIndex((f) => f.path === currentPath);
+  if (currentIdx < 0) {
+    return direction === "next"
+      ? (files[0]?.path ?? null)
+      : (files[files.length - 1]?.path ?? null);
+  }
+  if (direction === "next") {
+    const nextIdx = wrap
+      ? (currentIdx + 1) % files.length
+      : Math.min(files.length - 1, currentIdx + 1);
+    return files[nextIdx]?.path ?? null;
+  }
+  const prevIdx = wrap
+    ? (currentIdx - 1 + files.length) % files.length
+    : Math.max(0, currentIdx - 1);
+  return files[prevIdx]?.path ?? null;
+}
+
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return target.isContentEditable;
+}
 
 const MAX_SUMMARY_CACHE_ENTRIES = 32;
 const MAX_FILE_DETAIL_CACHE_ENTRIES = 160;
@@ -560,6 +712,7 @@ export function DiffView({
   cwd,
   isDraftSession = false,
   wide = false,
+  active = true,
   focusedFilePath,
   focusedLine,
   focusedNonce,
@@ -573,20 +726,36 @@ export function DiffView({
   onAddAttachment,
 }: DiffViewProps) {
   const { bridge, snapshot } = useMetisBridge();
-  const rawSessionId = sessionId ?? snapshot?.activeSessionId ?? "";
-  const isDraft = Boolean(isDraftSession || isDraftSessionId(rawSessionId));
-  const effectiveSessionId = isDraft ? "" : rawSessionId;
-  const effectiveCwd =
-    cwd ?? (isDraft ? snapshot?.draftSession?.cwd : undefined);
+  const {
+    isDraft,
+    effectiveSessionId,
+    effectiveNodeId,
+    effectiveWorkspaceId,
+    effectiveCwd,
+    missingContext,
+    hasSessionTarget,
+  } = resolveDiffWorkspaceContext({
+    nodeId,
+    workspaceId,
+    sessionId,
+    cwd,
+    isDraftSession,
+    snapshot,
+  });
+  const canQuoteToChat = Boolean(onAddAttachment && hasSessionTarget);
   const activeComments = (comments ??
     inlineComments ??
     []) as readonly ExtendedInlineDiffComment[];
   const turns = availableTurns ?? [];
   const latestTurnSeq = turns.length > 0 ? turns[turns.length - 1]!.seq : null;
+  const allowTurnMode = Boolean(effectiveSessionId) || turns.length > 0;
 
   const [mode, setMode] = useState<WorkspaceDiffScope>(
-    focusedTurnSeq != null ? "turn" : "working-tree",
+    focusedTurnSeq != null && allowTurnMode ? "turn" : "working-tree",
   );
+  const effectiveMode: WorkspaceDiffScope = !allowTurnMode
+    ? "working-tree"
+    : mode;
   const [selectedTurnSeq, setSelectedTurnSeq] = useState<number | null>(
     focusedTurnSeq ?? null,
   );
@@ -623,6 +792,7 @@ export function DiffView({
   const [gutterDrag, setGutterDrag] = useState<GutterDragState | null>(null);
   const [flashRowKey, setFlashRowKey] = useState<string | null>(null);
 
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const splitRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const viewerRef = useRef<HTMLDivElement | null>(null);
@@ -638,6 +808,10 @@ export function DiffView({
   const selectingTextRef = useRef(false);
   const composerRef = useRef<CommentComposerState | null>(null);
   const flashTimerRef = useRef<number | null>(null);
+  const pendingBracketRef = useRef<{
+    key: "[" | "]";
+    timer: number;
+  } | null>(null);
   const handledFocusKeyRef = useRef<string | null>(null);
   const selectedPathRef = useRef<string | null>(selectedPath);
   const manualRefreshSeqRef = useRef(0);
@@ -645,13 +819,23 @@ export function DiffView({
   composerRef.current = composer;
   selectedPathRef.current = selectedPath;
 
-  const sessionScopeKey = `${nodeId}::${workspaceId}::${effectiveSessionId || (effectiveCwd ? `cwd:${effectiveCwd}` : "")}`;
+  const clearPendingBracket = useCallback(() => {
+    if (pendingBracketRef.current !== null) {
+      window.clearTimeout(pendingBracketRef.current.timer);
+      pendingBracketRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearPendingBracket, [clearPendingBracket]);
+
+  const sessionScopeKey = `${effectiveNodeId}::${effectiveWorkspaceId}::${effectiveSessionId}::${effectiveCwd ?? ""}`;
   const prevScopeSessionRef = useRef<string>(sessionScopeKey);
 
-  // Reset transient selection/turn state when switching node/workspace/session
+  // Reset transient selection/turn state when switching node/workspace/session/cwd
   useEffect(() => {
     if (prevScopeSessionRef.current === sessionScopeKey) return;
     prevScopeSessionRef.current = sessionScopeKey;
+    clearPendingBracket();
     setPopover(null);
     setComposer(null);
     setDraftBody("");
@@ -662,17 +846,25 @@ export function DiffView({
     setDragging(false);
     dragStartRef.current = null;
     setListCollapsed(false);
+    setSummaryState(null);
+    setDetailState(null);
     setSummaryError(null);
     setFileDetailError(null);
     setSelectedPath(focusedFilePath ?? null);
-    if (focusedTurnSeq != null) {
+    if (focusedTurnSeq != null && allowTurnMode) {
       setMode("turn");
       setSelectedTurnSeq(focusedTurnSeq);
     } else {
       setMode("working-tree");
       setSelectedTurnSeq(null);
     }
-  }, [sessionScopeKey, focusedFilePath, focusedTurnSeq]);
+  }, [
+    sessionScopeKey,
+    focusedFilePath,
+    focusedTurnSeq,
+    allowTurnMode,
+    clearPendingBracket,
+  ]);
 
   // Automatically invalidate working-tree cache whenever latestTurnSeq advances
   useEffect(() => {
@@ -684,19 +876,19 @@ export function DiffView({
     if (latestTurnSeq != null && latestTurnSeq > prev) {
       lastSeenTurnSeqBySession.set(sessionScopeKey, latestTurnSeq);
       invalidateCacheForSummaryKey(`${sessionScopeKey}::working-tree::`);
-      if (mode === "working-tree") {
+      if (effectiveMode === "working-tree") {
         manualRefreshSeqRef.current += 1;
         setRefreshTick((n) => n + 1);
       }
     }
-  }, [sessionScopeKey, latestTurnSeq, mode]);
+  }, [sessionScopeKey, latestTurnSeq, effectiveMode]);
 
   // Switch automatically to turn mode when focusedTurnSeq is triggered
   useEffect(() => {
-    if (focusedTurnSeq == null) return;
+    if (focusedTurnSeq == null || !allowTurnMode) return;
     setMode("turn");
     setSelectedTurnSeq(focusedTurnSeq);
-  }, [focusedTurnSeq, focusedNonce]);
+  }, [focusedTurnSeq, focusedNonce, allowTurnMode]);
 
   // Sync focused file selection when deep-linking via focusedFilePath
   useEffect(() => {
@@ -706,7 +898,7 @@ export function DiffView({
   }, [focusedFilePath, focusedNonce]);
 
   const effectiveTurnSeq = useMemo(() => {
-    if (mode !== "turn") return null;
+    if (effectiveMode !== "turn") return null;
     if (
       selectedTurnSeq != null &&
       (turns.length === 0 ||
@@ -716,16 +908,17 @@ export function DiffView({
       return selectedTurnSeq;
     }
     return latestTurnSeq;
-  }, [mode, selectedTurnSeq, turns, focusedTurnSeq, latestTurnSeq]);
+  }, [effectiveMode, selectedTurnSeq, turns, focusedTurnSeq, latestTurnSeq]);
 
-  const summaryKey = `${sessionScopeKey}::${mode}::${effectiveTurnSeq ?? ""}`;
+  const summaryKey = `${sessionScopeKey}::${effectiveMode}::${effectiveTurnSeq ?? ""}`;
   const detailKey = selectedPath ? `${summaryKey}::${selectedPath}` : null;
 
   const pendingFocusedTurnSwitch =
+    allowTurnMode &&
     focusedTurnSeq != null &&
     focusedFilePath != null &&
     selectedPath === focusedFilePath &&
-    (mode !== "turn" || effectiveTurnSeq !== focusedTurnSeq);
+    (effectiveMode !== "turn" || effectiveTurnSeq !== focusedTurnSeq);
 
   // Instant 0ms cache lookup for summary
   const result = useMemo<WorkspaceDiffResultShape | null>(() => {
@@ -749,7 +942,14 @@ export function DiffView({
 
   // Summary-first fetching (with instant cache hydration)
   useEffect(() => {
-    if (isDraft && mode === "turn") {
+    if (missingContext) {
+      setSummaryState(null);
+      setLoadingSummary(false);
+      setSummaryError(null);
+      return;
+    }
+
+    if ((isDraft || !effectiveSessionId) && effectiveMode === "turn") {
       setSummaryState({
         key: summaryKey,
         result: { scope: "turn", files: [] },
@@ -777,17 +977,19 @@ export function DiffView({
     setSummaryError(null);
     setPopover(null);
 
-    void fetchWorkspaceDiff(bridge, nodeId, workspaceId, {
-      ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
-      ...(isDraft && mode === "working-tree" && effectiveCwd
-        ? { cwd: effectiveCwd }
-        : {}),
-      mode,
-      ...(mode === "turn" && effectiveTurnSeq != null
-        ? { seq: effectiveTurnSeq }
-        : {}),
-      summaryOnly: true,
-    })
+    void fetchWorkspaceDiff(
+      bridge,
+      effectiveNodeId,
+      effectiveWorkspaceId,
+      buildDiffQueryOpts({
+        hostId: effectiveNodeId,
+        sessionId: effectiveSessionId || undefined,
+        cwd: effectiveCwd,
+        mode: effectiveMode,
+        turnSeq: effectiveTurnSeq,
+        summaryOnly: true,
+      }),
+    )
       .then((res) => {
         if (!alive) return;
         lruSet(summaryCache, summaryKey, res, MAX_SUMMARY_CACHE_ENTRIES);
@@ -836,24 +1038,26 @@ export function DiffView({
     };
   }, [
     bridge,
-    nodeId,
-    workspaceId,
+    effectiveNodeId,
+    effectiveWorkspaceId,
     effectiveSessionId,
     effectiveCwd,
     isDraft,
-    mode,
+    effectiveMode,
     effectiveTurnSeq,
     summaryKey,
+    missingContext,
     refreshTick,
   ]);
 
   // On-demand single-file detail fetch (with instant cache hydration)
   useEffect(() => {
     if (
+      missingContext ||
       !selectedPath ||
       !detailKey ||
       pendingFocusedTurnSwitch ||
-      (isDraft && mode === "turn")
+      ((isDraft || !effectiveSessionId) && effectiveMode === "turn")
     ) {
       setLoadingFileDetail(false);
       setFileDetailError(null);
@@ -896,21 +1100,21 @@ export function DiffView({
     setLoadingFileDetail(true);
     setFileDetailError(null);
 
-    void fetchWorkspaceDiff(bridge, nodeId, workspaceId, {
-      ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
-      ...(isDraft && mode === "working-tree" && effectiveCwd
-        ? { cwd: effectiveCwd }
-        : {}),
-      mode,
-      ...(mode === "turn" && effectiveTurnSeq != null
-        ? { seq: effectiveTurnSeq }
-        : {}),
-      path: selectedPath,
-      ...(summaryEntry?.oldPath ? { oldPath: summaryEntry.oldPath } : {}),
-      ...(summaryEntry?.fileIndex !== undefined
-        ? { fileIndex: summaryEntry.fileIndex }
-        : {}),
-    })
+    void fetchWorkspaceDiff(
+      bridge,
+      effectiveNodeId,
+      effectiveWorkspaceId,
+      buildDiffQueryOpts({
+        hostId: effectiveNodeId,
+        sessionId: effectiveSessionId || undefined,
+        cwd: effectiveCwd,
+        mode: effectiveMode,
+        turnSeq: effectiveTurnSeq,
+        path: selectedPath,
+        oldPath: summaryEntry?.oldPath,
+        fileIndex: summaryEntry?.fileIndex,
+      }),
+    )
       .then((res) => {
         if (!alive) return;
         const matched =
@@ -974,14 +1178,18 @@ export function DiffView({
     };
   }, [
     bridge,
-    nodeId,
-    workspaceId,
+    effectiveNodeId,
+    effectiveWorkspaceId,
     effectiveSessionId,
-    mode,
+    effectiveCwd,
+    isDraft,
+    effectiveMode,
     effectiveTurnSeq,
+    summaryKey,
     selectedPath,
     detailKey,
     pendingFocusedTurnSwitch,
+    missingContext,
     refreshTick,
     fileRetryTick,
   ]);
@@ -1031,15 +1239,15 @@ export function DiffView({
 
   const diffMeta = useMemo(
     () => ({
-      scope: result?.scope ?? mode,
+      scope: result?.scope ?? effectiveMode,
       baseSha: result?.baseSha,
       turn:
         result?.turn ??
-        (mode === "turn"
+        (effectiveMode === "turn"
           ? turns.find((t) => t.seq === effectiveTurnSeq)?.turn
           : undefined),
     }),
-    [result, mode, turns, effectiveTurnSeq],
+    [result, effectiveMode, turns, effectiveTurnSeq],
   );
   const diffMetaRef = useRef(diffMeta);
   diffMetaRef.current = diffMeta;
@@ -1388,7 +1596,7 @@ export function DiffView({
 
   // Mod+. global quote-selection listener (safe when DiffView is hidden via CSS)
   useEffect(() => {
-    if (!onAddAttachment) return;
+    if (!canQuoteToChat || !onAddAttachment) return;
     const onQuoteSelection = (e: Event) => {
       if (e.defaultPrevented) return;
       const scrollEl = scrollRef.current;
@@ -1408,7 +1616,7 @@ export function DiffView({
     return () => {
       window.removeEventListener("metis:quote-selection", onQuoteSelection);
     };
-  }, [onAddAttachment]);
+  }, [canQuoteToChat, onAddAttachment]);
 
   const commitActiveCommentDraft = (refocusViewer: boolean): boolean => {
     if (!composer) return false;
@@ -1475,35 +1683,142 @@ export function DiffView({
     }
   };
 
-  // Layered Esc inside .diff-split (IME-safe, does not leak to KeyboardProvider)
-  const handleSplitKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+  const jumpToDiffFile = useCallback(
+    (targetPath: string, opts?: { focusButton?: boolean }) => {
+      setSelectedPath(targetPath);
+      window.requestAnimationFrame(() => {
+        const listEl = listRef.current;
+        if (listEl && listEl.isConnected) {
+          const buttons = listEl.querySelectorAll<HTMLButtonElement>(
+            "button[data-diff-list-path]",
+          );
+          for (const btn of buttons) {
+            if (btn.dataset.diffListPath === targetPath) {
+              btn.scrollIntoView({ block: "nearest", behavior: "smooth" });
+              if (opts?.focusButton) {
+                btn.focus({ preventScroll: true });
+              }
+              break;
+            }
+          }
+        }
+        if (!opts?.focusButton && scrollRef.current) {
+          scrollRef.current.scrollTop = 0;
+        }
+      });
+    },
+    [],
+  );
+
+  // Keyboard navigation inside .diff-shell:
+  // - ]f / [f: jump to next / previous changed file (600ms two-key sequence)
+  // - j / ArrowDown / k / ArrowUp when file list is focused: step changed files
+  // - Layered Esc (IME-safe, does not leak to KeyboardProvider)
+  const handleShellKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-    if (e.key !== "Escape") return;
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
-
-    if (composerRef.current !== null) {
-      e.preventDefault();
-      e.stopPropagation();
-      setComposer(null);
-      setDraftBody("");
-      viewerRef.current?.focus({ preventScroll: true });
+    if (e.metaKey || e.ctrlKey || e.altKey) {
+      clearPendingBracket();
       return;
     }
 
-    if (popover !== null || gutterDragRef.current !== null) {
-      e.preventDefault();
-      e.stopPropagation();
-      gutterDragRef.current = null;
-      setGutterDrag(null);
-      setPopover(null);
-      window.getSelection()?.removeAllRanges();
+    if (e.key === "Escape") {
+      clearPendingBracket();
+      if (composerRef.current !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        setComposer(null);
+        setDraftBody("");
+        viewerRef.current?.focus({ preventScroll: true });
+        return;
+      }
+
+      if (popover !== null || gutterDragRef.current !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        gutterDragRef.current = null;
+        setGutterDrag(null);
+        setPopover(null);
+        window.getSelection()?.removeAllRanges();
+        return;
+      }
+
+      if (selectedPath !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        closePreview();
+      }
       return;
     }
 
-    if (selectedPath !== null) {
+    if (isEditableKeyboardTarget(e.target)) {
+      clearPendingBracket();
+      return;
+    }
+    if (e.target instanceof Element && e.target.closest(".diff-resizer")) {
+      clearPendingBracket();
+      return;
+    }
+
+    const navigableFiles = filteredFiles.length > 0 ? filteredFiles : files;
+    const isListFocused =
+      (listRef.current !== null &&
+        e.target instanceof Node &&
+        listRef.current.contains(e.target)) ||
+      (selectedPath === null &&
+        (e.target === splitRef.current || e.target === shellRef.current));
+
+    if (pendingBracketRef.current !== null) {
+      const pending = pendingBracketRef.current.key;
+      clearPendingBracket();
+      if (e.key === "f" && !e.shiftKey && navigableFiles.length > 0) {
+        const nextPath = stepDiffFilePath(
+          navigableFiles,
+          selectedPath,
+          pending === "]" ? "next" : "prev",
+          { wrap: true },
+        );
+        if (nextPath) {
+          e.preventDefault();
+          e.stopPropagation();
+          jumpToDiffFile(nextPath, { focusButton: isListFocused });
+        }
+        return;
+      }
+    }
+
+    if ((e.key === "[" || e.key === "]") && !e.shiftKey && navigableFiles.length > 0) {
       e.preventDefault();
       e.stopPropagation();
-      closePreview();
+      const bracketKey = e.key;
+      const timer = window.setTimeout(() => {
+        pendingBracketRef.current = null;
+      }, DIFF_BRACKET_CHORD_TIMEOUT_MS);
+      pendingBracketRef.current = { key: bracketKey, timer };
+      return;
+    }
+
+    if (
+      isListFocused &&
+      !e.shiftKey &&
+      navigableFiles.length > 0 &&
+      (e.key === "j" ||
+        e.key === "ArrowDown" ||
+        e.key === "k" ||
+        e.key === "ArrowUp")
+    ) {
+      const direction =
+        e.key === "j" || e.key === "ArrowDown" ? "next" : "prev";
+      const targetPath = stepDiffFilePath(
+        navigableFiles,
+        selectedPath,
+        direction,
+        { wrap: false },
+      );
+      if (targetPath) {
+        e.preventDefault();
+        e.stopPropagation();
+        jumpToDiffFile(targetPath, { focusButton: true });
+      }
     }
   };
 
@@ -1605,13 +1920,14 @@ export function DiffView({
   };
 
   const switchToTurnMode = (seq?: number | null) => {
+    if (!allowTurnMode) return;
     const targetSeq =
       seq != null
         ? seq
         : selectedTurnSeq == null && latestTurnSeq != null
           ? latestTurnSeq
           : selectedTurnSeq;
-    if (mode !== "turn" || targetSeq !== selectedTurnSeq) {
+    if (effectiveMode !== "turn" || targetSeq !== selectedTurnSeq) {
       setListCollapsed(false);
       setSelectedPath(null);
       setFileFilter("");
@@ -1671,7 +1987,7 @@ export function DiffView({
   const popoverActions: SelectionPopoverAction[] = [];
   if (popover) {
     const snap = popover.snapshot;
-    if (onAddAttachment) {
+    if (canQuoteToChat && onAddAttachment) {
       popoverActions.push({
         id: "quote",
         label: `引用到对话 (${snap.lineLabel})`,
@@ -1712,8 +2028,10 @@ export function DiffView({
     turns.find((t) => t.seq === effectiveTurnSeq) ??
     turns[turns.length - 1] ??
     null;
-  const showScopeSwitcher = turns.length > 0 || mode === "turn";
-  const isSummaryPending = loadingSummary || (result === null && !summaryError);
+  const showScopeSwitcher =
+    allowTurnMode && (turns.length > 0 || effectiveMode === "turn");
+  const isSummaryPending =
+    !missingContext && (loadingSummary || (result === null && !summaryError));
   const isDetailResolved =
     detailKey !== null &&
     (activeFileDetail !== null ||
@@ -1938,6 +2256,23 @@ export function DiffView({
   };
 
   const renderBody = () => {
+    if (missingContext) {
+      return (
+        <div
+          className="empty-state diff-state-box"
+          data-testid="diff-no-workspace-state"
+        >
+          <span className="diff-state-icon" aria-hidden="true">
+            <FileDiff size={15} />
+          </span>
+          <span className="diff-state-title">未选择工作区</span>
+          <span className="diff-state-desc">
+            选择工作区或会话后可查看工作区未提交变更
+          </span>
+        </div>
+      );
+    }
+
     if (isSummaryPending && !result) {
       return <div className="empty-state diff-state-box">加载 Diff…</div>;
     }
@@ -1965,7 +2300,7 @@ export function DiffView({
       );
     }
 
-    if (mode === "turn" && result?.expired) {
+    if (effectiveMode === "turn" && result?.expired) {
       return (
         <div
           className="empty-state diff-state-box"
@@ -1989,7 +2324,7 @@ export function DiffView({
       );
     }
 
-    if (mode === "working-tree" && result?.isGitRepo === false) {
+    if (effectiveMode === "working-tree" && result?.isGitRepo === false) {
       return (
         <div
           className="empty-state diff-state-box"
@@ -2024,7 +2359,7 @@ export function DiffView({
           <span className="diff-state-icon" aria-hidden="true">
             <FileDiff size={15} />
           </span>
-          {mode === "working-tree" ? (
+          {effectiveMode === "working-tree" ? (
             <>
               <span className="diff-state-title">工作区干净</span>
               <span className="diff-state-desc">暂无未提交变更</span>
@@ -2082,12 +2417,13 @@ export function DiffView({
       : 0;
 
     return (
-      <div ref={splitRef} className={splitClass} onKeyDown={handleSplitKeyDown}>
+      <div ref={splitRef} className={splitClass}>
         <div
           ref={listRef}
           className="diff-file-list"
           style={listStyle}
           tabIndex={-1}
+          data-focus-primary={active && !isListHidden ? "true" : undefined}
           aria-label="变更文件列表"
         >
           {files.length > FILTER_VISIBLE_THRESHOLD && (
@@ -2312,7 +2648,13 @@ export function DiffView({
   };
 
   return (
-    <div className="diff-shell" data-testid="diff-view">
+    <div
+      ref={shellRef}
+      className="diff-shell"
+      data-testid="diff-view"
+      tabIndex={-1}
+      onKeyDown={handleShellKeyDown}
+    >
       <div className="diff-toolbar">
         <div className="diff-summary-meta">
           {showScopeSwitcher && (
@@ -2323,7 +2665,7 @@ export function DiffView({
             >
               <button
                 type="button"
-                className={`diff-scope-btn ${mode === "working-tree" ? "active" : ""}`}
+                className={`diff-scope-btn ${effectiveMode === "working-tree" ? "active" : ""}`}
                 onClick={switchToWorkingTreeMode}
                 title={
                   result?.baseSha
@@ -2334,7 +2676,7 @@ export function DiffView({
               >
                 <span>工作区</span>
               </button>
-              {turns.length > 1 && mode === "turn" ? (
+              {turns.length > 1 && effectiveMode === "turn" ? (
                 <select
                   className="diff-turn-select mono"
                   aria-label="选择回合"
@@ -2354,7 +2696,7 @@ export function DiffView({
               ) : (
                 <button
                   type="button"
-                  className={`diff-scope-btn ${mode === "turn" ? "active" : ""}`}
+                  className={`diff-scope-btn ${effectiveMode === "turn" ? "active" : ""}`}
                   onClick={() => switchToTurnMode()}
                   data-testid="diff-scope-turn"
                 >
@@ -2382,7 +2724,7 @@ export function DiffView({
             </>
           )}
 
-          {mode === "working-tree" && result?.baseSha && (
+          {effectiveMode === "working-tree" && result?.baseSha && (
             <span
               className="diff-base-sha mono"
               title={`基于提交 ${result.baseSha}`}
@@ -2406,7 +2748,7 @@ export function DiffView({
             type="button"
             className="icon-btn icon-btn-sm diff-refresh-btn"
             onClick={handleManualRefresh}
-            disabled={isRefreshing}
+            disabled={isRefreshing || missingContext}
             title="刷新 Diff"
             aria-label="刷新 Diff"
             data-testid="diff-refresh-btn"
