@@ -1,0 +1,709 @@
+import { readdir, readFile, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { AcpToolCallSnapshot, NormalizedSessionEvent } from './types.ts'
+
+export interface AgySubagentSnapshot {
+  readonly childDriverSessionId: string
+  readonly parentDriverSessionId: string
+  readonly title: string
+  readonly role?: string
+  readonly typeName?: string
+  readonly state: 'running' | 'idle' | 'error'
+  readonly rawState?: string
+  readonly stopReason?: string
+  readonly spawnStepIndex?: number
+  readonly cwd?: string
+  readonly createdAtMs?: number
+  readonly updatedAtMs?: number
+  readonly lastTurnCompleted?: boolean
+  readonly errorMessage?: string
+  readonly replyPreview?: string
+}
+
+export interface DiscoverAgySubagentsOptions {
+  readonly brainDir?: string
+  readonly parentState?: 'running' | 'idle' | 'error' | string
+  readonly now?: () => number
+  readonly idleStaleThresholdMs?: number
+}
+
+export interface ReadAgySubagentTranscriptOptions {
+  readonly brainDir?: string
+  readonly parentDriverSessionId?: string
+  readonly sessionId?: string
+}
+
+type Rec = Record<string, unknown>
+
+const DEFAULT_IDLE_STALE_THRESHOLD_MS = 10_000
+const REPLY_PREVIEW_MAX_CHARS = 240
+
+const isRec = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v)
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
+const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+
+export function getDefaultAgyBrainDir(): string {
+  return join(homedir(), '.gemini', 'antigravity-cli', 'brain')
+}
+
+function parseIsoMs(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? ms : undefined
+}
+
+function workspaceUriToPath(uri: string): string | undefined {
+  const trimmed = uri.trim()
+  if (!trimmed) return undefined
+  if (trimmed.startsWith('file://')) {
+    try {
+      return fileURLToPath(trimmed)
+    } catch {
+      return trimmed.replace(/^file:\/\//i, '')
+    }
+  }
+  return trimmed
+}
+
+function truncatePreview(text: string): string {
+  const compact = text.replace(/\s+/g, ' ').trim()
+  if (compact.length <= REPLY_PREVIEW_MAX_CHARS) return compact
+  return `${compact.slice(0, REPLY_PREVIEW_MAX_CHARS - 1)}…`
+}
+
+interface ParsedInboxMessage {
+  readonly id?: string
+  readonly sender?: string
+  readonly recipient?: string
+  readonly content: string
+  readonly timestampMs?: number
+  readonly sourceConversationId?: string
+  readonly toolName?: string
+}
+
+async function readParentInboxMessages(
+  brainDir: string,
+  parentDriverSessionId: string,
+): Promise<ParsedInboxMessage[]> {
+  const messagesDir = join(brainDir, parentDriverSessionId, '.system_generated', 'messages')
+  let entries: string[]
+  try {
+    entries = await readdir(messagesDir)
+  } catch {
+    return []
+  }
+
+  const out: ParsedInboxMessage[] = []
+  for (const name of entries) {
+    if (!name.endsWith('.json')) continue
+    try {
+      const raw = await readFile(join(messagesDir, name), 'utf8')
+      const parsed: unknown = JSON.parse(raw)
+      if (!isRec(parsed)) continue
+      const sender = str(parsed.sender)
+      const content = typeof parsed.content === 'string' ? parsed.content : undefined
+      if (!sender && content === undefined) continue
+      const sourceMeta = isRec(parsed.sourceMetadata) ? parsed.sourceMetadata : undefined
+      const sourceTool = sourceMeta && isRec(sourceMeta.tool) ? sourceMeta.tool : undefined
+      const sourceToolCall = sourceTool && isRec(sourceTool.toolCall) ? sourceTool.toolCall : undefined
+      const sourceConversationId =
+        (sourceMeta ? str(sourceMeta.conversationId) : undefined) ??
+        (sourceTool ? str(sourceTool.conversationId) : undefined)
+      out.push({
+        ...(str(parsed.id) ? { id: str(parsed.id) } : {}),
+        ...(sender ? { sender } : {}),
+        ...(str(parsed.recipient) ? { recipient: str(parsed.recipient) } : {}),
+        content: content ?? '',
+        ...(parseIsoMs(parsed.timestamp) !== undefined ? { timestampMs: parseIsoMs(parsed.timestamp) } : {}),
+        ...(sourceConversationId ? { sourceConversationId } : {}),
+        ...(sourceToolCall && str(sourceToolCall.name) ? { toolName: str(sourceToolCall.name) } : {}),
+      })
+    } catch {
+      // Ignore malformed JSON or non-message metadata files (e.g. read-state maps).
+    }
+  }
+
+  out.sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0))
+  return out
+}
+
+interface TranscriptSummary {
+  readonly exists: boolean
+  readonly mtimeMs?: number
+  readonly firstCreatedAtMs?: number
+  readonly lastCreatedAtMs?: number
+  readonly lastType?: string
+  readonly lastStatus?: string
+  readonly lastHasContent: boolean
+  readonly lastHasToolCalls: boolean
+  readonly lastError?: string
+  readonly completedTurn: boolean
+  readonly terminalError?: string
+}
+
+async function resolveTranscriptPath(brainDir: string, childDriverSessionId: string): Promise<string | undefined> {
+  const logsDir = join(brainDir, childDriverSessionId, '.system_generated', 'logs')
+  for (const filename of ['transcript_full.jsonl', 'transcript.jsonl']) {
+    const candidate = join(logsDir, filename)
+    try {
+      const info = await stat(candidate)
+      if (info.isFile()) return candidate
+    } catch {
+      // Try fallback transcript file.
+    }
+  }
+  return undefined
+}
+
+async function inspectTranscriptSummary(
+  brainDir: string,
+  childDriverSessionId: string,
+): Promise<TranscriptSummary> {
+  const transcriptPath = await resolveTranscriptPath(brainDir, childDriverSessionId)
+  if (!transcriptPath) {
+    return {
+      exists: false,
+      lastHasContent: false,
+      lastHasToolCalls: false,
+      completedTurn: false,
+    }
+  }
+
+  let mtimeMs: number | undefined
+  let rawText: string
+  try {
+    const [info, content] = await Promise.all([stat(transcriptPath), readFile(transcriptPath, 'utf8')])
+    mtimeMs = info.mtimeMs
+    rawText = content
+  } catch {
+    return {
+      exists: false,
+      lastHasContent: false,
+      lastHasToolCalls: false,
+      completedTurn: false,
+    }
+  }
+
+  let firstCreatedAtMs: number | undefined
+  let lastCreatedAtMs: number | undefined
+  let lastEntry: Rec | undefined
+  let sentMessageToParent = false
+
+  for (const line of rawText.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      // Ignore partial/corrupt trailing JSONL lines while agy is writing.
+      continue
+    }
+    if (!isRec(parsed)) continue
+    const ts = parseIsoMs(parsed.created_at)
+    if (ts !== undefined) {
+      if (firstCreatedAtMs === undefined) firstCreatedAtMs = ts
+      lastCreatedAtMs = ts
+    }
+    if (Array.isArray(parsed.tool_calls)) {
+      for (const tc of parsed.tool_calls) {
+        if (isRec(tc) && str(tc.name) === 'send_message') {
+          sentMessageToParent = true
+        }
+      }
+    }
+    lastEntry = parsed
+  }
+
+  if (!lastEntry) {
+    return {
+      exists: true,
+      ...(mtimeMs !== undefined ? { mtimeMs } : {}),
+      lastHasContent: false,
+      lastHasToolCalls: false,
+      completedTurn: false,
+    }
+  }
+
+  const lastType = str(lastEntry.type)?.toUpperCase()
+  const lastStatus = str(lastEntry.status)?.toUpperCase()
+  const lastHasContent = typeof lastEntry.content === 'string' && lastEntry.content.trim().length > 0
+  const lastHasToolCalls = Array.isArray(lastEntry.tool_calls) && lastEntry.tool_calls.length > 0
+  const lastError = str(lastEntry.error)
+
+  const isTerminalError =
+    lastType === 'ERROR_MESSAGE' ||
+    (lastType === 'PLANNER_RESPONSE' && (lastStatus === 'ERROR' || lastStatus === 'FAILED')) ||
+    (lastStatus === 'FAILED' && Boolean(lastError))
+
+  const isTerminalDone =
+    !isTerminalError &&
+    ((lastType === 'PLANNER_RESPONSE' &&
+      (lastStatus === 'DONE' || lastStatus === 'COMPLETED') &&
+      !lastHasToolCalls) ||
+      (sentMessageToParent && lastType === 'GENERIC' && (lastStatus === 'DONE' || lastStatus === 'COMPLETED')) ||
+      (lastType === 'DONE' || lastType === 'COMPLETED'))
+
+  return {
+    exists: true,
+    ...(mtimeMs !== undefined ? { mtimeMs } : {}),
+    ...(firstCreatedAtMs !== undefined ? { firstCreatedAtMs } : {}),
+    ...(lastCreatedAtMs !== undefined ? { lastCreatedAtMs } : {}),
+    ...(lastType ? { lastType } : {}),
+    ...(lastStatus ? { lastStatus } : {}),
+    lastHasContent,
+    lastHasToolCalls,
+    ...(lastError ? { lastError } : {}),
+    completedTurn: isTerminalDone,
+    ...(isTerminalError ? { terminalError: lastError ?? 'Subagent execution failed' } : {}),
+  }
+}
+
+function isErrorSystemNotice(text: string): boolean {
+  return /\b(error|failed|failure|crashed|exception|aborted|timed?\s*out|terminated\s+with\s+error)\b/i.test(text)
+}
+
+function isIdleSystemNotice(text: string): boolean {
+  return /\b(completed|finished|done|idle|exited|stopped|killed|cancelled|canceled)\b/i.test(text)
+}
+
+/**
+ * Discover Antigravity (`agy`) subagents spawned by a parent session from the
+ * local brain directory and derive accurate running / idle / error states even
+ * when `agy` leaves `subagents/<child>.json` permanently at `SUBAGENT_STATE_ALIVE`.
+ */
+export async function discoverAgySubagents(
+  parentDriverSessionId: string,
+  opts: DiscoverAgySubagentsOptions = {},
+): Promise<AgySubagentSnapshot[]> {
+  const parentId = parentDriverSessionId.trim()
+  if (!parentId) return []
+
+  const brainDir = opts.brainDir ?? getDefaultAgyBrainDir()
+  const now = opts.now ?? (() => Date.now())
+  const staleThresholdMs = opts.idleStaleThresholdMs ?? DEFAULT_IDLE_STALE_THRESHOLD_MS
+
+  const subagentsDir = join(brainDir, parentId, '.system_generated', 'subagents')
+  let files: string[]
+  try {
+    files = await readdir(subagentsDir)
+  } catch {
+    return []
+  }
+
+  const jsonFiles = files.filter((f) => f.endsWith('.json'))
+  if (jsonFiles.length === 0) return []
+
+  const inboxMessages = await readParentInboxMessages(brainDir, parentId)
+
+  const snapshots: AgySubagentSnapshot[] = []
+  for (const filename of jsonFiles) {
+    const filePath = join(subagentsDir, filename)
+    let rawObj: unknown
+    let fileStatMtimeMs: number | undefined
+    let fileStatBirthtimeMs: number | undefined
+    try {
+      const [rawText, info] = await Promise.all([readFile(filePath, 'utf8'), stat(filePath)])
+      rawObj = JSON.parse(rawText)
+      fileStatMtimeMs = info.mtimeMs
+      fileStatBirthtimeMs = info.birthtimeMs || info.ctimeMs || info.mtimeMs
+    } catch {
+      continue
+    }
+    if (!isRec(rawObj)) continue
+
+    const childDriverSessionId = str(rawObj.conversationId) ?? filename.replace(/\.json$/, '')
+    if (!childDriverSessionId) continue
+
+    const descriptor = isRec(rawObj.subagentDescriptor) ? rawObj.subagentDescriptor : undefined
+    const role = descriptor ? str(descriptor.role) : undefined
+    const typeName = descriptor ? str(descriptor.typeName) : undefined
+    const title = role ?? typeName ?? 'Subagent'
+    const rawState = str(rawObj.state)
+    const spawnStepIndex = num(rawObj.spawnStepIndex)
+
+    let cwd: string | undefined
+    if (Array.isArray(rawObj.workspaceUris)) {
+      for (const uri of rawObj.workspaceUris) {
+        if (typeof uri === 'string') {
+          cwd = workspaceUriToPath(uri)
+          if (cwd) break
+        }
+      }
+    }
+
+    const childReplies = inboxMessages.filter((m) => m.sender === childDriverSessionId)
+    const latestReply = childReplies.length > 0 ? childReplies[childReplies.length - 1] : undefined
+    const systemNotices = inboxMessages.filter(
+      (m) =>
+        m.sender === 'system' &&
+        (m.sourceConversationId === childDriverSessionId || m.content.includes(childDriverSessionId)),
+    )
+    const latestSystemNotice = systemNotices.length > 0 ? systemNotices[systemNotices.length - 1] : undefined
+
+    const transcript = await inspectTranscriptSummary(brainDir, childDriverSessionId)
+
+    const createdAtMs =
+      parseIsoMs(rawObj.createdAt) ??
+      transcript.firstCreatedAtMs ??
+      fileStatBirthtimeMs
+    const updatedAtCandidates = [
+      parseIsoMs(rawObj.updatedAt),
+      transcript.lastCreatedAtMs,
+      transcript.mtimeMs,
+      latestReply?.timestampMs,
+      latestSystemNotice?.timestampMs,
+      fileStatMtimeMs,
+    ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    const updatedAtMs = updatedAtCandidates.length > 0 ? Math.max(...updatedAtCandidates) : undefined
+
+    const upperRawState = rawState?.toUpperCase()
+    const hasNewerActiveTranscriptAfterReply =
+      latestReply?.timestampMs !== undefined &&
+      transcript.lastCreatedAtMs !== undefined &&
+      transcript.lastCreatedAtMs > latestReply.timestampMs &&
+      !transcript.completedTurn &&
+      !transcript.terminalError
+
+    let state: 'running' | 'idle' | 'error' = 'running'
+    let stopReason: string | undefined
+    let lastTurnCompleted: boolean | undefined
+    let errorMessage: string | undefined
+
+    if (upperRawState === 'SUBAGENT_STATE_KILLED' || upperRawState === 'SUBAGENT_STATE_CANCELLED') {
+      state = 'idle'
+      stopReason = 'cancelled'
+    } else if (upperRawState === 'SUBAGENT_STATE_ERROR' || upperRawState === 'SUBAGENT_STATE_FAILED') {
+      state = 'error'
+      errorMessage = transcript.terminalError ?? latestSystemNotice?.content.trim() ?? 'Subagent failed'
+    } else if (latestSystemNotice && isErrorSystemNotice(latestSystemNotice.content)) {
+      state = 'error'
+      errorMessage = truncatePreview(latestSystemNotice.content)
+    } else if (transcript.terminalError) {
+      state = 'error'
+      errorMessage = transcript.terminalError
+    } else if (latestReply && !hasNewerActiveTranscriptAfterReply) {
+      state = 'idle'
+      lastTurnCompleted = true
+    } else if (transcript.completedTurn) {
+      state = 'idle'
+      lastTurnCompleted = true
+    } else if (latestSystemNotice && isIdleSystemNotice(latestSystemNotice.content)) {
+      state = 'idle'
+      lastTurnCompleted = true
+    } else if (
+      upperRawState === 'SUBAGENT_STATE_DONE' ||
+      upperRawState === 'SUBAGENT_STATE_COMPLETED' ||
+      upperRawState === 'SUBAGENT_STATE_IDLE'
+    ) {
+      state = 'idle'
+      lastTurnCompleted = true
+    } else if (opts.parentState === 'idle') {
+      const activityMs = transcript.mtimeMs ?? transcript.lastCreatedAtMs ?? fileStatMtimeMs
+      if (activityMs === undefined || now() - activityMs >= staleThresholdMs) {
+        state = 'idle'
+      }
+    }
+
+    const replyPreview = latestReply && latestReply.content.trim() ? truncatePreview(latestReply.content) : undefined
+
+    snapshots.push({
+      childDriverSessionId,
+      parentDriverSessionId: parentId,
+      title,
+      ...(role ? { role } : {}),
+      ...(typeName ? { typeName } : {}),
+      state,
+      ...(rawState ? { rawState } : {}),
+      ...(stopReason ? { stopReason } : {}),
+      ...(spawnStepIndex !== undefined ? { spawnStepIndex } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+      ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+      ...(lastTurnCompleted !== undefined ? { lastTurnCompleted } : {}),
+      ...(errorMessage ? { errorMessage } : {}),
+      ...(replyPreview ? { replyPreview } : {}),
+    })
+  }
+
+  snapshots.sort((a, b) => {
+    const stepA = a.spawnStepIndex ?? Number.MAX_SAFE_INTEGER
+    const stepB = b.spawnStepIndex ?? Number.MAX_SAFE_INTEGER
+    if (stepA !== stepB) return stepA - stepB
+    const createdA = a.createdAtMs ?? Number.MAX_SAFE_INTEGER
+    const createdB = b.createdAtMs ?? Number.MAX_SAFE_INTEGER
+    if (createdA !== createdB) return createdA - createdB
+    return a.childDriverSessionId.localeCompare(b.childDriverSessionId)
+  })
+
+  return snapshots
+}
+
+interface PendingToolCall {
+  readonly toolCallId: string
+  readonly name: string
+  readonly args: unknown
+  readonly title?: string
+}
+
+function summarizeToolTitle(name: string, args: unknown): string {
+  if (isRec(args)) {
+    const summary = str(args.toolSummary) ?? str(args.Title) ?? str(args.title)
+    if (summary) return summary
+    const targetPath = str(args.Path) ?? str(args.path) ?? str(args.AbsolutePath) ?? str(args.file_path)
+    if (targetPath) return `${name} ${targetPath}`
+    const cmd = str(args.CommandLine) ?? str(args.command)
+    if (cmd) return `${name}: ${cmd.length > 80 ? `${cmd.slice(0, 77)}...` : cmd}`
+    const query = str(args.query) ?? str(args.Query)
+    if (query) return `${name}: ${query}`
+  }
+  return name
+}
+
+function normalizeTranscriptStatus(status: unknown, hasError: boolean): AcpToolCallSnapshot['status'] {
+  if (hasError) return 'failed'
+  const s = str(status)?.toUpperCase()
+  if (s === 'DONE' || s === 'COMPLETED' || s === 'SUCCESS') return 'completed'
+  if (s === 'ERROR' || s === 'FAILED') return 'failed'
+  if (s === 'CANCELLED' || s === 'CANCELED') return 'cancelled'
+  if (s === 'RUNNING' || s === 'IN_PROGRESS') return 'in_progress'
+  return 'completed'
+}
+
+/**
+ * Parse an Antigravity (`agy`) child subagent's `transcript_full.jsonl` (falling back
+ * to `transcript.jsonl`) into standard `NormalizedSessionEvent[]`.
+ * Tolerates missing files and partial/corrupt trailing lines while `agy` is writing.
+ */
+export async function readAgySubagentTranscript(
+  childDriverSessionId: string,
+  opts: ReadAgySubagentTranscriptOptions = {},
+): Promise<NormalizedSessionEvent[]> {
+  const childId = childDriverSessionId.trim()
+  if (!childId) return []
+
+  const brainDir = opts.brainDir ?? getDefaultAgyBrainDir()
+  const targetSessionId = opts.sessionId ?? childId
+  const transcriptPath = await resolveTranscriptPath(brainDir, childId)
+
+  const events: NormalizedSessionEvent[] = []
+  let hasFinalAssistantMessage = false
+  let hasChildReplyMessage = false
+
+  if (transcriptPath) {
+    let rawText = ''
+    try {
+      rawText = await readFile(transcriptPath, 'utf8')
+    } catch {
+      rawText = ''
+    }
+
+    const pendingTools: PendingToolCall[] = []
+    let sawFirstSystemMessage = false
+
+    for (const line of rawText.split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      let entry: unknown
+      try {
+        entry = JSON.parse(trimmed)
+      } catch {
+        // Safely skip partial or malformed trailing JSONL lines.
+        continue
+      }
+      if (!isRec(entry)) continue
+
+      const stepIndex = num(entry.step_index) ?? events.length
+      const type = str(entry.type)?.toUpperCase() ?? ''
+      const source = str(entry.source)?.toUpperCase() ?? ''
+      const status = str(entry.status)?.toUpperCase()
+      const content = typeof entry.content === 'string' ? entry.content : undefined
+      const thinking = typeof entry.thinking === 'string' ? entry.thinking : undefined
+      const errorText = str(entry.error)
+      const exitCode = num(entry.exit_code)
+
+      if (type === 'SYSTEM_MESSAGE' || (source === 'USER' && content !== undefined)) {
+        if (content && content.trim()) {
+          const isInitialPrompt = !sawFirstSystemMessage
+          sawFirstSystemMessage = true
+          events.push({
+            kind: 'session_message',
+            sessionId: targetSessionId,
+            messageId: `agy-step-${stepIndex}`,
+            ...(opts.parentDriverSessionId ? { senderSessionId: opts.parentDriverSessionId } : {}),
+            recipientSessionId: childId,
+            text: content,
+            role: isInitialPrompt ? 'delegated_task' : 'system',
+          })
+        }
+        continue
+      }
+
+      if (type === 'ERROR_MESSAGE') {
+        const msg = errorText ?? content ?? 'Subagent error'
+        events.push({
+          kind: 'session_message',
+          sessionId: targetSessionId,
+          messageId: `agy-step-${stepIndex}`,
+          text: msg,
+          role: 'system',
+        })
+        continue
+      }
+
+      if (type === 'PLANNER_RESPONSE') {
+        if (thinking && thinking.trim()) {
+          events.push({
+            kind: 'thought_chunk',
+            sessionId: targetSessionId,
+            messageId: `agy-step-${stepIndex}-thought`,
+            text: thinking,
+          })
+        }
+
+        if (Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0) {
+          for (let i = 0; i < entry.tool_calls.length; i += 1) {
+            const rawTc = entry.tool_calls[i]
+            if (!isRec(rawTc)) continue
+            const name = str(rawTc.name) ?? `tool_${i}`
+            const args = rawTc.args
+            const toolCallId = `agy-step-${stepIndex}-tc-${i}`
+            const title = summarizeToolTitle(name, args)
+            pendingTools.push({ toolCallId, name, args, title })
+            events.push({
+              kind: 'tool_call',
+              sessionId: targetSessionId,
+              tool: {
+                toolCallId,
+                name,
+                title,
+                status: 'in_progress',
+                ...(args !== undefined ? { rawInput: args } : {}),
+              },
+            })
+
+            if (name === 'send_message' && isRec(args)) {
+              const replyText = str(args.Message) ?? str(args.message) ?? str(args.content)
+              if (replyText) {
+                hasChildReplyMessage = true
+                events.push({
+                  kind: 'session_message',
+                  sessionId: targetSessionId,
+                  messageId: `${toolCallId}-reply`,
+                  senderSessionId: childId,
+                  ...(opts.parentDriverSessionId ? { recipientSessionId: opts.parentDriverSessionId } : {}),
+                  text: replyText,
+                  role: 'child_reply',
+                })
+              }
+            }
+          }
+        }
+
+        if (content && content.trim()) {
+          hasFinalAssistantMessage = true
+          events.push({
+            kind: 'message_chunk',
+            sessionId: targetSessionId,
+            role: 'assistant',
+            messageId: `agy-step-${stepIndex}`,
+            text: content,
+          })
+        }
+
+        if (errorText && (status === 'ERROR' || status === 'FAILED')) {
+          events.push({
+            kind: 'session_message',
+            sessionId: targetSessionId,
+            messageId: `agy-step-${stepIndex}-error`,
+            text: errorText,
+            role: 'system',
+          })
+        }
+        continue
+      }
+
+      if (type === 'GENERIC') {
+        const matched = pendingTools.shift()
+        const isErr = status === 'ERROR' || status === 'FAILED' || Boolean(errorText) || (exitCode !== undefined && exitCode !== 0)
+        const toolStatus = normalizeTranscriptStatus(status, isErr)
+        const textContent = errorText
+          ? content
+            ? `${errorText}\n${content}`
+            : errorText
+          : content
+        const rawOutput: unknown =
+          exitCode !== undefined || errorText
+            ? {
+                ...(content !== undefined ? { content } : {}),
+                ...(exitCode !== undefined ? { exitCode } : {}),
+                ...(errorText ? { error: errorText } : {}),
+              }
+            : content
+
+        if (matched) {
+          events.push({
+            kind: 'tool_call',
+            sessionId: targetSessionId,
+            tool: {
+              toolCallId: matched.toolCallId,
+              name: matched.name,
+              ...(matched.title ? { title: matched.title } : {}),
+              status: toolStatus,
+              ...(matched.args !== undefined ? { rawInput: matched.args } : {}),
+              ...(rawOutput !== undefined ? { rawOutput } : {}),
+              ...(textContent ? { textContent } : {}),
+            },
+          })
+        } else if (textContent && textContent.trim()) {
+          events.push({
+            kind: 'tool_call',
+            sessionId: targetSessionId,
+            tool: {
+              toolCallId: `agy-step-${stepIndex}`,
+              name: 'tool_result',
+              status: toolStatus,
+              ...(rawOutput !== undefined ? { rawOutput } : {}),
+              textContent,
+            },
+          })
+        }
+        continue
+      }
+
+      // Defensive fallback for any other entry type carrying content.
+      if (content && content.trim()) {
+        hasFinalAssistantMessage = true
+        events.push({
+          kind: 'message_chunk',
+          sessionId: targetSessionId,
+          role: 'assistant',
+          messageId: `agy-step-${stepIndex}`,
+          text: content,
+        })
+      }
+    }
+  }
+
+  // Append final child reply from parent inbox if the transcript didn't include a final reply or assistant message.
+  if (opts.parentDriverSessionId && !hasFinalAssistantMessage && !hasChildReplyMessage) {
+    const inbox = await readParentInboxMessages(brainDir, opts.parentDriverSessionId)
+    const childReplies = inbox.filter((m) => m.sender === childId && m.content.trim().length > 0)
+    const latestReply = childReplies.length > 0 ? childReplies[childReplies.length - 1] : undefined
+    if (latestReply) {
+      events.push({
+        kind: 'session_message',
+        sessionId: targetSessionId,
+        ...(latestReply.id ? { messageId: latestReply.id } : {}),
+        senderSessionId: childId,
+        recipientSessionId: opts.parentDriverSessionId,
+        text: latestReply.content,
+        role: 'child_reply',
+      })
+    }
+  }
+
+  return events
+}

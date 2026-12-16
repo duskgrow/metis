@@ -37,6 +37,7 @@ export interface AcpSupervisorOptions {
   readonly now?: () => number
   readonly spawnImpl?: AcpSpawnFn
   readonly sandboxWrapper?: AcpSandboxWrapper
+  readonly makeChildSessionKey?: (parentKey: string, childDriverSessionId: string, driverId: string) => string
   readonly onEvent?: (sessionKey: string, event: NormalizedSessionEvent) => void
   readonly onPermissionRequest?: (sessionKey: string, req: AcpPermissionRequest) => Promise<AcpPermissionResponse> | AcpPermissionResponse
   readonly onElicitationRequest?: (sessionKey: string, req: AcpElicitationRequest) => Promise<AcpElicitationResponse> | AcpElicitationResponse
@@ -54,6 +55,16 @@ export interface ManagedAcpSession {
   running: boolean
   queuedTurns: number
   readonly client: AcpClient
+  readonly parentSessionKey?: string
+  readonly isSubagent?: boolean
+}
+
+export function makeAcpSubagentSessionId(driverId: string, childDriverSessionId: string): string {
+  return `acp-${driverId}-sub-${childDriverSessionId}`
+}
+
+export function getChildSessionKey(driverId: string, childDriverSessionId: string): string {
+  return makeAcpSubagentSessionId(driverId, childDriverSessionId)
 }
 
 export interface AcpOpenSessionParams extends AcpCreateSessionParams {
@@ -85,10 +96,13 @@ interface RegistrationGrace {
 
 interface ManagedAcpConnection {
   readonly key: string
+  readonly driverId: string
   readonly client: AcpClient
   readonly capabilities: AcpAgentCapabilities
   readonly authMethods: readonly AcpAuthMethod[]
   readonly sessionKeys: Set<string>
+  readonly childSessionKeys: Set<string>
+  readonly childToParentKey: Map<string, string>
   readonly driverSessionToKey: Map<string, string>
   readonly pendingEvents: Map<string, NormalizedSessionEvent[]>
   readonly registrationGrace: Map<string, RegistrationGrace>
@@ -184,11 +198,13 @@ export class AcpSupervisor {
   private readonly now: () => number
   private readonly spawnImpl: AcpSpawnFn
   private readonly sandboxWrapper?: AcpSandboxWrapper
+  private readonly makeChildSessionKey?: AcpSupervisorOptions['makeChildSessionKey']
   private readonly onEvent?: AcpSupervisorOptions['onEvent']
   private readonly onPermissionRequest?: AcpSupervisorOptions['onPermissionRequest']
   private readonly onElicitationRequest?: AcpSupervisorOptions['onElicitationRequest']
 
   private readonly sessions = new Map<string, ManagedAcpSession>()
+  private readonly childSessions = new Map<string, ManagedAcpSession>()
   private readonly connections = new Map<string, ManagedAcpConnection>()
   private readonly connecting = new Map<string, Promise<ManagedAcpConnection>>()
   private readonly sessionConnections = new Map<string, ManagedAcpConnection>()
@@ -204,6 +220,7 @@ export class AcpSupervisor {
     this.now = options.now ?? (() => Date.now())
     this.spawnImpl = options.spawnImpl ?? defaultSpawn
     this.sandboxWrapper = options.sandboxWrapper
+    this.makeChildSessionKey = options.makeChildSessionKey
     this.onEvent = options.onEvent
     this.onPermissionRequest = options.onPermissionRequest
     this.onElicitationRequest = options.onElicitationRequest
@@ -226,7 +243,14 @@ export class AcpSupervisor {
   }
 
   getSession(sessionKey: string): ManagedAcpSession | undefined {
-    return this.sessions.get(sessionKey)
+    return this.sessions.get(sessionKey) ?? this.childSessions.get(sessionKey)
+  }
+
+  cancelSession(sessionKey: string): boolean {
+    const session = this.sessions.get(sessionKey) ?? this.childSessions.get(sessionKey)
+    if (!session || session.client.isClosed) return false
+    session.client.cancelSession(session.sessionId)
+    return true
   }
 
   async openSession(
@@ -521,10 +545,13 @@ export class AcpSupervisor {
 
     connection = {
       key,
+      driverId: driver.id,
       client: result.client,
       capabilities: result.capabilities,
       authMethods: result.authMethods,
       sessionKeys: new Set(),
+      childSessionKeys: new Set(),
+      childToParentKey: new Map(),
       driverSessionToKey: new Map(),
       pendingEvents: new Map(),
       registrationGrace: new Map(),
@@ -539,11 +566,102 @@ export class AcpSupervisor {
 
   private resolveRequestSessionKey(connection: ManagedAcpConnection, sessionId?: string): string | undefined {
     const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : undefined
-    if (sid) return connection.driverSessionToKey.get(sid)
+    if (sid) {
+      const mapped = connection.driverSessionToKey.get(sid)
+      if (mapped) return mapped
+      // Unmapped child or late-announced session: fall back when there is a single unambiguous root session.
+      if (connection.sessionKeys.size === 1) {
+        return connection.sessionKeys.values().next().value
+      }
+      return undefined
+    }
     if (connection.sessionKeys.size === 1) {
       return connection.sessionKeys.values().next().value
     }
     return undefined
+  }
+
+  private registerChildSession(
+    connection: ManagedAcpConnection,
+    parentSessionKey: string,
+    childDriverSessionId: string,
+    cwd?: string | null,
+  ): { readonly childSessionKey: string; readonly buffered: NormalizedSessionEvent[] } {
+    const existingKey = connection.driverSessionToKey.get(childDriverSessionId)
+    if (existingKey) {
+      const buffered = connection.pendingEvents.get(childDriverSessionId) ?? []
+      connection.pendingEvents.delete(childDriverSessionId)
+      return { childSessionKey: existingKey, buffered }
+    }
+
+    const parent = this.sessions.get(parentSessionKey) ?? this.childSessions.get(parentSessionKey)
+    const driverId = parent?.driverId ?? connection.driverId
+    const childSessionKey = this.makeChildSessionKey
+      ? this.makeChildSessionKey(parentSessionKey, childDriverSessionId, driverId)
+      : makeAcpSubagentSessionId(driverId, childDriverSessionId)
+
+    const ts = this.now()
+    const managed: ManagedAcpSession = {
+      sessionKey: childSessionKey,
+      driverId,
+      sessionId: childDriverSessionId,
+      cwd: cwd?.trim() || parent?.cwd || '',
+      capabilities: connection.capabilities,
+      authMethods: connection.authMethods,
+      createdAtMs: ts,
+      lastActivityMs: ts,
+      running: true,
+      queuedTurns: 0,
+      client: connection.client,
+      parentSessionKey,
+      isSubagent: true,
+    }
+
+    connection.ignoredDriverSessions.delete(childDriverSessionId)
+    connection.childSessionKeys.add(childSessionKey)
+    connection.childToParentKey.set(childSessionKey, parentSessionKey)
+    connection.driverSessionToKey.set(childDriverSessionId, childSessionKey)
+    this.childSessions.set(childSessionKey, managed)
+    this.sessionConnections.set(childSessionKey, connection)
+
+    const buffered = connection.pendingEvents.get(childDriverSessionId) ?? []
+    connection.pendingEvents.delete(childDriverSessionId)
+    return { childSessionKey, buffered }
+  }
+
+  private deliverAndProcessSubagent(
+    connection: ManagedAcpConnection,
+    sessionKey: string,
+    event: NormalizedSessionEvent,
+  ): void {
+    const childSession = this.childSessions.get(sessionKey)
+    if (childSession) {
+      childSession.lastActivityMs = this.now()
+      if (event.kind === 'state_update') {
+        childSession.running = event.state === 'running' || event.state === 'requires_action'
+      }
+    }
+
+    if (event.kind === 'subagent' && event.childSessionId) {
+      const { childSessionKey, buffered } = this.registerChildSession(
+        connection,
+        sessionKey,
+        event.childSessionId,
+        event.cwd,
+      )
+      const registeredChild = this.childSessions.get(childSessionKey)
+      if (registeredChild && event.state) {
+        registeredChild.running = event.state === 'running' || event.state === 'requires_action'
+        registeredChild.lastActivityMs = this.now()
+      }
+      this.deliverSessionEvent(connection, sessionKey, event)
+      for (const bufferedEvent of buffered) {
+        this.deliverAndProcessSubagent(connection, childSessionKey, bufferedEvent)
+      }
+      return
+    }
+
+    this.deliverSessionEvent(connection, sessionKey, event)
   }
 
   private routeConnectionEvent(connection: ManagedAcpConnection, event: NormalizedSessionEvent): void {
@@ -557,7 +675,7 @@ export class AcpSupervisor {
       }
       const sessionKey = connection.driverSessionToKey.get(sessionId)
       if (sessionKey) {
-        this.deliverSessionEvent(connection, sessionKey, event)
+        this.deliverAndProcessSubagent(connection, sessionKey, event)
         return
       }
       const buffered = connection.pendingEvents.get(sessionId)
@@ -635,7 +753,7 @@ export class AcpSupervisor {
         if (current !== grace) return
         connection.registrationGrace.delete(driverSessionId)
         for (const event of grace.events) {
-          this.deliverSessionEvent(connection, grace.sessionKey, event)
+          this.deliverAndProcessSubagent(connection, grace.sessionKey, event)
         }
       })
     })
@@ -675,11 +793,19 @@ export class AcpSupervisor {
     }
     connection.closed = true
     const keys = [...connection.sessionKeys]
+    const childKeys = [...connection.childSessionKeys]
     connection.sessionKeys.clear()
+    connection.childSessionKeys.clear()
+    connection.childToParentKey.clear()
     connection.driverSessionToKey.clear()
     connection.pendingEvents.clear()
     connection.registrationGrace.clear()
     connection.ignoredDriverSessions.clear()
+    for (const key of childKeys) {
+      this.childSessions.delete(key)
+      this.sessionConnections.delete(key)
+      this.abortSessionTurns(key)
+    }
     for (const key of keys) {
       this.sessions.delete(key)
       this.sessionConnections.delete(key)
@@ -763,6 +889,7 @@ export class AcpSupervisor {
       connection.registrationGrace.delete(session.sessionId)
       connection.pendingEvents.delete(session.sessionId)
       connection.ignoredDriverSessions.add(session.sessionId)
+      this.cleanupDescendantSubagents(connection, sessionKey)
       while (connection.ignoredDriverSessions.size > MAX_IGNORED_DRIVER_SESSIONS) {
         const oldest = connection.ignoredDriverSessions.values().next().value
         if (oldest === undefined) break
@@ -778,6 +905,30 @@ export class AcpSupervisor {
       // Best-effort graceful close before releasing an empty connection.
     } finally {
       if (connection) this.closeConnectionIfEmpty(connection)
+    }
+  }
+
+  private cleanupDescendantSubagents(connection: ManagedAcpConnection, rootKey: string): void {
+    const queue = [rootKey]
+    while (queue.length > 0) {
+      const parentKey = queue.shift()!
+      for (const [childKey, mappedParent] of [...connection.childToParentKey.entries()]) {
+        if (mappedParent !== parentKey) continue
+        queue.push(childKey)
+        connection.childToParentKey.delete(childKey)
+        connection.childSessionKeys.delete(childKey)
+        const child = this.childSessions.get(childKey)
+        this.childSessions.delete(childKey)
+        this.sessionConnections.delete(childKey)
+        this.abortSessionTurns(childKey)
+        if (child) {
+          if (connection.driverSessionToKey.get(child.sessionId) === childKey) {
+            connection.driverSessionToKey.delete(child.sessionId)
+          }
+          connection.pendingEvents.delete(child.sessionId)
+          connection.ignoredDriverSessions.add(child.sessionId)
+        }
+      }
     }
   }
 

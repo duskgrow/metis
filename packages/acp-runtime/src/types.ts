@@ -103,6 +103,8 @@ export type AcpPromptBlock =
 
 export type AcpSessionState = 'idle' | 'running' | 'requires_action' | 'unknown'
 
+export type AcpSubagentState = 'running' | 'requires_action' | 'idle' | 'error' | 'unknown'
+
 export type AcpStopReason =
   | 'end_turn'
   | 'max_tokens'
@@ -122,6 +124,11 @@ export interface AcpToolCallSnapshot {
   readonly rawOutput?: unknown
   readonly content?: readonly unknown[]
   readonly locations?: readonly unknown[]
+  readonly parentToolCallId?: string
+  readonly referencedSessionIds?: readonly string[]
+  readonly textContent?: string
+  readonly originChildDriverSessionId?: string
+  readonly isSubagentTool?: boolean
 }
 
 export interface AcpTierInfo {
@@ -183,6 +190,7 @@ export interface AcpTurnTelemetry {
   readonly ttftMs?: number
   readonly totalMs: number
   readonly toolDurationMs: number
+  readonly llmMs: number
   readonly toolCallCount: number
   readonly outputChars: number
   readonly estimatedTokPerSec?: number
@@ -200,7 +208,30 @@ export type NormalizedSessionEvent =
   | { readonly kind: 'usage'; readonly sessionId: string; readonly usage: AcpUsageSnapshot }
   | { readonly kind: 'session_info'; readonly sessionId: string; readonly title?: string }
   | { readonly kind: 'plan'; readonly sessionId: string; readonly entries: readonly unknown[] }
-  | { readonly kind: 'subagent'; readonly sessionId: string; readonly childSessionId?: string; readonly payload: unknown }
+  | {
+      readonly kind: 'subagent'
+      readonly sessionId: string
+      readonly childSessionId?: string
+      readonly title?: string | null
+      readonly description?: string | null
+      readonly cwd?: string | null
+      readonly state?: AcpSubagentState
+      readonly stopReason?: string
+      readonly errorMessage?: string
+      readonly canCancel?: boolean
+      readonly source?: 'protocol' | 'agy-brain'
+      readonly payload: unknown
+    }
+  | {
+      readonly kind: 'session_message'
+      readonly sessionId: string
+      readonly messageId?: string
+      readonly senderSessionId?: string
+      readonly recipientSessionId?: string
+      readonly text: string
+      readonly isChunk?: boolean
+      readonly role?: 'delegated_task' | 'child_reply' | 'system'
+    }
   | { readonly kind: 'replay_complete'; readonly sessionId: string }
   | { readonly kind: 'ineligible_detected'; readonly sessionId: string; readonly reason: string; readonly verificationUrl?: string }
   | { readonly kind: 'quota_update'; readonly snapshot: QuotaSnapshot }

@@ -6,6 +6,7 @@ import type {
   AcpProtocolVersion,
   AcpSessionState,
   AcpSlashCommand,
+  AcpSubagentState,
   AcpTierInfo,
   AcpToolCallSnapshot,
   AcpUsageSnapshot,
@@ -25,6 +26,31 @@ const num = (v: unknown): number | undefined => (typeof v === 'number' && Number
 const hasMarker = (v: unknown): boolean => v === true || isRec(v)
 
 const URL_REGEX = /https?:\/\/[^\s"'<>]+/i
+
+const UUID_PREFIXED_TOOL_CALL_RE =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i
+
+const SUBAGENT_TOOL_NAMES = new Set([
+  'invoke_subagent',
+  'subagent',
+  'sub_agent',
+  'agent',
+  'task',
+  'spawn_agent',
+  'spawnagent',
+  'create_subagent',
+  'call_subagent',
+  'run_subagent',
+  'delegate_subagent',
+])
+
+export function isSubagentToolName(name: string | undefined): boolean {
+  if (!name) return false
+  const lower = name.trim().toLowerCase()
+  if (!lower) return false
+  if (SUBAGENT_TOOL_NAMES.has(lower)) return true
+  return /(?:^|[:/._-])(invoke_subagent|spawn_agent|spawnagent|subagent|sub_agent)$/.test(lower)
+}
 
 const INELIGIBLE_PATTERNS: readonly RegExp[] = [
   /verification\s+required/i,
@@ -282,6 +308,114 @@ function extractTextFromContent(content: unknown): string {
   return ''
 }
 
+function extractReferencedSessionIds(content: unknown): string[] {
+  if (!Array.isArray(content)) return []
+  const ids: string[] = []
+  const seen = new Set<string>()
+  for (const item of content) {
+    if (!isRec(item)) continue
+    if (item.type === 'session') {
+      const sid = str(item.sessionId)
+      if (sid && !seen.has(sid)) {
+        seen.add(sid)
+        ids.push(sid)
+      }
+    }
+  }
+  return ids
+}
+
+function extractToolTextContent(content: unknown): string | undefined {
+  if (content === undefined || content === null) return undefined
+  if (typeof content === 'string') return content.length > 0 ? content : undefined
+  if (Array.isArray(content)) {
+    const parts: string[] = []
+    for (const item of content) {
+      if (isRec(item) && item.type === 'session') continue
+      const part = extractTextFromContent(item)
+      if (part.length > 0) parts.push(part)
+    }
+    return parts.length > 0 ? parts.join('\n') : undefined
+  }
+  if (isRec(content) && content.type !== 'session') {
+    const text = extractTextFromContent(content)
+    return text.length > 0 ? text : undefined
+  }
+  return undefined
+}
+
+function normalizeSubagentState(raw: unknown): {
+  readonly state?: AcpSubagentState
+  readonly stopReason?: string
+  readonly errorMessage?: string
+} {
+  let rawStr: string | undefined
+  let stopReason: string | undefined
+  let errorMessage: string | undefined
+
+  if (isRec(raw)) {
+    rawStr = str(raw.state) ?? str(raw.status) ?? str(raw.type)
+    stopReason = str(raw.stopReason) ?? str(raw.stop_reason)
+    if (typeof raw.error === 'string' && raw.error.trim()) {
+      errorMessage = raw.error.trim()
+    } else if (isRec(raw.error)) {
+      errorMessage = str(raw.error.message) ?? str(raw.error.detail)
+    } else {
+      errorMessage = str(raw.errorMessage) ?? str(raw.message)
+    }
+  } else {
+    rawStr = str(raw)
+  }
+
+  if (!rawStr) {
+    return {
+      ...(stopReason ? { stopReason } : {}),
+      ...(errorMessage ? { errorMessage } : {}),
+    }
+  }
+
+  const lower = rawStr.toLowerCase()
+  let state: AcpSubagentState
+  if (
+    lower === 'running' ||
+    lower === 'active' ||
+    lower === 'in_progress' ||
+    lower === 'busy' ||
+    lower === 'alive'
+  ) {
+    state = 'running'
+  } else if (
+    lower === 'requires_action' ||
+    lower === 'waiting_permission' ||
+    lower === 'waiting_for_permission' ||
+    lower === 'paused'
+  ) {
+    state = 'requires_action'
+  } else if (
+    lower === 'idle' ||
+    lower === 'completed' ||
+    lower === 'done' ||
+    lower === 'killed' ||
+    lower === 'canceled' ||
+    lower === 'cancelled'
+  ) {
+    state = 'idle'
+    if (!stopReason && (lower === 'killed' || lower === 'canceled' || lower === 'cancelled')) {
+      stopReason = 'cancelled'
+    }
+  } else if (lower === 'error' || lower === 'failed') {
+    state = 'error'
+  } else {
+    state = 'unknown'
+  }
+
+  return {
+    state,
+    ...(stopReason ? { stopReason } : {}),
+    ...(errorMessage ? { errorMessage } : {}),
+  }
+}
+
 export function extractTierInfo(raw: unknown): AcpTierInfo | undefined {
   if (!isRec(raw)) return undefined
   const meta = isRec(raw._meta) ? raw._meta : undefined
@@ -393,16 +527,34 @@ export function normalizeSessionUpdate(
     case 'tool_call':
     case 'tool_call_update': {
       const toolCallId = str(rawUpdate.toolCallId) ?? str(rawUpdate.id) ?? 'unknown-tool'
+      const meta = isRec(rawUpdate._meta) ? rawUpdate._meta : undefined
+      const claudeCodeMeta = meta && isRec(meta.claudeCode) ? meta.claudeCode : undefined
+      const name = str(rawUpdate.name) ?? (claudeCodeMeta ? str(claudeCodeMeta.toolName) : undefined)
+      const toolKind = str(rawUpdate.kind)
+      const parentToolCallId =
+        str(rawUpdate.parentToolCallId) ??
+        (claudeCodeMeta ? str(claudeCodeMeta.parentToolUseId) : undefined)
+      const referencedSessionIds = extractReferencedSessionIds(rawUpdate.content)
+      const textContent = extractToolTextContent(rawUpdate.content)
+      const uuidPrefixMatch = UUID_PREFIXED_TOOL_CALL_RE.exec(toolCallId)
+      const originChildDriverSessionId = uuidPrefixMatch ? uuidPrefixMatch[1] : undefined
+      const isSubagentTool = isSubagentToolName(name) || toolKind?.toLowerCase() === 'subagent'
+
       const tool: AcpToolCallSnapshot = {
         toolCallId,
-        ...(str(rawUpdate.name) ? { name: str(rawUpdate.name) } : {}),
+        ...(name ? { name } : {}),
         ...(str(rawUpdate.title) ? { title: str(rawUpdate.title) } : {}),
-        ...(str(rawUpdate.kind) ? { kind: str(rawUpdate.kind) } : {}),
+        ...(toolKind ? { kind: toolKind } : {}),
         ...(str(rawUpdate.status) ? { status: str(rawUpdate.status) } : {}),
         ...(rawUpdate.rawInput !== undefined ? { rawInput: rawUpdate.rawInput } : {}),
         ...(rawUpdate.rawOutput !== undefined ? { rawOutput: rawUpdate.rawOutput } : {}),
         ...(Array.isArray(rawUpdate.content) ? { content: rawUpdate.content } : {}),
         ...(Array.isArray(rawUpdate.locations) ? { locations: rawUpdate.locations } : {}),
+        ...(parentToolCallId ? { parentToolCallId } : {}),
+        ...(referencedSessionIds.length > 0 ? { referencedSessionIds } : {}),
+        ...(textContent !== undefined ? { textContent } : {}),
+        ...(originChildDriverSessionId ? { originChildDriverSessionId } : {}),
+        ...(isSubagentTool ? { isSubagentTool: true } : {}),
       }
       return [{ kind: 'tool_call', sessionId, tool }]
     }
@@ -458,16 +610,114 @@ export function normalizeSessionUpdate(
       return [{ kind: 'plan', sessionId, entries: Array.isArray(rawUpdate.entries) ? rawUpdate.entries : [] }]
 
     case 'subagent_update':
+    case 'subagent_spawned':
+    case 'subagent_state_update': {
+      const nested = isRec(rawUpdate.subagent) ? rawUpdate.subagent : undefined
+      const childSessionId =
+        str(rawUpdate.childSessionId) ??
+        str(rawUpdate.subagentSessionId) ??
+        str(rawUpdate.sessionId) ??
+        (nested
+          ? str(nested.childSessionId) ?? str(nested.subagentSessionId) ?? str(nested.sessionId)
+          : undefined)
+
+      const titleRaw = rawUpdate.title !== undefined ? rawUpdate.title : rawUpdate.name
+      const title =
+        titleRaw === null
+          ? null
+          : str(titleRaw) ?? (nested ? str(nested.title) ?? str(nested.name) : undefined)
+
+      const descRaw = rawUpdate.description !== undefined ? rawUpdate.description : rawUpdate.task
+      const description =
+        descRaw === null
+          ? null
+          : str(descRaw) ?? (nested ? str(nested.description) ?? str(nested.task) : undefined)
+
+      const cwdRaw = rawUpdate.cwd !== undefined ? rawUpdate.cwd : nested?.cwd
+      const cwd = cwdRaw === null ? null : str(cwdRaw)
+
+      const caps = isRec(rawUpdate.capabilities)
+        ? rawUpdate.capabilities
+        : nested && isRec(nested.capabilities)
+          ? nested.capabilities
+          : undefined
+      const hasCancelField =
+        (caps !== undefined && 'cancel' in caps) || rawUpdate.canCancel !== undefined
+      const canCancel = hasCancelField
+        ? Boolean(caps !== undefined && 'cancel' in caps ? caps.cancel : rawUpdate.canCancel)
+        : undefined
+
+      const parsedState = normalizeSubagentState(
+        rawUpdate.state !== undefined
+          ? rawUpdate.state
+          : rawUpdate.status !== undefined
+            ? rawUpdate.status
+            : nested?.state,
+      )
+      const state: AcpSubagentState | undefined =
+        parsedState.state ?? (kind === 'subagent_spawned' ? 'running' : undefined)
+      const stopReason =
+        parsedState.stopReason ?? str(rawUpdate.stopReason) ?? str(rawUpdate.stop_reason)
+      const topError =
+        typeof rawUpdate.error === 'string' && rawUpdate.error.trim()
+          ? rawUpdate.error.trim()
+          : isRec(rawUpdate.error)
+            ? str(rawUpdate.error.message) ?? str(rawUpdate.error.detail)
+            : str(rawUpdate.errorMessage)
+      const errorMessage = parsedState.errorMessage ?? topError
+
       return [
         {
           kind: 'subagent',
           sessionId,
-          ...(str(rawUpdate.childSessionId) ?? str(rawUpdate.sessionId)
-            ? { childSessionId: str(rawUpdate.childSessionId) ?? str(rawUpdate.sessionId) }
-            : {}),
+          ...(childSessionId ? { childSessionId } : {}),
+          ...(title !== undefined ? { title } : {}),
+          ...(description !== undefined ? { description } : {}),
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(state ? { state } : {}),
+          ...(stopReason ? { stopReason } : {}),
+          ...(errorMessage ? { errorMessage } : {}),
+          ...(canCancel !== undefined ? { canCancel } : {}),
+          source: 'protocol',
           payload: rawUpdate,
         },
       ]
+    }
+
+    case 'session_message':
+    case 'session_message_chunk': {
+      const text = extractTextFromContent(
+        rawUpdate.content !== undefined
+          ? rawUpdate.content
+          : rawUpdate.text !== undefined
+            ? rawUpdate.text
+            : rawUpdate.message,
+      )
+      const messageId = str(rawUpdate.messageId) ?? str(rawUpdate.id)
+      const senderSessionId =
+        str(rawUpdate.senderSessionId) ?? str(rawUpdate.fromSessionId) ?? str(rawUpdate.sender)
+      const recipientSessionId =
+        str(rawUpdate.recipientSessionId) ?? str(rawUpdate.toSessionId) ?? str(rawUpdate.recipient)
+      const rawRole = str(rawUpdate.role)
+      const role: 'delegated_task' | 'child_reply' | 'system' | undefined =
+        rawRole === 'delegated_task' || rawRole === 'child_reply' || rawRole === 'system'
+          ? rawRole
+          : undefined
+      const isChunk = kind === 'session_message_chunk'
+
+      return [
+        {
+          kind: 'session_message',
+          sessionId,
+          ...(messageId ? { messageId } : {}),
+          ...(senderSessionId ? { senderSessionId } : {}),
+          ...(recipientSessionId ? { recipientSessionId } : {}),
+          text,
+          ...(isChunk ? { isChunk: true } : {}),
+          ...(role ? { role } : {}),
+        },
+      ]
+    }
 
     case 'replay_complete':
       return [{ kind: 'replay_complete', sessionId }]

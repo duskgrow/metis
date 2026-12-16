@@ -76,6 +76,11 @@ export interface AcpSendPromptResult {
   readonly ineligible?: { readonly reason: string; readonly verificationUrl?: string }
 }
 
+interface ToolInterval {
+  readonly startMs: number
+  readonly endMs: number
+}
+
 interface ActiveTurnTracker {
   readonly turnId: string
   readonly sessionId: string
@@ -83,12 +88,74 @@ interface ActiveTurnTracker {
   firstChunkAtMs?: number
   outputChars: number
   toolStarts: Map<string, number>
-  toolDurationMs: number
+  toolIntervals: ToolInterval[]
   toolCallCount: number
   lastUsage?: AcpUsageSnapshot
   ineligible?: { readonly reason: string; readonly verificationUrl?: string }
   idleEmitted: boolean
   v2Resolve?: (info: { readonly stopReason?: AcpStopReason }) => void
+}
+
+function computeMergedDurationMs(
+  intervals: readonly ToolInterval[],
+  clipStartMs?: number,
+  clipEndMs?: number,
+): number {
+  if (intervals.length === 0) return 0
+  const clipped: Array<{ startMs: number; endMs: number }> = []
+  for (const interval of intervals) {
+    const startMs = clipStartMs !== undefined ? Math.max(interval.startMs, clipStartMs) : interval.startMs
+    const endMs = clipEndMs !== undefined ? Math.min(interval.endMs, clipEndMs) : interval.endMs
+    if (endMs > startMs) {
+      clipped.push({ startMs, endMs })
+    }
+  }
+  if (clipped.length === 0) return 0
+  clipped.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs)
+  let total = 0
+  let curStart = clipped[0]!.startMs
+  let curEnd = clipped[0]!.endMs
+  for (let i = 1; i < clipped.length; i += 1) {
+    const next = clipped[i]!
+    if (next.startMs <= curEnd) {
+      curEnd = Math.max(curEnd, next.endMs)
+    } else {
+      total += curEnd - curStart
+      curStart = next.startMs
+      curEnd = next.endMs
+    }
+  }
+  total += curEnd - curStart
+  return total
+}
+
+function estimateGeneratedTokens(
+  usage: AcpUsageSnapshot | undefined,
+  outputChars: number,
+): number {
+  if (usage) {
+    const output = usage.outputTokens
+    const thought = usage.thoughtTokens
+    if (output !== undefined || thought !== undefined) {
+      const outVal = Math.max(0, output ?? 0)
+      const thoughtVal = Math.max(0, thought ?? 0)
+      if (thoughtVal > 0 && outVal > 0) {
+        // When inputTokens + outputTokens already reaches totalTokens (and thoughtTokens <= outputTokens),
+        // outputTokens already includes reasoning/thought tokens, so avoid double-counting.
+        if (
+          usage.totalTokens !== undefined &&
+          usage.inputTokens !== undefined &&
+          usage.inputTokens + outVal >= usage.totalTokens &&
+          thoughtVal <= outVal
+        ) {
+          return outVal
+        }
+        return outVal + thoughtVal
+      }
+      return outVal + thoughtVal
+    }
+  }
+  return Math.round(outputChars / 4)
 }
 
 function isRec(v: unknown): v is Record<string, unknown> {
@@ -212,6 +279,7 @@ export class AcpClient {
             capabilities: {
               ...(advertiseTerminalAuth ? { auth: { terminal: {} } } : {}),
               elicitation: { form: {}, url: {} },
+              subagents: {},
             },
           }
         : {
@@ -223,6 +291,7 @@ export class AcpClient {
             clientCapabilities: {
               ...(advertiseTerminalAuth ? { auth: { terminal: true } } : {}),
               elicitation: { form: {}, url: {} },
+              subagents: {},
             },
           }
 
@@ -373,7 +442,7 @@ export class AcpClient {
       startedAtMs,
       outputChars: 0,
       toolStarts: new Map<string, number>(),
-      toolDurationMs: 0,
+      toolIntervals: [],
       toolCallCount: 0,
       idleEmitted: false,
     }
@@ -494,20 +563,28 @@ export class AcpClient {
   ): AcpTurnTelemetry {
     const completedAtMs = this.now()
     for (const started of tracker.toolStarts.values()) {
-      tracker.toolDurationMs += Math.max(0, completedAtMs - started)
+      tracker.toolIntervals.push({ startMs: started, endMs: Math.max(started, completedAtMs) })
     }
     tracker.toolStarts.clear()
 
     const totalMs = Math.max(0, completedAtMs - tracker.startedAtMs)
+    const toolDurationMs = computeMergedDurationMs(
+      tracker.toolIntervals,
+      tracker.startedAtMs,
+      completedAtMs,
+    )
+    const llmMs = Math.max(0, totalMs - toolDurationMs)
     const ttftMs =
       tracker.firstChunkAtMs !== undefined
         ? Math.max(0, tracker.firstChunkAtMs - tracker.startedAtMs)
         : undefined
-    const genWindowMs =
+    const genStartMs = tracker.firstChunkAtMs ?? tracker.startedAtMs
+    const genToolDurationMs =
       tracker.firstChunkAtMs !== undefined
-        ? Math.max(1, completedAtMs - tracker.firstChunkAtMs - tracker.toolDurationMs)
-        : Math.max(1, totalMs - tracker.toolDurationMs)
-    const estimatedTokens = tracker.lastUsage?.outputTokens ?? Math.round(tracker.outputChars / 4)
+        ? computeMergedDurationMs(tracker.toolIntervals, genStartMs, completedAtMs)
+        : toolDurationMs
+    const genWindowMs = Math.max(1, completedAtMs - genStartMs - genToolDurationMs)
+    const estimatedTokens = estimateGeneratedTokens(tracker.lastUsage, tracker.outputChars)
     const estimatedTokPerSec =
       estimatedTokens > 0 ? Math.round((estimatedTokens / (genWindowMs / 1000)) * 10) / 10 : undefined
 
@@ -519,7 +596,8 @@ export class AcpClient {
       completedAtMs,
       ...(ttftMs !== undefined ? { ttftMs } : {}),
       totalMs,
-      toolDurationMs: tracker.toolDurationMs,
+      toolDurationMs,
+      llmMs,
       toolCallCount: tracker.toolCallCount,
       outputChars: tracker.outputChars,
       ...(estimatedTokPerSec !== undefined ? { estimatedTokPerSec } : {}),
@@ -576,7 +654,7 @@ export class AcpClient {
         (status === 'completed' || status === 'failed' || status === 'cancelled')
       ) {
         const started = tracker.toolStarts.get(id)!
-        tracker.toolDurationMs += Math.max(0, t - started)
+        tracker.toolIntervals.push({ startMs: started, endMs: Math.max(started, t) })
         tracker.toolStarts.delete(id)
       }
     } else if (event.kind === 'usage') {

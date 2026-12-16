@@ -291,6 +291,7 @@ describe('packages/acp-runtime v1 & v2 turn lifecycle, telemetry & callbacks', (
       assert.equal(turn.telemetry.ttftMs, 120)
       assert.equal(turn.telemetry.toolCallCount, 1)
       assert.equal(turn.telemetry.toolDurationMs, 200)
+      assert.equal(turn.telemetry.llmMs, 300)
       assert.equal(turn.telemetry.totalMs, 500)
       assert.equal(turn.telemetry.usage?.outputTokens, 80)
       assert.equal(events.some((e) => e.kind === 'state_update' && e.state === 'running'), true)
@@ -455,6 +456,130 @@ describe('packages/acp-runtime v1 & v2 turn lifecycle, telemetry & callbacks', (
       assert.equal(idleEvents[0]?.kind === 'state_update' && idleEvents[0].stopReason, 'error')
     } finally {
       v1Client.close()
+    }
+  })
+
+  it('merges overlapping concurrent tool intervals, computes llmMs, and accurately accounts for thoughtTokens in TPS', async () => {
+    // 1) Overlapping parallel tools:
+    //    t=1000 start
+    //    t=1100 thought chunk (ttft=100)
+    //    t=1200 tc-1 starts, t=1300 tc-2 starts, t=1500 tc-1 ends, t=1600 tc-2 ends -> merged union [1200, 1600] = 400ms (naive sum would be 600ms)
+    //    t=1700 tc-3 starts, t=1800 tc-3 ends -> disjoint [1700, 1800] = 100ms; total toolDurationMs = 500ms
+    //    t=2100 assistant chunk + turn complete (totalMs = 1100, llmMs = 600, genWindowMs = 2100 - 1100 - 500 = 500ms)
+    //    usage: distinct outputTokens=40 + thoughtTokens=160 (input=1000, total=1200) -> 200 tokens / 0.5s = 400 tok/s
+    let clock = 1000
+    const peer1 = createMockAgentPeer((msg, p) => {
+      if (msg.method === 'initialize') {
+        p.send({ jsonrpc: '2.0', id: msg.id, result: agyFixture.initializeV1Response })
+      } else if (msg.method === 'session/new') {
+        p.send({ jsonrpc: '2.0', id: msg.id, result: agyFixture.sessionNewResponse })
+      } else if (msg.method === 'session/prompt') {
+        const sid = (msg.params as { sessionId: string }).sessionId
+        const sendUpdate = (update: Record<string, unknown>) =>
+          p.send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update } })
+
+        clock = 1100
+        sendUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Planning parallel reads...' } })
+        clock = 1200
+        sendUpdate({ sessionUpdate: 'tool_call', toolCallId: 'tc-1', name: 'read_file', status: 'in_progress' })
+        clock = 1300
+        sendUpdate({ sessionUpdate: 'tool_call', toolCallId: 'tc-2', name: 'read_file', status: 'in_progress' })
+        clock = 1500
+        sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'completed' })
+        clock = 1600
+        sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-2', status: 'completed' })
+        clock = 1700
+        sendUpdate({ sessionUpdate: 'tool_call', toolCallId: 'tc-3', name: 'grep', status: 'in_progress' })
+        clock = 1800
+        sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-3', status: 'completed' })
+        clock = 2100
+        sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All done.' } })
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            stopReason: 'end_turn',
+            _meta: {
+              antigravity: {
+                turnUsage: {
+                  inputTokens: 1000,
+                  outputTokens: 40,
+                  thoughtTokens: 160,
+                  totalTokens: 1200,
+                },
+              },
+            },
+          },
+        })
+      }
+    })
+
+    const client1 = new AcpClient({ transport: peer1.transport, now: () => clock })
+    try {
+      await client1.initialize({ preferredVersion: 1 })
+      const created = await client1.createSession({ cwd: '/workspace/demo' })
+      const turn = await client1.sendPrompt(created.sessionId, [{ type: 'text', text: 'Parallel tools' }])
+      assert.equal(turn.telemetry.toolCallCount, 3)
+      assert.equal(turn.telemetry.totalMs, 1100)
+      assert.equal(turn.telemetry.toolDurationMs, 500)
+      assert.equal(turn.telemetry.llmMs, 600)
+      assert.equal(turn.telemetry.ttftMs, 100)
+      // 200 generated tokens (40 output + 160 thought) over 500ms generation window = 400 tok/s
+      assert.equal(turn.telemetry.estimatedTokPerSec, 400)
+    } finally {
+      client1.close()
+    }
+
+    // 2) Provider where outputTokens already includes thoughtTokens (input + output === total) must not double-count,
+    //    and tools completing before firstChunkAtMs must not over-subtract from genWindowMs.
+    let clock2 = 10_000
+    const peer2 = createMockAgentPeer((msg, p) => {
+      if (msg.method === 'initialize') {
+        p.send({ jsonrpc: '2.0', id: msg.id, result: agyFixture.initializeV1Response })
+      } else if (msg.method === 'session/new') {
+        p.send({ jsonrpc: '2.0', id: msg.id, result: agyFixture.sessionNewResponse })
+      } else if (msg.method === 'session/prompt') {
+        const sid = (msg.params as { sessionId: string }).sessionId
+        const sendUpdate = (update: Record<string, unknown>) =>
+          p.send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update } })
+
+        // Tool runs [10_100, 10_400] BEFORE first assistant chunk at 10_500; turn ends at 11_000
+        clock2 = 10_100
+        sendUpdate({ sessionUpdate: 'tool_call', toolCallId: 'tc-early', name: 'ls', status: 'in_progress' })
+        clock2 = 10_400
+        sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-early', status: 'completed' })
+        clock2 = 10_500
+        sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Summary.' } })
+        clock2 = 11_000
+        p.send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            stopReason: 'end_turn',
+            usage: {
+              inputTokens: 1000,
+              outputTokens: 200,
+              thoughtTokens: 150,
+              totalTokens: 1200,
+            },
+          },
+        })
+      }
+    })
+
+    const client2 = new AcpClient({ transport: peer2.transport, now: () => clock2 })
+    try {
+      await client2.initialize({ preferredVersion: 1 })
+      const created = await client2.createSession({ cwd: '/workspace/demo' })
+      const turn = await client2.sendPrompt(created.sessionId, [{ type: 'text', text: 'Inclusive tokens' }])
+      assert.equal(turn.telemetry.totalMs, 1000)
+      assert.equal(turn.telemetry.toolDurationMs, 300)
+      assert.equal(turn.telemetry.llmMs, 700)
+      // genWindowMs = [10_500, 11_000] = 500ms (early tool does not overlap generation window)
+      // 200 outputTokens (not 350) / 0.5s = 400 tok/s
+      assert.equal(turn.telemetry.estimatedTokPerSec, 400)
+    } finally {
+      client2.close()
     }
   })
 })
