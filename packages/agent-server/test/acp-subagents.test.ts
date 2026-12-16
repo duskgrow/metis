@@ -1,0 +1,873 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { describe, it } from 'node:test'
+import {
+  makeAcpSubagentSessionId,
+  type ManagedChildProcess,
+  type NormalizedSessionEvent,
+} from '@metis/acp-runtime'
+import { safeRemoveTree } from '../../../scripts/safe-rm.mjs'
+import {
+  ACP_ROUTES,
+  MetisAcpService,
+  createAcpFetchHandler,
+  type AcpSessionEventEnvelope,
+  type AcpSessionSummary,
+} from '../src/acp-service.ts'
+
+interface FakeSubagentController {
+  readonly spawn: () => ManagedChildProcess
+  readonly cancelledDriverSessionIds: string[]
+  readonly emitNotification: (method: string, params: Record<string, unknown>) => void
+}
+
+function createFakeSubagentAcpController(
+  driverSessionId = 'parent-drv-1',
+): FakeSubagentController {
+  const cancelledDriverSessionIds: string[] = []
+  let activeSend: ((frame: Record<string, unknown>) => void) | undefined
+  let seq = 0
+
+  const spawn = (): ManagedChildProcess => {
+    const clientToAgent = new PassThrough()
+    const agentToClient = new PassThrough()
+    let closed = false
+
+    const send = (frame: Record<string, unknown>) => {
+      if (closed || agentToClient.writableEnded) return
+      agentToClient.write(JSON.stringify(frame) + '\n')
+    }
+    activeSend = send
+
+    let buf = ''
+    clientToAgent.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8')
+      let idx = buf.indexOf('\n')
+      while (idx !== -1) {
+        const line = buf.slice(0, idx).trim()
+        buf = buf.slice(idx + 1)
+        if (!line) {
+          idx = buf.indexOf('\n')
+          continue
+        }
+        const msg = JSON.parse(line) as Record<string, unknown>
+        if (msg.method === 'initialize') {
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: 1,
+              agentInfo: { name: 'Fake Subagent ACP', version: '2.0.0' },
+              agentCapabilities: {
+                subagents: {},
+                sessionCapabilities: { close: {}, resume: {} },
+              },
+              authMethods: [],
+            },
+          })
+        } else if (msg.method === 'session/new') {
+          const sid = seq === 0 ? driverSessionId : `${driverSessionId}-${seq + 1}`
+          seq += 1
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId: sid,
+              configOptions: [],
+            },
+          })
+        } else if (msg.method === 'session/prompt') {
+          const p = msg.params as { sessionId: string; prompt: Array<{ text?: string }> }
+          const text = p.prompt?.[0]?.text ?? ''
+          if (text.includes('SPAWN_STANDARD_SUBAGENTS')) {
+            // Spawn child 1 (cancellable)
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: p.sessionId,
+                update: {
+                  sessionUpdate: 'subagent_update',
+                  childSessionId: 'child-drv-1',
+                  title: 'AGY Integration Researcher',
+                  description: 'research',
+                  state: 'running',
+                  canCancel: true,
+                },
+              },
+            })
+            // Child-addressed events
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: 'child-drv-1',
+                update: {
+                  sessionUpdate: 'session_message',
+                  messageId: 'sm-1',
+                  senderSessionId: p.sessionId,
+                  recipientSessionId: 'child-drv-1',
+                  role: 'delegated_task',
+                  content: { type: 'text', text: 'Inspect ACP adapter boundaries.' },
+                },
+              },
+            })
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: 'child-drv-1',
+                update: {
+                  sessionUpdate: 'tool_call',
+                  toolCallId: 'child-tc-1',
+                  title: 'read_file acp-service.ts',
+                  kind: 'read',
+                  status: 'completed',
+                  rawInput: { path: 'acp-service.ts' },
+                  rawOutput: 'ok',
+                },
+              },
+            })
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: 'child-drv-1',
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'child-m-1',
+                  content: { type: 'text', text: 'Found all adapter touchpoints.' },
+                },
+              },
+            })
+            // Spawn child 2 (non-cancellable, enters requires_action)
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: p.sessionId,
+                update: {
+                  sessionUpdate: 'subagent_update',
+                  childSessionId: 'child-drv-2',
+                  title: 'Verifier',
+                  description: 'verify',
+                  state: 'requires_action',
+                  canCancel: false,
+                },
+              },
+            })
+          }
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { stopReason: 'end_turn' },
+          })
+        } else if (msg.method === 'session/cancel') {
+          const p = msg.params as { sessionId?: string }
+          if (p?.sessionId) cancelledDriverSessionIds.push(p.sessionId)
+        } else if (msg.method === 'session/close') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} })
+        }
+        idx = buf.indexOf('\n')
+      }
+    })
+
+    return {
+      stdin: clientToAgent,
+      stdout: agentToClient,
+      kill: () => {
+        closed = true
+        agentToClient.end()
+        return true
+      },
+    }
+  }
+
+  return {
+    spawn,
+    cancelledDriverSessionIds,
+    emitNotification: (method, params) => {
+      activeSend?.({ jsonrpc: '2.0', method, params })
+    },
+  }
+}
+
+function writeAgyBrainSubagent(
+  brainDir: string,
+  parentDriverId: string,
+  childDriverId: string,
+  meta: Record<string, unknown>,
+  transcriptLines?: readonly Record<string, unknown>[],
+  inboxMessages?: ReadonlyArray<{ readonly filename: string; readonly payload: Record<string, unknown> }>,
+): string {
+  const subDir = join(brainDir, parentDriverId, '.system_generated', 'subagents')
+  mkdirSync(subDir, { recursive: true })
+  writeFileSync(join(subDir, `${childDriverId}.json`), JSON.stringify(meta, null, 2), 'utf8')
+
+  if (inboxMessages && inboxMessages.length > 0) {
+    const msgDir = join(brainDir, parentDriverId, '.system_generated', 'messages')
+    mkdirSync(msgDir, { recursive: true })
+    for (const m of inboxMessages) {
+      writeFileSync(join(msgDir, m.filename), JSON.stringify(m.payload), 'utf8')
+    }
+  }
+
+  const logsDir = join(brainDir, childDriverId, '.system_generated', 'logs')
+  mkdirSync(logsDir, { recursive: true })
+  const transcriptPath = join(logsDir, 'transcript_full.jsonl')
+  if (transcriptLines) {
+    const content = transcriptLines.map((l) => JSON.stringify(l)).join('\n') + '\n'
+    writeFileSync(transcriptPath, content, 'utf8')
+  }
+  return transcriptPath
+}
+
+describe('ACP subagents materialization, agy discovery/hydration, persistence, and guards', () => {
+  it('materializes standard ACP subagent events as first-class child TrackedSessions and gates cancelSession', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-subagent-std-'))
+    const workDir = join(dir, 'workspace')
+    mkdirSync(workDir, { recursive: true })
+    let clock = 1_700_000_000_000
+    const ctrl = createFakeSubagentAcpController('parent-std-1')
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      now: () => clock,
+      spawnImpl: () => ctrl.spawn(),
+    })
+    service.saveCustomDriver({
+      id: 'std-acp',
+      displayName: 'Standard ACP',
+      command: 'std-acp',
+      args: ['--acp'],
+    })
+    const handler = createAcpFetchHandler(service)
+
+    try {
+      const parent = await service.createSession({ driverId: 'std-acp', cwd: workDir })
+      clock += 1_000
+      await service.sendPrompt({
+        sessionId: parent.sessionId,
+        text: 'SPAWN_STANDARD_SUBAGENTS',
+      })
+
+      const child1Id = makeAcpSubagentSessionId('std-acp', 'child-drv-1')
+      const child2Id = makeAcpSubagentSessionId('std-acp', 'child-drv-2')
+
+      const sessions = service.listSessions()
+      const parentSummary = sessions.find((s) => s.sessionId === parent.sessionId)
+      const child1 = sessions.find((s) => s.sessionId === child1Id)
+      const child2 = sessions.find((s) => s.sessionId === child2Id)
+
+      assert.ok(parentSummary)
+      assert.ok(child1)
+      assert.ok(child2)
+
+      assert.equal(child1.origin, 'subagent')
+      assert.equal(child1.parentSessionId, parent.sessionId)
+      assert.equal(child1.subagentMode, 'one-shot')
+      assert.equal(child1.subagentLabel, 'AGY Integration Researcher')
+      assert.equal(child1.subagentName, 'research')
+      assert.equal(child1.subagentCanCancel, true)
+      assert.equal(child1.state, 'running')
+      assert.equal(child1.subagentTiming?.settledMs, 0)
+      assert.equal(child1.subagentTiming?.active?.since, 1_700_000_001_000)
+
+      assert.equal(child2.origin, 'subagent')
+      assert.equal(child2.parentSessionId, parent.sessionId)
+      assert.equal(child2.state, 'waiting_permission')
+      assert.equal(child2.subagentCanCancel, false)
+
+      assert.equal(parentSummary.subagentChildren?.length, 2)
+      assert.equal(parentSummary.subagentChildren?.[0]?.id, child1Id)
+      assert.equal(parentSummary.subagentChildren?.[0]?.label, 'AGY Integration Researcher')
+      assert.equal(parentSummary.subagentChildren?.[0]?.name, 'research')
+      assert.equal(parentSummary.subagentChildren?.[0]?.mode, 'one-shot')
+      assert.equal(parentSummary.subagentChildren?.[1]?.id, child2Id)
+
+      // Child-addressed events arrived on child1's event stream
+      const evRes = await handler(
+        new Request(
+          `http://127.0.0.1${ACP_ROUTES.sessionEvents}?sessionId=${encodeURIComponent(child1Id)}&sinceSeq=0`,
+        ),
+      )
+      assert.equal(evRes.status, 200)
+      const evBody = (await evRes.json()) as {
+        session: AcpSessionSummary
+        events: AcpSessionEventEnvelope[]
+      }
+      assert.equal(evBody.session.origin, 'subagent')
+      assert.deepEqual(
+        evBody.events.map((e) => e.event.kind),
+        ['session_message', 'tool_call', 'message_chunk'],
+      )
+
+      // cancelSession on non-cancellable child2 returns HTTP 400 and NEVER cancels parent
+      const cancelBlockedRes = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionCancel}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: child2Id }),
+        }),
+      )
+      assert.equal(cancelBlockedRes.status, 400)
+      const cancelBlockedBody = (await cancelBlockedRes.json()) as { code: string }
+      assert.equal(cancelBlockedBody.code, 'SUBAGENT_NOT_CANCELLABLE')
+      assert.deepEqual(ctrl.cancelledDriverSessionIds, [])
+
+      // cancelSession on cancellable child1 sends session/cancel for child-drv-1 only
+      const cancelAllowedRes = await handler(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionCancel}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: child1Id }),
+        }),
+      )
+      assert.equal(cancelAllowedRes.status, 200)
+      await new Promise((r) => setTimeout(r, 20))
+      assert.deepEqual(ctrl.cancelledDriverSessionIds, ['child-drv-1'])
+
+      // Transition child1 to idle after 2.5s and check settled timing
+      clock += 2_500
+      ctrl.emitNotification('session/update', {
+        sessionId: 'parent-std-1',
+        update: {
+          sessionUpdate: 'subagent_update',
+          childSessionId: 'child-drv-1',
+          state: 'idle',
+        },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+
+      const updatedChild1 = service.getSessionEvents(child1Id).session
+      assert.equal(updatedChild1.state, 'idle')
+      assert.equal(updatedChild1.subagentTiming?.settledMs, 2_500)
+      assert.equal(updatedChild1.subagentTiming?.active, undefined)
+      assert.equal(updatedChild1.subagentTiming?.lastTurnCompleted, true)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('discovers agy subagents from injected brainDir and hydrates child transcripts monotonically across polls', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-subagent-agy-'))
+    const workDir = join(dir, 'workspace')
+    const brainDir = join(dir, 'brain')
+    mkdirSync(workDir, { recursive: true })
+    mkdirSync(brainDir, { recursive: true })
+
+    let clock = 1_700_100_000_000
+    const parentDriverId = 'agy-parent-uuid-001'
+    const childRunningId = 'agy-child-running-001'
+    const childIdleId = 'agy-child-idle-002'
+    const childErrId = 'agy-child-err-003'
+
+    const ctrl = createFakeSubagentAcpController(parentDriverId)
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      agyBrainDir: brainDir,
+      now: () => clock,
+      spawnImpl: () => ctrl.spawn(),
+    })
+    const handler = createAcpFetchHandler(service)
+
+    try {
+      const parent = await service.createSession({ driverId: 'agy', cwd: workDir })
+
+      // Plant 3 agy subagents under brainDir: running, idle (replied), error
+      const runningTranscriptPath = writeAgyBrainSubagent(
+        brainDir,
+        parentDriverId,
+        childRunningId,
+        {
+          conversationId: childRunningId,
+          state: 'SUBAGENT_STATE_ALIVE',
+          spawnStepIndex: 1,
+          createdAt: new Date(clock).toISOString(),
+          subagentDescriptor: { role: 'Code Explorer', typeName: 'explore' },
+        },
+        [
+          {
+            step_index: 1,
+            type: 'SYSTEM_MESSAGE',
+            content: 'Map out ACP subagent routing.',
+            created_at: new Date(clock).toISOString(),
+          },
+          {
+            step_index: 2,
+            type: 'PLANNER_RESPONSE',
+            thinking: 'Checking supervisor.ts first.',
+            tool_calls: [{ name: 'read_file', args: { path: 'supervisor.ts' } }],
+            created_at: new Date(clock + 100).toISOString(),
+          },
+        ],
+      )
+
+      writeAgyBrainSubagent(
+        brainDir,
+        parentDriverId,
+        childIdleId,
+        {
+          conversationId: childIdleId,
+          state: 'SUBAGENT_STATE_ALIVE',
+          spawnStepIndex: 2,
+          createdAt: new Date(clock + 50).toISOString(),
+          subagentDescriptor: { role: 'Schema Checker', typeName: 'review' },
+        },
+        [
+          {
+            step_index: 1,
+            type: 'SYSTEM_MESSAGE',
+            content: 'Verify summary schema.',
+            created_at: new Date(clock + 50).toISOString(),
+          },
+          {
+            step_index: 2,
+            type: 'PLANNER_RESPONSE',
+            content: 'Schema matches desktop bridge.',
+            status: 'DONE',
+            created_at: new Date(clock + 550).toISOString(),
+          },
+        ],
+        [
+          {
+            filename: 'msg-1.json',
+            payload: {
+              id: 'inbox-1',
+              sender: childIdleId,
+              recipient: parentDriverId,
+              content: 'Schema matches desktop bridge.',
+              timestamp: new Date(clock + 550).toISOString(),
+            },
+          },
+        ],
+      )
+
+      writeAgyBrainSubagent(
+        brainDir,
+        parentDriverId,
+        childErrId,
+        {
+          conversationId: childErrId,
+          state: 'SUBAGENT_STATE_ALIVE',
+          spawnStepIndex: 3,
+          createdAt: new Date(clock + 80).toISOString(),
+          subagentDescriptor: { role: 'Build Runner', typeName: 'build' },
+        },
+        [
+          {
+            step_index: 1,
+            type: 'ERROR_MESSAGE',
+            error: 'Process exited with code 1',
+            created_at: new Date(clock + 120).toISOString(),
+          },
+        ],
+      )
+
+      // GET /api/metis/acp/sessions triggers agy discovery
+      clock += 200
+      const listRes = await handler(new Request(`http://127.0.0.1${ACP_ROUTES.sessions}`))
+      assert.equal(listRes.status, 200)
+      const listBody = (await listRes.json()) as { sessions: AcpSessionSummary[] }
+
+      const metisRunningId = makeAcpSubagentSessionId('agy', childRunningId)
+      const metisIdleId = makeAcpSubagentSessionId('agy', childIdleId)
+      const metisErrId = makeAcpSubagentSessionId('agy', childErrId)
+
+      const sParent = listBody.sessions.find((s) => s.sessionId === parent.sessionId)
+      const sRunning = listBody.sessions.find((s) => s.sessionId === metisRunningId)
+      const sIdle = listBody.sessions.find((s) => s.sessionId === metisIdleId)
+      const sErr = listBody.sessions.find((s) => s.sessionId === metisErrId)
+
+      assert.ok(sParent)
+      assert.ok(sRunning)
+      assert.ok(sIdle)
+      assert.ok(sErr)
+
+      assert.equal(sRunning.origin, 'subagent')
+      assert.equal(sRunning.parentSessionId, parent.sessionId)
+      assert.equal(sRunning.subagentLabel, 'Code Explorer')
+      assert.equal(sRunning.subagentName, 'explore')
+      assert.equal(sRunning.state, 'running')
+      assert.ok(sRunning.subagentTiming?.active)
+
+      assert.equal(sIdle.state, 'idle')
+      assert.equal(sIdle.subagentTiming?.lastTurnCompleted, true)
+
+      assert.equal(sErr.state, 'error')
+      assert.equal(sErr.subagentTiming?.lastTurnCompleted, false)
+
+      assert.deepEqual(
+        sParent.subagentChildren?.map((c) => c.id),
+        [metisRunningId, metisIdleId, metisErrId],
+      )
+
+      // Parent event stream received synthetic agy-brain subagent events
+      const parentEvRes = await handler(
+        new Request(
+          `http://127.0.0.1${ACP_ROUTES.sessionEvents}?sessionId=${encodeURIComponent(parent.sessionId)}&sinceSeq=0`,
+        ),
+      )
+      const parentEvBody = (await parentEvRes.json()) as { events: AcpSessionEventEnvelope[] }
+      const syntheticSubagentEvents = parentEvBody.events.filter(
+        (e) => e.event.kind === 'subagent' && e.event.source === 'agy-brain',
+      )
+      assert.equal(syntheticSubagentEvents.length, 3)
+
+      // Poll 1: hydrate running child transcript (sinceSeq=0)
+      const poll1Res = await handler(
+        new Request(
+          `http://127.0.0.1${ACP_ROUTES.sessionEvents}?sessionId=${encodeURIComponent(metisRunningId)}&sinceSeq=0`,
+        ),
+      )
+      assert.equal(poll1Res.status, 200)
+      const poll1 = (await poll1Res.json()) as {
+        session: AcpSessionSummary
+        events: AcpSessionEventEnvelope[]
+      }
+      assert.deepEqual(
+        poll1.events.map((e) => e.event.kind),
+        ['session_message', 'thought_chunk', 'tool_call'],
+      )
+      assert.deepEqual(
+        poll1.events.map((e) => e.seq),
+        [1, 2, 3],
+      )
+      const initialTool = poll1.events[2]?.event
+      assert.equal(initialTool?.kind, 'tool_call')
+      assert.equal(initialTool.tool.status, 'in_progress')
+
+      // Poll 2 with no file change returns zero duplicate events
+      const poll2Res = await handler(
+        new Request(
+          `http://127.0.0.1${ACP_ROUTES.sessionEvents}?sessionId=${encodeURIComponent(metisRunningId)}&sinceSeq=3`,
+        ),
+      )
+      const poll2 = (await poll2Res.json()) as { events: AcpSessionEventEnvelope[] }
+      assert.equal(poll2.events.length, 0)
+
+      // Grow transcript with GENERIC tool completion + final PLANNER_RESPONSE (completed turn)
+      clock += 600
+      const grownLines = [
+        {
+          step_index: 1,
+          type: 'SYSTEM_MESSAGE',
+          content: 'Map out ACP subagent routing.',
+          created_at: new Date(1_700_100_000_000).toISOString(),
+        },
+        {
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          thinking: 'Checking supervisor.ts first.',
+          tool_calls: [{ name: 'read_file', args: { path: 'supervisor.ts' } }],
+          created_at: new Date(1_700_100_000_100).toISOString(),
+        },
+        {
+          step_index: 3,
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'export function makeAcpSubagentSessionId...',
+          created_at: new Date(clock - 100).toISOString(),
+        },
+        {
+          step_index: 4,
+          type: 'PLANNER_RESPONSE',
+          content: 'Routing uses makeAcpSubagentSessionId.',
+          status: 'DONE',
+          created_at: new Date(clock).toISOString(),
+        },
+      ]
+      writeFileSync(
+        runningTranscriptPath,
+        grownLines.map((l) => JSON.stringify(l)).join('\n') + '\n',
+        'utf8',
+      )
+
+      // Poll 3 using afterSeq=3 gets ONLY the new tool completion and final assistant chunk,
+      // and transitions child state from running -> idle!
+      const poll3Res = await handler(
+        new Request(
+          `http://127.0.0.1${ACP_ROUTES.sessionEvents}?sessionId=${encodeURIComponent(metisRunningId)}&afterSeq=3`,
+        ),
+      )
+      const poll3 = (await poll3Res.json()) as {
+        session: AcpSessionSummary
+        events: AcpSessionEventEnvelope[]
+      }
+      assert.deepEqual(
+        poll3.events.map((e) => e.seq),
+        [4, 5],
+      )
+      assert.deepEqual(
+        poll3.events.map((e) => e.event.kind),
+        ['tool_call', 'message_chunk'],
+      )
+      const completedTool = poll3.events[0]?.event
+      assert.equal(completedTool?.kind, 'tool_call')
+      assert.equal(completedTool.tool.status, 'completed')
+      assert.equal(completedTool.tool.rawOutput, 'export function makeAcpSubagentSessionId...')
+      assert.equal(poll3.session.state, 'idle')
+      assert.equal(poll3.session.subagentTiming?.lastTurnCompleted, true)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('emits tail update event when an in-place tool_call transitions from in_progress to completed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-subagent-inplace-'))
+    const workDir = join(dir, 'workspace')
+    mkdirSync(workDir, { recursive: true })
+
+    let clock = 1_700_200_000_000
+    let toolCompleted = false
+    const ctrl = createFakeSubagentAcpController('agy-parent-inplace')
+    const childDriverId = 'agy-child-inplace-1'
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      now: () => clock,
+      spawnImpl: () => ctrl.spawn(),
+      discoverAgySubagents: async (parentId) => [
+        {
+          childDriverSessionId: childDriverId,
+          parentDriverSessionId: parentId,
+          title: 'In-Place Tool Watcher',
+          role: 'In-Place Tool Watcher',
+          typeName: 'inspect',
+          state: toolCompleted ? 'idle' : 'running',
+          createdAtMs: 1_700_200_000_000,
+          updatedAtMs: clock,
+          ...(toolCompleted ? { lastTurnCompleted: true } : {}),
+        },
+      ],
+      readAgySubagentTranscript: async (_childId, opts): Promise<NormalizedSessionEvent[]> => {
+        const sid = opts?.sessionId ?? childDriverId
+        return [
+          {
+            kind: 'tool_call',
+            sessionId: sid,
+            tool: {
+              toolCallId: 'tc-inplace-1',
+              name: 'grep',
+              status: toolCompleted ? 'completed' : 'in_progress',
+              rawInput: { q: 'subagent' },
+              ...(toolCompleted ? { rawOutput: { matches: 3 } } : {}),
+            },
+          },
+        ]
+      },
+    })
+    const handler = createAcpFetchHandler(service)
+
+    try {
+      await service.createSession({ driverId: 'agy', cwd: workDir })
+      await handler(new Request(`http://127.0.0.1${ACP_ROUTES.sessions}`))
+
+      const childMetisId = makeAcpSubagentSessionId('agy', childDriverId)
+      const p1Res = await handler(
+        new Request(
+          `http://127.0.0.1${ACP_ROUTES.sessionEvents}?sessionId=${encodeURIComponent(childMetisId)}&sinceSeq=0`,
+        ),
+      )
+      const p1 = (await p1Res.json()) as { events: AcpSessionEventEnvelope[] }
+      assert.equal(p1.events.length, 1)
+      assert.equal(p1.events[0]?.seq, 1)
+      assert.equal(p1.events[0]?.event.kind, 'tool_call')
+      assert.equal(p1.events[0]?.event.tool.status, 'in_progress')
+
+      // Advance clock past throttle and flip tool to completed in-place at index 0
+      toolCompleted = true
+      clock += 1_000
+      const p2Res = await handler(
+        new Request(
+          `http://127.0.0.1${ACP_ROUTES.sessionEvents}?sessionId=${encodeURIComponent(childMetisId)}&sinceSeq=1`,
+        ),
+      )
+      const p2 = (await p2Res.json()) as {
+        session: AcpSessionSummary
+        events: AcpSessionEventEnvelope[]
+      }
+      assert.equal(p2.events.length, 1)
+      assert.equal(p2.events[0]?.seq, 2)
+      assert.equal(p2.events[0]?.event.kind, 'tool_call')
+      assert.equal(p2.events[0]?.event.tool.status, 'completed')
+      assert.deepEqual(p2.events[0]?.event.tool.rawOutput, { matches: 3 })
+      assert.equal(p2.session.state, 'idle')
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('persists child subagent metadata & parent subagentChildren across restarts and enforces read-only + cascade guards', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-subagent-persist-'))
+    const workDir = join(dir, 'workspace')
+    const brainDir = join(dir, 'brain')
+    mkdirSync(workDir, { recursive: true })
+    mkdirSync(brainDir, { recursive: true })
+    const configFile = join(dir, 'acp-engines.json')
+    const clock = Date.now() + 60_000
+
+    const parentDriverId = 'agy-parent-persist'
+    const childDriverId = 'agy-child-persist'
+    const ctrl1 = createFakeSubagentAcpController(parentDriverId)
+
+    let parentId = ''
+    const childId = makeAcpSubagentSessionId('agy', childDriverId)
+
+    const service1 = new MetisAcpService({
+      configFile,
+      agyBrainDir: brainDir,
+      now: () => clock,
+      spawnImpl: () => ctrl1.spawn(),
+    })
+
+    try {
+      const parent = await service1.createSession({ driverId: 'agy', cwd: workDir })
+      parentId = parent.sessionId
+
+      writeAgyBrainSubagent(
+        brainDir,
+        parentDriverId,
+        childDriverId,
+        {
+          conversationId: childDriverId,
+          state: 'SUBAGENT_STATE_ALIVE',
+          spawnStepIndex: 1,
+          createdAt: new Date(clock).toISOString(),
+          subagentDescriptor: { role: 'Persistent Analyst', typeName: 'analysis' },
+        },
+        [
+          {
+            step_index: 1,
+            type: 'SYSTEM_MESSAGE',
+            content: 'Analyze persistence contract.',
+            created_at: new Date(clock).toISOString(),
+          },
+          {
+            step_index: 2,
+            type: 'PLANNER_RESPONSE',
+            content: 'Persistence verified.',
+            status: 'DONE',
+            created_at: new Date(clock + 1_200).toISOString(),
+          },
+        ],
+      )
+
+      const handler1 = createAcpFetchHandler(service1)
+      await handler1(new Request(`http://127.0.0.1${ACP_ROUTES.sessions}`))
+      await handler1(
+        new Request(
+          `http://127.0.0.1${ACP_ROUTES.sessionEvents}?sessionId=${encodeURIComponent(childId)}&sinceSeq=0`,
+        ),
+      )
+    } finally {
+      await service1.dispose()
+    }
+
+    // Restart service2 from persisted files on disk
+    const ctrl2 = createFakeSubagentAcpController(parentDriverId)
+    const service2 = new MetisAcpService({
+      configFile,
+      agyBrainDir: brainDir,
+      now: () => clock + 5_000,
+      spawnImpl: () => ctrl2.spawn(),
+    })
+    const handler2 = createAcpFetchHandler(service2)
+
+    try {
+      const sessions = service2.listSessions()
+      const restoredParent = sessions.find((s) => s.sessionId === parentId)
+      const restoredChild = sessions.find((s) => s.sessionId === childId)
+
+      assert.ok(restoredParent)
+      assert.ok(restoredChild)
+      assert.equal(restoredChild.origin, 'subagent')
+      assert.equal(restoredChild.parentSessionId, parentId)
+      assert.equal(restoredChild.subagentMode, 'one-shot')
+      assert.equal(restoredChild.subagentLabel, 'Persistent Analyst')
+      assert.equal(restoredChild.subagentName, 'analysis')
+      assert.equal(restoredChild.subagentCanCancel, false)
+      assert.equal(restoredChild.subagentTiming?.settledMs, 1_200)
+      assert.equal(restoredChild.subagentTiming?.lastTurnCompleted, true)
+      assert.equal(restoredParent.subagentChildren?.length, 1)
+      assert.equal(restoredParent.subagentChildren?.[0]?.id, childId)
+
+      // Re-hydrating after restart does not duplicate persisted transcript events
+      const evAfterRestartRes = await handler2(
+        new Request(
+          `http://127.0.0.1${ACP_ROUTES.sessionEvents}?sessionId=${encodeURIComponent(childId)}&sinceSeq=0`,
+        ),
+      )
+      const evAfterRestart = (await evAfterRestartRes.json()) as {
+        events: AcpSessionEventEnvelope[]
+      }
+      assert.deepEqual(
+        evAfterRestart.events.map((e) => e.event.kind),
+        ['session_message', 'message_chunk'],
+      )
+
+      // sendPrompt (sync and async) rejected with HTTP 400 SUBAGENT_READ_ONLY
+      const syncPromptRes = await handler2(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionPrompt}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: childId, text: 'hello' }),
+        }),
+      )
+      assert.equal(syncPromptRes.status, 400)
+      const syncPromptBody = (await syncPromptRes.json()) as { code: string; error: string }
+      assert.equal(syncPromptBody.code, 'SUBAGENT_READ_ONLY')
+
+      const asyncPromptRes = await handler2(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionPrompt}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: childId, text: 'hello', async: true }),
+        }),
+      )
+      assert.equal(asyncPromptRes.status, 400)
+      const asyncPromptBody = (await asyncPromptRes.json()) as { code: string }
+      assert.equal(asyncPromptBody.code, 'SUBAGENT_READ_ONLY')
+
+      // Archive parent -> cascades archived=true to child
+      const archRes = await handler2(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionArchive}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: parentId }),
+        }),
+      )
+      assert.equal(archRes.status, 200)
+      assert.equal(service2.getSessionEvents(parentId).session.archived, true)
+      assert.equal(service2.getSessionEvents(childId).session.archived, true)
+
+      // Restore parent -> cascades archived=false to child
+      const restoreRes = await handler2(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionRestore}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: parentId }),
+        }),
+      )
+      assert.equal(restoreRes.status, 200)
+      assert.equal(service2.getSessionEvents(parentId).session.archived, false)
+      assert.equal(service2.getSessionEvents(childId).session.archived, false)
+
+      // Delete parent -> cascades deletion to child in memory and on disk
+      const childFilePath = join(dir, 'acp-sessions', `${childId}.json`)
+      assert.equal(existsSync(childFilePath), true)
+      const delRes = await handler2(
+        new Request(`http://127.0.0.1${ACP_ROUTES.sessionDelete}`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: parentId }),
+        }),
+      )
+      assert.equal(delRes.status, 200)
+      assert.equal(service2.listSessions().length, 0)
+      assert.equal(existsSync(childFilePath), false)
+    } finally {
+      await service2.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+})

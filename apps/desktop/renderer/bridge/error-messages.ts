@@ -30,6 +30,14 @@ const ERROR_RULES: ReadonlyArray<{
     match: /workspace\/session-active|session-active/i,
     message: '该会话正在运行，请先停止后再归档。',
   },
+  {
+    match: /SUBAGENT_NOT_CANCELLABLE|does not support cancellation/i,
+    message: '当前外部引擎子会话不支持单独停止，请停止父会话或等待其自然完成。',
+  },
+  {
+    match: /SUBAGENT_READ_ONLY|subagent sessions are read-only/i,
+    message: '外部引擎子会话为只读视图，请在父会话中继续对话。',
+  },
 ]
 
 const PREFIX_PATTERNS: readonly RegExp[] = [

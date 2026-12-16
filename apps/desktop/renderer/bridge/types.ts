@@ -15,6 +15,7 @@ import type {
 } from "./types-models";
 import type {
   ArchiveSessionResult,
+  AssistantBlock as BaseAssistantBlock,
   BranchDriftInfo,
   CreateWorkspaceWorktreeOptions,
   CreateWorkspaceWorktreeResult,
@@ -22,7 +23,7 @@ import type {
   ForkSessionOptions,
   LastUndoArchive,
   ListWorkspaceWorktreesOptions,
-  MessageItem,
+  MessageItem as BaseMessageItem,
   PendingApproval,
   PendingQuestion,
   QueuedMessageItem,
@@ -31,6 +32,7 @@ import type {
   SendMessageOptions,
   SendMessageResult,
   SessionTelemetry,
+  ToolCallItem as BaseToolCallItem,
   TurnChangeAnnouncement,
   WorkItemPreview,
   WorkspaceEntry,
@@ -70,7 +72,6 @@ export type {
 
 export type {
   ArchiveSessionResult,
-  AssistantBlock,
   SystemContextNote,
   AuditReceipt,
   BranchDriftInfo,
@@ -83,7 +84,6 @@ export type {
   ForkSessionOptions,
   LastUndoArchive,
   ListWorkspaceWorktreesOptions,
-  MessageItem,
   PendingApproval,
   PendingQuestion,
   QueuedMessageItem,
@@ -92,8 +92,6 @@ export type {
   SendMessageOptions,
   SendMessageResult,
   SessionTelemetry,
-  ToolCallItem,
-  ToolTrace,
   TurnChangeAnnouncement,
   TurnDeliverable,
   WorkItemPreview,
@@ -119,6 +117,28 @@ export type {
   WorkspaceDiffScope,
   WorkspaceFileNode,
 } from "./types-workspace";
+
+export interface ToolCallItem extends BaseToolCallItem {
+  subagentSessionId?: string;
+  originChildSessionId?: string;
+}
+
+export type ToolTrace = ToolCallItem;
+
+export type AssistantBlock =
+  | Exclude<BaseAssistantBlock, { kind: "tools" }>
+  | { kind: "tools"; tools: ToolCallItem[] };
+
+export interface MessageItem
+  extends Omit<
+    BaseMessageItem,
+    "blocks" | "committedBlocks" | "tools" | "toolCalls"
+  > {
+  blocks?: AssistantBlock[];
+  committedBlocks?: AssistantBlock[];
+  tools?: ToolTrace[];
+  toolCalls?: ToolCallItem[];
+}
 
 export interface SettingsNamespaceSchema extends BaseSettingsNamespaceSchema {
   revision?: number;

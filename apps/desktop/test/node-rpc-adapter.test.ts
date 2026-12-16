@@ -1189,6 +1189,42 @@ test("dispatches acp:* RPCs to /api/metis/acp/* endpoints on the target node", a
   }
 });
 
+test("acp:sessionCancel preserves structured SUBAGENT_NOT_CANCELLABLE code from HTTP 400", async () => {
+  const fakePool = createFakePool((cfg) =>
+    createFakeHandle(cfg.nodeId, {
+      fetchJson: (path) => {
+        if (path === "/api/metis/acp/sessions/cancel") {
+          throw new Error(
+            'dsh-adapter: fetchJson(/api/metis/acp/sessions/cancel) failed on node "local-private" with HTTP 400: {"ok":false,"code":"SUBAGENT_NOT_CANCELLABLE","error":"ACP subagent session does not support cancellation"}',
+          );
+        }
+        return {};
+      },
+    }),
+  );
+  const adapter = createNodeRpcAdapter({
+    getNodes: () => SAMPLE_NODES,
+    getConfig: () => SAMPLE_CONFIG,
+    pool: fakePool.pool,
+    exchangeCookie: async () => "dsh_sid=local",
+    nextId: () => "id-acp-cancel",
+  });
+  try {
+    const res = await adapter.call("local-private", "acp:sessionCancel", {
+      nodeId: "local-private",
+      sessionId: "acp-agy-sub-child-1",
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, "SUBAGENT_NOT_CANCELLABLE");
+    assert.equal(
+      res.error,
+      "ACP subagent session does not support cancellation",
+    );
+  } finally {
+    await adapter.dispose();
+  }
+});
+
 test("dispatches sessions:updateQueue and emits approval/question resolved events on response and abort", async () => {
   const events: Array<{ type: string; sessionId?: string; payload: unknown }> =
     [];

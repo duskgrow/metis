@@ -147,6 +147,7 @@ function mergeNodeSessions(
   const prevMap = new Map(
     existing.filter((s) => s.hostId === nodeId).map((s) => [s.id, s]),
   );
+  const incomingIds = new Set(incoming.map((s) => s.id));
 
   const resolveWorktreeFields = (
     s: SessionItem,
@@ -321,6 +322,20 @@ function mergeNodeSessions(
         : prev.agentAvailable !== undefined && nextStatus !== "running"
           ? prev.agentAvailable
           : undefined;
+    const nextOrigin = s.origin ?? prev.origin;
+    const nextParentSessionId = s.parentSessionId ?? prev.parentSessionId;
+    const nextSubagentMode = s.subagentMode ?? prev.subagentMode;
+    const nextSubagentLabel = s.subagentLabel ?? prev.subagentLabel;
+    const nextSubagentName = s.subagentName ?? prev.subagentName;
+    const nextSubagentTiming = s.subagentTiming ?? prev.subagentTiming;
+    const preservedPrevChildren = prev.subagentChildren?.filter((child) =>
+      incomingIds.has(child.id),
+    );
+    const nextSubagentChildren =
+      s.subagentChildren ??
+      (preservedPrevChildren && preservedPrevChildren.length > 0
+        ? preservedPrevChildren
+        : undefined);
     return {
       ...s,
       project: wt.project,
@@ -346,6 +361,25 @@ function mergeNodeSessions(
       ...(nextEngineLabel !== undefined ? { engineLabel: nextEngineLabel } : {}),
       ...(nextAgentAvailable !== undefined
         ? { agentAvailable: nextAgentAvailable }
+        : {}),
+      ...(nextOrigin !== undefined ? { origin: nextOrigin } : {}),
+      ...(nextParentSessionId !== undefined
+        ? { parentSessionId: nextParentSessionId }
+        : {}),
+      ...(nextSubagentMode !== undefined
+        ? { subagentMode: nextSubagentMode }
+        : {}),
+      ...(nextSubagentLabel !== undefined
+        ? { subagentLabel: nextSubagentLabel }
+        : {}),
+      ...(nextSubagentName !== undefined
+        ? { subagentName: nextSubagentName }
+        : {}),
+      ...(nextSubagentTiming !== undefined
+        ? { subagentTiming: nextSubagentTiming }
+        : {}),
+      ...(nextSubagentChildren !== undefined
+        ? { subagentChildren: nextSubagentChildren }
         : {}),
       ...(queuedCount !== undefined ? { queuedCount } : {}),
       provider: s.provider ?? prev.provider,

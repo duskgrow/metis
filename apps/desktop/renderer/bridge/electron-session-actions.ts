@@ -836,6 +836,7 @@ export function createElectronSessionActions(
       markStepEnded(state, sessionId);
       queuedMap[sessionId] = [];
       const target = state.sessions.find((s) => s.id === sessionId);
+      const prevStatus = target?.status;
       if (
         target &&
         (target.status === "running" ||
@@ -853,6 +854,16 @@ export function createElectronSessionActions(
           api.acp?.sessionCancel({ nodeId, sessionId }),
         );
         if (!res?.ok) {
+          if (res?.code === "SUBAGENT_NOT_CANCELLABLE") {
+            abortingSessions?.delete(sessionId);
+            if (target && prevStatus) {
+              target.status = prevStatus;
+              emit();
+            }
+            if (prevStatus === "running" || prevStatus === "approval") {
+              acpPoller?.startPolling(nodeId, sessionId);
+            }
+          }
           recordError(res, "停止外部引擎会话失败");
           return;
         }

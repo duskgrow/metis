@@ -39,4 +39,12 @@ test('formatUserError preserves existing rules and cleans fallback errors', () =
   )
   assert.equal(formatUserError(null), '操作失败，请稍后重试。')
   assert.equal(formatUserError('   '), '操作失败，请稍后重试。')
+  assert.equal(
+    formatUserError('SUBAGENT_NOT_CANCELLABLE'),
+    '当前外部引擎子会话不支持单独停止，请停止父会话或等待其自然完成。',
+  )
+  assert.equal(
+    formatUserError('ACP subagent sessions are read-only'),
+    '外部引擎子会话为只读视图，请在父会话中继续对话。',
+  )
 })

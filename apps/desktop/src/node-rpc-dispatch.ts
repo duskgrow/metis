@@ -181,15 +181,19 @@ async function dispatchAcp(
         return toAcpHttpError(error);
       }
     }
-    case "acp:sessionCancel":
-      return !sessionId
-        ? invalid("missing_session_id")
-        : ok(
-            await handle.fetchJson(
-              "/api/metis/acp/sessions/cancel",
-              jsonPostInit({ sessionId }),
-            ),
-          );
+    case "acp:sessionCancel": {
+      if (!sessionId) return invalid("missing_session_id");
+      try {
+        return ok(
+          await handle.fetchJson(
+            "/api/metis/acp/sessions/cancel",
+            jsonPostInit({ sessionId }),
+          ),
+        );
+      } catch (error) {
+        return toAcpHttpError(error);
+      }
+    }
     case "acp:sessionPermission": {
       const requestId = strTrim(p, "requestId");
       if (!sessionId || !requestId) return invalid("missing_permission_fields");

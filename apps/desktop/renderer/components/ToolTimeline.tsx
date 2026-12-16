@@ -38,6 +38,7 @@ const SUBAGENT_TOOL_EXACT = new Set([
   "subagents",
   "sub_agent",
   "spawn_subagent",
+  "invoke_subagent",
   "run_subagent",
   "call_subagent",
   "delegate",
@@ -45,11 +46,19 @@ const SUBAGENT_TOOL_EXACT = new Set([
   "task",
   "agent",
   "spawn_agent",
+  "spawnagent",
+]);
+
+const SUBAGENT_NON_DRILLDOWN_TOOLS = new Set([
+  "manage_subagents",
+  "manage_subagent",
+  "list_subagents",
 ]);
 
 export function isSubagentToolName(toolName: string): boolean {
   const norm = toolName.trim().toLowerCase();
   if (!norm) return false;
+  if (SUBAGENT_NON_DRILLDOWN_TOOLS.has(norm)) return false;
   if (SUBAGENT_TOOL_EXACT.has(norm)) return true;
   return norm.includes("subagent") || norm.includes("delegate");
 }
@@ -90,6 +99,9 @@ export function matchSubagentChildForTool(
   allSessions: readonly SessionItem[],
 ): MatchedSubagentTarget | null {
   if (!parentSession) return null;
+  if (SUBAGENT_NON_DRILLDOWN_TOOLS.has(tool.name.trim().toLowerCase())) {
+    return null;
+  }
 
   const sessionById = new Map<string, SessionItem>();
   for (const s of allSessions) sessionById.set(s.id, s);
@@ -121,6 +133,26 @@ export function matchSubagentChildForTool(
         mode: existing?.subagentMode ?? child.mode,
         status: existing?.status,
       });
+    }
+  }
+
+  // 0. Explicit tool.subagentSessionId / originChildSessionId match (highest priority)
+  const explicitChildId =
+    tool.subagentSessionId?.trim() || tool.originChildSessionId?.trim();
+  if (explicitChildId) {
+    const exactCand = candidates.get(explicitChildId);
+    if (exactCand) return exactCand;
+    const directSession = sessionById.get(explicitChildId);
+    if (directSession && directSession.id !== parentSession.id) {
+      return {
+        id: directSession.id,
+        label:
+          directSession.subagentLabel ||
+          directSession.subagentName ||
+          directSession.title,
+        mode: directSession.subagentMode,
+        status: directSession.status,
+      };
     }
   }
 
@@ -164,9 +196,13 @@ export function matchSubagentChildForTool(
 
   if (!isSubagentToolName(tool.name)) return null;
 
-  // 2. Match by label / name / title
-  const hints = [
+  // 2. Match by label / name / title / Role (and TypeName as lower-priority fallback)
+  const primaryHints = [
     ...extractStringFields(inputRec, [
+      "Role",
+      "Name",
+      "Label",
+      "Title",
       "label",
       "name",
       "title",
@@ -175,40 +211,56 @@ export function matchSubagentChildForTool(
       "task",
       "description",
     ]),
-    ...extractStringFields(outputRec, ["label", "name", "title"]),
+    ...extractStringFields(outputRec, [
+      "Role",
+      "Name",
+      "Label",
+      "Title",
+      "label",
+      "name",
+      "title",
+    ]),
     tool.summary,
   ]
     .map((v) => v.trim().toLowerCase())
     .filter((v) => v.length >= 2);
 
-  if (hints.length > 0) {
+  const typeHints = [
+    ...extractStringFields(inputRec, ["TypeName", "typeName"]),
+    ...extractStringFields(outputRec, ["TypeName", "typeName"]),
+  ]
+    .map((v) => v.trim().toLowerCase())
+    .filter((v) => v.length >= 2);
+
+  const primaryNamesOf = (cand: MatchedSubagentTarget): string[] => {
+    const s = sessionById.get(cand.id);
+    return [cand.label, s?.subagentLabel, s?.title]
+      .filter((v): v is string => Boolean(v && v.trim()))
+      .map((v) => v.trim().toLowerCase());
+  };
+
+  const allNamesOf = (cand: MatchedSubagentTarget): string[] => {
+    const s = sessionById.get(cand.id);
+    return [cand.label, s?.subagentLabel, s?.subagentName, s?.title]
+      .filter((v): v is string => Boolean(v && v.trim()))
+      .map((v) => v.trim().toLowerCase());
+  };
+
+  if (primaryHints.length > 0) {
+    // 2a. Exact match on primary hints against all candidate names
     for (const cand of candidateList) {
-      const s = sessionById.get(cand.id);
-      const names = [
-        cand.label,
-        s?.subagentLabel,
-        s?.subagentName,
-        s?.title,
-      ]
-        .filter((v): v is string => Boolean(v && v.trim()))
-        .map((v) => v.trim().toLowerCase());
+      const names = allNamesOf(cand);
       for (const name of names) {
-        if (hints.some((h) => h === name)) return cand;
+        if (primaryHints.some((h) => h === name)) return cand;
       }
     }
+    // 2b. Substring match on primary hints against primary label/title first
+    // (avoids matching a shared TypeName like "(research)" on the wrong sibling)
     for (const cand of candidateList) {
-      const s = sessionById.get(cand.id);
-      const names = [
-        cand.label,
-        s?.subagentLabel,
-        s?.subagentName,
-        s?.title,
-      ]
-        .filter((v): v is string => Boolean(v && v.trim().length >= 3))
-        .map((v) => v.trim().toLowerCase());
+      const names = primaryNamesOf(cand).filter((v) => v.length >= 3);
       for (const name of names) {
         if (
-          hints.some(
+          primaryHints.some(
             (h) =>
               h.includes(name) || (h.length >= 3 && name.includes(h)),
           )
@@ -217,6 +269,40 @@ export function matchSubagentChildForTool(
         }
       }
     }
+    // 2c. Substring match on primary hints against subagentName if unique
+    const nameMatches: MatchedSubagentTarget[] = [];
+    for (const cand of candidateList) {
+      const subName = sessionById.get(cand.id)?.subagentName?.trim().toLowerCase();
+      if (!subName || subName.length < 3) continue;
+      if (
+        primaryHints.some(
+          (h) =>
+            h.includes(subName) || (h.length >= 3 && subName.includes(h)),
+        )
+      ) {
+        nameMatches.push(cand);
+      }
+    }
+    if (nameMatches.length === 1) return nameMatches[0]!;
+  }
+
+  // 2d. TypeName fallback only when uniquely identifying a single child
+  if (typeHints.length > 0) {
+    const exactTypeMatches = candidateList.filter((cand) => {
+      const names = allNamesOf(cand);
+      return names.some((name) => typeHints.some((h) => h === name));
+    });
+    if (exactTypeMatches.length === 1) return exactTypeMatches[0]!;
+
+    const partialTypeMatches = candidateList.filter((cand) => {
+      const names = allNamesOf(cand).filter((v) => v.length >= 3);
+      return names.some((name) =>
+        typeHints.some(
+          (h) => h.includes(name) || (h.length >= 3 && name.includes(h)),
+        ),
+      );
+    });
+    if (partialTypeMatches.length === 1) return partialTypeMatches[0]!;
   }
 
   // 3. Unambiguous single-child fallback for subagent tool cards

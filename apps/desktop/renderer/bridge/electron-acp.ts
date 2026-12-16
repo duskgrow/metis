@@ -1,4 +1,9 @@
-import { formatClockTime, formatRelativeTime } from "./dsh-normalizers";
+import {
+  formatClockTime,
+  formatRelativeTime,
+  parseSubagentCatalog,
+  parseSubagentTiming,
+} from "./dsh-normalizers";
 import { safeInvoke, type ElectronDesktopApi } from "./electron-ipc-types";
 import { nextSeqFor } from "./snapshot-utils";
 import type {
@@ -27,6 +32,254 @@ export const acpDriverIdFromProvider = (provider: string): string =>
   provider.slice("acp:".length);
 export const isAcpSessionId = (sessionId?: string | null): boolean =>
   Boolean(sessionId && sessionId.startsWith("acp-"));
+
+const ACP_TOOL_PREVIEW_MAX_CHARS = 1200;
+const DEFAULT_ACTIVE_POLL_INTERVAL_MS = 250;
+const DEFAULT_CHILD_WAIT_POLL_INTERVAL_MS = 1000;
+
+const SUBAGENT_SUMMARY_TOOL_NAMES = new Set([
+  "invoke_subagent",
+  "spawn_subagent",
+  "spawn_agent",
+  "spawnagent",
+  "subagent",
+  "sub_agent",
+  "run_subagent",
+  "call_subagent",
+  "delegate",
+  "delegate_task",
+  "task",
+  "agent",
+]);
+
+function normalizeAcpSubagentMode(
+  raw: unknown,
+): "one-shot" | "continuable" | "unknown" | undefined {
+  if (raw === "one-shot" || raw === "continuable" || raw === "unknown") {
+    return raw;
+  }
+  return undefined;
+}
+
+function mapAcpStateToSessionStatus(
+  rawState?: string,
+  hasPendingPerms?: boolean,
+  archived?: boolean,
+): SessionItem["status"] {
+  if (archived) return "archived";
+  if (hasPendingPerms) return "approval";
+  const lower = rawState?.trim().toLowerCase();
+  if (
+    lower === "running" ||
+    lower === "active" ||
+    lower === "in_progress" ||
+    lower === "busy" ||
+    lower === "alive"
+  ) {
+    return "running";
+  }
+  if (
+    lower === "requires_action" ||
+    lower === "waiting_permission" ||
+    lower === "waiting_for_permission" ||
+    lower === "paused"
+  ) {
+    return "approval";
+  }
+  return "idle";
+}
+
+function extractAcpDriverId(sessionId: string, provider?: string): string {
+  if (provider && isAcpProvider(provider)) {
+    const fromProvider = acpDriverIdFromProvider(provider).trim();
+    if (fromProvider) return fromProvider;
+  }
+  const subMatch = /^acp-(.+?)-sub-/.exec(sessionId);
+  if (subMatch?.[1]) return subMatch[1];
+  const uuidMatch =
+    /^acp-(.+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.exec(
+      sessionId,
+    );
+  if (uuidMatch?.[1]) return uuidMatch[1];
+  if (sessionId.startsWith("acp-")) {
+    const seg = sessionId.slice("acp-".length).split("-")[0]?.trim();
+    if (seg) return seg;
+  }
+  return "acp";
+}
+
+function toChildMetisSessionId(
+  rawChildId: string,
+  parentSessionId: string,
+  parentProvider?: string,
+): string {
+  const trimmed = rawChildId.trim();
+  if (trimmed.startsWith("acp-")) return trimmed;
+  const driverId = extractAcpDriverId(parentSessionId, parentProvider);
+  return `acp-${driverId}-sub-${trimmed}`;
+}
+
+function formatToolPreview(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") {
+    return value.length > 0
+      ? value.slice(0, ACP_TOOL_PREVIEW_MAX_CHARS)
+      : undefined;
+  }
+  try {
+    const serialized = JSON.stringify(value);
+    if (!serialized) return undefined;
+    return serialized.slice(0, ACP_TOOL_PREVIEW_MAX_CHARS);
+  } catch {
+    return undefined;
+  }
+}
+
+function extractNestedText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value.map(extractNestedText).join("");
+  }
+  if (isRec(value)) {
+    if (typeof value.text === "string") return value.text;
+    if (value.content !== undefined) return extractNestedText(value.content);
+  }
+  return "";
+}
+
+function extractTextFromToolContent(content: unknown): string | undefined {
+  if (content === undefined || content === null) return undefined;
+  if (typeof content === "string") {
+    return content.length > 0 ? content : undefined;
+  }
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const item of content) {
+      if (isRec(item) && item.type === "session") continue;
+      const text = extractNestedText(item);
+      if (text.length > 0) parts.push(text);
+    }
+    return parts.length > 0 ? parts.join("\n") : undefined;
+  }
+  if (isRec(content) && content.type !== "session") {
+    const text = extractNestedText(content);
+    return text.length > 0 ? text : undefined;
+  }
+  return undefined;
+}
+
+function parseInputRecord(rawInput: unknown): Rec | null {
+  if (isRec(rawInput)) return rawInput;
+  if (typeof rawInput === "string") {
+    const trimmed = rawInput.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (isRec(parsed)) return parsed;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function formatSubagentToolSummary(
+  toolName: string,
+  rawInput: unknown,
+  isSubagentTool?: boolean,
+): string | undefined {
+  const inputRec = parseInputRecord(rawInput);
+  if (!inputRec) return undefined;
+  const normName = toolName.trim().toLowerCase();
+  const isSubagent =
+    Boolean(isSubagentTool) ||
+    SUBAGENT_SUMMARY_TOOL_NAMES.has(normName) ||
+    (normName.includes("subagent") && !normName.includes("manage"));
+  const role = str(inputRec.Role) ?? str(inputRec.role);
+  const typeName = str(inputRec.TypeName) ?? str(inputRec.typeName);
+  if (role && typeName) {
+    return role.toLowerCase() === typeName.toLowerCase()
+      ? role
+      : `${role} (${typeName})`;
+  }
+  if (role) return role;
+  if (isSubagent) {
+    const label =
+      str(inputRec.Label) ??
+      str(inputRec.label) ??
+      str(inputRec.Name) ??
+      str(inputRec.name) ??
+      str(inputRec.Title) ??
+      str(inputRec.title);
+    if (label && typeName) {
+      return label.toLowerCase() === typeName.toLowerCase()
+        ? label
+        : `${label} (${typeName})`;
+    }
+    if (label) return label;
+    if (typeName) return typeName;
+  }
+  return undefined;
+}
+
+function isGenericToolSummary(summary: string, toolName: string): boolean {
+  const normSummary = summary.trim().toLowerCase();
+  const normTool = toolName.trim().toLowerCase();
+  if (!normSummary || normSummary === "tool") return true;
+  if (!normTool) return false;
+  return (
+    normSummary === normTool ||
+    normSummary === `run ${normTool}` ||
+    normSummary === `running ${normTool}` ||
+    normSummary === `call ${normTool}`
+  );
+}
+
+function upsertSubagentChildEntry(
+  parent: SessionItem,
+  entry: {
+    readonly id: string;
+    readonly mode: "one-shot" | "continuable" | "external" | "unknown";
+    readonly createdAt?: number;
+    readonly label?: string;
+    readonly name?: string;
+  },
+): void {
+  const list = parent.subagentChildren ? [...parent.subagentChildren] : [];
+  const idx = list.findIndex((c) => c.id === entry.id);
+  if (idx >= 0) {
+    const prev = list[idx]!;
+    list[idx] = {
+      id: entry.id,
+      mode: prev.mode !== "unknown" ? prev.mode : entry.mode,
+      ...(prev.createdAt !== undefined
+        ? { createdAt: prev.createdAt }
+        : entry.createdAt !== undefined
+          ? { createdAt: entry.createdAt }
+          : {}),
+      ...(entry.label
+        ? { label: entry.label }
+        : prev.label
+          ? { label: prev.label }
+          : {}),
+      ...(entry.name
+        ? { name: entry.name }
+        : prev.name
+          ? { name: prev.name }
+          : {}),
+    };
+  } else {
+    list.push({
+      id: entry.id,
+      mode: entry.mode,
+      ...(entry.createdAt !== undefined ? { createdAt: entry.createdAt } : {}),
+      ...(entry.label ? { label: entry.label } : {}),
+      ...(entry.name ? { name: entry.name } : {}),
+    });
+  }
+  parent.subagentChildren = list;
+}
 
 export function buildExternalModelEntries(
   engines: readonly ExternalEngineInfo[],
@@ -135,13 +388,27 @@ export function normalizeAcpSessionSummary(
   const pendingPerms = Array.isArray(raw.pendingPermissions)
     ? raw.pendingPermissions
     : [];
-  const status: SessionItem["status"] = archived
-    ? "archived"
-    : pendingPerms.length > 0
-      ? "approval"
-      : rawState === "running"
-        ? "running"
-        : "idle";
+  const status = mapAcpStateToSessionStatus(
+    rawState,
+    pendingPerms.length > 0,
+    archived,
+  );
+
+  const origin: SessionItem["origin"] =
+    raw.origin === "subagent" ? "subagent" : undefined;
+  const parentSessionId = str(raw.parentSessionId);
+  const subagentMode =
+    normalizeAcpSubagentMode(raw.subagentMode) ??
+    (origin === "subagent" ? "one-shot" : undefined);
+  const subagentLabel = str(raw.subagentLabel);
+  const subagentName = str(raw.subagentName);
+  const subagentTiming = parseSubagentTiming(raw.subagentTiming);
+  const subagentChildren = parseSubagentCatalog(raw.subagentChildren);
+  const explicitTitle = str(raw.title);
+  const title =
+    origin === "subagent"
+      ? explicitTitle || subagentLabel || subagentName || "Subagent"
+      : (explicitTitle ?? `${driverId} 会话`);
 
   const configOptions = Array.isArray(raw.configOptions)
     ? raw.configOptions
@@ -164,7 +431,7 @@ export function normalizeAcpSessionSummary(
 
   return {
     id,
-    title: str(raw.title) ?? `${driverId} 会话`,
+    title,
     hostId: host.id,
     hostName: host.name,
     isRemote: !host.isLocal,
@@ -175,6 +442,13 @@ export function normalizeAcpSessionSummary(
     ...(isManagedWorktree !== undefined ? { isManagedWorktree } : {}),
     ...(repoRoot ? { repoRoot } : {}),
     ...(mainRepoRoot ? { mainRepoRoot } : {}),
+    ...(origin ? { origin } : {}),
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(subagentMode ? { subagentMode } : {}),
+    ...(subagentLabel ? { subagentLabel } : {}),
+    ...(subagentName ? { subagentName } : {}),
+    ...(subagentTiming ? { subagentTiming } : {}),
+    ...(subagentChildren ? { subagentChildren } : {}),
     status,
     unread: false,
     pinned: false,
@@ -214,12 +488,15 @@ export interface AcpPollerDeps {
     cwd: string,
     sessionId?: string,
   ) => void;
+  readonly activePollIntervalMs?: number;
+  readonly childWaitPollIntervalMs?: number;
 }
 
 export interface AcpSessionPoller {
   startPolling(nodeId: string, sessionId: string): void;
   stopPolling(sessionId: string): void;
   pollOnce(nodeId: string, sessionId: string): Promise<void>;
+  isPolling?(sessionId: string): boolean;
   resolvePermissionOptionId(
     requestId: string,
     decision: "allow_once" | "allow_session" | "deny",
@@ -272,68 +549,208 @@ function appendTextBlock(
   msg.blocks = blocks;
 }
 
-function upsertToolCall(msg: MessageItem, rawTool: Rec): void {
+interface ToolUpsertContext {
+  readonly sessionId: string;
+  readonly provider?: string;
+  readonly timestamp: number;
+  readonly toolStartedAt: Map<string, number>;
+}
+
+function upsertToolCall(
+  msg: MessageItem,
+  rawTool: Rec,
+  ctx: ToolUpsertContext,
+): void {
   const id = str(rawTool.toolCallId) ?? "tool";
-  const name = str(rawTool.name) ?? str(rawTool.title) ?? "tool";
-  const title = str(rawTool.title) ?? name;
+  const incomingName = str(rawTool.name);
+  const incomingTitle = str(rawTool.title);
   const rawStatus = str(rawTool.status);
-  const status: ToolCallItem["status"] =
-    rawStatus === "completed"
-      ? "done"
-      : rawStatus === "failed" || rawStatus === "cancelled"
-        ? "error"
-        : "running";
+  const incomingStatus: ToolCallItem["status"] | undefined =
+    rawStatus === undefined
+      ? undefined
+      : rawStatus === "completed"
+        ? "done"
+        : rawStatus === "failed" || rawStatus === "cancelled"
+          ? "error"
+          : "running";
 
   const blocks: AssistantBlock[] = msg.blocks ? [...msg.blocks] : [];
-  const tail = blocks[blocks.length - 1];
-  const toolItem: ToolCallItem = {
-    id,
-    name,
-    summary: title,
-    status,
-    durationMs: 0,
-    ...(rawTool.rawInput !== undefined
-      ? { inputPreview: JSON.stringify(rawTool.rawInput).slice(0, 200) }
-      : {}),
-    ...(rawTool.rawOutput !== undefined
-      ? { outputPreview: JSON.stringify(rawTool.rawOutput).slice(0, 200) }
-      : {}),
-  };
 
-  // Update existing tool anywhere in blocks, or append to trailing tools block
+  // Locate existing tool entry if this is a tool_call_update
+  let existingBlockIdx = -1;
+  let existingToolIdx = -1;
+  let existing: ToolCallItem | undefined;
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
     const b = blocks[i];
     if (b && b.kind === "tools") {
       const idx = b.tools.findIndex((t) => t.id === id);
       if (idx !== -1) {
-        const nextTools = [...b.tools];
-        nextTools[idx] = { ...nextTools[idx]!, ...toolItem };
-        blocks[i] = { kind: "tools", tools: nextTools };
-        msg.blocks = blocks;
-        return;
+        existingBlockIdx = i;
+        existingToolIdx = idx;
+        existing = b.tools[idx];
+        break;
       }
     }
   }
+
+  const name = existing
+    ? (incomingName ??
+      (existing.name && existing.name !== "tool"
+        ? existing.name
+        : (incomingTitle ?? existing.name ?? "tool")))
+    : (incomingName ?? incomingTitle ?? "tool");
+
+  const status: ToolCallItem["status"] =
+    incomingStatus ?? existing?.status ?? "running";
+
+  const subagentSummary = formatSubagentToolSummary(
+    name,
+    rawTool.rawInput,
+    rawTool.isSubagentTool === true,
+  );
+
+  let summary: string;
+  if (subagentSummary) {
+    summary = subagentSummary;
+  } else if (existing) {
+    if (
+      incomingTitle &&
+      (isGenericToolSummary(existing.summary, existing.name) ||
+        !isGenericToolSummary(incomingTitle, name))
+    ) {
+      summary = incomingTitle;
+    } else {
+      summary = existing.summary || incomingTitle || name;
+    }
+  } else {
+    summary = incomingTitle ?? name;
+  }
+
+  const startKey = `${ctx.sessionId}:${id}`;
+  let durationMs = existing?.durationMs ?? 0;
+  if (status === "running") {
+    if (!ctx.toolStartedAt.has(startKey)) {
+      ctx.toolStartedAt.set(startKey, ctx.timestamp);
+    }
+  } else {
+    const started = ctx.toolStartedAt.get(startKey);
+    if (started !== undefined) {
+      durationMs = Math.max(0, ctx.timestamp - started);
+      ctx.toolStartedAt.delete(startKey);
+    }
+  }
+
+  const inputPreview = formatToolPreview(rawTool.rawInput);
+  const rawOutputPreview = formatToolPreview(rawTool.rawOutput);
+  const textContentPreview =
+    typeof rawTool.textContent === "string" && rawTool.textContent.length > 0
+      ? rawTool.textContent.slice(0, ACP_TOOL_PREVIEW_MAX_CHARS)
+      : undefined;
+  const contentBlockPreview =
+    !rawOutputPreview && !textContentPreview
+      ? formatToolPreview(extractTextFromToolContent(rawTool.content))
+      : undefined;
+  const outputPreview =
+    rawOutputPreview ?? textContentPreview ?? contentBlockPreview;
+
+  const refSessionIds = Array.isArray(rawTool.referencedSessionIds)
+    ? rawTool.referencedSessionIds.filter(
+        (v): v is string => typeof v === "string" && v.trim().length > 0,
+      )
+    : [];
+  const firstRefId = refSessionIds[0]?.trim();
+  const originChildDriverId = str(rawTool.originChildDriverSessionId);
+  const originChildSessionId = originChildDriverId
+    ? toChildMetisSessionId(originChildDriverId, ctx.sessionId, ctx.provider)
+    : undefined;
+  const rawSubagentId = firstRefId ?? originChildDriverId;
+  const subagentSessionId = rawSubagentId
+    ? toChildMetisSessionId(rawSubagentId, ctx.sessionId, ctx.provider)
+    : undefined;
+
+  const nextTool: ToolCallItem = {
+    ...(existing ?? {}),
+    id,
+    name,
+    summary,
+    status,
+    durationMs,
+    ...(inputPreview !== undefined ? { inputPreview } : {}),
+    ...(outputPreview !== undefined ? { outputPreview } : {}),
+    ...(subagentSessionId !== undefined ? { subagentSessionId } : {}),
+    ...(originChildSessionId !== undefined ? { originChildSessionId } : {}),
+  };
+
+  if (existingBlockIdx !== -1 && existingToolIdx !== -1) {
+    const block = blocks[existingBlockIdx];
+    if (block && block.kind === "tools") {
+      const nextTools = [...block.tools];
+      nextTools[existingToolIdx] = nextTool;
+      blocks[existingBlockIdx] = { kind: "tools", tools: nextTools };
+      msg.blocks = blocks;
+      return;
+    }
+  }
+
+  const tail = blocks[blocks.length - 1];
   if (tail && tail.kind === "tools") {
     blocks[blocks.length - 1] = {
       kind: "tools",
-      tools: [...tail.tools, toolItem],
+      tools: [...tail.tools, nextTool],
     };
   } else {
-    blocks.push({ kind: "tools", tools: [toolItem] });
+    blocks.push({ kind: "tools", tools: [nextTool] });
   }
   msg.blocks = blocks;
 }
 
 export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
   const { api, state, emit, onGitRefresh } = deps;
+  const activePollMs =
+    deps.activePollIntervalMs ?? DEFAULT_ACTIVE_POLL_INTERVAL_MS;
+  const childWaitPollMs =
+    deps.childWaitPollIntervalMs ?? DEFAULT_CHILD_WAIT_POLL_INTERVAL_MS;
   const lastSeqBySession = new Map<string, number>();
   const timers = new Map<string, ReturnType<typeof setInterval>>();
+  const timerIntervals = new Map<string, number>();
   const pollGeneration = new Map<string, number>();
+  const toolStartedAt = new Map<string, number>();
   const permOptionsByRequest = new Map<
     string,
     ReadonlyArray<{ readonly optionId: string; readonly kind?: string }>
   >();
+
+  const hasActiveSubagentChildren = (parentId: string): boolean =>
+    state.sessions.some(
+      (child) =>
+        child.parentSessionId === parentId &&
+        !child.archived &&
+        (child.status === "running" ||
+          child.status === "approval" ||
+          child.status === "question"),
+    );
+
+  const scheduleTimer = (
+    nodeId: string,
+    sessionId: string,
+    intervalMs: number,
+  ): void => {
+    if (
+      timers.has(sessionId) &&
+      timerIntervals.get(sessionId) === intervalMs
+    ) {
+      return;
+    }
+    const existingTimer = timers.get(sessionId);
+    if (existingTimer) {
+      clearInterval(existingTimer);
+    }
+    const timer = setInterval(() => {
+      void pollOnce(nodeId, sessionId);
+    }, intervalMs);
+    timers.set(sessionId, timer);
+    timerIntervals.set(sessionId, intervalMs);
+  };
 
   const applyEventEnvelope = (sessionId: string, env: Rec): boolean => {
     const seq = num(env.seq);
@@ -412,7 +829,246 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     }
     if (kind === "tool_call" && isRec(ev.tool)) {
       const msg = ensureStreamingAssistant(state, sessionId);
-      upsertToolCall(msg, ev.tool);
+      upsertToolCall(msg, ev.tool, {
+        sessionId,
+        provider: session?.provider,
+        timestamp: num(env.timestamp) ?? Date.now(),
+        toolStartedAt,
+      });
+      return true;
+    }
+    if (kind === "subagent") {
+      const childDriverId = str(ev.childSessionId);
+      if (!childDriverId) return false;
+      const title = str(ev.title);
+      const description = str(ev.description);
+      const eventCwd = str(ev.cwd);
+      const rawSubState = str(ev.state);
+      const explicitMetisId = isRec(ev.payload)
+        ? str(ev.payload.childMetisSessionId)
+        : undefined;
+      const childMetisId = toChildMetisSessionId(
+        explicitMetisId ?? childDriverId,
+        sessionId,
+        session?.provider,
+      );
+      const childStatus = mapAcpStateToSessionStatus(rawSubState);
+      const ts = num(env.timestamp) ?? Date.now();
+      const driverId = extractAcpDriverId(sessionId, session?.provider);
+
+      const existingChild = state.sessions.find((s) => s.id === childMetisId);
+      if (existingChild) {
+        existingChild.origin = "subagent";
+        existingChild.parentSessionId = sessionId;
+        if (!existingChild.subagentMode) {
+          existingChild.subagentMode = "one-shot";
+        }
+        if (title) {
+          existingChild.subagentLabel = title;
+          existingChild.title = title;
+        }
+        if (description) {
+          existingChild.subagentName = description;
+          if (!existingChild.title || existingChild.title === "Subagent") {
+            existingChild.title = description;
+          }
+        }
+        if (eventCwd && !existingChild.cwd) {
+          existingChild.cwd = eventCwd;
+        }
+        if (rawSubState && !existingChild.archived) {
+          existingChild.status = childStatus;
+          existingChild.telemetry.backgroundJobs =
+            childStatus === "running" ? 1 : 0;
+        }
+        existingChild.updatedLabel = formatRelativeTime(ts);
+      } else {
+        const childCwd = eventCwd ?? session?.cwd ?? "";
+        const childProject =
+          session?.project ??
+          (childCwd ? pathBaseName(childCwd) || childCwd : "workspace");
+        const childSession: SessionItem = {
+          id: childMetisId,
+          title: title || description || "Subagent",
+          hostId: session?.hostId ?? "",
+          hostName: session?.hostName ?? "",
+          isRemote: session?.isRemote ?? false,
+          project: childProject,
+          cwd: childCwd,
+          branch: session?.branch ?? "",
+          ...(session?.isWorktree !== undefined
+            ? { isWorktree: session.isWorktree }
+            : {}),
+          ...(session?.isManagedWorktree !== undefined
+            ? { isManagedWorktree: session.isManagedWorktree }
+            : {}),
+          ...(session?.repoRoot ? { repoRoot: session.repoRoot } : {}),
+          ...(session?.mainRepoRoot
+            ? { mainRepoRoot: session.mainRepoRoot }
+            : {}),
+          origin: "subagent",
+          parentSessionId: sessionId,
+          subagentMode: "one-shot",
+          ...(title ? { subagentLabel: title } : {}),
+          ...(description ? { subagentName: description } : {}),
+          status: childStatus,
+          unread: false,
+          pinned: false,
+          archived: false,
+          updatedLabel: formatRelativeTime(ts),
+          updatedAtMs: ts,
+          engineLabel: session?.engineLabel ?? driverId,
+          provider: session?.provider ?? `acp:${driverId}`,
+          ...(session?.model ? { model: session.model } : {}),
+          ...(session?.effort ? { effort: session.effort } : {}),
+          telemetry: {
+            hostName: session?.hostName ?? "",
+            branch: session?.branch ?? "",
+            mcpConnected: session?.telemetry.mcpConnected ?? 0,
+            backgroundJobs: childStatus === "running" ? 1 : 0,
+            tokPerSec: 0,
+            cacheHitPct: 0,
+            contextPct: 0,
+            contextTokens: "",
+          },
+        };
+        state.sessions.push(childSession);
+      }
+
+      if (session) {
+        upsertSubagentChildEntry(session, {
+          id: childMetisId,
+          mode: existingChild?.subagentMode ?? "one-shot",
+          createdAt: ts,
+          ...(title ? { label: title } : {}),
+          ...(description ? { name: description } : {}),
+        });
+      }
+      return true;
+    }
+    if (kind === "session_message") {
+      const text = typeof ev.text === "string" ? ev.text : "";
+      if (!text) return false;
+      const rawRole = str(ev.role);
+      const isChunk = ev.isChunk === true;
+      const messageId = str(ev.messageId);
+      const senderSessionId = str(ev.senderSessionId);
+      const ts = num(env.timestamp) ?? Date.now();
+      const list = state.messagesBySession[sessionId] ?? [];
+      state.messagesBySession[sessionId] = list;
+
+      const effectiveRole: "delegated_task" | "child_reply" | "system" =
+        rawRole === "delegated_task" ||
+        rawRole === "child_reply" ||
+        rawRole === "system"
+          ? rawRole
+          : session?.origin === "subagent" && list.length === 0
+            ? "delegated_task"
+            : senderSessionId &&
+                session?.parentSessionId &&
+                (senderSessionId === session.parentSessionId ||
+                  session.parentSessionId.endsWith(senderSessionId))
+              ? "delegated_task"
+              : session?.origin === "subagent"
+                ? "child_reply"
+                : "system";
+
+      if (effectiveRole === "delegated_task") {
+        const stableId = messageId
+          ? `acp-sm-u-${sessionId}-${messageId}`
+          : seq !== undefined
+            ? `acp-sm-u-${sessionId}-${seq}`
+            : `acp-sm-u-${sessionId}-${list.length}`;
+        if (isChunk) {
+          const tail = list[list.length - 1];
+          if (
+            tail &&
+            tail.role === "user" &&
+            !tail.systemContext &&
+            (messageId
+              ? tail.id === stableId
+              : tail.id.startsWith(`acp-sm-u-${sessionId}-`))
+          ) {
+            tail.content += text;
+            return true;
+          }
+          if (messageId) {
+            const existingMsg = list.find(
+              (m) => m.id === stableId && m.role === "user",
+            );
+            if (existingMsg) {
+              existingMsg.content += text;
+              return true;
+            }
+          }
+        } else if (messageId && list.some((m) => m.id === stableId)) {
+          return false;
+        }
+        const tail = list[list.length - 1];
+        if (tail && tail.role === "assistant" && tail.streaming) {
+          tail.streaming = false;
+        }
+        list.push({
+          id: stableId,
+          seq: nextSeqFor(list),
+          role: "user",
+          content: text,
+          timestamp: formatClockTime(ts),
+          createdAt: ts,
+        });
+        return true;
+      }
+
+      if (effectiveRole === "child_reply") {
+        const msg = ensureStreamingAssistant(state, sessionId);
+        const replyKey = messageId ? `acp-sm-a-${sessionId}-${messageId}` : undefined;
+        if (!isChunk && replyKey && msg.mergedIds?.includes(replyKey)) {
+          return false;
+        }
+        appendTextBlock(msg, "text", text);
+        if (!isChunk && replyKey) {
+          msg.mergedIds = [...(msg.mergedIds ?? []), replyKey];
+        }
+        return true;
+      }
+
+      // system notice
+      const sysId = messageId
+        ? `acp-sm-s-${sessionId}-${messageId}`
+        : seq !== undefined
+          ? `acp-sm-s-${sessionId}-${seq}`
+          : `acp-sm-s-${sessionId}-${list.length}`;
+      if (isChunk) {
+        const tail = list[list.length - 1];
+        if (
+          tail &&
+          tail.systemContext &&
+          (messageId
+            ? tail.id === sysId
+            : tail.id.startsWith(`acp-sm-s-${sessionId}-`))
+        ) {
+          tail.content += text;
+          tail.systemContext = {
+            ...tail.systemContext,
+            detail: tail.systemContext.detail + text,
+          };
+          return true;
+        }
+      } else if (messageId && list.some((m) => m.id === sysId)) {
+        return false;
+      }
+      list.push({
+        id: sysId,
+        seq: nextSeqFor(list),
+        role: "user",
+        content: text,
+        systemContext: {
+          label: "子代理通知",
+          detail: text,
+        },
+        timestamp: formatClockTime(ts),
+        createdAt: ts,
+      });
       return true;
     }
     if (kind === "session_info" && session && str(ev.title)) {
@@ -451,7 +1107,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     }
     if (kind === "state_update" && session) {
       const st = str(ev.state);
-      if (st === "idle") {
+      if (st === "idle" || st === "error") {
         const list = state.messagesBySession[sessionId] ?? [];
         const last = list[list.length - 1];
         const wasRunning =
@@ -467,13 +1123,12 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
         }
         if (
           !session.archived &&
-          str(ev.stopReason) === "error" &&
+          (st === "error" || str(ev.stopReason) === "error") &&
           isRec(ev.error) &&
           str(ev.error.message)
         ) {
           state.lastError = str(ev.error.message)!;
         }
-        stopPolling(sessionId);
         if (wasRunning && session.hostId && session.cwd) {
           onGitRefresh?.(session.hostId, session.cwd, sessionId);
         }
@@ -482,7 +1137,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           session.status = "running";
           session.telemetry.backgroundJobs = 1;
         }
-      } else if (st === "requires_action") {
+      } else if (st === "requires_action" || st === "waiting_permission") {
         if (!session.archived) {
           session.status = "approval";
         }
@@ -563,6 +1218,12 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     if (!api.acp?.sessionEvents) return;
     const gen = pollGeneration.get(sessionId) ?? 0;
     const sinceSeq = lastSeqBySession.get(sessionId) ?? 0;
+    const preSess = state.sessions.find((s) => s.id === sessionId);
+    const wasBusyBeforePoll = Boolean(
+      preSess &&
+        !preSess.archived &&
+        (preSess.status === "running" || preSess.status === "approval"),
+    );
     const res = await safeInvoke(() =>
       api.acp?.sessionEvents({ nodeId, sessionId, sinceSeq }),
     );
@@ -573,10 +1234,39 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     for (const env of events) {
       if (isRec(env) && applyEventEnvelope(sessionId, env)) changed = true;
     }
+    let rawSessState: string | undefined;
     if (isRec(res.data.session)) {
       if (syncPendingPermissions(sessionId, res.data.session)) changed = true;
       const rawSess = res.data.session;
       const sess = state.sessions.find((s) => s.id === sessionId);
+      if (sess) {
+        const nextTiming = parseSubagentTiming(rawSess.subagentTiming);
+        if (
+          nextTiming &&
+          JSON.stringify(sess.subagentTiming) !== JSON.stringify(nextTiming)
+        ) {
+          sess.subagentTiming = nextTiming;
+          changed = true;
+        }
+        const nextChildren = parseSubagentCatalog(rawSess.subagentChildren);
+        if (
+          nextChildren &&
+          JSON.stringify(sess.subagentChildren) !== JSON.stringify(nextChildren)
+        ) {
+          sess.subagentChildren = nextChildren;
+          changed = true;
+        }
+        const nextLabel = str(rawSess.subagentLabel);
+        if (nextLabel && sess.subagentLabel !== nextLabel) {
+          sess.subagentLabel = nextLabel;
+          changed = true;
+        }
+        const nextName = str(rawSess.subagentName);
+        if (nextName && sess.subagentName !== nextName) {
+          sess.subagentName = nextName;
+          changed = true;
+        }
+      }
       if (sess && isRec(rawSess.lastTelemetry)) {
         const tps = num(rawSess.lastTelemetry.estimatedTokPerSec);
         const ttft = num(rawSess.lastTelemetry.ttftMs);
@@ -594,9 +1284,14 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           changed = true;
         }
       }
-      const rawState = str(rawSess.state);
+      rawSessState = str(rawSess.state);
       const isArchived = Boolean(sess?.archived || rawSess.archived === true);
-      if (isArchived || rawState === "idle" || rawState === "closed") {
+      if (
+        isArchived ||
+        rawSessState === "idle" ||
+        rawSessState === "closed" ||
+        rawSessState === "error"
+      ) {
         const list = state.messagesBySession[sessionId] ?? [];
         const last = list[list.length - 1];
         if (last && last.role === "assistant" && last.streaming) {
@@ -613,16 +1308,62 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
           sess.telemetry.backgroundJobs = 0;
           changed = true;
         }
-      } else if (rawState === "idle" && sess?.status === "running") {
+      } else if (
+        (rawSessState === "idle" ||
+          rawSessState === "closed" ||
+          rawSessState === "error") &&
+        sess?.status === "running"
+      ) {
         sess.status = "idle";
         sess.telemetry.backgroundJobs = 0;
-        stopPolling(sessionId);
         changed = true;
-        if (sess.hostId && sess.cwd) {
+        if (wasBusyBeforePoll && sess.hostId && sess.cwd) {
           onGitRefresh?.(sess.hostId, sess.cwd, sessionId);
         }
+      } else if (rawSessState === "running" && sess && sess.status === "idle") {
+        sess.status = "running";
+        sess.telemetry.backgroundJobs = 1;
+        changed = true;
+      } else if (
+        (rawSessState === "requires_action" ||
+          rawSessState === "waiting_permission") &&
+        sess &&
+        sess.status !== "approval"
+      ) {
+        sess.status = "approval";
+        changed = true;
       }
     }
+
+    const currentSess = state.sessions.find((s) => s.id === sessionId);
+    const isArchivedNow = Boolean(
+      currentSess?.archived ||
+        (isRec(res.data.session) && res.data.session.archived === true),
+    );
+    const activeChildren =
+      !isArchivedNow && hasActiveSubagentChildren(sessionId);
+    const selfActive =
+      !isArchivedNow &&
+      (currentSess
+        ? currentSess.status === "running" ||
+          currentSess.status === "approval" ||
+          currentSess.status === "question"
+        : rawSessState === "running" ||
+          rawSessState === "requires_action" ||
+          rawSessState === "waiting_permission");
+
+    if (isArchivedNow) {
+      if (timers.has(sessionId)) stopPolling(sessionId);
+    } else if (selfActive) {
+      if (timers.has(sessionId)) {
+        scheduleTimer(nodeId, sessionId, activePollMs);
+      }
+    } else if (activeChildren) {
+      scheduleTimer(nodeId, sessionId, childWaitPollMs);
+    } else if (timers.has(sessionId)) {
+      stopPolling(sessionId);
+    }
+
     if (changed) emit();
   };
 
@@ -633,16 +1374,26 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       clearInterval(t);
       timers.delete(sessionId);
     }
+    timerIntervals.delete(sessionId);
   };
 
   const startPolling = (nodeId: string, sessionId: string): void => {
     stopPolling(sessionId);
+    const sess = state.sessions.find((s) => s.id === sessionId);
+    const selfActive =
+      !sess ||
+      sess.status === "running" ||
+      sess.status === "approval" ||
+      sess.status === "question";
+    const intervalMs =
+      !selfActive && hasActiveSubagentChildren(sessionId)
+        ? childWaitPollMs
+        : activePollMs;
+    scheduleTimer(nodeId, sessionId, intervalMs);
     void pollOnce(nodeId, sessionId);
-    const timer = setInterval(() => {
-      void pollOnce(nodeId, sessionId);
-    }, 250);
-    timers.set(sessionId, timer);
   };
+
+  const isPolling = (sessionId: string): boolean => timers.has(sessionId);
 
   const resolvePermissionOptionId = (
     requestId: string,
@@ -679,6 +1430,7 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
     startPolling,
     stopPolling,
     pollOnce,
+    isPolling,
     resolvePermissionOptionId,
     clearPermissionOptions,
     dispose() {
@@ -687,6 +1439,8 @@ export function createAcpSessionPoller(deps: AcpPollerDeps): AcpSessionPoller {
       }
       for (const t of timers.values()) clearInterval(t);
       timers.clear();
+      timerIntervals.clear();
+      toolStartedAt.clear();
       permOptionsByRequest.clear();
     },
   };

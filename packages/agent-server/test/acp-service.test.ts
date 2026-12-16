@@ -1177,4 +1177,431 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
       safeRemoveTree(dir)
     }
   })
+
+  it('applies adaptive 60s low-quota cooldown, reset-boundary refresh, and manual 15s cooldown metadata', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-adaptive-quota-'))
+    let clock = 1_000_000
+    let usageCalls = 0
+    let nextRemainingPct = 80 // healthy (20% used)
+    let nextResetsAt = new Date(clock + 3_600_000).toISOString()
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      now: () => clock,
+      execCommand: async (cmd, args) => {
+        if ((cmd === 'which' || cmd === 'where') && args[0] === 'agy') {
+          return { ok: true, stdout: '/usr/bin/agy\n', stderr: '' }
+        }
+        if (cmd === 'agy' && args[0] === '--version') {
+          return { ok: true, stdout: '1.5.30\n', stderr: '' }
+        }
+        if (cmd === 'agy' && args[0] === 'usage') {
+          usageCalls += 1
+          return {
+            ok: true,
+            stdout: `Gemini Models\tWeekly Limit Remaining\t${nextRemainingPct}%\t${nextResetsAt}\n`,
+            stderr: '',
+          }
+        }
+        return { ok: false, stdout: '', stderr: '' }
+      },
+      probeClient: async () => ({
+        capabilities: {
+          protocolVersion: 1,
+          agentName: 'Antigravity ACP Server',
+          agentVersion: '1.5.30',
+          supportsList: true,
+          supportsLoad: true,
+          supportsResume: true,
+          supportsFork: true,
+          supportsClose: true,
+          supportsDelete: false,
+          supportsAdditionalDirectories: true,
+          supportsImagePrompt: true,
+          supportsAudioPrompt: true,
+          supportsEmbeddedContext: true,
+          supportsHttpMcp: true,
+          supportsStdioMcp: true,
+          supportsLogout: true,
+          supportsAuthStatus: false,
+          supportsQuotaStatus: false,
+          supportsSubagents: false,
+        },
+        authMethods: [],
+      }),
+    })
+    const handler = createAcpFetchHandler(service)
+
+    try {
+      await service.connectEngine('agy')
+      assert.equal(usageCalls, 1)
+
+      // 1) Manual refresh within 15s returns skippedByCooldown + exact cooldownRemainingMs
+      clock += 5_000
+      const coolRes = await handler(new Request(`http://127.0.0.1${ACP_ROUTES.quota}?driverId=agy`))
+      const coolBody = (await coolRes.json()) as {
+        refreshed: boolean
+        skippedByCooldown: boolean
+        cooldownRemainingMs: number
+        results: Record<string, { skippedByCooldown: boolean; cooldownRemainingMs: number }>
+        engines: Array<{ id: string; status: string; quotaCooldownUntilMs?: number }>
+      }
+      assert.equal(coolRes.status, 200)
+      assert.equal(coolBody.refreshed, false)
+      assert.equal(coolBody.skippedByCooldown, true)
+      assert.equal(coolBody.cooldownRemainingMs, 10_000)
+      assert.equal(coolBody.results.agy?.skippedByCooldown, true)
+      assert.equal(coolBody.results.agy?.cooldownRemainingMs, 10_000)
+      assert.equal(coolBody.engines[0]?.quotaCooldownUntilMs, 1_015_000)
+      assert.equal(usageCalls, 1)
+
+      // 2) Healthy quota (20% used): auto refresh at +60s stays quiet; manual refresh switches to low quota (15% remaining -> 85% used)
+      clock += 60_000 // 1_065_000 (65s since probe)
+      await service.refreshQuota('agy', { mode: 'auto' })
+      assert.equal(usageCalls, 1)
+
+      nextRemainingPct = 15 // 85% used -> low quota (< 20% remaining)
+      const lowManualRes = await handler(new Request(`http://127.0.0.1${ACP_ROUTES.quota}?driverId=agy`))
+      const lowManualBody = (await lowManualRes.json()) as {
+        refreshed: boolean
+        skippedByCooldown: boolean
+        cooldownRemainingMs: number
+      }
+      assert.equal(lowManualBody.refreshed, true)
+      assert.equal(lowManualBody.skippedByCooldown, false)
+      assert.equal(lowManualBody.cooldownRemainingMs, 0)
+      assert.equal(usageCalls, 2)
+
+      // 3) Adaptive 60s cooldown when remaining <= 20%: skipped at +30s, runs at +60s
+      clock += 30_000
+      await service.refreshQuota('agy', { mode: 'auto' })
+      assert.equal(usageCalls, 2)
+
+      nextRemainingPct = 90 // back to healthy, with a soon reset boundary
+      const resetTargetMs = clock + 30_000 + 40_000 // 40s after the upcoming probe
+      nextResetsAt = new Date(resetTargetMs).toISOString()
+      clock += 30_000 // total +60s since low-quota probe
+      await service.refreshQuota('agy', { mode: 'auto' })
+      assert.equal(usageCalls, 3)
+
+      // 4) Reset-boundary awareness: healthy quota normally waits 5m, but crossing resetsAt + 5s allows auto refresh (down to 15s floor)
+      clock = resetTargetMs + 5_000 // exact grace boundary: not strictly > resetMs + 5_000
+      await service.refreshQuota('agy', { mode: 'auto' })
+      assert.equal(usageCalls, 3)
+
+      nextResetsAt = new Date(clock + 3_600_000).toISOString()
+      clock = resetTargetMs + 5_001 // strictly past resetMs + 5_000, elapsed 45_001ms >= 15s floor
+      await service.refreshQuota('agy', { mode: 'auto' })
+      assert.equal(usageCalls, 4)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('propagates auth_required status during quota refresh and restores ready status upon recovery', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-auth-prop-'))
+    let clock = 2_000_000
+    let mode: 'ok' | 'auth_required' = 'ok'
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      now: () => clock,
+      execCommand: async (cmd, args) => {
+        if ((cmd === 'which' || cmd === 'where') && args[0] === 'agy') {
+          return { ok: true, stdout: '/usr/bin/agy\n', stderr: '' }
+        }
+        if (cmd === 'agy' && args[0] === '--version') {
+          return { ok: true, stdout: '1.5.30\n', stderr: '' }
+        }
+        if (cmd === 'agy' && args[0] === 'usage') {
+          if (mode === 'auth_required') {
+            return { ok: false, stdout: '', stderr: 'Authentication required: please sign in again' }
+          }
+          return {
+            ok: true,
+            stdout: 'Gemini Models\tWeekly Limit Remaining\t92%\t2026-12-20T15:48:53Z\n',
+            stderr: '',
+          }
+        }
+        return { ok: false, stdout: '', stderr: '' }
+      },
+      probeClient: async () => ({
+        capabilities: {
+          protocolVersion: 1,
+          agentName: 'Antigravity ACP Server',
+          agentVersion: '1.5.30',
+          supportsList: true,
+          supportsLoad: true,
+          supportsResume: true,
+          supportsFork: true,
+          supportsClose: true,
+          supportsDelete: false,
+          supportsAdditionalDirectories: true,
+          supportsImagePrompt: true,
+          supportsAudioPrompt: true,
+          supportsEmbeddedContext: true,
+          supportsHttpMcp: true,
+          supportsStdioMcp: true,
+          supportsLogout: true,
+          supportsAuthStatus: false,
+          supportsQuotaStatus: false,
+          supportsSubagents: false,
+        },
+        authMethods: [],
+      }),
+    })
+    const handler = createAcpFetchHandler(service)
+
+    try {
+      await service.connectEngine('agy')
+      const revBefore = service.getQuotaRevision()
+
+      // Session expires -> quota probe returns auth_required
+      mode = 'auth_required'
+      clock += 20_000
+      const authRes = await handler(new Request(`http://127.0.0.1${ACP_ROUTES.quota}?driverId=agy`))
+      const authBody = (await authRes.json()) as {
+        refreshed: boolean
+        error?: string
+        quotaRevision: number
+        engines: Array<{ id: string; status: string; reason?: string }>
+      }
+      assert.equal(authRes.status, 200)
+      assert.equal(authBody.refreshed, true)
+      assert.equal(authBody.engines[0]?.status, 'auth_required')
+      assert.match(authBody.engines[0]?.reason ?? '', /Authentication required/i)
+      assert.match(authBody.error ?? '', /Authentication required/i)
+      assert.equal(authBody.quotaRevision > revBefore, true)
+
+      const listWhileAuth = await service.listEngines({ probe: false })
+      assert.equal(listWhileAuth.find((e) => e.id === 'agy')?.status, 'auth_required')
+
+      // User logs back in -> next refresh succeeds and restores ready + clears stale reason
+      mode = 'ok'
+      clock += 20_000
+      const okRes = await handler(new Request(`http://127.0.0.1${ACP_ROUTES.quota}?driverId=agy`))
+      const okBody = (await okRes.json()) as {
+        refreshed: boolean
+        error?: string
+        quotaRevision: number
+        engines: Array<{ id: string; status: string; reason?: string; quota?: { pools: unknown[] } }>
+      }
+      assert.equal(okBody.refreshed, true)
+      assert.equal(okBody.error, undefined)
+      assert.equal(okBody.engines[0]?.status, 'ready')
+      assert.equal(okBody.engines[0]?.reason, undefined)
+      assert.equal((okBody.engines[0]?.quota?.pools.length ?? 0) > 0, true)
+      assert.equal(okBody.quotaRevision > authBody.quotaRevision, true)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('performs non-blocking cold warmup on listEngines with quotaRefreshing and in-flight dedup', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-warmup-'))
+    const configFile = join(dir, 'acp-engines.json')
+    writeFileSync(
+      configFile,
+      JSON.stringify({ version: 1, engines: { agy: { enabled: true } }, customDrivers: [] }),
+      'utf8',
+    )
+
+    let clock = 3_000_000
+    let usageCalls = 0
+    let releaseUsage!: () => void
+    const usageGate = new Promise<void>((resolve) => {
+      releaseUsage = resolve
+    })
+
+    const service = new MetisAcpService({
+      configFile,
+      now: () => clock,
+      execCommand: async (cmd, args) => {
+        if ((cmd === 'which' || cmd === 'where') && args[0] === 'agy') {
+          return { ok: true, stdout: '/usr/bin/agy\n', stderr: '' }
+        }
+        if (cmd === 'agy' && args[0] === '--version') {
+          return { ok: true, stdout: '1.5.30\n', stderr: '' }
+        }
+        if (cmd === 'agy' && args[0] === 'models') {
+          return { ok: true, stdout: 'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n', stderr: '' }
+        }
+        if (cmd === 'agy' && args[0] === 'usage') {
+          usageCalls += 1
+          await usageGate
+          return {
+            ok: true,
+            stdout: 'Gemini Models\tWeekly Limit Remaining\t88%\t2026-12-20T15:48:53Z\n',
+            stderr: '',
+          }
+        }
+        return { ok: false, stdout: '', stderr: '' }
+      },
+    })
+    const handler = createAcpFetchHandler(service)
+
+    try {
+      // listEngines must NOT block on usageGate; returns immediately with quotaRefreshing: true
+      const res1 = await handler(new Request(`http://127.0.0.1${ACP_ROUTES.engines}`))
+      const body1 = (await res1.json()) as {
+        engines: Array<{ id: string; status: string; quotaRefreshing?: boolean; quota?: unknown }>
+      }
+      const agy1 = body1.engines.find((e) => e.id === 'agy')
+      assert.equal(agy1?.status, 'ready')
+      assert.equal(agy1?.quotaRefreshing, true)
+      assert.equal(agy1?.quota, undefined)
+      assert.equal(usageCalls, 1)
+
+      // Second listEngines while in flight must deduplicate (no extra CLI spawn)
+      const engines2 = await service.listEngines({ probe: false })
+      assert.equal(engines2.find((e) => e.id === 'agy')?.quotaRefreshing, true)
+      assert.equal(usageCalls, 1)
+
+      // Manual quota refresh while in flight joins the existing flight without spawning another CLI process
+      const manualPromise = service.refreshQuotaDetailed('agy', { mode: 'manual' })
+      releaseUsage()
+      const manualResult = await manualPromise
+      assert.equal(usageCalls, 1)
+      assert.equal(manualResult.refreshed, true)
+      assert.equal(manualResult.results.agy?.joinedInFlight, true)
+      assert.equal(manualResult.quotas.agy?.pools[0]?.meters[0]?.usedPercent, 12)
+
+      // Subsequent listEngines reports hydrated quota, quotaRefreshing: false, and active manual cooldown window
+      const engines3 = await service.listEngines({ probe: false })
+      const agy3 = engines3.find((e) => e.id === 'agy')
+      assert.equal(agy3?.quotaRefreshing, false)
+      assert.equal(agy3?.quota?.pools[0]?.meters[0]?.usedPercent, 12)
+      assert.equal(agy3?.quotaCooldownUntilMs, clock + 15_000)
+    } finally {
+      releaseUsage()
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
+  it('propagates post-turn and error-triggered quota updates to active sessions via events and engine summary', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-postturn-quota-'))
+    let clock = 4_000_000
+    let usageCalls = 0
+    let nextPct = 75
+    let failPromptWithQuotaError = false
+
+    const createQuotaTestChild = (): ManagedChildProcess => {
+      const clientToAgent = new PassThrough()
+      const agentToClient = new PassThrough()
+      const send = (frame: Record<string, unknown>) => {
+        agentToClient.write(JSON.stringify(frame) + '\n')
+      }
+      let buf = ''
+      clientToAgent.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (line) {
+            const msg = JSON.parse(line) as Record<string, unknown>
+            if (msg.method === 'initialize') {
+              send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  protocolVersion: 1,
+                  agentInfo: { name: 'Antigravity ACP Server', version: '1.5.30' },
+                  agentCapabilities: { sessionCapabilities: { close: {} } },
+                  authMethods: [{ id: 'terminal-login', name: 'Login', type: 'terminal' }],
+                },
+              })
+            } else if (msg.method === 'session/new') {
+              send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'q-sess-1', configOptions: [] } })
+            } else if (msg.method === 'session/prompt') {
+              const p = msg.params as { sessionId: string }
+              if (failPromptWithQuotaError) {
+                send({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  error: { code: 429, message: 'Too Many Requests: quota exceeded' },
+                })
+              } else {
+                send({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: p.sessionId,
+                    update: {
+                      sessionUpdate: 'agent_message_chunk',
+                      content: { type: 'text', text: 'Done' },
+                    },
+                  },
+                })
+                send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+              }
+            } else if (msg.method === 'session/close') {
+              send({ jsonrpc: '2.0', id: msg.id, result: null })
+            }
+          }
+          idx = buf.indexOf('\n')
+        }
+      })
+      return {
+        stdin: clientToAgent,
+        stdout: agentToClient,
+        kill: () => {
+          agentToClient.end()
+          clientToAgent.end()
+          return true
+        },
+      }
+    }
+
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      now: () => clock,
+      spawnImpl: createQuotaTestChild,
+      execCommand: async (cmd, args) => {
+        if (cmd === 'agy' && args[0] === 'usage') {
+          usageCalls += 1
+          return {
+            ok: true,
+            stdout: `Gemini Models\tWeekly Limit Remaining\t${nextPct}%\t2026-12-20T15:48:53Z\n`,
+            stderr: '',
+          }
+        }
+        return { ok: false, stdout: '', stderr: '' }
+      },
+    })
+
+    try {
+      const session = await service.createSession({ driverId: 'agy', cwd: dir })
+
+      // 1) Successful prompt triggers background post-turn auto quota refresh and propagates quota_update + engine summary
+      await service.sendPrompt({ sessionId: session.sessionId, text: 'hello' })
+      await new Promise((r) => setTimeout(r, 30))
+      assert.equal(usageCalls, 1)
+
+      const ev1 = service.getSessionEvents(session.sessionId, 0)
+      const quotaEvents1 = ev1.events.filter((e) => e.event.kind === 'quota_update')
+      assert.equal(quotaEvents1.length, 1)
+      assert.equal(ev1.engine?.id, 'agy')
+      assert.equal(ev1.engine?.quota?.pools[0]?.meters[0]?.usedPercent, 25)
+
+      // 2) Within 5m healthy cooldown (but past 15s floor), a quota/rate-limit prompt error bypasses 5m auto cooldown
+      clock += 30_000
+      nextPct = 0 // exhausted
+      failPromptWithQuotaError = true
+      await assert.rejects(() => service.sendPrompt({ sessionId: session.sessionId, text: 'hit limit' }))
+      await new Promise((r) => setTimeout(r, 30))
+      assert.equal(usageCalls, 2)
+
+      const ev2 = service.getSessionEvents(session.sessionId, ev1.session.lastSeq)
+      assert.equal(ev2.events.some((e) => e.event.kind === 'quota_update'), true)
+      assert.equal(ev2.engine?.quota?.pools[0]?.meters[0]?.usedPercent, 100)
+      assert.equal(ev2.engine?.quota?.pools[0]?.state, 'exhausted')
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
 })
