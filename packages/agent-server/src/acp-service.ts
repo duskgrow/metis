@@ -11,8 +11,14 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { stat, unlink } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { resolveMetisAcpSessionsDir } from '@metis/dsh-adapter'
+import {
+  buildUserShellPathProbeArgv,
+  detectUserShell,
+  parseUserShellPathProbeOutput,
+  resolveMetisAcpSessionsDir,
+} from '@metis/dsh-adapter'
 import {
   AcpClient,
   AcpSupervisor,
@@ -205,6 +211,7 @@ export type ExecCommandFn = (
   command: string,
   args: readonly string[],
   timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
 ) => Promise<ExecCommandResult>
 
 export interface MetisAcpServiceOptions {
@@ -216,9 +223,11 @@ export interface MetisAcpServiceOptions {
   readonly execCommand?: ExecCommandFn
   readonly spawnImpl?: AcpSpawnFn
   readonly supervisor?: AcpSupervisor
+  readonly resolveUserShellPath?: () => Promise<string | undefined>
   readonly probeClient?: (
     driver: AcpEngineDriver,
     commandOverride?: string,
+    env?: NodeJS.ProcessEnv,
   ) => Promise<{
     readonly capabilities: AcpAgentCapabilities
     readonly authMethods: readonly AcpAuthMethod[]
@@ -280,11 +289,85 @@ const SESSION_FLUSH_DEBOUNCE_MS = 150
 const DEFAULT_PROBE_TIMEOUT_MS = 15_000
 const AUTO_QUOTA_COOLDOWN_MS = 5 * 60 * 1000
 const MANUAL_QUOTA_COOLDOWN_MS = 15 * 1000
+const USER_SHELL_PATH_PROBE_TIMEOUT_MS = 10_000
+const USER_SHELL_PATH_PROBE_MAX_BYTES = 1024 * 1024
+
+let cachedUserShellPath: Promise<string | undefined> | undefined
+
+function probeUserShellPath(): Promise<string | undefined> {
+  if (process.platform === 'win32') return Promise.resolve(undefined)
+  const env = { ...process.env }
+  const shell = detectUserShell({ env, platform: process.platform })
+  const argv = buildUserShellPathProbeArgv(shell)
+  const command = argv[0]
+  if (!command) return Promise.resolve(undefined)
+  const args = argv.slice(1)
+  return new Promise((resolvePromise) => {
+    let settled = false
+    let output = ''
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const finish = (value: string | undefined): void => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      resolvePromise(value)
+    }
+    let child: ReturnType<typeof spawn> | undefined
+    try {
+      child = spawn(command, args, {
+        cwd: homedir(),
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+    } catch {
+      finish(undefined)
+      return
+    }
+    if (!child) {
+      finish(undefined)
+      return
+    }
+    const proc = child
+    timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL')
+      } catch {
+        // Ignore already exited shell.
+      }
+      finish(undefined)
+    }, USER_SHELL_PATH_PROBE_TIMEOUT_MS)
+    timer.unref?.()
+    proc.stdout?.setEncoding('utf8')
+    proc.stdout?.on('data', (chunk: string) => {
+      output += chunk
+      if (output.length > USER_SHELL_PATH_PROBE_MAX_BYTES) {
+        try {
+          proc.kill('SIGKILL')
+        } catch {
+          // Ignore already exited shell.
+        }
+        finish(undefined)
+      }
+    })
+    proc.stderr?.resume()
+    proc.on('error', () => finish(undefined))
+    proc.on('close', (code) => {
+      finish(code === 0 ? parseUserShellPathProbeOutput(output) : undefined)
+    })
+  })
+}
+
+function resolveUserShellPath(): Promise<string | undefined> {
+  cachedUserShellPath ??= probeUserShellPath()
+  return cachedUserShellPath
+}
 
 function defaultExecCommand(
   command: string,
   args: readonly string[],
   timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
 ): Promise<ExecCommandResult> {
   return new Promise((resolvePromise) => {
     execFile(
@@ -295,6 +378,7 @@ function defaultExecCommand(
         timeout: timeoutMs,
         maxBuffer: 2 * 1024 * 1024,
         windowsHide: true,
+        ...(env ? { env } : {}),
       },
       (error, stdout, stderr) => {
         if (error) {
@@ -321,6 +405,7 @@ function defaultExecCommand(
 async function defaultProbeClient(
   driver: AcpEngineDriver,
   commandOverride?: string,
+  env?: NodeJS.ProcessEnv,
 ): Promise<{
   readonly capabilities: AcpAgentCapabilities
   readonly authMethods: readonly AcpAuthMethod[]
@@ -328,7 +413,10 @@ async function defaultProbeClient(
   const command = commandOverride?.trim() || driver.command
   const connected = await AcpClient.connectWithNegotiation(
     () => {
-      const child = spawn(command, [...driver.args], { stdio: ['pipe', 'pipe', 'pipe'] })
+      const child = spawn(command, [...driver.args], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        ...(env ? { env } : {}),
+      })
       if (!child.stdin || !child.stdout) {
         child.kill('SIGTERM')
         throw new Error(`Failed to spawn ACP command: ${command}`)
@@ -485,7 +573,9 @@ export class MetisAcpService {
   private readonly now: () => number
   private readonly execCommand: ExecCommandFn
   private readonly probeClient: NonNullable<MetisAcpServiceOptions['probeClient']>
+  private readonly userShellPathResolver: () => Promise<string | undefined>
   private readonly supervisor: AcpSupervisor
+  private runtimeEnvPromise?: Promise<NodeJS.ProcessEnv>
   private readonly engineCache = new Map<string, EngineRuntimeCache>()
   private readonly quotaInFlight = new Map<string, Promise<QuotaSnapshot | null>>()
   private readonly lastQuotaProbeAt = new Map<string, number>()
@@ -504,6 +594,7 @@ export class MetisAcpService {
     this.now = options.now ?? (() => Date.now())
     this.execCommand = options.execCommand ?? defaultExecCommand
     this.probeClient = options.probeClient ?? defaultProbeClient
+    this.userShellPathResolver = options.resolveUserShellPath ?? resolveUserShellPath
     this.config = this.loadConfig()
     this.loadPersistedSessions()
 
@@ -524,6 +615,18 @@ export class MetisAcpService {
       }, 60_000)
       this.idleTimer.unref?.()
     }
+  }
+
+  private getRuntimeEnv(): Promise<NodeJS.ProcessEnv> {
+    this.runtimeEnvPromise ??= this.loadRuntimeEnv()
+    return this.runtimeEnvPromise
+  }
+
+  private async loadRuntimeEnv(): Promise<NodeJS.ProcessEnv> {
+    const baseEnv: NodeJS.ProcessEnv = { ...process.env }
+    const userPath = await this.userShellPathResolver().catch(() => undefined)
+    if (!userPath) return baseEnv
+    return { ...baseEnv, PATH: userPath }
   }
 
   getAllDrivers(): AcpEngineDriver[] {
@@ -606,8 +709,9 @@ export class MetisAcpService {
       return this.buildEngineSummary(driver, commandOverride)
     }
 
+    const env = await this.getRuntimeEnv()
     try {
-      const { capabilities, authMethods } = await this.probeClient(driver, commandOverride)
+      const { capabilities, authMethods } = await this.probeClient(driver, commandOverride, env)
       cache.capabilities = capabilities
       cache.authMethods = authMethods
       if (capabilities.agentVersion) {
@@ -831,12 +935,14 @@ export class MetisAcpService {
     const commandOverride = this.config.engines[driver.id]?.commandOverride
     const cachedVersion = this.engineCache.get(driver.id)?.capabilities?.protocolVersion
     const sessionKey = `acp-${driver.id}-${randomUUID()}`
+    const env = await this.getRuntimeEnv()
 
     const { session, created } = await this.supervisor.openSession(sessionKey, driver, {
       cwd: params.cwd,
       additionalDirectories: params.additionalDirectories,
       mcpServers: params.mcpServers,
       commandOverride,
+      env,
       preferredProtocolVersion: cachedVersion,
     })
 
@@ -1287,11 +1393,13 @@ export class MetisAcpService {
       const commandOverride = this.config.engines[driver.id]?.commandOverride
       const preferredProtocolVersion =
         tracked.protocolVersion ?? this.engineCache.get(driver.id)?.capabilities?.protocolVersion
+      const env = await this.getRuntimeEnv()
 
       const { session, created } = await this.supervisor.resumeSession(tracked.sessionId, driver, {
         cwd: tracked.cwd,
         driverSessionId: tracked.driverSessionId,
         commandOverride,
+        env,
         preferredProtocolVersion,
       })
 
@@ -1415,6 +1523,7 @@ export class MetisAcpService {
   private async probeBinary(driver: AcpEngineDriver, commandOverride?: string): Promise<boolean> {
     const cmd = commandOverride?.trim() || driver.command
     const cache = this.ensureCache(driver.id)
+    const env = await this.getRuntimeEnv()
 
     const locateCmd = process.platform === 'win32' ? 'where' : 'which'
     const isExplicitPath = cmd.includes('/') || cmd.includes('\\')
@@ -1426,7 +1535,7 @@ export class MetisAcpService {
       }
       cache.commandPath = cmd
     } else {
-      const located = await this.execCommand(locateCmd, [cmd], 5_000)
+      const located = await this.execCommand(locateCmd, [cmd], 5_000, env)
       const firstLine = located.stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean)
       if (!located.ok || !firstLine) {
         cache.status = 'not_installed'
@@ -1436,7 +1545,7 @@ export class MetisAcpService {
       cache.commandPath = firstLine
     }
 
-    const verRes = await this.execCommand(cmd, ['--version'], 5_000)
+    const verRes = await this.execCommand(cmd, ['--version'], 5_000, env)
     const version = extractVersionString(verRes.stdout, verRes.stderr)
     if (version) {
       cache.version = version
@@ -1455,7 +1564,8 @@ export class MetisAcpService {
     if (!driver.modelsProbeCommand || !driver.parseModelsProbeOutput) return []
     const [baseCmd, ...restArgs] = driver.modelsProbeCommand
     const cmd = commandOverride?.trim() || baseCmd || driver.command
-    const res = await this.execCommand(cmd, restArgs, DEFAULT_PROBE_TIMEOUT_MS)
+    const env = await this.getRuntimeEnv()
+    const res = await this.execCommand(cmd, restArgs, DEFAULT_PROBE_TIMEOUT_MS, env)
     if (!res.ok && !res.stdout.trim()) return []
     try {
       return driver.parseModelsProbeOutput(res.stdout, res.stderr)
@@ -1473,7 +1583,8 @@ export class MetisAcpService {
     }
     const [baseCmd, ...restArgs] = driver.quotaProbeCommand
     const cmd = commandOverride?.trim() || baseCmd || driver.command
-    const res = await this.execCommand(cmd, restArgs, DEFAULT_PROBE_TIMEOUT_MS)
+    const env = await this.getRuntimeEnv()
+    const res = await this.execCommand(cmd, restArgs, DEFAULT_PROBE_TIMEOUT_MS, env)
     return driver.parseQuotaProbeOutput(res.stdout, res.stderr, this.now())
   }
 

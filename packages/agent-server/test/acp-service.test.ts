@@ -216,6 +216,82 @@ describe('MetisAcpService & /api/metis/acp/* routes', () => {
     }
   })
 
+  it('uses the user shell PATH for ACP probes, client connections, and spawned sessions', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'metis-acp-shell-path-'))
+    const userPath = '/opt/user/bin:/usr/bin:/bin'
+    const execPaths: Array<string | undefined> = []
+    const probePaths: Array<string | undefined> = []
+    const spawnPaths: Array<string | undefined> = []
+    let resolverCalls = 0
+    const service = new MetisAcpService({
+      configFile: join(dir, 'acp-engines.json'),
+      resolveUserShellPath: async () => {
+        resolverCalls += 1
+        return userPath
+      },
+      execCommand: async (cmd, args, _timeoutMs, env) => {
+        execPaths.push(env?.PATH)
+        if ((cmd === 'which' || cmd === 'where') && args[0] === 'agy') {
+          return { ok: true, stdout: '/opt/user/bin/agy\n', stderr: '' }
+        }
+        if (cmd === 'agy' && args[0] === '--version') {
+          return { ok: true, stdout: '1.5.30\n', stderr: '' }
+        }
+        return { ok: false, stdout: '', stderr: 'not found' }
+      },
+      probeClient: async (_driver, _commandOverride, env) => {
+        probePaths.push(env?.PATH)
+        return {
+          capabilities: {
+            protocolVersion: 1,
+            agentName: 'Antigravity ACP Server',
+            agentVersion: '1.5.30',
+            supportsList: true,
+            supportsLoad: true,
+            supportsResume: true,
+            supportsFork: true,
+            supportsClose: true,
+            supportsDelete: false,
+            supportsAdditionalDirectories: true,
+            supportsImagePrompt: true,
+            supportsAudioPrompt: true,
+            supportsEmbeddedContext: true,
+            supportsHttpMcp: true,
+            supportsStdioMcp: true,
+            supportsLogout: true,
+            supportsAuthStatus: false,
+            supportsQuotaStatus: false,
+            supportsSubagents: false,
+          },
+          authMethods: [],
+        }
+      },
+      spawnImpl: (spec) => {
+        spawnPaths.push(spec.env?.PATH)
+        return createFakeAcpChild()
+      },
+    })
+
+    try {
+      const engines = await service.listEngines({ probe: true })
+      const agy = engines.find((e) => e.id === 'agy')
+      assert.equal(agy?.status, 'installed')
+      assert.equal(agy?.version, '1.5.30')
+      assert.equal(execPaths.length > 0, true)
+      assert.equal(execPaths.every((p) => p === userPath), true)
+
+      await service.connectEngine('agy')
+      assert.deepEqual(probePaths, [userPath])
+
+      await service.createSession({ driverId: 'agy', cwd: dir })
+      assert.deepEqual(spawnPaths, [userPath])
+      assert.equal(resolverCalls, 1)
+    } finally {
+      await service.dispose()
+      safeRemoveTree(dir)
+    }
+  })
+
   it('distinguishes ineligible vs ready accounts on connect and persists enabled state under METIS_HOME', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'metis-acp-connect-'))
     const configFile = join(dir, 'acp-engines.json')

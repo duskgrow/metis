@@ -82,6 +82,7 @@ POSIX 主机上，`packages/dsh-adapter` 不再使用上游固定的 `bash -c` �
 - **按用户 shell 暴露工具**：与交互终端采用相同的解析顺序（`$SHELL` → 账户登录 shell）识别用户 shell，并按该 shell 注册模型工具（如 `zsh`、`bash`、`fish`），工具描述与 `command` 参数说明按对应方言生成，同时在该 agent 的工具视图中隐藏上游原始 `bash` 工具。后台任务、超时提升、沙箱提权审批与终端卡片仍复用上游工具定义。
 - **原生 shell 执行**：直接启动用户 shell 的交互模式 `<shell> -i -c <command>`，加载用户启动文件（PATH、别名与函数），不再经由 bash 转发；命令仍通过 `ctx.sandbox.confine` 保持 `read-only` / `workspace-write` / `danger-full-access` 文件边界。
 - **zsh 完成缓存**：沙箱内 `$HOME` 只读会使 `compinit` 写 completion dump 报错，适配器为 zsh 生成指向用户启动文件的临时 `ZDOTDIR`，并把该临时目录追加为 `workspace-write` 可写根，避免每次命令输出启动错误。
+- **ACP 引擎 PATH 对齐**：外部 ACP 引擎的探测（`which`、版本、模型与额度探针）、连接握手与会话子进程启动复用用户登录交互 shell 解析出的 `PATH`（每个 Server 进程缓存一次），确保 Metis Server 以最小环境启动时仍能发现终端中可用的命令（如 `agy`）。
 - **平台边界**：Windows 保留上游 `pwsh` 工具栈；direnv 等 workspace 级环境加载属于后续能力，不在 shell 适配层内处理。
 
 ## 三段传输链路与加密威胁模型

@@ -116,6 +116,29 @@ export function buildUserShellArgv(executablePath: string, command: string): str
   return [executablePath, "-i", "-c", command];
 }
 
+const USER_SHELL_PATH_BEGIN = "__METIS_USER_SHELL_PATH_BEGIN__";
+const USER_SHELL_PATH_END = "__METIS_USER_SHELL_PATH_END__";
+
+/** Build an argv that prints PATH as seen by the user's login interactive shell. */
+export function buildUserShellPathProbeArgv(shell: UserShellDescriptor): string[] {
+  const command =
+    shell.dialect === "fish"
+      ? `printf '${USER_SHELL_PATH_BEGIN}'; string join : $PATH; printf '${USER_SHELL_PATH_END}'`
+      : `printf '${USER_SHELL_PATH_BEGIN}%s${USER_SHELL_PATH_END}' "$PATH"`;
+  return [shell.shellPath, "-l", "-i", "-c", command];
+}
+
+/** Extract PATH from user shell startup output, ignoring rc-file banner noise. */
+export function parseUserShellPathProbeOutput(output: string): string | undefined {
+  const begin = output.indexOf(USER_SHELL_PATH_BEGIN);
+  if (begin === -1) return undefined;
+  const valueStart = begin + USER_SHELL_PATH_BEGIN.length;
+  const end = output.indexOf(USER_SHELL_PATH_END, valueStart);
+  if (end === -1) return undefined;
+  const value = output.slice(valueStart, end).trim();
+  return value.length > 0 ? value : undefined;
+}
+
 /** Upstream one-shot shell tools say each call runs in a fresh shell/process; persistent tools do not. */
 export function isFreshShellToolDefinition(definition: ShellToolDefinitionLike): boolean {
   return (

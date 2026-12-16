@@ -85,6 +85,14 @@ export function extractProcessLaunchToken(
 }
 
 export {
+  buildUserShellPathProbeArgv,
+  detectUserShell,
+  parseUserShellPathProbeOutput,
+  type DetectUserShellOptions,
+  type UserShellDescriptor,
+  type UserShellDialect,
+} from "./user-shell.ts";
+export {
   LEAKED_DSH_ENV_KEYS,
   applyIsolatedRuntimeEnv,
   buildIsolatedRuntimeEnv,

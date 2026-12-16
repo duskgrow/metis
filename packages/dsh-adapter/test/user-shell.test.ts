@@ -3,8 +3,10 @@ import test from "node:test";
 import {
   adaptShellToolDefinition,
   buildUserShellArgv,
+  buildUserShellPathProbeArgv,
   detectUserShell,
   isFreshShellToolDefinition,
+  parseUserShellPathProbeOutput,
 } from "../dist/user-shell.js";
 
 test("detectUserShell uses $SHELL first and derives a matching tool identity", () => {
@@ -124,4 +126,31 @@ test("buildUserShellArgv starts the user shell directly in interactive mode", ()
     "-c",
     "echo hi",
   ]);
+});
+
+test("buildUserShellPathProbeArgv prints PATH from the user's login interactive shell", () => {
+  const zsh = detectUserShell({ platform: "linux", env: { SHELL: "/bin/zsh" } });
+  const zshArgv = buildUserShellPathProbeArgv(zsh);
+  assert.deepEqual(zshArgv.slice(0, 4), ["/bin/zsh", "-l", "-i", "-c"]);
+  assert.match(zshArgv[4] ?? "", /\$PATH/);
+
+  const fish = detectUserShell({ platform: "linux", env: { SHELL: "/usr/bin/fish" } });
+  const fishArgv = buildUserShellPathProbeArgv(fish);
+  assert.match(fishArgv[4] ?? "", /string join : \$PATH/);
+});
+
+test("parseUserShellPathProbeOutput extracts PATH while ignoring rc-file noise", () => {
+  assert.equal(
+    parseUserShellPathProbeOutput(
+      "welcome banner\n__METIS_USER_SHELL_PATH_BEGIN__/opt/bin:/usr/bin__METIS_USER_SHELL_PATH_END__\n",
+    ),
+    "/opt/bin:/usr/bin",
+  );
+  assert.equal(parseUserShellPathProbeOutput("no markers"), undefined);
+  assert.equal(
+    parseUserShellPathProbeOutput(
+      "__METIS_USER_SHELL_PATH_BEGIN____METIS_USER_SHELL_PATH_END__",
+    ),
+    undefined,
+  );
 });
